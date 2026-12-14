@@ -2923,8 +2923,8 @@ export class OutlineEditor {
         if (!options?.reportBeforeSync) {
             reportRefusedEdit(error);
         }
-        this.glyphCanvas.updatePropertyPanel();
-        this.glyphCanvas.render();
+        this.glyphCanvas?.updatePropertyPanel?.();
+        this.glyphCanvas?.render?.();
     }
 
     private getSelectedPathShapeIndexes(currentDrawing: any): number[] {
@@ -4449,70 +4449,49 @@ export class OutlineEditor {
             return allowedGlyphNames.size > sizeBefore;
         };
         const affectedGlyphNames = new Set<string>([glyphName]);
-        const metricsKeySeedGlyphNames = new Set<string>([glyphName]);
-
-        if (options?.rebuildAutomaticComposites) {
-            const rebuiltGlyphNames = new Set<string>();
-            for (const affectedGlyphName of this.rebuildAutomaticCompositesForCurrentEditedGlyph(
-                {
-                    ...(allowedGlyphNames ? { allowedGlyphNames } : undefined),
-                    rebuiltGlyphNames
+        const runRecomposePass = (changedGlyphNames?: Set<string>): void => {
+            const seedGlyphNames = new Set<string>([glyphName]);
+            if (options?.rebuildAutomaticComposites) {
+                const rebuiltGlyphNames = new Set<string>();
+                for (const affectedGlyphName of this.rebuildAutomaticCompositesForCurrentEditedGlyph(
+                    {
+                        ...(allowedGlyphNames
+                            ? { allowedGlyphNames }
+                            : undefined),
+                        ...(changedGlyphNames
+                            ? { changedGlyphNames }
+                            : undefined),
+                        rebuiltGlyphNames
+                    }
+                )) {
+                    affectedGlyphNames.add(affectedGlyphName);
                 }
-            )) {
-                affectedGlyphNames.add(affectedGlyphName);
-            }
-            for (const rebuiltGlyphName of rebuiltGlyphNames) {
-                metricsKeySeedGlyphNames.add(rebuiltGlyphName);
-            }
-        }
-
-        for (const affectedGlyphName of this.recomputeMetricsKeysForGlyph(
-            glyphName,
-            {
-                ...(allowedGlyphNames ? { allowedGlyphNames } : undefined),
-                ...(options?.rebuildAutomaticComposites
-                    ? {
-                          skipAutomaticCompositeRebuild: true,
-                          seedGlyphNames: metricsKeySeedGlyphNames
-                      }
-                    : undefined)
-            }
-        )) {
-            affectedGlyphNames.add(affectedGlyphName);
-        }
-
-        if (
-            options?.rebuildAutomaticComposites &&
-            extendAutomaticCompositionDragScope(affectedGlyphNames)
-        ) {
-            const expandedMetricsKeySeedGlyphNames = new Set<string>([
-                glyphName
-            ]);
-            const rebuiltGlyphNames = new Set<string>();
-
-            for (const affectedGlyphName of this.rebuildAutomaticCompositesForCurrentEditedGlyph(
-                {
-                    ...(allowedGlyphNames ? { allowedGlyphNames } : undefined),
-                    changedGlyphNames: affectedGlyphNames,
-                    rebuiltGlyphNames
+                for (const rebuiltGlyphName of rebuiltGlyphNames) {
+                    seedGlyphNames.add(rebuiltGlyphName);
                 }
-            )) {
-                affectedGlyphNames.add(affectedGlyphName);
             }
-            for (const rebuiltGlyphName of rebuiltGlyphNames) {
-                expandedMetricsKeySeedGlyphNames.add(rebuiltGlyphName);
-            }
-
             for (const affectedGlyphName of this.recomputeMetricsKeysForGlyph(
                 glyphName,
                 {
                     ...(allowedGlyphNames ? { allowedGlyphNames } : undefined),
-                    skipAutomaticCompositeRebuild: true,
-                    seedGlyphNames: expandedMetricsKeySeedGlyphNames
+                    ...(options?.rebuildAutomaticComposites
+                        ? {
+                              skipAutomaticCompositeRebuild: true,
+                              seedGlyphNames
+                          }
+                        : undefined)
                 }
             )) {
                 affectedGlyphNames.add(affectedGlyphName);
             }
+        };
+
+        runRecomposePass();
+        if (
+            options?.rebuildAutomaticComposites &&
+            extendAutomaticCompositionDragScope(affectedGlyphNames)
+        ) {
+            runRecomposePass(affectedGlyphNames);
         }
 
         // PM-9: Materialize a detached snapshot of `rawDrawing` before copying
@@ -5549,10 +5528,7 @@ export class OutlineEditor {
             if (isKeyboardSidebearing) {
                 this.revertLiveSidebearingSessionAdvances();
             }
-            reportRefusedEdit(error);
-            this.syncCurrentExactDrawingDataFromModel();
-            this.glyphCanvas?.updatePropertyPanel?.();
-            this.glyphCanvas?.render?.();
+            this.recoverFromRefusedEdit(error, { reportBeforeSync: true });
         } finally {
             resolveCommit();
         }
@@ -5622,10 +5598,7 @@ export class OutlineEditor {
             if (isKeyboardSidebearing) {
                 this.revertLiveSidebearingSessionAdvances();
             }
-            reportRefusedEdit(error);
-            this.syncCurrentExactDrawingDataFromModel();
-            this.glyphCanvas?.updatePropertyPanel?.();
-            this.glyphCanvas?.render?.();
+            this.recoverFromRefusedEdit(error, { reportBeforeSync: true });
             return false;
         }
     }
@@ -15261,38 +15234,15 @@ export class OutlineEditor {
             return;
         }
         this._hasOpenDragTransaction = false;
-        const glyphNames = new Set<string>();
-        const addGlyphName = (name: string | null | undefined): void => {
-            if (typeof name === 'string' && name.length > 0) {
-                glyphNames.add(name);
-            }
-        };
-        addGlyphName(this.currentGlyphName);
-        addGlyphName(this.getCurrentGlyphModel?.()?.name);
-        for (const name of this._liveOutlineRefreshGlyphNames ?? []) {
-            addGlyphName(name);
-        }
-        for (const name of this._sidebearingAffectedGlyphNames ?? []) {
-            addGlyphName(name);
-        }
-        for (const name of this._anchorAffectedGlyphNames ?? []) {
-            addGlyphName(name);
-        }
-        for (const name of this._lastLiveSidebearingWidthGlyphNames ?? []) {
-            addGlyphName(name);
-        }
-        for (const target of this._lastLiveSidebearingRecomposeTargets ?? []) {
-            addGlyphName(target?.glyphName);
-        }
-        for (const target of this._lastLiveSidebearingPreviewTargets ?? []) {
-            addGlyphName(target?.glyphName);
-        }
-        for (const target of this._lastLiveAnchorRecomposeTargets ?? []) {
-            addGlyphName(target?.glyphName);
-        }
-        for (const target of this._lastLiveAnchorPreviewTargets ?? []) {
-            addGlyphName(target?.glyphName);
-        }
+        const glyphNames = this.getActiveTransactionAbortGlyphNames([
+            ...(this._liveOutlineRefreshGlyphNames ?? []),
+            ...(this._lastLiveSidebearingPreviewTargets ?? []).map(
+                (target) => target?.glyphName
+            ),
+            ...(this._lastLiveAnchorPreviewTargets ?? []).map(
+                (target) => target?.glyphName
+            )
+        ]);
         if (typeof window.patchSyncEngine?.abortTransaction === 'function') {
             window.patchSyncEngine.abortTransaction({
                 restoreModel: true,

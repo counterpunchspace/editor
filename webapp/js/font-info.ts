@@ -7724,54 +7724,68 @@ class FontInfoManager {
             location?: Record<string, number>;
             data?: { location?: Record<string, number> };
         };
+        const recordLocationRewrite = (
+            rawLocation: unknown,
+            path: (string | number)[],
+            applyLiveMutation: (
+                nextLoc: Record<string, number> | undefined
+            ) => void
+        ): void => {
+            const loc = rawLocation as Record<string, number> | undefined;
+            if (!loc || typeof loc !== 'object' || Array.isArray(loc)) {
+                return;
+            }
+            const oldLoc = cloneJsonValue(loc);
+            const nextLoc = rewriteLocation(oldLoc);
+            if (nextLoc === null) {
+                return;
+            }
+            changes.push(
+                nextLoc === undefined
+                    ? {
+                          op: 'remove',
+                          path,
+                          oldValue: oldLoc,
+                          newValue: undefined
+                      }
+                    : {
+                          op: 'set',
+                          path,
+                          oldValue: oldLoc,
+                          newValue: nextLoc
+                      }
+            );
+            locationMutations.push(() => applyLiveMutation(nextLoc));
+        };
+
         const collectCollection = (
             items: Array<{ location?: unknown }> | undefined,
             pathKey: 'masters' | 'instances',
             modelKey: 'stations' | 'instances'
         ): void => {
             (items ?? []).forEach((item, index) => {
-                const loc = item.location as Record<string, number> | undefined;
-                if (!loc || typeof loc !== 'object' || Array.isArray(loc)) {
-                    return;
-                }
-                const oldLoc = cloneJsonValue(loc);
-                const nextLoc = rewriteLocation(oldLoc);
-                if (nextLoc === null) {
-                    return;
-                }
-                changes.push(
-                    nextLoc === undefined
-                        ? {
-                              op: 'remove',
-                              path: [pathKey, index, 'location'],
-                              oldValue: oldLoc,
-                              newValue: undefined
-                          }
-                        : {
-                              op: 'set',
-                              path: [pathKey, index, 'location'],
-                              oldValue: oldLoc,
-                              newValue: nextLoc
-                          }
-                );
-                locationMutations.push(() => {
-                    const liveItem = (
-                        window.currentFontModel as
-                            | {
-                                  stations?: LiveLocationTarget[];
-                                  instances?: LiveLocationTarget[];
-                              }
-                            | undefined
-                    )?.[modelKey]?.[index];
-                    if (liveItem) {
-                        setOrClearLocation(
-                            liveItem,
-                            nextLoc === undefined
-                                ? undefined
-                                : cloneJsonValue(nextLoc)
-                        );
+                recordLocationRewrite(
+                    item.location,
+                    [pathKey, index, 'location'],
+                    (nextLoc) => {
+                        const liveItem = (
+                            window.currentFontModel as
+                                | {
+                                      stations?: LiveLocationTarget[];
+                                      instances?: LiveLocationTarget[];
+                                  }
+                                | undefined
+                        )?.[modelKey]?.[index];
+                        if (liveItem) {
+                            setOrClearLocation(
+                                liveItem,
+                                nextLoc === undefined
+                                    ? undefined
+                                    : cloneJsonValue(nextLoc)
+                            );
+                        }
                     }
-                });
+                );
             });
         };
 
@@ -7792,50 +7806,17 @@ class FontInfoManager {
                 ) {
                     continue;
                 }
-                const loc = layer.location as
-                    Record<string, number> | undefined;
-                if (!loc || typeof loc !== 'object' || Array.isArray(loc)) {
-                    continue;
-                }
-                const oldLoc = cloneJsonValue(loc);
-                const nextLoc = rewriteLocation(oldLoc);
-                if (nextLoc === null) {
-                    continue;
-                }
-                changes.push(
-                    nextLoc === undefined
-                        ? {
-                              op: 'remove',
-                              path: [
-                                  'glyphs',
-                                  glyphName,
-                                  'layers',
-                                  layerId,
-                                  'location'
-                              ],
-                              oldValue: oldLoc,
-                              newValue: undefined
-                          }
-                        : {
-                              op: 'set',
-                              path: [
-                                  'glyphs',
-                                  glyphName,
-                                  'layers',
-                                  layerId,
-                                  'location'
-                              ],
-                              oldValue: oldLoc,
-                              newValue: nextLoc
-                          }
-                );
-                locationMutations.push(() => {
-                    if (nextLoc !== undefined) {
-                        layer.location = cloneJsonValue(nextLoc);
-                    } else {
-                        delete layer.location;
+                recordLocationRewrite(
+                    layer.location,
+                    ['glyphs', glyphName, 'layers', layerId, 'location'],
+                    (nextLoc) => {
+                        if (nextLoc !== undefined) {
+                            layer.location = cloneJsonValue(nextLoc);
+                        } else {
+                            delete layer.location;
+                        }
                     }
-                });
+                );
             }
         }
     }
@@ -9838,23 +9819,12 @@ class FontInfoManager {
 
         let appliedCode = false;
         try {
-            runBridgeTransaction(
+            this.runFeatureCodeTransaction(
                 bridge,
                 'Edit feature code',
                 historyTarget,
-                {
-                    compileChangeSource: 'feature-code',
-                    compileEditType: 'feature'
-                },
+                operations,
                 () => {
-                    bridge.applySyntheticChangeSet(
-                        'Edit feature code',
-                        operations,
-                        {
-                            compileChangeSource: 'feature-code',
-                            compileEditType: 'feature'
-                        }
-                    );
                     applyCode();
                     appliedCode = true;
                 }
@@ -9945,6 +9915,30 @@ class FontInfoManager {
         }
     }
 
+    private runFeatureCodeTransaction(
+        bridge: NonNullable<typeof window.patchSyncEngine>,
+        label: string,
+        historyTarget: ReturnType<
+            FontInfoManager['getSelectedCodeHistoryTarget']
+        >,
+        operations: Array<{
+            op: 'set';
+            path: (string | number)[];
+            oldValue: unknown;
+            newValue: unknown;
+        }>,
+        afterApply?: () => void
+    ): void {
+        const compileMeta = {
+            compileChangeSource: 'feature-code' as const,
+            compileEditType: 'feature' as const
+        };
+        runBridgeTransaction(bridge, label, historyTarget, compileMeta, () => {
+            bridge.applySyntheticChangeSet(label, operations, compileMeta);
+            afterApply?.();
+        });
+    }
+
     private setSelectedAutomatic(nextAutomatic: boolean, label: string) {
         if (this._featureCodeEdit.kind === 'unselected') return;
         const codeData = this.codeDataFor(
@@ -9969,32 +9963,14 @@ class FontInfoManager {
 
         const historyTarget = this.getSelectedCodeHistoryTarget();
         try {
-            runBridgeTransaction(
-                bridge,
-                label,
-                historyTarget,
+            this.runFeatureCodeTransaction(bridge, label, historyTarget, [
                 {
-                    compileChangeSource: 'feature-code',
-                    compileEditType: 'feature'
-                },
-                () => {
-                    bridge.applySyntheticChangeSet(
-                        label,
-                        [
-                            {
-                                op: 'set',
-                                path,
-                                oldValue: previousAutomatic,
-                                newValue: nextAutomatic
-                            }
-                        ],
-                        {
-                            compileChangeSource: 'feature-code',
-                            compileEditType: 'feature'
-                        }
-                    );
+                    op: 'set',
+                    path,
+                    oldValue: previousAutomatic,
+                    newValue: nextAutomatic
                 }
-            );
+            ]);
         } catch (error) {
             this.syncAutomaticFeatureControls(codeData, previousAutomatic, {
                 updateHeaderAndEditable: true

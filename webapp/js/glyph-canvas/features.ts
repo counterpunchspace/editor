@@ -284,9 +284,11 @@ export class FeaturesManager {
     }
 
     createFeaturesSection() {
+        this.renderGeneration += 1;
         const featuresSection = document.createElement('div');
         featuresSection.id = 'glyph-features-section';
         this.featuresSection = featuresSection;
+        this.featureResetButton = null;
         this.lastRenderedFeaturesSignature = null;
         return featuresSection;
     }
@@ -499,6 +501,7 @@ export class FeaturesManager {
                         return;
                     }
                     this.featuresSection!.innerHTML = '';
+                    this.featureResetButton = null;
                     this.lastRenderedFeaturesSignature = '';
                 });
             }
@@ -621,6 +624,7 @@ export class FeaturesManager {
             this.featuresSection!.replaceChildren(...tempContainer.childNodes);
             this.featureResetButton = resetButton;
             this.lastRenderedFeaturesSignature = featuresSignature;
+            this.syncFeatureButtonEnabledClasses();
             this.updateFeatureResetButton();
         });
 

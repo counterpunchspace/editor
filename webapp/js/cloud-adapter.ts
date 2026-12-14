@@ -1318,15 +1318,11 @@ export class CloudAdapter {
         this._clearAuthenticationTimeout();
         this._clearInitialSyncTimeout();
         this._clearOutboundAckTimeout();
-        this._clearTransientHold();
         const ws = this._ws;
         if (ws) {
             this._markVisibleRebaselineNeeded();
         }
-        this._bootstrappedRoomState = false;
-        this._lastInboundMessageAt = 0;
-        this._transitionInitialSync({ kind: 'idle' });
-        this._resetWorkerBridgeSyncState();
+        this._resetBootstrapStateForReconnect(true);
         if (ws) {
             this._abandonSocketState();
             this._ws = null;
@@ -1832,11 +1828,13 @@ export class CloudAdapter {
         return typeof navigator !== 'undefined' && navigator.onLine === false;
     }
 
-    private _resetBootstrapStateForReconnect(): void {
+    private _resetBootstrapStateForReconnect(clearTransientHold = true): void {
         this._bootstrappedRoomState = false;
         this._lastInboundMessageAt = 0;
         this._transitionInitialSync({ kind: 'idle' });
-        this._clearTransientHold();
+        if (clearTransientHold) {
+            this._clearTransientHold();
+        }
         this._resetWorkerBridgeSyncState();
     }
 
@@ -3226,10 +3224,7 @@ export class CloudAdapter {
                 this._stopLiveness();
                 this._clientId = null;
                 this._markVisibleRebaselineNeeded();
-                this._bootstrappedRoomState = false;
-                this._lastInboundMessageAt = 0;
-                this._transitionInitialSync({ kind: 'idle' });
-                this._resetWorkerBridgeSyncState();
+                this._resetBootstrapStateForReconnect(false);
                 // Every unacknowledged packet goes back into the queue, in
                 // order; the WAL keeps them across a terminal close too.
                 this._abandonSocketState();
@@ -3284,6 +3279,45 @@ export class CloudAdapter {
         }
     }
 
+    private _applySyncCollaborationHistory(
+        collaborationMessageHistory: CollaborationMessageEnvelope[] | undefined
+    ): void {
+        this._lastSyncCollaborationMessages = collaborationMessageHistory;
+        this._reconcileDurableCollaborationMessageHistory(
+            collaborationMessageHistory ?? []
+        );
+        if (this._bridge) {
+            importCollaborationMessageHistory(
+                this._bridge,
+                collaborationMessageHistory,
+                this._pendingDurabilityMessages
+            );
+        }
+    }
+
+    private _beginReceivingSyncPage(
+        meta: {
+            hasMore: boolean;
+            throughLogId: number | null;
+            serverStateVector: Uint8Array;
+        },
+        checkpointLogId: number
+    ): void {
+        const priorNeedsWorkerReseed =
+            (this._initialSyncState.kind === 'awaiting-pages' ||
+                this._initialSyncState.kind === 'receiving-page') &&
+            this._initialSyncState.needsWorkerReseed === true;
+        this._transitionInitialSync({
+            kind: 'receiving-page',
+            timer: this._currentInitialSyncTimer(),
+            meta,
+            tailFrames: [],
+            checkpointLogId,
+            serverStateApplied: this._isInitialServerStateApplied(),
+            ...(priorNeedsWorkerReseed ? { needsWorkerReseed: true } : {})
+        });
+    }
+
     private _handleBinaryFrames(bytes: Uint8Array): void {
         const frames = decodeCollabLiveFrames(bytes);
         for (const frame of frames) {
@@ -3291,28 +3325,11 @@ export class CloudAdapter {
                 const meta = decodeCheckpointMeta(frame.payload);
                 this._armInitialSyncTimeout();
                 this._noteTransferActivity('receiving');
-                const collaborationMessageHistory =
-                    meta.collaborationMessageHistory;
-                this._lastSyncCollaborationMessages =
-                    collaborationMessageHistory;
-                this._reconcileDurableCollaborationMessageHistory(
-                    collaborationMessageHistory
+                this._applySyncCollaborationHistory(
+                    meta.collaborationMessageHistory
                 );
-                if (this._bridge) {
-                    importCollaborationMessageHistory(
-                        this._bridge,
-                        collaborationMessageHistory,
-                        this._pendingDurabilityMessages
-                    );
-                }
-                const priorNeedsWorkerReseed =
-                    (this._initialSyncState.kind === 'awaiting-pages' ||
-                        this._initialSyncState.kind === 'receiving-page') &&
-                    this._initialSyncState.needsWorkerReseed === true;
-                this._transitionInitialSync({
-                    kind: 'receiving-page',
-                    timer: this._currentInitialSyncTimer(),
-                    meta: {
+                this._beginReceivingSyncPage(
+                    {
                         hasMore: meta.hasMore,
                         throughLogId: meta.throughLogId || null,
                         serverStateVector:
@@ -3320,15 +3337,8 @@ export class CloudAdapter {
                                 ? this._initialSyncState.meta?.serverStateVector
                                 : null) ?? new Uint8Array(0)
                     },
-                    tailFrames: [],
-                    checkpointLogId: Number.isInteger(frame.logId)
-                        ? frame.logId
-                        : 0,
-                    serverStateApplied: this._isInitialServerStateApplied(),
-                    ...(priorNeedsWorkerReseed
-                        ? { needsWorkerReseed: true }
-                        : {})
-                });
+                    Number.isInteger(frame.logId) ? frame.logId : 0
+                );
                 continue;
             }
             if (frame.type === 4) {
@@ -3818,29 +3828,14 @@ export class CloudAdapter {
                 )
                     ? (msg.collaborationMessageHistory as CollaborationMessageEnvelope[])
                     : undefined;
-                this._lastSyncCollaborationMessages =
-                    collaborationMessageHistory;
-                this._reconcileDurableCollaborationMessageHistory(
-                    collaborationMessageHistory ?? []
+                this._applySyncCollaborationHistory(
+                    collaborationMessageHistory
                 );
-                if (this._bridge) {
-                    importCollaborationMessageHistory(
-                        this._bridge,
-                        collaborationMessageHistory,
-                        this._pendingDurabilityMessages
-                    );
-                }
 
                 if (msg.framed === true) {
-                    const priorNeedsWorkerReseed =
-                        (this._initialSyncState.kind === 'awaiting-pages' ||
-                            this._initialSyncState.kind === 'receiving-page') &&
-                        this._initialSyncState.needsWorkerReseed === true;
                     this._armInitialSyncTimeout();
-                    this._transitionInitialSync({
-                        kind: 'receiving-page',
-                        timer: this._currentInitialSyncTimer(),
-                        meta: {
+                    this._beginReceivingSyncPage(
+                        {
                             hasMore: this._syncPageHasMore(msg),
                             throughLogId:
                                 typeof msg.throughLogId === 'number'
@@ -3848,13 +3843,8 @@ export class CloudAdapter {
                                     : null,
                             serverStateVector: serverSV
                         },
-                        tailFrames: [],
-                        checkpointLogId: 0,
-                        serverStateApplied: this._isInitialServerStateApplied(),
-                        ...(priorNeedsWorkerReseed
-                            ? { needsWorkerReseed: true }
-                            : {})
-                    });
+                        0
+                    );
                     break;
                 }
 

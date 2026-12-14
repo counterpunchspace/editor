@@ -125,6 +125,10 @@ export class AxesManager {
     private globalMouseUpBound: boolean;
     private lastRenderedAxesSignature: string | null;
     private renderGeneration = 0;
+    private variationAnimationGeneration = 0;
+    private variationAnimationFrameId: number | null = null;
+    private variationAnimationTimerId: ReturnType<typeof setTimeout> | null =
+        null;
 
     constructor() {
         this.variationSettings = {}; // Current variation settings
@@ -234,6 +238,8 @@ export class AxesManager {
         this.axesSection = axesSection;
         this.lastRenderedAxesSignature = null;
         this.renderGeneration += 1;
+        this.variationAnimationGeneration += 1;
+        this.cancelScheduledVariationAnimation();
         return axesSection;
     }
 
@@ -1157,7 +1163,20 @@ export class AxesManager {
         this._setupAnimation({ [axisTag]: value });
     }
 
+    private cancelScheduledVariationAnimation(): void {
+        if (this.variationAnimationTimerId !== null) {
+            clearTimeout(this.variationAnimationTimerId);
+            this.variationAnimationTimerId = null;
+        }
+        if (this.variationAnimationFrameId !== null) {
+            cancelAnimationFrame(this.variationAnimationFrameId);
+            this.variationAnimationFrameId = null;
+        }
+    }
+
     _setupAnimation(newSettings: UserspaceLocation) {
+        this.cancelScheduledVariationAnimation();
+        const generation = ++this.variationAnimationGeneration;
         if (this.isAnimating) {
             this.isAnimating = false;
         }
@@ -1169,11 +1188,18 @@ export class AxesManager {
         };
         this.animationCurrentFrame = 0;
         this.isAnimating = true;
-        this.animateVariation();
+        this.animateVariation(generation);
     }
 
-    async animateVariation() {
-        if (!this.isAnimating) return;
+    async animateVariation(
+        generation: number = this.variationAnimationGeneration
+    ) {
+        if (
+            !this.isAnimating ||
+            generation !== this.variationAnimationGeneration
+        ) {
+            return;
+        }
 
         this.animationCurrentFrame++;
         const progress = Math.min(
@@ -1207,12 +1233,26 @@ export class AxesManager {
                 (window as any).APP_SETTINGS?.OUTLINE_EDITOR
                     ?.INTERPOLATION_ANIMATION_DELAY || 0;
             if (delay > 0) {
-                setTimeout(
-                    () => requestAnimationFrame(() => this.animateVariation()),
-                    delay
-                );
+                this.variationAnimationTimerId = setTimeout(() => {
+                    this.variationAnimationTimerId = null;
+                    if (
+                        !this.isAnimating ||
+                        generation !== this.variationAnimationGeneration
+                    ) {
+                        return;
+                    }
+                    this.variationAnimationFrameId = requestAnimationFrame(
+                        () => {
+                            this.variationAnimationFrameId = null;
+                            this.animateVariation(generation);
+                        }
+                    );
+                }, delay);
             } else {
-                requestAnimationFrame(() => this.animateVariation());
+                this.variationAnimationFrameId = requestAnimationFrame(() => {
+                    this.variationAnimationFrameId = null;
+                    this.animateVariation(generation);
+                });
             }
         } else {
             // Ensure we end exactly at target values

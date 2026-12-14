@@ -361,10 +361,6 @@ export function kerningBucketFor(pair: string, buckets: number): number {
     return bucketFor(kerningPairFirstSide(pair), buckets);
 }
 
-export function catalogBucketFor(glyphId: string, buckets: number): number {
-    return bucketFor(glyphId, buckets);
-}
-
 /** The layout stored in a font-core document, or null for layout 1. */
 export function readRoomLayoutFromCoreDoc(coreDoc: Y.Doc): RoomLayout | null {
     return parseRoomLayout(coreDoc.getMap(LAYOUT_MAP_KEY).toJSON());

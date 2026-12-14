@@ -6250,6 +6250,176 @@ describe('GlyphCanvas property panel metrics edits', () => {
         }
     });
 
+    test('PM-54: AxesManager._setupAnimation and createAxesSection cancel stale variation animation loops', () => {
+        const { AxesManager } = require('../js/glyph-canvas/variations');
+        const axesManager = new AxesManager();
+        axesManager.variationSettings = { wght: 400 };
+        axesManager.animationFrames = 4;
+        axesManager.updateAxisSliders = jest.fn();
+
+        const queued = new Map();
+        let nextId = 1;
+        const origRaf = global.requestAnimationFrame;
+        const origCancelRaf = global.cancelAnimationFrame;
+        global.requestAnimationFrame = jest.fn((cb) => {
+            const id = nextId++;
+            queued.set(id, cb);
+            return id;
+        });
+        global.cancelAnimationFrame = jest.fn((id) => {
+            queued.delete(id);
+        });
+
+        try {
+            axesManager._setupAnimation({ wght: 700 });
+            expect(queued.size).toBe(1);
+            const firstCb = queued.get(1);
+
+            // Second animation cancels the first rAF and invalidates its generation
+            axesManager._setupAnimation({ wght: 900 });
+            expect(global.cancelAnimationFrame).toHaveBeenCalledWith(1);
+            expect(queued.size).toBe(1);
+            expect(axesManager.animationCurrentFrame).toBe(1);
+
+            // Even if the stale first callback runs, it must be ignored
+            firstCb();
+            expect(axesManager.animationCurrentFrame).toBe(1);
+
+            // Valid second callback advances once
+            const secondCb = queued.get(2);
+            queued.delete(2);
+            secondCb();
+            expect(axesManager.animationCurrentFrame).toBe(2);
+
+            // Rebuilding axes section invalidates and cancels the active loop
+            const thirdId = Array.from(queued.keys())[0];
+            const thirdCb = queued.get(thirdId);
+            axesManager.createAxesSection();
+            expect(global.cancelAnimationFrame).toHaveBeenCalledWith(thirdId);
+            thirdCb();
+            expect(axesManager.animationCurrentFrame).toBe(2);
+        } finally {
+            global.requestAnimationFrame = origRaf;
+            global.cancelAnimationFrame = origCancelRaf;
+        }
+    });
+
+    test('PM-55: GlyphOverviewView.refreshChangedGlyphTiles bails after invalidateSharedOutlines even when outlinePaintAllowed is false', async () => {
+        const { GlyphOverviewView } = require('../js/glyph-overview-view');
+        const view = Object.create(GlyphOverviewView.prototype);
+        view.container = document.createElement('div');
+        view.outlinePaintAllowed = false;
+        view.outlineRenderGeneration = 0;
+        view.tileCacheReleaseGeneration = 0;
+        view.tileRefreshGeneration = 0;
+        view.latestGlyphRefreshGeneration = new Map();
+        view.tiles = new Map();
+        view.pendingGlyphIds = new Set();
+        view.currentLocation = { wght: 400 };
+        view.markViewportFullRepaint = jest.fn();
+        view.overviewFontIdentityKey = jest.fn(() => 'font-1');
+        const tile = { glyphName: 'A', cachedData: null };
+        view.getTileByGlyphName = jest.fn((name) =>
+            name === 'A' ? tile : undefined
+        );
+        view.renderTile = jest.fn();
+        view.getTileDimensions = jest.fn(() => ({ width: 100, height: 100 }));
+
+        let resolveCache;
+        const origFontManager = window.fontManager;
+        const origFontCompilation = window.fontCompilation;
+        window.fontManager = {
+            awaitWorkerCacheUpdate: jest.fn(
+                () =>
+                    new Promise((resolve) => {
+                        resolveCache = resolve;
+                    })
+            )
+        };
+        window.fontCompilation = {
+            awaitWorkerDocumentReadyForCompile: jest
+                .fn()
+                .mockResolvedValue(undefined),
+            getGlyphOutlinesBatch: jest.fn().mockResolvedValue({
+                outlines: [{ name: 'A', paths: [] }]
+            })
+        };
+
+        try {
+            const refreshPromise = view.refreshChangedGlyphTiles(['A']);
+            expect(view.outlineRenderGeneration).toBe(0);
+
+            await view.renderGlyphOutlines(
+                {},
+                { invalidateSharedOutlines: true }
+            );
+            expect(view.outlineRenderGeneration).toBe(1);
+
+            resolveCache();
+            await refreshPromise;
+
+            expect(
+                window.fontCompilation.getGlyphOutlinesBatch
+            ).not.toHaveBeenCalled();
+            expect(view.renderTile).not.toHaveBeenCalled();
+        } finally {
+            window.fontManager = origFontManager;
+            window.fontCompilation = origFontCompilation;
+        }
+    });
+
+    test('PM-56: FeaturesManager.createFeaturesSection invalidates stale rAF and updateFeaturesUI syncs button enabled classes', async () => {
+        const { FeaturesManager } = require('../js/glyph-canvas/features');
+        const fm = new FeaturesManager();
+        const section1 = fm.createFeaturesSection();
+        fm.editingFontBytes = new Uint8Array([1, 2, 3]);
+        fm.getDiscretionaryFeatures = jest.fn().mockResolvedValue([
+            {
+                tag: 'liga',
+                description: 'Standard Ligatures',
+                tables: ['GSUB'],
+                defaultOn: false,
+                availableInEditingFont: true,
+                hasCustomName: false
+            }
+        ]);
+
+        const queued = [];
+        const origRaf = global.requestAnimationFrame;
+        global.requestAnimationFrame = jest.fn((cb) => {
+            queued.push(cb);
+            return queued.length;
+        });
+
+        try {
+            // Queue populate rAF on section1, then replace section before rAF fires
+            await fm.updateFeaturesUI();
+            expect(queued.length).toBe(1);
+            const staleRaf = queued.shift();
+
+            const section2 = fm.createFeaturesSection();
+            expect(fm.featureResetButton).toBeNull();
+            staleRaf();
+            expect(section1.children.length).toBe(0);
+            expect(section2.children.length).toBe(0);
+
+            // Queue populate rAF on section2, toggle feature before rAF runs
+            await fm.updateFeaturesUI();
+            expect(queued.length).toBe(1);
+            fm.applyEnabledFeatureTags(['liga']);
+            const freshRaf = queued.shift();
+            freshRaf();
+
+            const ligaBtn = section2.querySelector(
+                'button[data-feature-tag="liga"]'
+            );
+            expect(ligaBtn).not.toBeNull();
+            expect(ligaBtn.classList.contains('enabled')).toBe(true);
+        } finally {
+            global.requestAnimationFrame = origRaf;
+        }
+    });
+
     test('committed sidebearing undo defers properties UI until its final anchored render', async () => {
         const { setupFontLoadingListener } = require('../js/glyph-canvas');
         setupFontLoadingListener();

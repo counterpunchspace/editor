@@ -42,7 +42,6 @@ export const FONT_DEPS_DOCUMENT_ID = 'font-deps';
 export const GLYPH_REVISIONS_KEY = 'glyphRevisions';
 export const GLYPH_SYNC_MAP_KEY = 'sync';
 export const GLYPH_SYNC_REVISION_KEY = 'revision';
-export const GLYPH_SYNC_GENERATION_KEY = 'generation';
 export const CLOUD_SPARSE_RESIDENCY_CHANGED_EVENT =
     'cloudSparseResidencyChanged';
 
@@ -134,10 +133,6 @@ export function isGlyphRevisionPath(path: string | undefined | null): boolean {
         path === GLYPH_REVISIONS_KEY ||
         path.startsWith(`${GLYPH_REVISIONS_KEY}.`)
     );
-}
-
-export function shardRoomId(assetId: string, documentId: string): string {
-    return `${assetId}:${documentId}`;
 }
 
 export type SparseGlyphHydrationFetch = (

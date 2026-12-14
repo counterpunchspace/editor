@@ -197,10 +197,6 @@ const PERF_TRACE_CONTEXT_GLOBAL_KEY = '__cpPerfTraceContext';
 const PERF_TRACE_SUFFIX_GLOBAL_KEY = '__cpPerfTraceSuffix';
 const MAX_DUMP_DRAWING_TARGETS = 256;
 
-export function getWorkerPreviewOverlayState(): Readonly<WorkerPreviewOverlayState> {
-    return Object.freeze({ ...workerCacheState.previewOverlay });
-}
-
 function hasStagedPreviewLane(lane: 'drawing' | 'kerning'): boolean {
     const state = workerCacheState.previewOverlay;
     return (

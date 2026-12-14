@@ -254,6 +254,40 @@ import {
 
 const console = new Logger('PatchSyncEngine');
 
+function collectKerningPairsByBucket(
+    layout: RoomLayout,
+    stations: unknown,
+    includeEmptyRooms = false
+): Map<string, Map<string, unknown>> {
+    const byBucket = new Map<string, Map<string, unknown>>();
+    if (includeEmptyRooms) {
+        for (const documentId of kerningRoomIds(layout)) {
+            byBucket.set(documentId, new Map());
+        }
+    }
+    for (const station of Array.isArray(stations) ? stations : []) {
+        const record = (station ?? {}) as Record<string, unknown>;
+        const stationId = typeof record.id === 'string' ? record.id : '';
+        if (!stationId) continue;
+        for (const direction of ['l', 'r'] as const) {
+            const pairs = flattenKerningMap(
+                record[kerningFieldForDirection(direction)]
+            );
+            for (const [pair, value] of Object.entries(pairs)) {
+                const documentId = kerningRoomFor(layout, pair);
+                let bucket = byBucket.get(documentId);
+                if (!bucket) {
+                    if (includeEmptyRooms) continue;
+                    bucket = new Map();
+                    byBucket.set(documentId, bucket);
+                }
+                bucket.set(kerningKey(stationId, direction, pair), value);
+            }
+        }
+    }
+    return byBucket;
+}
+
 /**
  * One envelope for the packets of a held send. A burst writes the same value
  * many times; the room and its collaborators need the change once, from the
@@ -4061,30 +4095,10 @@ export class PatchSyncEngine {
                     }
                 }, FONT_EDIT_ORIGIN);
             }
-            const byKerningBucket = new Map<string, Array<[string, unknown]>>();
-            for (const station of Array.isArray(stations) ? stations : []) {
-                const record = (station ?? {}) as Record<string, unknown>;
-                const stationId =
-                    typeof record.id === 'string' ? record.id : '';
-                if (!stationId) continue;
-                for (const direction of ['l', 'r'] as const) {
-                    const pairs = flattenKerningMap(
-                        record[kerningFieldForDirection(direction)]
-                    );
-                    for (const [pair, value] of Object.entries(pairs)) {
-                        const documentId = kerningRoomFor(layout, pair);
-                        if (!byKerningBucket.has(documentId)) {
-                            byKerningBucket.set(documentId, []);
-                        }
-                        byKerningBucket
-                            .get(documentId)!
-                            .push([
-                                kerningKey(stationId, direction, pair),
-                                value
-                            ]);
-                    }
-                }
-            }
+            const byKerningBucket = collectKerningPairsByBucket(
+                layout,
+                stations
+            );
             for (const [documentId, entries] of byKerningBucket) {
                 const doc = this._ensureLayoutDoc(documentId);
                 doc.transact(() => {
@@ -4258,36 +4272,11 @@ export class PatchSyncEngine {
                 }
 
                 // Carry over any kerning edits that happened in Layout 1 during Pass 1.
-                const desiredKerningByDoc = new Map<
-                    string,
-                    Map<string, unknown>
-                >();
-                for (const documentId of kerningRoomIds(layout)) {
-                    desiredKerningByDoc.set(documentId, new Map());
-                }
-                for (const station of Array.isArray(preApplyStations)
-                    ? preApplyStations
-                    : []) {
-                    const record = (station ?? {}) as Record<string, unknown>;
-                    const stationId =
-                        typeof record.id === 'string' ? record.id : '';
-                    if (!stationId) continue;
-                    for (const direction of ['l', 'r'] as const) {
-                        const pairs = flattenKerningMap(
-                            record[kerningFieldForDirection(direction)]
-                        );
-                        for (const [pair, value] of Object.entries(pairs)) {
-                            const documentId = kerningRoomFor(layout, pair);
-                            const bucket = desiredKerningByDoc.get(documentId);
-                            if (bucket) {
-                                bucket.set(
-                                    kerningKey(stationId, direction, pair),
-                                    value
-                                );
-                            }
-                        }
-                    }
-                }
+                const desiredKerningByDoc = collectKerningPairsByBucket(
+                    layout,
+                    preApplyStations,
+                    true
+                );
                 for (const [documentId, desired] of desiredKerningByDoc) {
                     const doc = this._ensureLayoutDoc(documentId);
                     const map = doc.getMap(KERNING_ROOT_KEY);
@@ -12629,6 +12618,29 @@ export class PatchSyncEngine {
         metadata: DrawingSyncMetadata,
         predecodedYDrawingJson?: unknown
     ): TransactionBufferedOperation[] {
+        const buildDrawingSnapshotOp = (
+            entryOldValue: unknown,
+            entryNewValue: unknown,
+            applyNewValue: Record<string, unknown>,
+            applyOldValue?: Record<string, unknown>
+        ): TransactionBufferedOperation => ({
+            op: 'set' as ChangeOp,
+            path: ['glyphs', glyphName, 'layers', drawingId],
+            oldValue: entryOldValue,
+            newValue: entryNewValue,
+            editSource: metadata.editSource,
+            compileChangeSource: metadata.compileChangeSource,
+            compileEditType: metadata.compileEditType,
+            visualAnchorSide: metadata.visualAnchorSide,
+            workerReplayTargets: metadata.workerReplayTargets,
+            originatingGlyphName: glyphName,
+            originatingLayerId: drawingId,
+            applyPath: ['glyphs', glyphName, 'layers', drawingId],
+            ...(applyOldValue !== undefined ? { applyOldValue } : {}),
+            applyNewValue,
+            applyMode: 'drawing-snapshot' as BatchApplyMode
+        });
+
         const yDrawingJson =
             predecodedYDrawingJson !== undefined
                 ? predecodedYDrawingJson
@@ -12638,22 +12650,11 @@ export class PatchSyncEngine {
                   })();
         if (!yDrawingJson) {
             return [
-                {
-                    op: 'set' as ChangeOp,
-                    path: ['glyphs', glyphName, 'layers', drawingId],
-                    oldValue: null,
-                    newValue: cloneHistoryValue(storageDrawingJson),
-                    editSource: metadata.editSource,
-                    compileChangeSource: metadata.compileChangeSource,
-                    compileEditType: metadata.compileEditType,
-                    visualAnchorSide: metadata.visualAnchorSide,
-                    workerReplayTargets: metadata.workerReplayTargets,
-                    originatingGlyphName: glyphName,
-                    originatingLayerId: drawingId,
-                    applyPath: ['glyphs', glyphName, 'layers', drawingId],
-                    applyNewValue: storageDrawingJson,
-                    applyMode: 'drawing-snapshot' as BatchApplyMode
-                }
+                buildDrawingSnapshotOp(
+                    null,
+                    cloneHistoryValue(storageDrawingJson),
+                    storageDrawingJson
+                )
             ];
         }
 
@@ -12693,23 +12694,12 @@ export class PatchSyncEngine {
         }
 
         return [
-            {
-                op: 'set' as ChangeOp,
-                path: ['glyphs', glyphName, 'layers', drawingId],
-                oldValue: oldValue ?? glyphName,
-                newValue: newValue ?? label,
-                editSource: metadata.editSource,
-                compileChangeSource: metadata.compileChangeSource,
-                compileEditType: metadata.compileEditType,
-                visualAnchorSide: metadata.visualAnchorSide,
-                workerReplayTargets: metadata.workerReplayTargets,
-                originatingGlyphName: glyphName,
-                originatingLayerId: drawingId,
-                applyPath: ['glyphs', glyphName, 'layers', drawingId],
-                applyOldValue: sparseDrawingDelta.oldValues,
-                applyNewValue: sparseDrawingDelta.delta,
-                applyMode: 'drawing-snapshot' as BatchApplyMode
-            }
+            buildDrawingSnapshotOp(
+                oldValue ?? glyphName,
+                newValue ?? label,
+                sparseDrawingDelta.delta,
+                sparseDrawingDelta.oldValues
+            )
         ];
     }
 
@@ -16407,6 +16397,106 @@ export class PatchSyncEngine {
         this._stateLoadedDocumentIds.add(documentId);
     }
 
+    private _createOperationChangeLogEntry(
+        operation: TransactionBufferedOperation,
+        ctx: {
+            timestamp: number;
+            historyItemId: string;
+            label: string | null;
+            transactionId: number | null;
+            historyTarget?: TransactionHistoryTarget | null;
+            undoScope?: UndoScope;
+            undoSurfaceAffinity: UndoSurfaceAffinity | null;
+            originatingDrawing: {
+                glyphName: string | null;
+                layerId: string | null;
+            };
+            promptGroupId?: string | null;
+            historySummary?: string | null;
+            transactionDurationMs?: number | null;
+            includeEditSource?: boolean;
+            fallbackCompileChangeSource?: string | null;
+            fallbackCompileEditType?: string | null;
+            replaySetOnly?: boolean;
+        }
+    ): ChangeLogEntry {
+        const operationHistoryTarget =
+            ctx.historyTarget ?? this._deriveHistoryTarget(operation.path);
+        const workerReplayTargets = this._deriveWorkerReplayTargets(operation);
+        const replayOldValue = ctx.replaySetOnly
+            ? operation.op !== 'set'
+                ? undefined
+                : cloneHistoryValue(
+                      operation.applyOldValue === undefined
+                          ? operation.oldValue
+                          : operation.applyOldValue
+                  )
+            : operation.applyOldValue === undefined
+              ? operation.oldValue
+              : cloneHistoryValue(operation.applyOldValue);
+        const replayNewValue = ctx.replaySetOnly
+            ? operation.op !== 'set'
+                ? undefined
+                : cloneHistoryValue(
+                      operation.applyNewValue === undefined
+                          ? operation.newValue
+                          : operation.applyNewValue
+                  )
+            : operation.applyNewValue === undefined
+              ? operation.newValue
+              : cloneHistoryValue(operation.applyNewValue);
+        return createLogEntry({
+            timestamp: ctx.timestamp,
+            windowId: this.windowId,
+            windowRoleLabel: this._getWindowRoleLabel(),
+            historyItemId: ctx.historyItemId,
+            ...(ctx.promptGroupId !== undefined
+                ? { promptGroupId: ctx.promptGroupId }
+                : {}),
+            ...(ctx.historySummary !== undefined
+                ? { historySummary: ctx.historySummary }
+                : {}),
+            historyAction: 'change',
+            transactionLabel: ctx.label,
+            transactionId: ctx.transactionId,
+            ...(ctx.transactionDurationMs !== undefined
+                ? { transactionDurationMs: ctx.transactionDurationMs }
+                : {}),
+            op: operation.op,
+            undoScope:
+                ctx.undoScope ??
+                this._deriveUndoScope(
+                    deriveGlyphName(operation.path),
+                    deriveDrawingId(operation.path)
+                ),
+            undoSurfaceAffinity: ctx.undoSurfaceAffinity,
+            path: joinPathWithGlyphSeparator(operation.path),
+            oldValue: operation.oldValue,
+            newValue: operation.newValue,
+            ...(ctx.includeEditSource
+                ? { editSource: operation.editSource ?? null }
+                : {}),
+            compileChangeSource:
+                operation.compileChangeSource ??
+                ctx.fallbackCompileChangeSource ??
+                null,
+            compileEditType:
+                operation.compileEditType !== undefined
+                    ? operation.compileEditType
+                    : (ctx.fallbackCompileEditType ?? null),
+            replayOldValue,
+            replayNewValue,
+            visualAnchorSide: operation.visualAnchorSide ?? null,
+            workerReplayTargets,
+            glyphRenames: operation.glyphRenames,
+            historyTargetType: operationHistoryTarget?.type ?? null,
+            historyTargetKey: operationHistoryTarget?.key ?? null,
+            historyTargetLabel: operationHistoryTarget?.label ?? null,
+            originatingGlyphName: ctx.originatingDrawing.glyphName,
+            originatingLayerId: ctx.originatingDrawing.layerId
+        });
+    }
+
     applyLocalGeneratedYjsUpdate(
         update: YjsUpdate,
         operations: TransactionBufferedOperation[],
@@ -16468,53 +16558,18 @@ export class PatchSyncEngine {
         const originatingDrawing =
             this._resolveCommitOriginatingDrawing(normalizedOperations);
         const changeLogEntries: ChangeLogEntry[] = normalizedOperations.map(
-            (operation) => {
-                const operationHistoryTarget =
-                    historyTarget ?? this._deriveHistoryTarget(operation.path);
-                const workerReplayTargets =
-                    this._deriveWorkerReplayTargets(operation);
-                return createLogEntry({
+            (operation) =>
+                this._createOperationChangeLogEntry(operation, {
                     timestamp,
-                    windowId: this.windowId,
-                    windowRoleLabel: this._getWindowRoleLabel(),
                     historyItemId: nextHistoryItemId,
-                    historyAction: 'change',
-                    transactionLabel: label,
+                    label,
                     transactionId: null,
-                    op: operation.op,
+                    historyTarget,
                     undoScope: scopeInfo.scope,
                     undoSurfaceAffinity,
-                    path: joinPathWithGlyphSeparator(operation.path),
-                    oldValue: operation.oldValue,
-                    newValue: operation.newValue,
-                    compileChangeSource: operation.compileChangeSource ?? null,
-                    compileEditType: operation.compileEditType ?? null,
-                    replayOldValue:
-                        operation.op !== 'set'
-                            ? undefined
-                            : cloneHistoryValue(
-                                  operation.applyOldValue === undefined
-                                      ? operation.oldValue
-                                      : operation.applyOldValue
-                              ),
-                    replayNewValue:
-                        operation.op !== 'set'
-                            ? undefined
-                            : cloneHistoryValue(
-                                  operation.applyNewValue === undefined
-                                      ? operation.newValue
-                                      : operation.applyNewValue
-                              ),
-                    visualAnchorSide: operation.visualAnchorSide ?? null,
-                    workerReplayTargets,
-                    glyphRenames: operation.glyphRenames,
-                    historyTargetType: operationHistoryTarget?.type ?? null,
-                    historyTargetKey: operationHistoryTarget?.key ?? null,
-                    historyTargetLabel: operationHistoryTarget?.label ?? null,
-                    originatingGlyphName: originatingDrawing.glyphName,
-                    originatingLayerId: originatingDrawing.layerId
-                });
-            }
+                    originatingDrawing,
+                    replaySetOnly: true
+                })
         );
 
         const uniqueDocumentIds = [
@@ -18289,61 +18344,25 @@ export class PatchSyncEngine {
         });
         const originatingDrawing =
             this._resolveCommitOriginatingDrawing(effectiveOperations);
-        const changeLogEntries: ChangeLogEntry[] = [];
-
-        for (const operation of effectiveOperations) {
-            const operationHistoryTarget =
-                historyTarget ?? this._deriveHistoryTarget(operation.path);
-            const workerReplayTargets =
-                this._deriveWorkerReplayTargets(operation);
-            const entry = createLogEntry({
-                timestamp,
-                windowId: this.windowId,
-                windowRoleLabel: this._getWindowRoleLabel(),
-                historyItemId: nextHistoryItemId,
-                promptGroupId,
-                historySummary,
-                historyAction: 'change',
-                transactionLabel: label,
-                transactionId,
-                transactionDurationMs,
-                op: operation.op,
-                undoScope: this._deriveUndoScope(
-                    deriveGlyphName(operation.path),
-                    deriveDrawingId(operation.path)
-                ),
-                undoSurfaceAffinity,
-                path: joinPathWithGlyphSeparator(operation.path),
-                oldValue: operation.oldValue,
-                newValue: operation.newValue,
-                editSource: operation.editSource ?? null,
-                compileChangeSource:
-                    operation.compileChangeSource ??
-                    activeTx?.compileChangeSource ??
-                    null,
-                compileEditType:
-                    operation.compileEditType !== undefined
-                        ? operation.compileEditType
-                        : (activeTx?.compileEditType ?? null),
-                replayOldValue:
-                    operation.applyOldValue === undefined
-                        ? operation.oldValue
-                        : cloneHistoryValue(operation.applyOldValue),
-                replayNewValue:
-                    operation.applyNewValue === undefined
-                        ? operation.newValue
-                        : cloneHistoryValue(operation.applyNewValue),
-                visualAnchorSide: operation.visualAnchorSide ?? null,
-                workerReplayTargets,
-                glyphRenames: operation.glyphRenames,
-                historyTargetType: operationHistoryTarget?.type ?? null,
-                historyTargetKey: operationHistoryTarget?.key ?? null,
-                historyTargetLabel: operationHistoryTarget?.label ?? null,
-                originatingGlyphName: originatingDrawing.glyphName,
-                originatingLayerId: originatingDrawing.layerId
-            });
-            changeLogEntries.push(entry);
-        }
+        const changeLogEntries: ChangeLogEntry[] = effectiveOperations.map(
+            (operation) =>
+                this._createOperationChangeLogEntry(operation, {
+                    timestamp,
+                    historyItemId: nextHistoryItemId,
+                    label,
+                    transactionId,
+                    historyTarget,
+                    undoSurfaceAffinity,
+                    originatingDrawing,
+                    promptGroupId,
+                    historySummary,
+                    transactionDurationMs,
+                    includeEditSource: true,
+                    fallbackCompileChangeSource:
+                        activeTx?.compileChangeSource ?? null,
+                    fallbackCompileEditType: activeTx?.compileEditType ?? null
+                })
+        );
 
         const glyphNameRemaps = routedOperations.flatMap((operation) => {
             const applyPath = this._toYDocPath(

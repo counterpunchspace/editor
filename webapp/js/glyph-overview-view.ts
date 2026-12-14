@@ -2957,6 +2957,7 @@ export class GlyphOverviewView {
         }
 
         if (options?.invalidateSharedOutlines) {
+            this.outlineRenderGeneration += 1;
             clearSharedGlyphOutlines();
         }
 
@@ -3165,6 +3166,7 @@ export class GlyphOverviewView {
         }
 
         const startReleaseGeneration = this.tileCacheReleaseGeneration;
+        const startOutlineRenderGeneration = this.outlineRenderGeneration;
         const startFontKey = this.overviewFontIdentityKey();
         const refreshGeneration = ++this.tileRefreshGeneration;
 
@@ -3192,7 +3194,8 @@ export class GlyphOverviewView {
             await fontComp.awaitWorkerDocumentReadyForCompile?.();
             if (
                 this.overviewFontIdentityKey() !== startFontKey ||
-                this.tileCacheReleaseGeneration !== startReleaseGeneration
+                this.tileCacheReleaseGeneration !== startReleaseGeneration ||
+                this.outlineRenderGeneration !== startOutlineRenderGeneration
             ) {
                 return;
             }
@@ -3208,7 +3211,8 @@ export class GlyphOverviewView {
             );
             if (
                 this.overviewFontIdentityKey() !== startFontKey ||
-                this.tileCacheReleaseGeneration !== startReleaseGeneration
+                this.tileCacheReleaseGeneration !== startReleaseGeneration ||
+                this.outlineRenderGeneration !== startOutlineRenderGeneration
             ) {
                 return;
             }

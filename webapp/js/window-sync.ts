@@ -620,11 +620,6 @@ export class WindowSync {
     private _documentLoadedUnsubscribe: () => void = () => {};
     private _readOnlyChangedUnsubscribe: () => void = () => {};
 
-    static enableTimingLogging(): void {
-        WindowSync._timingLoggingEnabled = true;
-        console.log('Timing logging enabled');
-    }
-
     static disableTimingLogging(): void {
         WindowSync._timingLoggingEnabled = false;
         console.log('Timing logging disabled');
