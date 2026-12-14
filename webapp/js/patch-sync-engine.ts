@@ -15563,25 +15563,55 @@ export class PatchSyncEngine {
                     )
             )
         ];
+        const fm =
+            typeof window !== 'undefined'
+                ? (window as Unsafe).fontManager
+                : undefined;
         const fc =
             typeof window !== 'undefined'
                 ? (window as Unsafe).fontCompilation
                 : undefined;
-        if (
-            changedGlyphs.length > 0 &&
-            fc?.isSharedMemoryUnifiedMode?.() === true
-        ) {
-            void fc
-                .syncSharedFont({
-                    changedGlyphs,
-                    metaChanged: false
-                })
-                .catch((err: unknown) => {
-                    console.warn(
-                        '[PatchSyncEngine] syncSharedFont after revertLivePreviewDrawings failed:',
-                        err
-                    );
-                });
+        if (changedGlyphs.length > 0) {
+            if (typeof fm?.syncSharedFontCacheForGlyphs === 'function') {
+                void fm
+                    .syncSharedFontCacheForGlyphs(changedGlyphs, {
+                        metaChanged: false,
+                        dispatchGlyphChanged: true
+                    })
+                    .catch((err: unknown) => {
+                        console.warn(
+                            '[PatchSyncEngine] syncSharedFontCacheForGlyphs after revertLivePreviewDrawings failed:',
+                            err
+                        );
+                    });
+            } else if (fc?.isSharedMemoryUnifiedMode?.() === true) {
+                void fc
+                    .syncSharedFont({
+                        changedGlyphs,
+                        metaChanged: false
+                    })
+                    .then(() => {
+                        if (typeof window !== 'undefined') {
+                            window.dispatchEvent(
+                                new CustomEvent('glyphChanged', {
+                                    detail:
+                                        changedGlyphs.length === 1
+                                            ? { glyphName: changedGlyphs[0] }
+                                            : {
+                                                  glyphName: changedGlyphs[0],
+                                                  glyphNames: changedGlyphs
+                                              }
+                                })
+                            );
+                        }
+                    })
+                    .catch((err: unknown) => {
+                        console.warn(
+                            '[PatchSyncEngine] syncSharedFont after revertLivePreviewDrawings failed:',
+                            err
+                        );
+                    });
+            }
         }
     }
     private _syncPatchedDrawingsIntoObjectModel(

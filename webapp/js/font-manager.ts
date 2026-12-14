@@ -7177,6 +7177,46 @@ class FontManager {
             if (this.workerCacheUpdatePromise === current) return;
         }
     }
+    /**
+     * CW-11: Synchronize SHARED_ACTIVE_FONT + worker derived caches for a set
+     * of glyphs while tracking the in-flight promise on
+     * `workerCacheUpdatePromise` (so `awaitWorkerCacheUpdate()` waits for
+     * `OVERVIEW_BINARY_CACHE` invalidation) and optionally dispatching
+     * `glyphChanged` once the sync completes.
+     */
+    syncSharedFontCacheForGlyphs(
+        changedGlyphs: string[],
+        options?: {
+            metaChanged?: boolean;
+            dispatchGlyphChanged?: boolean;
+        }
+    ): Promise<void> {
+        const uniqueGlyphNames = this.normalizeGlyphNames(changedGlyphs);
+        if (uniqueGlyphNames.length === 0) return Promise.resolve();
+        const isSupersededSession = this.createSessionFence();
+        const metaChanged = options?.metaChanged === true;
+        const dispatchGlyphChanged = options?.dispatchGlyphChanged === true;
+        const fc =
+            (typeof window !== 'undefined'
+                ? (window as any).fontCompilation
+                : undefined) ?? fontCompilation;
+        const work = (async () => {
+            if (fc?.isSharedMemoryUnifiedMode?.() === true) {
+                await fc.syncSharedFont({
+                    changedGlyphs: uniqueGlyphNames,
+                    metaChanged
+                });
+            }
+            if (
+                dispatchGlyphChanged &&
+                !isSupersededSession() &&
+                typeof window !== 'undefined'
+            ) {
+                this.dispatchGlyphChangedEvent(uniqueGlyphNames);
+            }
+        })();
+        return this.trackWorkerCacheUpdate(work);
+    }
     private normalizeGlyphNames(glyphNames?: Iterable<unknown>): string[] {
         return Array.from(
             new Set(
