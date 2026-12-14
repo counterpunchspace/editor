@@ -6,7 +6,7 @@ import APP_SETTINGS, {
     outlineChromeStateScale
 } from '../settings';
 import { Drawing, DecomposedAffineTransform } from '../babelfont-model';
-import { pathHasSubtractionFlag } from '../path-boolean-flag';
+import { pathHasSubtractionFlag } from '../punch-fill-contours';
 import {
     collectPunchFillContours,
     fillPunchFillContoursOnContext,
@@ -78,7 +78,7 @@ import {
     type MetricLineEntry,
     type MetricLineFamily
 } from './vertical-metrics';
-import { isShowAllMetricsEnabled } from '../show-all-metrics-pref';
+import { isShowAllMetricsEnabled } from '../window-ui-state';
 import type { Babelfont } from '../babelfont';
 
 const DUPLICATE_NODE_WARNING_COLOR = '#ff3b30';

@@ -10,10 +10,17 @@ import {
     NativeAdapter,
     SETTINGS_FOLDER_HANDLE_KEY
 } from './file-system-adapter';
-import {
-    ensureSettingsFolderSubdirectories,
-    SETTINGS_FOLDER_PATHS
-} from './settings-folder-paths';
+const SETTINGS_FOLDER_PATHS = {
+    filters: '/Filters',
+    plugins: '/Plugins',
+    scripts: '/Scripts'
+} as const;
+export async function ensureSettingsFolderSubdirectories(adapter: {
+    createFolder: (path: string) => Promise<void>;
+}): Promise<void> {
+    for (const p of Object.values(SETTINGS_FOLDER_PATHS))
+        await adapter.createFolder(p);
+}
 import { Logger } from './logger';
 
 const console = new Logger('SettingsFolder');

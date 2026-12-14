@@ -69,7 +69,7 @@ import {
     GLYPHS_ATTR_KEY,
     glyphsAttrFromFormatSpecific,
     pathHasSubtractionFlag
-} from './path-boolean-flag';
+} from './punch-fill-contours';
 import { runBridgeTransaction } from './bridge-transaction';
 
 export {
@@ -78,7 +78,14 @@ export {
     GLYPHS_ATTR_KEY,
     pathHasSubtractionFlag
 };
-import { assertModelMutationAllowed } from './model-mutation-policy';
+import { getActiveAssistantPythonExecution } from './assistant-execution-context';
+function assertModelMutationAllowed(): void {
+    if (getActiveAssistantPythonExecution()?.allowFontEdits === false) {
+        throw new Error(
+            'Assistant font editing is disabled for this prompt. You may inspect font data, but you cannot modify the font.'
+        );
+    }
+}
 import type {
     FilesystemPlugin,
     StationTopologyGate
@@ -16182,15 +16189,18 @@ export class Font extends ModelBase {
             return dependentGlyphNames;
         }
 
-        if (this._docHandle > 0) {
-            const deps = JSON.parse(
-                getRustDocBackend().doc_collect_component_dependents(
-                    this._docHandle,
-                    JSON.stringify(sourceGlyphNames)
-                )
-            ) as string[];
-            for (const dep of deps) dependentGlyphNames.add(dep);
-            return dependentGlyphNames;
+        const queue = [...sourceGlyphNames],
+            visited = new Set<string>(sourceGlyphNames);
+        while (queue.length > 0) {
+            for (const dep of this.findDirectGlyphsUsingComponent(
+                queue.shift()!
+            )) {
+                if (!visited.has(dep)) {
+                    visited.add(dep);
+                    dependentGlyphNames.add(dep);
+                    queue.push(dep);
+                }
+            }
         }
         return dependentGlyphNames;
     }

@@ -5,10 +5,30 @@ import {
     isPluginSetting,
     type PluginSetting
 } from './plugin-settings-controls';
-import {
-    pluginSettingActionStatus,
-    runPluginSettingAction
-} from './plugin-settings-actions';
+export interface PluginSettingActionContext {
+    pluginId: string;
+    settingId: string;
+    value: unknown;
+}
+const _hostActions = new Map<
+    string,
+    {
+        run(c: PluginSettingActionContext): void;
+        status?(c: PluginSettingActionContext): string;
+    }
+>();
+export function runPluginSettingAction(
+    actionId: string,
+    context: PluginSettingActionContext
+): void {
+    _hostActions.get(actionId)?.run(context);
+}
+export function pluginSettingActionStatus(
+    actionId: string,
+    context: PluginSettingActionContext
+): string {
+    return _hostActions.get(actionId)?.status?.(context) || '';
+}
 import { resolvePluginSettingTarget } from './plugin-settings-targets';
 
 const console = new Logger('PluginSettings');

@@ -5,7 +5,23 @@
  * from the recipe.
  */
 
-import { parseConnName, connectionTarget } from './conn-names';
+const CONN_NAME = /^(?<source>.+)\.conn-(?<id>[A-Za-z0-9]+)-(?<step>[0-9]+)$/;
+export interface ConnName {
+    source: string;
+    id: string;
+    step: number;
+}
+export function parseConnName(name: string): ConnName | null {
+    const m = CONN_NAME.exec(name)?.groups;
+    return m?.source && m.id && m.step
+        ? { source: m.source, id: m.id, step: Number(m.step) }
+        : null;
+}
+export const connectionTarget = (
+    source: string,
+    id: string,
+    step: number
+): string => `${source}.conn-${id}-${step}`;
 
 export type CompositionOutput = 'materialized' | 'ccmp' | 'none';
 

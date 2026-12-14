@@ -12,7 +12,7 @@ import { fontInterpolation } from '../font-interpolation';
 import { GlyphCanvas } from '../glyph-canvas';
 import fontManager from '../font-manager';
 import type { Babelfont } from '../babelfont';
-import { Transform } from '../basictypes';
+import { Transform } from './viewport';
 import { Logger } from '../logger';
 import { isViewFocused } from '../undo-redo-context';
 import { parseGlyphStackSegment } from '../rename-glyphs-ui-context';
@@ -87,7 +87,7 @@ import {
     glyphsScriptForGlyph,
     resolveVerticalMetricsForScript
 } from './vertical-metrics';
-import { isShowAllMetricsEnabled } from '../show-all-metrics-pref';
+import { isShowAllMetricsEnabled } from '../window-ui-state';
 import {
     isGuidelinesVisible,
     setGuidelinesVisible as persistGuidelinesVisible
@@ -142,7 +142,7 @@ import {
     type SidebearingSide
 } from '../sidebearing-utils';
 import { LiveDragEditFunnel } from '../live-drag-edit-funnel';
-import { KeyboardPreviewEditFunnel } from '../keyboard-preview-edit-funnel';
+import { LiveDragEditFunnel as KeyboardPreviewEditFunnel } from '../live-drag-edit-funnel';
 import {
     computeDrawingRecompositionClosure,
     deriveEditKindsFromDrag,

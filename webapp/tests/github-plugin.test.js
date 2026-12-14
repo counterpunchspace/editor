@@ -5,7 +5,9 @@
 const {
     GitHubAdapter
 } = require('../js/filesystem-plugins/plugins/github-adapter');
-const { commitMessage } = require('../js/github/github-commit-message');
+const {
+    commitMessage
+} = require('../js/filesystem-plugins/plugins/github-plugin');
 const {
     fontSourcesIn,
     foldersIn,

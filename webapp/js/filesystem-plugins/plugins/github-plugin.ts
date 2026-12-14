@@ -7,7 +7,17 @@ import {
     GitHubApiError,
     type GitHubPullRequestSummary
 } from '../../github/github-client';
-import { commitMessage } from '../../github/github-commit-message';
+export function commitMessage(summary: SaveSummary): string {
+    const font = summary.fontName || 'the font';
+    if (summary.glyphs === null) return `Update ${font}`;
+    const parts: string[] = [];
+    if (summary.glyphs.length > 5)
+        parts.push(`${summary.glyphs.length} glyphs`);
+    else if (summary.glyphs.length > 0) parts.push(...summary.glyphs);
+    if (summary.fontLevel) parts.push('font data');
+    if (!parts.length) return `Update ${font}`;
+    return `Edit ${parts.length <= 1 ? parts.join('') : `${parts.slice(0, -1).join(', ')} and ${parts[parts.length - 1]}`} in ${font}`;
+}
 import { foldersIn } from '../../github/github-fonts';
 import {
     promptGitHubSavePlan,

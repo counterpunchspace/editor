@@ -1,6 +1,6 @@
 const {
-    KeyboardPreviewEditFunnel
-} = require('../../js/keyboard-preview-edit-funnel');
+    LiveDragEditFunnel: KeyboardPreviewEditFunnel
+} = require('../../js/live-drag-edit-funnel');
 
 function deferred() {
     let resolve;

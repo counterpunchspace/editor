@@ -9,3 +9,10 @@ export function escapeHtml(value: unknown): string {
         .replace(/"/g, '&quot;')
         .replace(/'/g, '&#39;');
 }
+
+export function syncTruncatedTitle(element: HTMLElement): void {
+    const text = element.textContent || '';
+    if (text && element.scrollWidth > element.clientWidth + 1)
+        element.title = text;
+    else element.removeAttribute('title');
+}

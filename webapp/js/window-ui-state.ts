@@ -942,3 +942,36 @@ declare global {
 
 window.windowUi = windowUiApi;
 ensureWindowUiLoaded();
+
+export function setPreviewArea(area: PreviewArea): void {
+    const next = parsePreviewArea(area);
+    setPreviewAreaPreference(next);
+    window.dispatchEvent(
+        new CustomEvent('editorPreviewAreaChanged', { detail: { area: next } })
+    );
+}
+export function setShowAllMetricsPref(enabled: boolean): void {
+    setShowAllMetricsEnabled(enabled);
+    window.dispatchEvent(
+        new CustomEvent('showAllMetricsChanged', { detail: { enabled } })
+    );
+}
+export function toggleShowAllMetricsEnabled(): boolean {
+    const next = !isShowAllMetricsEnabled();
+    setShowAllMetricsPref(next);
+    return next;
+}
+export { isOverviewFollowEnabled as isOverviewFollowStackScrollEnabled };
+export function setOverviewFollowStackScrollEnabled(enabled: boolean): void {
+    setOverviewFollowEnabled(enabled);
+    window.dispatchEvent(
+        new CustomEvent('overviewFollowStackScrollChanged', {
+            detail: { enabled }
+        })
+    );
+}
+export function toggleOverviewFollowStackScrollEnabled(): boolean {
+    const next = !isOverviewFollowEnabled();
+    setOverviewFollowStackScrollEnabled(next);
+    return next;
+}

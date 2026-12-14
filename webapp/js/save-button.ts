@@ -3,7 +3,7 @@
  * Handles the save button state and save functionality
  */
 
-import { isPartiallyLoadedFont } from './partial-font';
+import { isPartiallyLoadedFont } from './font-files';
 import {
     beginLoadingCursor,
     endLoadingCursor,

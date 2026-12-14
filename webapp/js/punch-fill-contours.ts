@@ -1,4 +1,22 @@
-import { pathHasSubtractionFlag } from './path-boolean-flag';
+export const FIP001_BOOLEAN_KEY = 'fip001-boolean';
+export const FIP001_BOOLEAN_SUBTRACTION = 'subtraction';
+export const GLYPHS_ATTR_KEY = 'com.schriftgestalt.Glyphs.attr';
+type FormatSpecific = Record<string, unknown> | null | undefined;
+export function glyphsAttrFromFormatSpecific(
+    fs: FormatSpecific
+): Record<string, unknown> | null {
+    const attr = fs?.[GLYPHS_ATTR_KEY];
+    return attr && typeof attr === 'object' && !Array.isArray(attr)
+        ? (attr as Record<string, unknown>)
+        : null;
+}
+export function pathHasSubtractionFlag(fs: FormatSpecific): boolean {
+    return (
+        fs?.[FIP001_BOOLEAN_KEY] === FIP001_BOOLEAN_SUBTRACTION ||
+        glyphsAttrFromFormatSpecific(fs)?.[FIP001_BOOLEAN_KEY] ===
+            FIP001_BOOLEAN_SUBTRACTION
+    );
+}
 import {
     multiplyAffineTransforms,
     normalizeAffineTransform,

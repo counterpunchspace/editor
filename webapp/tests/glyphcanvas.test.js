@@ -634,7 +634,7 @@ describe('GlyphCanvas initialization', () => {
     });
 
     test('getPreviewViewportGuide uses the editor view for Small and the drawing slot otherwise', () => {
-        const { setPreviewArea } = require('../js/editor-preview-area-pref');
+        const { setPreviewArea } = require('../js/window-ui-state');
         canvas = new GlyphCanvas('test-container');
         canvas.canvas.getBoundingClientRect = () => ({
             width: 1200,
@@ -721,7 +721,7 @@ describe('GlyphCanvas initialization', () => {
     });
 
     test('Small Space preview does not hide chrome', () => {
-        const { setPreviewArea } = require('../js/editor-preview-area-pref');
+        const { setPreviewArea } = require('../js/window-ui-state');
         setPreviewArea('small');
         canvas = new GlyphCanvas('test-container');
         canvas.setPreviewMode(true);
@@ -733,7 +733,7 @@ describe('GlyphCanvas initialization', () => {
     });
 
     test('Medium Space preview hides editor chrome', () => {
-        const { setPreviewArea } = require('../js/editor-preview-area-pref');
+        const { setPreviewArea } = require('../js/window-ui-state');
         setPreviewArea('medium');
         canvas = new GlyphCanvas('test-container');
         canvas.setPreviewMode(true);
@@ -747,7 +747,7 @@ describe('GlyphCanvas initialization', () => {
     });
 
     test('Medium Space preview is click-through immediately', () => {
-        const { setPreviewArea } = require('../js/editor-preview-area-pref');
+        const { setPreviewArea } = require('../js/window-ui-state');
         setPreviewArea('medium');
         canvas = new GlyphCanvas('test-container');
         canvas.setPreviewMode(true);

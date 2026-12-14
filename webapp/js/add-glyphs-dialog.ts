@@ -6,7 +6,7 @@ import {
     glyphDataIndex,
     type GlyphDataSearchResult
 } from './glyph-data';
-import { syncTruncatedTitle } from './ui/truncated-title';
+import { syncTruncatedTitle } from './ui/escape-html';
 import {
     characterSetPluginManager,
     type CharacterSetCoverageLevel,

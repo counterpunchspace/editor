@@ -54,7 +54,7 @@ import { getGlyphFilterIds, setGlyphFilterIds } from './window-ui-state';
 import { filterChatRegistry } from './glyph-filter-chat';
 import { showProceedDialog } from './ui/confirm-dialog';
 import { glyphDataIndex } from './glyph-data';
-import { syncTruncatedTitle } from './ui/truncated-title';
+import { syncTruncatedTitle } from './ui/escape-html';
 import {
     combineGlyphFilterResults,
     nextGlyphFilterSelection,

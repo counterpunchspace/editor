@@ -27,7 +27,7 @@ import {
     getPythonDocumentKindInfo,
     type ScriptDocumentKind
 } from './python-document-kind';
-import { SETTINGS_FOLDER_PATHS } from './settings-folder-paths';
+import { SETTINGS_FOLDER_PATHS } from './settings-folder';
 import { settingsFolder, SETTINGS_FOLDER_SOURCE_ID } from './settings-folder';
 import {
     getFolderSetupCalloutHtml,

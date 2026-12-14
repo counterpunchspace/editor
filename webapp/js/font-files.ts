@@ -2,10 +2,14 @@
 // Save As, the startup font named in the URL, and outside changes to a font
 // opened from this computer. The launcher picks what to open.
 
-import {
-    isPartiallyLoadedFont,
-    PARTIAL_FONT_SAVE_AS_MESSAGE
-} from './partial-font';
+export const PARTIAL_FONT_SAVE_AS_MESSAGE =
+    'Save As isn’t available while a cloud font is open with “Load outlines later”: the copy would miss every glyph that isn’t loaded. Open the font again without “Load outlines later” to save a copy.';
+export function isPartiallyLoadedFont(): boolean {
+    return (
+        Boolean(window.patchSyncEngine?.hasSparseWorkingSet?.()) &&
+        !window.fontManager?.isLocalSparseFont?.()
+    );
+}
 import { campaignQuery } from './campaign-tags';
 import { type NativeAdapter } from './file-system-adapter';
 import {
@@ -68,7 +72,12 @@ import { reloadLinkedEditorWindows } from './window-buttons';
 import { isLinkedPeerSnapshotSearch } from './window-sync';
 import { readUrlState, updateUrlState } from './url-state';
 import { TOUR_FUSTAT_PATH, TOUR_SAMPLE_TEXT } from './tour-slides';
-import { shouldHandleOpenPathBeforeEditorReady } from './open-font-readiness';
+export function shouldHandleOpenPathBeforeEditorReady(
+    pluginId: string,
+    path: string
+): boolean {
+    return pluginId === 'cloud' && path.startsWith('cloud://');
+}
 import {
     fileContentsBytes,
     serializeCachedLocalFontForSourceSave,

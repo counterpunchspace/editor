@@ -59,7 +59,7 @@ import {
 import {
     isPartiallyLoadedFont,
     PARTIAL_FONT_SAVE_AS_MESSAGE
-} from '../partial-font';
+} from '../font-files';
 import { withLoadingCursor } from '../loading-cursor';
 import {
     glyphsFormatVersionOf,

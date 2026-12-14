@@ -4,7 +4,7 @@ describe('glyph overview follow-stack scroll preference', () => {
     beforeEach(() => {
         localStorage.clear();
         jest.resetModules();
-        pref = require('../js/glyph-overview-follow-stack-pref');
+        pref = require('../js/window-ui-state');
     });
 
     test('defaults to enabled', () => {

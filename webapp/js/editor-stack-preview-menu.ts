@@ -8,22 +8,18 @@ import {
     setupMenuKeyboardNav
 } from './tippy-utils';
 import {
+    getPreviewArea,
     isOverviewFollowStackScrollEnabled,
-    toggleOverviewFollowStackScrollEnabled
-} from './glyph-overview-follow-stack-pref';
-import {
     isShowAllMetricsEnabled,
-    toggleShowAllMetricsEnabled
-} from './show-all-metrics-pref';
+    setPreviewArea,
+    toggleOverviewFollowStackScrollEnabled,
+    toggleShowAllMetricsEnabled,
+    type PreviewArea
+} from './window-ui-state';
 import {
     isNodeSnappingEnabled,
     toggleNodeSnappingEnabled
 } from './node-snapping-pref';
-import {
-    getPreviewArea,
-    setPreviewArea,
-    type PreviewArea
-} from './editor-preview-area-pref';
 import { createPathFillOpacityMenuControl } from './path-fill-opacity-pref';
 import { Logger } from './logger';
 

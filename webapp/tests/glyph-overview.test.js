@@ -554,7 +554,7 @@ describe('GlyphOverview initial active tile highlighting', () => {
     test('forceScroll re-scrolls the same highlighted glyph when follow is on', () => {
         const {
             setOverviewFollowStackScrollEnabled
-        } = require('../js/glyph-overview-follow-stack-pref');
+        } = require('../js/window-ui-state');
         setOverviewFollowStackScrollEnabled(true);
 
         overview.highlightedGlyphName = 'A';
@@ -574,7 +574,7 @@ describe('GlyphOverview initial active tile highlighting', () => {
     test('forceScroll does not scroll when follow-stack preference is off', () => {
         const {
             setOverviewFollowStackScrollEnabled
-        } = require('../js/glyph-overview-follow-stack-pref');
+        } = require('../js/window-ui-state');
         setOverviewFollowStackScrollEnabled(false);
 
         overview.highlightedGlyphName = 'A';
@@ -591,7 +591,7 @@ describe('GlyphOverview initial active tile highlighting', () => {
     test('scrolls only when follow-stack preference is enabled and highlight changes', () => {
         const {
             setOverviewFollowStackScrollEnabled
-        } = require('../js/glyph-overview-follow-stack-pref');
+        } = require('../js/window-ui-state');
         setOverviewFollowStackScrollEnabled(false);
 
         const tileA = overview.createGlyphTile('glyph-a', 'A');

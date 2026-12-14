@@ -29,7 +29,7 @@ import {
     MENU_SHIFT_SYMBOL,
     setupMenuKeyboardNav
 } from './tippy-utils';
-import { isOverviewFollowStackScrollEnabled } from './glyph-overview-follow-stack-pref';
+import { isOverviewFollowStackScrollEnabled } from './window-ui-state';
 import { PATH_FILL_OPACITY_CHANGED_EVENT } from './path-fill-opacity-pref';
 import {
     conversionMenuLabel,

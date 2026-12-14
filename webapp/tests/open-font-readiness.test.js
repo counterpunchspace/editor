@@ -1,6 +1,6 @@
 const {
     shouldHandleOpenPathBeforeEditorReady
-} = require('../js/open-font-readiness.ts');
+} = require('../js/font-files.ts');
 
 describe('open font readiness gating', () => {
     it('lets cloud opens bypass full editor readiness', () => {

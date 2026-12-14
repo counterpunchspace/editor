@@ -1,4 +1,4 @@
-const { syncTruncatedTitle } = require('../js/ui/truncated-title');
+const { syncTruncatedTitle } = require('../js/ui/escape-html');
 
 function label(text, scrollWidth, clientWidth) {
     const element = document.createElement('span');

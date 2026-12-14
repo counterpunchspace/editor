@@ -100,7 +100,7 @@ import {
     type KerningContainer
 } from './kerning-utils';
 import { listOverviewGlyphRecords } from './filesystem-plugins/cloud-glyph-catalog';
-import { getPreviewArea } from './editor-preview-area-pref';
+import { getPreviewArea } from './window-ui-state';
 import tippy from 'tippy.js';
 import {
     applyPasteGlyphsDocument,

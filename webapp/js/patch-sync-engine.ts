@@ -112,7 +112,14 @@ import {
     isCollabTraceOn,
     recordCollabTrace
 } from './collab-trace';
-import { ApplyKind } from './apply-kind';
+enum ApplyKind {
+    Local = 'local',
+    Remote = 'remote',
+    Silent = 'silent',
+    UndoRedo = 'undo-redo',
+    CatchUp = 'catch-up',
+    ManualEmit = 'manual-emit'
+}
 import APP_SETTINGS from './settings';
 import {
     CloudSendHold,

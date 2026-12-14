@@ -1,6 +1,20 @@
 // webapp/js/glyph-canvas/viewport.js
 
-import { Point, RectWithWidthHeight } from '../basictypes';
+export interface Point {
+    x: number;
+    y: number;
+}
+export interface Rect {
+    minX: number;
+    minY: number;
+    maxX: number;
+    maxY: number;
+}
+export interface RectWithWidthHeight extends Rect {
+    width: number;
+    height: number;
+}
+export type Transform = [number, number, number, number, number, number];
 import APP_SETTINGS from '../settings';
 import { ShapedGlyph } from './textrun';
 import { getShapedGlyphPosition } from './text-run-layout';

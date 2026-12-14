@@ -4,7 +4,7 @@ describe('editor preview area preference', () => {
     beforeEach(() => {
         localStorage.clear();
         jest.resetModules();
-        pref = require('../js/editor-preview-area-pref');
+        pref = require('../js/window-ui-state');
     });
 
     test('defaults to small', () => {

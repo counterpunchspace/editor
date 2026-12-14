@@ -5,7 +5,7 @@
  * Recipes are only for adding glyphs.
  */
 
-import { parseConnName } from './conn-names';
+import { parseConnName } from './composition-planner';
 import { applyCompositionPlan } from './composition-applicator';
 import { applyForms, arabicFormRules, familyRoot } from './arabic-forms';
 import { ccmpDecomposition, ccmpShellNames } from './ccmp-shells';
