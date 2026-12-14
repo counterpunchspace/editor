@@ -77,6 +77,7 @@ export const doc_copy: (a: number) => [number, number, number];
 export const doc_delete_path: (a: number, b: number, c: number) => [number, number, number];
 export const doc_drawing_bounds: (a: number, b: number, c: number, d: number) => [number, number];
 export const doc_drawing_get_width: (a: number, b: number, c: number) => number;
+export const doc_drawing_horizontal_slice_bounds: (a: number, b: number, c: number, d: number) => [number, number, number, number];
 export const doc_drawing_lsb: (a: number, b: number, c: number) => number;
 export const doc_drawing_path_indices: (a: number, b: number, c: number) => [number, number];
 export const doc_drawing_rsb: (a: number, b: number, c: number) => number;

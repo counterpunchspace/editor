@@ -153,6 +153,11 @@ export function doc_drawing_bounds(handle: number, glyph_idx: number, layer_idx:
 export function doc_drawing_get_width(handle: number, glyph_idx: number, layer_idx: number): number;
 
 /**
+ * Compute drawing horizontal slice bounds `[min_x, max_x]` at `y` directly in Rust.
+ */
+export function doc_drawing_horizontal_slice_bounds(handle: number, glyph_idx: number, layer_idx: number, y: number): string;
+
+/**
  * Compute drawing LSB directly in Rust (`counterpunch_core::metrics::drawing_lsb`).
  */
 export function doc_drawing_lsb(handle: number, glyph_idx: number, layer_idx: number): number;
@@ -849,6 +854,7 @@ export interface InitOutput {
     readonly doc_delete_path: (a: number, b: number, c: number) => [number, number, number];
     readonly doc_drawing_bounds: (a: number, b: number, c: number, d: number) => [number, number];
     readonly doc_drawing_get_width: (a: number, b: number, c: number) => number;
+    readonly doc_drawing_horizontal_slice_bounds: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly doc_drawing_lsb: (a: number, b: number, c: number) => number;
     readonly doc_drawing_path_indices: (a: number, b: number, c: number) => [number, number];
     readonly doc_drawing_rsb: (a: number, b: number, c: number) => number;

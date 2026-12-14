@@ -4226,6 +4226,7 @@ export class OutlineEditor {
             allowedGlyphNames?: Set<string>;
             skipAutomaticCompositeRebuild?: boolean;
             seedGlyphNames?: Set<string>;
+            stationId?: string;
         }
     ): Set<string> {
         const fontModel = fontManager.currentFont?.fontModel;
@@ -4258,6 +4259,9 @@ export class OutlineEditor {
                               : undefined),
                           ...(options.skipAutomaticCompositeRebuild
                               ? { skipAutomaticCompositeRebuild: true }
+                              : undefined),
+                          ...(options.stationId
+                              ? { stationId: options.stationId }
                               : undefined)
                       }
                     : undefined
@@ -6194,23 +6198,25 @@ export class OutlineEditor {
                 }
                 if (sameStructure) {
                     withSuppressedModelRecording(() => {
-                        let anyChanged = false;
-                        for (let i = 0; i < modelAnchors.length; i++) {
-                            const src = currentDrawingData.anchors![i];
-                            const dst = modelAnchors[i];
-                            if (!src || !dst) continue;
-                            if (dst.x !== src.x) {
-                                dst.x = src.x;
-                                anyChanged = true;
+                        withSuppressedMetricsKeyRecompute(() => {
+                            let anyChanged = false;
+                            for (let i = 0; i < modelAnchors.length; i++) {
+                                const src = currentDrawingData.anchors![i];
+                                const dst = modelAnchors[i];
+                                if (!src || !dst) continue;
+                                if (dst.x !== src.x) {
+                                    dst.x = src.x;
+                                    anyChanged = true;
+                                }
+                                if (dst.y !== src.y) {
+                                    dst.y = src.y;
+                                    anyChanged = true;
+                                }
                             }
-                            if (dst.y !== src.y) {
-                                dst.y = src.y;
-                                anyChanged = true;
+                            if (anyChanged) {
+                                drawingModel.invalidateLayoutCache?.();
                             }
-                        }
-                        if (anyChanged) {
-                            drawingModel.invalidateLayoutCache?.();
-                        }
+                        });
                     });
                     return;
                 }
@@ -21056,7 +21062,7 @@ export class OutlineEditor {
             this._lastLiveSidebearingAdvances = { ...glyphAdvances };
             this._lastLiveSidebearingRecomposeTargets =
                 normalizeWorkerReplayTargets([
-                    ...this._lastLiveSidebearingRecomposeTargets,
+                    ...(this._lastLiveSidebearingRecomposeTargets || []),
                     ...closure.recomposeTargets
                 ]);
             this._lastLiveSidebearingPreviewTargets =

@@ -4283,7 +4283,7 @@ class FontManager {
 
     constrainSubsetToHydratedGlyphs(glyphNames: string[]): string[] {
         const fontModel = this.currentFont?.fontModel;
-        const isSparse = this.isHydrationSparse();
+        const isSparse = this.isHydrationSparse?.() ?? false;
         const hydratedList = this.getHydratedGlyphNames();
         const inputKey = glyphNames.join('\0');
         const cached = this.readSubsetCache(
@@ -4318,7 +4318,7 @@ class FontManager {
             const firstHydrated = [...hydrated][0];
             result = firstHydrated ? [firstHydrated] : [];
         }
-        const entry = this.buildSubsetCacheEntry(
+        const entry = this.buildSubsetCacheEntry?.(
             fontModel,
             isSparse,
             hydratedList.length,
@@ -5952,11 +5952,11 @@ class FontManager {
             return [];
         }
 
-        const isSparse = this.isHydrationSparse();
+        const isSparse = this.isHydrationSparse?.() ?? false;
         const hydratedCount = isSparse
             ? this.getHydratedGlyphNames().length
             : (fontModel.glyphs?.length ?? 0);
-        const cached = this.readSubsetCache(
+        const cached = this.readSubsetCache?.(
             this._derivedSubsetCache,
             fontModel,
             isSparse,
@@ -6103,7 +6103,7 @@ class FontManager {
             subset.filter((name) => name !== notdefName)
         );
 
-        const entry = this.buildSubsetCacheEntry(
+        const entry = this.buildSubsetCacheEntry?.(
             fontModel,
             isSparse,
             hydratedCount,

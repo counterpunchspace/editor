@@ -610,8 +610,31 @@ impl GlyphSlot {
             }
         }
 
+        // Normalize legacy/mock transform order strings (e.g. `"TRS"`) to `"RestOfTheWorld"`
+        // on a parse copy so valid mock component glyphs parse into `GlyphSlot::Typed`.
+        let mut parse_obj = obj.clone();
+        if let Some(layers) = parse_obj.get_mut("layers").and_then(Value::as_array_mut) {
+            for layer in layers {
+                if let Some(shapes) = layer.get_mut("shapes").and_then(Value::as_array_mut) {
+                    for shape in shapes {
+                        if let Some(order) = shape
+                            .get_mut("transform")
+                            .and_then(Value::as_object_mut)
+                            .and_then(|t| t.get_mut("order"))
+                        {
+                            if let Some(s) = order.as_str() {
+                                if s != "Glyphs" && s != "RestOfTheWorld" {
+                                    *order = Value::String("RestOfTheWorld".to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // If any path/component shape degraded to Shape::Opaque (e.g. partial test node missing `smooth`/`closed`), keep Raw.
-        if let Ok(glyph) = serde_json::from_value::<babelfont::Glyph>(Value::Object(obj.clone())) {
+        if let Ok(glyph) = serde_json::from_value::<babelfont::Glyph>(Value::Object(parse_obj)) {
             if glyph
                 .layers
                 .iter()
@@ -663,9 +686,51 @@ impl GlyphSlot {
     pub fn to_babelfont_glyph_arc(&self) -> Option<Arc<babelfont::Glyph>> {
         match self {
             Self::Typed(t) => Some(Arc::clone(&t.glyph)),
-            Self::Raw(v) => serde_json::from_value::<babelfont::Glyph>((**v).clone())
-                .ok()
-                .map(Arc::new),
+            Self::Raw(v) => {
+                let mut norm = (**v).clone();
+                if let Some(obj) = norm.as_object_mut() {
+                    if !obj.contains_key("category") {
+                        obj.insert("category".to_string(), Value::String("Base".to_string()));
+                    }
+                    if let Some(layers) = obj.get_mut("layers").and_then(Value::as_array_mut) {
+                        for layer in layers {
+                            if let Some(shapes) =
+                                layer.get_mut("shapes").and_then(Value::as_array_mut)
+                            {
+                                for shape in shapes {
+                                    if let Some(t) = shape
+                                        .get_mut("transform")
+                                        .and_then(Value::as_object_mut)
+                                    {
+                                        t.entry("translation")
+                                            .or_insert_with(|| serde_json::json!([0.0, 0.0]));
+                                        t.entry("scale")
+                                            .or_insert_with(|| serde_json::json!([1.0, 1.0]));
+                                        t.entry("rotation")
+                                            .or_insert_with(|| serde_json::json!(0.0));
+                                        t.entry("skew")
+                                            .or_insert_with(|| serde_json::json!([0.0, 0.0]));
+                                        let order = t
+                                            .entry("order")
+                                            .or_insert_with(|| {
+                                                Value::String("RestOfTheWorld".to_string())
+                                            });
+                                        if let Some(s) = order.as_str() {
+                                            if s != "Glyphs" && s != "RestOfTheWorld" {
+                                                *order =
+                                                    Value::String("RestOfTheWorld".to_string());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                serde_json::from_value::<babelfont::Glyph>(norm)
+                    .ok()
+                    .map(Arc::new)
+            }
         }
     }
 }

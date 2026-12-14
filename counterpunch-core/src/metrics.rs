@@ -664,23 +664,10 @@ pub fn apply_direct_lsb(layer: &FontLayer, drawing: &mut Layer, target_lsb: f64)
     apply_direct_lsb_at_y(layer, drawing, target_lsb, None)
 }
 
-/// Apply target LSB, optionally measuring at horizontal baseline offset `y`.
-pub fn apply_direct_lsb_at_y(
-    layer: &FontLayer,
-    drawing: &mut Layer,
-    target_lsb: f64,
-    offset_y: Option<f64>,
-) -> bool {
-    let current_lsb = match offset_y {
-        Some(y) => match drawing_horizontal_slice_bounds(layer, drawing, y) {
-            Some((min_x, _)) => min_x,
-            None => return false,
-        },
-        None => drawing_lsb(layer, drawing),
-    };
-    let dx = target_lsb - current_lsb;
+/// Translate all geometry (paths, components, anchors) horizontally by `dx` without changing `width`.
+pub fn translate_drawing_contents_x(drawing: &mut Layer, dx: f64) {
     if dx.abs() <= 1e-6 {
-        return false;
+        return;
     }
     for shape in &mut drawing.shapes {
         match shape {
@@ -698,8 +685,40 @@ pub fn apply_direct_lsb_at_y(
     for anchor in &mut drawing.anchors {
         anchor.x += dx;
     }
+}
+
+/// Apply target LSB, optionally measuring at horizontal baseline offset `y`.
+/// Returns `Some(dx)` when shifted, `None` when unchanged.
+pub fn apply_direct_lsb_at_y_delta(
+    layer: &FontLayer,
+    drawing: &mut Layer,
+    target_lsb: f64,
+    offset_y: Option<f64>,
+) -> Option<f64> {
+    let current_lsb = match offset_y {
+        Some(y) => match drawing_horizontal_slice_bounds(layer, drawing, y) {
+            Some((min_x, _)) => min_x,
+            None => return None,
+        },
+        None => drawing_lsb(layer, drawing),
+    };
+    let dx = target_lsb - current_lsb;
+    if dx.abs() <= 1e-6 {
+        return None;
+    }
+    translate_drawing_contents_x(drawing, dx);
     drawing.width = round_metric(drawing.width as f64 + dx);
-    true
+    Some(dx)
+}
+
+/// Apply target LSB, optionally measuring at horizontal baseline offset `y`.
+pub fn apply_direct_lsb_at_y(
+    layer: &FontLayer,
+    drawing: &mut Layer,
+    target_lsb: f64,
+    offset_y: Option<f64>,
+) -> bool {
+    apply_direct_lsb_at_y_delta(layer, drawing, target_lsb, offset_y).is_some()
 }
 
 /// Adjust `width` so that `rsb == target_rsb`.

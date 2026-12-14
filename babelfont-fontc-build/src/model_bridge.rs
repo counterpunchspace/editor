@@ -1349,13 +1349,28 @@ pub fn doc_set_lsb_and_cascade(
                 let read_snap = layer.clone();
                 let mut station_id: Option<String> = None;
                 let mut changed = false;
+                let mut bg_shift: Option<(String, f64)> = None;
                 if let Some(g) = layer.get_glyph_mut(glyph_name.as_str()) {
                     if let Some(d) = g.layers.get_mut(layer_idx) {
                         station_id = counterpunch_core::metrics::drawing_station_id(d)
                             .map(str::to_string);
-                        changed = counterpunch_core::metrics::apply_direct_lsb(
-                            &read_snap, d, target_lsb,
-                        );
+                        if let Some(dx) = counterpunch_core::metrics::apply_direct_lsb_at_y_delta(
+                            &read_snap, d, target_lsb, None,
+                        ) {
+                            changed = true;
+                            if let Some(ref bg_id) = d.background_layer_id {
+                                bg_shift = Some((bg_id.clone(), dx));
+                            }
+                        }
+                    }
+                    if let Some((bg_id, dx)) = bg_shift {
+                        if let Some(bg_d) = g
+                            .layers
+                            .iter_mut()
+                            .find(|l| l.id.as_deref() == Some(bg_id.as_str()))
+                        {
+                            counterpunch_core::metrics::translate_drawing_contents_x(bg_d, dx);
+                        }
                     }
                 }
                 if !changed {

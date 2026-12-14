@@ -18,7 +18,24 @@ pub struct OutlineCompatibility {
 
 /// Check whether all foreground drawings of `glyph` have compatible shape/path/node topology.
 pub fn calculate_outline_compatibility(glyph: &Glyph) -> OutlineCompatibility {
-    let fg: Vec<_> = glyph.layers.iter().filter(|d| !d.is_background).collect();
+    // Only compare main interpolating drawings (default station drawings and
+    // brace/intermediate drawings with an explicit designspace location),
+    // skipping background and non-interpolating free-floating/bracket layers.
+    let fg: Vec<_> = glyph
+        .layers
+        .iter()
+        .filter(|d| {
+            !d.is_background
+                && match &d.master {
+                    babelfont::LayerType::DefaultForMaster(_) => true,
+                    babelfont::LayerType::AssociatedWithMaster(_) => d
+                        .location
+                        .as_ref()
+                        .is_some_and(|loc| loc.iter().next().is_some()),
+                    babelfont::LayerType::FreeFloating => false,
+                }
+        })
+        .collect();
     if fg.len() <= 1 {
         return OutlineCompatibility {
             compatible: true,

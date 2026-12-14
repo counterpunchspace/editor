@@ -3512,7 +3512,7 @@ export class GlyphOverviewView {
         for (const glyphId of glyphIds) {
             const tile = this.tiles.get(glyphId);
             // Check outline freshness instead of canvas presence (canvas is now pre-created)
-            if (tile && !this.isTileOutlineFresh(tile)) {
+            if (tile && !this.isTileOutlineFresh?.(tile)) {
                 if (!this.isGlyphHydrated(tile.glyphName)) {
                     this.applyUnhydratedTileAppearance(tile);
                     continue;

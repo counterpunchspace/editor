@@ -4328,13 +4328,23 @@ function recordAndMarkDirty(
 }
 
 function canUseDirectRustCascade(owner?: ModelBase): boolean {
+    if (suppressMetricsKeyRecomputeDepth > 0) {
+        return false;
+    }
     if (suppressModelRecordingDepth > 0) {
         return true;
     }
     if (owner && !isModelTrackChangesEnabled(owner)) {
         return true;
     }
-    return !bridgeHasRecording(getPatchSyncEngine());
+    const bridge = getPatchSyncEngine() as {
+        _suppressRecording?: boolean;
+        _isSyncing?: boolean;
+    } | null;
+    if (bridge?._suppressRecording || bridge?._isSyncing) {
+        return true;
+    }
+    return !bridgeHasRecording(bridge);
 }
 
 function recordPathChangeAndMarkDirty(
@@ -7450,6 +7460,7 @@ export class Anchor extends ArrayElementBase<AnchorData, Drawing> {
     }
 
     set x(value: number) {
+        assertModelMutationAllowed();
         const drawing = getDrawingForSelectableObject(this);
         if (drawing && canUseDirectRustCascade(this)) {
             const addr = (
@@ -7495,6 +7506,7 @@ export class Anchor extends ArrayElementBase<AnchorData, Drawing> {
     }
 
     set y(value: number) {
+        assertModelMutationAllowed();
         const drawing = getDrawingForSelectableObject(this);
         if (drawing && canUseDirectRustCascade(this)) {
             const addr = (
@@ -14499,6 +14511,7 @@ export class Station extends ArrayElementBase {
         }
         const station = this;
         const triggerPairRecompose = (prop: string | symbol): void => {
+            if (suppressMetricsKeyRecomputeDepth > 0) return;
             if (typeof prop !== 'string') return;
             const sep = prop.indexOf(':');
             if (sep <= 0 || sep >= prop.length - 1) return;
@@ -14518,11 +14531,13 @@ export class Station extends ArrayElementBase {
         };
         return new Proxy(live, {
             set(target, prop, value, receiver) {
+                assertModelMutationAllowed();
                 const ok = Reflect.set(target, prop, value, receiver);
                 if (ok) triggerPairRecompose(prop);
                 return ok;
             },
             deleteProperty(target, prop) {
+                assertModelMutationAllowed();
                 const ok = Reflect.deleteProperty(target, prop);
                 if (ok) triggerPairRecompose(prop);
                 return ok;

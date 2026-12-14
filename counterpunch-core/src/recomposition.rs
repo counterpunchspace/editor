@@ -12,10 +12,10 @@
 use crate::kerning::{expand_kerning_operand, resolve_ltr_kerning, KerningSide};
 use crate::layer::FontLayer;
 use crate::metrics::{
-    apply_direct_lsb_at_y, apply_direct_rsb_at_y, drawing_horizontal_slice_bounds, drawing_lsb,
-    drawing_rsb, drawing_station_id, effective_metrics_key, find_station_drawing,
-    parse_metrics_key, parse_metrics_key_with_glyphs, round_metric, ParsedMetricsKey,
-    SidebearingSide, COMPONENT_ALIGNMENT_KEY,
+    apply_direct_lsb_at_y_delta, apply_direct_rsb_at_y, drawing_horizontal_slice_bounds,
+    drawing_lsb, drawing_rsb, drawing_station_id, effective_metrics_key, find_station_drawing,
+    parse_metrics_key, parse_metrics_key_with_glyphs, round_metric, translate_drawing_contents_x,
+    ParsedMetricsKey, SidebearingSide, COMPONENT_ALIGNMENT_KEY,
 };
 use babelfont::{Component, Glyph, GlyphCategory, Layer, Shape};
 use serde::{Deserialize, Serialize};
@@ -624,7 +624,11 @@ fn recompute_single_glyph_metrics_keys(
         }
         let sid = drawing_station_id(drawing);
         if let Some(filter_sid) = station_filter {
-            if sid != Some(filter_sid) {
+            let matches_default_station = matches!(
+                &drawing.master,
+                babelfont::LayerType::DefaultForMaster(id) if id == filter_sid
+            );
+            if !matches_default_station {
                 continue;
             }
         }
@@ -645,12 +649,16 @@ fn recompute_single_glyph_metrics_keys(
     // Apply updates against a read snapshot of layer bounds
     let read_layer = layer.clone();
     let mut any_changed = false;
+    let mut bg_shifts: Vec<(String, f64)> = Vec::new();
     if let Some(glyph_mut) = layer.get_glyph_mut(glyph_name) {
         for (idx, target_lsb, target_rsb) in target_updates {
             if let Some(drawing) = glyph_mut.layers.get_mut(idx) {
                 if let Some((lsb, offset_y)) = target_lsb {
-                    if apply_direct_lsb_at_y(&read_layer, drawing, lsb, offset_y) {
+                    if let Some(dx) = apply_direct_lsb_at_y_delta(&read_layer, drawing, lsb, offset_y) {
                         any_changed = true;
+                        if let Some(ref bg_id) = drawing.background_layer_id {
+                            bg_shifts.push((bg_id.clone(), dx));
+                        }
                     }
                 }
                 if let Some((rsb, offset_y)) = target_rsb {
@@ -658,6 +666,15 @@ fn recompute_single_glyph_metrics_keys(
                         any_changed = true;
                     }
                 }
+            }
+        }
+        for (bg_id, dx) in bg_shifts {
+            if let Some(bg_drawing) = glyph_mut
+                .layers
+                .iter_mut()
+                .find(|l| l.id.as_deref() == Some(bg_id.as_str()))
+            {
+                translate_drawing_contents_x(bg_drawing, dx);
             }
         }
     }

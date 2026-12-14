@@ -672,6 +672,33 @@ export function doc_drawing_get_width(handle, glyph_idx, layer_idx) {
 }
 
 /**
+ * Compute drawing horizontal slice bounds `[min_x, max_x]` at `y` directly in Rust.
+ * @param {number} handle
+ * @param {number} glyph_idx
+ * @param {number} layer_idx
+ * @param {number} y
+ * @returns {string}
+ */
+export function doc_drawing_horizontal_slice_bounds(handle, glyph_idx, layer_idx, y) {
+    let deferred2_0;
+    let deferred2_1;
+    try {
+        const ret = wasm.doc_drawing_horizontal_slice_bounds(handle, glyph_idx, layer_idx, y);
+        var ptr1 = ret[0];
+        var len1 = ret[1];
+        if (ret[3]) {
+            ptr1 = 0; len1 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred2_0 = ptr1;
+        deferred2_1 = len1;
+        return getStringFromWasm0(ptr1, len1);
+    } finally {
+        wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+    }
+}
+
+/**
  * Compute drawing LSB directly in Rust (`counterpunch_core::metrics::drawing_lsb`).
  * @param {number} handle
  * @param {number} glyph_idx
