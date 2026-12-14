@@ -399,9 +399,9 @@ pub fn compile_materialized_font(
     }
 }
 
-const GLYPHS_COMPONENT_ALIGNMENT_KEY: &str = "com.schriftgestalt.Glyphs.component.alignment";
-const GLYPHS_GLYPH_METRIC_LEFT_KEY: &str = "com.schriftgestalt.Glyphs.glyph.leftMetricsKey";
-const GLYPHS_LAYER_METRIC_LEFT_KEY: &str = "com.schriftgestalt.Glyphs.layer.leftMetricsKey";
+const GLYPHS_COMPONENT_ALIGNMENT_KEY: &str = "com.schriftgestalt.Glyphs.alignment";
+const GLYPHS_GLYPH_METRIC_LEFT_KEY: &str = "metric_left";
+const GLYPHS_LAYER_METRIC_LEFT_KEY: &str = "com.schriftgestalt.Glyphs.metricLeft";
 
 pub fn format_specific_string(
     format_specific: &babelfont::FormatSpecific,

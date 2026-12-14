@@ -27,7 +27,6 @@ export {
     type UserspaceCoordinate,
     type UserspaceLocation
 };
-
 export type AxisExtensionResult = { axes: Babelfont.Axis[]; changed: boolean };
 export type UserspaceAxisRange = {
     tag: string;
@@ -53,7 +52,6 @@ const normAxis = (a: Babelfont.Axis): FtAxis => {
 };
 const normAxes = (axes?: Babelfont.Axis[] | null): FtAxis[] =>
     (axes || []).map(normAxis);
-
 export const userspaceToDesignspace = (
     loc: UserspaceLocation,
     axes: Babelfont.Axis[]
@@ -71,24 +69,20 @@ export const normalizeValue = (
     axis: Babelfont.Axis,
     extrapolate = false
 ): NormalizedCoordinate => ftNormVal(v, normAxis(axis), extrapolate);
-
-export function extendAxesForDesignspaceLocation(
+export const extendAxesForDesignspaceLocation = (
     axes: Babelfont.Axis[] | undefined | null,
-    designLocation: DesignspaceLocation | undefined | null
-): AxisExtensionResult {
+    loc: DesignspaceLocation | undefined | null
+): AxisExtensionResult => {
     const src = Array.isArray(axes) ? axes : [];
-    if (!designLocation || !src.length || !Object.keys(designLocation).length)
+    if (!loc || !src.length || !Object.keys(loc).length)
         return { axes: src.map((a) => ({ ...a })), changed: false };
-    const fn = getRustDocBackend()?.core_extend_axes_for_designspace_location;
-    if (!fn)
-        throw new Error(
-            'Rust WASM core_extend_axes_for_designspace_location is not loaded.'
-        );
     return JSON.parse(
-        fn(JSON.stringify(src), JSON.stringify(designLocation))
-    ) as AxisExtensionResult;
-}
-
+        getRustDocBackend().core_extend_axes_for_designspace_location!(
+            JSON.stringify(src),
+            JSON.stringify(loc)
+        )
+    );
+};
 export const userspaceAxisRanges = (
     axes: Babelfont.Axis[]
 ): UserspaceAxisRange[] =>
@@ -98,48 +92,40 @@ export const userspaceAxisRanges = (
         max: Math.max(Number(a.min), Number(a.max)),
         default: Number(a.default)
     }));
-
 export const clampToAxisRange = (v: number, a: UserspaceAxisRange): number =>
     Number.isFinite(v) ? Math.min(a.max, Math.max(a.min, v)) : a.default;
-
-export function reconcileUserspaceLocation(
+export const reconcileUserspaceLocation = (
     loc: UserspaceLocation,
     axes: readonly UserspaceAxisRange[]
-): UserspaceLocation {
-    const out: UserspaceLocation = {};
-    for (const a of axes)
-        out[a.tag] = (
-            loc[a.tag] === undefined
+): UserspaceLocation =>
+    Object.fromEntries(
+        axes.map((a) => [
+            a.tag,
+            (loc[a.tag] === undefined
                 ? a.default
-                : clampToAxisRange(Number(loc[a.tag]), a)
-        ) as UserspaceCoordinate;
-    return out;
-}
-
-export function userspaceLocationsEqual(
+                : clampToAxisRange(
+                      Number(loc[a.tag]),
+                      a
+                  )) as UserspaceCoordinate
+        ])
+    );
+export const userspaceLocationsEqual = (
     l: UserspaceLocation,
     r: UserspaceLocation
-): boolean {
-    const keys = Object.keys(l);
+): boolean => {
+    const ks = Object.keys(l);
     return (
-        keys.length === Object.keys(r).length &&
-        keys.every((t) => t in r && Number(l[t]) === Number(r[t]))
+        ks.length === Object.keys(r).length &&
+        ks.every((t) => t in r && Number(l[t]) === Number(r[t]))
     );
-}
-
-export function designspaceLocationsMatch(
+};
+export const designspaceLocationsMatch = (
     l: DesignspaceLocation | undefined,
     r: DesignspaceLocation | undefined,
-    axisTags: readonly string[],
-    epsilon = 0
-): boolean {
-    if (!l || !r) return false;
-    for (const t of new Set([
-        ...axisTags,
-        ...Object.keys(l),
-        ...Object.keys(r)
-    ]))
-        if (Math.abs(Number(l[t] ?? 0) - Number(r[t] ?? 0)) > epsilon)
-            return false;
-    return true;
-}
+    tags: readonly string[],
+    eps = 0
+): boolean =>
+    Boolean(l && r) &&
+    [...new Set([...tags, ...Object.keys(l!), ...Object.keys(r!)])].every(
+        (t) => Math.abs(Number(l![t] ?? 0) - Number(r![t] ?? 0)) <= eps
+    );

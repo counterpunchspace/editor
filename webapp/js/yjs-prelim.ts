@@ -64,3 +64,49 @@ export function isPlainObject(v: unknown): v is Record<string, unknown> {
         !(v instanceof Y.Doc)
     );
 }
+
+export function clonePrelim(v: unknown): unknown {
+    if (v instanceof Y.Map) {
+        const c = new Y.Map<unknown>();
+        v.forEach((x, k) => c.set(k, clonePrelim(x)));
+        return c;
+    }
+    if (v instanceof Y.Array) {
+        const c = new Y.Array<unknown>();
+        c.push(v.toArray().map(clonePrelim));
+        return c;
+    }
+    return v;
+}
+
+export function prelimFromJson(v: unknown): unknown {
+    if (!isPlainObject(v)) return v;
+    if ('__ym' in v && isPlainObject(v.__ym)) {
+        const m = new Y.Map<unknown>();
+        for (const [k, val] of Object.entries(v.__ym))
+            m.set(k, prelimFromJson(val));
+        return m;
+    }
+    if ('__ya' in v && Array.isArray(v.__ya)) {
+        const a = new Y.Array<unknown>();
+        a.push(v.__ya.map(prelimFromJson));
+        return a;
+    }
+    return v;
+}
+
+export const generateStableId = (): string =>
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+
+export function ensureShapeIds(shapes: unknown[]): void {
+    for (const s of shapes) {
+        if (!isPlainObject(s)) continue;
+        if (typeof s.id !== 'string' || !s.id) s.id = generateStableId();
+        if (Array.isArray(s.nodes))
+            for (const n of s.nodes)
+                if (isPlainObject(n) && (typeof n.id !== 'string' || !n.id))
+                    n.id = generateStableId();
+    }
+}

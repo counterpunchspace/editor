@@ -21,8 +21,21 @@ export type RecompositionClosure = {
     recomposeGlyphNames: Set<string>;
     invalidateGlyphNames: Set<string>;
 };
+export interface DrawingLike {
+    id?: string;
+    getMatchingDrawingOnGlyph?: (g: string) => DrawingLike | null;
+    isAutomaticAlignedDrawing?: () => boolean;
+}
+export interface GlyphLike {
+    name?: string;
+    findDrawingById?: (id: string) => DrawingLike | null | undefined;
+    layers?: Array<{ id?: string }>;
+}
+export interface RecordingSuppressor {
+    runWithoutRecording?: <T>(fn: () => T) => T;
+}
 export interface FontModelLike {
-    findGlyph?: (name: string) => GlyphLike | null | undefined;
+    findGlyph?: (n: string) => GlyphLike | null | undefined;
     collectComponentDependentGlyphs?: (
         g: Iterable<string>,
         o?: {
@@ -52,19 +65,6 @@ export interface FontModelLike {
     collectMetricsKeyPrerequisiteGlyphs?: (g: Iterable<string>) => Set<string>;
     invalidateLayoutCachesForGlyphs?: (g: Set<string>) => void;
 }
-export interface GlyphLike {
-    name?: string;
-    findDrawingById?: (id: string) => DrawingLike | null | undefined;
-    layers?: Array<{ id?: string }>;
-}
-export interface DrawingLike {
-    id?: string;
-    getMatchingDrawingOnGlyph?: (g: string) => DrawingLike | null;
-    isAutomaticAlignedDrawing?: () => boolean;
-}
-export interface RecordingSuppressor {
-    runWithoutRecording?: <T>(fn: () => T) => T;
-}
 type OpLike = {
     path?: Array<string | number>;
     applyPath?: Array<string | number>;
@@ -88,7 +88,7 @@ type SrcCtx = {
     sourceDrawing: DrawingLike | null;
 };
 
-const hasField = (s: unknown, f: string): boolean =>
+const hasF = (s: unknown, f: string): boolean =>
     Boolean(
         s &&
         typeof s === 'object' &&
@@ -126,11 +126,9 @@ export function deriveEditKindsFromOperations(
         } else if (op.applyMode === 'drawing-snapshot') {
             const ov = op.applyOldValue ?? op.oldValue,
                 nv = op.applyNewValue ?? op.newValue;
-            if (hasField(ov, 'width') || hasField(nv, 'width'))
-                k.add('sidebearing');
-            if (hasField(ov, 'anchors') || hasField(nv, 'anchors'))
-                k.add('anchor');
-            if (hasField(ov, 'shapes') || hasField(nv, 'shapes')) {
+            if (hasF(ov, 'width') || hasF(nv, 'width')) k.add('sidebearing');
+            if (hasF(ov, 'anchors') || hasF(nv, 'anchors')) k.add('anchor');
+            if (hasF(ov, 'shapes') || hasF(nv, 'shapes')) {
                 k.add('outline');
                 k.add('component');
             }
@@ -138,7 +136,6 @@ export function deriveEditKindsFromOperations(
     }
     return k;
 }
-
 export function deriveEditKindsFromChangeLogEntries(
     entries: EntryLike[]
 ): Set<RecompositionEditKind> {
@@ -158,41 +155,39 @@ export function deriveEditKindsFromChangeLogEntries(
             };
         })
     );
-    for (const e of entries) {
+    for (const e of entries)
         if (
             e.compileEditType === 'anchor' ||
             e.compileEditType === 'outline' ||
             e.compileEditType === 'component'
         )
             k.add(e.compileEditType);
-    }
     return k;
 }
-
-export function historyItemHasDerivedDrawingWrites(item: {
+export const historyItemHasDerivedDrawingWrites = (item: {
     originatingGlyphName?: string | null;
     entries: Array<{ path: string }>;
     workerReplayTargets?: WorkerReplayTarget[] | null;
-}): boolean {
+}): boolean => {
     const orig = item.originatingGlyphName ?? null;
-    if (!orig) return false;
     return (
-        item.entries.some((e) => {
+        Boolean(orig) &&
+        (item.entries.some((e) => {
             const g = deriveGlyphNameFromPath(e.path);
             return Boolean(g && g !== orig);
-        }) || (item.workerReplayTargets ?? []).some((t) => t.glyphName !== orig)
+        }) ||
+            (item.workerReplayTargets ?? []).some((t) => t.glyphName !== orig))
     );
-}
-
+};
 export const shouldResettleDerivedDrawingsOnHistoryReplay = (
     item: {
         originatingGlyphName?: string | null;
         entries: EntryLike[];
         workerReplayTargets?: WorkerReplayTarget[] | null;
     },
-    hasFontModel: boolean
+    hasFm: boolean
 ): boolean =>
-    hasFontModel &&
+    hasFm &&
     historyItemHasDerivedDrawingWrites(item) &&
     deriveEditKindsFromChangeLogEntries(
         item.entries.filter(
@@ -201,58 +196,55 @@ export const shouldResettleDerivedDrawingsOnHistoryReplay = (
         )
     ).size > 0;
 
-function resolveDep(
+const resolveDep = (
     fm: FontModelLike,
     g: string,
     id: string | null | undefined,
     src: DrawingLike | null
-): DrawingLike | null {
+): DrawingLike | null => {
     const glyph = fm.findGlyph?.(g);
-    if (!glyph) return null;
-    const m =
-        (id ? glyph.findDrawingById?.(id) : null) ??
-        src?.getMatchingDrawingOnGlyph?.(g) ??
-        null;
+    const m = glyph
+        ? ((id ? glyph.findDrawingById?.(id) : null) ??
+          src?.getMatchingDrawingOnGlyph?.(g) ??
+          null)
+        : null;
     return m?.id ? m : null;
-}
-
-export function resolveDependentDrawingTarget(
+};
+export const resolveDependentDrawingTarget = (
     fm: FontModelLike,
     g: string,
     id: string | null | undefined,
     src: DrawingLike | null
-): WorkerReplayTarget | null {
+): WorkerReplayTarget | null => {
     const m = resolveDep(fm, g, id, src);
     return m?.id ? { glyphName: g, layerId: m.id } : null;
-}
-
-function buildTargets(
+};
+const buildTargets = (
     fm: FontModelLike,
     names: Iterable<string>,
-    srcNames: Set<string>,
+    src: Set<string>,
     ctxs: SrcCtx[]
-): WorkerReplayTarget[] {
+): WorkerReplayTarget[] => {
     const out: WorkerReplayTarget[] = [];
-    for (const g of names) {
-        if (srcNames.has(g)) continue;
-        for (const c of ctxs) {
-            const t = resolveDependentDrawingTarget(
-                fm,
-                g,
-                c.activeDrawingId,
-                c.sourceDrawing
-            );
-            if (t) out.push(t);
-        }
-    }
+    for (const g of names)
+        if (!src.has(g))
+            for (const c of ctxs) {
+                const t = resolveDependentDrawingTarget(
+                    fm,
+                    g,
+                    c.activeDrawingId,
+                    c.sourceDrawing
+                );
+                if (t) out.push(t);
+            }
     return normalizeWorkerReplayTargets(out);
-}
+};
 
 let visKey = '',
-    visModel: WeakRef<FontModelLike> | null = null;
-let visRes: { inv: Set<string>; prereq: Set<string> } | null = null;
+    visModel: WeakRef<FontModelLike> | null = null,
+    visRes: { inv: Set<string>; prereq: Set<string> } | null = null;
 
-export function computeDrawingRecompositionClosure(options: {
+export function computeDrawingRecompositionClosure(opts: {
     sourceTargets: RecompositionSourceTarget[];
     editKinds: Set<RecompositionEditKind>;
     scope: RecompositionScope;
@@ -280,7 +272,7 @@ export function computeDrawingRecompositionClosure(options: {
         suppressor,
         visibleGlyphNames,
         preserveGlyphNames
-    } = options;
+    } = opts;
     if (!fm)
         return fin({
             allTargets: normalizeWorkerReplayTargets(sourceTargets),
@@ -293,7 +285,6 @@ export function computeDrawingRecompositionClosure(options: {
             recomposeGlyphNames: new Set(),
             invalidateGlyphNames: new Set()
         });
-
     const srcNames = new Set(
         sourceTargets.map((t) => t.glyphName).filter((n): n is string => !!n)
     );
@@ -316,7 +307,6 @@ export function computeDrawingRecompositionClosure(options: {
         editKinds.has('sidebearing') ||
         editKinds.has('outline') ||
         editKinds.has('component');
-
     const topoV =
         typeof (fm as { topologyVersion?: unknown }).topologyVersion ===
         'number'
@@ -334,13 +324,12 @@ export function computeDrawingRecompositionClosure(options: {
         : '';
     const cached =
         canCache && visKey === key && visModel?.deref() === fm ? visRes : null;
-
     let prereq: Set<string>;
     if (cached) {
         for (const g of cached.inv) invalidate.add(g);
         prereq = cached.prereq;
     } else {
-        if (geom && fm.collectComponentDependentGlyphs) {
+        if (geom && fm.collectComponentDependentGlyphs)
             for (const g of wrap(() =>
                 fm.collectComponentDependentGlyphs!(
                     srcNames,
@@ -348,7 +337,6 @@ export function computeDrawingRecompositionClosure(options: {
                 )
             ))
                 if (!srcNames.has(g)) invalidate.add(g);
-        }
         prereq =
             visSet && metrics && fm.collectMetricsKeyPrerequisiteGlyphs
                 ? wrap(() => fm.collectMetricsKeyPrerequisiteGlyphs!(visSet))
@@ -359,30 +347,30 @@ export function computeDrawingRecompositionClosure(options: {
             visRes = { inv: new Set(invalidate), prereq: new Set(prereq) };
         }
     }
-
     const allowed = visSet
         ? new Set([...srcNames, ...invalidate, ...visSet, ...prereq])
         : null;
     const layoutInv = new Set([...srcNames, ...invalidate, ...prereq]);
     const ctxs: SrcCtx[] = [],
         seenCtx = new Set<string>();
-    const addCtx = (
-        g: string | null | undefined,
-        id: string | null | undefined
-    ) => {
-        if (!id) return;
-        const k = getDrawingTouchKey(g ?? null, id) ?? `${g ?? ''}@@${id}`;
-        if (seenCtx.has(k)) return;
-        seenCtx.add(k);
-        ctxs.push({
-            glyphName: g,
-            activeDrawingId: id,
-            sourceDrawing: g
-                ? (fm.findGlyph?.(g)?.findDrawingById?.(id) ?? null)
-                : null
-        });
-    };
-    for (const t of sourceTargets) addCtx(t.glyphName, t.layerId);
+    for (const t of sourceTargets) {
+        if (!t.layerId) continue;
+        const k =
+            getDrawingTouchKey(t.glyphName ?? null, t.layerId) ??
+            `${t.glyphName ?? ''}@@${t.layerId}`;
+        if (!seenCtx.has(k)) {
+            seenCtx.add(k);
+            ctxs.push({
+                glyphName: t.glyphName,
+                activeDrawingId: t.layerId,
+                sourceDrawing: t.glyphName
+                    ? (fm
+                          .findGlyph?.(t.glyphName)
+                          ?.findDrawingById?.(t.layerId) ?? null)
+                    : null
+            });
+        }
+    }
     if (!ctxs.length)
         ctxs.push({
             glyphName: sourceGlyphName,
@@ -394,7 +382,6 @@ export function computeDrawingRecompositionClosure(options: {
                           ?.findDrawingById?.(activeDrawingId) ?? null)
                     : null
         });
-
     if (geom && fm.rebuildAutomaticCompositesForGlyphs) {
         const sc = ctxs.length === 1 ? ctxs[0] : null;
         for (const g of wrap(() => {
@@ -412,7 +399,7 @@ export function computeDrawingRecompositionClosure(options: {
         }))
             recompose.add(g);
     }
-    if (metrics && fm.recomputeMetricsKeys) {
+    if (metrics && fm.recomputeMetricsKeys)
         for (const g of wrap(() =>
             fm.recomputeMetricsKeys!(srcNames, {
                 ...(allowed ? { allowedGlyphNames: allowed } : {}),
@@ -421,11 +408,9 @@ export function computeDrawingRecompositionClosure(options: {
             })
         ))
             recompose.add(g);
-    }
-    if (scope === 'all' && metrics && fm.collectMetricsKeyDependentGlyphs) {
+    if (scope === 'all' && metrics && fm.collectMetricsKeyDependentGlyphs)
         for (const g of fm.collectMetricsKeyDependentGlyphs(srcNames))
             if (!preserveGlyphNames?.has(g)) recompose.add(g);
-    }
     if (
         scope === 'all' &&
         (geom || [...recompose].some((g) => !srcNames.has(g)))
@@ -445,9 +430,9 @@ export function computeDrawingRecompositionClosure(options: {
                         invalidate.add(g);
                     }
         }
-        for (const g of cands) {
-            if (preserveGlyphNames?.has(g)) continue;
+        for (const g of cands)
             if (
+                !preserveGlyphNames?.has(g) &&
                 ctxs.some((c) =>
                     resolveDep(
                         fm,
@@ -458,9 +443,7 @@ export function computeDrawingRecompositionClosure(options: {
                 )
             )
                 recompose.add(g);
-        }
     }
-
     const recomposeTargets = buildTargets(fm, recompose, srcNames, ctxs);
     const invalidateTargets = buildTargets(
         fm,
@@ -488,43 +471,44 @@ export function computeDrawingRecompositionClosure(options: {
 
 export function deriveEditKindsFromDrag(
     dragType: string | null,
-    hasGeom: boolean,
-    hasAnchors: boolean,
-    hasComps: boolean
+    hasG: boolean,
+    hasA: boolean,
+    hasC: boolean
 ): Set<RecompositionEditKind> {
     const k = new Set<RecompositionEditKind>();
-    if (dragType === 'anchor') k.add('anchor');
-    else if (dragType === 'component') k.add('component');
-    else if (dragType === 'sidebearing') k.add('sidebearing');
+    if (
+        dragType === 'anchor' ||
+        dragType === 'component' ||
+        dragType === 'sidebearing'
+    )
+        k.add(dragType);
     else if (dragType === 'transform') {
-        if (hasGeom) k.add('outline');
-        if (hasAnchors) k.add('anchor');
-        if (hasComps) k.add('component');
+        if (hasG) k.add('outline');
+        if (hasA) k.add('anchor');
+        if (hasC) k.add('component');
     } else k.add('outline');
     if (!k.size) k.add('outline');
     return k;
 }
-
-export function resolveDrawingSyncTargetsFromClosure(
-    closure: RecompositionClosure,
-    sourceTargets: WorkerReplayTarget[],
+export const resolveDrawingSyncTargetsFromClosure = (
+    c: RecompositionClosure,
+    srcTargets: WorkerReplayTarget[],
     prev: WorkerReplayTarget[] = []
-) {
-    const src = normalizeWorkerReplayTargets(sourceTargets);
+) => {
+    const src = normalizeWorkerReplayTargets(srcTargets);
     return {
         changedDrawingTargets: normalizeWorkerReplayTargets([
             ...src,
             ...prev,
-            ...closure.recomposeTargets
+            ...c.recomposeTargets
         ]),
         workerReplayTargets: normalizeWorkerReplayTargets([
             ...prev,
-            ...(closure.allTargets.length ? closure.allTargets : src)
+            ...(c.allTargets.length ? c.allTargets : src)
         ])
     };
-}
-
-export function listAutomaticLigatureGlyphNames(
+};
+export const listAutomaticLigatureGlyphNames = (
     fm:
         | {
               glyphs?: ReadonlyArray<{
@@ -538,20 +522,17 @@ export function listAutomaticLigatureGlyphNames(
           }
         | null
         | undefined
-): string[] {
-    const out: string[] = [];
-    for (const g of fm?.glyphs ?? []) {
-        if (
-            typeof g?.name === 'string' &&
-            g.name &&
-            (g.drawings ?? []).some(
-                (d) =>
-                    !d?.is_background &&
-                    d?.isAutomaticAlignedDrawing?.() &&
-                    (d?.components?.length ?? 0) >= 2
-            )
+): string[] =>
+    (fm?.glyphs ?? [])
+        .filter(
+            (g) =>
+                typeof g?.name === 'string' &&
+                g.name &&
+                (g.drawings ?? []).some(
+                    (d) =>
+                        !d?.is_background &&
+                        d?.isAutomaticAlignedDrawing?.() &&
+                        (d?.components?.length ?? 0) >= 2
+                )
         )
-            out.push(g.name);
-    }
-    return out;
-}
+        .map((g) => g.name as string);

@@ -953,7 +953,7 @@ mod tests {
         let mut layers = copy_test_layers();
         layers[0].1.as_object_mut().unwrap().remove("width");
         let error = layer_copy_edits(&layers, &copy_plan(false)).unwrap_err();
-        assert!(error.contains("missing its width"), "{error}");
+        assert!(error.contains("has no width"), "{error}");
     }
     use babelfont::Font;
     use serde_json::json;

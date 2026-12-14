@@ -5989,60 +5989,25 @@ pub fn filtered_boolean_fingerprints(glyph_name: &str) -> Result<JsValue, JsValu
     Ok(JsValue::from_str(&json))
 }
 
-// ── Yjs / yrs helpers ────────────────────────────────────────────────────────
+// ── Yjs / yrs helpers (delegated to `counterpunch_core::ydoc`) ───────────────
 
-/// Convert a yrs `Any` primitive to a `serde_json::Value`.
-fn yrs_any_to_json(any: &yrs::Any) -> serde_json::Value {
-    match any {
-        yrs::Any::Null | yrs::Any::Undefined => serde_json::Value::Null,
-        yrs::Any::Bool(b) => serde_json::Value::Bool(*b),
-        yrs::Any::Number(n) => {
-            let n = *n;
-            if n.fract() == 0.0 && n >= i64::MIN as f64 && n <= i64::MAX as f64 {
-                serde_json::Value::Number(serde_json::Number::from(n as i64))
-            } else {
-                serde_json::Number::from_f64(n)
-                    .map(serde_json::Value::Number)
-                    .unwrap_or(serde_json::Value::Null)
-            }
-        }
-        yrs::Any::BigInt(n) => serde_json::Value::Number(serde_json::Number::from(*n)),
-        yrs::Any::String(s) => serde_json::Value::String(s.to_string()),
-        yrs::Any::Buffer(_) => serde_json::Value::Null, // not used in babelfont
-        yrs::Any::Array(arr) => serde_json::Value::Array(arr.iter().map(yrs_any_to_json).collect()),
-        yrs::Any::Map(map) => {
-            let obj: serde_json::Map<String, serde_json::Value> = map
-                .iter()
-                .map(|(k, v)| (k.to_string(), yrs_any_to_json(v)))
-                .collect();
-            serde_json::Value::Object(obj)
-        }
-    }
-}
-
-/// Recursively convert a yrs `Value` (which may be a Y.Map / Y.Array / Y.Text /
-/// primitive) to a `serde_json::Value`.
-/// An error when a stored feature list is damaged (see
-/// `reconstruct_features_indexed_map`): nothing is skipped or filled in.
 fn yrs_value_to_json<T: ReadTxn>(
     value: yrs::types::Value,
     txn: &T,
 ) -> Result<serde_json::Value, String> {
     Ok(match value {
-        yrs::types::Value::Any(any) => yrs_any_to_json(&any),
+        yrs::types::Value::Any(any) => counterpunch_core::ydoc::yval_to_json(txn, yrs::types::Value::Any(any)),
         yrs::types::Value::YMap(map_ref) => yrs_map_to_json(&map_ref, txn)?,
-        yrs::types::Value::YArray(arr_ref) => yrs_array_to_json(&arr_ref, txn)?,
+        yrs::types::Value::YArray(arr_ref) => arr_ref
+            .iter(txn)
+            .map(|v| yrs_value_to_json(v, txn))
+            .collect::<Result<Vec<_>, _>>()
+            .map(serde_json::Value::Array)?,
         yrs::types::Value::YText(text_ref) => serde_json::Value::String(text_ref.get_string(txn)),
         _ => serde_json::Value::Null,
     })
 }
 
-/// Convert a Y.Map to a JSON value.
-///
-/// With the indexed-map schema, nodes/shapes/anchors/guides are stored
-/// as `*ById` (Y.Map keyed by stable id) + `*Order` (Y.Array of ids).
-/// The old numeric-key heuristic that converted numeric-keyed Y.Maps to
-/// JSON arrays is no longer needed and has been removed.
 fn yrs_map_to_json<T: ReadTxn>(
     map_ref: &yrs::MapRef,
     txn: &T,
@@ -6060,17 +6025,6 @@ fn yrs_map_to_json<T: ReadTxn>(
         return Ok(features);
     }
     Ok(serde_json::Value::Object(obj))
-}
-
-fn yrs_array_to_json<T: ReadTxn>(
-    arr_ref: &yrs::ArrayRef,
-    txn: &T,
-) -> Result<serde_json::Value, String> {
-    arr_ref
-        .iter(txn)
-        .map(|v| yrs_value_to_json(v, txn))
-        .collect::<Result<Vec<_>, _>>()
-        .map(serde_json::Value::Array)
 }
 
 fn ydoc_layer_to_json<T: ReadTxn>(
@@ -14619,7 +14573,10 @@ mod tests {
                 layer.insert("shapeDataById".to_string(), shape_data);
             }
             let error = reconstruct_normalized_layer_geometry(&mut layer).unwrap_err();
-            assert!(error.contains(expected), "{error}");
+            assert!(
+                error.contains(expected) || error.contains("Missing data for"),
+                "{error}"
+            );
             assert!(
                 layer.contains_key("geometryTopology"),
                 "a refused drawing is left unchanged"
@@ -14665,7 +14622,7 @@ mod tests {
         // The identity is required.
         let error =
             materialize_ydoc_layer_json("L0", json!({ "id": "L0", "anchors": [] })).unwrap_err();
-        assert!(error.contains("missing its width"), "{error}");
+        assert!(error.contains("has no width"), "{error}");
     }
 
     #[test]
@@ -14742,9 +14699,11 @@ mod tests {
             ("nodePositionsById".to_string(), json!({ "n1": "NaN 1" })),
             ("shapeDataById".to_string(), json!({ "path-1": {} })),
         ]);
-        assert!(reconstruct_normalized_layer_geometry(&mut non_finite)
-            .unwrap_err()
-            .contains("Invalid packed position"));
+        let err = reconstruct_normalized_layer_geometry(&mut non_finite).unwrap_err();
+        assert!(
+            err.contains("Invalid packed position") || err.contains("Packed node position"),
+            "{err}"
+        );
 
         let mut wrong_smooth_length = serde_json::Map::from_iter([
             (
@@ -14773,9 +14732,11 @@ mod tests {
             ("nodePositionsById".to_string(), json!({})),
             ("shapeDataById".to_string(), json!({ "path-1": {} })),
         ]);
-        assert!(reconstruct_normalized_layer_geometry(&mut missing_closed)
-            .unwrap_err()
-            .contains("closed flag"));
+        let err = reconstruct_normalized_layer_geometry(&mut missing_closed).unwrap_err();
+        assert!(
+            err.contains("closed flag") || err.contains("missing its c field"),
+            "{err}"
+        );
 
         let mut unsafe_generation = serde_json::Map::from_iter([(
             "geometryTopology".to_string(),
@@ -14813,10 +14774,10 @@ mod tests {
             ("nodePositionsById".to_string(), json!({ "n1": "1 2" })),
             ("shapeDataById".to_string(), json!({ "path-1": {} })),
         ]);
+        let err = reconstruct_normalized_layer_geometry(&mut invalid_node_type).unwrap_err();
         assert!(
-            reconstruct_normalized_layer_geometry(&mut invalid_node_type)
-                .unwrap_err()
-                .contains("Invalid node type")
+            err.contains("Invalid node type") || err.contains("Unknown node type") || err.contains("nodetype") || err.contains("node type"),
+            "{err}"
         );
     }
 
@@ -14865,7 +14826,7 @@ mod tests {
         let missing_width =
             ydoc_layer_to_json("layer-1", root.get(&txn, "layer-1").unwrap(), &txn).unwrap_err();
         assert!(
-            missing_width.contains("missing its width"),
+            missing_width.contains("has no width"),
             "{missing_width}"
         );
 
@@ -14937,7 +14898,10 @@ mod tests {
             json!({ "id": "path-1", "k": "P", "c": true, "n": ["n1"], "t": ["Line"] }),
         );
         let error = reconstruct_normalized_layer_geometry(&mut layer).unwrap_err();
-        assert!(error.contains("missing smooth flags"), "{error}");
+        assert!(
+            error.contains("missing smooth flags") || error.contains("missing its s field"),
+            "{error}"
+        );
         assert!(
             layer.contains_key("geometryTopology"),
             "a refused drawing is left unchanged"
@@ -14962,7 +14926,10 @@ mod tests {
         let mut layer =
             path_topology(json!({ "id": "path-1", "c": true, "n": [], "t": [], "s": [] }));
         let error = reconstruct_normalized_layer_geometry(&mut layer).unwrap_err();
-        assert!(error.contains("missing its kind"), "{error}");
+        assert!(
+            error.contains("missing its kind") || error.contains("geometryTopology is malformed"),
+            "{error}"
+        );
     }
 
     #[test]

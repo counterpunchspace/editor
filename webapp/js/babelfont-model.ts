@@ -764,23 +764,6 @@ type PathSegmentDescriptor = {
     wrapsAround: boolean;
 };
 
-function normalizeDrawingSignatureNodeType(nodeType: unknown): string {
-    switch (nodeType) {
-        case 'Move':
-            // Open-path endpoints can round-trip as either Move or Line
-            // while remaining structurally equivalent for interpolation and
-            // linked-drawing compatibility purposes.
-            return 'Line';
-        case 'Line':
-        case 'OffCurve':
-        case 'Curve':
-        case 'QCurve':
-            return nodeType;
-        default:
-            return String(nodeType || 'Unknown');
-    }
-}
-
 export function computeDrawingFingerprintFromJson(
     drawingJson: unknown
 ): string | null {
@@ -10608,110 +10591,67 @@ export class Drawing extends ArrayElementBase {
         stationId?: string,
         matchingSource?: Drawing
     ): GlyphBounds | null {
-        let bounds = null;
-
-        // Get all paths (we need to use the static flattenComponents for compatibility)
-        // since we're working with raw drawing data, not a Drawing instance
-        const paths = Drawing.flattenComponents(
+        let minX = Infinity,
+            minY = Infinity,
+            maxX = -Infinity,
+            maxY = -Infinity;
+        const add = (x0: number, y0: number, x1: number, y1: number) => {
+            if (x0 < minX) minX = x0;
+            if (y0 < minY) minY = y0;
+            if (x1 > maxX) maxX = x1;
+            if (y1 > maxY) maxY = y1;
+        };
+        for (const path of Drawing.flattenComponents(
             drawingData,
             font,
             stationId,
             matchingSource
-        );
-
-        // Process all paths
-        for (const path of paths) {
-            const pathBounds = Drawing.calculatePathBounds(path);
-            if (pathBounds) {
-                bounds = bounds
-                    ? {
-                          minX: Math.min(bounds.minX, pathBounds.minX),
-                          minY: Math.min(bounds.minY, pathBounds.minY),
-                          maxX: Math.max(bounds.maxX, pathBounds.maxX),
-                          maxY: Math.max(bounds.maxY, pathBounds.maxY),
-                          width: 0,
-                          height: 0
-                      }
-                    : { ...pathBounds };
-            }
+        )) {
+            const pb = Drawing.calculatePathBounds(path);
+            if (pb) add(pb.minX, pb.minY, pb.maxX, pb.maxY);
         }
-
-        // Include anchors in bounding box if requested
         if (includeAnchors && drawingData.anchors) {
-            for (const anchor of drawingData.anchors) {
-                bounds = bounds
-                    ? {
-                          minX: Math.min(bounds.minX, anchor.x),
-                          minY: Math.min(bounds.minY, anchor.y),
-                          maxX: Math.max(bounds.maxX, anchor.x),
-                          maxY: Math.max(bounds.maxY, anchor.y),
-                          width: 0,
-                          height: 0
-                      }
-                    : {
-                          minX: anchor.x,
-                          minY: anchor.y,
-                          maxX: anchor.x,
-                          maxY: anchor.y,
-                          width: 0,
-                          height: 0
-                      };
-            }
+            for (const a of drawingData.anchors) add(a.x, a.y, a.x, a.y);
         }
-
-        if (!bounds) {
-            // Distinguish "genuinely empty" (space) from "geometry present but
-            // unreadable". The advance-shaped fallback below is correct only for
-            // the former; for the latter it masquerades as valid ink bounds and
-            // makes every sidebearing read return 0.
+        if (!Number.isFinite(minX)) {
             const hasPathGeometry =
                 Array.isArray(drawingData.shapes) &&
-                drawingData.shapes.some((shape: Unsafe) => {
-                    if (!shape || typeof shape !== 'object') return false;
-                    const record = shape as Record<string, Unsafe>;
-                    const pathRecord = (record.Path ??
-                        record.Contour ??
-                        record) as Record<string, Unsafe>;
-                    const nodes = pathRecord?.nodes;
-                    return Array.isArray(nodes) && nodes.length > 0;
+                drawingData.shapes.some((s: Unsafe) => {
+                    if (!s || typeof s !== 'object') return false;
+                    const r = s as Record<string, Unsafe>;
+                    const p = (r.Path ?? r.Contour ?? r) as Record<
+                        string,
+                        Unsafe
+                    >;
+                    return Array.isArray(p?.nodes) && p.nodes.length > 0;
                 });
             if (hasPathGeometry) {
                 console.warn(
-                    '[Drawing] Bounding box could not be measured despite present ' +
-                        'path geometry. Falling back to advance-shaped bounds; ' +
-                        'sidebearing reads from this drawing are not trustworthy.',
+                    '[Drawing] Bounding box could not be measured despite present path geometry. Falling back to advance-shaped bounds; sidebearing reads from this drawing are not trustworthy.',
                     {
                         width: drawingData.width,
                         shapeCount: drawingData.shapes?.length
                     }
                 );
             }
-
-            // No points found (e.g., space character) - use glyph width from drawing data
-            // Create a small bbox: 10 units high, centered on baseline, as wide as the glyph
             const glyphWidth = drawingData.width;
-            // A drawing without a finite width is broken; its bounds are
-            // not invented.
             assertFiniteDrawingMetric('width', glyphWidth);
-            const height = 10;
-
             return {
                 minX: 0,
-                minY: -height / 2,
+                minY: -5,
                 maxX: glyphWidth,
-                maxY: height / 2,
+                maxY: 5,
                 width: glyphWidth,
-                height: height
+                height: 10
             };
         }
-
         return {
-            minX: bounds.minX,
-            minY: bounds.minY,
-            maxX: bounds.maxX,
-            maxY: bounds.maxY,
-            width: bounds.maxX - bounds.minX,
-            height: bounds.maxY - bounds.minY
+            minX,
+            minY,
+            maxX,
+            maxY,
+            width: maxX - minX,
+            height: maxY - minY
         };
     }
 
@@ -14666,68 +14606,29 @@ export class Font extends ModelBase {
         rewriteClassCode: (code: string) => string,
         rewriteFeatureCode: (code: string) => string
     ): void {
-        const rawFeatures = this._doc().features;
-        if (!rawFeatures) {
-            return;
-        }
-        let featuresChanged = false;
-        for (const classData of Object.values(rawFeatures.classes || {})) {
-            const codeData = classData as { code?: string };
-            if (
-                codeData.code &&
-                rewriteClassCode(codeData.code) !== codeData.code
-            ) {
-                featuresChanged = true;
-                break;
-            }
-        }
-        if (!featuresChanged) {
-            for (const [, featureData] of rawFeatures.features || []) {
-                if (
-                    featureData?.code &&
-                    rewriteFeatureCode(featureData.code) !== featureData.code
-                ) {
-                    featuresChanged = true;
-                    break;
-                }
-            }
-        }
-        if (!featuresChanged) {
-            for (const prefixData of Object.values(
-                rawFeatures.prefixes || {}
-            )) {
-                const codeData = prefixData as { code?: string };
-                if (
-                    codeData.code &&
-                    rewriteFeatureCode(codeData.code) !== codeData.code
-                ) {
-                    featuresChanged = true;
-                    break;
-                }
-            }
-        }
-        if (!featuresChanged) {
-            return;
-        }
-        const oldFeatures = cloneForHistory(rawFeatures);
-        const features = cloneForHistory(rawFeatures);
-        for (const classData of Object.values(features.classes || {})) {
-            const codeData = classData as { code?: string };
-            if (codeData.code) {
-                codeData.code = rewriteClassCode(codeData.code);
-            }
-        }
-        for (const [, featureData] of features.features || []) {
-            if (featureData?.code) {
-                featureData.code = rewriteFeatureCode(featureData.code);
-            }
-        }
-        for (const prefixData of Object.values(features.prefixes || {})) {
-            const codeData = prefixData as { code?: string };
-            if (codeData.code) {
-                codeData.code = rewriteFeatureCode(codeData.code);
-            }
-        }
+        const raw = this._doc().features;
+        if (!raw) return;
+        const visit = (
+            f: typeof raw,
+            onEntry: (d: { code?: string }, fn: (c: string) => string) => void
+        ) => {
+            for (const d of Object.values(f.classes || {}))
+                onEntry(d as { code?: string }, rewriteClassCode);
+            for (const [, d] of f.features || [])
+                if (d) onEntry(d, rewriteFeatureCode);
+            for (const d of Object.values(f.prefixes || {}))
+                onEntry(d as { code?: string }, rewriteFeatureCode);
+        };
+        let changed = false;
+        visit(raw, (d, fn) => {
+            if (!changed && d.code && fn(d.code) !== d.code) changed = true;
+        });
+        if (!changed) return;
+        const oldFeatures = cloneForHistory(raw);
+        const features = cloneForHistory(raw);
+        visit(features, (d, fn) => {
+            if (d.code) d.code = fn(d.code);
+        });
         this._doc().features = features;
         try {
             recordAndMarkDirty(this, 'features', oldFeatures, features);

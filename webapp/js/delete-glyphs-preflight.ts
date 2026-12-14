@@ -32,29 +32,25 @@ export type GlyphDeletePreflight = {
 };
 
 export function buildAffectedKerningKeys(
-    deleted: ReadonlySet<string>,
-    firstGroups: Record<string, string[]> | undefined,
-    secondGroups: Record<string, string[]> | undefined
+    del: ReadonlySet<string>,
+    first: Record<string, string[]> | undefined,
+    second: Record<string, string[]> | undefined
 ) {
-    const relatedLeftKeys = new Set(deleted),
-        relatedRightKeys = new Set(deleted);
-    const removedLeftKeys = new Set(deleted),
-        removedRightKeys = new Set(deleted);
-    const add = (
-        g: Record<string, string[]> | undefined,
-        rel: Set<string>,
-        rem: Set<string>
-    ) => {
-        for (const [name, members] of Object.entries(g || {})) {
-            if (!Array.isArray(members) || !members.some((m) => deleted.has(m)))
-                continue;
-            const key = `@${name.startsWith('@') ? name.slice(1) : name}`;
-            rel.add(key);
-            if (!members.some((m) => !deleted.has(m))) rem.add(key);
+    const relatedLeftKeys = new Set(del),
+        relatedRightKeys = new Set(del),
+        removedLeftKeys = new Set(del),
+        removedRightKeys = new Set(del);
+    for (const [g, rel, rem] of [
+        [first, relatedLeftKeys, removedLeftKeys],
+        [second, relatedRightKeys, removedRightKeys]
+    ] as const) {
+        for (const [name, ms] of Object.entries(g || {})) {
+            if (!Array.isArray(ms) || !ms.some((m) => del.has(m))) continue;
+            const k = `@${name.startsWith('@') ? name.slice(1) : name}`;
+            rel.add(k);
+            if (!ms.some((m) => !del.has(m))) rem.add(k);
         }
-    };
-    add(firstGroups, relatedLeftKeys, removedLeftKeys);
-    add(secondGroups, relatedRightKeys, removedRightKeys);
+    }
     return {
         relatedLeftKeys,
         relatedRightKeys,
@@ -65,112 +61,98 @@ export function buildAffectedKerningKeys(
 
 function walkKern(
     k: unknown,
-    acceptMap: boolean,
-    onPair: (l: string, r: string, v: number) => void
+    mapOk: boolean,
+    fn: (l: string, r: string, v: number) => void
 ): void {
     if (!k || typeof k !== 'object') return;
-    const entries: Iterable<[unknown, unknown]> =
-        acceptMap && k instanceof Map
+    const ents: Iterable<[unknown, unknown]> =
+        mapOk && k instanceof Map
             ? k.entries()
             : Object.entries(k as Record<string, unknown>);
-    for (const [raw, val] of entries) {
+    for (const [raw, val] of ents) {
         const key = String(raw);
         if (typeof val === 'number') {
             const i = key.indexOf(':');
-            if (i >= 0) onPair(key.slice(0, i), key.slice(i + 1), val);
-            continue;
+            if (i >= 0) fn(key.slice(0, i), key.slice(i + 1), val);
+        } else if (val && typeof val === 'object') {
+            const rows: Iterable<[unknown, unknown]> =
+                mapOk && val instanceof Map
+                    ? val.entries()
+                    : Object.entries(val as Record<string, unknown>);
+            for (const [r, pv] of rows)
+                if (typeof pv === 'number') fn(key, String(r), pv);
         }
-        if (!val || typeof val !== 'object') continue;
-        const rows: Iterable<[unknown, unknown]> =
-            acceptMap && val instanceof Map
-                ? val.entries()
-                : Object.entries(val as Record<string, unknown>);
-        for (const [r, pv] of rows)
-            if (typeof pv === 'number') onPair(key, String(r), pv);
     }
 }
 
 export const forEachKerningPair = (
     k: unknown,
-    onPair: (l: string, r: string, v: number) => void
-): void => walkKern(k, false, onPair);
+    fn: (l: string, r: string, v: number) => void
+): void => walkKern(k, false, fn);
 export const kerningPairIsAffected = (
     l: string,
     r: string,
     lk: ReadonlySet<string>,
     rk: ReadonlySet<string>
 ): boolean => lk.has(l) || rk.has(r);
-export function flattenKerningMap(k: unknown): Record<string, number> {
+export const flattenKerningMap = (k: unknown): Record<string, number> => {
     const out: Record<string, number> = {};
     walkKern(k, true, (l, r, v) => {
         out[`${l}:${r}`] = v;
     });
     return out;
-}
-export function filterKerningMap(
+};
+export const filterKerningMap = (
     k: unknown,
     lk: ReadonlySet<string>,
     rk: ReadonlySet<string>
-): Record<string, number> {
+): Record<string, number> => {
     const out: Record<string, number> = {};
     walkKern(k, false, (l, r, v) => {
         if (!lk.has(l) && !rk.has(r)) out[`${l}:${r}`] = v;
     });
     return out;
-}
-
-const wasm = () => {
-    const b = getRustDocBackend();
-    if (!b?.core_count_deleted_glyph_tokens_in_feature_code)
-        throw new Error('Rust WASM preflight helpers are not loaded.');
-    return b;
 };
-const delJson = (s: ReadonlySet<string>) => JSON.stringify(Array.from(s));
 
+const w = () => getRustDocBackend();
+const dj = (s: ReadonlySet<string>) => JSON.stringify([...s]);
 export const countDeletedGlyphTokensInFeatureCode = (
-    code: string,
-    del: ReadonlySet<string>
+    c: string,
+    d: ReadonlySet<string>
 ): number =>
-    !code || !del.size
+    !c || !d.size
         ? 0
-        : wasm().core_count_deleted_glyph_tokens_in_feature_code!(
-              code,
-              delJson(del)
-          );
+        : w().core_count_deleted_glyph_tokens_in_feature_code!(c, dj(d));
 export const collectFeatureLinesReferencingDeletedGlyphs = (
-    code: string,
-    del: ReadonlySet<string>
+    c: string,
+    d: ReadonlySet<string>
 ): GlyphDeleteFeatureLine[] =>
-    !code || !del.size
+    !c || !d.size
         ? []
         : JSON.parse(
-              wasm().core_collect_feature_lines_referencing_deleted_glyphs!(
-                  code,
-                  delJson(del)
+              w().core_collect_feature_lines_referencing_deleted_glyphs!(
+                  c,
+                  dj(d)
               )
           );
 export const featureCodeReferencesDeletedGlyph = (
-    code: string,
-    del: ReadonlySet<string>
+    c: string,
+    d: ReadonlySet<string>
 ): boolean =>
-    !code || !del.size
+    !c || !d.size
         ? false
-        : wasm().core_feature_code_references_deleted_glyph!(
-              code,
-              delJson(del)
-          );
+        : w().core_feature_code_references_deleted_glyph!(c, dj(d));
 export const stripDeletedGlyphTokensFromClassCode = (
-    code: string,
-    del: ReadonlySet<string>
-): string =>
-    wasm().core_strip_deleted_glyph_tokens_from_class_code!(code, delJson(del));
+    c: string,
+    d: ReadonlySet<string>
+): string => w().core_strip_deleted_glyph_tokens_from_class_code!(c, dj(d));
 export const commentOutFeatureLinesReferencingDeletedGlyphs = (
-    code: string,
-    del: ReadonlySet<string>
+    c: string,
+    d: ReadonlySet<string>
 ): string =>
-    !code || !del.size
-        ? code
-        : wasm().core_comment_out_feature_lines_referencing_deleted_glyphs!(
-              code,
-              delJson(del)
+    !c || !d.size
+        ? c
+        : w().core_comment_out_feature_lines_referencing_deleted_glyphs!(
+              c,
+              dj(d)
           );
