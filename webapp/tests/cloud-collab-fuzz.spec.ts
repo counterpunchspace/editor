@@ -21254,22 +21254,29 @@ test.describe('cloud collaboration fuzz', () => {
                                         }
                                         return origHold(documentId, item);
                                     };
-                                    // Prevent L2's glyph overview rAF tile-hydration from
-                                    // re-hydrating `heldDeltaGlyph` during the setup gap
-                                    // before `I` commits; once `_heldUntilLoaded.hold`
-                                    // fires (`__fuzzHeldDeltaCount >= 1`), pass through
+                                    // Prevent L2's glyph overview / cloudPlugin
+                                    // from re-hydrating `heldDeltaGlyph` during
+                                    // the setup gap before `I` commits (FH-42);
+                                    // once `_heldUntilLoaded.hold` fires
+                                    // (`__fuzzHeldDeltaCount >= 1`), pass through
                                     // unmodified so `_requestHydrationForHeldGlyph` runs.
-                                    const fm = w.fontManager;
-                                    if (
-                                        fm &&
-                                        typeof fm.ensureSparseHydration ===
-                                            'function'
-                                    ) {
+                                    const wrapEnsure = (
+                                        target: any,
+                                        origKey: string
+                                    ) => {
+                                        if (
+                                            !target ||
+                                            typeof target.ensureSparseHydration !==
+                                                'function'
+                                        ) {
+                                            return;
+                                        }
                                         const origEnsure =
-                                            fm.ensureSparseHydration.bind(fm);
-                                        w.__fuzzOrigEnsureSparseHydration =
-                                            origEnsure;
-                                        fm.ensureSparseHydration = (input: {
+                                            target.ensureSparseHydration.bind(
+                                                target
+                                            );
+                                        w[origKey] = origEnsure;
+                                        target.ensureSparseHydration = (input: {
                                             glyphNames?: string[];
                                             glyphIds?: string[];
                                             [key: string]: unknown;
@@ -21334,7 +21341,15 @@ test.describe('cloud collaboration fuzz', () => {
                                             }
                                             return origEnsure(input);
                                         };
-                                    }
+                                    };
+                                    wrapEnsure(
+                                        w.fontManager,
+                                        '__fuzzOrigEnsureSparseHydration'
+                                    );
+                                    wrapEnsure(
+                                        w.cloudPlugin,
+                                        '__fuzzOrigCloudEnsureSparseHydration'
+                                    );
                                     const bridge = w.patchSyncEngine;
                                     const liveIds: string[] =
                                         bridge?.listLiveGlyphDocumentIds?.() ??
@@ -21532,8 +21547,17 @@ test.describe('cloud collaboration fuzz', () => {
                                     w.fontManager.ensureSparseHydration =
                                         w.__fuzzOrigEnsureSparseHydration;
                                 }
+                                if (
+                                    w.cloudPlugin &&
+                                    typeof w.__fuzzOrigCloudEnsureSparseHydration ===
+                                        'function'
+                                ) {
+                                    w.cloudPlugin.ensureSparseHydration =
+                                        w.__fuzzOrigCloudEnsureSparseHydration;
+                                }
                                 delete w.__fuzzOrigHeldHold;
                                 delete w.__fuzzOrigEnsureSparseHydration;
+                                delete w.__fuzzOrigCloudEnsureSparseHydration;
                                 delete w.__fuzzHeldDeltaCount;
                             })
                             .catch(() => {});
