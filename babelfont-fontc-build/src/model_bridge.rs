@@ -1723,7 +1723,7 @@ pub fn doc_preflight_delete_glyphs(
     with_doc_mut_result(handle, || "null".to_string(), |doc| {
         let res = doc
             .with_layer(|layer| {
-                counterpunch_core::preflight::preflight_delete_glyphs(layer, &names)
+                counterpunch_core::preflight::preflight_delete_glyphs_detailed(layer, &names)
             })
             .map_err(err_to_js)?;
         serde_json::to_string(&res).map_err(err_to_js)

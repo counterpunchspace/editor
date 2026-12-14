@@ -206,6 +206,302 @@ pub fn preflight_delete_glyphs(layer: &FontLayer, names: &[String]) -> GlyphDele
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetailedDeleteFeatureHit {
+    pub kind: String,
+    pub name: String,
+    pub lines: Vec<GlyphDeleteFeatureLine>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetailedDeleteMetricsHit {
+    pub glyph_name: String,
+    pub left_key: Option<String>,
+    pub right_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetailedDeleteKernStation {
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetailedDeleteKernPair {
+    pub left: String,
+    pub right: String,
+    pub values: Vec<Option<f64>>,
+    pub will_remove: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetailedGlyphDeletePreflight {
+    pub feature_references: usize,
+    pub metrics_key_references: usize,
+    pub component_references: usize,
+    pub kerning_pair_references: usize,
+    pub feature_hits: Vec<DetailedDeleteFeatureHit>,
+    pub metrics_hits: Vec<DetailedDeleteMetricsHit>,
+    pub component_glyph_names: Vec<String>,
+    pub kerning_stations: Vec<DetailedDeleteKernStation>,
+    pub kerning_ltr_hits: Vec<DetailedDeleteKernPair>,
+    pub kerning_rtl_hits: Vec<DetailedDeleteKernPair>,
+}
+
+fn local_metrics_key_to_public(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("==") {
+        Some(trimmed.to_string())
+    } else if trimmed.starts_with('=') {
+        Some(format!("={trimmed}"))
+    } else {
+        Some(format!("=={trimmed}"))
+    }
+}
+
+fn metrics_key_refs_deleted(
+    raw: Option<&str>,
+    all_glyphs: &HashSet<&str>,
+    deleted: &HashSet<&str>,
+) -> bool {
+    let Some(key) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Some(parsed) =
+        crate::metrics::parse_metrics_key_with_glyphs(key, |name| all_glyphs.contains(name))
+    else {
+        return false;
+    };
+    match parsed {
+        crate::metrics::ParsedMetricsKey::GlyphRef {
+            glyph_name: Some(g),
+            ..
+        } => deleted.contains(g.as_str()),
+        _ => false,
+    }
+}
+
+pub fn preflight_delete_glyphs_detailed(
+    layer: &FontLayer,
+    names: &[String],
+) -> DetailedGlyphDeletePreflight {
+    let deleted: HashSet<&str> = names
+        .iter()
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut out = DetailedGlyphDeletePreflight::default();
+    if deleted.is_empty() {
+        return out;
+    }
+
+    let mut push_fea = |kind: &str, name: String, code: &str| {
+        let count = count_deleted_glyph_tokens_in_feature_code(code, &deleted);
+        if count == 0 {
+            return;
+        }
+        out.feature_references += count;
+        let lines = collect_feature_lines_referencing_deleted_glyphs(code, &deleted);
+        if !lines.is_empty() {
+            out.feature_hits.push(DetailedDeleteFeatureHit {
+                kind: kind.to_string(),
+                name,
+                lines,
+            });
+        }
+    };
+    let feats = layer.features();
+    for (cname, cdata) in &feats.classes {
+        if !cdata.code.is_empty() {
+            push_fea("class", cname.to_string(), &cdata.code);
+        }
+    }
+    for (ftag, fdata) in &feats.features {
+        if !fdata.code.is_empty() {
+            push_fea("feature", ftag.to_string(), &fdata.code);
+        }
+    }
+    for (pname, pdata) in &feats.prefixes {
+        if !pdata.code.is_empty() {
+            push_fea("prefix", pname.to_string(), &pdata.code);
+        }
+    }
+
+    let order = layer.glyph_order();
+    let all_glyphs: HashSet<&str> = order.iter().map(SmolStr::as_str).collect();
+    let mut comp_glyphs: HashSet<String> = HashSet::new();
+    for gname in &order {
+        if deleted.contains(gname.as_str()) {
+            continue;
+        }
+        let Some(glyph) = layer.get_glyph(gname) else {
+            continue;
+        };
+        let mut left_key: Option<String> = None;
+        let mut right_key: Option<String> = None;
+        let g_left = glyph
+            .format_specific
+            .get(crate::metrics::GLYPH_METRIC_LEFT_KEY)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let g_right = glyph
+            .format_specific
+            .get(crate::metrics::GLYPH_METRIC_RIGHT_KEY)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if metrics_key_refs_deleted(g_left, &all_glyphs, &deleted) {
+            out.metrics_key_references += 1;
+            left_key = g_left.map(str::to_string);
+        }
+        if metrics_key_refs_deleted(g_right, &all_glyphs, &deleted) {
+            out.metrics_key_references += 1;
+            right_key = g_right.map(str::to_string);
+        }
+        for drawing in &glyph.layers {
+            let d_left = local_metrics_key_to_public(
+                drawing
+                    .format_specific
+                    .get(crate::metrics::DRAWING_METRIC_LEFT_KEY)
+                    .and_then(|v| v.as_str()),
+            );
+            let d_right = local_metrics_key_to_public(
+                drawing
+                    .format_specific
+                    .get(crate::metrics::DRAWING_METRIC_RIGHT_KEY)
+                    .and_then(|v| v.as_str()),
+            );
+            if metrics_key_refs_deleted(d_left.as_deref(), &all_glyphs, &deleted) {
+                out.metrics_key_references += 1;
+                if left_key.is_none() {
+                    left_key = d_left;
+                }
+            }
+            if metrics_key_refs_deleted(d_right.as_deref(), &all_glyphs, &deleted) {
+                out.metrics_key_references += 1;
+                if right_key.is_none() {
+                    right_key = d_right;
+                }
+            }
+            for shape in &drawing.shapes {
+                if let Shape::Component(c) = shape {
+                    if deleted.contains(c.reference.as_str()) {
+                        out.component_references += 1;
+                        comp_glyphs.insert(gname.to_string());
+                    }
+                }
+            }
+        }
+        if left_key.is_some() || right_key.is_some() {
+            out.metrics_hits.push(DetailedDeleteMetricsHit {
+                glyph_name: gname.to_string(),
+                left_key,
+                right_key,
+            });
+        }
+    }
+    let mut comp_vec: Vec<String> = comp_glyphs.into_iter().collect();
+    comp_vec.sort();
+    out.component_glyph_names = comp_vec;
+
+    let stations = layer.stations();
+    out.kerning_stations = stations
+        .iter()
+        .map(|s| {
+            let label = s
+                .name
+                .get_default()
+                .filter(|v| !v.is_empty())
+                .cloned()
+                .unwrap_or_else(|| s.id.clone());
+            DetailedDeleteKernStation {
+                id: s.id.clone(),
+                label,
+            }
+        })
+        .collect();
+
+    let mut rel_left: HashSet<String> = deleted.iter().map(|s| s.to_string()).collect();
+    let mut rel_right = rel_left.clone();
+    let mut rem_left = rel_left.clone();
+    let mut rem_right = rel_left.clone();
+    let add_groups = |groups: &indexmap::IndexMap<SmolStr, Vec<SmolStr>>,
+                      rel: &mut HashSet<String>,
+                      rem: &mut HashSet<String>| {
+        for (gname, members) in groups {
+            if !members.iter().any(|m| deleted.contains(m.as_str())) {
+                continue;
+            }
+            let stripped = gname.strip_prefix('@').unwrap_or(gname.as_str());
+            let key = format!("@{stripped}");
+            rel.insert(key.clone());
+            if !members.iter().any(|m| !deleted.contains(m.as_str())) {
+                rem.insert(key);
+            }
+        }
+    };
+    add_groups(layer.first_kern_groups(), &mut rel_left, &mut rem_left);
+    add_groups(layer.second_kern_groups(), &mut rel_right, &mut rem_right);
+
+    let mut ltr_map: HashMap<(String, String), DetailedDeleteKernPair> = HashMap::new();
+    let mut rtl_map: HashMap<(String, String), DetailedDeleteKernPair> = HashMap::new();
+    let num_stations = stations.len();
+    for (s_idx, station) in stations.iter().enumerate() {
+        for ((l, r), &val) in &station.kerning {
+            if !rel_left.contains(l.as_str()) && !rel_right.contains(r.as_str()) {
+                continue;
+            }
+            let entry = ltr_map
+                .entry((l.to_string(), r.to_string()))
+                .or_insert_with(|| DetailedDeleteKernPair {
+                    left: l.to_string(),
+                    right: r.to_string(),
+                    values: vec![None; num_stations],
+                    will_remove: rem_left.contains(l.as_str()) || rem_right.contains(r.as_str()),
+                });
+            entry.values[s_idx] = Some(val as f64);
+        }
+        for ((l, r), &val) in &station.kerning_rtl {
+            if !rel_right.contains(l.as_str()) && !rel_left.contains(r.as_str()) {
+                continue;
+            }
+            let entry = rtl_map
+                .entry((l.to_string(), r.to_string()))
+                .or_insert_with(|| DetailedDeleteKernPair {
+                    left: l.to_string(),
+                    right: r.to_string(),
+                    values: vec![None; num_stations],
+                    will_remove: rem_right.contains(l.as_str()) || rem_left.contains(r.as_str()),
+                });
+            entry.values[s_idx] = Some(val as f64);
+        }
+    }
+    let sort_hits = |m: HashMap<(String, String), DetailedDeleteKernPair>| {
+        let mut v: Vec<_> = m.into_values().collect();
+        v.sort_by(|a, b| {
+            b.will_remove
+                .cmp(&a.will_remove)
+                .then_with(|| a.left.cmp(&b.left))
+                .then_with(|| a.right.cmp(&b.right))
+        });
+        v
+    };
+    out.kerning_ltr_hits = sort_hits(ltr_map);
+    out.kerning_rtl_hits = sort_hits(rtl_map);
+    out.kerning_pair_references = out.kerning_ltr_hits.iter().filter(|h| h.will_remove).count()
+        + out.kerning_rtl_hits.iter().filter(|h| h.will_remove).count();
+    out
+}
+
 /// Rename glyphs across the font layer, updating `glyph_order`, component references,
 /// kerning pairs, and kerning groups.
 pub fn rename_glyphs_in_layer(
