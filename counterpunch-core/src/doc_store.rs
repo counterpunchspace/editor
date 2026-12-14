@@ -702,103 +702,7 @@ fn is_known_babelfont_layer_key(key: &str) -> bool {
     )
 }
 
-/// The single authoritative typed font shared lock-free between the main thread
-/// (`DOC_STORE` / `babelfont-model.ts` / Pyodide) and `fontc-worker`
-/// (outlines, interpolation, subsetting, compilation).
-///
-/// Every glyph in `glyphs` is an `Arc<babelfont::Glyph>` pointing to the exact
-/// same heap allocation held by `RustDoc.glyphs`. Editing one glyph replaces
-/// only one `Arc` pointer — zero cloning of the rest of the font.
-#[derive(Debug, Clone)]
-pub struct SharedUnifiedFont {
-    /// Non-glyph font header (`babelfont::Font` with `glyphs` empty).
-    pub header: Arc<babelfont::Font>,
-    /// CoW-shared typed glyphs.
-    pub glyphs: Vec<Arc<babelfont::Glyph>>,
-    /// O(1) lookup by glyph name into `glyphs`.
-    pub glyph_index: HashMap<SmolStr, usize>,
-    /// Full glyph-name universe from `glyphOrder` + `glyphCatalog` so sparse
-    /// cloud rooms can parse FEA without keeping a duplicate worker `Y_DOC`.
-    pub glyph_universe: Vec<SmolStr>,
-    /// Monotonic revision counter.
-    pub revision: u64,
-}
-
-impl SharedUnifiedFont {
-    /// Split an owned `babelfont::Font` into a `SharedUnifiedFont` with zero
-    /// glyph cloning (`std::mem::take` moves every glyph into its own `Arc`).
-    pub fn from_font(mut font: babelfont::Font) -> Self {
-        let raw_glyphs = std::mem::take(&mut font.glyphs.0);
-        let mut glyphs = Vec::with_capacity(raw_glyphs.len());
-        let mut glyph_index = HashMap::with_capacity(raw_glyphs.len());
-        let mut glyph_universe = Vec::with_capacity(raw_glyphs.len());
-        for (i, g) in raw_glyphs.into_iter().enumerate() {
-            glyph_index.entry(g.name.clone()).or_insert(i);
-            glyph_universe.push(g.name.clone());
-            glyphs.push(Arc::new(g));
-        }
-        Self {
-            header: Arc::new(font),
-            glyphs,
-            glyph_index,
-            glyph_universe,
-            revision: 1,
-        }
-    }
-
-    pub fn get_glyph(&self, name: &str) -> Option<&babelfont::Glyph> {
-        let idx = *self.glyph_index.get(name)?;
-        self.glyphs.get(idx).map(|g| g.as_ref())
-    }
-
-    pub fn get_glyph_arc(&self, name: &str) -> Option<&Arc<babelfont::Glyph>> {
-        let idx = *self.glyph_index.get(name)?;
-        self.glyphs.get(idx)
-    }
-
-    /// Collect `roots` and all transitively referenced component glyphs present
-    /// in `self.glyphs`.
-    pub fn collect_component_closure<'a, S: AsRef<str>>(
-        &'a self,
-        roots: &[S],
-        include_background: bool,
-    ) -> HashSet<&'a str> {
-        let mut needed: HashSet<&'a str> = HashSet::with_capacity(roots.len());
-        let mut pending: Vec<&'a babelfont::Glyph> = Vec::with_capacity(roots.len());
-        for root in roots {
-            if let Some(glyph) = self.get_glyph(root.as_ref()) {
-                if needed.insert(glyph.name.as_str()) {
-                    pending.push(glyph);
-                }
-            }
-        }
-        while let Some(glyph) = pending.pop() {
-            for layer in &glyph.layers {
-                if !include_background && layer.is_background {
-                    continue;
-                }
-                for shape in &layer.shapes {
-                    if let babelfont::Shape::Component(component) = shape {
-                        if let Some(target) = self.get_glyph(component.reference.as_str()) {
-                            if needed.insert(target.name.as_str()) {
-                                pending.push(target);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        needed
-    }
-
-    /// Materialize a transient full `babelfont::Font` (used only for full-font
-    /// export/save or legacy callers that require an owned `babelfont::Font`).
-    pub fn materialize_full(&self) -> babelfont::Font {
-        let mut font = (*self.header).clone();
-        font.glyphs = babelfont::GlyphList(self.glyphs.iter().map(|g| (**g).clone()).collect());
-        font
-    }
-}
+pub use crate::layer::{FontDelta, FontLayer, SharedUnifiedFont};
 
 #[derive(Debug, Clone)]
 pub struct RustDoc {
@@ -817,6 +721,9 @@ pub struct RustDoc {
     /// Cached parsed `header` (`babelfont::Font` with empty `glyphs`) paired with
     /// the `meta_revision` it was built for.
     pub cached_header: Option<(u64, Arc<babelfont::Font>)>,
+    /// Cached `Arc<SharedUnifiedFont>` paired with the `revision` it was built for,
+    /// enabling O(1) `with_layer` / `with_layer_mut` entry into `counterpunch-core`.
+    pub cached_shared: Option<(u64, Arc<SharedUnifiedFont>)>,
 }
 
 impl RustDoc {
@@ -851,7 +758,196 @@ impl RustDoc {
             revision: 1,
             meta_revision: 1,
             cached_header: None,
+            cached_shared: None,
         })
+    }
+
+    /// Return a cached `Arc<SharedUnifiedFont>` in O(1) when `revision` is unchanged.
+    pub fn to_shared_unified_arc(&mut self) -> Result<Arc<SharedUnifiedFont>, String> {
+        if let Some((rev, ref cached)) = self.cached_shared {
+            if rev == self.revision {
+                return Ok(Arc::clone(cached));
+            }
+        }
+        let unified = Arc::new(self.to_shared_unified()?);
+        self.cached_shared = Some((self.revision, Arc::clone(&unified)));
+        Ok(unified)
+    }
+
+    /// Execute a read-only `counterpunch-core` domain query directly against a
+    /// zero-copy `FontLayer` view of this `RustDoc`.
+    pub fn with_layer<R>(&mut self, f: impl FnOnce(&FontLayer) -> R) -> Result<R, String> {
+        let shared = self.to_shared_unified_arc()?;
+        let layer = FontLayer::from_shared(shared);
+        Ok(f(&layer))
+    }
+
+    /// Execute a mutating `counterpunch-core` domain operation (`recomposition`,
+    /// `metrics`, `kerning`, `preflight`, etc.) directly against a zero-copy
+    /// `FontLayer` view of this `RustDoc`, committing only the changed
+    /// `Arc<babelfont::Glyph>` pointers and dirty header fields back in O(delta).
+    ///
+    /// Returns `(closure_result, modified_glyph_names)`.
+    pub fn with_layer_mut<R>(
+        &mut self,
+        f: impl FnOnce(&mut FontLayer) -> R,
+    ) -> Result<(R, Vec<SmolStr>), String> {
+        let shared = self.to_shared_unified_arc()?;
+        let mut layer = FontLayer::from_shared(Arc::clone(&shared));
+        let result = f(&mut layer);
+        if layer.delta.is_empty() {
+            return Ok((result, Vec::new()));
+        }
+        let modified_glyphs = self.apply_font_delta(layer.delta, shared);
+        Ok((result, modified_glyphs))
+    }
+
+    fn apply_font_delta(
+        &mut self,
+        delta: FontDelta,
+        prev_shared: Arc<SharedUnifiedFont>,
+    ) -> Vec<SmolStr> {
+        let mut modified: Vec<SmolStr> = Vec::with_capacity(delta.glyphs.len());
+        let mut had_delete = false;
+        let mut updated_arcs: Vec<Arc<babelfont::Glyph>> = Vec::with_capacity(delta.glyphs.len());
+
+        for (name, entry) in delta.glyphs {
+            match entry {
+                Some(arc_glyph) => {
+                    modified.push(name.clone());
+                    updated_arcs.push(Arc::clone(&arc_glyph));
+                    if let Some(&idx) = self.glyph_index.get(&name) {
+                        match &mut self.glyphs[idx] {
+                            GlyphSlot::Typed(t) => {
+                                t.glyph = arc_glyph;
+                            }
+                            slot => {
+                                *slot = GlyphSlot::Typed(TypedGlyph {
+                                    glyph: arc_glyph,
+                                    id: None,
+                                    extras: None,
+                                    json_flags: 0,
+                                });
+                            }
+                        }
+                    } else {
+                        let idx = self.glyphs.len();
+                        self.glyph_index.insert(name, idx);
+                        self.glyphs.push(GlyphSlot::Typed(TypedGlyph {
+                            glyph: arc_glyph,
+                            id: None,
+                            extras: None,
+                            json_flags: 0,
+                        }));
+                    }
+                }
+                None => {
+                    had_delete = true;
+                    modified.push(name.clone());
+                    if let Some(&idx) = self.glyph_index.get(&name) {
+                        self.glyphs.remove(idx);
+                        self.rebuild_glyph_index();
+                    }
+                }
+            }
+        }
+
+        let mut meta_changed = false;
+        if let Some(stations) = delta.stations {
+            if let Ok(v) = serde_json::to_value(stations) {
+                Arc::make_mut(&mut self.meta).insert("masters".to_string(), v);
+                meta_changed = true;
+            }
+        }
+        if let Some(axes) = delta.axes {
+            if let Ok(v) = serde_json::to_value(axes) {
+                Arc::make_mut(&mut self.meta).insert("axes".to_string(), v);
+                meta_changed = true;
+            }
+        }
+        if let Some(instances) = delta.instances {
+            if let Ok(v) = serde_json::to_value(instances) {
+                Arc::make_mut(&mut self.meta).insert("instances".to_string(), v);
+                meta_changed = true;
+            }
+        }
+        if let Some(features) = delta.features {
+            if let Ok(v) = serde_json::to_value(features) {
+                Arc::make_mut(&mut self.meta).insert("features".to_string(), v);
+                meta_changed = true;
+            }
+        }
+        if let Some(names) = delta.names {
+            if let Ok(v) = serde_json::to_value(names) {
+                Arc::make_mut(&mut self.meta).insert("names".to_string(), v);
+                meta_changed = true;
+            }
+        }
+        if let Some(g1) = delta.first_kern_groups {
+            if let Ok(v) = serde_json::to_value(g1) {
+                Arc::make_mut(&mut self.meta).insert("first_kern_groups".to_string(), v);
+                meta_changed = true;
+            }
+        }
+        if let Some(g2) = delta.second_kern_groups {
+            if let Ok(v) = serde_json::to_value(g2) {
+                Arc::make_mut(&mut self.meta).insert("second_kern_groups".to_string(), v);
+                meta_changed = true;
+            }
+        }
+        if let Some(fs) = delta.format_specific {
+            if let Ok(v) = serde_json::to_value(fs) {
+                Arc::make_mut(&mut self.meta).insert("format_specific".to_string(), v);
+                meta_changed = true;
+            }
+        }
+        if let Some(upm) = delta.upm {
+            Arc::make_mut(&mut self.meta).insert("upm".to_string(), Value::from(upm));
+            meta_changed = true;
+        }
+        if let Some((maj, min)) = delta.version {
+            Arc::make_mut(&mut self.meta)
+                .insert("version".to_string(), serde_json::json!([maj, min]));
+            meta_changed = true;
+        }
+        if let Some(order) = delta.glyph_order {
+            let order_val = Value::Array(
+                order
+                    .iter()
+                    .map(|s| Value::String(s.to_string()))
+                    .collect(),
+            );
+            if self.meta.contains_key("glyphOrder") {
+                Arc::make_mut(&mut self.meta).insert("glyphOrder".to_string(), order_val);
+                meta_changed = true;
+            }
+        }
+
+        self.revision += 1;
+        if meta_changed {
+            self.meta_revision += 1;
+            self.cached_header = None;
+            self.cached_shared = None;
+        } else if !had_delete {
+            // Fast path: update cached_shared in-place (O(modified_glyphs) Arc swaps).
+            let mut next_shared = (*prev_shared).clone();
+            for g_arc in updated_arcs {
+                if let Some(&idx) = next_shared.glyph_index.get(g_arc.name.as_str()) {
+                    next_shared.glyphs[idx] = g_arc;
+                } else {
+                    let idx = next_shared.glyphs.len();
+                    next_shared.glyph_index.insert(g_arc.name.clone(), idx);
+                    next_shared.glyph_universe.push(g_arc.name.clone());
+                    next_shared.glyphs.push(g_arc);
+                }
+            }
+            next_shared.revision = self.revision;
+            self.cached_shared = Some((self.revision, Arc::new(next_shared)));
+        } else {
+            self.cached_shared = None;
+        }
+
+        modified
     }
 
     /// Build or update a `SharedUnifiedFont` view sharing this doc's exact
@@ -4076,5 +4172,108 @@ mod tests {
             ])
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn stage_a_with_layer_mut_cascades_zero_copy() {
+        let font_json = serde_json::json!({
+            "upm": 1000,
+            "version": [1, 0],
+            "masters": [{"id": "m1", "name": {"dflt": "Regular"}, "location": {}, "metrics": {}, "kerning": {}, "guides": []}],
+            "glyphs": [
+                {
+                    "name": "A",
+                    "category": "Base",
+                    "exported": true,
+                    "layers": [{
+                        "id": "l-A",
+                        "width": 600.0,
+                        "master": {"type": "DefaultForMaster", "master": "m1"},
+                        "shapes": [{
+                            "closed": true,
+                            "nodes": [
+                                {"x": 50.0, "y": 0.0, "nodetype": "Line"},
+                                {"x": 550.0, "y": 0.0, "nodetype": "Line"},
+                                {"x": 300.0, "y": 700.0, "nodetype": "Line"}
+                            ]
+                        }],
+                        "anchors": [{"name": "top", "x": 300.0, "y": 700.0}]
+                    }]
+                },
+                {
+                    "name": "acutecomb",
+                    "category": "Mark",
+                    "exported": true,
+                    "layers": [{
+                        "id": "l-ac",
+                        "width": 0.0,
+                        "master": {"type": "DefaultForMaster", "master": "m1"},
+                        "shapes": [],
+                        "anchors": [{"name": "_top", "x": 100.0, "y": 500.0}]
+                    }]
+                },
+                {
+                    "name": "Aacute",
+                    "category": "Base",
+                    "exported": true,
+                    "layers": [{
+                        "id": "l-Aa",
+                        "width": 600.0,
+                        "master": {"type": "DefaultForMaster", "master": "m1"},
+                        "shapes": [
+                            {
+                                "reference": "A",
+                                "transform": {"translation": [0.0, 0.0], "scale": [1.0, 1.0], "rotation": 0.0, "skew": [0.0, 0.0], "tcenter": [0.0, 0.0]},
+                                "format_specific": {crate::metrics::COMPONENT_ALIGNMENT_KEY: 1}
+                            },
+                            {
+                                "reference": "acutecomb",
+                                "transform": {"translation": [200.0, 200.0], "scale": [1.0, 1.0], "rotation": 0.0, "skew": [0.0, 0.0], "tcenter": [0.0, 0.0]},
+                                "format_specific": {crate::metrics::COMPONENT_ALIGNMENT_KEY: 1}
+                            }
+                        ],
+                        "anchors": []
+                    }]
+                },
+                {
+                    "name": "untouched",
+                    "category": "Base",
+                    "exported": true,
+                    "layers": [{
+                        "id": "l-u",
+                        "width": 500.0,
+                        "master": {"type": "DefaultForMaster", "master": "m1"},
+                        "shapes": [],
+                        "anchors": []
+                    }]
+                }
+            ]
+        });
+
+        let mut doc = RustDoc::from_value(font_json).expect("open doc");
+        let untouched_before = Arc::clone(doc.glyphs[3].as_typed_arc().expect("typed"));
+
+        let (cascaded, modified) = doc
+            .with_layer_mut(|layer| {
+                if let Some(a) = layer.get_glyph_mut("A") {
+                    a.layers[0].anchors[0].x = 340.0;
+                }
+                crate::recomposition::recompose_cascade(layer, &["A".into()], Some("m1"))
+            })
+            .expect("with_layer_mut");
+
+        assert!(cascaded.iter().any(|g| g == "Aacute"));
+        assert!(modified.iter().any(|g| g == "A"));
+        assert!(modified.iter().any(|g| g == "Aacute"));
+        // Untouched glyph shares the exact same Arc allocation (zero-copy!).
+        let untouched_after = doc.glyphs[3].as_typed_arc().expect("typed");
+        assert!(Arc::ptr_eq(&untouched_before, untouched_after));
+        // Aacute's second component shifted by +40 in X (340 - 100 = 240).
+        let aacute = doc.glyphs[2].as_typed_arc().expect("typed");
+        if let babelfont::Shape::Component(c) = &aacute.layers[0].shapes[1] {
+            assert!((c.transform.translation.0 - 240.0).abs() < 1e-6);
+        } else {
+            panic!("expected component");
+        }
     }
 }

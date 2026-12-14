@@ -18,11 +18,106 @@ use smol_str::SmolStr;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
+/// Single authoritative unified font view shared zero-copy between `FontLayer`,
+/// `RustDoc`, and `fontc-worker`. Every glyph is an `Arc<babelfont::Glyph>`:
+/// editing one glyph replaces only one `Arc` pointer — zero cloning of the rest
+/// of the font.
+#[derive(Debug, Clone)]
+pub struct SharedUnifiedFont {
+    /// Non-glyph font header (`babelfont::Font` with `glyphs` empty).
+    pub header: Arc<babelfont::Font>,
+    /// CoW-shared typed glyphs.
+    pub glyphs: Vec<Arc<babelfont::Glyph>>,
+    /// O(1) lookup by glyph name into `glyphs`.
+    pub glyph_index: HashMap<SmolStr, usize>,
+    /// Full glyph-name universe from `glyphOrder` + `glyphCatalog` so sparse
+    /// cloud rooms can parse FEA without keeping a duplicate worker `Y_DOC`.
+    pub glyph_universe: Vec<SmolStr>,
+    /// Monotonic revision counter.
+    pub revision: u64,
+}
+
+impl SharedUnifiedFont {
+    /// Split an owned `babelfont::Font` into a `SharedUnifiedFont` with zero
+    /// glyph cloning (`std::mem::take` moves every glyph into its own `Arc`).
+    pub fn from_font(mut font: babelfont::Font) -> Self {
+        let raw_glyphs = std::mem::take(&mut font.glyphs.0);
+        let mut glyphs = Vec::with_capacity(raw_glyphs.len());
+        let mut glyph_index = HashMap::with_capacity(raw_glyphs.len());
+        let mut glyph_universe = Vec::with_capacity(raw_glyphs.len());
+        for (i, g) in raw_glyphs.into_iter().enumerate() {
+            glyph_index.entry(g.name.clone()).or_insert(i);
+            glyph_universe.push(g.name.clone());
+            glyphs.push(Arc::new(g));
+        }
+        Self {
+            header: Arc::new(font),
+            glyphs,
+            glyph_index,
+            glyph_universe,
+            revision: 1,
+        }
+    }
+
+    pub fn get_glyph(&self, name: &str) -> Option<&babelfont::Glyph> {
+        let idx = *self.glyph_index.get(name)?;
+        self.glyphs.get(idx).map(|g| g.as_ref())
+    }
+
+    pub fn get_glyph_arc(&self, name: &str) -> Option<&Arc<babelfont::Glyph>> {
+        let idx = *self.glyph_index.get(name)?;
+        self.glyphs.get(idx)
+    }
+
+    /// Collect `roots` and all transitively referenced component glyphs present
+    /// in `self.glyphs`.
+    pub fn collect_component_closure<'a, S: AsRef<str>>(
+        &'a self,
+        roots: &[S],
+        include_background: bool,
+    ) -> HashSet<&'a str> {
+        let mut needed: HashSet<&'a str> = HashSet::with_capacity(roots.len());
+        let mut pending: Vec<&'a babelfont::Glyph> = Vec::with_capacity(roots.len());
+        for root in roots {
+            if let Some(glyph) = self.get_glyph(root.as_ref()) {
+                if needed.insert(glyph.name.as_str()) {
+                    pending.push(glyph);
+                }
+            }
+        }
+        while let Some(glyph) = pending.pop() {
+            for layer in &glyph.layers {
+                if !include_background && layer.is_background {
+                    continue;
+                }
+                for shape in &layer.shapes {
+                    if let babelfont::Shape::Component(comp) = shape {
+                        if let Some(dep) = self.get_glyph(comp.reference.as_str()) {
+                            if needed.insert(dep.name.as_str()) {
+                                pending.push(dep);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        needed
+    }
+
+    /// Materialize a full `babelfont::Font` (cloning glyphs). Only used on
+    /// cold full-font export or non-subset paths.
+    pub fn materialize_full(&self) -> babelfont::Font {
+        let mut font = (*self.header).clone();
+        font.glyphs.0 = self.glyphs.iter().map(|g| (**g).clone()).collect();
+        font
+    }
+}
+
 /// Immutable parent of a `FontLayer`.
 #[derive(Debug, Clone)]
 pub enum FontParent {
-    /// Root base font loaded from disk, JSON, or a cloud snapshot.
-    Base(Arc<Font>),
+    /// Root base font stored in zero-copy `SharedUnifiedFont` form (`Arc<Glyph>` per glyph).
+    Base(Arc<SharedUnifiedFont>),
     /// Frozen ancestor delta layer.
     Layer(Arc<FontLayer>),
 }
@@ -185,6 +280,17 @@ pub struct FontLayer {
 impl FontLayer {
     /// Create a fresh layer backed by an immutable base `babelfont::Font`.
     pub fn from_base(base: Arc<Font>) -> Self {
+        let font = Arc::try_unwrap(base).unwrap_or_else(|arc| (*arc).clone());
+        Self::from_font(font)
+    }
+
+    /// Create a fresh layer from an owned `babelfont::Font` with zero glyph cloning.
+    pub fn from_font(font: Font) -> Self {
+        Self::from_shared(Arc::new(SharedUnifiedFont::from_font(font)))
+    }
+
+    /// Create a fresh layer backed directly by a zero-copy `Arc<SharedUnifiedFont>`.
+    pub fn from_shared(base: Arc<SharedUnifiedFont>) -> Self {
         Self {
             parent: FontParent::Base(base),
             delta: FontDelta::default(),
@@ -207,8 +313,8 @@ impl FontLayer {
         (live_continuation, clone_branch)
     }
 
-    /// Return the root `Arc<Font>` at the bottom of the overlay chain.
-    pub fn root_base(&self) -> &Arc<Font> {
+    /// Return the root `Arc<SharedUnifiedFont>` at the bottom of the overlay chain.
+    pub fn root_shared(&self) -> &Arc<SharedUnifiedFont> {
         let mut cursor = &self.parent;
         loop {
             match cursor {
@@ -216,6 +322,11 @@ impl FontLayer {
                 FontParent::Layer(layer) => cursor = &layer.parent,
             }
         }
+    }
+
+    /// Return the root header `Arc<Font>` (with empty `glyphs`) at the bottom of the chain.
+    pub fn root_base(&self) -> &Arc<Font> {
+        &self.root_shared().header
     }
 
     /// Walk the overlay chain from newest (`self`) to oldest (`Base`) to resolve a glyph.
@@ -226,10 +337,29 @@ impl FontLayer {
         let mut cursor = &self.parent;
         loop {
             match cursor {
-                FontParent::Base(base) => return base.glyphs.get(name),
+                FontParent::Base(base) => return base.get_glyph(name),
                 FontParent::Layer(layer) => {
                     if let Some(entry) = layer.delta.glyphs.get(name) {
                         return entry.as_deref();
+                    }
+                    cursor = &layer.parent;
+                }
+            }
+        }
+    }
+
+    /// Walk the overlay chain and return a zero-copy `Arc<Glyph>` clone.
+    pub fn get_glyph_arc(&self, name: &str) -> Option<Arc<Glyph>> {
+        if let Some(entry) = self.delta.glyphs.get(name) {
+            return entry.as_ref().map(Arc::clone);
+        }
+        let mut cursor = &self.parent;
+        loop {
+            match cursor {
+                FontParent::Base(base) => return base.get_glyph_arc(name).map(Arc::clone),
+                FontParent::Layer(layer) => {
+                    if let Some(entry) = layer.delta.glyphs.get(name) {
+                        return entry.as_ref().map(Arc::clone);
                     }
                     cursor = &layer.parent;
                 }
@@ -322,7 +452,7 @@ impl FontLayer {
         let mut cursor = &self.parent;
         loop {
             match cursor {
-                FontParent::Base(base) => return from_base(base),
+                FontParent::Base(base) => return from_base(&base.header),
                 FontParent::Layer(layer) => {
                     if let Some(value) = from_delta(&layer.delta) {
                         return value;
@@ -467,6 +597,67 @@ impl FontLayer {
     /// Apply a `FontDelta` onto `self` (used when promoting a speculative clone to live).
     pub fn apply_delta(&mut self, incoming: &FontDelta) {
         self.delta.merge_from(incoming);
+    }
+
+    /// Build a zero-copy `SharedUnifiedFont` view over this layer, sharing
+    /// `Arc<Glyph>` pointers with the base and any delta layers.
+    pub fn to_shared_unified(&self, revision: u64) -> SharedUnifiedFont {
+        let base_shared = self.root_shared();
+        let flat = self.flatten_delta();
+        let header_dirty = flat.stations.is_some()
+            || flat.axes.is_some()
+            || flat.instances.is_some()
+            || flat.features.is_some()
+            || flat.names.is_some()
+            || flat.first_kern_groups.is_some()
+            || flat.second_kern_groups.is_some()
+            || flat.format_specific.is_some()
+            || flat.upm.is_some()
+            || flat.version.is_some();
+        let header = if !header_dirty {
+            Arc::clone(&base_shared.header)
+        } else {
+            let b = &base_shared.header;
+            Arc::new(Font {
+                upm: self.upm(),
+                version: self.version(),
+                axes: self.axes().to_vec(),
+                cross_axis_mappings: b.cross_axis_mappings.clone(),
+                instances: self.instances().to_vec(),
+                masters: self.stations().to_vec(),
+                glyphs: babelfont::GlyphList(Vec::new()),
+                note: b.note.clone(),
+                date: b.date,
+                names: self.names().clone(),
+                custom_ot_values: b.custom_ot_values.clone(),
+                variation_sequences: b.variation_sequences.clone(),
+                features: self.features().clone(),
+                first_kern_groups: self.first_kern_groups().clone(),
+                second_kern_groups: self.second_kern_groups().clone(),
+                format_specific: self.format_specific().clone(),
+                source: b.source.clone(),
+            })
+        };
+
+        let order = self.glyph_order();
+        let mut glyphs = Vec::with_capacity(order.len());
+        let mut glyph_index = HashMap::with_capacity(order.len());
+        let mut glyph_universe = Vec::with_capacity(order.len());
+        for name in &order {
+            if let Some(arc_g) = self.get_glyph_arc(name.as_str()) {
+                let idx = glyphs.len();
+                glyph_index.entry(arc_g.name.clone()).or_insert(idx);
+                glyph_universe.push(arc_g.name.clone());
+                glyphs.push(arc_g);
+            }
+        }
+        SharedUnifiedFont {
+            header,
+            glyphs,
+            glyph_index,
+            glyph_universe,
+            revision,
+        }
     }
 
     /// Materialize a full `babelfont::Font` (or a subset when `subset_glyphs` is `Some`).

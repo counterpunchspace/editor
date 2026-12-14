@@ -25,7 +25,7 @@ pub mod ydoc;
 
 pub use error::{CoreError, CoreResult};
 pub use handles::{FontHandle, FontOpenOptions};
-pub use layer::{DirtyReport, FontDelta, FontLayer, FontParent};
+pub use layer::{DirtyReport, FontDelta, FontLayer, FontParent, SharedUnifiedFont};
 pub use session::SessionArena;
 
 #[cfg(test)]
