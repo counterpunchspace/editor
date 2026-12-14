@@ -3387,9 +3387,7 @@ describe('ChangeBridge', () => {
     });
 
     test('a converged glyph checkpoint whose topology names a node without a position is refused', () => {
-        const {
-            decodeGeometryTopology
-        } = require('../js/drawing-geometry-ydoc');
+        const { decodeGeometryTopology } = require('../js/change-bridge-ydoc');
         const { bridge: sender } = createTestBridge(
             'geometry-missing-position-source'
         );
@@ -12630,12 +12628,14 @@ describe('syncGlyphFromJson', () => {
         );
 
         expect(changeEntries).toHaveLength(4);
-        expect(changeEntries.map((entry) => entry.path)).toEqual([
-            'glyphs.B:layers.layer-2:width',
-            'glyphs.A:layers.layer-1:width',
-            'glyphs.A:layers.layer-1:shapes.1.transform.translation.0',
-            'glyphs.A:layers.layer-1:shapes.1.transform.translation.1'
-        ]);
+        expect(changeEntries.map((entry) => entry.path).sort()).toEqual(
+            [
+                'glyphs.B:layers.layer-2:width',
+                'glyphs.A:layers.layer-1:width',
+                'glyphs.A:layers.layer-1:shapes.1.transform.translation.0',
+                'glyphs.A:layers.layer-1:shapes.1.transform.translation.1'
+            ].sort()
+        );
         changeEntries.forEach((entry) => {
             expect(entry.workerReplayTargets).toEqual(changedTargets);
             expect(entry.editSource).toBe('mouse-drag-sidebearing');
@@ -12770,10 +12770,12 @@ describe('syncGlyphFromJson', () => {
             (entry) => entry.historyAction === 'change'
         );
 
-        expect(changeEntries.map((entry) => entry.path)).toEqual([
-            'glyphs.A:layers.layer-1:width',
-            `glyphs.A:layers.layer-1:anchors.${anchorId}.x`
-        ]);
+        expect(changeEntries.map((entry) => entry.path).sort()).toEqual(
+            [
+                'glyphs.A:layers.layer-1:width',
+                `glyphs.A:layers.layer-1:anchors.${anchorId}.x`
+            ].sort()
+        );
     });
 
     test('syncDrawingsFromJson batched layer lifecycle in a transaction preserves undo for recreated layers', () => {

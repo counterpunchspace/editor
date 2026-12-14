@@ -43,7 +43,7 @@ import {
     DrawingGeometryIntegrityError,
     readDrawingGeometry,
     writeDrawingGeometry
-} from './drawing-geometry-ydoc';
+} from './change-bridge-ydoc';
 import {
     describeDrawingStationViolation,
     omitRestingDrawingRuntimeKeys,

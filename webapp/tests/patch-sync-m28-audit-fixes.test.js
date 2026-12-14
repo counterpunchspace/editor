@@ -12,7 +12,7 @@ import {
     DRAWING_SHAPE_DATA_KEY,
     DrawingGeometryIntegrityError,
     decodeGeometryTopology
-} from '../js/drawing-geometry-ydoc';
+} from '../js/change-bridge-ydoc';
 import { createLogEntry, resolveHistoryTargetItem } from '../js/change-log';
 import { PatchSyncEngine } from '../js/patch-sync-engine';
 

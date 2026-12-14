@@ -23,7 +23,7 @@ const {
     writeNodePosition,
     topologyEqualsForNodes,
     DRAWING_GEOMETRY_TOPOLOGY_KEY
-} = require('../js/drawing-geometry-ydoc');
+} = require('../js/change-bridge-ydoc');
 
 describe('layer geometry Y.Doc encoding', () => {
     test('packs coordinates as one scalar pair', () => {

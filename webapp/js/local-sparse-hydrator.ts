@@ -21,7 +21,7 @@ import {
     type FontDepsIndex
 } from './filesystem-plugins/cloud-font-deps';
 import { glyphDocumentId } from './filesystem-plugins/cloud-document-set';
-import { generateStableId } from './drawing-geometry-ydoc';
+import { generateStableId } from './change-bridge-ydoc';
 
 type FontDepsRelation = FontDepEdgeKind;
 

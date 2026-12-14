@@ -44,7 +44,7 @@ import {
     resolveFeatureClassGlyphs,
     validateFeatureTag
 } from './opentype-features';
-import { generateStableId } from './drawing-geometry-ydoc';
+import { generateStableId } from './change-bridge-ydoc';
 import { extractPrimaryFeatureIssue } from './feature-error-parser';
 import { pluginSettingsRegistry } from './plugin-settings/plugin-settings-registry';
 import { featureGeneratorEngine } from './skills/feature-generator-engine';

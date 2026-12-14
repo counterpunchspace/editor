@@ -7,7 +7,7 @@ const {
     DrawingGeometryIntegrityError,
     readDrawingGeometry,
     writeDrawingGeometry
-} = require('../js/drawing-geometry-ydoc');
+} = require('../js/change-bridge-ydoc');
 const { toYType } = require('../js/change-bridge-ydoc');
 const { PatchSyncEngine } = require('../js/patch-sync-engine');
 const { WindowSync } = require('../js/window-sync');

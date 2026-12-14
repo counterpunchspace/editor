@@ -8,7 +8,7 @@ import { deriveEditKindsFromOperations } from '../js/recomposition-closure';
 import {
     splitShapesForYDoc,
     writeDrawingGeometry
-} from '../js/drawing-geometry-ydoc';
+} from '../js/change-bridge-ydoc';
 import { deleteYPath, drawingToYMap, setYPath } from '../js/change-bridge-ydoc';
 import { PatchSyncEngine } from '../js/patch-sync-engine';
 import { WindowSync } from '../js/window-sync';

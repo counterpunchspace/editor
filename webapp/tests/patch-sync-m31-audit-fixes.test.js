@@ -5,7 +5,7 @@ import {
     DRAWING_SHAPE_DATA_KEY,
     readDrawingGeometry,
     writeDrawingGeometry
-} from '../js/drawing-geometry-ydoc';
+} from '../js/change-bridge-ydoc';
 import { setKerningPairValueOnStation } from '../js/kerning-utils';
 import {
     matchGlyphNamePrefix,

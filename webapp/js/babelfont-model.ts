@@ -86,10 +86,7 @@ import type {
 import { applyGlyphRenameUiContext } from './rename-glyphs-ui-context';
 import { assertGlyphRenamePreflight } from './rename-glyphs-preflight';
 import { applyGlyphDeleteUiContext } from './delete-glyphs-ui-context';
-import {
-    generateStableId,
-    topologyEqualsForNodes
-} from './drawing-geometry-ydoc';
+import { generateStableId, topologyEqualsForNodes } from './change-bridge-ydoc';
 import {
     countDeletedGlyphTokensInFeatureCode,
     collectFeatureLinesReferencingDeletedGlyphs,

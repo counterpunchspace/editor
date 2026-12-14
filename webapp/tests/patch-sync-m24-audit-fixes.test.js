@@ -5,7 +5,7 @@ const {
     decodeGeometryTopology,
     readDrawingGeometry,
     writeDrawingGeometry
-} = require('../js/drawing-geometry-ydoc');
+} = require('../js/change-bridge-ydoc');
 const {
     MissingDrawingError,
     setYPath,

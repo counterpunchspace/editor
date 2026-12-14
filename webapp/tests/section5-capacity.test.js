@@ -1,6 +1,6 @@
 import * as Y from 'yjs';
 import { jsonToCoreFontMap, toYType } from '../js/change-bridge-ydoc';
-import { writeDrawingGeometry } from '../js/drawing-geometry-ydoc';
+import { writeDrawingGeometry } from '../js/change-bridge-ydoc';
 import { writeFontDepsYMap } from '../js/filesystem-plugins/cloud-font-deps';
 import { fillGlyphYMap } from '../js/change-bridge-ydoc';
 

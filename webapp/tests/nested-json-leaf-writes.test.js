@@ -18,7 +18,7 @@ const {
     readDrawingGeometry,
     DRAWING_GEOMETRY_TOPOLOGY_KEY,
     DRAWING_NODE_POSITIONS_KEY
-} = require('../js/drawing-geometry-ydoc');
+} = require('../js/change-bridge-ydoc');
 
 function captureIncremental(doc, mutate) {
     const stateVector = Y.encodeStateVector(doc);
@@ -275,7 +275,7 @@ describe('nested JSON leaf writes', () => {
             writeDrawingGeometry,
             writeNodePosition,
             readDrawingGeometry
-        } = require('../js/drawing-geometry-ydoc');
+        } = require('../js/change-bridge-ydoc');
 
         const shapes = [
             {
@@ -311,7 +311,7 @@ describe('nested JSON leaf writes', () => {
         const {
             writeDrawingGeometry,
             readDrawingGeometry
-        } = require('../js/drawing-geometry-ydoc');
+        } = require('../js/change-bridge-ydoc');
 
         const base = [
             {
@@ -461,7 +461,7 @@ describe('nested JSON leaf writes', () => {
             writeDrawingGeometry,
             writeNodePosition,
             readDrawingGeometry
-        } = require('../js/drawing-geometry-ydoc');
+        } = require('../js/change-bridge-ydoc');
 
         const shapes = [
             {
@@ -497,7 +497,7 @@ describe('nested JSON leaf writes', () => {
             readDrawingGeometry,
             assertDrawingGeometryComplete,
             DRAWING_NODE_POSITIONS_KEY
-        } = require('../js/drawing-geometry-ydoc');
+        } = require('../js/change-bridge-ydoc');
 
         const base = [
             {
@@ -576,7 +576,7 @@ describe('nested JSON leaf writes', () => {
             writeDrawingGeometry,
             writeNodePosition,
             DRAWING_GEOMETRY_TOPOLOGY_KEY
-        } = require('../js/drawing-geometry-ydoc');
+        } = require('../js/change-bridge-ydoc');
 
         const nodes = [];
         for (let i = 0; i < 40; i++) {

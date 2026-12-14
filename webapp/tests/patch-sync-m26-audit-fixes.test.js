@@ -11,7 +11,7 @@ import {
     DrawingGeometryIntegrityError,
     readDrawingGeometry,
     reconstructShapesFromGeometry
-} from '../js/drawing-geometry-ydoc';
+} from '../js/change-bridge-ydoc';
 import { PatchSyncEngine } from '../js/patch-sync-engine';
 
 function makeMinimalFontJson() {

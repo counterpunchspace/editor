@@ -35,7 +35,7 @@ import {
     decodePackedXY,
     DRAWING_NODE_POSITIONS_KEY,
     DRAWING_SHAPE_DATA_KEY
-} from './drawing-geometry-ydoc';
+} from './change-bridge-ydoc';
 import { isGlyphRevisionPath } from './filesystem-plugins/cloud-document-set';
 import { listOverviewGlyphRecords } from './filesystem-plugins/cloud-glyph-catalog';
 import {

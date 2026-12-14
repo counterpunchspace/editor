@@ -12,7 +12,7 @@ import {
     DRAWING_GEOMETRY_TOPOLOGY_KEY,
     DRAWING_SHAPE_DATA_KEY,
     writeDrawingGeometry
-} from '../js/drawing-geometry-ydoc';
+} from '../js/change-bridge-ydoc';
 import {
     assertUpdateIntegrates,
     ClockGapError

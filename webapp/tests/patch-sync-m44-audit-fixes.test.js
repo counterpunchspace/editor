@@ -13,7 +13,7 @@ import {
     PatchSyncEngine,
     DrawingInvariantError
 } from '../js/patch-sync-engine';
-import { DrawingGeometryIntegrityError } from '../js/drawing-geometry-ydoc';
+import { DrawingGeometryIntegrityError } from '../js/change-bridge-ydoc';
 import { listAutomaticLigatureGlyphNames } from '../js/recomposition-closure';
 import { createRemoteCascadePreviewHost } from '../js/change-bridge-init';
 import { RecordListDragController } from '../js/font-info';

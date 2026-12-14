@@ -9,7 +9,7 @@
 import * as Y from './rust-yrs';
 import { getRustDocBackend } from './rust-doc-store';
 import { ensureCoreHasGlyphsMapV1 } from './rust-yrs';
-import { generateStableId, isDeepEqual } from './babelfont-model';
+import { isDeepEqual } from './babelfont-model';
 import {
     describeDrawingStationViolation,
     describeRestingDrawingViolation,
@@ -23,20 +23,6 @@ import {
 import { flattenKerningMap } from './delete-glyphs-preflight';
 import { recordCollabTrace } from './collab-trace';
 import {
-    decodePackedXY,
-    DrawingGeometryIntegrityError,
-    geometryHasNormalizedStorage,
-    getDrawingTopology,
-    DRAWING_GEOMETRY_TOPOLOGY_KEY,
-    DRAWING_NODE_POSITIONS_KEY,
-    DRAWING_SHAPE_DATA_KEY,
-    isYTypeNewInCurrentTransaction,
-    readDrawingGeometry,
-    recordLateDrawingChildMap,
-    writeDrawingGeometry,
-    writeNodePosition
-} from './drawing-geometry-ydoc';
-import {
     isPlainObject,
     isYArray,
     isYMap,
@@ -47,6 +33,364 @@ import {
     yMapKeys,
     yMapSize
 } from './yjs-prelim';
+
+// ── Normalized Drawing Geometry (delegated to counterpunch-core) ─────
+
+export const GEOMETRY_TOPOLOGY_VERSION = 1;
+export const DRAWING_GEOMETRY_TOPOLOGY_KEY = 'geometryTopology';
+export const DRAWING_NODE_POSITIONS_KEY = 'nodePositionsById';
+export const DRAWING_SHAPE_DATA_KEY = 'shapeDataById';
+
+export type PathGeometryShape = {
+    id: string;
+    k: 'P';
+    c: boolean;
+    n: string[];
+    t: string[];
+    s: boolean[];
+};
+export type ComponentGeometryShape = { id: string; k: 'C' };
+export type GeometryShape = PathGeometryShape | ComponentGeometryShape;
+export type GeometryTopology = {
+    v: number;
+    g: number;
+    shapes: GeometryShape[];
+};
+
+export class DrawingGeometryIntegrityError extends TypeError {
+    constructor(message: string) {
+        super(message);
+        this.name = 'DrawingGeometryIntegrityError';
+    }
+}
+
+export function isYTypeNewInCurrentTransaction(
+    type: Y.Map<unknown> | Y.Array<unknown>
+): boolean {
+    const doc = type.doc;
+    return (
+        !doc ||
+        (doc._currentTxnId > 0 && type._createdInTxnId === doc._currentTxnId)
+    );
+}
+
+export function recordLateDrawingChildMap(
+    drawingMap: Y.Map<unknown>,
+    key: string
+): void {
+    if (isYTypeNewInCurrentTransaction(drawingMap)) return;
+    const glyphMap = drawingMap.parent?.parent;
+    const glyphName =
+        glyphMap instanceof Y.Map ? yMapGet(glyphMap, 'name') : undefined;
+    const drawingId = drawingMap._item?.parentSub;
+    recordCollabTrace(
+        'drawing-child-map-created-late',
+        typeof glyphName === 'string' ? [glyphName] : [],
+        { drawing: typeof drawingId === 'string' ? drawingId : null, key }
+    );
+}
+
+export function generateStableId(): string {
+    if (
+        typeof crypto !== 'undefined' &&
+        typeof crypto.randomUUID === 'function'
+    ) {
+        return crypto.randomUUID();
+    }
+    return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function rethrowRustGeometryError(err: unknown): never {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.startsWith('INTEGRITY:')) {
+        throw new DrawingGeometryIntegrityError(msg.slice('INTEGRITY:'.length));
+    }
+    if (msg.startsWith('TYPE:')) {
+        throw new TypeError(msg.slice('TYPE:'.length));
+    }
+    throw new TypeError(msg);
+}
+
+export function encodePackedXY(x: unknown, y: unknown): string {
+    const nx = Number(x);
+    const ny = Number(y);
+    if (!Number.isFinite(nx) || !Number.isFinite(ny)) {
+        throw new TypeError('Node coordinates must be finite numbers.');
+    }
+    return `${nx} ${ny}`;
+}
+
+export function decodePackedXY(packed: unknown): { x: number; y: number } {
+    if (typeof packed !== 'string') {
+        throw new TypeError('Packed node position must be a string.');
+    }
+    const parts = packed.split(' ');
+    if (parts.length !== 2) {
+        throw new TypeError('Packed node position must be "x y".');
+    }
+    const x = Number(parts[0]);
+    const y = Number(parts[1]);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+        throw new TypeError('Packed node position must be finite.');
+    }
+    return { x, y };
+}
+
+export function encodeGeometryTopology(topology: GeometryTopology): string {
+    try {
+        return getRustDocBackend().ydoc_encode_geometry_topology!(
+            JSON.stringify(topology)
+        );
+    } catch (err) {
+        throw new TypeError(err instanceof Error ? err.message : String(err));
+    }
+}
+
+export function decodeGeometryTopology(raw: unknown): GeometryTopology {
+    if (typeof raw !== 'string') {
+        throw new TypeError('geometryTopology must be a JSON string.');
+    }
+    try {
+        return JSON.parse(
+            getRustDocBackend().ydoc_decode_geometry_topology!(raw)
+        ) as GeometryTopology;
+    } catch (err) {
+        throw new TypeError(err instanceof Error ? err.message : String(err));
+    }
+}
+
+function ensureInputShapeAndNodeIds(shapes: unknown[]): void {
+    for (const raw of shapes) {
+        if (!isPlainObject(raw)) continue;
+        if (typeof raw.id !== 'string' || !raw.id) raw.id = generateStableId();
+        if (Array.isArray(raw.nodes)) {
+            for (const node of raw.nodes) {
+                if (
+                    isPlainObject(node) &&
+                    (typeof node.id !== 'string' || !node.id)
+                ) {
+                    node.id = generateStableId();
+                }
+            }
+        }
+    }
+}
+
+export function splitShapesForYDoc(shapes: unknown[]): {
+    topology: GeometryTopology;
+    positions: Record<string, string>;
+    shapeData: Record<string, Record<string, unknown>>;
+} {
+    ensureInputShapeAndNodeIds(shapes);
+    try {
+        return JSON.parse(
+            getRustDocBackend().ydoc_split_shapes_for_ydoc!(
+                JSON.stringify(shapes)
+            )
+        );
+    } catch (err) {
+        rethrowRustGeometryError(err);
+    }
+}
+
+export function reconstructShapesFromGeometry(
+    topology: GeometryTopology,
+    positions: Record<string, unknown>,
+    shapeData: Record<string, unknown>
+): Record<string, unknown>[] {
+    try {
+        return JSON.parse(
+            getRustDocBackend().ydoc_reconstruct_shapes_from_geometry!(
+                JSON.stringify(topology),
+                JSON.stringify(positions ?? {}),
+                JSON.stringify(shapeData ?? {})
+            )
+        );
+    } catch (err) {
+        rethrowRustGeometryError(err);
+    }
+}
+
+function requireGeometryChildMap(
+    drawingMap: Y.Map<unknown>,
+    key: string
+): Y.Map<unknown> {
+    const childMap = yMapGet(drawingMap, key);
+    if (!isYMap(childMap)) {
+        throw new DrawingGeometryIntegrityError(
+            childMap === undefined
+                ? `The drawing’s geometry has no ${key} map.`
+                : `The drawing’s ${key} is not a map.`
+        );
+    }
+    return childMap;
+}
+
+export function writeDrawingGeometry(
+    drawingMap: Y.Map<unknown>,
+    shapes: unknown[],
+    toY: (value: unknown) => unknown = (value) => value
+): void {
+    ensureInputShapeAndNodeIds(shapes);
+    const doc = drawingMap.doc;
+    if (doc && drawingMap.rustRefId > 0) {
+        doc.transact(() => {
+            if (!yMapHas(drawingMap, DRAWING_GEOMETRY_TOPOLOGY_KEY)) {
+                if (!isYMap(yMapGet(drawingMap, DRAWING_NODE_POSITIONS_KEY))) {
+                    recordLateDrawingChildMap(
+                        drawingMap,
+                        DRAWING_NODE_POSITIONS_KEY
+                    );
+                }
+                if (!isYMap(yMapGet(drawingMap, DRAWING_SHAPE_DATA_KEY))) {
+                    recordLateDrawingChildMap(
+                        drawingMap,
+                        DRAWING_SHAPE_DATA_KEY
+                    );
+                }
+            }
+            try {
+                getRustDocBackend().yrs_map_write_drawing_geometry!(
+                    doc.handle,
+                    drawingMap.rustRefId,
+                    JSON.stringify(shapes)
+                );
+            } catch (err) {
+                rethrowRustGeometryError(err);
+            }
+        });
+        return;
+    }
+    const { topology, positions, shapeData } = splitShapesForYDoc(shapes);
+    const prevRaw = yMapGet(drawingMap, DRAWING_GEOMETRY_TOPOLOGY_KEY);
+    const prev = prevRaw !== undefined ? decodeGeometryTopology(prevRaw) : null;
+    topology.g = (prev?.g ?? 0) + 1;
+    drawingMap.set(
+        DRAWING_GEOMETRY_TOPOLOGY_KEY,
+        encodeGeometryTopology(topology)
+    );
+    const ensurePrelimChild = (key: string): Y.Map<unknown> => {
+        const cur = yMapGet(drawingMap, key);
+        if (isYMap(cur)) return cur;
+        if (prev)
+            throw new DrawingGeometryIntegrityError(
+                `The drawing’s geometry has no ${key} map.`
+            );
+        const m = new Y.Map<unknown>();
+        drawingMap.set(key, m);
+        return m;
+    };
+    const posMap = ensurePrelimChild(DRAWING_NODE_POSITIONS_KEY);
+    for (const [k, v] of Object.entries(positions)) {
+        if (yMapGet(posMap, k) !== v) posMap.set(k, v);
+    }
+    const sdMap = ensurePrelimChild(DRAWING_SHAPE_DATA_KEY);
+    for (const [k, v] of Object.entries(shapeData)) {
+        sdMap.set(k, toY(v));
+    }
+}
+
+export function assertDrawingGeometryComplete(
+    drawingMap: Y.Map<unknown>
+): void {
+    const doc = drawingMap.doc;
+    if (doc && drawingMap.rustRefId > 0) {
+        try {
+            getRustDocBackend().yrs_map_assert_drawing_geometry_complete!(
+                doc.handle,
+                drawingMap.rustRefId
+            );
+        } catch (err) {
+            rethrowRustGeometryError(err);
+        }
+        return;
+    }
+    if (!yMapHas(drawingMap, DRAWING_GEOMETRY_TOPOLOGY_KEY)) return;
+    reconstructShapesFromGeometry(
+        decodeGeometryTopology(
+            yMapGet(drawingMap, DRAWING_GEOMETRY_TOPOLOGY_KEY)
+        ),
+        requireGeometryChildMap(
+            drawingMap,
+            DRAWING_NODE_POSITIONS_KEY
+        ).toJSON(),
+        requireGeometryChildMap(drawingMap, DRAWING_SHAPE_DATA_KEY).toJSON()
+    );
+}
+
+export function readDrawingGeometry(
+    drawingMap: Y.Map<unknown>
+): Record<string, unknown>[] | null {
+    const doc = drawingMap.doc;
+    if (doc && drawingMap.rustRefId > 0) {
+        try {
+            const raw = getRustDocBackend().yrs_map_read_drawing_geometry!(
+                doc.handle,
+                drawingMap.rustRefId
+            );
+            return raw === undefined || raw === null ? null : JSON.parse(raw);
+        } catch (err) {
+            rethrowRustGeometryError(err);
+        }
+    }
+    const rawTopo = yMapGet(drawingMap, DRAWING_GEOMETRY_TOPOLOGY_KEY);
+    if (rawTopo === undefined) return null;
+    return reconstructShapesFromGeometry(
+        decodeGeometryTopology(rawTopo),
+        requireGeometryChildMap(
+            drawingMap,
+            DRAWING_NODE_POSITIONS_KEY
+        ).toJSON(),
+        requireGeometryChildMap(drawingMap, DRAWING_SHAPE_DATA_KEY).toJSON()
+    );
+}
+
+export function writeNodePosition(
+    drawingMap: Y.Map<unknown>,
+    nodeId: string,
+    x: number,
+    y: number
+): void {
+    const posMap = requireGeometryChildMap(
+        drawingMap,
+        DRAWING_NODE_POSITIONS_KEY
+    );
+    const packed = encodePackedXY(x, y);
+    if (yMapGet(posMap, nodeId) !== packed) posMap.set(nodeId, packed);
+}
+
+export function geometryHasNormalizedStorage(
+    drawingMap: Y.Map<unknown>
+): boolean {
+    return yMapHas(drawingMap, DRAWING_GEOMETRY_TOPOLOGY_KEY);
+}
+
+export function getDrawingTopology(
+    drawingMap: Y.Map<unknown>
+): GeometryTopology {
+    return decodeGeometryTopology(
+        yMapGet(drawingMap, DRAWING_GEOMETRY_TOPOLOGY_KEY)
+    );
+}
+
+export function topologyEqualsForNodes(
+    previousNodes: unknown[],
+    nextNodes: unknown[]
+): boolean {
+    if (previousNodes.length !== nextNodes.length) return false;
+    return previousNodes.every((node, index) => {
+        const prev = isPlainObject(node) ? node : null;
+        const next = isPlainObject(nextNodes[index]) ? nextNodes[index] : null;
+        return Boolean(
+            prev &&
+            next &&
+            prev.id === next.id &&
+            typeof next.nodetype === 'string' &&
+            prev.nodetype === next.nodetype &&
+            (prev.smooth === true) === (next.smooth === true)
+        );
+    });
+}
 
 type Unsafe = ReturnType<typeof JSON.parse>;
 
@@ -814,7 +1158,13 @@ export function buildDrawingDiffDeltaWithOldValues(
         YMAP_INFRASTRUCTURE_KEYS.has(key);
     const valuesEqual = options?.isEqual ?? isDeepEqual;
 
-    for (const [key, value] of Object.entries(drawingJson)) {
+    const isCollectionKey = (k: string) =>
+        k === 'shapes' || k === 'anchors' || k === 'guides';
+    const orderedEntries = [
+        ...Object.entries(drawingJson).filter(([k]) => !isCollectionKey(k)),
+        ...Object.entries(drawingJson).filter(([k]) => isCollectionKey(k))
+    ];
+    for (const [key, value] of orderedEntries) {
         if (isSkippedKey(key)) {
             continue;
         }
@@ -1168,15 +1518,39 @@ export function toYType(value: unknown): unknown {
  * Fill a glyph Y.Map using the live editor conventions: `layers` is a Y.Map
  * keyed by drawing id, `layerOrder` is the display order.
  */
+function rethrowRustRestingWriteError(err: unknown, context: string): never {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.startsWith('RESTING_WRITE:')) {
+        throw new RestingDrawingWriteError(
+            msg.slice('RESTING_WRITE:'.length),
+            context
+        );
+    }
+    throw err;
+}
+
 export function fillGlyphYMap(
     glyphJson: Record<string, unknown>,
     glyphMap: Y.Map<unknown>
 ): void {
+    const doc = glyphMap.doc;
+    if (doc && glyphMap.rustRefId > 0) {
+        doc.transact(() => {
+            try {
+                getRustDocBackend().yrs_map_fill_glyph!(
+                    doc.handle,
+                    glyphMap.rustRefId,
+                    JSON.stringify(glyphJson)
+                );
+            } catch (err) {
+                rethrowRustRestingWriteError(err, 'glyph creation');
+            }
+        });
+        return;
+    }
     let wroteLayers = false;
     for (const [gk, gv] of Object.entries(glyphJson)) {
-        if (gv === undefined) {
-            continue;
-        }
+        if (gv === undefined) continue;
         if (gk === 'layers' && Array.isArray(gv)) {
             const drawingsMap = new Y.Map();
             const drawingOrder = new Y.Array<unknown>();
@@ -1202,31 +1576,23 @@ export function fillGlyphYMap(
             glyphMap.set('layers', drawingsMap);
             glyphMap.set('layerOrder', drawingOrder);
             wroteLayers = true;
-        } else if (
-            gk === 'layers' &&
-            gv &&
-            typeof gv === 'object' &&
-            !Array.isArray(gv)
-        ) {
+        } else if (gk === 'layers' && isPlainObject(gv)) {
             const drawingsMap = new Y.Map();
             const drawingOrder = new Y.Array<unknown>();
-            for (const [drawingKey, drawingValue] of Object.entries(
-                gv as Record<string, unknown>
-            )) {
+            for (const [drawingKey, drawingValue] of Object.entries(gv)) {
                 if (!isPlainObject(drawingValue)) {
                     throw new RestingDrawingWriteError(
                         `drawing “${drawingKey}” is not a plain object`,
                         'glyph creation'
                     );
                 }
-                const drawingJson = drawingValue;
-                if (drawingJson.id !== drawingKey) {
+                if (drawingValue.id !== drawingKey) {
                     throw new RestingDrawingWriteError(
-                        `drawing id “${String(drawingJson.id)}” does not match its key “${drawingKey}”`,
+                        `drawing id “${String(drawingValue.id)}” does not match its key “${drawingKey}”`,
                         'glyph creation'
                     );
                 }
-                drawingsMap.set(drawingKey, drawingToYMap(drawingJson));
+                drawingsMap.set(drawingKey, drawingToYMap(drawingValue));
                 drawingOrder.push([drawingKey]);
             }
             glyphMap.set('layers', drawingsMap);
@@ -1244,111 +1610,59 @@ export function fillGlyphYMap(
     }
 }
 
-function writeFontMapCommonEntry(
-    fontMap: Y.Map<unknown>,
-    key: string,
-    value: unknown
-): boolean {
-    if (key === 'masters' && Array.isArray(value)) {
-        fontMap.set(
-            key,
-            toYType(
-                value.map((station) => {
-                    if (!isPlainObject(station)) {
-                        return station;
-                    }
-                    return {
-                        ...station,
-                        kerning: flattenKerningMap(station.kerning),
-                        kerning_rtl: flattenKerningMap(station.kerning_rtl)
-                    };
-                })
-            )
-        );
-        return true;
-    }
-    if (MEMBERSHIP_DICT_KEYS.has(key) && isPlainObject(value)) {
-        const groups = new Y.Map<unknown>();
-        writeKernGroupsMap(groups, value as Record<string, unknown>);
-        fontMap.set(key, groups);
-        return true;
-    }
-    return false;
-}
-
-/**
- * Populate font-core: every non-glyph field, plus `glyphOrder`.
- * Outline bodies belong in per-glyph Y.Docs, not here.
- */
 export function jsonToCoreFontMap(
     json: Record<string, unknown>,
     fontMap: Y.Map<unknown>
 ): void {
-    const residentGlyphNames = Array.isArray(json.glyphs)
-        ? (json.glyphs as Record<string, unknown>[])
-              .map((glyph) =>
-                  typeof glyph?.name === 'string' ? glyph.name : ''
-              )
-              .filter((name) => name.length > 0)
-        : json.glyphs &&
-            typeof json.glyphs === 'object' &&
-            !Array.isArray(json.glyphs)
-          ? Object.values(json.glyphs as Record<string, unknown>)
-                .map((glyph) =>
-                    glyph &&
-                    typeof glyph === 'object' &&
-                    typeof (glyph as Record<string, unknown>).name === 'string'
-                        ? String((glyph as Record<string, unknown>).name)
-                        : ''
-                )
-                .filter((name) => name.length > 0)
-          : [];
-    const explicitGlyphOrder = Array.isArray(json.glyphOrder)
-        ? (json.glyphOrder as unknown[])
-              .map(String)
-              .filter((name) => name.length > 0)
-        : [];
-    const glyphNames =
-        explicitGlyphOrder.length > 0 &&
-        explicitGlyphOrder.length >= residentGlyphNames.length
-            ? explicitGlyphOrder
-            : residentGlyphNames;
-    for (const [key, value] of Object.entries(json)) {
-        if (key === 'glyphs' || key === 'fontDeps' || key === 'glyphOrder') {
-            continue;
-        }
-        if (key === 'format_specific' && isPlainObject(value)) {
-            const cloned = { ...value };
-            delete cloned['com.counterpunch.cloud'];
-            if (Object.keys(cloned).length) {
-                fontMap.set(key, toYType(cloned));
-            }
-            continue;
-        }
-        if (writeFontMapCommonEntry(fontMap, key, value)) {
-            continue;
-        }
-        fontMap.set(key, toYType(value));
+    const doc = fontMap.doc;
+    if (doc && fontMap.rustRefId > 0) {
+        doc.transact(() => {
+            getRustDocBackend().yrs_map_json_to_core_font!(
+                doc.handle,
+                fontMap.rustRefId,
+                JSON.stringify(json)
+            );
+        });
+        return;
     }
     const glyphOrder = new Y.Array<unknown>();
-    glyphOrder.push(glyphNames);
+    const names = Array.isArray(json.glyphOrder)
+        ? json.glyphOrder.map(String).filter(Boolean)
+        : Array.isArray(json.glyphs)
+          ? (json.glyphs as Record<string, unknown>[])
+                .map((g) => (typeof g?.name === 'string' ? g.name : ''))
+                .filter(Boolean)
+          : [];
+    for (const [key, value] of Object.entries(json)) {
+        if (key === 'glyphs' || key === 'fontDeps' || key === 'glyphOrder')
+            continue;
+        fontMap.set(key, toYType(value));
+    }
+    glyphOrder.push(names);
     fontMap.set('glyphOrder', glyphOrder);
 }
 
-/**
- * Populate a Y.Map from a babelfont Font JSON object.
- *
- * Glyphs are stored as a Y.Map keyed by glyph name (not an array).
- * Within each glyph, drawings are stored as a Y.Map keyed by drawing id.
- * Everything else follows the normal JSON→Y.Type mapping.
- */
 export function jsonToYDoc(
     json: Record<string, unknown>,
     fontMap: Y.Map<unknown>
 ): void {
+    const doc = fontMap.doc;
+    if (doc && fontMap.rustRefId > 0) {
+        doc.transact(() => {
+            try {
+                getRustDocBackend().yrs_map_json_to_ydoc!(
+                    doc.handle,
+                    fontMap.rustRefId,
+                    JSON.stringify(json)
+                );
+            } catch (err) {
+                rethrowRustRestingWriteError(err, 'glyph creation');
+            }
+        });
+        return;
+    }
     for (const [key, value] of Object.entries(json)) {
         if (key === 'glyphs' && Array.isArray(value)) {
-            // Glyphs → Y.Map keyed by name
             const glyphsMap = new Y.Map();
             const glyphOrder = new Y.Array<unknown>();
             for (const glyphJson of value as Record<string, unknown>[]) {
@@ -1360,7 +1674,7 @@ export function jsonToYDoc(
             }
             fontMap.set('glyphs', glyphsMap);
             fontMap.set('glyphOrder', glyphOrder);
-        } else if (!writeFontMapCommonEntry(fontMap, key, value)) {
+        } else {
             fontMap.set(key, toYType(value));
         }
     }
@@ -1396,54 +1710,56 @@ function getOrderedMapEntries(
     return entries;
 }
 
-function fromYGlyphMap(glyphMap: Y.Map<unknown>): Record<string, unknown> {
-    const glyphJson: Record<string, unknown> = {};
-
-    yMapForEach(glyphMap, (value: unknown, key: string) => {
-        if (key === 'codepoints' && isYMap(value)) {
-            glyphJson[key] = membershipMapToArray(value, true);
-        } else if (key !== 'layers' && key !== 'layerOrder') {
-            glyphJson[key] = fromYType(value);
-        }
-    });
-
-    const drawingsMap = yMapGet(glyphMap, 'layers');
-    if (drawingsMap instanceof Y.Map) {
-        const drawings: Record<string, unknown>[] = [];
-        for (const [drawingId, drawingValue] of getOrderedMapEntries(
-            drawingsMap,
-            yMapGet(glyphMap, 'layerOrder')
-        )) {
-            const drawingJson = fromYDrawing(drawingValue);
-            if (!isPlainObject(drawingJson)) {
-                throw new MissingDrawingError(
-                    `Drawing “${drawingId}” is not a map in the document.`
-                );
-            }
-            // The id is never filled in from the map key: a drawing without
-            // its own id lost it, and that must surface.
-            if (drawingJson.id !== drawingId) {
-                throw new MissingDrawingError(
-                    `Drawing “${drawingId}” has ${
-                        typeof drawingJson.id === 'string' && drawingJson.id
-                            ? `the id “${drawingJson.id}”`
-                            : 'no id'
-                    } in the document.`
-                );
-            }
-            drawings.push(drawingJson);
-        }
-        glyphJson.layers = drawings;
+function rethrowRustYDocReadError(err: unknown): never {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.startsWith('MISSING_DRAWING:')) {
+        throw new MissingDrawingError(msg.slice('MISSING_DRAWING:'.length));
     }
-
-    return glyphJson;
+    if (msg.startsWith('INTEGRITY:')) {
+        throw new DrawingGeometryIntegrityError(msg.slice('INTEGRITY:'.length));
+    }
+    if (msg.startsWith('TYPE:')) {
+        throw new TypeError(msg.slice('TYPE:'.length));
+    }
+    throw new Error(msg);
 }
 
-// ── Y.Doc → JSON ────────────────────────────────────────────────────
+function parseRustYDocReadResult(raw: string): unknown {
+    const parsed = JSON.parse(raw) as unknown;
+    if (
+        parsed &&
+        typeof parsed === 'object' &&
+        (parsed as Record<string, unknown>).__ydocReadEnvelope === true
+    ) {
+        const env = parsed as {
+            v: unknown;
+            t: Array<{
+                glyphs: string[];
+                order: string;
+                deleted: string[];
+                repeated: string[];
+            }>;
+        };
+        for (const tr of env.t) {
+            recordCollabTrace('keyed-pair-order-skipped', tr.glyphs, {
+                order: tr.order,
+                deleted: tr.deleted,
+                repeated: tr.repeated
+            });
+        }
+        return env.v;
+    }
+    return parsed;
+}
 
-/**
- * Convert a Yjs shared type back into a plain JS value.
- */
+function drawingGlyphName(drawingMap: Y.Map<unknown>): string | undefined {
+    const glyphMap = drawingMap.parent?.parent;
+    const name = glyphMap instanceof Y.Map ? yMapGet(glyphMap, 'name') : null;
+    return typeof name === 'string' ? name : undefined;
+}
+
+// ── Y.Doc → JSON (delegated to counterpunch-core::ydoc_read) ────────
+
 export function fromYType(value: unknown): unknown {
     if (value instanceof Y.Text) {
         throw new TypeError(
@@ -1451,24 +1767,35 @@ export function fromYType(value: unknown): unknown {
         );
     }
     if (value instanceof Y.Map) {
-        const obj: Record<string, unknown> = {};
-
-        if (yMapGet(value, 'layers') instanceof Y.Map) {
-            return fromYGlyphMap(value);
+        if (value.doc && value.rustRefId > 0) {
+            const sub =
+                typeof value._item?.parentSub === 'string'
+                    ? value._item.parentSub
+                    : undefined;
+            try {
+                return parseRustYDocReadResult(
+                    getRustDocBackend().yrs_map_from_ytype!(
+                        value.doc.handle,
+                        value.rustRefId,
+                        sub,
+                        isDrawingYMap(value),
+                        drawingGlyphName(value)
+                    )
+                );
+            } catch (err) {
+                rethrowRustYDocReadError(err);
+            }
         }
-
+        // Detached/prelim Y.Map fallback
+        if (yMapGet(value, 'layers') instanceof Y.Map) {
+            return fromYGlyphMapPrelim(value);
+        }
         if (
             typeof value._item?.parentSub === 'string' &&
             MEMBERSHIP_DICT_KEYS.has(value._item.parentSub)
         ) {
             return kernGroupsFromY(value);
         }
-
-        // A drawing map: an entry of a glyph's `layers` map, or a detached
-        // map with its geometry or keyed maps. Rooms written before every
-        // drawing map was created with those hold a drawing without shapes,
-        // anchors or guides as its plain keys alone, so where a map sits,
-        // not what it holds, says that it is a drawing.
         if (
             isDrawingYMap(value) ||
             geometryHasNormalizedStorage(value) ||
@@ -1477,269 +1804,133 @@ export function fromYType(value: unknown): unknown {
             (yMapHas(value, 'guidesById') &&
                 yMapGet(value, 'guidesById') instanceof Y.Map)
         ) {
-            return fromYDrawingMap(value);
+            return fromYDrawingMapPrelim(value);
         }
-
-        // Fast path: attached plain data maps (axes, masters, instances,
-        // kerning, anchors, guides, format_specific, names, etc.) convert in
-        // a single Rust `ymap_to_json` call instead of per-key WASM crossings.
-        const sub = value._item?.parentSub;
-        if (
-            value.doc &&
-            sub !== 'font' &&
-            sub !== 'glyphs' &&
-            sub !== 'features' &&
-            !yMapHas(value, 'featuresById')
-        ) {
-            return value.toJSON();
-        }
-
+        const obj: Record<string, unknown> = {};
         yMapForEach(value, (v: unknown, k: string) => {
-            if (k === 'featuresById' || k === 'featureOrder') {
-                return;
-            }
-            if (MEMBERSHIP_DICT_KEYS.has(k)) {
-                obj[k] = kernGroupsFromY(v);
-                return;
-            }
-            obj[k] = fromYType(v);
+            if (k === 'featuresById' || k === 'featureOrder') return;
+            obj[k] = MEMBERSHIP_DICT_KEYS.has(k)
+                ? kernGroupsFromY(v)
+                : fromYType(v);
         });
-        if (
-            yMapHas(value, 'featuresById') &&
-            isYMap(yMapGet(value, 'featuresById'))
-        ) {
-            const byId = yMapGet(value, 'featuresById');
-            const order = yMapGet(value, 'featureOrder');
-            if (!isYMap(byId) || !isYArray(order)) {
-                // One half of the pair without the other lost the rest.
-                throw new MissingDrawingError(
-                    'The features are damaged in the document: featureOrder is missing or not a list.'
-                );
-            }
-            const features: unknown[] = [];
-            for (const id of readIndexedPairIds(byId, order, 'features')) {
-                const entry = yMapGet(byId, id);
-                if (!isYMap(entry)) {
-                    throw new MissingDrawingError(
-                        `The features are damaged in the document: feature ${id} is not a map.`
-                    );
-                }
-                // A feature without its tag or code lost it; it is never
-                // read as an empty one.
-                for (const field of ['tag', 'code'] as const) {
-                    if (yMapGet(entry, field) === undefined) {
-                        throw new MissingDrawingError(
-                            `The features are damaged in the document: feature ${id} has no ${field}.`
-                        );
-                    }
-                }
-                features.push([
-                    fromYType(yMapGet(entry, 'tag')),
-                    fromYType(yMapGet(entry, 'code'))
-                ]);
-            }
-            obj.features = features;
-        }
         return obj;
     }
     if (value instanceof Y.Array) {
+        if (value.doc && value.rustRefId > 0) {
+            try {
+                return parseRustYDocReadResult(
+                    getRustDocBackend().yrs_array_from_ytype!(
+                        value.doc.handle,
+                        value.rustRefId
+                    )
+                );
+            } catch (err) {
+                rethrowRustYDocReadError(err);
+            }
+        }
         return yArrayToArray(value).map((v) => fromYType(v));
     }
     return value;
 }
 
-/**
- * A stored drawing without a `master` key is free-floating: Babelfont
- * leaves out its default link, FreeFloating, and documents uploaded
- * before every import wrote it explicitly hold their free drawings so (a
- * UFO `public.background` layer from a designspace, for one). This reads
- * that encoding; nothing is filled in. A `master` that is present stays
- * as it is, and readers refuse it when it is malformed.
- */
-function readBabelfontDrawingStation(drawing: Record<string, unknown>): void {
-    if (!('master' in drawing)) {
-        drawing.master = { type: 'FreeFloating' };
-    }
-}
-
-/**
- * Read a value stored as a drawing, attached to its glyph or not. A map
- * read here is always read as a drawing; `fromYType` tells a detached map
- * apart by its geometry or keyed maps, which an old drawing without
- * shapes, anchors or guides does not have.
- */
-export function fromYDrawing(value: unknown): unknown {
-    return value instanceof Y.Map ? fromYDrawingMap(value) : fromYType(value);
-}
-
-/**
- * Reverse `drawingToYMap`: read a drawing Y.Map back into a flat drawing object with
- * ordered `shapes` plus indexed-map-backed `anchors`/`guides` arrays.
- */
-function fromYDrawingMap(drawingMap: Y.Map<unknown>): Record<string, unknown> {
-    const obj: Record<string, unknown> = {};
-
-    // Non-indexed-map keys
-    yMapForEach(drawingMap, (v: unknown, k: string) => {
-        if (
-            k !== 'anchorsById' &&
-            k !== 'anchorOrder' &&
-            k !== 'guidesById' &&
-            k !== 'guideOrder' &&
-            k !== 'shapes' &&
-            k !== 'anchors' &&
-            k !== 'guides' &&
-            k !== DRAWING_GEOMETRY_TOPOLOGY_KEY &&
-            k !== DRAWING_NODE_POSITIONS_KEY &&
-            k !== DRAWING_SHAPE_DATA_KEY
-        ) {
-            // Every drawing holds a `format_specific` map from its creation
-            // so collaborators share one map (drawingToYMap). An empty map
-            // is not a missing value: it is the drawing having no
-            // format-specific data, which drawing JSON writes by leaving the
-            // key out (Babelfont does not serialize an empty one either).
-            // Reading it as `{}` would change every snapshot and export of a
-            // drawing that never had any.
-            if (
-                k === DRAWING_FORMAT_SPECIFIC_KEY &&
-                v instanceof Y.Map &&
-                yMapSize(v) === 0
-            ) {
-                return;
-            }
-            obj[k] = fromYType(v);
+function fromYGlyphMapPrelim(
+    glyphMap: Y.Map<unknown>
+): Record<string, unknown> {
+    const glyphJson: Record<string, unknown> = {};
+    yMapForEach(glyphMap, (value: unknown, key: string) => {
+        if (key === 'codepoints' && isYMap(value)) {
+            glyphJson[key] = membershipMapToArray(value, true);
+        } else if (key !== 'layers' && key !== 'layerOrder') {
+            glyphJson[key] = fromYType(value);
         }
     });
+    const drawingsMap = yMapGet(glyphMap, 'layers');
+    if (drawingsMap instanceof Y.Map) {
+        glyphJson.layers = getOrderedMapEntries(
+            drawingsMap,
+            yMapGet(glyphMap, 'layerOrder')
+        ).map(([, drawingValue]) => fromYDrawing(drawingValue));
+    }
+    return glyphJson;
+}
 
-    const readShapesArray = (): unknown[] | undefined => {
-        const shapes = yMapGet(drawingMap, 'shapes');
-        if (shapes instanceof Y.Array) {
-            return fromYType(shapes) as unknown[];
+export function fromYDrawing(value: unknown): unknown {
+    if (value instanceof Y.Map) {
+        if (value.doc && value.rustRefId > 0) {
+            try {
+                return parseRustYDocReadResult(
+                    getRustDocBackend().yrs_map_from_ydrawing!(
+                        value.doc.handle,
+                        value.rustRefId,
+                        drawingGlyphName(value)
+                    )
+                );
+            } catch (err) {
+                rethrowRustYDocReadError(err);
+            }
         }
-        return undefined;
-    };
-    // Unreadable geometry throws; it is never replaced by the legacy
-    // shapes array, which may be stale.
+        return fromYDrawingMapPrelim(value);
+    }
+    return fromYType(value);
+}
+
+function fromYDrawingMapPrelim(
+    drawingMap: Y.Map<unknown>
+): Record<string, unknown> {
+    const obj: Record<string, unknown> = {};
+    yMapForEach(drawingMap, (v: unknown, k: string) => {
+        if (
+            k === 'anchorsById' ||
+            k === 'anchorOrder' ||
+            k === 'guidesById' ||
+            k === 'guideOrder' ||
+            k === 'shapes' ||
+            k === 'anchors' ||
+            k === 'guides' ||
+            k === DRAWING_GEOMETRY_TOPOLOGY_KEY ||
+            k === DRAWING_NODE_POSITIONS_KEY ||
+            k === DRAWING_SHAPE_DATA_KEY
+        ) {
+            return;
+        }
+        if (
+            k === DRAWING_FORMAT_SPECIFIC_KEY &&
+            v instanceof Y.Map &&
+            yMapSize(v) === 0
+        ) {
+            return;
+        }
+        obj[k] = fromYType(v);
+    });
     const normalizedShapes = geometryHasNormalizedStorage(drawingMap)
         ? readDrawingGeometry(drawingMap)
         : null;
     if (normalizedShapes !== null) {
         obj.shapes = normalizedShapes;
     } else {
-        const shapes = readShapesArray();
-        // Rooms written before every drawing map was created with its
-        // geometry hold a drawing without shapes as its plain keys
-        // alone. It has no shapes: a whole drawing always reads with
-        // its `shapes` list, as Drawing.toJSON writes it.
-        obj.shapes = shapes ?? [];
+        const shapes = yMapGet(drawingMap, 'shapes');
+        obj.shapes =
+            shapes instanceof Y.Array ? (fromYType(shapes) as unknown[]) : [];
     }
-
-    // anchorsById + anchorOrder → anchors array
-    const anchorOrder = readIndexedMapOrder(drawingMap, 'anchors');
-    if (anchorOrder) {
-        const anchors: unknown[] = [];
-        for (const anchorId of anchorOrder.ids) {
-            const anchorVal = yMapGet(anchorOrder.byId, anchorId);
-            if (anchorVal === undefined) {
-                throw new MissingDrawingError(
-                    `Indexed-map integrity error: anchorOrder references missing anchor id ${anchorId}.`
-                );
+    for (const arrayKey of ['anchors', 'guides'] as const) {
+        const mapping = INDEXED_MAP_KEYS[arrayKey]!;
+        const byId = yMapGet(drawingMap, mapping.byId);
+        const order = yMapGet(drawingMap, mapping.order);
+        if (byId instanceof Y.Map && order instanceof Y.Array) {
+            obj[arrayKey] = readKeyedPairOrder(byId, order, arrayKey).ids.map(
+                (id) => fromYType(yMapGet(byId, id))
+            );
+        } else {
+            const flat = yMapGet(drawingMap, arrayKey);
+            if (flat instanceof Y.Array) {
+                obj[arrayKey] = fromYType(flat);
             }
-            const anchorObj = fromYType(anchorVal);
-            // Every writer stores the anchor's id inside the anchor; one
-            // without it lost it, and it is never taken from the key.
-            if (!isPlainObject(anchorObj) || anchorObj.id !== anchorId) {
-                throw new MissingDrawingError(
-                    `Anchor “${anchorId}” has ${
-                        isPlainObject(anchorObj) &&
-                        typeof anchorObj.id === 'string' &&
-                        anchorObj.id
-                            ? `the id “${anchorObj.id}”`
-                            : 'no id'
-                    } in the document.`
-                );
-            }
-            anchors.push(anchorObj);
-        }
-        obj.anchors = anchors;
-    } else {
-        const flatAnchors = readFlatDrawingList(drawingMap, 'anchors');
-        if (flatAnchors) {
-            obj.anchors = flatAnchors;
         }
     }
-
-    // guidesById + guideOrder → guides array
-    const guideOrder = readIndexedMapOrder(drawingMap, 'guides');
-    if (guideOrder) {
-        const guides: unknown[] = [];
-        for (const guideId of guideOrder.ids) {
-            const guideVal = yMapGet(guideOrder.byId, guideId);
-            if (guideVal === undefined) {
-                throw new MissingDrawingError(
-                    `Indexed-map integrity error: guideOrder references missing guide id ${guideId}.`
-                );
-            }
-            guides.push(fromYType(guideVal));
-        }
-        obj.guides = guides;
-    } else {
-        const flatGuides = readFlatDrawingList(drawingMap, 'guides');
-        if (flatGuides) {
-            obj.guides = flatGuides;
-        }
+    if (!('master' in obj)) {
+        obj.master = { type: 'FreeFloating' };
     }
-
-    readBabelfontDrawingStation(obj);
     return obj;
-}
-
-/**
- * The flat `anchors` or `guides` list of a drawing that has no keyed pair
- * for them: an older font worker wrote drawings that way. The list is the
- * stored value and is read as it is; skipping it would drop every entry.
- * Null when the drawing has no such list.
- */
-function readFlatDrawingList(
-    drawingMap: Y.Map<unknown>,
-    arrayKey: 'anchors' | 'guides'
-): unknown[] | null {
-    const flat = yMapGet(drawingMap, arrayKey);
-    if (flat === undefined) {
-        return null;
-    }
-    if (!(flat instanceof Y.Array) && !Array.isArray(flat)) {
-        throw new MissingDrawingError(
-            `The ${arrayKey} are damaged in the document: the flat ${arrayKey} entry is not a list.`
-        );
-    }
-    return fromYType(flat) as unknown[];
-}
-
-/**
- * The `*ById` map and `*Order` ids of a drawing's anchors or guides, or
- * null when the drawing has neither (a drawing stored before every drawing
- * got them). One without the other is damage and throws; a missing order
- * is never read as empty.
- */
-function readIndexedMapOrder(
-    drawingMap: Y.Map<unknown>,
-    arrayKey: 'anchors' | 'guides'
-): { byId: Y.Map<unknown>; ids: string[] } | null {
-    const mapping = INDEXED_MAP_KEYS[arrayKey]!;
-    const byId = yMapGet(drawingMap, mapping.byId);
-    const order = yMapGet(drawingMap, mapping.order);
-    if (byId === undefined && order === undefined) {
-        return null;
-    }
-    if (!(byId instanceof Y.Map) || !(order instanceof Y.Array)) {
-        throw new MissingDrawingError(
-            `The ${arrayKey} are damaged in the document: ${
-                byId instanceof Y.Map ? mapping.order : mapping.byId
-            } is missing or not a ${byId instanceof Y.Map ? 'list' : 'map'}.`
-        );
-    }
-    return { byId, ids: readIndexedPairIds(byId, order, arrayKey) };
 }
 
 /**
@@ -1942,36 +2133,44 @@ function keyedPairIdAt(
  * cloud-save, and synchronization paths must use their scoped bridge APIs.
  */
 export function yDocToJson(fontMap: Y.Map<unknown>): Record<string, unknown> {
+    if (fontMap.doc && fontMap.rustRefId > 0) {
+        try {
+            return parseRustYDocReadResult(
+                getRustDocBackend().yrs_font_map_to_json!(
+                    fontMap.doc.handle,
+                    fontMap.rustRefId
+                )
+            ) as Record<string, unknown>;
+        } catch (err) {
+            rethrowRustYDocReadError(err);
+        }
+    }
     const result: Record<string, unknown> = {};
-
     fontMap.forEach((value: unknown, key: string) => {
         if (key === 'glyphs' && value instanceof Y.Map) {
-            // Glyphs Y.Map → array
-            const glyphs: Record<string, unknown>[] = [];
-            for (const [glyphName, glyphValue] of getOrderedMapEntries(
-                value as Y.Map<unknown>,
+            result['glyphs'] = getOrderedMapEntries(
+                value,
                 fontMap.get('glyphOrder')
-            )) {
-                if (!(glyphValue instanceof Y.Map)) {
-                    continue;
-                }
-                const glyphJson = fromYGlyphMap(glyphValue);
-                if (
-                    typeof glyphJson.name !== 'string' ||
-                    !glyphJson.name.length
-                ) {
-                    glyphJson.name = glyphName;
-                }
-                glyphs.push(glyphJson);
-            }
-            result['glyphs'] = glyphs;
+            )
+                .filter(([, v]) => v instanceof Y.Map)
+                .map(([glyphName, glyphValue]) => {
+                    const glyphJson = fromYGlyphMapPrelim(
+                        glyphValue as Y.Map<unknown>
+                    );
+                    if (
+                        typeof glyphJson.name !== 'string' ||
+                        !glyphJson.name.length
+                    ) {
+                        glyphJson.name = glyphName;
+                    }
+                    return glyphJson;
+                });
         } else if (MEMBERSHIP_DICT_KEYS.has(key)) {
             result[key] = kernGroupsFromY(value);
         } else if (key !== 'glyphOrder') {
             result[key] = fromYType(value);
         }
     });
-
     return result;
 }
 

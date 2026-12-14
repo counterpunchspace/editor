@@ -281,6 +281,37 @@ export interface RustDocBackend {
         arrayId: number,
         itemsJson: string
     ): void;
+    yrs_map_from_ytype?(
+        handle: number,
+        mapId: number,
+        parentSub: string | undefined,
+        isDrawing: boolean,
+        glyphName?: string
+    ): string;
+    yrs_array_from_ytype?(handle: number, arrayId: number): string;
+    yrs_map_from_ydrawing?(
+        handle: number,
+        mapId: number,
+        glyphName?: string
+    ): string;
+    yrs_font_map_to_json?(handle: number, fontMapId: number): string;
+    yrs_map_fill_glyph?(handle: number, mapId: number, glyphJson: string): void;
+    yrs_map_json_to_core_font?(
+        handle: number,
+        mapId: number,
+        fontJson: string
+    ): void;
+    yrs_map_json_to_ydoc?(
+        handle: number,
+        mapId: number,
+        fontJson: string
+    ): void;
+    yrs_read_live_indexed_pair_ids?(
+        handle: number,
+        byIdMapId: number,
+        orderArrayId: number,
+        arrayKey: string
+    ): string;
     doc_recompose_for_kerning_pair?(
         handle: number,
         firstKey: string,

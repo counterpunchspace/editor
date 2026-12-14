@@ -2587,6 +2587,187 @@ pub fn yrs_array_diff_json(
     })
 }
 
+fn encode_ydoc_read_result(
+    val: serde_json::Value,
+    traces: Vec<counterpunch_core::ydoc_read::SkippedPairTrace>,
+) -> Result<String, JsValue> {
+    if traces.is_empty() {
+        serde_json::to_string(&val).map_err(err_to_js)
+    } else {
+        serde_json::to_string(&serde_json::json!({
+            "__ydocReadEnvelope": true,
+            "v": val,
+            "t": traces,
+        }))
+        .map_err(err_to_js)
+    }
+}
+
+/// Read a `YrsMap` using canonical `fromYType` semantics (`counterpunch_core::ydoc_read::from_ymap`).
+#[wasm_bindgen]
+pub fn yrs_map_from_ytype(
+    handle: u32,
+    map_id: u32,
+    parent_sub: Option<String>,
+    is_drawing: bool,
+    glyph_name: Option<String>,
+) -> Result<String, JsValue> {
+    use yrs::Transact;
+    with_yrs_entry(handle, |entry| {
+        let m = entry
+            .maps
+            .get(&map_id)
+            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
+        let txn = entry.doc.transact();
+        let mut traces = Vec::new();
+        let val = counterpunch_core::ydoc_read::from_ymap(
+            &txn,
+            m,
+            parent_sub.as_deref(),
+            is_drawing,
+            glyph_name.as_deref(),
+            &mut traces,
+        )
+        .map_err(|e| JsValue::from_str(&e.prefixed()))?;
+        encode_ydoc_read_result(val, traces)
+    })
+}
+
+/// Read a `YrsArray` using canonical `fromYType` semantics (`counterpunch_core::ydoc_read::from_yval`).
+#[wasm_bindgen]
+pub fn yrs_array_from_ytype(handle: u32, array_id: u32) -> Result<String, JsValue> {
+    use yrs::Transact;
+    with_yrs_entry(handle, |entry| {
+        let a = entry
+            .arrays
+            .get(&array_id)
+            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs ArrayRef id: {array_id}")))?;
+        let txn = entry.doc.transact();
+        let mut traces = Vec::new();
+        let val = counterpunch_core::ydoc_read::from_yval(
+            &txn,
+            yrs::types::Value::YArray(a.clone()),
+            None,
+            &mut traces,
+        )
+        .map_err(|e| JsValue::from_str(&e.prefixed()))?;
+        encode_ydoc_read_result(val, traces)
+    })
+}
+
+/// Read a drawing `YrsMap` back into flat Babelfont drawing JSON (`fromYDrawing`).
+#[wasm_bindgen]
+pub fn yrs_map_from_ydrawing(
+    handle: u32,
+    map_id: u32,
+    glyph_name: Option<String>,
+) -> Result<String, JsValue> {
+    use yrs::Transact;
+    with_yrs_entry(handle, |entry| {
+        let m = entry
+            .maps
+            .get(&map_id)
+            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
+        let txn = entry.doc.transact();
+        let mut traces = Vec::new();
+        let val = counterpunch_core::ydoc_read::from_ydrawing_map(
+            &txn,
+            m,
+            glyph_name.as_deref(),
+            &mut traces,
+        )
+        .map_err(|e| JsValue::from_str(&e.prefixed()))?;
+        encode_ydoc_read_result(val, traces)
+    })
+}
+
+/// Read a `font` root `YrsMap` back into full Babelfont Font JSON (`yDocToJson`).
+#[wasm_bindgen]
+pub fn yrs_font_map_to_json(handle: u32, font_map_id: u32) -> Result<String, JsValue> {
+    use yrs::Transact;
+    with_yrs_entry(handle, |entry| {
+        let m = entry
+            .maps
+            .get(&font_map_id)
+            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {font_map_id}")))?;
+        let txn = entry.doc.transact();
+        let mut traces = Vec::new();
+        let val = counterpunch_core::ydoc_read::ydoc_font_map_to_json(&txn, m, &mut traces)
+            .map_err(|e| JsValue::from_str(&e.prefixed()))?;
+        encode_ydoc_read_result(val, traces)
+    })
+}
+
+/// Populate a glyph `YrsMap` from Babelfont glyph JSON (`fillGlyphYMap`).
+#[wasm_bindgen]
+pub fn yrs_map_fill_glyph(handle: u32, map_id: u32, glyph_json: &str) -> Result<(), JsValue> {
+    use yrs::Transact;
+    let val: serde_json::Value = serde_json::from_str(glyph_json).map_err(err_to_js)?;
+    with_yrs_entry(handle, |entry| {
+        let m = entry
+            .maps
+            .get(&map_id)
+            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
+        let mut txn = entry.doc.transact_mut();
+        counterpunch_core::ydoc_write::fill_glyph_ymap(&mut txn, m, &val).map_err(err_to_js)
+    })
+}
+
+/// Populate a font-core `YrsMap` from Babelfont Font JSON (`jsonToCoreFontMap`).
+#[wasm_bindgen]
+pub fn yrs_map_json_to_core_font(handle: u32, map_id: u32, font_json: &str) -> Result<(), JsValue> {
+    use yrs::Transact;
+    let val: serde_json::Value = serde_json::from_str(font_json).map_err(err_to_js)?;
+    with_yrs_entry(handle, |entry| {
+        let m = entry
+            .maps
+            .get(&map_id)
+            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
+        let mut txn = entry.doc.transact_mut();
+        counterpunch_core::ydoc_write::json_to_core_font_map(&mut txn, m, &val).map_err(err_to_js)
+    })
+}
+
+/// Populate a full `font` `YrsMap` from Babelfont Font JSON (`jsonToYDoc`).
+#[wasm_bindgen]
+pub fn yrs_map_json_to_ydoc(handle: u32, map_id: u32, font_json: &str) -> Result<(), JsValue> {
+    use yrs::Transact;
+    let val: serde_json::Value = serde_json::from_str(font_json).map_err(err_to_js)?;
+    with_yrs_entry(handle, |entry| {
+        let m = entry
+            .maps
+            .get(&map_id)
+            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
+        let mut txn = entry.doc.transact_mut();
+        counterpunch_core::ydoc_write::json_to_ydoc(&mut txn, m, &val).map_err(err_to_js)
+    })
+}
+
+/// Read live deduplicated IDs of a keyed pair (`*ById` + `*Order`).
+#[wasm_bindgen]
+pub fn yrs_read_live_indexed_pair_ids(
+    handle: u32,
+    by_id_map_id: u32,
+    order_array_id: u32,
+    array_key: &str,
+) -> Result<String, JsValue> {
+    use yrs::Transact;
+    with_yrs_entry(handle, |entry| {
+        let by_id = entry
+            .maps
+            .get(&by_id_map_id)
+            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {by_id_map_id}")))?;
+        let order = entry.arrays.get(&order_array_id).ok_or_else(|| {
+            JsValue::from_str(&format!("Invalid yrs ArrayRef id: {order_array_id}"))
+        })?;
+        let txn = entry.doc.transact();
+        let (ids, _, _) =
+            counterpunch_core::ydoc_read::read_keyed_pair_ids(&txn, by_id, order, array_key)
+                .map_err(|e| JsValue::from_str(&e.prefixed()))?;
+        serde_json::to_string(&ids).map_err(err_to_js)
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Unified Rust yrs primitives & live yrs::Doc handle arena
 // ---------------------------------------------------------------------------

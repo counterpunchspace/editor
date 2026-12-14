@@ -674,6 +674,31 @@ fn number_pair_or(value: Option<&JsonValue>, fallback: i64) -> JsonValue {
 }
 
 pub fn canonical_component_transform(transform: Option<&JsonValue>) -> JsonValue {
+    if let Some(JsonValue::Array(arr)) = transform {
+        if arr.len() == 6 {
+            let nums: Option<[f64; 6]> = (|| {
+                Some([
+                    arr[0].as_f64()?,
+                    arr[1].as_f64()?,
+                    arr[2].as_f64()?,
+                    arr[3].as_f64()?,
+                    arr[4].as_f64()?,
+                    arr[5].as_f64()?,
+                ])
+            })();
+            if let Some(coeffs) = nums {
+                if coeffs.iter().all(|v| v.is_finite()) {
+                    if let Ok(decomposed) =
+                        babelfont::DecomposedAffine::try_from(kurbo::Affine::new(coeffs))
+                    {
+                        if let Ok(val) = serde_json::to_value(&decomposed) {
+                            return canonical_component_transform(Some(&val));
+                        }
+                    }
+                }
+            }
+        }
+    }
     let record = transform.and_then(JsonValue::as_object);
     let skew = match record.and_then(|record| record.get("skew")) {
         Some(skew @ JsonValue::Array(_)) => number_pair_or(Some(skew), 0),
@@ -1337,5 +1362,306 @@ pub fn remove_layer_json(
     let (glyph_map, layers_map) = glyph_maps_for_layer_edit(txn, font_map, glyph_name)?;
     layers_map.remove(txn, layer_id);
     remove_layer_id_from_order(txn, &glyph_map, layer_id);
+    Ok(())
+}
+
+// ── Whole Font / Glyph Hydration Writers (jsonToYDoc / jsonToCoreFontMap / fillGlyphYMap) ──
+
+const MEMBERSHIP_DICT_KEYS: [&str; 5] = [
+    "first_kern_groups",
+    "second_kern_groups",
+    "first_kern_groups_rtl",
+    "second_kern_groups_rtl",
+    "codepointIndex",
+];
+
+fn write_membership_map(txn: &mut yrs::TransactionMut, parent: &yrs::MapRef, key: &str, items: &[String]) {
+    let map: yrs::MapRef = parent.insert(txn, key, MapPrelim::<Any>::new());
+    for item in items {
+        map.insert(txn, item.as_str(), true);
+    }
+}
+
+fn write_kern_groups_map(
+    txn: &mut yrs::TransactionMut,
+    parent: &yrs::MapRef,
+    key: &str,
+    groups: &JsonMap<String, JsonValue>,
+) {
+    let groups_map: yrs::MapRef = parent.insert(txn, key, MapPrelim::<Any>::new());
+    for (group_name, members_val) in groups {
+        let members: Vec<String> = match members_val {
+            JsonValue::Array(arr) => arr
+                .iter()
+                .map(|v| match v {
+                    JsonValue::String(s) => s.clone(),
+                    other => other.to_string(),
+                })
+                .collect(),
+            JsonValue::Object(obj) => obj.keys().cloned().collect(),
+            _ => Vec::new(),
+        };
+        write_membership_map(txn, &groups_map, group_name, &members);
+    }
+}
+
+/// Flatten Babelfont nested or tuple-keyed kerning maps into `{ "left,right": value }`.
+pub fn flatten_kerning_map(value: Option<&JsonValue>) -> JsonMap<String, JsonValue> {
+    let mut out = JsonMap::new();
+    let Some(JsonValue::Object(map)) = value else {
+        return out;
+    };
+    for (k, v) in map {
+        match v {
+            JsonValue::Number(_) => {
+                out.insert(k.clone(), v.clone());
+            }
+            JsonValue::Object(inner) => {
+                for (right, val) in inner {
+                    if val.is_number() {
+                        out.insert(format!("{k},{right}"), val.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Populate `glyph_map` from a Babelfont glyph JSON object (`fillGlyphYMap`).
+pub fn fill_glyph_ymap(
+    txn: &mut yrs::TransactionMut,
+    glyph_map: &yrs::MapRef,
+    glyph_json: &JsonValue,
+) -> Result<(), String> {
+    let Some(obj) = glyph_json.as_object() else {
+        return Err("Glyph JSON must be an object".to_string());
+    };
+    let mut wrote_layers = false;
+    for (gk, gv) in obj {
+        if gk == "layers" {
+            let layers_map: yrs::MapRef = glyph_map.insert(txn, "layers", MapPrelim::<Any>::new());
+            let _layer_order: yrs::ArrayRef =
+                glyph_map.insert(txn, "layerOrder", ArrayPrelim::from(Vec::<Any>::new()));
+            match gv {
+                JsonValue::Array(layers) => {
+                    let mut seen_ids = HashSet::new();
+                    for drawing_val in layers {
+                        let drawing_id = drawing_val
+                            .get("id")
+                            .and_then(JsonValue::as_str)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                "RESTING_WRITE:drawing id is not a non-empty string".to_string()
+                            })?;
+                        if !seen_ids.insert(drawing_id.to_string()) {
+                            return Err(format!(
+                                "RESTING_WRITE:drawing “{drawing_id}” appears twice"
+                            ));
+                        }
+                        if drawing_val.get("master").is_none() {
+                            return Err(format!(
+                                "RESTING_WRITE:drawing “{drawing_id}” has no station link"
+                            ));
+                        }
+                        write_drawing(txn, glyph_map, &layers_map, drawing_id, drawing_val)?;
+                    }
+                }
+                JsonValue::Object(layers_obj) => {
+                    for (drawing_key, drawing_val) in layers_obj {
+                        if !drawing_val.is_object() {
+                            return Err(format!(
+                                "RESTING_WRITE:drawing “{drawing_key}” is not a plain object"
+                            ));
+                        }
+                        let actual_id = drawing_val.get("id").and_then(JsonValue::as_str);
+                        if actual_id != Some(drawing_key.as_str()) {
+                            return Err(format!(
+                                "RESTING_WRITE:drawing id “{}” does not match its key “{drawing_key}”",
+                                actual_id.unwrap_or("undefined")
+                            ));
+                        }
+                        if drawing_val.get("master").is_none() {
+                            return Err(format!(
+                                "RESTING_WRITE:drawing “{drawing_key}” has no station link"
+                            ));
+                        }
+                        write_drawing(txn, glyph_map, &layers_map, drawing_key, drawing_val)?;
+                    }
+                }
+                _ => {}
+            }
+            wrote_layers = true;
+        } else if gk == "codepoints" {
+            if let JsonValue::Array(cps) = gv {
+                let items: Vec<String> = cps
+                    .iter()
+                    .map(|v| match v {
+                        JsonValue::String(s) => s.clone(),
+                        other => other.to_string(),
+                    })
+                    .collect();
+                write_membership_map(txn, glyph_map, "codepoints", &items);
+            } else {
+                set_json_map_entry(txn, glyph_map, gk, gv)?;
+            }
+        } else {
+            set_json_map_entry(txn, glyph_map, gk, gv)?;
+        }
+    }
+    if !wrote_layers {
+        glyph_map.insert(txn, "layers", MapPrelim::<Any>::new());
+        glyph_map.insert(txn, "layerOrder", ArrayPrelim::from(Vec::<Any>::new()));
+    }
+    Ok(())
+}
+
+fn write_font_map_common_entry(
+    txn: &mut yrs::TransactionMut,
+    font_map: &yrs::MapRef,
+    key: &str,
+    value: &JsonValue,
+) -> Result<bool, String> {
+    if key == "masters" {
+        if let JsonValue::Array(stations) = value {
+            let normalized: Vec<JsonValue> = stations
+                .iter()
+                .map(|station| {
+                    let Some(obj) = station.as_object() else {
+                        return station.clone();
+                    };
+                    let mut cloned = obj.clone();
+                    cloned.insert(
+                        "kerning".to_string(),
+                        JsonValue::Object(flatten_kerning_map(obj.get("kerning"))),
+                    );
+                    cloned.insert(
+                        "kerning_rtl".to_string(),
+                        JsonValue::Object(flatten_kerning_map(obj.get("kerning_rtl"))),
+                    );
+                    JsonValue::Object(cloned)
+                })
+                .collect();
+            set_json_map_entry(txn, font_map, key, &JsonValue::Array(normalized))?;
+            return Ok(true);
+        }
+    }
+    if MEMBERSHIP_DICT_KEYS.contains(&key) {
+        if let JsonValue::Object(groups) = value {
+            write_kern_groups_map(txn, font_map, key, groups);
+            return Ok(true);
+        }
+    }
+    if key == "features" && value.is_object() {
+        let feat_map: yrs::MapRef = font_map.insert(txn, "features", MapPrelim::<Any>::new());
+        crate::ydoc::sync_features_into_ymap(txn, &feat_map, value);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Populate `font_map` with every non-glyph field plus `glyphOrder` (`jsonToCoreFontMap`).
+pub fn json_to_core_font_map(
+    txn: &mut yrs::TransactionMut,
+    font_map: &yrs::MapRef,
+    json: &JsonValue,
+) -> Result<(), String> {
+    let Some(obj) = json.as_object() else {
+        return Err("Font JSON must be an object".to_string());
+    };
+    let resident_glyph_names: Vec<String> = match obj.get("glyphs") {
+        Some(JsonValue::Array(arr)) => arr
+            .iter()
+            .filter_map(|g| g.get("name").and_then(JsonValue::as_str))
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect(),
+        Some(JsonValue::Object(map)) => map
+            .values()
+            .filter_map(|g| g.get("name").and_then(JsonValue::as_str))
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    };
+    let explicit_order: Vec<String> = match obj.get("glyphOrder") {
+        Some(JsonValue::Array(arr)) => arr
+            .iter()
+            .filter_map(|v| match v {
+                JsonValue::String(s) if !s.is_empty() => Some(s.clone()),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let glyph_names = if !explicit_order.is_empty()
+        && explicit_order.len() >= resident_glyph_names.len()
+    {
+        explicit_order
+    } else {
+        resident_glyph_names
+    };
+    for (key, value) in obj {
+        if key == "glyphs" || key == "fontDeps" || key == "glyphOrder" {
+            continue;
+        }
+        if key == "format_specific" {
+            if let JsonValue::Object(fs_obj) = value {
+                let mut cloned = fs_obj.clone();
+                cloned.remove("com.counterpunch.cloud");
+                if !cloned.is_empty() {
+                    set_json_map_entry(txn, font_map, key, &JsonValue::Object(cloned))?;
+                }
+                continue;
+            }
+        }
+        if write_font_map_common_entry(txn, font_map, key, value)? {
+            continue;
+        }
+        set_json_map_entry(txn, font_map, key, value)?;
+    }
+    let glyph_order: yrs::ArrayRef =
+        font_map.insert(txn, "glyphOrder", ArrayPrelim::from(Vec::<Any>::new()));
+    for name in glyph_names {
+        glyph_order.push_back(txn, name);
+    }
+    Ok(())
+}
+
+/// Populate `font_map` from a full Babelfont Font JSON object (`jsonToYDoc`).
+pub fn json_to_ydoc(
+    txn: &mut yrs::TransactionMut,
+    font_map: &yrs::MapRef,
+    json: &JsonValue,
+) -> Result<(), String> {
+    let Some(obj) = json.as_object() else {
+        return Err("Font JSON must be an object".to_string());
+    };
+    for (key, value) in obj {
+        if key == "glyphs" {
+            if let JsonValue::Array(glyphs) = value {
+                let glyphs_map: yrs::MapRef =
+                    font_map.insert(txn, "glyphs", MapPrelim::<Any>::new());
+                let glyph_order: yrs::ArrayRef =
+                    font_map.insert(txn, "glyphOrder", ArrayPrelim::from(Vec::<Any>::new()));
+                for glyph_val in glyphs {
+                    let name = glyph_val
+                        .get("name")
+                        .and_then(JsonValue::as_str)
+                        .ok_or_else(|| "Glyph is missing string name".to_string())?;
+                    let glyph_map: yrs::MapRef =
+                        glyphs_map.insert(txn, name, MapPrelim::<Any>::new());
+                    fill_glyph_ymap(txn, &glyph_map, glyph_val)?;
+                    glyph_order.push_back(txn, name.to_string());
+                }
+                continue;
+            }
+        }
+        if write_font_map_common_entry(txn, font_map, key, value)? {
+            continue;
+        }
+        set_json_map_entry(txn, font_map, key, value)?;
+    }
     Ok(())
 }

@@ -34,6 +34,8 @@ pub mod update_split;
 #[cfg(feature = "ydoc")]
 pub mod ydoc;
 #[cfg(feature = "ydoc")]
+pub mod ydoc_read;
+#[cfg(feature = "ydoc")]
 pub mod ydoc_write;
 #[cfg(feature = "ydoc")]
 pub mod yjs_utils;

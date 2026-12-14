@@ -21,7 +21,7 @@ const {
     assertDrawingGeometryComplete,
     isYTypeNewInCurrentTransaction,
     writeDrawingGeometry
-} = require('../js/drawing-geometry-ydoc');
+} = require('../js/change-bridge-ydoc');
 
 function drawingJson(extra = {}) {
     return {
