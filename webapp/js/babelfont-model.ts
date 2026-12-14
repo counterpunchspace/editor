@@ -4326,6 +4326,16 @@ function recordAndMarkDirty(
     );
 }
 
+function canUseDirectRustCascade(owner?: ModelBase): boolean {
+    if (suppressModelRecordingDepth > 0) {
+        return true;
+    }
+    if (owner && !isModelTrackChangesEnabled(owner)) {
+        return true;
+    }
+    return !bridgeHasRecording(getPatchSyncEngine());
+}
+
 function recordPathChangeAndMarkDirty(
     path: (string | number)[],
     oldVal: unknown,
@@ -5767,10 +5777,7 @@ export class Node extends ArrayElementBase<Babelfont.Node, Path> {
         }
         const path = this.parent();
         if (path instanceof Path) {
-            if (
-                suppressModelRecordingDepth > 0 ||
-                !isModelTrackChangesEnabled(this)
-            ) {
+            if (canUseDirectRustCascade(this)) {
                 const drawing = getDrawingForSelectableObject(this);
                 const shapeIdx = getPathIndex(path, 'shapes');
                 const addr = (
@@ -7441,11 +7448,7 @@ export class Anchor extends ArrayElementBase<AnchorData, Drawing> {
 
     set x(value: number) {
         const drawing = getDrawingForSelectableObject(this);
-        if (
-            drawing &&
-            (suppressModelRecordingDepth > 0 ||
-                !isModelTrackChangesEnabled(this))
-        ) {
+        if (drawing && canUseDirectRustCascade(this)) {
             const addr = (
                 drawing as unknown as {
                     _getRustDocAddress?: () => {
@@ -7490,11 +7493,7 @@ export class Anchor extends ArrayElementBase<AnchorData, Drawing> {
 
     set y(value: number) {
         const drawing = getDrawingForSelectableObject(this);
-        if (
-            drawing &&
-            (suppressModelRecordingDepth > 0 ||
-                !isModelTrackChangesEnabled(this))
-        ) {
+        if (drawing && canUseDirectRustCascade(this)) {
             const addr = (
                 drawing as unknown as {
                     _getRustDocAddress?: () => {
@@ -7539,6 +7538,11 @@ export class Anchor extends ArrayElementBase<AnchorData, Drawing> {
 
     set name(value: string | undefined) {
         this._setDataProp('name', value);
+        const drawing = getDrawingForSelectableObject(this);
+        drawing?.invalidateLayoutCache();
+        if (canUseDirectRustCascade(this)) {
+            recomputeMetricsKeysForSelectableObject(this);
+        }
     }
 
     get [Symbol.toStringTag](): string {
@@ -7763,6 +7767,14 @@ export class Guide extends ArrayElementBase<GuideData, Drawing | Station> {
 
     set name(value: string | undefined) {
         this._setDataProp('name', value);
+        const drawing = getDrawingForSelectableObject(this);
+        drawing?.invalidateLayoutCache();
+        if (
+            suppressModelRecordingDepth > 0 ||
+            !isModelTrackChangesEnabled(this)
+        ) {
+            recomputeMetricsKeysForSelectableObject(this);
+        }
     }
 
     /**
@@ -10386,10 +10398,7 @@ export class Drawing extends ArrayElementBase {
         assertModelMutationAllowed();
         assertFiniteDrawingMetric('width', value);
         const rounded = roundMetricValue(value);
-        if (
-            suppressModelRecordingDepth > 0 ||
-            !isModelTrackChangesEnabled(this)
-        ) {
+        if (canUseDirectRustCascade(this)) {
             const addr = this._getRustDocAddress();
             if (addr) {
                 const mutated = runRustSetWidthAndCascade(
@@ -10431,10 +10440,7 @@ export class Drawing extends ArrayElementBase {
     ): void {
         assertModelMutationAllowed();
         assertFiniteDrawingMetric(side, value);
-        if (
-            suppressModelRecordingDepth > 0 ||
-            !isModelTrackChangesEnabled(this)
-        ) {
+        if (canUseDirectRustCascade(this)) {
             const addr = this._getRustDocAddress();
             if (addr) {
                 const mutated =
@@ -10547,6 +10553,14 @@ export class Drawing extends ArrayElementBase {
 
     set name(value: string | undefined) {
         this._setDataProp('name', value);
+        const drawing = getDrawingForSelectableObject(this);
+        drawing?.invalidateLayoutCache();
+        if (
+            suppressModelRecordingDepth > 0 ||
+            !isModelTrackChangesEnabled(this)
+        ) {
+            recomputeMetricsKeysForSelectableObject(this);
+        }
     }
 
     get id(): string | undefined {
@@ -11660,6 +11674,10 @@ export class Drawing extends ArrayElementBase {
             this._anchorWrappers = null;
             throw error;
         }
+        this.invalidateLayoutCache();
+        if (canUseDirectRustCascade(this)) {
+            recomputeMetricsKeysForModelDrawing(this);
+        }
         return new Anchor(this.data.anchors, index, this);
     }
 
@@ -11709,6 +11727,10 @@ export class Drawing extends ArrayElementBase {
                 this.data.anchors.splice(index, 0, removedAnchor);
                 this._anchorWrappers = null;
                 throw error;
+            }
+            this.invalidateLayoutCache();
+            if (canUseDirectRustCascade(this)) {
+                recomputeMetricsKeysForModelDrawing(this);
             }
         }
     }
@@ -14455,7 +14477,41 @@ export class Station extends ArrayElementBase {
      * station.kerning["A:V"] = -80
      */
     get kerning(): Record<string, number> {
-        return this._getLiveProp('kerning');
+        const live = this._getLiveProp('kerning') as Record<string, number>;
+        if (!live || typeof live !== 'object') {
+            return live;
+        }
+        const station = this;
+        const triggerPairRecompose = (prop: string | symbol): void => {
+            if (typeof prop !== 'string') return;
+            const sep = prop.indexOf(':');
+            if (sep <= 0 || sep >= prop.length - 1) return;
+            const host = station.parent() as
+                | {
+                      rebuildAutomaticCompositesForKerningPair?: (
+                          firstKey: string,
+                          secondKey: string
+                      ) => Set<string>;
+                  }
+                | null
+                | undefined;
+            host?.rebuildAutomaticCompositesForKerningPair?.(
+                prop.slice(0, sep),
+                prop.slice(sep + 1)
+            );
+        };
+        return new Proxy(live, {
+            set(target, prop, value, receiver) {
+                const ok = Reflect.set(target, prop, value, receiver);
+                if (ok) triggerPairRecompose(prop);
+                return ok;
+            },
+            deleteProperty(target, prop) {
+                const ok = Reflect.deleteProperty(target, prop);
+                if (ok) triggerPairRecompose(prop);
+                return ok;
+            }
+        });
     }
 
     set kerning(value: Record<string, number>) {
@@ -15201,7 +15257,7 @@ export class Font extends ModelBase {
         const startedAt = performance.now();
         if (
             this._docHandle > 0 &&
-            (suppressModelRecordingDepth > 0 || !this._trackChanges) &&
+            canUseDirectRustCascade(this) &&
             changedGlyphNames &&
             changedGlyphNames.size > 0
         ) {
@@ -15617,10 +15673,7 @@ export class Font extends ModelBase {
         firstKey: string,
         secondKey: string
     ): Set<string> {
-        if (
-            this._docHandle > 0 &&
-            (suppressModelRecordingDepth > 0 || !this._trackChanges)
-        ) {
+        if (this._docHandle > 0 && canUseDirectRustCascade(this)) {
             try {
                 const mutated = runRustRecomposeForKerningPair(
                     this._docHandle,
@@ -15694,10 +15747,7 @@ export class Font extends ModelBase {
         if (normalizedGlyphNames.size === 0) {
             return new Set();
         }
-        if (
-            this._docHandle > 0 &&
-            (suppressModelRecordingDepth > 0 || !this._trackChanges)
-        ) {
+        if (this._docHandle > 0 && canUseDirectRustCascade(this)) {
             try {
                 const mutated = runRustRecomposeForKerningGroupMembership(
                     this._docHandle,
@@ -16028,7 +16078,7 @@ export class Font extends ModelBase {
         try {
             if (
                 this._docHandle > 0 &&
-                (suppressModelRecordingDepth > 0 || !this._trackChanges) &&
+                canUseDirectRustCascade(this) &&
                 changedGlyphNames &&
                 changedGlyphNames.size > 0 &&
                 !skipCompositeRebuild

@@ -91,7 +91,7 @@ backend = ContractBackend(
         "cow_copy": False,
         "compile": False,
         "shape": False,
-        "eager_recompose_all_edits": False,
+        "eager_recompose_all_edits": True,
     },
 )
 run_all_json(backend)
