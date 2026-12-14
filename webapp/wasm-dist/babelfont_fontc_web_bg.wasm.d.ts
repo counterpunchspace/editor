@@ -99,7 +99,10 @@ export const doc_node_set_xy: (a: number, b: number, c: number, d: number, e: nu
 export const doc_object_keys_json: (a: number, b: number, c: number) => [number, number, number, number];
 export const doc_open_json: (a: number, b: number) => [number, number, number];
 export const doc_parse_metrics_key: (a: number, b: number) => [number, number, number, number];
+export const doc_path_collapse_segment: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
+export const doc_path_curve_segment: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
 export const doc_path_delete_keeping_shape: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
+export const doc_path_insert_node: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
 export const doc_path_reverse: (a: number, b: number, c: number, d: number) => [number, number, number];
 export const doc_preflight_delete_glyphs: (a: number, b: number, c: number) => [number, number, number, number];
 export const doc_preflight_manual_component_conversion: (a: number) => [number, number, number, number];
@@ -108,6 +111,7 @@ export const doc_publish_shared_active_font_delta: (a: number, b: number, c: num
 export const doc_publish_shared_preview_glyphs: (a: number, b: number, c: number) => [number, number, number];
 export const doc_recompose_cascade: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
 export const doc_recompose_cascade_ex: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number) => [number, number, number, number];
+export const doc_recompose_cascade_with_diff: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number) => [number, number, number, number];
 export const doc_recompose_for_kerning_group_membership: (a: number, b: number, c: number, d: number) => [number, number, number, number];
 export const doc_recompose_for_kerning_pair: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
 export const doc_resolve_ltr_kerning: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => number;

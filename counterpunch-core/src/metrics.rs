@@ -40,8 +40,9 @@ pub fn parse_metrics_key(raw: &str) -> Option<ParsedMetricsKey> {
     if trimmed.is_empty() {
         return None;
     }
-    let body = trimmed.strip_prefix('=')?;
-    let body = body.trim();
+    // Accept `=`, `==`, or bare storage form (Glyphs stores drawing-local keys
+    // in `com.schriftgestalt.Glyphs.metricLeft/Right` without a leading `=`).
+    let body = trimmed.strip_prefix('=').unwrap_or(trimmed).trim();
     let body = body.strip_prefix('=').unwrap_or(body).trim();
     if body.is_empty() {
         return None;
@@ -275,9 +276,16 @@ pub fn apply_direct_lsb(layer: &FontLayer, drawing: &mut Layer, target_lsb: f64)
 }
 
 /// Adjust `width` so that `rsb == target_rsb`.
+/// On an empty drawing (no geometry bounds), matches `babelfont-model.ts` by
+/// adding `target_rsb` to `width`.
 pub fn apply_direct_rsb(layer: &FontLayer, drawing: &mut Layer, target_rsb: f64) -> bool {
-    let current_rsb = drawing_rsb(layer, drawing);
-    let dw = target_rsb - current_rsb;
+    let dw = match drawing_bounds(layer, drawing) {
+        Some((_, _, max_x, _)) => {
+            let current_rsb = drawing.width as f64 - max_x;
+            target_rsb - current_rsb
+        }
+        None => target_rsb,
+    };
     if dw.abs() <= 1e-6 {
         return false;
     }

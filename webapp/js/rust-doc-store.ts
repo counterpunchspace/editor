@@ -177,6 +177,37 @@ export interface RustDocBackend {
         skipSelfGlyphsJson: string | undefined,
         publishMode: number
     ): string;
+    doc_recompose_cascade_with_diff?(
+        handle: number,
+        seedGlyphsJson: string,
+        stationId: string | undefined,
+        allowedGlyphsJson: string | undefined,
+        preserveGlyphsJson: string | undefined,
+        skipSelfGlyphsJson: string | undefined,
+        publishMode: number
+    ): string;
+    doc_path_insert_node?(
+        handle: number,
+        glyphIdx: number,
+        layerIdx: number,
+        shapeIdx: number,
+        segmentIdx: number,
+        t: number
+    ): number;
+    doc_path_curve_segment?(
+        handle: number,
+        glyphIdx: number,
+        layerIdx: number,
+        shapeIdx: number,
+        segmentIdx: number
+    ): boolean;
+    doc_path_collapse_segment?(
+        handle: number,
+        glyphIdx: number,
+        layerIdx: number,
+        shapeIdx: number,
+        segmentIdx: number
+    ): boolean;
     doc_path_delete_keeping_shape?(
         handle: number,
         glyphIdx: number,
@@ -650,6 +681,62 @@ export function runRustRecomposeCascade(
             syncReadWindowAfterRustMutation(handle, mutated);
         }
         return mutated;
+    } catch {
+        return null;
+    }
+}
+
+export interface RustCascadeLayerDiff {
+    glyphIdx: number;
+    layerIdx: number;
+    oldWidth: number | null;
+    newWidth: number | null;
+    compDiffs: Array<
+        [number, Record<string, unknown>, Record<string, unknown>]
+    >;
+    nodeDiffs: Array<[string, string, string]>;
+    anchorDiffs: Array<[number, number, number, number, number]>;
+}
+
+export function runRustRecomposeCascadeWithDiff(
+    handle: number,
+    seedGlyphNames: string[],
+    stationId?: string,
+    publishMode = 0,
+    options?: {
+        allowedGlyphNames?: Iterable<string>;
+        preserveGlyphNames?: Iterable<string>;
+        skipSelfGlyphNames?: Iterable<string>;
+    }
+): { mutated: string[]; diffs: RustCascadeLayerDiff[] } | null {
+    const backend = getRustDocBackend();
+    if (typeof backend.doc_recompose_cascade_with_diff !== 'function') {
+        return null;
+    }
+    try {
+        const raw = backend.doc_recompose_cascade_with_diff(
+            handle,
+            JSON.stringify(seedGlyphNames),
+            stationId,
+            options?.allowedGlyphNames
+                ? JSON.stringify(Array.from(options.allowedGlyphNames))
+                : undefined,
+            options?.preserveGlyphNames
+                ? JSON.stringify(Array.from(options.preserveGlyphNames))
+                : undefined,
+            options?.skipSelfGlyphNames
+                ? JSON.stringify(Array.from(options.skipSelfGlyphNames))
+                : undefined,
+            publishMode
+        );
+        const parsed = JSON.parse(raw) as {
+            mutated: string[];
+            diffs: RustCascadeLayerDiff[];
+        };
+        if (parsed.mutated.length > 0) {
+            syncReadWindowAfterRustMutation(handle, parsed.mutated);
+        }
+        return parsed;
     } catch {
         return null;
     }

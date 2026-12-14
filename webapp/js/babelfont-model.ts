@@ -32,6 +32,7 @@ import {
     runRustOutlineCompatibility,
     runRustPreflightManualComponentConversion,
     runRustRecomposeCascade,
+    runRustRecomposeCascadeWithDiff,
     runRustRecomposeForKerningGroupMembership,
     runRustRecomposeForKerningPair,
     runRustSetLsbAndCascade,
@@ -10440,7 +10441,16 @@ export class Drawing extends ArrayElementBase {
     ): void {
         assertModelMutationAllowed();
         assertFiniteDrawingMetric(side, value);
-        if (canUseDirectRustCascade(this)) {
+        const ownerFont = this.getFont();
+        const ownerGlyphName = (this.parent() as Glyph)?.name;
+        if (
+            canUseDirectRustCascade(this) &&
+            (!ownerFont ||
+                !ownerGlyphName ||
+                !ownerFont._hasAdvancedMetricsKeyOrBraceFallback([
+                    ownerGlyphName
+                ]))
+        ) {
             const addr = this._getRustDocAddress();
             if (addr) {
                 const mutated =
@@ -10553,14 +10563,6 @@ export class Drawing extends ArrayElementBase {
 
     set name(value: string | undefined) {
         this._setDataProp('name', value);
-        const drawing = getDrawingForSelectableObject(this);
-        drawing?.invalidateLayoutCache();
-        if (
-            suppressModelRecordingDepth > 0 ||
-            !isModelTrackChangesEnabled(this)
-        ) {
-            recomputeMetricsKeysForSelectableObject(this);
-        }
     }
 
     get id(): string | undefined {
@@ -13951,37 +13953,55 @@ export class Glyph extends ArrayElementBase {
         referenceDrawingId?: string;
         incompatibleDrawingIds: string[];
     } {
-        const drawings = this.drawings || [];
-        if (drawings.length === 0) {
-            return {
-                compatible: true,
-                drawingCount: 0,
-                incompatibleDrawingIds: []
-            };
-        }
-
-        if (drawings.length === 1) {
-            return {
-                compatible: true,
-                drawingCount: 1,
-                referenceDrawingId: this.getDrawingIdentifier(drawings[0]),
-                incompatibleDrawingIds: []
-            };
-        }
-
-        const referenceDrawing = drawings[0];
-        const referenceDrawingId = this.getDrawingIdentifier(referenceDrawing);
-        const referenceFingerprint = referenceDrawing.fingerprint;
-        const incompatibleDrawingIds: string[] = [];
-
-        for (let i = 1; i < drawings.length; i++) {
-            const drawing = drawings[i];
-            if (drawing.fingerprint !== referenceFingerprint) {
-                incompatibleDrawingIds.push(this.getDrawingIdentifier(drawing));
+        const font = this.parent() as { _docHandle?: number } | null;
+        const rustCompat =
+            font?._docHandle && font._docHandle > 0 && this.name
+                ? runRustOutlineCompatibility(font._docHandle, this.name)
+                : null;
+        let drawingCount: number;
+        let referenceDrawingId: string | undefined;
+        let incompatibleDrawingIds: string[];
+        if (rustCompat) {
+            drawingCount = rustCompat.drawingCount;
+            referenceDrawingId = rustCompat.referenceDrawingId;
+            incompatibleDrawingIds = [...rustCompat.incompatibleDrawingIds];
+        } else {
+            const drawings = this.drawings || [];
+            if (drawings.length === 0) {
+                return {
+                    compatible: true,
+                    drawingCount: 0,
+                    incompatibleDrawingIds: []
+                };
+            }
+            if (drawings.length === 1) {
+                return {
+                    compatible: true,
+                    drawingCount: 1,
+                    referenceDrawingId: this.getDrawingIdentifier(drawings[0]),
+                    incompatibleDrawingIds: []
+                };
+            }
+            drawingCount = drawings.length;
+            referenceDrawingId = this.getDrawingIdentifier(drawings[0]);
+            const referenceFingerprint = drawings[0].fingerprint;
+            incompatibleDrawingIds = [];
+            for (let i = 1; i < drawings.length; i++) {
+                const drawing = drawings[i];
+                if (drawing.fingerprint !== referenceFingerprint) {
+                    incompatibleDrawingIds.push(
+                        this.getDrawingIdentifier(drawing)
+                    );
+                }
             }
         }
 
-        if (glyphTreeHasSubtraction(this)) {
+        if (
+            drawingCount > 1 &&
+            referenceDrawingId &&
+            glyphTreeHasSubtraction(this)
+        ) {
+            const drawings = this.drawings || [];
             const sourceKey = glyphBooleanSourceKey(this);
             const cached = filteredBooleanFingerprintCache.get(this.name);
             if (!cached || cached.sourceKey !== sourceKey) {
@@ -14002,7 +14022,7 @@ export class Glyph extends ArrayElementBase {
 
         return {
             compatible: incompatibleDrawingIds.length === 0,
-            drawingCount: drawings.length,
+            drawingCount,
             referenceDrawingId,
             incompatibleDrawingIds
         };
@@ -15198,6 +15218,52 @@ export class Font extends ModelBase {
         return this._glyphsReadOnly;
     }
 
+    _hasAdvancedMetricsKeyOrBraceFallback(seeds: string[]): boolean {
+        const lookup = this._getFullMetricsKeyDependencyLookup();
+        const reverseComp = this._ensureReverseComponentIndex();
+        const visited = new Set<string>();
+        const queue = [...seeds];
+        while (queue.length > 0) {
+            const name = queue.pop()!;
+            if (visited.has(name)) continue;
+            visited.add(name);
+            const entries = [
+                ...(lookup.keyedEntriesByGlyph.get(name) || []),
+                ...(lookup.referencedEntriesByGlyph.get(name) || []),
+                ...(lookup.automaticOffsetEntriesByGlyph.get(name) || [])
+            ];
+            for (const entry of entries) {
+                if (
+                    entry.parsed.kind === 'reference' &&
+                    entry.parsed.offsetY !== null
+                ) {
+                    return true;
+                }
+                if (entry.parsed.kind === 'automatic-offset') {
+                    return true;
+                }
+                const rawDrawing = entry.drawing?.toJSON();
+                if (
+                    rawDrawing &&
+                    (isAssociatedFreeDrawing(rawDrawing) ||
+                        hasDrawingLocation(rawDrawing))
+                ) {
+                    return true;
+                }
+                if (entry.glyphName && !visited.has(entry.glyphName)) {
+                    queue.push(entry.glyphName);
+                }
+            }
+            const compDeps = reverseComp.get(name);
+            if (compDeps) {
+                for (const dep of compDeps) {
+                    if (!visited.has(dep)) queue.push(dep);
+                }
+            }
+        }
+        return false;
+    }
+
     private _tryRunRustRecomposeCascade(
         seedGlyphNames: Iterable<string>,
         stationId?: string,
@@ -15219,14 +15285,161 @@ export class Font extends ModelBase {
         if (seeds.length === 0) {
             return new Set();
         }
+        const needsBridgeRecord = !canUseDirectRustCascade(this);
+        // Check if any glyph in this font uses `@y` baseline-offset metrics keys
+        // or free-drawing (brace-layer) metrics keys not yet in metrics.rs; if so,
+        // let the caller fall back to TS for that rare case.
+        if (this._hasAdvancedMetricsKeyOrBraceFallback(seeds)) {
+            return null;
+        }
         try {
-            const mutated = runRustRecomposeCascade(
-                this._docHandle,
-                seeds,
-                stationId,
-                0,
-                options
-            );
+            let mutated: string[] | null;
+            if (needsBridgeRecord) {
+                const bridge = getPatchSyncEngine() as {
+                    getGlyphDocByIndex?: (glyphIdx: number) => unknown;
+                    _glyphDocs?: Map<string, unknown>;
+                } | null;
+                const res = runRustRecomposeCascadeWithDiff(
+                    this._docHandle,
+                    seeds,
+                    stationId,
+                    0,
+                    options
+                );
+                if (!res) {
+                    return null;
+                }
+                mutated = res.mutated;
+                const recordableDiffs = res.diffs
+                    .map((diff) => {
+                        const gObj = this.glyphs[diff.glyphIdx];
+                        const gName = gObj?.name;
+                        const rawLayers = (
+                            gObj?.toJSON() as {
+                                layers?: Array<{ id?: string }>;
+                            }
+                        )?.layers;
+                        const dId = rawLayers?.[diff.layerIdx]?.id;
+                        return gName && dId ? { diff, gName, dId } : null;
+                    })
+                    .filter(
+                        (
+                            item
+                        ): item is {
+                            diff: (typeof res.diffs)[number];
+                            gName: string;
+                            dId: string;
+                        } => item !== null
+                    );
+                if (recordableDiffs.length > 0) {
+                    withBridgeTransaction(
+                        'Recompose',
+                        'recomposition',
+                        null,
+                        () => {
+                            for (const {
+                                diff,
+                                gName,
+                                dId
+                            } of recordableDiffs) {
+                                const baseLayerPath: (string | number)[] = [
+                                    'glyphs',
+                                    gName,
+                                    'layers',
+                                    dId
+                                ];
+                                if (
+                                    diff.oldWidth !== null &&
+                                    diff.newWidth !== null
+                                ) {
+                                    recordPathChangeAndMarkDirty(
+                                        [...baseLayerPath, 'width'],
+                                        diff.oldWidth,
+                                        diff.newWidth,
+                                        this
+                                    );
+                                }
+                                for (const [
+                                    shapeIdx,
+                                    oldT,
+                                    newT
+                                ] of diff.compDiffs) {
+                                    recordPathChangeAndMarkDirty(
+                                        [
+                                            ...baseLayerPath,
+                                            'shapes',
+                                            shapeIdx,
+                                            'transform'
+                                        ],
+                                        oldT,
+                                        newT,
+                                        this
+                                    );
+                                }
+                                for (const [
+                                    nodeId,
+                                    oldXY,
+                                    newXY
+                                ] of diff.nodeDiffs) {
+                                    recordPathChangeAndMarkDirty(
+                                        [
+                                            ...baseLayerPath,
+                                            'nodePositionsById',
+                                            nodeId
+                                        ],
+                                        oldXY,
+                                        newXY,
+                                        this
+                                    );
+                                }
+                                for (const [
+                                    anchorIdx,
+                                    oldX,
+                                    oldY,
+                                    newX,
+                                    newY
+                                ] of diff.anchorDiffs) {
+                                    if (oldX !== newX) {
+                                        recordPathChangeAndMarkDirty(
+                                            [
+                                                ...baseLayerPath,
+                                                'anchors',
+                                                anchorIdx,
+                                                'x'
+                                            ],
+                                            oldX,
+                                            newX,
+                                            this
+                                        );
+                                    }
+                                    if (oldY !== newY) {
+                                        recordPathChangeAndMarkDirty(
+                                            [
+                                                ...baseLayerPath,
+                                                'anchors',
+                                                anchorIdx,
+                                                'y'
+                                            ],
+                                            oldY,
+                                            newY,
+                                            this
+                                        );
+                                    }
+                                }
+                            }
+                        },
+                        this
+                    );
+                }
+            } else {
+                mutated = runRustRecomposeCascade(
+                    this._docHandle,
+                    seeds,
+                    stationId,
+                    0,
+                    options
+                );
+            }
             if (!mutated) {
                 return null;
             }
@@ -15257,7 +15470,6 @@ export class Font extends ModelBase {
         const startedAt = performance.now();
         if (
             this._docHandle > 0 &&
-            canUseDirectRustCascade(this) &&
             changedGlyphNames &&
             changedGlyphNames.size > 0
         ) {
@@ -16078,7 +16290,6 @@ export class Font extends ModelBase {
         try {
             if (
                 this._docHandle > 0 &&
-                canUseDirectRustCascade(this) &&
                 changedGlyphNames &&
                 changedGlyphNames.size > 0 &&
                 !skipCompositeRebuild

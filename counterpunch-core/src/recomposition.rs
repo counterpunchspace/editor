@@ -433,8 +433,9 @@ pub fn recompose_cascade_with_options(
     let mut queue: VecDeque<SmolStr> = VecDeque::new();
     let mut queued: HashSet<SmolStr> = HashSet::new();
 
-    // First, if any seed itself is an automatic composite (e.g. component swapped or
-    // toggled on), recompute it directly unless skipped/preserved.
+    // First, if any seed itself is an automatic composite or carries its own
+    // metrics keys (e.g. `=-20`, `=20`, `=o`), recompute it directly unless
+    // skipped/preserved.
     for seed in seed_glyphs {
         let allow_self = options
             .allowed_glyphs
@@ -445,8 +446,13 @@ pub fn recompose_cascade_with_options(
             && !options
                 .skip_self_glyphs
                 .is_some_and(|set| set.contains(seed));
-        if allow_self && recompute_single_glyph_automatic_drawings(layer, seed, station_filter) {
-            mutated.insert(seed.clone());
+        if allow_self {
+            if recompute_single_glyph_automatic_drawings(layer, seed, station_filter) {
+                mutated.insert(seed.clone());
+            }
+            if recompute_single_glyph_metrics_keys(layer, seed, station_filter) {
+                mutated.insert(seed.clone());
+            }
         }
         if queued.insert(seed.clone()) {
             queue.push_back(seed.clone());
@@ -653,7 +659,8 @@ fn resolve_metrics_key_value(
     let raw = effective_metrics_key(glyph, drawing, side)?;
     match parse_metrics_key(&raw)? {
         ParsedMetricsKey::Absolute(v) => Some(v),
-        ParsedMetricsKey::RelativeOffset(_) => None,
+        // On non-automatic drawings, `=-20` / `==-20` / `=+20` is a constant sidebearing value.
+        ParsedMetricsKey::RelativeOffset(v) => Some(v),
         ParsedMetricsKey::GlyphRef {
             glyph_name,
             delta,

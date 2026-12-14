@@ -1056,6 +1056,40 @@ export function doc_parse_metrics_key(raw) {
 }
 
 /**
+ * Collapse curve segment `segment_idx` back to a straight `Line` in place.
+ * @param {number} handle
+ * @param {number} glyph_idx
+ * @param {number} layer_idx
+ * @param {number} shape_idx
+ * @param {number} segment_idx
+ * @returns {boolean}
+ */
+export function doc_path_collapse_segment(handle, glyph_idx, layer_idx, shape_idx, segment_idx) {
+    const ret = wasm.doc_path_collapse_segment(handle, glyph_idx, layer_idx, shape_idx, segment_idx);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ret[0] !== 0;
+}
+
+/**
+ * Convert straight `Line` segment `segment_idx` into a cubic `Curve` in place.
+ * @param {number} handle
+ * @param {number} glyph_idx
+ * @param {number} layer_idx
+ * @param {number} shape_idx
+ * @param {number} segment_idx
+ * @returns {boolean}
+ */
+export function doc_path_curve_segment(handle, glyph_idx, layer_idx, shape_idx, segment_idx) {
+    const ret = wasm.doc_path_curve_segment(handle, glyph_idx, layer_idx, shape_idx, segment_idx);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ret[0] !== 0;
+}
+
+/**
  * Delete nodes from a path in Rust using canonical `babelfont::Path::delete_keeping_shape`
  * (`join_bez` curve fitting). Returns JSON array of surviving nodes.
  * @param {number} handle
@@ -1074,6 +1108,25 @@ export function doc_path_delete_keeping_shape(handle, glyph_idx, layer_idx, shap
         throw takeFromExternrefTable0(ret[1]);
     }
     return ret[0] !== 0;
+}
+
+/**
+ * Split segment `segment_idx` at parameter `t ∈ (0, 1)` in place inside `RustDoc`.
+ * Returns the inserted on-curve node index, or `-1` on failure.
+ * @param {number} handle
+ * @param {number} glyph_idx
+ * @param {number} layer_idx
+ * @param {number} shape_idx
+ * @param {number} segment_idx
+ * @param {number} t
+ * @returns {number}
+ */
+export function doc_path_insert_node(handle, glyph_idx, layer_idx, shape_idx, segment_idx, t) {
+    const ret = wasm.doc_path_insert_node(handle, glyph_idx, layer_idx, shape_idx, segment_idx, t);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ret[0];
 }
 
 /**
@@ -1261,6 +1314,49 @@ export function doc_recompose_cascade_ex(handle, seed_glyphs_json, station_id, a
         var ptr4 = isLikeNone(skip_self_glyphs_json) ? 0 : passStringToWasm0(skip_self_glyphs_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         var len4 = WASM_VECTOR_LEN;
         const ret = wasm.doc_recompose_cascade_ex(handle, ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4, publish_mode);
+        var ptr6 = ret[0];
+        var len6 = ret[1];
+        if (ret[3]) {
+            ptr6 = 0; len6 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred7_0 = ptr6;
+        deferred7_1 = len6;
+        return getStringFromWasm0(ptr6, len6);
+    } finally {
+        wasm.__wbindgen_free(deferred7_0, deferred7_1, 1);
+    }
+}
+
+/**
+ * Same as `doc_recompose_cascade_ex`, but also returns compact before/after
+ * per-layer diffs (using `FontLayer`'s zero-copy `Arc<SharedUnifiedFont>`
+ * before snapshot) so `PatchSyncEngine` can record derived edits without
+ * running any TS recomposition or metrics-key loops.
+ * @param {number} handle
+ * @param {string} seed_glyphs_json
+ * @param {string | null | undefined} station_id
+ * @param {string | null | undefined} allowed_glyphs_json
+ * @param {string | null | undefined} preserve_glyphs_json
+ * @param {string | null | undefined} skip_self_glyphs_json
+ * @param {number} publish_mode
+ * @returns {string}
+ */
+export function doc_recompose_cascade_with_diff(handle, seed_glyphs_json, station_id, allowed_glyphs_json, preserve_glyphs_json, skip_self_glyphs_json, publish_mode) {
+    let deferred7_0;
+    let deferred7_1;
+    try {
+        const ptr0 = passStringToWasm0(seed_glyphs_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        var ptr1 = isLikeNone(station_id) ? 0 : passStringToWasm0(station_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        var len1 = WASM_VECTOR_LEN;
+        var ptr2 = isLikeNone(allowed_glyphs_json) ? 0 : passStringToWasm0(allowed_glyphs_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        var len2 = WASM_VECTOR_LEN;
+        var ptr3 = isLikeNone(preserve_glyphs_json) ? 0 : passStringToWasm0(preserve_glyphs_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        var len3 = WASM_VECTOR_LEN;
+        var ptr4 = isLikeNone(skip_self_glyphs_json) ? 0 : passStringToWasm0(skip_self_glyphs_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        var len4 = WASM_VECTOR_LEN;
+        const ret = wasm.doc_recompose_cascade_with_diff(handle, ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4, publish_mode);
         var ptr6 = ret[0];
         var len6 = ret[1];
         if (ret[3]) {

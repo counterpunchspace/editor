@@ -219,10 +219,26 @@ export function doc_open_json(json: string): number;
 export function doc_parse_metrics_key(raw: string): string;
 
 /**
+ * Collapse curve segment `segment_idx` back to a straight `Line` in place.
+ */
+export function doc_path_collapse_segment(handle: number, glyph_idx: number, layer_idx: number, shape_idx: number, segment_idx: number): boolean;
+
+/**
+ * Convert straight `Line` segment `segment_idx` into a cubic `Curve` in place.
+ */
+export function doc_path_curve_segment(handle: number, glyph_idx: number, layer_idx: number, shape_idx: number, segment_idx: number): boolean;
+
+/**
  * Delete nodes from a path in Rust using canonical `babelfont::Path::delete_keeping_shape`
  * (`join_bez` curve fitting). Returns JSON array of surviving nodes.
  */
 export function doc_path_delete_keeping_shape(handle: number, glyph_idx: number, layer_idx: number, shape_idx: number, node_indices_json: string, tolerance: number): boolean;
+
+/**
+ * Split segment `segment_idx` at parameter `t ∈ (0, 1)` in place inside `RustDoc`.
+ * Returns the inserted on-curve node index, or `-1` on failure.
+ */
+export function doc_path_insert_node(handle: number, glyph_idx: number, layer_idx: number, shape_idx: number, segment_idx: number, t: number): number;
 
 /**
  * Reverse a path's contour direction in place inside `RustDoc`.
@@ -277,6 +293,14 @@ export function doc_recompose_cascade(handle: number, seed_glyphs_json: string, 
  * and `skip_self_glyphs` (so live drags with visible-scope filtering run 100% in Rust).
  */
 export function doc_recompose_cascade_ex(handle: number, seed_glyphs_json: string, station_id: string | null | undefined, allowed_glyphs_json: string | null | undefined, preserve_glyphs_json: string | null | undefined, skip_self_glyphs_json: string | null | undefined, publish_mode: number): string;
+
+/**
+ * Same as `doc_recompose_cascade_ex`, but also returns compact before/after
+ * per-layer diffs (using `FontLayer`'s zero-copy `Arc<SharedUnifiedFont>`
+ * before snapshot) so `PatchSyncEngine` can record derived edits without
+ * running any TS recomposition or metrics-key loops.
+ */
+export function doc_recompose_cascade_with_diff(handle: number, seed_glyphs_json: string, station_id: string | null | undefined, allowed_glyphs_json: string | null | undefined, preserve_glyphs_json: string | null | undefined, skip_self_glyphs_json: string | null | undefined, publish_mode: number): string;
 
 /**
  * Rebuild automatic composites affected by kerning group membership changes.
@@ -847,7 +871,10 @@ export interface InitOutput {
     readonly doc_object_keys_json: (a: number, b: number, c: number) => [number, number, number, number];
     readonly doc_open_json: (a: number, b: number) => [number, number, number];
     readonly doc_parse_metrics_key: (a: number, b: number) => [number, number, number, number];
+    readonly doc_path_collapse_segment: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
+    readonly doc_path_curve_segment: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
     readonly doc_path_delete_keeping_shape: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
+    readonly doc_path_insert_node: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
     readonly doc_path_reverse: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly doc_preflight_delete_glyphs: (a: number, b: number, c: number) => [number, number, number, number];
     readonly doc_preflight_manual_component_conversion: (a: number) => [number, number, number, number];
@@ -856,6 +883,7 @@ export interface InitOutput {
     readonly doc_publish_shared_preview_glyphs: (a: number, b: number, c: number) => [number, number, number];
     readonly doc_recompose_cascade: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
     readonly doc_recompose_cascade_ex: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number) => [number, number, number, number];
+    readonly doc_recompose_cascade_with_diff: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number) => [number, number, number, number];
     readonly doc_recompose_for_kerning_group_membership: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly doc_recompose_for_kerning_pair: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
     readonly doc_resolve_ltr_kerning: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => number;

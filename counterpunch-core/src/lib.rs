@@ -11,6 +11,7 @@ pub mod handles;
 pub mod kerning;
 pub mod layer;
 pub mod metrics;
+pub mod path_ops;
 pub mod preflight;
 pub mod recomposition;
 pub mod session;

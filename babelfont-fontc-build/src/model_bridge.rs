@@ -2015,6 +2015,104 @@ pub fn doc_path_reverse(
     })
 }
 
+/// Split segment `segment_idx` at parameter `t ∈ (0, 1)` in place inside `RustDoc`.
+/// Returns the inserted on-curve node index, or `-1` on failure.
+#[wasm_bindgen]
+pub fn doc_path_insert_node(
+    handle: u32,
+    glyph_idx: usize,
+    layer_idx: usize,
+    shape_idx: usize,
+    segment_idx: usize,
+    t: f64,
+) -> Result<i32, JsValue> {
+    with_doc_mut_result(handle, || -1, |doc| {
+        let Some(glyph_name) = doc.glyphs.get(glyph_idx).and_then(|s| s.name()).map(SmolStr::new)
+        else {
+            return Ok(-1);
+        };
+        let (inserted, _) = doc
+            .with_layer_mut(|layer| {
+                let Some(g) = layer.get_glyph_mut(glyph_name.as_str()) else {
+                    return None;
+                };
+                let Some(d) = g.layers.get_mut(layer_idx) else {
+                    return None;
+                };
+                let Some(babelfont::Shape::Path(p)) = d.shapes.get_mut(shape_idx) else {
+                    return None;
+                };
+                counterpunch_core::path_ops::insert_node_on_segment(p, segment_idx, t)
+            })
+            .map_err(err_to_js)?;
+        Ok(inserted.map(|i| i as i32).unwrap_or(-1))
+    })
+}
+
+/// Convert straight `Line` segment `segment_idx` into a cubic `Curve` in place.
+#[wasm_bindgen]
+pub fn doc_path_curve_segment(
+    handle: u32,
+    glyph_idx: usize,
+    layer_idx: usize,
+    shape_idx: usize,
+    segment_idx: usize,
+) -> Result<bool, JsValue> {
+    with_doc_mut_result(handle, || false, |doc| {
+        let Some(glyph_name) = doc.glyphs.get(glyph_idx).and_then(|s| s.name()).map(SmolStr::new)
+        else {
+            return Ok(false);
+        };
+        let (changed, _) = doc
+            .with_layer_mut(|layer| {
+                let Some(g) = layer.get_glyph_mut(glyph_name.as_str()) else {
+                    return false;
+                };
+                let Some(d) = g.layers.get_mut(layer_idx) else {
+                    return false;
+                };
+                let Some(babelfont::Shape::Path(p)) = d.shapes.get_mut(shape_idx) else {
+                    return false;
+                };
+                counterpunch_core::path_ops::curve_line_segment(p, segment_idx)
+            })
+            .map_err(err_to_js)?;
+        Ok(changed)
+    })
+}
+
+/// Collapse curve segment `segment_idx` back to a straight `Line` in place.
+#[wasm_bindgen]
+pub fn doc_path_collapse_segment(
+    handle: u32,
+    glyph_idx: usize,
+    layer_idx: usize,
+    shape_idx: usize,
+    segment_idx: usize,
+) -> Result<bool, JsValue> {
+    with_doc_mut_result(handle, || false, |doc| {
+        let Some(glyph_name) = doc.glyphs.get(glyph_idx).and_then(|s| s.name()).map(SmolStr::new)
+        else {
+            return Ok(false);
+        };
+        let (changed, _) = doc
+            .with_layer_mut(|layer| {
+                let Some(g) = layer.get_glyph_mut(glyph_name.as_str()) else {
+                    return false;
+                };
+                let Some(d) = g.layers.get_mut(layer_idx) else {
+                    return false;
+                };
+                let Some(babelfont::Shape::Path(p)) = d.shapes.get_mut(shape_idx) else {
+                    return false;
+                };
+                counterpunch_core::path_ops::collapse_segment_to_line(p, segment_idx)
+            })
+            .map_err(err_to_js)?;
+        Ok(changed)
+    })
+}
+
 /// Encode a `GeometryTopology` JSON string into its canonical compact string
 /// representation using `counterpunch_core::drawing_geometry`.
 #[wasm_bindgen]
