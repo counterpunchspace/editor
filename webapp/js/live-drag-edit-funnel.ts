@@ -330,17 +330,23 @@ export class LiveDragEditFunnel {
             return;
         }
 
+        const fm = window.fontManager;
+        const currentFont = fm?.currentFont;
+        if (!fm || !currentFont) {
+            return;
+        }
+
+        // PM-51: Linked windows follow the preview from the main-thread model
+        // as this window stages it, even if a concurrent worker document
+        // replace (e.g. sparse hydration) momentarily pauses local compiles.
+        fm.broadcastLinkedLivePreview?.(compileRequest);
+
         const fontCompilation = window.fontCompilation;
         if (
             fontCompilation?.isInitialized &&
             !fontCompilation.hasWorkerCacheDocument?.()
         ) {
-            return;
-        }
-
-        const fm = window.fontManager;
-        const currentFont = fm?.currentFont;
-        if (!fm || !currentFont) {
+            this.clearMatchingCompileContext(request);
             return;
         }
 
@@ -348,9 +354,6 @@ export class LiveDragEditFunnel {
             compileRequest.changeSource,
             compileRequest.editType
         );
-        // Linked windows follow the preview as this window stages it. The
-        // post is paced there; this window compiles as often as it can.
-        fm.broadcastLinkedLivePreview?.(compileRequest);
         currentFont.requestRecompileWithoutDataChange({
             compileContext: {
                 changeSource: compileRequest.changeSource,
