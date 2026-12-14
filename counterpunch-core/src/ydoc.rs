@@ -10,6 +10,7 @@
 //!   exact sharded Y.Doc schema so edits pushed from Python merge cleanly with live
 //!   browser editor `PatchSyncEngine` clients.
 
+use crate::drawing_geometry::{GeometryTopology, TopologyShape};
 use crate::error::{CoreError, CoreResult};
 use babelfont::Font;
 use serde::{Deserialize, Serialize};
@@ -830,39 +831,6 @@ pub fn encode_ydoc_state(doc: &Doc) -> Vec<u8> {
 
 // ── Y.Doc → JSON Reconstruction ─────────────────────────────────────────────
 
-#[derive(Deserialize, Serialize, Clone, PartialEq)]
-#[serde(untagged)]
-enum TopologyShape {
-    Path {
-        id: String,
-        k: String,
-        c: bool,
-        n: Vec<String>,
-        t: Vec<String>,
-        s: Vec<bool>,
-    },
-    Component {
-        id: String,
-        k: String,
-    },
-}
-
-#[derive(Deserialize, Serialize)]
-struct GeometryTopology {
-    #[serde(default = "default_topo_version")]
-    v: u32,
-    #[serde(default = "default_topo_gen")]
-    g: u64,
-    shapes: Vec<TopologyShape>,
-}
-
-fn default_topo_version() -> u32 {
-    1
-}
-fn default_topo_gen() -> u64 {
-    1
-}
-
 fn normalize_core_font_json(obj: &mut JsonMap<String, JsonValue>) {
     // Remove cloud-only catalog key before babelfont deserialization
     obj.remove("glyphCatalog");
@@ -1050,57 +1018,19 @@ pub fn reconstruct_layer_json(val: JsonValue) -> CoreResult<JsonValue> {
         .unwrap_or_default();
 
     if let Some(topo_raw) = topo_str {
-        let topo: GeometryTopology = serde_json::from_str(&topo_raw)
+        let topo = crate::drawing_geometry::decode_geometry_topology(&topo_raw)
             .map_err(|e| CoreError::Hydration(format!("Failed to parse geometryTopology: {e}")))?;
-        let mut shapes = Vec::with_capacity(topo.shapes.len());
-        for ts in topo.shapes {
-            match ts {
-                TopologyShape::Path { id, k, c, n, t, s } if k == "P" => {
-                    let mut path_obj = shape_data
-                        .get(&id)
-                        .and_then(|v| v.as_object().cloned())
-                        .unwrap_or_default();
-                    let mut nodes = Vec::with_capacity(n.len());
-                    for idx in 0..n.len() {
-                        let nid = &n[idx];
-                        let (x, y) = positions
-                            .get(nid)
-                            .and_then(|v| v.as_str())
-                            .and_then(parse_xy_pair)
-                            .unwrap_or((0.0, 0.0));
-                        let nodetype = t.get(idx).cloned().unwrap_or_else(|| "Line".into());
-                        let smooth = s.get(idx).copied().unwrap_or(false);
-                        nodes.push(serde_json::json!({
-                            "id": nid,
-                            "x": x,
-                            "y": y,
-                            "nodetype": nodetype,
-                            "smooth": smooth,
-                        }));
-                    }
-                    path_obj.insert("id".to_string(), JsonValue::String(id));
-                    path_obj.insert("closed".to_string(), JsonValue::Bool(c));
-                    path_obj.insert("nodes".to_string(), JsonValue::Array(nodes));
-                    shapes.push(JsonValue::Object(path_obj));
-                }
-                TopologyShape::Component { id, .. } | TopologyShape::Path { id, .. } => {
-                    let mut comp_obj = shape_data
-                        .get(&id)
-                        .and_then(|v| v.as_object().cloned())
-                        .unwrap_or_default();
-                    comp_obj.insert("id".to_string(), JsonValue::String(id));
-                    shapes.push(JsonValue::Object(comp_obj));
-                }
-            }
-        }
+        let shapes = crate::drawing_geometry::reconstruct_shapes_from_geometry(
+            &topo,
+            &positions,
+            &shape_data,
+            false,
+        )
+        .map_err(|e| CoreError::Hydration(e.message().to_string()))?;
         obj.insert("shapes".to_string(), JsonValue::Array(shapes));
     }
 
     Ok(JsonValue::Object(obj))
-}
-
-fn parse_xy_pair(raw: &str) -> Option<(f64, f64)> {
-    crate::drawing_geometry::decode_packed_xy(raw).ok()
 }
 
 fn format_packed_xy(x: f64, y: f64) -> String {
@@ -1298,178 +1228,64 @@ fn sync_drawing_geometry_into_ymap(
     drawing_map: &MapRef,
     shapes: &[JsonValue],
 ) -> CoreResult<()> {
-    // Parse existing topology (if any) so we preserve stable shape/node UUIDs
-    // when coordinates change without topology changes!
-    let prev_topo: Option<GeometryTopology> = match drawing_map.get(txn, "geometryTopology") {
-        Some(Value::Any(Any::String(raw))) => serde_json::from_str(&raw).ok(),
-        _ => None,
-    };
-
-    // CT-39: Remove legacy flat `shapes` key if present before the early return so
-    // deleting all shapes from a legacy flat-array drawing does not resurrect them.
     if drawing_map.get(txn, "shapes").is_some() {
         drawing_map.remove(txn, "shapes");
     }
-
-    // If a legacy drawing has no shapes and had no topology, keep it minimal unless shapes added
+    let prev_topo = match drawing_map.get(txn, "geometryTopology") {
+        Some(Value::Any(Any::String(raw))) => {
+            crate::drawing_geometry::decode_geometry_topology(&raw).ok()
+        }
+        _ => None,
+    };
     if shapes.is_empty() && prev_topo.is_none() {
         return Ok(());
     }
-
-    let mut next_shapes: Vec<TopologyShape> = Vec::with_capacity(shapes.len());
-    let mut desired_positions: HashMap<String, String> = HashMap::new();
-    let mut desired_shape_data: HashMap<String, JsonMap<String, JsonValue>> = HashMap::new();
-
-    for (s_idx, shape_val) in shapes.iter().enumerate() {
-        let Some(sobj) = shape_val.as_object() else {
+    // Preserve existing shape/node IDs by index when input shapes omit explicit IDs.
+    let mut stamped: Vec<JsonValue> = shapes.to_vec();
+    for (s_idx, shape_val) in stamped.iter_mut().enumerate() {
+        let Some(sobj) = shape_val.as_object_mut() else {
             continue;
         };
         let prev_shape = prev_topo.as_ref().and_then(|t| t.shapes.get(s_idx));
-
-        if let Some(nodes_arr) = sobj.get("nodes").and_then(|v| v.as_array()) {
-            // Path shape
-            let closed = sobj.get("closed").and_then(|v| v.as_bool()).unwrap_or(true);
-            let shape_id = sobj
-                .get("id")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .or_else(|| match prev_shape {
-                    Some(TopologyShape::Path { id, .. }) => Some(id.clone()),
-                    _ => None,
-                })
-                .unwrap_or_else(|| Uuid::new_v4().to_string());
-
-            let prev_node_ids: Option<&[String]> = match prev_shape {
-                Some(TopologyShape::Path { n, .. }) if n.len() == nodes_arr.len() => {
+        let has_id = sobj.get("id").and_then(JsonValue::as_str).is_some_and(|s| !s.is_empty());
+        if !has_id {
+            let sid = match prev_shape {
+                Some(p) => p.id().to_string(),
+                None => Uuid::new_v4().to_string(),
+            };
+            sobj.insert("id".into(), JsonValue::String(sid));
+        }
+        if let Some(JsonValue::Array(nodes)) = sobj.get_mut("nodes") {
+            let prev_nids = match prev_shape {
+                Some(crate::drawing_geometry::TopologyShape::Path { n, .. })
+                    if n.len() == nodes.len() =>
+                {
                     Some(n.as_slice())
                 }
                 _ => None,
             };
-
-            let mut n_ids = Vec::with_capacity(nodes_arr.len());
-            let mut n_types = Vec::with_capacity(nodes_arr.len());
-            let mut n_smooth = Vec::with_capacity(nodes_arr.len());
-
-            for (n_idx, nval) in nodes_arr.iter().enumerate() {
-                let Some(nobj) = nval.as_object() else {
-                    continue;
-                };
-                let nid = nobj
-                    .get("id")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .or_else(|| prev_node_ids.and_then(|ids| ids.get(n_idx).cloned()))
-                    .unwrap_or_else(|| Uuid::new_v4().to_string());
-                let x = nobj.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                let y = nobj.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                let ntype = nobj
-                    .get("nodetype")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Line")
-                    .to_string();
-                let smooth = nobj
-                    .get("smooth")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-
-                desired_positions.insert(nid.clone(), format_packed_xy(x, y));
-                n_ids.push(nid);
-                n_types.push(ntype);
-                n_smooth.push(smooth);
-            }
-
-            // Extra path metadata (e.g. format_specific) goes in shapeDataById.
-            // CT-2: ALWAYS include every path's `shape_id` in `desired_shape_data`
-            // (even when `extra` is empty) so `shapeDataById` has a Y.Map entry
-            // matching `encode_glyph_json_to_ydoc_v1` and `assertDrawingGeometryIntegrity`.
-            let mut extra = JsonMap::new();
-            for (k, v) in sobj {
-                if !matches!(k.as_str(), "id" | "nodes" | "closed") {
-                    extra.insert(k.clone(), v.clone());
+            for (n_idx, nval) in nodes.iter_mut().enumerate() {
+                if let Some(nobj) = nval.as_object_mut() {
+                    if !nobj.get("id").and_then(JsonValue::as_str).is_some_and(|s| !s.is_empty()) {
+                        let nid = prev_nids
+                            .and_then(|ids| ids.get(n_idx).cloned())
+                            .unwrap_or_else(|| Uuid::new_v4().to_string());
+                        nobj.insert("id".into(), JsonValue::String(nid));
+                    }
                 }
             }
-            desired_shape_data.insert(shape_id.clone(), extra);
-
-            next_shapes.push(TopologyShape::Path {
-                id: shape_id,
-                k: "P".to_string(),
-                c: closed,
-                n: n_ids,
-                t: n_types,
-                s: n_smooth,
-            });
-        } else if sobj.get("reference").and_then(|v| v.as_str()).is_some() {
-            // Component shape
-            let shape_id = sobj
-                .get("id")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .or_else(|| match prev_shape {
-                    Some(TopologyShape::Component { id, .. }) => Some(id.clone()),
-                    _ => None,
-                })
-                .unwrap_or_else(|| Uuid::new_v4().to_string());
-
-            let mut comp_data = JsonMap::new();
-            for (k, v) in sobj {
-                if k != "id" && k != "transform" {
-                    comp_data.insert(k.clone(), v.clone());
-                }
-            }
-            comp_data.insert(
-                "transform".to_string(),
-                canonicalize_component_transform(sobj.get("transform")),
-            );
-            desired_shape_data.insert(shape_id.clone(), comp_data);
-            next_shapes.push(TopologyShape::Component {
-                id: shape_id,
-                k: "C".to_string(),
-            });
         }
     }
-
-    let topology_changed = match &prev_topo {
-        None => true,
-        Some(prev) => prev.shapes != next_shapes,
-    };
-
-    if topology_changed {
-        let next_gen = prev_topo.as_ref().map(|t| t.g + 1).unwrap_or(1);
-        let topo = GeometryTopology {
-            v: 1,
-            g: next_gen,
-            shapes: next_shapes,
-        };
-        let encoded = serde_json::to_string(&topo)
-            .map_err(|e| CoreError::Hydration(format!("Failed to encode geometryTopology: {e}")))?;
-        drawing_map.insert(txn, "geometryTopology", Any::String(encoded.into()));
-    }
-
-    // Update `nodePositionsById` — only write changed positions!
-    let pos_map = get_or_insert_child_map(txn, drawing_map, "nodePositionsById");
-    retain_ymap_keys(txn, &pos_map, |k| desired_positions.contains_key(k));
-    for (nid, packed) in desired_positions {
-        let same = match pos_map.get(txn, nid.as_str()) {
-            Some(Value::Any(Any::String(cur))) => cur.as_ref() == packed.as_str(),
-            _ => false,
-        };
-        if !same {
-            pos_map.insert(txn, nid.as_str(), Any::String(packed.into()));
-        }
-    }
-
-    // Update `shapeDataById`
-    let sd_map = get_or_insert_child_map(txn, drawing_map, "shapeDataById");
-    retain_ymap_keys(txn, &sd_map, |k| desired_shape_data.contains_key(k));
-    for (sid, data_obj) in &desired_shape_data {
-        let entry_map = get_or_insert_child_map(txn, &sd_map, sid);
-        reconcile_ymap_from_json_object(txn, &entry_map, data_obj, None, true);
-    }
-
-    Ok(())
+    let layer_id = drawing_map
+        .get(txn, "id")
+        .and_then(|v| match v {
+            Value::Any(Any::String(s)) => Some(s.to_string()),
+            _ => None,
+        })
+        .unwrap_or_else(|| "drawing".to_string());
+    let client_id = txn.doc().client_id();
+    crate::ydoc_write::write_drawing_geometry(txn, drawing_map, &layer_id, &stamped, client_id)
+        .map_err(CoreError::Hydration)
 }
 
 fn sync_indexed_items_into_ymap(
@@ -1981,10 +1797,6 @@ fn sync_membership_ymap(
             map.insert(txn, key.as_str(), Any::Bool(true));
         }
     }
-}
-
-fn canonicalize_component_transform(raw: Option<&JsonValue>) -> JsonValue {
-    crate::ydoc_write::canonical_component_transform(raw)
 }
 
 fn json_values_numerically_equal(a: &JsonValue, b: &JsonValue) -> bool {
@@ -3866,7 +3678,7 @@ pub enum TopologyShape {
 }
 
 impl TopologyShape {
-    fn id(&self) -> &str {
+    pub(crate) fn id(&self) -> &str {
         match self {
             TopologyShape::Path { id, .. } | TopologyShape::Component { id, .. } => id,
         }
@@ -4126,7 +3938,7 @@ pub fn split_shapes_for_ydoc(
             return Err("Drawing shapes must be objects.".to_string());
         };
         if shape.contains_key("Path") || shape.contains_key("Component") {
-            return Err("Wrapped shapes are not allowed in drawing geometry.".to_string());
+            return Err("Wrapped shapes are not allowed before Y.Doc write.".to_string());
         }
         let stored_shape = stored.and_then(|stored| stored.shapes.get(index));
         if let Some(JsonValue::Array(nodes)) = shape.get("nodes") {
@@ -5266,7 +5078,7 @@ pub fn validate_drawing_identity_as(
                 "drawing {layer_id} has a width that is not a finite number: {width}"
             ));
         }
-        None => return Err(format!("drawing {layer_id} is missing its width")),
+        None => return Err(format!("drawing {layer_id}: drawing has no width")),
     }
     match fields.get("master") {
         None => Ok(()),

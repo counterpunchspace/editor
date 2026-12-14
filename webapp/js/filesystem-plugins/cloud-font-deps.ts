@@ -13,7 +13,12 @@ import {
     listGlyphRecords,
     liveCatalogGlyphIds
 } from './cloud-glyph-catalog';
+import { getPathSegments } from '../change-log';
 import { parseMetricsKeyText, type GlyphNameLookup } from '../rust-doc-store';
+import {
+    applySparseResidencyBudget,
+    HYDRATE_BATCH_MAX_REQUESTS
+} from './cloud-shard-limits';
 
 export type FontDepEdgeKind = 'component' | 'metrics-key' | 'both';
 
@@ -1581,4 +1586,331 @@ export function depsNeedUpdate(path: Array<string | number>): boolean {
         path.length === shapesAt + 2 &&
         /^\d+$/.test(String(path[shapesAt + 1] ?? ''))
     );
+}
+
+export type SparseGlyphHydrationFetch = (
+    documentIds: string[]
+) => Promise<Map<string, Uint8Array>>;
+export type SparseHydrationSession = {
+    assembleFontJson: () => Record<string, unknown>;
+    getGlyphRecord?: (glyphId: string) => Record<string, unknown> | null;
+    loadedGlyphIds: () => Iterable<string>;
+    applyGlyphUpdate: (documentId: string, bytes: Uint8Array) => void;
+    depsMap: () => Y.Map<unknown>;
+    glyphRevision: (glyphId: string) => unknown;
+    isCurrent?: () => boolean;
+    isDeletedGlyphDocument?: (documentId: string) => boolean;
+    persistWorkingIds?: (workingIds: string[]) => void;
+    afterFetchedGlyphs?: (glyphIds: string[]) => void;
+};
+
+export async function hydrateSparseGlyphsToFixedPoint(options: {
+    documentSet?: {
+        assembleFontJson: () => Record<string, unknown>;
+        glyphDocs: Map<string, Y.Doc>;
+        depsDoc: Y.Doc;
+        applyRemoteUpdate: (documentId: string, bytes: Uint8Array) => void;
+    };
+    coreJson?: Record<string, unknown>;
+    session?: SparseHydrationSession;
+    catalogIds: string[];
+    seedIds: string[];
+    layoutIds?: string[];
+    previousWorkingIds?: string[];
+    catalog: Array<{ glyphId: string; name: string; componentIds?: string[] }>;
+    fetchGlyphs: SparseGlyphHydrationFetch;
+    requireFetchedGlyphs?: boolean;
+    planner?: 'ui' | 'compile';
+    visibleIds?: string[];
+    sessionFromDocSet?: (
+        ds: NonNullable<typeof options.documentSet>,
+        coreJson?: Record<string, unknown>
+    ) => SparseHydrationSession;
+}): Promise<{
+    loadedIds: string[];
+    workingIds: string[];
+    hiddenIds: string[];
+    fetchPasses: string[][];
+    glyphBytes: Map<string, Uint8Array>;
+    previewOnly: boolean;
+}> {
+    const session =
+        options.session ||
+        (options.documentSet && options.sessionFromDocSet
+            ? options.sessionFromDocSet(options.documentSet, options.coreJson)
+            : null);
+    if (!session)
+        throw new TypeError(
+            'hydrateSparseGlyphsToFixedPoint requires documentSet or session'
+        );
+    const { catalogIds, seedIds, layoutIds, fetchGlyphs } = options;
+    const hydrationCatalog = options.catalog.map((e) => ({ ...e }));
+    const gDocId = (id: string) => `glyph:${id}`;
+    const liveCatalogIds = liveCatalogGlyphIds(
+        catalogFromCoreJson(session.assembleFontJson())?.glyphCatalog ||
+            Object.fromEntries(
+                catalogIds.map((glyphId) => [
+                    glyphId,
+                    {
+                        glyphId,
+                        name: '',
+                        codepoints: [],
+                        latestGlyphRevision: '0',
+                        generation: 0
+                    }
+                ])
+            )
+    ).filter((id) => session.isDeletedGlyphDocument?.(gDocId(id)) !== true);
+    const glyphBytes = new Map<string, Uint8Array>();
+    const loadedIds = new Set(session.loadedGlyphIds());
+    const fetchPasses: string[][] = [],
+        appliedIds: string[] = [];
+    const depsMap = session.depsMap();
+    const requiredIds = [
+        ...seedIds,
+        ...(layoutIds || []),
+        ...(options.visibleIds || [])
+    ];
+    const residency = applySparseResidencyBudget({
+        requiredIds,
+        extraIds: (options.previousWorkingIds ?? []).filter(
+            (id) => session.isDeletedGlyphDocument?.(gDocId(id)) !== true
+        )
+    });
+    const previousWorkingIds = residency.keepExtraIds,
+        previewOnly = residency.previewOnly;
+    const previewAllowedIds = previewOnly
+        ? new Set([...requiredIds, ...previousWorkingIds])
+        : null;
+    const cachedNameIndex = catalogNameIndexFromEntries(hydrationCatalog);
+    const idByName = new Map(cachedNameIndex.idByName);
+    const nameIndex = {
+        idByName,
+        get namesByLength(): string[] {
+            return cachedNameIndex.namesByLength;
+        }
+    };
+    const bodyEdgesByGlyphId = new Map<
+        string,
+        Record<string, FontDepEdgeKind> | null
+    >();
+    let cachedDepsEdges: Record<
+        string,
+        Record<string, FontDepEdgeKind>
+    > | null = null;
+    let depsDirty = true;
+    const onDepsChanged = (): void => {
+        depsDirty = true;
+    };
+    const canObserveDeps = typeof depsMap.observeDeep === 'function';
+    if (canObserveDeps) depsMap.observeDeep(onDepsChanged);
+
+    const indexLoaded = (glyphs: Record<string, unknown>[]) => {
+        for (const g of glyphs) {
+            const n = String(g.name || '');
+            if (n) idByName.set(n, ensureImmutableGlyphId(g));
+        }
+        for (const g of glyphs) {
+            const gid = ensureImmutableGlyphId(g),
+                t = buildFontDepsForGlyphWithIndex(g, nameIndex);
+            const next = Object.keys(t).length ? t : null;
+            bodyEdgesByGlyphId.set(gid, next);
+            if (cachedDepsEdges) {
+                if (next) cachedDepsEdges[gid] = next;
+                else delete cachedDepsEdges[gid];
+            }
+        }
+    };
+    const planLive = () => {
+        if (session.isCurrent?.() === false)
+            throw new Error('Sparse hydration session changed');
+        if (!cachedDepsEdges || depsDirty || !canObserveDeps) {
+            cachedDepsEdges = readFontDepsIndex(depsMap).edges;
+            depsDirty = false;
+            for (const [gid, edges] of bodyEdgesByGlyphId) {
+                if (edges) cachedDepsEdges[gid] = edges;
+                else delete cachedDepsEdges[gid];
+            }
+        }
+        if (loadedIds.size > 0) {
+            const unindexed = [...loadedIds].filter(
+                (id) => !bodyEdgesByGlyphId.has(id)
+            );
+            if (unindexed.length > 0) {
+                const newGlyphs =
+                    typeof session.getGlyphRecord === 'function'
+                        ? unindexed
+                              .map((id) => session.getGlyphRecord!(id))
+                              .filter((r): r is Record<string, unknown> =>
+                                  Boolean(r)
+                              )
+                        : (() => {
+                              const s = new Set(unindexed);
+                              return listGlyphRecords(
+                                  session.assembleFontJson()
+                              ).filter((g) => s.has(ensureImmutableGlyphId(g)));
+                          })();
+                if (newGlyphs.length) indexLoaded(newGlyphs);
+            }
+        }
+        return options.planner === 'compile'
+            ? planCompileHydration({
+                  catalogIds: liveCatalogIds,
+                  seedIds,
+                  layoutIds,
+                  visibleIds: options.visibleIds,
+                  loadedIds,
+                  edges: cachedDepsEdges,
+                  catalog: hydrationCatalog
+              })
+            : planSparseHydration({
+                  catalogIds: liveCatalogIds,
+                  seedIds,
+                  layoutIds,
+                  previousWorkingIds,
+                  loadedIds,
+                  edges: cachedDepsEdges,
+                  catalog: hydrationCatalog
+              });
+    };
+
+    let plan!: ReturnType<typeof planLive>;
+    try {
+        plan = planLive();
+        for (
+            let pass = 0;
+            pass <= Math.max(liveCatalogIds.length, catalogIds.length, 1);
+            pass++
+        ) {
+            const missing = previewAllowedIds
+                ? plan.missingIds.filter((id) => previewAllowedIds.has(id))
+                : plan.missingIds;
+            if (!missing.length) break;
+            const batch = missing.slice(0, HYDRATE_BATCH_MAX_REQUESTS);
+            fetchPasses.push(batch.slice());
+            const documentIds = batch.map(gDocId);
+            const fetched = await fetchGlyphs(documentIds);
+            if (session.isCurrent?.() === false)
+                throw new Error('Sparse hydration session changed');
+            if (options.requireFetchedGlyphs) {
+                const miss = documentIds.filter(
+                    (d) =>
+                        !fetched.get(d)?.byteLength &&
+                        session.isDeletedGlyphDocument?.(d) !== true
+                );
+                if (miss.length)
+                    throw new Error(
+                        `Published glyph shards not found: ${miss.join(', ')}`
+                    );
+            }
+            const appliedPass: string[] = [],
+                skippedPass: string[] = [];
+            for (const documentId of documentIds) {
+                const bytes = fetched.get(documentId),
+                    gid = documentId.slice(6);
+                if (session.isDeletedGlyphDocument?.(documentId) === true) {
+                    loadedIds.add(gid);
+                    skippedPass.push(gid);
+                    if (bytes?.byteLength)
+                        session.applyGlyphUpdate(documentId, bytes);
+                    continue;
+                }
+                if (!bytes?.byteLength) continue;
+                session.applyGlyphUpdate(documentId, bytes);
+                glyphBytes.set(documentId, bytes);
+                loadedIds.add(gid);
+                appliedPass.push(gid);
+            }
+            if (!appliedPass.length && !skippedPass.length)
+                throw new Error(
+                    `Sparse glyph hydration made no progress: ${documentIds.join(', ')}`
+                );
+            appliedIds.push(...appliedPass);
+            plan = planLive();
+        }
+    } finally {
+        if (canObserveDeps) depsMap.unobserveDeep(onDepsChanged);
+    }
+    if (plan.missingIds.length && !previewOnly)
+        throw new Error(
+            `Sparse glyph hydration incomplete: ${plan.missingIds.join(', ')}`
+        );
+    if (session.isCurrent?.() === false)
+        throw new Error('Sparse hydration session changed');
+    const filterLive = (ids: string[]) =>
+        ids.filter(
+            (id) => session.isDeletedGlyphDocument?.(gDocId(id)) !== true
+        );
+    const liveWorkingIds = filterLive(plan.workingIds),
+        liveHiddenIds = filterLive(plan.hiddenIds);
+    if (appliedIds.length) session.afterFetchedGlyphs?.(appliedIds);
+    session.persistWorkingIds?.(liveWorkingIds);
+    const known = previewOnly
+        ? new Set([...liveCatalogIds, ...catalogIds])
+        : null;
+    return {
+        loadedIds: filterLive([...loadedIds]),
+        workingIds: previewOnly
+            ? filterLive(
+                  [...new Set([...requiredIds, ...previousWorkingIds])].filter(
+                      (id) => known!.has(id)
+                  )
+              )
+            : liveWorkingIds,
+        hiddenIds: previewOnly ? [] : liveHiddenIds,
+        fetchPasses,
+        glyphBytes,
+        previewOnly
+    };
+}
+
+function glyphIdsFromPathEntries(
+    entries: Array<{ path?: string | Array<string | number> | null }>,
+    rootKey: string
+): string[] {
+    const ids = new Set<string>();
+    for (const e of entries) {
+        const segs = Array.isArray(e.path)
+            ? e.path.map(String)
+            : typeof e.path === 'string'
+              ? getPathSegments(e.path.replace(/^\./, ''))
+              : [];
+        if (segs[0] === rootKey && segs[1]) ids.add(String(segs[1]));
+    }
+    return [...ids];
+}
+export const glyphIdsFromRevisionEntries = (
+    entries: Array<{ path?: string | Array<string | number> | null }>
+): string[] => glyphIdsFromPathEntries(entries, 'glyphRevisions');
+export function glyphIdsFromCatalogEntries(
+    entries: Array<{
+        path?: string | Array<string | number> | null;
+        oldValue?: unknown;
+        newValue?: unknown;
+    }>
+): string[] {
+    const ids = new Set(glyphIdsFromPathEntries(entries, 'glyphCatalog'));
+    for (const e of entries) {
+        const path = Array.isArray(e.path)
+            ? e.path.map(String).join('.')
+            : typeof e.path === 'string'
+              ? e.path.replace(/^\./, '')
+              : '';
+        if (
+            path !== 'glyphCatalog' ||
+            !e.newValue ||
+            typeof e.newValue !== 'object' ||
+            Array.isArray(e.newValue)
+        )
+            continue;
+        const prev =
+            e.oldValue &&
+            typeof e.oldValue === 'object' &&
+            !Array.isArray(e.oldValue)
+                ? (e.oldValue as Record<string, unknown>)
+                : {};
+        for (const k of Object.keys(e.newValue as Record<string, unknown>))
+            if (!(k in prev)) ids.add(k);
+    }
+    return [...ids];
 }

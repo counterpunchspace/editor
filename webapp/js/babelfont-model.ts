@@ -9592,19 +9592,6 @@ export class Drawing extends ArrayElementBase {
         return font.findStation(drawingStation.master);
     }
 
-    private getKerningStationForComposition(): Station | undefined {
-        const drawingStation = this.station;
-        if (
-            !drawingStation ||
-            (drawingStation.type !== 'DefaultForMaster' &&
-                drawingStation.type !== 'AssociatedWithMaster')
-        ) {
-            return undefined;
-        }
-
-        return this.getFont()?.findStation(drawingStation.master);
-    }
-
     private collectUnattachedAutomaticBaseReferencePairs(): Array<
         [string, string]
     > {
@@ -11148,54 +11135,6 @@ export class Drawing extends ArrayElementBase {
                 y: point.y
             }))
         }));
-    }
-
-    private static boundsFromSegments(
-        segments: Array<{
-            points: Array<{ x: number; y: number }>;
-            type: 'line' | 'quadratic' | 'cubic';
-        }>
-    ): GlyphBounds | null {
-        let minX = Infinity;
-        let minY = Infinity;
-        let maxX = -Infinity;
-        let maxY = -Infinity;
-
-        const includePoint = (x: number, y: number) => {
-            minX = Math.min(minX, x);
-            minY = Math.min(minY, y);
-            maxX = Math.max(maxX, x);
-            maxY = Math.max(maxY, y);
-        };
-
-        for (const segment of segments) {
-            if (
-                !segment ||
-                !Array.isArray(segment.points) ||
-                segment.points.length < 2
-            ) {
-                continue;
-            }
-
-            if (segment.type === 'line' || segment.points.length < 3) {
-                for (const point of segment.points) {
-                    includePoint(point.x, point.y);
-                }
-                continue;
-            }
-
-            try {
-                const bbox = new Bezier(segment.points).bbox();
-                includePoint(bbox.x.min, bbox.y.min);
-                includePoint(bbox.x.max, bbox.y.max);
-            } catch {
-                for (const point of segment.points) {
-                    includePoint(point.x, point.y);
-                }
-            }
-        }
-
-        return boundsFromMinMax(minX, minY, maxX, maxY);
     }
 
     static calculatePathBounds(pathData: {
@@ -13071,43 +13010,16 @@ export class Glyph extends ArrayElementBase {
             font?._docHandle && font._docHandle > 0 && this.name
                 ? runRustOutlineCompatibility(font._docHandle, this.name)
                 : null;
-        let drawingCount: number;
-        let referenceDrawingId: string | undefined;
-        let incompatibleDrawingIds: string[];
-        if (rustCompat) {
-            drawingCount = rustCompat.drawingCount;
-            referenceDrawingId = rustCompat.referenceDrawingId;
-            incompatibleDrawingIds = [...rustCompat.incompatibleDrawingIds];
-        } else {
-            const drawings = this.drawings || [];
-            if (drawings.length === 0) {
-                return {
-                    compatible: true,
-                    drawingCount: 0,
-                    incompatibleDrawingIds: []
-                };
-            }
-            if (drawings.length === 1) {
-                return {
-                    compatible: true,
-                    drawingCount: 1,
-                    referenceDrawingId: this.getDrawingIdentifier(drawings[0]),
-                    incompatibleDrawingIds: []
-                };
-            }
-            drawingCount = drawings.length;
-            referenceDrawingId = this.getDrawingIdentifier(drawings[0]);
-            const referenceFingerprint = drawings[0].fingerprint;
-            incompatibleDrawingIds = [];
-            for (let i = 1; i < drawings.length; i++) {
-                const drawing = drawings[i];
-                if (drawing.fingerprint !== referenceFingerprint) {
-                    incompatibleDrawingIds.push(
-                        this.getDrawingIdentifier(drawing)
-                    );
-                }
-            }
+        if (!rustCompat) {
+            return {
+                compatible: true,
+                drawingCount: 0,
+                incompatibleDrawingIds: []
+            };
         }
+        const drawingCount = rustCompat.drawingCount;
+        const referenceDrawingId = rustCompat.referenceDrawingId;
+        const incompatibleDrawingIds = [...rustCompat.incompatibleDrawingIds];
 
         if (
             drawingCount > 1 &&
@@ -14724,38 +14636,6 @@ export class Font extends ModelBase {
      * kerning operand (`glyphName` or `@groupName`) via the reverse component
      * index.
      */
-    private _collectCompositeCandidatesForKerningOperand(
-        key: string,
-        groups: Record<string, string[]> | undefined,
-        reverseIndex: Map<string, Set<string>>
-    ): ReadonlySet<string> {
-        if (!key) {
-            return new Set();
-        }
-        if (key.startsWith('@')) {
-            const members = groups?.[key.slice(1)];
-            if (!Array.isArray(members) || members.length === 0) {
-                return new Set();
-            }
-            const candidates = new Set<string>();
-            for (const member of members) {
-                const users = reverseIndex.get(member);
-                if (!users) {
-                    continue;
-                }
-                for (const user of users) {
-                    candidates.add(user);
-                }
-            }
-            return candidates;
-        }
-        return reverseIndex.get(key) ?? new Set();
-    }
-
-    /**
-     * Rebuild automatic ligatures whose unattached consecutive bases resolve
-     * to this kerning pair (glyph or `@group` keys, overlay precedence).
-     */
     rebuildAutomaticCompositesForKerningPair(
         firstKey: string,
         secondKey: string
@@ -16302,24 +16182,16 @@ export class Font extends ModelBase {
             return dependentGlyphNames;
         }
 
-        const queue = [...sourceGlyphNames];
-        const visitedGlyphNames = new Set<string>(sourceGlyphNames);
-
-        while (queue.length > 0) {
-            const glyphName = queue.shift() as string;
-            for (const dependentGlyphName of this.findDirectGlyphsUsingComponent(
-                glyphName
-            )) {
-                if (visitedGlyphNames.has(dependentGlyphName)) {
-                    continue;
-                }
-
-                visitedGlyphNames.add(dependentGlyphName);
-                dependentGlyphNames.add(dependentGlyphName);
-                queue.push(dependentGlyphName);
-            }
+        if (this._docHandle > 0) {
+            const deps = JSON.parse(
+                getRustDocBackend().doc_collect_component_dependents(
+                    this._docHandle,
+                    JSON.stringify(sourceGlyphNames)
+                )
+            ) as string[];
+            for (const dep of deps) dependentGlyphNames.add(dep);
+            return dependentGlyphNames;
         }
-
         return dependentGlyphNames;
     }
 
@@ -18587,37 +18459,12 @@ export class Font extends ModelBase {
     private _analyzeOpenTypeCodeInternal(
         code: string,
         visitedFeatures: Set<string> = new Set()
-    ): {
-        hasGSUB: boolean;
-        hasGPOS: boolean;
-    } {
-        // GSUB keywords from OpenType Feature File Specification
-        const gsubKeywords = ['substitute', 'sub', 'reversesub', 'rsub'];
-
-        // GPOS keywords from OpenType Feature File Specification
-        const gposKeywords = ['position', 'pos', 'valueRecordDef', 'cursive'];
-
-        let hasGSUB = false;
-        let hasGPOS = false;
-
-        // Check for direct GSUB keywords
-        for (const keyword of gsubKeywords) {
-            // Match keyword as whole word (not part of another word)
-            const regex = new RegExp(`\\b${keyword}\\b`, 'i');
-            if (regex.test(code)) {
-                hasGSUB = true;
-                break;
-            }
-        }
-
-        // Check for direct GPOS keywords
-        for (const keyword of gposKeywords) {
-            const regex = new RegExp(`\\b${keyword}\\b`, 'i');
-            if (regex.test(code)) {
-                hasGPOS = true;
-                break;
-            }
-        }
+    ): { hasGSUB: boolean; hasGPOS: boolean } {
+        const base = JSON.parse(
+            getRustDocBackend().core_analyze_opentype_code(code)
+        ) as { has_gsub: boolean; has_gpos: boolean };
+        let hasGSUB = base.has_gsub;
+        let hasGPOS = base.has_gpos;
 
         // Check for feature references (e.g., "feature salt;" in aalt)
         const featureRefPattern = /\bfeature\s+([a-zA-Z0-9]{4})\s*;/g;
@@ -18741,20 +18588,6 @@ export class Font extends ModelBase {
      * `true` for live editor fonts; `false` for speculative `copy()` clones.
      */
     _trackChanges = true;
-
-    /**
-     * Fast main-thread subset TTF compile directly from Rust `RustDocStore`
-     * for `<5 ms` live outline previews without worker round-trip overhead.
-     */
-    fastTtfPatch(subsetGlyphs?: string[], skipFeatures = false): Uint8Array {
-        return getRustDocBackend().doc_compile(
-            this._docHandle,
-            JSON.stringify({
-                subsetGlyphs: subsetGlyphs || undefined,
-                skipFeatures
-            })
-        );
-    }
 
     /**
      * Merge a speculative `Font.copy()` trial back into this live `Font` as
