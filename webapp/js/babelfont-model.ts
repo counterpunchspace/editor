@@ -233,7 +233,7 @@ import {
     matchGlyphNamePrefix,
     parseMetricsKeyText,
     type ParsedMetricsKey
-} from './metrics-key-parser';
+} from './rust-doc-store';
 import { Bezier } from 'bezier-js';
 import { Logger } from './logger';
 import { beginLoadingCursor, endLoadingCursor } from './loading-cursor';

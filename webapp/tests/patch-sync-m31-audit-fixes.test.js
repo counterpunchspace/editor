@@ -10,7 +10,7 @@ import { setKerningPairValueOnStation } from '../js/kerning-utils';
 import {
     matchGlyphNamePrefix,
     parseMetricsKeyText
-} from '../js/metrics-key-parser';
+} from '../js/rust-doc-store';
 import { computeDrawingRecompositionClosure } from '../js/recomposition-closure';
 import { yMapGet } from '../js/yjs-prelim';
 

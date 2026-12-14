@@ -21,7 +21,7 @@ import { createLogEntry, getActiveHistoryItemsAfter } from '../js/change-log';
 import {
     matchGlyphNamePrefix,
     parseMetricsKeyText
-} from '../js/metrics-key-parser';
+} from '../js/rust-doc-store';
 import {
     closeReverseComponentNamesFromDeps,
     computeSparseHydrationPartition

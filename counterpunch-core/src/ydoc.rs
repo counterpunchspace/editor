@@ -7972,6 +7972,7 @@ fn mutate_normalized_shape_data(
                 );
             }
             if let Some(obj) = next_data.as_object_mut() {
+                obj.remove("tcenter");
                 let t = crate::ydoc_write::canonical_component_transform(obj.get("transform"));
                 obj.insert("transform".into(), t);
             }

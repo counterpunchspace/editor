@@ -13,10 +13,7 @@ import {
     listGlyphRecords,
     liveCatalogGlyphIds
 } from './cloud-glyph-catalog';
-import {
-    parseMetricsKeyText,
-    type GlyphNameLookup
-} from '../metrics-key-parser';
+import { parseMetricsKeyText, type GlyphNameLookup } from '../rust-doc-store';
 
 export type FontDepEdgeKind = 'component' | 'metrics-key' | 'both';
 

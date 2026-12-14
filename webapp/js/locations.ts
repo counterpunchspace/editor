@@ -1,12 +1,12 @@
 import {
-    designspaceToUserspace as fonttypesDesignspaceToUserspace,
-    normalizeLocation as fonttypesNormalizeLocation,
-    normalizeValue as fonttypesNormalizeValue,
+    designspaceToUserspace as ftD2U,
+    normalizeLocation as ftNormLoc,
+    normalizeValue as ftNormVal,
     piecewiseLinearMap,
-    userspaceToDesignspace as fonttypesUserspaceToDesignspace
+    userspaceToDesignspace as ftU2D
 } from '@simoncozens/fonttypes';
 import type {
-    Axis as FonttypesAxis,
+    Axis as FtAxis,
     DesignspaceCoordinate,
     DesignspaceLocation,
     NormalizedCoordinate,
@@ -28,113 +28,7 @@ export {
     type UserspaceLocation
 };
 
-function asUserspaceCoordinate(value: number): UserspaceCoordinate {
-    return Number(value) as UserspaceCoordinate;
-}
-
-function asDesignspaceCoordinate(value: number): DesignspaceCoordinate {
-    return Number(value) as DesignspaceCoordinate;
-}
-
-function normalizeAxis(axis: Babelfont.Axis): FonttypesAxis {
-    const defaultValue = asUserspaceCoordinate(
-        Number(axis.default ?? axis.min ?? axis.max ?? 0)
-    );
-    const minValue = asUserspaceCoordinate(
-        Number(axis.min ?? Number(defaultValue))
-    );
-    const maxValue = asUserspaceCoordinate(
-        Number(axis.max ?? Number(defaultValue))
-    );
-
-    return {
-        tag: axis.tag,
-        name: axis.name?.en || Object.values(axis.name || {})[0] || axis.tag,
-        min: minValue,
-        max: maxValue,
-        default: defaultValue,
-        map: axis.map
-            ? (axis.map.map(([userspace, designspace]) => [
-                  asUserspaceCoordinate(Number(userspace)),
-                  asDesignspaceCoordinate(Number(designspace))
-              ]) as UserspaceToDesignspaceMapping)
-            : undefined,
-        hidden: axis.hidden
-    };
-}
-
-function normalizeAxes(axes?: Babelfont.Axis[] | null): FonttypesAxis[] {
-    return (axes || []).map(normalizeAxis);
-}
-
-export function userspaceToDesignspace(
-    location: UserspaceLocation,
-    axes: Babelfont.Axis[]
-): DesignspaceLocation {
-    return fonttypesUserspaceToDesignspace(location, normalizeAxes(axes));
-}
-
-export function designspaceToUserspace(
-    location: DesignspaceLocation,
-    axes: Babelfont.Axis[]
-): UserspaceLocation {
-    return fonttypesDesignspaceToUserspace(location, normalizeAxes(axes));
-}
-
-export function normalizeLocation(
-    location: DesignspaceLocation,
-    axes: Babelfont.Axis[]
-): NormalizedLocation {
-    return fonttypesNormalizeLocation(location, normalizeAxes(axes));
-}
-
-export function normalizeValue(
-    value: DesignspaceCoordinate,
-    axis: Babelfont.Axis,
-    extrapolate: boolean = false
-): NormalizedCoordinate {
-    return fonttypesNormalizeValue(value, normalizeAxis(axis), extrapolate);
-}
-
-export type AxisExtensionResult = {
-    axes: Babelfont.Axis[];
-    changed: boolean;
-};
-
-/**
- * Extend axis userspace min/max (and map endpoints when present) so a station
- * designspace location is inside the declared axis range. Returns a cloned
- * axes array; `changed` is false when no extension was required.
- */
-export function extendAxesForDesignspaceLocation(
-    axes: Babelfont.Axis[] | undefined | null,
-    designLocation: DesignspaceLocation | undefined | null
-): AxisExtensionResult {
-    const sourceAxes = Array.isArray(axes) ? axes : [];
-    if (
-        !designLocation ||
-        sourceAxes.length === 0 ||
-        Object.keys(designLocation).length === 0
-    ) {
-        return {
-            axes: sourceAxes.map((axis) => ({ ...axis })),
-            changed: false
-        };
-    }
-    const wasm = getRustDocBackend();
-    if (!wasm?.core_extend_axes_for_designspace_location) {
-        throw new Error(
-            'Rust WASM core_extend_axes_for_designspace_location is not loaded.'
-        );
-    }
-    return JSON.parse(
-        wasm.core_extend_axes_for_designspace_location(
-            JSON.stringify(sourceAxes),
-            JSON.stringify(designLocation)
-        )
-    ) as AxisExtensionResult;
-}
-
+export type AxisExtensionResult = { axes: Babelfont.Axis[]; changed: boolean };
 export type UserspaceAxisRange = {
     tag: string;
     min: number;
@@ -142,89 +36,110 @@ export type UserspaceAxisRange = {
     default: number;
 };
 
-/** Userspace ranges of a font's axes, hidden axes included. */
-export function userspaceAxisRanges(
+const normAxis = (a: Babelfont.Axis): FtAxis => {
+    const def = Number(a.default ?? a.min ?? a.max ?? 0) as UserspaceCoordinate;
+    return {
+        tag: a.tag,
+        name: a.name?.en || Object.values(a.name || {})[0] || a.tag,
+        min: Number(a.min ?? def) as UserspaceCoordinate,
+        max: Number(a.max ?? def) as UserspaceCoordinate,
+        default: def,
+        map: a.map?.map(([u, d]) => [
+            Number(u) as UserspaceCoordinate,
+            Number(d) as DesignspaceCoordinate
+        ]) as UserspaceToDesignspaceMapping | undefined,
+        hidden: a.hidden
+    };
+};
+const normAxes = (axes?: Babelfont.Axis[] | null): FtAxis[] =>
+    (axes || []).map(normAxis);
+
+export const userspaceToDesignspace = (
+    loc: UserspaceLocation,
     axes: Babelfont.Axis[]
-): UserspaceAxisRange[] {
-    return normalizeAxes(axes).map((axis) => ({
-        tag: axis.tag,
-        min: Math.min(Number(axis.min), Number(axis.max)),
-        max: Math.max(Number(axis.min), Number(axis.max)),
-        default: Number(axis.default)
+): DesignspaceLocation => ftU2D(loc, normAxes(axes));
+export const designspaceToUserspace = (
+    loc: DesignspaceLocation,
+    axes: Babelfont.Axis[]
+): UserspaceLocation => ftD2U(loc, normAxes(axes));
+export const normalizeLocation = (
+    loc: DesignspaceLocation,
+    axes: Babelfont.Axis[]
+): NormalizedLocation => ftNormLoc(loc, normAxes(axes));
+export const normalizeValue = (
+    v: DesignspaceCoordinate,
+    axis: Babelfont.Axis,
+    extrapolate = false
+): NormalizedCoordinate => ftNormVal(v, normAxis(axis), extrapolate);
+
+export function extendAxesForDesignspaceLocation(
+    axes: Babelfont.Axis[] | undefined | null,
+    designLocation: DesignspaceLocation | undefined | null
+): AxisExtensionResult {
+    const src = Array.isArray(axes) ? axes : [];
+    if (!designLocation || !src.length || !Object.keys(designLocation).length)
+        return { axes: src.map((a) => ({ ...a })), changed: false };
+    const fn = getRustDocBackend()?.core_extend_axes_for_designspace_location;
+    if (!fn)
+        throw new Error(
+            'Rust WASM core_extend_axes_for_designspace_location is not loaded.'
+        );
+    return JSON.parse(
+        fn(JSON.stringify(src), JSON.stringify(designLocation))
+    ) as AxisExtensionResult;
+}
+
+export const userspaceAxisRanges = (
+    axes: Babelfont.Axis[]
+): UserspaceAxisRange[] =>
+    normAxes(axes).map((a) => ({
+        tag: a.tag,
+        min: Math.min(Number(a.min), Number(a.max)),
+        max: Math.max(Number(a.min), Number(a.max)),
+        default: Number(a.default)
     }));
-}
 
-/** Clamps `value` into the axis range; non-finite values become the default. */
-export function clampToAxisRange(
-    value: number,
-    axis: UserspaceAxisRange
-): number {
-    if (!Number.isFinite(value)) {
-        return axis.default;
-    }
-    return Math.min(axis.max, Math.max(axis.min, value));
-}
+export const clampToAxisRange = (v: number, a: UserspaceAxisRange): number =>
+    Number.isFinite(v) ? Math.min(a.max, Math.max(a.min, v)) : a.default;
 
-/**
- * Restricts a userspace location to the font's axes. Tags the font does not
- * define are dropped, values are clamped into each axis range, and missing
- * axes get their default. Locations arrive from URLs, saved state and other
- * fonts; interpolation rejects unknown axes and extrapolates out-of-range
- * values into unusable outlines.
- */
 export function reconcileUserspaceLocation(
-    location: UserspaceLocation,
+    loc: UserspaceLocation,
     axes: readonly UserspaceAxisRange[]
 ): UserspaceLocation {
-    const reconciled: UserspaceLocation = {};
-    for (const axis of axes) {
-        const raw = location[axis.tag];
-        reconciled[axis.tag] = asUserspaceCoordinate(
-            raw === undefined
-                ? axis.default
-                : clampToAxisRange(Number(raw), axis)
-        );
-    }
-    return reconciled;
+    const out: UserspaceLocation = {};
+    for (const a of axes)
+        out[a.tag] = (
+            loc[a.tag] === undefined
+                ? a.default
+                : clampToAxisRange(Number(loc[a.tag]), a)
+        ) as UserspaceCoordinate;
+    return out;
 }
 
-/** True when both locations hold the same tags with the same values. */
 export function userspaceLocationsEqual(
-    left: UserspaceLocation,
-    right: UserspaceLocation
+    l: UserspaceLocation,
+    r: UserspaceLocation
 ): boolean {
-    const leftTags = Object.keys(left);
-    if (leftTags.length !== Object.keys(right).length) {
-        return false;
-    }
-    return leftTags.every(
-        (tag) => tag in right && Number(left[tag]) === Number(right[tag])
+    const keys = Object.keys(l);
+    return (
+        keys.length === Object.keys(r).length &&
+        keys.every((t) => t in r && Number(l[t]) === Number(r[t]))
     );
 }
 
-/**
- * True when two designspace locations match across the union of `axisTags`
- * and their own keys (missing coordinates default to 0), within `epsilon`.
- */
 export function designspaceLocationsMatch(
-    left: DesignspaceLocation | undefined,
-    right: DesignspaceLocation | undefined,
+    l: DesignspaceLocation | undefined,
+    r: DesignspaceLocation | undefined,
     axisTags: readonly string[],
-    epsilon: number = 0
+    epsilon = 0
 ): boolean {
-    if (!left || !right) {
-        return false;
-    }
-    const tags = new Set<string>([
+    if (!l || !r) return false;
+    for (const t of new Set([
         ...axisTags,
-        ...Object.keys(left),
-        ...Object.keys(right)
-    ]);
-    for (const tag of tags) {
-        const diff = Math.abs(Number(left[tag] ?? 0) - Number(right[tag] ?? 0));
-        if (diff > epsilon) {
+        ...Object.keys(l),
+        ...Object.keys(r)
+    ]))
+        if (Math.abs(Number(l[t] ?? 0) - Number(r[t] ?? 0)) > epsilon)
             return false;
-        }
-    }
     return true;
 }

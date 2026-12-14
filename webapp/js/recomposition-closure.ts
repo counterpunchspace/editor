@@ -1,43 +1,3 @@
-/**
- * Shared cascading drawing recomposition closure.
- *
- * Distinguishes two dependent sets after a visual edit:
- *
- *   recomposeTargets — drawings whose *stored model* must change (automatic
- *     composition rebuild and/or metrics-key inheritance). These may be
- *     written into the authoritative Yjs packet as drawing snapshots.
- *
- *   invalidateTargets — drawings that only need worker/canvas/overview refresh
- *     because they *draw* an edited source (e.g. manual composites). These
- *     must NOT receive model writes; they are stamped only as
- *     `workerReplayTargets` metadata on the Yjs packet.
- *
- *   allTargets — source ∪ recompose ∪ invalidate. Stamp this as
- *     `workerReplayTargets` so local and remote peers refresh the same
- *     compile/cache closure without re-deriving it.
- *
- * Two scopes are supported:
- *
- *   `visible` — Used during live drag for transient visible-only refreshes.
- *               Transitive retain expansion includes hidden intermediates that
- *               reach a visible glyph (same rule as collectComponentDependentGlyphs
- *               with retainGlyphNames).
- *   `all`     — Used for every committed edit (keyboard, drag-end, undo,
- *               redo, remote).  This is the authoritative full closure.
- *
- * Mutation vs persistence:
- *   - Mutation gate: rebuild/metrics only change stored values when they differ.
- *   - Persistence gate: after live drag, automatic/metrics dependents still
- *     enter recomposeTargets even when mutation is a no-op, so Yjs matches
- *     the already-correct model.
- *
- * Drawing identity: every target carries a per-glyph drawing id resolved via
- * designspace matching. Source drawing UUIDs must never be reused as dependent ids.
- *
- * The module is the sole cascade mutator for live and commit — all
- * dependencies are passed explicitly.
- */
-
 import type { WorkerReplayTarget } from './change-log';
 import { recordCompileBenchRecomposition } from './compile-bench-probe';
 import {
@@ -48,70 +8,31 @@ import {
     normalizeWorkerReplayTargets
 } from './change-log';
 
-// ── Public types ───────────────────────────────────────────────────────────
-
 export type RecompositionEditKind =
     'outline' | 'anchor' | 'sidebearing' | 'component';
-
 export type RecompositionScope = 'visible' | 'all';
-
-export type RecompositionSourceTarget = WorkerReplayTarget & {
-    /** Optional human-readable hint for diagnostics. */
-    hint?: string;
-};
-
+export type RecompositionSourceTarget = WorkerReplayTarget & { hint?: string };
 export type RecompositionClosure = {
-    /**
-     * Source + recompose + invalidate.
-     * Stamp as `workerReplayTargets` on the committed Yjs packet metadata.
-     */
     allTargets: WorkerReplayTarget[];
-
-    /**
-     * Drawings whose stored model changed via automatic composition rebuild
-     * and/or metrics-key recomputation (excludes pure invalidate dependents).
-     * Use these (plus the source targets) as `changedDrawingTargets`.
-     */
     recomposeTargets: WorkerReplayTarget[];
-
-    /**
-     * Component-reference dependents that need cache/redraw only.
-     * Never write these into Yjs as drawing snapshots from cascade alone.
-     */
     invalidateTargets: WorkerReplayTarget[];
-
-    /**
-     * Non-source dependents that belong in replay metadata
-     * (`recomposeTargets ∪ invalidateTargets`).
-     */
     dependentTargets: WorkerReplayTarget[];
-
-    /** Every unique glyph name in the closure (source + dependents). */
     affectedGlyphNames: Set<string>;
-
-    /** Glyphs whose stored model was mutated by rebuild/metrics. */
     recomposeGlyphNames: Set<string>;
-
-    /** Glyphs that need invalidate-only refresh (may overlap recompose). */
     invalidateGlyphNames: Set<string>;
 };
-
-/**
- * Minimal font-model interface needed by the closure.
- * Injected explicitly so the closure is testable without the full DOM.
- */
 export interface FontModelLike {
     findGlyph?: (name: string) => GlyphLike | null | undefined;
     collectComponentDependentGlyphs?: (
-        glyphNames: Iterable<string>,
-        options?: {
+        g: Iterable<string>,
+        o?: {
             includeSourceGlyphNames?: boolean;
             retainGlyphNames?: Set<string>;
         }
     ) => Set<string>;
     rebuildAutomaticCompositesForGlyphs?: (
-        sourceGlyphNames: Iterable<string>,
-        options?: {
+        g: Iterable<string>,
+        o?: {
             allowedGlyphNames?: Set<string>;
             preferredDrawingId?: string;
             preferredSourceGlyphName?: string;
@@ -119,49 +40,32 @@ export interface FontModelLike {
         }
     ) => Set<string>;
     recomputeMetricsKeys?: (
-        sourceGlyphNames: Set<string>,
-        options?: {
+        g: Set<string>,
+        o?: {
             allowedGlyphNames?: Set<string>;
             skipAutomaticCompositeRebuild?: boolean;
             skipInitialAutomaticCompositeRebuild?: boolean;
             preserveGlyphNames?: Set<string>;
         }
     ) => Set<string>;
-    /**
-     * Glyphs with metrics-key / automatic-offset edges that depend on the
-     * source glyphs, whether or not their stored values need updating right
-     * now. Used so commit can persist live-already-updated dependents.
-     */
-    collectMetricsKeyDependentGlyphs?: (
-        sourceGlyphNames: Iterable<string>
-    ) => Set<string>;
-    collectMetricsKeyPrerequisiteGlyphs?: (
-        glyphNames: Iterable<string>
-    ) => Set<string>;
-    invalidateLayoutCachesForGlyphs?: (glyphNames: Set<string>) => void;
+    collectMetricsKeyDependentGlyphs?: (g: Iterable<string>) => Set<string>;
+    collectMetricsKeyPrerequisiteGlyphs?: (g: Iterable<string>) => Set<string>;
+    invalidateLayoutCachesForGlyphs?: (g: Set<string>) => void;
 }
-
 export interface GlyphLike {
     name?: string;
-    findDrawingById?: (drawingId: string) => DrawingLike | null | undefined;
+    findDrawingById?: (id: string) => DrawingLike | null | undefined;
     layers?: Array<{ id?: string }>;
 }
-
 export interface DrawingLike {
     id?: string;
-    getMatchingDrawingOnGlyph?: (glyphName: string) => DrawingLike | null;
+    getMatchingDrawingOnGlyph?: (g: string) => DrawingLike | null;
     isAutomaticAlignedDrawing?: () => boolean;
 }
-
-/**
- * Optional bridge-like adapter for suppressing model recording during
- * recomputation.
- */
 export interface RecordingSuppressor {
     runWithoutRecording?: <T>(fn: () => T) => T;
 }
-
-type OperationLike = {
+type OpLike = {
     path?: Array<string | number>;
     applyPath?: Array<string | number>;
     applyMode?: string;
@@ -170,92 +74,7 @@ type OperationLike = {
     oldValue?: unknown;
     newValue?: unknown;
 };
-
-function emptyClosure(
-    sourceTargets: RecompositionSourceTarget[]
-): RecompositionClosure {
-    const allTargets = normalizeWorkerReplayTargets(sourceTargets);
-    const affectedGlyphNames = new Set(
-        sourceTargets.map((t) => t.glyphName).filter(Boolean)
-    );
-    return {
-        allTargets,
-        recomposeTargets: [],
-        invalidateTargets: [],
-        dependentTargets: [],
-        affectedGlyphNames,
-        recomposeGlyphNames: new Set(),
-        invalidateGlyphNames: new Set()
-    };
-}
-
-function drawingSnapshotTouchesField(
-    snapshot: unknown,
-    field: string
-): boolean {
-    if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) {
-        return false;
-    }
-    return field in (snapshot as Record<string, unknown>);
-}
-
-/**
- * Infer edit kinds from buffered bridge operations so the finalizer does not
- * run a universal outline+anchor+sidebearing+component superset.
- */
-export function deriveEditKindsFromOperations(
-    operations: OperationLike[]
-): Set<RecompositionEditKind> {
-    const kinds = new Set<RecompositionEditKind>();
-
-    for (const operation of operations) {
-        const path = operation.applyPath ?? operation.path ?? [];
-        if (path.length < 4 || path[0] !== 'glyphs' || path[2] !== 'layers') {
-            continue;
-        }
-        if (path.length >= 5) {
-            const field = path[4];
-            if (path.length === 5 && field === 'width') {
-                kinds.add('sidebearing');
-            } else if (
-                field === 'anchors' ||
-                field === 'anchorsById' ||
-                field === 'anchorOrder'
-            ) {
-                kinds.add('anchor');
-            } else if (field === 'nodes' || field === 'nodePositionsById') {
-                kinds.add('outline');
-            } else if (
-                field === 'shapes' ||
-                field === 'geometryTopology' ||
-                field === 'shapeDataById' ||
-                field === 'shapeOrder'
-            ) {
-                // Shape ops may be path geometry or component transforms.
-                kinds.add('outline');
-                kinds.add('component');
-            }
-            continue;
-        }
-        if (operation.applyMode === 'drawing-snapshot') {
-            const oldValue = operation.applyOldValue ?? operation.oldValue;
-            const newValue = operation.applyNewValue ?? operation.newValue;
-            const touches = (field: string) =>
-                drawingSnapshotTouchesField(oldValue, field) ||
-                drawingSnapshotTouchesField(newValue, field);
-            if (touches('width')) kinds.add('sidebearing');
-            if (touches('anchors')) kinds.add('anchor');
-            if (touches('shapes')) {
-                kinds.add('outline');
-                kinds.add('component');
-            }
-        }
-    }
-
-    return kinds;
-}
-
-type ChangeLogEntryLike = {
+type EntryLike = {
     path: string;
     oldValue?: unknown;
     newValue?: unknown;
@@ -263,37 +82,91 @@ type ChangeLogEntryLike = {
     replayNewValue?: unknown;
     compileEditType?: string | null;
 };
+type SrcCtx = {
+    glyphName: string | null | undefined;
+    activeDrawingId: string | null | undefined;
+    sourceDrawing: DrawingLike | null;
+};
+
+const hasField = (s: unknown, f: string): boolean =>
+    Boolean(
+        s &&
+        typeof s === 'object' &&
+        !Array.isArray(s) &&
+        f in (s as Record<string, unknown>)
+    );
+
+export function deriveEditKindsFromOperations(
+    ops: OpLike[]
+): Set<RecompositionEditKind> {
+    const k = new Set<RecompositionEditKind>();
+    for (const op of ops) {
+        const p = op.applyPath ?? op.path ?? [];
+        if (p.length < 4 || p[0] !== 'glyphs' || p[2] !== 'layers') continue;
+        if (p.length >= 5) {
+            const f = p[4];
+            if (p.length === 5 && f === 'width') k.add('sidebearing');
+            else if (
+                f === 'anchors' ||
+                f === 'anchorsById' ||
+                f === 'anchorOrder'
+            )
+                k.add('anchor');
+            else if (f === 'nodes' || f === 'nodePositionsById')
+                k.add('outline');
+            else if (
+                f === 'shapes' ||
+                f === 'geometryTopology' ||
+                f === 'shapeDataById' ||
+                f === 'shapeOrder'
+            ) {
+                k.add('outline');
+                k.add('component');
+            }
+        } else if (op.applyMode === 'drawing-snapshot') {
+            const ov = op.applyOldValue ?? op.oldValue,
+                nv = op.applyNewValue ?? op.newValue;
+            if (hasField(ov, 'width') || hasField(nv, 'width'))
+                k.add('sidebearing');
+            if (hasField(ov, 'anchors') || hasField(nv, 'anchors'))
+                k.add('anchor');
+            if (hasField(ov, 'shapes') || hasField(nv, 'shapes')) {
+                k.add('outline');
+                k.add('component');
+            }
+        }
+    }
+    return k;
+}
 
 export function deriveEditKindsFromChangeLogEntries(
-    entries: ChangeLogEntryLike[]
+    entries: EntryLike[]
 ): Set<RecompositionEditKind> {
-    const kinds = deriveEditKindsFromOperations(
-        entries.map((entry) => {
-            const path = getPathSegments(entry.path);
-            const isDrawingRoot =
-                path.length === 4 &&
-                path[0] === 'glyphs' &&
-                path[2] === 'layers';
+    const k = deriveEditKindsFromOperations(
+        entries.map((e) => {
+            const path = getPathSegments(e.path);
             return {
                 path,
-                applyMode: isDrawingRoot ? 'drawing-snapshot' : 'default',
-                oldValue: entry.replayOldValue ?? entry.oldValue,
-                newValue: entry.replayNewValue ?? entry.newValue
+                applyMode:
+                    path.length === 4 &&
+                    path[0] === 'glyphs' &&
+                    path[2] === 'layers'
+                        ? 'drawing-snapshot'
+                        : 'default',
+                oldValue: e.replayOldValue ?? e.oldValue,
+                newValue: e.replayNewValue ?? e.newValue
             };
         })
     );
-    for (const entry of entries) {
-        if (entry.compileEditType === 'anchor') {
-            kinds.add('anchor');
-        }
-        if (entry.compileEditType === 'outline') {
-            kinds.add('outline');
-        }
-        if (entry.compileEditType === 'component') {
-            kinds.add('component');
-        }
+    for (const e of entries) {
+        if (
+            e.compileEditType === 'anchor' ||
+            e.compileEditType === 'outline' ||
+            e.compileEditType === 'component'
+        )
+            k.add(e.compileEditType);
     }
-    return kinds;
+    return k;
 }
 
 export function historyItemHasDerivedDrawingWrites(item: {
@@ -301,183 +174,83 @@ export function historyItemHasDerivedDrawingWrites(item: {
     entries: Array<{ path: string }>;
     workerReplayTargets?: WorkerReplayTarget[] | null;
 }): boolean {
-    const originatingGlyphName = item.originatingGlyphName ?? null;
-    if (!originatingGlyphName) {
-        return false;
-    }
-    for (const entry of item.entries) {
-        const glyphName = deriveGlyphNameFromPath(entry.path);
-        if (glyphName && glyphName !== originatingGlyphName) {
-            return true;
-        }
-    }
-    return (item.workerReplayTargets ?? []).some(
-        (target) => target.glyphName !== originatingGlyphName
+    const orig = item.originatingGlyphName ?? null;
+    if (!orig) return false;
+    return (
+        item.entries.some((e) => {
+            const g = deriveGlyphNameFromPath(e.path);
+            return Boolean(g && g !== orig);
+        }) || (item.workerReplayTargets ?? []).some((t) => t.glyphName !== orig)
     );
 }
 
-function originEntriesForHistoryItem(item: {
-    originatingGlyphName?: string | null;
-    entries: Array<{ path: string }>;
-}): Array<{ path: string }> {
-    return item.entries.filter(
-        (entry) =>
-            !isDerivedDrawingChangePath(entry.path, item.originatingGlyphName)
-    );
-}
-
-export function shouldResettleDerivedDrawingsOnHistoryReplay(
+export const shouldResettleDerivedDrawingsOnHistoryReplay = (
     item: {
         originatingGlyphName?: string | null;
-        entries: ChangeLogEntryLike[];
+        entries: EntryLike[];
         workerReplayTargets?: WorkerReplayTarget[] | null;
     },
     hasFontModel: boolean
-): boolean {
-    if (!hasFontModel || !historyItemHasDerivedDrawingWrites(item)) {
-        return false;
-    }
-    return (
-        deriveEditKindsFromChangeLogEntries(originEntriesForHistoryItem(item))
-            .size > 0
-    );
-}
+): boolean =>
+    hasFontModel &&
+    historyItemHasDerivedDrawingWrites(item) &&
+    deriveEditKindsFromChangeLogEntries(
+        item.entries.filter(
+            (e) =>
+                !isDerivedDrawingChangePath(e.path, item.originatingGlyphName)
+        )
+    ).size > 0;
 
-/**
- * Resolve the matching drawing on a dependent glyph.
- *
- * Drawing IDs are unique per glyph. Prefer same-id lookup only as a fast path;
- * otherwise resolve via designspace location matching from the source drawing.
- * Callers must not pass the source drawing UUID as if it were the dependent's id.
- */
-function resolveDependentDrawing(
-    fontModel: FontModelLike,
-    glyphName: string,
-    activeDrawingId: string | null | undefined,
-    sourceDrawing: DrawingLike | null
+function resolveDep(
+    fm: FontModelLike,
+    g: string,
+    id: string | null | undefined,
+    src: DrawingLike | null
 ): DrawingLike | null {
-    const glyph = fontModel.findGlyph?.(glyphName);
-    if (!glyph) {
-        return null;
-    }
-
-    const matchedDrawing =
-        (activeDrawingId ? glyph.findDrawingById?.(activeDrawingId) : null) ??
-        sourceDrawing?.getMatchingDrawingOnGlyph?.(glyphName) ??
+    const glyph = fm.findGlyph?.(g);
+    if (!glyph) return null;
+    const m =
+        (id ? glyph.findDrawingById?.(id) : null) ??
+        src?.getMatchingDrawingOnGlyph?.(g) ??
         null;
-
-    return matchedDrawing?.id ? matchedDrawing : null;
+    return m?.id ? m : null;
 }
 
 export function resolveDependentDrawingTarget(
-    fontModel: FontModelLike,
-    glyphName: string,
-    activeDrawingId: string | null | undefined,
-    sourceDrawing: DrawingLike | null
+    fm: FontModelLike,
+    g: string,
+    id: string | null | undefined,
+    src: DrawingLike | null
 ): WorkerReplayTarget | null {
-    const matchedDrawing = resolveDependentDrawing(
-        fontModel,
-        glyphName,
-        activeDrawingId,
-        sourceDrawing
-    );
-    if (!matchedDrawing?.id) {
-        return null;
-    }
-
-    return { glyphName, layerId: matchedDrawing.id };
+    const m = resolveDep(fm, g, id, src);
+    return m?.id ? { glyphName: g, layerId: m.id } : null;
 }
 
-type SourceDrawingContext = {
-    glyphName: string | null | undefined;
-    activeDrawingId: string | null | undefined;
-    sourceDrawing: DrawingLike | null;
-};
-
-function buildTargetsForGlyphNames(
-    fontModel: FontModelLike,
-    glyphNames: Iterable<string>,
-    sourceGlyphNames: Set<string>,
-    sourceContexts: SourceDrawingContext[]
+function buildTargets(
+    fm: FontModelLike,
+    names: Iterable<string>,
+    srcNames: Set<string>,
+    ctxs: SrcCtx[]
 ): WorkerReplayTarget[] {
-    const targets: WorkerReplayTarget[] = [];
-    for (const glyphName of glyphNames) {
-        if (sourceGlyphNames.has(glyphName)) {
-            continue;
-        }
-        for (const context of sourceContexts) {
-            const target = resolveDependentDrawingTarget(
-                fontModel,
-                glyphName,
-                context.activeDrawingId,
-                context.sourceDrawing
+    const out: WorkerReplayTarget[] = [];
+    for (const g of names) {
+        if (srcNames.has(g)) continue;
+        for (const c of ctxs) {
+            const t = resolveDependentDrawingTarget(
+                fm,
+                g,
+                c.activeDrawingId,
+                c.sourceDrawing
             );
-            if (target) {
-                targets.push(target);
-            }
+            if (t) out.push(t);
         }
     }
-    return normalizeWorkerReplayTargets(targets);
+    return normalizeWorkerReplayTargets(out);
 }
 
-/**
- * Among component-reference candidates, keep only glyphs whose matching
- * drawing is fully automatic-aligned (eligible for model recomposition /
- * Yjs persistence).
- */
-function collectAutomaticAlignedDependentGlyphNames(
-    fontModel: FontModelLike,
-    candidateGlyphNames: Iterable<string>,
-    sourceContexts: SourceDrawingContext[]
-): Set<string> {
-    const automaticGlyphNames = new Set<string>();
-    for (const glyphName of candidateGlyphNames) {
-        for (const context of sourceContexts) {
-            const drawing = resolveDependentDrawing(
-                fontModel,
-                glyphName,
-                context.activeDrawingId,
-                context.sourceDrawing
-            );
-            if (drawing?.isAutomaticAlignedDrawing?.()) {
-                automaticGlyphNames.add(glyphName);
-                break;
-            }
-        }
-    }
-    return automaticGlyphNames;
-}
-
-// ── Public API ─────────────────────────────────────────────────────────────
-
-/**
- * Compute the full recomposition closure for a visual edit.
- *
- * @param options.sourceTargets   The directly edited glyph/drawing pairs.
- * @param options.editKinds       Active edit kinds (outline, anchor, etc.).
- *                                Mixed selections produce a union.
- * @param options.scope           `'visible'` for live drag;
- *                                `'all'` for committed edits.
- * @param options.fontModel       Font model with the required methods.
- * @param options.activeDrawingId The active editing drawing (at a station).
- * @param options.sourceGlyphName Optional source glyph for matching-drawing
- *                                lookups on dependents.
- * @param options.suppressor      Optional bridge-like object whose
- *                                `runWithoutRecording` wraps model mutations.
- * @param options.visibleGlyphNames Glyph names considered visible.  Used only
- *                                when scope is `'visible'` to limit dependents.
- * @param options.preserveGlyphNames Glyphs whose drawings stay as they are
- *                                (a collaborator’s stored drawings): only
- *                                what depends on them is recomposed.
- */
-// Memoize visible-scope dependency topology across consecutive live-drag
-// frames of the same font revision + source glyph + visible set.
-let visibleTopologyCacheKey = '';
-let visibleTopologyCacheModel: WeakRef<FontModelLike> | null = null;
-let visibleTopologyCacheResult: {
-    invalidateGlyphNames: Set<string>;
-    visibleMetricsPrerequisites: Set<string>;
-} | null = null;
+let visKey = '',
+    visModel: WeakRef<FontModelLike> | null = null;
+let visRes: { inv: Set<string>; prereq: Set<string> } | null = null;
 
 export function computeDrawingRecompositionClosure(options: {
     sourceTargets: RecompositionSourceTarget[];
@@ -490,482 +263,269 @@ export function computeDrawingRecompositionClosure(options: {
     visibleGlyphNames?: Iterable<string>;
     preserveGlyphNames?: Set<string>;
 }): RecompositionClosure {
-    const startedAt = performance.now();
-    const finish = (closure: RecompositionClosure): RecompositionClosure => {
-        recordCompileBenchRecomposition(
-            'closure',
-            performance.now() - startedAt,
-            { glyphCount: closure.affectedGlyphNames.size }
-        );
-        return closure;
+    const t0 = performance.now();
+    const fin = (c: RecompositionClosure) => {
+        recordCompileBenchRecomposition('closure', performance.now() - t0, {
+            glyphCount: c.affectedGlyphNames.size
+        });
+        return c;
     };
-
     const {
         sourceTargets,
         editKinds,
         scope,
-        fontModel,
+        fontModel: fm,
         activeDrawingId,
         sourceGlyphName,
         suppressor,
         visibleGlyphNames,
         preserveGlyphNames
     } = options;
+    if (!fm)
+        return fin({
+            allTargets: normalizeWorkerReplayTargets(sourceTargets),
+            recomposeTargets: [],
+            invalidateTargets: [],
+            dependentTargets: [],
+            affectedGlyphNames: new Set(
+                sourceTargets.map((t) => t.glyphName).filter(Boolean)
+            ),
+            recomposeGlyphNames: new Set(),
+            invalidateGlyphNames: new Set()
+        });
 
-    if (!fontModel) {
-        return finish(emptyClosure(sourceTargets));
-    }
-
-    const sourceGlyphNames = new Set(
+    const srcNames = new Set(
         sourceTargets.map((t) => t.glyphName).filter((n): n is string => !!n)
     );
-    const recomposeGlyphNames = new Set<string>();
-    const invalidateGlyphNames = new Set<string>();
-
-    const visibleSet =
+    const recompose = new Set<string>(),
+        invalidate = new Set<string>();
+    const visSet =
         scope === 'visible' && visibleGlyphNames
             ? new Set(visibleGlyphNames)
             : null;
-
-    const wrap = <T>(fn: () => T): T => {
-        if (suppressor?.runWithoutRecording) {
-            return suppressor.runWithoutRecording(fn);
-        }
-        return fn();
-    };
-
-    const touchesGeometry =
+    const wrap = <T>(fn: () => T): T =>
+        suppressor?.runWithoutRecording
+            ? suppressor.runWithoutRecording(fn)
+            : fn();
+    const geom =
         editKinds.has('outline') ||
         editKinds.has('anchor') ||
         editKinds.has('sidebearing') ||
         editKinds.has('component');
-    const needsMetricsPropagation =
+    const metrics =
         editKinds.has('sidebearing') ||
         editKinds.has('outline') ||
         editKinds.has('component');
 
-    // ── Invalidate-only: all component-reference dependents ─────────────
-    // Manual and automatic composites that *draw* the edited source need
-    // cache/redraw refresh, but only automatic/metrics edges may mutate
-    // stored drawing data (handled below). Visible scope expands intermediates
-    // that reach a retained visible glyph.
-    const modelTopologyVersion =
-        typeof (fontModel as { topologyVersion?: unknown }).topologyVersion ===
+    const topoV =
+        typeof (fm as { topologyVersion?: unknown }).topologyVersion ===
         'number'
-            ? (fontModel as { topologyVersion: number }).topologyVersion
+            ? (fm as { topologyVersion: number }).topologyVersion
             : -1;
-    const fontChangeVersion =
-        modelTopologyVersion >= 0
-            ? modelTopologyVersion
+    const ver =
+        topoV >= 0
+            ? topoV
             : typeof window !== 'undefined'
               ? (window.fontManager?.currentFont?.changeVersion ?? -1)
               : -1;
-    const canUseVisibleTopologyCache =
-        scope === 'visible' &&
-        !!visibleSet &&
-        fontChangeVersion >= 0 &&
-        touchesGeometry;
-    const visibleCacheKey = canUseVisibleTopologyCache
-        ? `${fontChangeVersion}\0${needsMetricsPropagation ? '1' : '0'}\0${[...sourceGlyphNames].sort().join(',')}\0${[...visibleSet!].sort().join(',')}`
+    const canCache = scope === 'visible' && !!visSet && ver >= 0 && geom;
+    const key = canCache
+        ? `${ver}\0${metrics ? '1' : '0'}\0${[...srcNames].sort().join(',')}\0${[...visSet!].sort().join(',')}`
         : '';
-    const cachedTopology =
-        canUseVisibleTopologyCache &&
-        visibleTopologyCacheKey === visibleCacheKey &&
-        visibleTopologyCacheModel?.deref() === fontModel
-            ? visibleTopologyCacheResult
-            : null;
+    const cached =
+        canCache && visKey === key && visModel?.deref() === fm ? visRes : null;
 
-    let visibleMetricsPrerequisites: Set<string>;
-    if (cachedTopology) {
-        for (const depGlyphName of cachedTopology.invalidateGlyphNames) {
-            invalidateGlyphNames.add(depGlyphName);
-        }
-        visibleMetricsPrerequisites =
-            cachedTopology.visibleMetricsPrerequisites;
+    let prereq: Set<string>;
+    if (cached) {
+        for (const g of cached.inv) invalidate.add(g);
+        prereq = cached.prereq;
     } else {
-        if (
-            touchesGeometry &&
-            typeof fontModel.collectComponentDependentGlyphs === 'function'
-        ) {
-            const collected = wrap(() =>
-                fontModel.collectComponentDependentGlyphs!(sourceGlyphNames, {
-                    ...(scope === 'visible' && visibleSet
-                        ? { retainGlyphNames: visibleSet }
-                        : {})
-                })
-            );
-            for (const depGlyphName of collected) {
-                if (!sourceGlyphNames.has(depGlyphName)) {
-                    invalidateGlyphNames.add(depGlyphName);
-                }
-            }
-        }
-
-        // Allowed set for live mutation:
-        // - component retain expansion (hidden intermediates → visible)
-        // - all currently visible glyphs (so metrics-key dependents like `n`
-        //   that reference the source without being component users still update)
-        // Anchor-only edits do not propagate metrics keys, so skip scanning
-        // every visible glyph's drawings/components for metrics prerequisites.
-        visibleMetricsPrerequisites =
-            scope === 'visible' &&
-            visibleSet &&
-            needsMetricsPropagation &&
-            typeof fontModel.collectMetricsKeyPrerequisiteGlyphs === 'function'
-                ? wrap(() =>
-                      fontModel.collectMetricsKeyPrerequisiteGlyphs!(visibleSet)
-                  )
-                : new Set<string>();
-
-        if (canUseVisibleTopologyCache) {
-            visibleTopologyCacheKey = visibleCacheKey;
-            visibleTopologyCacheModel = new WeakRef(fontModel);
-            visibleTopologyCacheResult = {
-                invalidateGlyphNames: new Set(invalidateGlyphNames),
-                visibleMetricsPrerequisites: new Set(
-                    visibleMetricsPrerequisites
+        if (geom && fm.collectComponentDependentGlyphs) {
+            for (const g of wrap(() =>
+                fm.collectComponentDependentGlyphs!(
+                    srcNames,
+                    visSet ? { retainGlyphNames: visSet } : {}
                 )
-            };
+            ))
+                if (!srcNames.has(g)) invalidate.add(g);
+        }
+        prereq =
+            visSet && metrics && fm.collectMetricsKeyPrerequisiteGlyphs
+                ? wrap(() => fm.collectMetricsKeyPrerequisiteGlyphs!(visSet))
+                : new Set<string>();
+        if (canCache) {
+            visKey = key;
+            visModel = new WeakRef(fm);
+            visRes = { inv: new Set(invalidate), prereq: new Set(prereq) };
         }
     }
 
-    const allowedGlyphNames =
-        scope === 'visible' && visibleSet
-            ? new Set([
-                  ...sourceGlyphNames,
-                  ...invalidateGlyphNames,
-                  ...visibleSet,
-                  // Visible keyed glyphs require their hidden metric sources
-                  // to settle too; otherwise live and all-scope commit passes
-                  // resolve the same key chain against different values.
-                  ...visibleMetricsPrerequisites
-              ])
-            : null;
-
-    // Invalidate only source ∪ component dependents (plus hidden metric
-    // prerequisites that feed visible keyed glyphs). Do not walk every
-    // currently visible glyph's layout cache on each live tick.
-    const layoutInvalidationGlyphNames = new Set<string>([
-        ...sourceGlyphNames,
-        ...invalidateGlyphNames,
-        ...visibleMetricsPrerequisites
-    ]);
-
-    const sourceDrawingContexts: SourceDrawingContext[] = [];
-    const seenSourceContextKeys = new Set<string>();
-    const pushSourceContext = (
-        glyphName: string | null | undefined,
-        drawingId: string | null | undefined
-    ): void => {
-        if (!drawingId) {
-            return;
-        }
-        const key =
-            getDrawingTouchKey(glyphName ?? null, drawingId) ??
-            `${glyphName ?? ''}@@${drawingId}`;
-        if (seenSourceContextKeys.has(key)) {
-            return;
-        }
-        seenSourceContextKeys.add(key);
-        const drawing =
-            glyphName && drawingId
-                ? (fontModel
-                      .findGlyph?.(glyphName)
-                      ?.findDrawingById?.(drawingId) ?? null)
-                : null;
-        sourceDrawingContexts.push({
-            glyphName,
-            activeDrawingId: drawingId,
-            sourceDrawing: drawing
+    const allowed = visSet
+        ? new Set([...srcNames, ...invalidate, ...visSet, ...prereq])
+        : null;
+    const layoutInv = new Set([...srcNames, ...invalidate, ...prereq]);
+    const ctxs: SrcCtx[] = [],
+        seenCtx = new Set<string>();
+    const addCtx = (
+        g: string | null | undefined,
+        id: string | null | undefined
+    ) => {
+        if (!id) return;
+        const k = getDrawingTouchKey(g ?? null, id) ?? `${g ?? ''}@@${id}`;
+        if (seenCtx.has(k)) return;
+        seenCtx.add(k);
+        ctxs.push({
+            glyphName: g,
+            activeDrawingId: id,
+            sourceDrawing: g
+                ? (fm.findGlyph?.(g)?.findDrawingById?.(id) ?? null)
+                : null
         });
     };
-    for (const target of sourceTargets) {
-        pushSourceContext(target.glyphName, target.layerId);
-    }
-    if (sourceDrawingContexts.length === 0) {
-        sourceDrawingContexts.push({
+    for (const t of sourceTargets) addCtx(t.glyphName, t.layerId);
+    if (!ctxs.length)
+        ctxs.push({
             glyphName: sourceGlyphName,
             activeDrawingId,
             sourceDrawing:
                 sourceGlyphName && activeDrawingId
-                    ? (fontModel
+                    ? (fm
                           .findGlyph?.(sourceGlyphName)
                           ?.findDrawingById?.(activeDrawingId) ?? null)
                     : null
         });
-    }
 
-    // ── Model recomposition: automatic composites ───────────────────────
-    // rebuildAutomaticCompositesForGlyphs already gates on
-    // isAutomaticAlignedDrawing() and returns only glyphs whose stored
-    // placement/width actually changed.
-    if (
-        touchesGeometry &&
-        typeof fontModel.rebuildAutomaticCompositesForGlyphs === 'function'
-    ) {
-        const singleSourceContext =
-            sourceDrawingContexts.length === 1
-                ? sourceDrawingContexts[0]
-                : null;
-        const affectedComposites: Set<string> = wrap(() => {
-            if (
-                layoutInvalidationGlyphNames.size > 0 &&
-                typeof fontModel.invalidateLayoutCachesForGlyphs === 'function'
-            ) {
-                fontModel.invalidateLayoutCachesForGlyphs(
-                    layoutInvalidationGlyphNames
-                );
-            }
-
-            return fontModel.rebuildAutomaticCompositesForGlyphs!(
-                sourceGlyphNames,
-                {
-                    ...(allowedGlyphNames ? { allowedGlyphNames } : {}),
-                    ...(preserveGlyphNames ? { preserveGlyphNames } : {}),
-                    ...(singleSourceContext?.activeDrawingId &&
-                    singleSourceContext.glyphName
-                        ? {
-                              preferredDrawingId:
-                                  singleSourceContext.activeDrawingId,
-                              preferredSourceGlyphName:
-                                  singleSourceContext.glyphName
-                          }
-                        : {})
-                }
-            );
-        });
-
-        for (const glyphName of affectedComposites) {
-            recomposeGlyphNames.add(glyphName);
-        }
-    }
-
-    // ── Model recomposition: metrics-key + automatic-offset dependents ──
-    // Outline edits are included because moving the visual edge of a keyed
-    // source glyph must refresh inherited sidebearings. Anchor-only edits
-    // do not drive metrics-key inheritance. Automatic drawings are mutated only
-    // via rebuild above — never via metrics translate/bake.
-    if (
-        needsMetricsPropagation &&
-        typeof fontModel.recomputeMetricsKeys === 'function'
-    ) {
-        const metricsDeps = wrap(() =>
-            fontModel.recomputeMetricsKeys!(sourceGlyphNames, {
-                ...(allowedGlyphNames ? { allowedGlyphNames } : {}),
+    if (geom && fm.rebuildAutomaticCompositesForGlyphs) {
+        const sc = ctxs.length === 1 ? ctxs[0] : null;
+        for (const g of wrap(() => {
+            if (layoutInv.size) fm.invalidateLayoutCachesForGlyphs?.(layoutInv);
+            return fm.rebuildAutomaticCompositesForGlyphs!(srcNames, {
+                ...(allowed ? { allowedGlyphNames: allowed } : {}),
                 ...(preserveGlyphNames ? { preserveGlyphNames } : {}),
-                // The closure already performed the initial source-component
-                // rebuild above. Keep that work single-pass, but allow the
-                // metrics queue to rebuild automatic dependents after a keyed
-                // glyph changes (l -> n -> a -> adieresis).
+                ...(sc?.activeDrawingId && sc.glyphName
+                    ? {
+                          preferredDrawingId: sc.activeDrawingId,
+                          preferredSourceGlyphName: sc.glyphName
+                      }
+                    : {})
+            });
+        }))
+            recompose.add(g);
+    }
+    if (metrics && fm.recomputeMetricsKeys) {
+        for (const g of wrap(() =>
+            fm.recomputeMetricsKeys!(srcNames, {
+                ...(allowed ? { allowedGlyphNames: allowed } : {}),
+                ...(preserveGlyphNames ? { preserveGlyphNames } : {}),
                 skipInitialAutomaticCompositeRebuild: true
             })
-        );
-        for (const depGlyphName of metricsDeps) {
-            recomposeGlyphNames.add(depGlyphName);
-        }
+        ))
+            recompose.add(g);
     }
-
-    // Persist transitive metrics-key dependents and automatic composites on
-    // commit (`scope === 'all'`) even when the rebuild/metrics pass is a no-op
-    // because live drag already converged `fontModel`. Run metrics-key
-    // dependents FIRST so automatic composites of multi-hop keyed glyphs
-    // (e.g. `l -> n -> a -> adieresis`) are always included in the persistence
-    // closure. Live drag (`scope === 'visible'`) only needs drawings that
-    // actually mutated on that frame, keeping preview overlays lean.
+    if (scope === 'all' && metrics && fm.collectMetricsKeyDependentGlyphs) {
+        for (const g of fm.collectMetricsKeyDependentGlyphs(srcNames))
+            if (!preserveGlyphNames?.has(g)) recompose.add(g);
+    }
     if (
         scope === 'all' &&
-        needsMetricsPropagation &&
-        typeof fontModel.collectMetricsKeyDependentGlyphs === 'function'
+        (geom || [...recompose].some((g) => !srcNames.has(g)))
     ) {
-        for (const glyphName of fontModel.collectMetricsKeyDependentGlyphs(
-            sourceGlyphNames
-        )) {
-            if (preserveGlyphNames?.has(glyphName)) {
-                continue;
-            }
-            recomposeGlyphNames.add(glyphName);
-        }
-    }
-    const shouldPersistAutomaticDependents =
-        scope === 'all' &&
-        (touchesGeometry ||
-            [...recomposeGlyphNames].some(
-                (glyphName) => !sourceGlyphNames.has(glyphName)
-            ));
-    if (shouldPersistAutomaticDependents) {
-        const automaticCandidates = new Set<string>([
-            ...invalidateGlyphNames,
-            ...recomposeGlyphNames
-        ]);
-        if (typeof fontModel.collectComponentDependentGlyphs === 'function') {
-            // When `touchesGeometry` is true, lines 620-632 already computed
-            // the full transitive component-dependent closure of
-            // `sourceGlyphNames` into `invalidateGlyphNames`. Only newly
-            // discovered `recomposeGlyphNames` (e.g. metrics-key dependents)
-            // can add further transitive component dependents.
-            const newSeedGlyphs: string[] = [];
-            if (!touchesGeometry) {
-                for (const glyphName of sourceGlyphNames) {
-                    newSeedGlyphs.push(glyphName);
-                }
-            }
-            for (const glyphName of recomposeGlyphNames) {
-                if (
-                    !sourceGlyphNames.has(glyphName) &&
-                    !invalidateGlyphNames.has(glyphName)
-                ) {
-                    newSeedGlyphs.push(glyphName);
-                }
-            }
-            if (newSeedGlyphs.length > 0) {
-                for (const depGlyphName of fontModel.collectComponentDependentGlyphs(
-                    newSeedGlyphs
-                )) {
-                    if (!sourceGlyphNames.has(depGlyphName)) {
-                        automaticCandidates.add(depGlyphName);
-                        invalidateGlyphNames.add(depGlyphName);
+        const cands = new Set([...invalidate, ...recompose]);
+        if (fm.collectComponentDependentGlyphs) {
+            const seeds = [
+                ...(geom ? [] : srcNames),
+                ...[...recompose].filter(
+                    (g) => !srcNames.has(g) && !invalidate.has(g)
+                )
+            ];
+            if (seeds.length)
+                for (const g of fm.collectComponentDependentGlyphs(seeds))
+                    if (!srcNames.has(g)) {
+                        cands.add(g);
+                        invalidate.add(g);
                     }
-                }
-            }
         }
-        for (const glyphName of collectAutomaticAlignedDependentGlyphNames(
-            fontModel,
-            automaticCandidates,
-            sourceDrawingContexts
-        )) {
-            if (preserveGlyphNames?.has(glyphName)) {
-                continue;
-            }
-            recomposeGlyphNames.add(glyphName);
+        for (const g of cands) {
+            if (preserveGlyphNames?.has(g)) continue;
+            if (
+                ctxs.some((c) =>
+                    resolveDep(
+                        fm,
+                        g,
+                        c.activeDrawingId,
+                        c.sourceDrawing
+                    )?.isAutomaticAlignedDrawing?.()
+                )
+            )
+                recompose.add(g);
         }
     }
 
-    const recomposeTargets = buildTargetsForGlyphNames(
-        fontModel,
-        recomposeGlyphNames,
-        sourceGlyphNames,
-        sourceDrawingContexts
-    );
-    const invalidateOnlyGlyphNames = new Set(
-        [...invalidateGlyphNames].filter(
-            (glyphName) => !recomposeGlyphNames.has(glyphName)
-        )
-    );
-    const invalidateTargets = buildTargetsForGlyphNames(
-        fontModel,
-        invalidateOnlyGlyphNames,
-        sourceGlyphNames,
-        sourceDrawingContexts
+    const recomposeTargets = buildTargets(fm, recompose, srcNames, ctxs);
+    const invalidateTargets = buildTargets(
+        fm,
+        [...invalidate].filter((g) => !recompose.has(g)),
+        srcNames,
+        ctxs
     );
     const dependentTargets = normalizeWorkerReplayTargets([
         ...recomposeTargets,
         ...invalidateTargets
     ]);
-    const allTargets = normalizeWorkerReplayTargets([
-        ...sourceTargets,
-        ...dependentTargets
-    ]);
-
-    const affectedGlyphNames = new Set<string>([
-        ...sourceGlyphNames,
-        ...recomposeGlyphNames,
-        ...invalidateGlyphNames
-    ]);
-
-    return finish({
-        allTargets,
+    return fin({
+        allTargets: normalizeWorkerReplayTargets([
+            ...sourceTargets,
+            ...dependentTargets
+        ]),
         recomposeTargets,
         invalidateTargets,
         dependentTargets,
-        affectedGlyphNames,
-        recomposeGlyphNames,
-        invalidateGlyphNames
+        affectedGlyphNames: new Set([...srcNames, ...recompose, ...invalidate]),
+        recomposeGlyphNames: recompose,
+        invalidateGlyphNames: invalidate
     });
 }
 
-/**
- * Convenience shortcut: derive the set of edit kinds from a drag type and
- * optional selection-state flags.  This ensures every drag-end path produces
- * the same union closure as a keyboard edit with the same selection.
- */
 export function deriveEditKindsFromDrag(
     dragType: string | null,
-    hasGeometryInSelection: boolean,
-    hasAnchorsInSelection: boolean,
-    hasComponentsInSelection: boolean
+    hasGeom: boolean,
+    hasAnchors: boolean,
+    hasComps: boolean
 ): Set<RecompositionEditKind> {
-    const kinds = new Set<RecompositionEditKind>();
-
-    switch (dragType) {
-        case 'point':
-            kinds.add('outline');
-            break;
-        case 'anchor':
-            kinds.add('anchor');
-            break;
-        case 'component':
-            kinds.add('component');
-            break;
-        case 'sidebearing':
-            kinds.add('sidebearing');
-            break;
-        case 'transform':
-            if (hasGeometryInSelection) kinds.add('outline');
-            if (hasAnchorsInSelection) kinds.add('anchor');
-            if (hasComponentsInSelection) kinds.add('component');
-            break;
-        default:
-            // Fallback: add only outline as a safe default.
-            kinds.add('outline');
-            break;
-    }
-
-    if (kinds.size === 0) {
-        kinds.add('outline');
-    }
-
-    return kinds;
+    const k = new Set<RecompositionEditKind>();
+    if (dragType === 'anchor') k.add('anchor');
+    else if (dragType === 'component') k.add('component');
+    else if (dragType === 'sidebearing') k.add('sidebearing');
+    else if (dragType === 'transform') {
+        if (hasGeom) k.add('outline');
+        if (hasAnchors) k.add('anchor');
+        if (hasComps) k.add('component');
+    } else k.add('outline');
+    if (!k.size) k.add('outline');
+    return k;
 }
 
-/**
- * Resolve Yjs drawing-sync targets from a closure result.
- * Replay stays wide; changed-drawing snapshots stay lean (source + recompose).
- */
 export function resolveDrawingSyncTargetsFromClosure(
     closure: RecompositionClosure,
     sourceTargets: WorkerReplayTarget[],
-    previouslyRecomposedTargets: WorkerReplayTarget[] = []
-): {
-    changedDrawingTargets: WorkerReplayTarget[];
-    workerReplayTargets: WorkerReplayTarget[];
-} {
-    const normalizedSource = normalizeWorkerReplayTargets(sourceTargets);
+    prev: WorkerReplayTarget[] = []
+) {
+    const src = normalizeWorkerReplayTargets(sourceTargets);
     return {
         changedDrawingTargets: normalizeWorkerReplayTargets([
-            ...normalizedSource,
-            // Live drag may already have converged visible descendants before
-            // the all-scope commit closure runs. A no-op final pass must still
-            // snapshot those drawings into Yjs; otherwise the worker retains
-            // their pre-drag state and the full commit reshape rolls them back.
-            ...previouslyRecomposedTargets,
+            ...src,
+            ...prev,
             ...closure.recomposeTargets
         ]),
         workerReplayTargets: normalizeWorkerReplayTargets([
-            ...previouslyRecomposedTargets,
-            ...(closure.allTargets.length > 0
-                ? closure.allTargets
-                : normalizedSource)
+            ...prev,
+            ...(closure.allTargets.length ? closure.allTargets : src)
         ])
     };
 }
 
-/**
- * List resident glyph names that contain at least one non-background,
- * automatically aligned drawing with two or more components (automatic
- * ligatures affected by kerning and kerning-group edits).
- */
 export function listAutomaticLigatureGlyphNames(
-    fontModel:
+    fm:
         | {
               glyphs?: ReadonlyArray<{
                   name?: unknown;
@@ -979,25 +539,19 @@ export function listAutomaticLigatureGlyphNames(
         | null
         | undefined
 ): string[] {
-    const glyphs = fontModel?.glyphs;
-    if (!glyphs?.length) {
-        return [];
+    const out: string[] = [];
+    for (const g of fm?.glyphs ?? []) {
+        if (
+            typeof g?.name === 'string' &&
+            g.name &&
+            (g.drawings ?? []).some(
+                (d) =>
+                    !d?.is_background &&
+                    d?.isAutomaticAlignedDrawing?.() &&
+                    (d?.components?.length ?? 0) >= 2
+            )
+        )
+            out.push(g.name);
     }
-    const names: string[] = [];
-    for (const glyph of glyphs) {
-        const glyphName = typeof glyph?.name === 'string' ? glyph.name : '';
-        if (!glyphName) {
-            continue;
-        }
-        const hasMultiComponentAutoDrawing = (glyph.drawings ?? []).some(
-            (drawing) =>
-                !drawing?.is_background &&
-                drawing?.isAutomaticAlignedDrawing?.() &&
-                (drawing?.components?.length ?? 0) >= 2
-        );
-        if (hasMultiComponentAutoDrawing) {
-            names.push(glyphName);
-        }
-    }
-    return names;
+    return out;
 }

@@ -1,119 +1,60 @@
-/**
- * Pure helpers for glyph-deletion preflight and feature-code cleanup.
- * Font.preflightDeleteGlyphs / Font.deleteGlyphs own font access.
- *
- * Feature/prefix cleanup is intentionally NOT a FEA parser: it comments out
- * individual source lines that contain deleted glyph-name tokens. That keeps
- * `feature tag { ... }` wrappers intact (unlike `;`-statement deletion).
- */
-
 import { getRustDocBackend } from './rust-doc-store';
 
-export type GlyphDeleteFeatureLine = {
-    lineNumber: number;
-    text: string;
-};
-
+export type GlyphDeleteFeatureLine = { lineNumber: number; text: string };
 export type GlyphDeleteFeatureHit = {
     kind: 'feature' | 'class' | 'prefix';
     name: string;
     lines: GlyphDeleteFeatureLine[];
 };
-
 export type GlyphDeleteMetricsHit = {
     glyphName: string;
     leftKey: string | null;
     rightKey: string | null;
 };
-
-export type GlyphDeleteKernStationColumn = {
-    id: string;
-    label: string;
-};
-
+export type GlyphDeleteKernStationColumn = { id: string; label: string };
 export type GlyphDeleteKernPair = {
     left: string;
     right: string;
-    /** Parallel to GlyphDeletePreflight.kerningMasters; null = no value at that station. */
     values: Array<number | null>;
-    /** True when deleteGlyphs will remove this pair (not merely drop a class member). */
     willRemove: boolean;
 };
-
 export type GlyphDeletePreflight = {
-    /** Glyph-name tokens in features, classes, and prefixes. */
     featureReferences: number;
-    /** Metrics keys that resolve to a deleted glyph. */
     metricsKeyReferences: number;
-    /** Component instances on surviving glyphs that reference a deleted glyph. */
     componentReferences: number;
-    /** Unique LTR+RTL kerning pairs that will be removed. */
     kerningPairReferences: number;
-    /** Feature/class/prefix blocks with affected source lines. */
     featureHits: GlyphDeleteFeatureHit[];
-    /** Surviving glyphs whose metrics keys reference deleted glyphs. */
     metricsHits: GlyphDeleteMetricsHit[];
-    /** Surviving glyphs that host component refs to deleted glyphs. */
     componentGlyphNames: string[];
-    /** Station columns for kerning preview tables. */
     kerningStations: GlyphDeleteKernStationColumn[];
-    /** Unique LTR kerning pairs that will be removed. */
     kerningLtrHits: GlyphDeleteKernPair[];
-    /** Unique RTL kerning pairs that will be removed. */
     kerningRtlHits: GlyphDeleteKernPair[];
 };
 
-function normalizeKernGroupName(groupName: string): string {
-    return groupName.startsWith('@') ? groupName.slice(1) : groupName;
-}
-
-/**
- * Kerning side keys for delete preflight / cleanup.
- *
- * - related*: glyph names + every `@class` containing a deleted glyph (preview).
- * - removed*: glyph names + `@class` keys for classes that become empty after
- *   removing deleted members (pairs that deleteGlyphs actually drops).
- */
 export function buildAffectedKerningKeys(
-    deletedNames: ReadonlySet<string>,
+    deleted: ReadonlySet<string>,
     firstGroups: Record<string, string[]> | undefined,
     secondGroups: Record<string, string[]> | undefined
-): {
-    relatedLeftKeys: Set<string>;
-    relatedRightKeys: Set<string>;
-    removedLeftKeys: Set<string>;
-    removedRightKeys: Set<string>;
-} {
-    const relatedLeftKeys = new Set<string>(deletedNames);
-    const relatedRightKeys = new Set<string>(deletedNames);
-    const removedLeftKeys = new Set<string>(deletedNames);
-    const removedRightKeys = new Set<string>(deletedNames);
-
-    const addClassKeys = (
-        groups: Record<string, string[]> | undefined,
-        related: Set<string>,
-        removed: Set<string>
+) {
+    const relatedLeftKeys = new Set(deleted),
+        relatedRightKeys = new Set(deleted);
+    const removedLeftKeys = new Set(deleted),
+        removedRightKeys = new Set(deleted);
+    const add = (
+        g: Record<string, string[]> | undefined,
+        rel: Set<string>,
+        rem: Set<string>
     ) => {
-        for (const [groupName, members] of Object.entries(groups || {})) {
-            if (!Array.isArray(members)) {
+        for (const [name, members] of Object.entries(g || {})) {
+            if (!Array.isArray(members) || !members.some((m) => deleted.has(m)))
                 continue;
-            }
-            if (!members.some((member) => deletedNames.has(member))) {
-                continue;
-            }
-            const classKey = `@${normalizeKernGroupName(groupName)}`;
-            related.add(classKey);
-            const remaining = members.filter(
-                (member) => !deletedNames.has(member)
-            );
-            if (remaining.length === 0) {
-                removed.add(classKey);
-            }
+            const key = `@${name.startsWith('@') ? name.slice(1) : name}`;
+            rel.add(key);
+            if (!members.some((m) => !deleted.has(m))) rem.add(key);
         }
     };
-
-    addClassKeys(firstGroups, relatedLeftKeys, removedLeftKeys);
-    addClassKeys(secondGroups, relatedRightKeys, removedRightKeys);
+    add(firstGroups, relatedLeftKeys, removedLeftKeys);
+    add(secondGroups, relatedRightKeys, removedRightKeys);
     return {
         relatedLeftKeys,
         relatedRightKeys,
@@ -122,172 +63,114 @@ export function buildAffectedKerningKeys(
     };
 }
 
-function forEachKerningEntry(
-    kerning: unknown,
+function walkKern(
+    k: unknown,
     acceptMap: boolean,
-    onPair: (left: string, right: string, value: number) => void
+    onPair: (l: string, r: string, v: number) => void
 ): void {
-    if (!kerning || typeof kerning !== 'object') {
-        return;
-    }
+    if (!k || typeof k !== 'object') return;
     const entries: Iterable<[unknown, unknown]> =
-        acceptMap && kerning instanceof Map
-            ? kerning.entries()
-            : Object.entries(kerning as Record<string, unknown>);
-    for (const [rawKey, value] of entries) {
-        const key = String(rawKey);
-        if (typeof value === 'number') {
-            const separator = key.indexOf(':');
-            if (separator < 0) {
-                continue;
-            }
-            onPair(key.slice(0, separator), key.slice(separator + 1), value);
+        acceptMap && k instanceof Map
+            ? k.entries()
+            : Object.entries(k as Record<string, unknown>);
+    for (const [raw, val] of entries) {
+        const key = String(raw);
+        if (typeof val === 'number') {
+            const i = key.indexOf(':');
+            if (i >= 0) onPair(key.slice(0, i), key.slice(i + 1), val);
             continue;
         }
-        if (!value || typeof value !== 'object') {
-            continue;
-        }
-        const rowEntries: Iterable<[unknown, unknown]> =
-            acceptMap && value instanceof Map
-                ? value.entries()
-                : Object.entries(value as Record<string, unknown>);
-        for (const [right, pairValue] of rowEntries) {
-            if (typeof pairValue === 'number') {
-                onPair(key, String(right), pairValue);
-            }
-        }
+        if (!val || typeof val !== 'object') continue;
+        const rows: Iterable<[unknown, unknown]> =
+            acceptMap && val instanceof Map
+                ? val.entries()
+                : Object.entries(val as Record<string, unknown>);
+        for (const [r, pv] of rows)
+            if (typeof pv === 'number') onPair(key, String(r), pv);
     }
 }
 
-/**
- * Walk nested or flat kerning maps. Flat entries use "left:right" keys.
- */
-export function forEachKerningPair(
-    kerning: unknown,
-    onPair: (left: string, right: string, value: number) => void
-): void {
-    forEachKerningEntry(kerning, false, onPair);
-}
-
-export function kerningPairIsAffected(
-    left: string,
-    right: string,
-    leftKeys: ReadonlySet<string>,
-    rightKeys: ReadonlySet<string>
-): boolean {
-    return leftKeys.has(left) || rightKeys.has(right);
-}
-
-/** Convert nested `{left: {right: n}}` maps to `"left:right"` pair keys. */
-export function flattenKerningMap(kerning: unknown): Record<string, number> {
-    const next: Record<string, number> = {};
-    forEachKerningEntry(kerning, true, (left, right, value) => {
-        next[`${left}:${right}`] = value;
+export const forEachKerningPair = (
+    k: unknown,
+    onPair: (l: string, r: string, v: number) => void
+): void => walkKern(k, false, onPair);
+export const kerningPairIsAffected = (
+    l: string,
+    r: string,
+    lk: ReadonlySet<string>,
+    rk: ReadonlySet<string>
+): boolean => lk.has(l) || rk.has(r);
+export function flattenKerningMap(k: unknown): Record<string, number> {
+    const out: Record<string, number> = {};
+    walkKern(k, true, (l, r, v) => {
+        out[`${l}:${r}`] = v;
     });
-    return next;
+    return out;
 }
-
-/**
- * Drop pairs whose left/right keys are affected by a glyph deletion.
- * Storage is always flat `"left:right"` → number.
- */
 export function filterKerningMap(
-    kerning: unknown,
-    leftKeys: ReadonlySet<string>,
-    rightKeys: ReadonlySet<string>
+    k: unknown,
+    lk: ReadonlySet<string>,
+    rk: ReadonlySet<string>
 ): Record<string, number> {
-    const next: Record<string, number> = {};
-    forEachKerningPair(kerning, (left, right, value) => {
-        if (kerningPairIsAffected(left, right, leftKeys, rightKeys)) {
-            return;
-        }
-        next[`${left}:${right}`] = value;
+    const out: Record<string, number> = {};
+    walkKern(k, false, (l, r, v) => {
+        if (!lk.has(l) && !rk.has(r)) out[`${l}:${r}`] = v;
     });
-    return next;
+    return out;
 }
 
-function deletedNamesJson(deletedNames: ReadonlySet<string>): string {
-    return JSON.stringify(Array.from(deletedNames));
-}
-
-function requirePreflightWasm() {
-    const wasm = getRustDocBackend();
-    if (!wasm?.core_count_deleted_glyph_tokens_in_feature_code) {
+const wasm = () => {
+    const b = getRustDocBackend();
+    if (!b?.core_count_deleted_glyph_tokens_in_feature_code)
         throw new Error('Rust WASM preflight helpers are not loaded.');
-    }
-    return wasm;
-}
+    return b;
+};
+const delJson = (s: ReadonlySet<string>) => JSON.stringify(Array.from(s));
 
-/** Count glyph-name tokens (not comments or @classes) that match deleted names. */
-export function countDeletedGlyphTokensInFeatureCode(
+export const countDeletedGlyphTokensInFeatureCode = (
     code: string,
-    deletedNames: ReadonlySet<string>
-): number {
-    if (!code || deletedNames.size === 0) return 0;
-    return requirePreflightWasm()
-        .core_count_deleted_glyph_tokens_in_feature_code!(
-        code,
-        deletedNamesJson(deletedNames)
-    );
-}
-
-/**
- * Collect 1-based source lines (outside featureNames) that reference deleted
- * glyph names. Used for delete-confirm preview panels.
- */
-export function collectFeatureLinesReferencingDeletedGlyphs(
+    del: ReadonlySet<string>
+): number =>
+    !code || !del.size
+        ? 0
+        : wasm().core_count_deleted_glyph_tokens_in_feature_code!(
+              code,
+              delJson(del)
+          );
+export const collectFeatureLinesReferencingDeletedGlyphs = (
     code: string,
-    deletedNames: ReadonlySet<string>
-): GlyphDeleteFeatureLine[] {
-    if (!code || deletedNames.size === 0) return [];
-    return JSON.parse(
-        requirePreflightWasm()
-            .core_collect_feature_lines_referencing_deleted_glyphs!(
-            code,
-            deletedNamesJson(deletedNames)
-        )
-    ) as GlyphDeleteFeatureLine[];
-}
-
-export function featureCodeReferencesDeletedGlyph(
+    del: ReadonlySet<string>
+): GlyphDeleteFeatureLine[] =>
+    !code || !del.size
+        ? []
+        : JSON.parse(
+              wasm().core_collect_feature_lines_referencing_deleted_glyphs!(
+                  code,
+                  delJson(del)
+              )
+          );
+export const featureCodeReferencesDeletedGlyph = (
     code: string,
-    deletedNames: ReadonlySet<string>
-): boolean {
-    if (!code || deletedNames.size === 0) return false;
-    return requirePreflightWasm().core_feature_code_references_deleted_glyph!(
-        code,
-        deletedNamesJson(deletedNames)
-    );
-}
-
-/**
- * Remove deleted glyph-name tokens from class source (space-separated lists).
- * Preserves comments and @class references; collapses leftover whitespace.
- */
-export function stripDeletedGlyphTokensFromClassCode(
+    del: ReadonlySet<string>
+): boolean =>
+    !code || !del.size
+        ? false
+        : wasm().core_feature_code_references_deleted_glyph!(
+              code,
+              delJson(del)
+          );
+export const stripDeletedGlyphTokensFromClassCode = (
     code: string,
-    deletedNames: ReadonlySet<string>
-): string {
-    return requirePreflightWasm()
-        .core_strip_deleted_glyph_tokens_from_class_code!(
-        code,
-        deletedNamesJson(deletedNames)
-    );
-}
-
-/**
- * Comment out feature/prefix source lines that reference deleted glyphs.
- * Line-based (not `;`-statement-based) so `feature tag {` headers stay intact.
- * Skips `featureNames { }` sections (localized names/descriptions).
- */
-export function commentOutFeatureLinesReferencingDeletedGlyphs(
+    del: ReadonlySet<string>
+): string =>
+    wasm().core_strip_deleted_glyph_tokens_from_class_code!(code, delJson(del));
+export const commentOutFeatureLinesReferencingDeletedGlyphs = (
     code: string,
-    deletedNames: ReadonlySet<string>
-): string {
-    if (!code || deletedNames.size === 0) return code;
-    return requirePreflightWasm()
-        .core_comment_out_feature_lines_referencing_deleted_glyphs!(
-        code,
-        deletedNamesJson(deletedNames)
-    );
-}
+    del: ReadonlySet<string>
+): string =>
+    !code || !del.size
+        ? code
+        : wasm().core_comment_out_feature_lines_referencing_deleted_glyphs!(
+              code,
+              delJson(del)
+          );

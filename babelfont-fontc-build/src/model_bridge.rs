@@ -4208,3 +4208,19 @@ pub fn get_font_features_with_tables(font_bytes: &[u8]) -> Result<String, JsValu
 pub fn get_font_axes(font_bytes: &[u8]) -> Result<String, JsValue> {
     counterpunch_core::font_reader::get_font_axes(font_bytes).map_err(|e| JsValue::from_str(&e))
 }
+
+#[wasm_bindgen]
+pub fn yjs_ensure_core_has_glyphs_map(update: &[u8]) -> Result<Vec<u8>, JsValue> {
+    counterpunch_core::yjs_utils::ensure_core_update_has_glyphs_map_v1(update).map_err(err_to_js)
+}
+
+#[wasm_bindgen]
+pub fn yjs_assert_complete_glyph_state(update: &[u8], document_id: &str) -> Result<(), JsValue> {
+    counterpunch_core::update_integrity::assert_complete_glyph_state_v1(update, document_id)
+        .map_err(err_to_js)
+}
+
+#[wasm_bindgen]
+pub fn yjs_is_complete_document_state(update: &[u8], document_id: &str) -> bool {
+    counterpunch_core::update_integrity::is_complete_document_state_v1(update, document_id)
+}
