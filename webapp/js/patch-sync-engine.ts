@@ -5233,8 +5233,15 @@ export class PatchSyncEngine {
         return this._sparseWriteDepsCache;
     }
 
-    private _sparseWriteClosureGlyphIdsForSourceIds(
-        sourceIds: Iterable<string>
+    private _resolveCachedSparseDeps(
+        sourceIds: Iterable<string>,
+        bucket: 'closures' | 'reverseDependents',
+        compute: (args: {
+            sourceIds: string[];
+            edges: ReturnType<
+                PatchSyncEngine['_getSparseWriteDepsCache']
+            >['edges'];
+        }) => string[]
     ): string[] {
         if (!this._sparseSession) {
             return [];
@@ -5245,38 +5252,36 @@ export class PatchSyncEngine {
         }
         const cache = this._getSparseWriteDepsCache();
         const sourceKey = sortedSourceIds.join('\0');
-        let closureIds = cache.closures.get(sourceKey);
-        if (!closureIds) {
-            closureIds = sparseWriteClosureIds({
+        const map = cache[bucket];
+        let ids = map.get(sourceKey);
+        if (!ids) {
+            ids = compute({
                 sourceIds: sortedSourceIds,
                 edges: cache.edges
             });
-            cache.closures.set(sourceKey, closureIds);
+            map.set(sourceKey, ids);
         }
-        return closureIds;
+        return ids;
+    }
+
+    private _sparseWriteClosureGlyphIdsForSourceIds(
+        sourceIds: Iterable<string>
+    ): string[] {
+        return this._resolveCachedSparseDeps(
+            sourceIds,
+            'closures',
+            sparseWriteClosureIds
+        );
     }
 
     private _sparseReverseDependentGlyphIdsForSourceIds(
         sourceIds: Iterable<string>
     ): string[] {
-        if (!this._sparseSession) {
-            return [];
-        }
-        const sortedSourceIds = [...new Set(sourceIds)].filter(Boolean).sort();
-        if (!sortedSourceIds.length) {
-            return [];
-        }
-        const cache = this._getSparseWriteDepsCache();
-        const sourceKey = sortedSourceIds.join('\0');
-        let dependentIds = cache.reverseDependents.get(sourceKey);
-        if (!dependentIds) {
-            dependentIds = sparseReverseDependentIds({
-                sourceIds: sortedSourceIds,
-                edges: cache.edges
-            });
-            cache.reverseDependents.set(sourceKey, dependentIds);
-        }
-        return dependentIds;
+        return this._resolveCachedSparseDeps(
+            sourceIds,
+            'reverseDependents',
+            sparseReverseDependentIds
+        );
     }
 
     private _listSparseWriteBlockerGlyphIdsForSourceIds(
@@ -6394,48 +6399,49 @@ export class PatchSyncEngine {
         return snapshot ? { kind: 'glyph', glyphId, snapshot } : null;
     }
 
-    /** Specific core keys of the font JSON, for scoped layout-room catch-ups. */
-    private _readCoreKeysCatchUpSnapshot(
-        keys: string[],
-        clone = true
+    private _readCoreSnapshot(
+        keys: string[] | null,
+        clone: boolean
     ): Record<string, unknown> | null {
-        if (!this._docView()) {
+        const fontRecord = this._docView() as Record<string, unknown> | null;
+        if (!fontRecord) {
             return null;
         }
-        const fontRecord = this._docView() as Record<string, unknown>;
         const snapshot: Record<string, unknown> = {};
-        for (const key of keys) {
-            if (key in fontRecord && fontRecord[key] !== undefined) {
-                snapshot[key] = fontRecord[key];
+        if (keys) {
+            for (const key of keys) {
+                if (key in fontRecord && fontRecord[key] !== undefined) {
+                    snapshot[key] = fontRecord[key];
+                }
+            }
+        } else {
+            for (const [key, value] of Object.entries(fontRecord)) {
+                if (key !== 'glyphs' && key !== GLYPH_REVISIONS_KEY) {
+                    snapshot[key] = value;
+                }
             }
         }
         if (!Object.keys(snapshot).length) {
-            return {};
+            return keys ? {} : null;
         }
         return clone
             ? (cloneHistoryValue(snapshot) as Record<string, unknown>)
             : snapshot;
     }
 
+    /** Specific core keys of the font JSON, for scoped layout-room catch-ups. */
+    private _readCoreKeysCatchUpSnapshot(
+        keys: string[],
+        clone = true
+    ): Record<string, unknown> | null {
+        return this._readCoreSnapshot(keys, clone);
+    }
+
     /** Core keys of the font JSON; glyphs live in their own shards. */
     private _readCoreCatchUpSnapshot(
         clone = true
     ): Record<string, unknown> | null {
-        if (!this._docView()) {
-            return null;
-        }
-        const snapshot: Record<string, unknown> = {};
-        for (const [key, value] of Object.entries(this._docView()!)) {
-            if (key !== 'glyphs' && key !== GLYPH_REVISIONS_KEY) {
-                snapshot[key] = value;
-            }
-        }
-        if (!Object.keys(snapshot).length) {
-            return null;
-        }
-        return clone
-            ? (cloneHistoryValue(snapshot) as Record<string, unknown>)
-            : snapshot;
+        return this._readCoreSnapshot(null, clone);
     }
 
     /**
@@ -18074,21 +18080,12 @@ export class PatchSyncEngine {
     private _cloneBufferedOperation(
         operation: TransactionBufferedOperation
     ): TransactionBufferedOperation {
+        const normalized = this._normalizeBufferedOperation(operation);
         return {
             ...operation,
-            path: [...operation.path],
+            ...normalized,
             oldValue: cloneHistoryValue(operation.oldValue),
             newValue: cloneHistoryValue(operation.newValue),
-            editSource: operation.editSource ?? null,
-            compileChangeSource: operation.compileChangeSource,
-            compileEditType: operation.compileEditType,
-            workerReplayTargets: normalizeWorkerReplayTargets(
-                operation.workerReplayTargets
-            ),
-            glyphRenames: normalizeGlyphRenames(operation.glyphRenames),
-            applyPath: operation.applyPath
-                ? [...operation.applyPath]
-                : undefined,
             applyOldValue:
                 operation.applyOldValue === undefined
                     ? undefined
@@ -18096,8 +18093,7 @@ export class PatchSyncEngine {
             applyNewValue:
                 operation.applyNewValue === undefined
                     ? undefined
-                    : cloneHistoryValue(operation.applyNewValue),
-            applyMode: operation.applyMode ?? 'default'
+                    : cloneHistoryValue(operation.applyNewValue)
         };
     }
 

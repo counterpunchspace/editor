@@ -6142,6 +6142,114 @@ describe('GlyphCanvas property panel metrics edits', () => {
         }
     });
 
+    test('PM-53: overlapping updatePropertiesUI calls coalesce and run on completion with skipAutoSelectMatchingDrawing=false winning', async () => {
+        const container = document.createElement('div');
+        const propsSection = document.createElement('div');
+        container.appendChild(propsSection);
+        canvas.propertiesSection = propsSection;
+
+        canvas.outlineEditor.active = true;
+        canvas.outlineEditor._interactionState = { kind: 'idle' };
+        canvas.outlineEditor._activeDragCommitPromise = null;
+        canvas.outlineEditor.updateEditorTitleBar = jest.fn();
+        canvas.outlineEditor.updateDrawingSelection = jest.fn();
+        canvas.outlineEditor.autoSelectMatchingDrawing = jest
+            .fn()
+            .mockResolvedValue(undefined);
+        canvas.outlineEditor.performHitDetection = jest.fn();
+        canvas.textRunEditor.selectedGlyphIndex = 0;
+        canvas.textRunEditor.shapedGlyphs = [
+            { g: 1, cl: 0, ax: 600, ay: 0, dx: 0, dy: 0 }
+        ];
+
+        const renderSpy = jest
+            .spyOn(canvas, 'render')
+            .mockImplementation(() => {});
+        const panelSpy = jest
+            .spyOn(canvas, 'updatePropertyPanel')
+            .mockImplementation(() => {});
+
+        let resolveFirst;
+        let callCount = 0;
+        const displaySpy = jest
+            .spyOn(canvas, 'displayStationsList')
+            .mockImplementation(() => {
+                callCount++;
+                if (callCount === 1) {
+                    return new Promise((resolve) => {
+                        resolveFirst = resolve;
+                    });
+                }
+                return Promise.resolve();
+            });
+
+        try {
+            // Start first update (skip=true), paused on displayStationsList
+            const firstRun = canvas.updatePropertiesUI({
+                skipAutoSelectMatchingDrawing: true
+            });
+            expect(canvas.isUpdatingPropertiesUI).toBe(true);
+            expect(displaySpy).toHaveBeenCalledTimes(1);
+
+            // Queue overlapping calls: true, then false, then true -> false must win
+            await canvas.updatePropertiesUI({
+                skipAutoSelectMatchingDrawing: true
+            });
+            await canvas.updatePropertiesUI({
+                skipAutoSelectMatchingDrawing: false
+            });
+            await canvas.updatePropertiesUI({
+                skipAutoSelectMatchingDrawing: true
+            });
+            expect(displaySpy).toHaveBeenCalledTimes(1);
+
+            // Finish first run; coalesced follow-up should run once with skip=false
+            resolveFirst();
+            await firstRun;
+            await new Promise((resolve) => setTimeout(resolve, 0));
+
+            expect(displaySpy).toHaveBeenCalledTimes(2);
+            expect(
+                canvas.outlineEditor.updateDrawingSelection
+            ).toHaveBeenCalledTimes(1);
+            expect(panelSpy).toHaveBeenCalledTimes(1);
+            expect(
+                canvas.outlineEditor.autoSelectMatchingDrawing
+            ).toHaveBeenCalledTimes(1);
+            expect(canvas.isUpdatingPropertiesUI).toBe(false);
+
+            // Second scenario: overlapping skip=true only preserves skip=true
+            callCount = 0;
+            displaySpy.mockClear();
+            panelSpy.mockClear();
+            canvas.outlineEditor.updateDrawingSelection.mockClear();
+            canvas.outlineEditor.autoSelectMatchingDrawing.mockClear();
+
+            const secondRun = canvas.updatePropertiesUI({
+                skipAutoSelectMatchingDrawing: true
+            });
+            await canvas.updatePropertiesUI({
+                skipAutoSelectMatchingDrawing: true
+            });
+            resolveFirst();
+            await secondRun;
+            await new Promise((resolve) => setTimeout(resolve, 0));
+
+            expect(displaySpy).toHaveBeenCalledTimes(2);
+            expect(
+                canvas.outlineEditor.updateDrawingSelection
+            ).toHaveBeenCalledTimes(2);
+            expect(panelSpy).toHaveBeenCalledTimes(2);
+            expect(
+                canvas.outlineEditor.autoSelectMatchingDrawing
+            ).not.toHaveBeenCalled();
+        } finally {
+            displaySpy.mockRestore();
+            panelSpy.mockRestore();
+            renderSpy.mockRestore();
+        }
+    });
+
     test('committed sidebearing undo defers properties UI until its final anchored render', async () => {
         const { setupFontLoadingListener } = require('../js/glyph-canvas');
         setupFontLoadingListener();

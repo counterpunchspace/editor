@@ -1396,6 +1396,9 @@ class GlyphCanvas {
 
     // Flag to prevent overlapping updatePropertiesUI calls
     isUpdatingPropertiesUI: boolean = false;
+    private pendingPropertiesUIUpdate: {
+        skipAutoSelectMatchingDrawing: boolean;
+    } | null = null;
     private cutInFlight = false;
     private clipboardPasteKind: ClipboardPasteKind = 'empty';
 
@@ -2370,15 +2373,7 @@ class GlyphCanvas {
         this.canvas!.addEventListener('keydown', (e) => {
             this.syncBrowserWindowActiveState();
 
-            if (!isViewFocused('view-editor')) {
-                // View activation via keyboard can leave the canvas focused
-                // briefly; never type into the editor unless it is the focused view.
-                return;
-            }
-
-            if (this.shouldBlockTextEditingDuringLoopAnimation(e)) {
-                e.preventDefault();
-                e.stopPropagation();
+            if (!this.shouldHandleEditorCanvasKeyEvent(e)) {
                 return;
             }
 
@@ -2436,13 +2431,7 @@ class GlyphCanvas {
             }
         });
         this.canvas!.addEventListener('keyup', (e) => {
-            if (!isViewFocused('view-editor')) {
-                return;
-            }
-
-            if (this.shouldBlockTextEditingDuringLoopAnimation(e)) {
-                e.preventDefault();
-                e.stopPropagation();
+            if (!this.shouldHandleEditorCanvasKeyEvent(e)) {
                 return;
             }
 
@@ -4749,6 +4738,7 @@ class GlyphCanvas {
         this.hasDeferredRenderRequest = false;
         this.editModeGlyphResyncInProgress = false;
         this.isUpdatingPropertiesUI = false;
+        this.pendingPropertiesUIUpdate = null;
         editorHealth.notePropertiesUpdateFinished();
 
         this.outlineEditor.active = false;
@@ -6859,6 +6849,20 @@ class GlyphCanvas {
         }
     }
 
+    private shouldHandleEditorCanvasKeyEvent(e: KeyboardEvent): boolean {
+        if (!isViewFocused('view-editor')) {
+            // View activation via keyboard can leave the canvas focused
+            // briefly; never type into the editor unless it is the focused view.
+            return false;
+        }
+        if (this.shouldBlockTextEditingDuringLoopAnimation(e)) {
+            e.preventDefault();
+            e.stopPropagation();
+            return false;
+        }
+        return true;
+    }
+
     private preparePropertyPanelDrawing(options?: {
         skipIfDragging?: boolean;
     }): Drawing | null | Promise<Drawing | null> {
@@ -6874,6 +6878,16 @@ class GlyphCanvas {
                 ? null
                 : this.getCurrentEditingDrawingModel();
         return flushPromise ? flushPromise.then(finish) : finish();
+    }
+
+    private async awaitPreparedPropertyPanelDrawing(options?: {
+        skipIfDragging?: boolean;
+    }): Promise<Drawing | null> {
+        const prepared = GlyphCanvas.prototype.preparePropertyPanelDrawing.call(
+            this,
+            options
+        );
+        return prepared instanceof Promise ? await prepared : prepared;
     }
 
     /**
@@ -7069,9 +7083,10 @@ class GlyphCanvas {
         x: number;
         y: number;
     }): Promise<void> {
-        const prepared =
-            GlyphCanvas.prototype.preparePropertyPanelDrawing.call(this);
-        const drawing = prepared instanceof Promise ? await prepared : prepared;
+        const drawing =
+            await GlyphCanvas.prototype.awaitPreparedPropertyPanelDrawing.call(
+                this
+            );
         if (!drawing || drawing.is_background) {
             return;
         }
@@ -7555,13 +7570,11 @@ class GlyphCanvas {
     private async commitAnchorNamePropertyPanelValue(
         value: string
     ): Promise<void> {
-        const prepared = GlyphCanvas.prototype.preparePropertyPanelDrawing.call(
-            this,
-            {
-                skipIfDragging: true
-            }
-        );
-        const drawing = prepared instanceof Promise ? await prepared : prepared;
+        const drawing =
+            await GlyphCanvas.prototype.awaitPreparedPropertyPanelDrawing.call(
+                this,
+                { skipIfDragging: true }
+            );
         if (!drawing) {
             return;
         }
@@ -7645,13 +7658,11 @@ class GlyphCanvas {
             drawingId: string | null
         ) => Promise<void>
     ): Promise<void> {
-        const prepared = GlyphCanvas.prototype.preparePropertyPanelDrawing.call(
-            this,
-            {
-                skipIfDragging: true
-            }
-        );
-        const drawing = prepared instanceof Promise ? await prepared : prepared;
+        const drawing =
+            await GlyphCanvas.prototype.awaitPreparedPropertyPanelDrawing.call(
+                this,
+                { skipIfDragging: true }
+            );
         if (!drawing) {
             return;
         }
@@ -7782,10 +7793,10 @@ class GlyphCanvas {
     private async commitComponentAutoAlignmentPropertyPanelValue(
         checked: boolean
     ): Promise<void> {
-        const prepared =
-            GlyphCanvas.prototype.preparePropertyPanelDrawing.call(this);
         const currentDrawing =
-            prepared instanceof Promise ? await prepared : prepared;
+            await GlyphCanvas.prototype.awaitPreparedPropertyPanelDrawing.call(
+                this
+            );
         if (!currentDrawing) {
             return;
         }
@@ -7832,10 +7843,10 @@ class GlyphCanvas {
     private async commitComponentAnchorPropertyPanelValue(
         value: string
     ): Promise<void> {
-        const prepared =
-            GlyphCanvas.prototype.preparePropertyPanelDrawing.call(this);
         const currentDrawing =
-            prepared instanceof Promise ? await prepared : prepared;
+            await GlyphCanvas.prototype.awaitPreparedPropertyPanelDrawing.call(
+                this
+            );
         if (!currentDrawing) {
             return;
         }
@@ -11086,19 +11097,20 @@ class GlyphCanvas {
                 }
             });
 
-            input.addEventListener('change', () => {
+            const commitIfNotSkipped = () => {
                 if (input.dataset.skipNextPropertyCommit === 'true') {
                     delete input.dataset.skipNextPropertyCommit;
                     return;
                 }
-
                 void this.commitTextModeKerningValue(
                     input.value,
                     context,
                     true,
                     { flushImmediately: true }
                 );
-            });
+            };
+
+            input.addEventListener('change', commitIfNotSkipped);
 
             input.addEventListener('keydown', (event) => {
                 if (this.handlePropertyInputUndoRedo(event)) {
@@ -11151,22 +11163,10 @@ class GlyphCanvas {
                     ) {
                         return;
                     }
-
                     if (arrowInputController.isApplyingStep) {
                         return;
                     }
-
-                    if (input.dataset.skipNextPropertyCommit === 'true') {
-                        delete input.dataset.skipNextPropertyCommit;
-                        return;
-                    }
-
-                    void this.commitTextModeKerningValue(
-                        input.value,
-                        context,
-                        true,
-                        { flushImmediately: true }
-                    );
+                    commitIfNotSkipped();
                 }, 0);
             });
 
@@ -11545,10 +11545,17 @@ class GlyphCanvas {
     }): Promise<void> {
         if (!this.propertiesSection) return;
 
-        // Prevent overlapping calls
+        // Coalesce overlapping calls so updates that arrive mid-run are not dropped
         if (this.isUpdatingPropertiesUI) {
+            const nextSkip = Boolean(options?.skipAutoSelectMatchingDrawing);
+            const prev = this.pendingPropertiesUIUpdate;
+            this.pendingPropertiesUIUpdate = {
+                skipAutoSelectMatchingDrawing: prev
+                    ? prev.skipAutoSelectMatchingDrawing && nextSkip
+                    : nextSkip
+            };
             console.log(
-                '[GlyphCanvas] updatePropertiesUI already in progress, skipping'
+                '[GlyphCanvas] updatePropertiesUI already in progress, coalescing'
             );
             editorHealth.notePropertiesUpdateSkipped();
             return;
@@ -11648,6 +11655,11 @@ class GlyphCanvas {
         } finally {
             this.isUpdatingPropertiesUI = false;
             editorHealth.notePropertiesUpdateFinished();
+            if (this.pendingPropertiesUIUpdate) {
+                const pending = this.pendingPropertiesUIUpdate;
+                this.pendingPropertiesUIUpdate = null;
+                void this.updatePropertiesUI(pending);
+            }
         }
     }
 

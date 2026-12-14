@@ -6167,9 +6167,13 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
 
     private _commitNodes(
         oldNodes: Babelfont.Node[],
-        nextNodes: Babelfont.Node[]
+        nextNodes: Babelfont.Node[],
+        closedChange?: { oldClosed: boolean; nextClosed: boolean }
     ): void {
         this.data.nodes = nextNodes;
+        if (closedChange) {
+            this.data.closed = closedChange.nextClosed;
+        }
         this._nodeWrappers = null;
         try {
             recordGranularNodesChange(
@@ -6178,11 +6182,46 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
                 nextNodes,
                 this
             );
+            if (closedChange) {
+                recordAndMarkDirty(
+                    this,
+                    'closed',
+                    closedChange.oldClosed,
+                    closedChange.nextClosed
+                );
+            }
         } catch (error) {
             this.data.nodes = oldNodes;
+            if (closedChange) {
+                this.data.closed = closedChange.oldClosed;
+            }
             this._nodeWrappers = null;
             throw error;
         }
+    }
+
+    private _recordNodeSpliceAndRecompute(
+        oldNodes: Babelfont.Node[],
+        nodeArray: Babelfont.Node[],
+        rollback: () => void
+    ): void {
+        this._nodeWrappers = null; // Invalidate cache
+        try {
+            recordGranularNodesChange(
+                this.getPath(),
+                oldNodes,
+                nodeArray,
+                this
+            );
+        } catch (error) {
+            rollback();
+            this._nodeWrappers = null;
+            throw error;
+        }
+        const drawing = this.parent()?.parent();
+        recomputeMetricsKeysForModelDrawing(
+            drawing instanceof Drawing ? drawing : null
+        );
     }
 
     set nodes(value: Babelfont.Node[]) {
@@ -6331,25 +6370,10 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
             }
 
             nodeArray.splice(index, 0, nodeData);
-            this._nodeWrappers = null; // Invalidate cache
-            try {
-                recordGranularNodesChange(
-                    this.getPath(),
-                    oldNodes,
-                    nodeArray,
-                    this
-                );
-            } catch (error) {
+            this._recordNodeSpliceAndRecompute(oldNodes, nodeArray, () => {
                 nodeArray.splice(index, 1);
-                this._nodeWrappers = null;
-                throw error;
-            }
-            const inserted = new Node(nodeArray, index, this);
-            const drawing = this.parent()?.parent();
-            recomputeMetricsKeysForModelDrawing(
-                drawing instanceof Drawing ? drawing : null
-            );
-            return inserted;
+            });
+            return new Node(nodeArray, index, this);
         });
     }
 
@@ -6371,23 +6395,9 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
             if (removedNode === undefined) {
                 return;
             }
-            this._nodeWrappers = null; // Invalidate cache
-            try {
-                recordGranularNodesChange(
-                    this.getPath(),
-                    oldNodes,
-                    nodeArray,
-                    this
-                );
-            } catch (error) {
+            this._recordNodeSpliceAndRecompute(oldNodes, nodeArray, () => {
                 nodeArray.splice(index, 0, removedNode);
-                this._nodeWrappers = null;
-                throw error;
-            }
-            const drawing = this.parent()?.parent();
-            recomputeMetricsKeysForModelDrawing(
-                drawing instanceof Drawing ? drawing : null
-            );
+            });
         });
     }
 
@@ -6515,31 +6525,6 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
         });
     }
 
-    private _commitNodesAndClosed(
-        oldNodes: Babelfont.Node[],
-        nextNodes: Babelfont.Node[],
-        oldClosed: boolean,
-        nextClosed: boolean
-    ): void {
-        this.data.nodes = nextNodes;
-        this.data.closed = nextClosed;
-        this._nodeWrappers = null;
-        try {
-            recordGranularNodesChange(
-                this.getPath(),
-                oldNodes,
-                nextNodes,
-                this
-            );
-            recordAndMarkDirty(this, 'closed', oldClosed, nextClosed);
-        } catch (error) {
-            this.data.nodes = oldNodes;
-            this.data.closed = oldClosed;
-            this._nodeWrappers = null;
-            throw error;
-        }
-    }
-
     _closeOpenPath(): boolean {
         return this.withDrawingFingerprintChangeEvent(() => {
             assertModelMutationAllowed();
@@ -6574,7 +6559,10 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
                         : Boolean(nextNodes[0].smooth)
             });
 
-            this._commitNodesAndClosed(oldNodes, nextNodes, oldClosed, true);
+            this._commitNodes(oldNodes, nextNodes, {
+                oldClosed,
+                nextClosed: true
+            });
             return true;
         });
     }
@@ -6625,12 +6613,10 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
                 true
             );
 
-            this._commitNodesAndClosed(
-                oldNodes,
-                finalizedNodes,
+            this._commitNodes(oldNodes, finalizedNodes, {
                 oldClosed,
-                true
-            );
+                nextClosed: true
+            });
             return true;
         });
     }
@@ -6681,7 +6667,10 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
             ensureNodeId(duplicatedBoundaryNode);
             rotated.push(duplicatedBoundaryNode);
 
-            this._commitNodesAndClosed(oldNodes, rotated, oldClosed, false);
+            this._commitNodes(oldNodes, rotated, {
+                oldClosed,
+                nextClosed: false
+            });
             return true;
         });
     }

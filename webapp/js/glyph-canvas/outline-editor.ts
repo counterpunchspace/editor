@@ -6589,27 +6589,20 @@ export class OutlineEditor {
             return;
         }
 
-        if (Array.isArray(currentFont.babelfontData?.glyphs)) {
-            const drawingSyncTargets =
+        if (
+            Array.isArray(currentFont.babelfontData?.glyphs) &&
+            !this.syncDrawingTargetsToCanonicalStorage(
                 this.collectMatchingDrawingWorkerReplayTargets(
                     affectedGlyphNames,
                     currentDrawingId
-                );
-            if (
-                drawingSyncTargets.length === 0 ||
-                drawingSyncTargets.some(
-                    (target) =>
-                        !fontManager.syncDrawingFromModelToStorage(
-                            target.glyphName,
-                            target.layerId
-                        )
-                )
-            ) {
-                console.error(
-                    '[OutlineEditor] Unable to sync anchor cascade drawings into canonical storage.'
-                );
-                return;
-            }
+                ),
+                {
+                    contextLabel: 'anchor cascade drawings',
+                    requireNonEmpty: true
+                }
+            )
+        ) {
+            return;
         }
 
         await refreshSourceGlyphPromise;
@@ -7868,32 +7861,58 @@ export class OutlineEditor {
         return true;
     }
 
+    private syncDrawingTargetsToCanonicalStorage(
+        targets: Array<{ glyphName: string; layerId: string }>,
+        options: {
+            contextLabel: string;
+            requireNonEmpty?: boolean;
+            throwOnError?: boolean;
+        }
+    ): boolean {
+        if (!Array.isArray(fontManager.currentFont?.babelfontData?.glyphs)) {
+            return true;
+        }
+        try {
+            if (options.requireNonEmpty && targets.length === 0) {
+                throw new Error(
+                    `Unable to sync ${options.contextLabel} into canonical storage.`
+                );
+            }
+            for (const target of targets) {
+                if (
+                    !fontManager.syncDrawingFromModelToStorage(
+                        target.glyphName,
+                        target.layerId
+                    )
+                ) {
+                    throw new Error(
+                        `Unable to sync ${options.contextLabel} ${target.glyphName}/${target.layerId} into canonical storage.`
+                    );
+                }
+            }
+            return true;
+        } catch (error) {
+            if (options.throwOnError) {
+                throw error;
+            }
+            console.error(
+                `[OutlineEditor] Error syncing ${options.contextLabel}:`,
+                error
+            );
+            return false;
+        }
+    }
+
     /** Persist all linked structural component targets before committing Yjs. */
     prepareComponentStructuralChange(
         drawingTargets: Array<{ glyphName: string; layerId: string }>
     ): boolean {
-        const currentFont = fontManager.currentFont;
-        if (currentFont?.babelfontData?.glyphs) {
-            try {
-                for (const target of drawingTargets) {
-                    if (
-                        !fontManager.syncDrawingFromModelToStorage(
-                            target.glyphName,
-                            target.layerId
-                        )
-                    ) {
-                        throw new Error(
-                            `Unable to sync structural component drawing ${target.glyphName}/${target.layerId} into canonical storage.`
-                        );
-                    }
-                }
-            } catch (error) {
-                console.error(
-                    '[OutlineEditor] Error syncing structural component drawing:',
-                    error
-                );
-                return false;
-            }
+        if (
+            !this.syncDrawingTargetsToCanonicalStorage(drawingTargets, {
+                contextLabel: 'structural component drawing'
+            })
+        ) {
+            return false;
         }
 
         return this.prepareCommittedStructuralOutlineChange(
@@ -10049,16 +10068,64 @@ export class OutlineEditor {
         return !hasExplicitLocation && !hasSmartComponentLocation;
     }
 
+    private loadExactSelectedDrawingFromModel(options: {
+        preferExactComponentTransforms?: boolean;
+        finalizeSkipRender?: boolean;
+        warnContext: string;
+    }): boolean {
+        const selectedDrawingId = this.selectedDrawingId;
+        if (!selectedDrawingId) {
+            return false;
+        }
+        const target = this.resolveExactDrawingTarget();
+        if (!target) {
+            return false;
+        }
+        try {
+            const exactDrawingData = this.getExactDrawingDataForSelection(
+                target.selectionGlyphName,
+                selectedDrawingId
+            );
+            if (!exactDrawingData) {
+                return false;
+            }
+            this.applyExactSelectedDrawingData(
+                options.preferExactComponentTransforms
+                    ? {
+                          ...exactDrawingData,
+                          __preferExactComponentTransforms: true
+                      }
+                    : exactDrawingData,
+                null
+            );
+            if (options.finalizeSkipRender !== undefined) {
+                this.finalizeFetchedDrawingData(
+                    target.glyphName,
+                    options.finalizeSkipRender
+                );
+                return true;
+            }
+            return (
+                this.drawingData !== null &&
+                this.getCurrentDrawingDataFromStack() !== null
+            );
+        } catch (error) {
+            console.warn(
+                `[OutlineEditor] Could not ${options.warnContext}`,
+                error
+            );
+            return false;
+        }
+    }
+
     /**
      * Rebuild the active selection directly from the authoritative model.
      * Returns false when selection state cannot be reconstructed exactly.
      */
     refreshSelectedDrawingFromModel(): boolean {
-        const selectedDrawingId = this.selectedDrawingId;
-        if (!this.active || !selectedDrawingId) {
-            return false;
-        }
         if (
+            !this.active ||
+            !this.selectedDrawingId ||
             this.protectPendingPreviewBeforeReload(
                 'refresh-selected-drawing'
             ) === 'deferred'
@@ -10070,38 +10137,10 @@ export class OutlineEditor {
         // matching `fetchDrawingData`: replacing `this.drawingData` with a
         // nested component’s flat drawing breaks `getCurrentDrawingDataFromStack`
         // while `isEditingComponent()` is active (PM-384).
-        const target = this.resolveExactDrawingTarget();
-        if (!target) {
-            return false;
-        }
-
-        try {
-            const exactDrawingData = this.getExactDrawingDataForSelection(
-                target.selectionGlyphName,
-                selectedDrawingId
-            );
-            if (!exactDrawingData) {
-                return false;
-            }
-
-            this.applyExactSelectedDrawingData(
-                {
-                    ...exactDrawingData,
-                    __preferExactComponentTransforms: true
-                },
-                null
-            );
-            return (
-                this.drawingData !== null &&
-                this.getCurrentDrawingDataFromStack() !== null
-            );
-        } catch (error) {
-            console.warn(
-                '[OutlineEditor] Could not refresh selected drawing from model',
-                error
-            );
-            return false;
-        }
+        return this.loadExactSelectedDrawingFromModel({
+            preferExactComponentTransforms: true,
+            warnContext: 'refresh selected drawing from model'
+        });
     }
 
     cancelPendingDrawingSwitchAnimation(): void {
@@ -16143,25 +16182,18 @@ export class OutlineEditor {
                                         currentFont?.babelfontData?.glyphs
                                     )
                                 ) {
-                                    const anchorCascadeTargets =
+                                    this.syncDrawingTargetsToCanonicalStorage(
                                         this.collectMatchingDrawingWorkerReplayTargets(
                                             this._anchorAffectedGlyphNames,
                                             anchorCascadeDrawingId
-                                        );
-                                    if (
-                                        anchorCascadeTargets.length === 0 ||
-                                        anchorCascadeTargets.some(
-                                            (target) =>
-                                                !fontManager.syncDrawingFromModelToStorage(
-                                                    target.glyphName,
-                                                    target.layerId
-                                                )
-                                        )
-                                    ) {
-                                        throw new Error(
-                                            'Unable to sync anchor cascade drawings into canonical storage.'
-                                        );
-                                    }
+                                        ),
+                                        {
+                                            contextLabel:
+                                                'anchor cascade drawings',
+                                            requireNonEmpty: true,
+                                            throwOnError: true
+                                        }
+                                    );
                                 }
                             }
                             const parsed = this.parseGlyphStack();
@@ -20229,26 +20261,12 @@ export class OutlineEditor {
             return;
         }
 
-        try {
-            if (Array.isArray(currentFont.babelfontData?.glyphs)) {
-                for (const target of this.getCurrentGlyphStructuralDrawingTargets()) {
-                    if (
-                        !fontManager.syncDrawingFromModelToStorage(
-                            target.glyphName,
-                            target.layerId
-                        )
-                    ) {
-                        throw new Error(
-                            `Unable to sync structural preview drawing ${target.glyphName}/${target.layerId} into canonical storage.`
-                        );
-                    }
-                }
-            }
-        } catch (error) {
-            console.error(
-                '[OutlineEditor] Error syncing structural preview drawing:',
-                error
-            );
+        if (
+            !this.syncDrawingTargetsToCanonicalStorage(
+                this.getCurrentGlyphStructuralDrawingTargets(),
+                { contextLabel: 'structural preview drawing' }
+            )
+        ) {
             return;
         }
 
@@ -23028,33 +23046,10 @@ export class OutlineEditor {
      * for a WASM interpolation round-trip.
      */
     private paintExactSelectedDrawingFromModel(skipRender: boolean): boolean {
-        if (!this.selectedDrawingId) {
-            return false;
-        }
-
-        const target = this.resolveExactDrawingTarget();
-        if (!target) {
-            return false;
-        }
-
-        try {
-            const exactDrawingData = this.getExactDrawingDataForSelection(
-                target.selectionGlyphName,
-                this.selectedDrawingId
-            );
-            if (!exactDrawingData) {
-                return false;
-            }
-            this.applyExactSelectedDrawingData(exactDrawingData, null);
-            this.finalizeFetchedDrawingData(target.glyphName, skipRender);
-            return true;
-        } catch (error) {
-            console.warn(
-                '[OutlineEditor] Could not paint exact drawing from model during slider drag',
-                error
-            );
-            return false;
-        }
+        return this.loadExactSelectedDrawingFromModel({
+            finalizeSkipRender: skipRender,
+            warnContext: 'paint exact drawing from model during slider drag'
+        });
     }
 
     async autoSelectMatchingDrawing(options?: {
