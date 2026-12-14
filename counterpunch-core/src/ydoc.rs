@@ -1032,10 +1032,6 @@ pub fn reconstruct_layer_json(val: JsonValue) -> CoreResult<JsonValue> {
     Ok(JsonValue::Object(obj))
 }
 
-fn format_packed_xy(x: f64, y: f64) -> String {
-    crate::drawing_geometry::encode_packed_xy(x, y).unwrap_or_else(|_| "0 0".to_string())
-}
-
 pub fn sync_glyph_json_into_ymap(
     txn: &mut TransactionMut<'_>,
     glyph_map: &MapRef,

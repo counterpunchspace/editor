@@ -64,7 +64,7 @@ export const isYTypeNewInCurrentTransaction = (t: M | A): boolean =>
     !t.doc ||
     (t.doc._currentTxnId > 0 && t._createdInTxnId === t.doc._currentTxnId);
 
-const rethrow = (err: unknown, ctx = 'Y.Doc write'): never => {
+function rethrow(err: unknown, ctx = 'Y.Doc write'): never {
     const m = err instanceof Error ? err.message : String(err);
     if (m.startsWith('RESTING_WRITE:'))
         throw new RestingDrawingWriteError(m.slice(14), ctx);
@@ -74,7 +74,7 @@ const rethrow = (err: unknown, ctx = 'Y.Doc write'): never => {
         throw new DrawingGeometryIntegrityError(m.slice(10));
     if (m.startsWith('TYPE:')) throw new TypeError(m.slice(5));
     throw err instanceof Error ? err : new Error(m);
-};
+}
 const call = <T>(fn: () => T, ctx = 'Y.Doc write'): T => {
     try {
         return fn();

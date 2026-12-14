@@ -99,11 +99,6 @@ import {
 
 const NO_OP_YJS_UPDATE = new Uint8Array([0, 0]);
 
-/**
- * Core Arabic joining letters and common harakat pre-warmed on the first
- * interactive Arabic keystroke so typing an Arabic sentence compiles once
- * instead of triggering a fresh WASM compile on every unseen character.
- */
 const ARABIC_CORE_TYPING_CODEPOINTS: readonly number[] = [
     0x0621, 0x0622, 0x0623, 0x0624, 0x0625, 0x0626, 0x0627, 0x0628, 0x0629,
     0x062a, 0x062b, 0x062c, 0x062d, 0x062e, 0x062f, 0x0630, 0x0631, 0x0632,
@@ -198,9 +193,8 @@ let fontOpenSessionState: InternalFontOpenSessionState = { kind: 'idle' };
 
 /** Read-only snapshot of the active `fontLoaded` startup session (for tests). */
 export function getFontOpenSessionState(): Readonly<FontOpenSessionState> {
-    if (fontOpenSessionState.kind === 'idle') {
+    if (fontOpenSessionState.kind === 'idle')
         return Object.freeze({ kind: 'idle' as const });
-    }
     const {
         spanId: _spanId,
         canvasListener: _canvasListener,
@@ -227,9 +221,7 @@ function clearActiveOpenSessionResources(
 }
 
 export function cancelActiveOpenSession(): void {
-    if (fontOpenSessionState.kind === 'idle') {
-        return;
-    }
+    if (fontOpenSessionState.kind === 'idle') return;
     const prior = fontOpenSessionState;
     fontOpenSessionState = { kind: 'idle' };
     clearActiveOpenSessionResources(prior);
@@ -237,9 +229,7 @@ export function cancelActiveOpenSession(): void {
         window.autoCompileManager?.setStartupBlocked?.(false);
         endStartupInteractionLock();
     }
-    if (prior.spanId) {
-        timelineSpanEnd(prior.spanId);
-    }
+    if (prior.spanId) timelineSpanEnd(prior.spanId);
 }
 
 export function setStartupEditingCompileGateForTests(options: {
@@ -248,9 +238,7 @@ export function setStartupEditingCompileGateForTests(options: {
     compiledSubsetKey?: string;
 }): void {
     cancelActiveOpenSession();
-    if (!options.active) {
-        return;
-    }
+    if (!options.active) return;
     fontOpenSessionState = {
         kind: 'loading',
         openSessionId: 'test-session',
@@ -274,11 +262,6 @@ const GLYPHS_FORMAT_VERSION_KEY = 'com.schriftgestalt.Glyphs.formatVersion';
 const GLYPHS_SAVE_FORMAT_VERSION_KEY =
     'com.schriftgestalt.Glyphs.saveFormatVersion';
 
-/**
- * The Glyphs file format version a font was read in (a Glyphs 2 file counts
- * as 3, the oldest one Counterpunch writes), or null for a font that does
- * not come from a Glyphs file.
- */
 export function glyphsFormatVersionOf(
     data: unknown
 ): GlyphsFormatVersion | null {
@@ -286,9 +269,7 @@ export function glyphsFormatVersionOf(
         data as { format_specific?: Record<string, unknown> } | null
     )?.format_specific;
     const version = Number(formatSpecific?.[GLYPHS_FORMAT_VERSION_KEY]);
-    if (!Number.isFinite(version) || version <= 0) {
-        return null;
-    }
+    if (!Number.isFinite(version) || version <= 0) return null;
     return version >= 4 ? 4 : 3;
 }
 
@@ -297,9 +278,8 @@ function withGlyphsSaveVersion(
     data: unknown,
     version: GlyphsFormatVersion | null
 ): unknown {
-    if (!version || !data || typeof data !== 'object' || Array.isArray(data)) {
+    if (!version || !data || typeof data !== 'object' || Array.isArray(data))
         return data;
-    }
     const font = data as { format_specific?: Record<string, unknown> };
     font.format_specific = {
         ...(font.format_specific ?? {}),
@@ -317,10 +297,6 @@ export function setMaxJsStringLengthForTests(length: number | null): void {
     maxJsStringLength = length ?? MAX_JS_STRING_LENGTH;
 }
 
-/**
- * A font's `.babelfont` JSON: one string, or split at its glyphs
- * (`Font.toJSONParts`) when one string could go over the string length limit.
- */
 export type BabelfontJsonSource = string | BabelfontJsonParts;
 
 /** The parsed value of `source`. */
@@ -332,36 +308,24 @@ function babelfontSourceData(source: BabelfontJsonSource): unknown {
 
 /** The text of `source` as one string, or null when it is too long for one. */
 function joinedBabelfontSource(source: BabelfontJsonSource): string | null {
-    if (typeof source === 'string') {
-        return source;
-    }
+    if (typeof source === 'string') return source;
     const chunks = jsonPartsToChunks(source);
     let length = 0;
-    for (const chunk of chunks) {
-        length += chunk.length;
-    }
+    for (const chunk of chunks) length += chunk.length;
     return length <= maxJsStringLength ? chunks.join('') : null;
 }
 
-/**
- * The `.babelfont` file text of `source`: one string when it fits, else its
- * UTF-8 bytes. The chunks split between JSON tokens, so each encodes alone.
- */
 function babelfontFileContents(
     source: BabelfontJsonSource
 ): string | Uint8Array<ArrayBuffer> {
     const joined = joinedBabelfontSource(source);
-    if (joined !== null) {
-        return joined;
-    }
+    if (joined !== null) return joined;
     const encoder = new TextEncoder();
     const encoded = jsonPartsToChunks(source as BabelfontJsonParts).map(
         (chunk) => encoder.encode(chunk)
     );
     let length = 0;
-    for (const bytes of encoded) {
-        length += bytes.length;
-    }
+    for (const bytes of encoded) length += bytes.length;
     const contents = new Uint8Array(length);
     let offset = 0;
     for (const bytes of encoded) {
@@ -371,10 +335,6 @@ function babelfontFileContents(
     return contents;
 }
 
-/**
- * `source` for a Rust serializer, which reads JSON whatever its whitespace:
- * the indented text when it fits in one string, else compact JSON.
- */
 function rustBabelfontInput(source: BabelfontJsonSource): string {
     return (
         joinedBabelfontSource(source) ??
@@ -398,9 +358,8 @@ function unsupportedSourceSaveError(path: string): Error {
 function normalizeComponentTransformForRust(
     transform: unknown
 ): Babelfont.DecomposedAffine {
-    if (Array.isArray(transform)) {
+    if (Array.isArray(transform))
         return DecomposedAffineTransform.fromAffine(transform);
-    }
     return normalizeCloudComponentTransform(
         transform
     ) as Babelfont.DecomposedAffine;
@@ -418,9 +377,8 @@ export async function serializeCachedLocalFontForSourceSave(
     await fontCompilation.requireWorkerDocumentReadyForCompile(
         'Cannot save font: the compile worker document cache is not ready.'
     );
-    if (extension === 'babelfont') {
+    if (extension === 'babelfont')
         return callSourceWasmOp('export_cached_font_as_babelfont_json', []);
-    }
     if (extension === 'glyphs') {
         return glyphsVersion != null
             ? callSourceWasmOp('save_cached_font_as_glyphs_with_version', [
@@ -437,11 +395,7 @@ export async function serializeFontForSourceSave(
     glyphsVersion: GlyphsFormatVersion | null = null
 ): Promise<string | Uint8Array<ArrayBuffer>> {
     const extension = path.split('.').pop()?.toLowerCase();
-
-    if (extension === 'babelfont') {
-        return babelfontFileContents(source);
-    }
-
+    if (extension === 'babelfont') return babelfontFileContents(source);
     if (extension === 'glyphs') {
         const glyphsSerializationInput = JSON.stringify(
             withGlyphsSaveVersion(
@@ -453,7 +407,6 @@ export async function serializeFontForSourceSave(
             glyphsSerializationInput
         ]);
     }
-
     throw unsupportedSourceSaveError(path);
 }
 
@@ -515,19 +468,11 @@ async function readSourceFileOrNull(
 }
 
 function stampPathBooleanFlagsForGlyphsSave(data: unknown): unknown {
-    if (!data || typeof data !== 'object' || Array.isArray(data)) {
-        return data;
-    }
-
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return data;
     const font = data as { glyphs?: unknown };
-    if (!Array.isArray(font.glyphs)) {
-        return data;
-    }
-
+    if (!Array.isArray(font.glyphs)) return data;
     const stampShape = (shape: unknown): void => {
-        if (!shape || typeof shape !== 'object' || Array.isArray(shape)) {
-            return;
-        }
+        if (!shape || typeof shape !== 'object' || Array.isArray(shape)) return;
         const record = shape as Record<string, unknown>;
         const pathPayload =
             record.Path && typeof record.Path === 'object'
@@ -535,16 +480,12 @@ function stampPathBooleanFlagsForGlyphsSave(data: unknown): unknown {
                 : 'nodes' in record
                   ? record
                   : null;
-        if (!pathPayload) {
-            return;
-        }
+        if (!pathPayload) return;
         const formatSpecific = (pathPayload.format_specific || {}) as Record<
             string,
             unknown
         >;
-        if (!pathHasSubtractionFlag(formatSpecific)) {
-            return;
-        }
+        if (!pathHasSubtractionFlag(formatSpecific)) return;
         const attr = {
             ...((formatSpecific[GLYPHS_ATTR_KEY] as
                 Record<string, unknown> | undefined) || {})
@@ -556,29 +497,17 @@ function stampPathBooleanFlagsForGlyphsSave(data: unknown): unknown {
             [GLYPHS_ATTR_KEY]: attr
         };
     };
-
     for (const glyph of font.glyphs) {
-        if (!glyph || typeof glyph !== 'object') {
-            continue;
-        }
+        if (!glyph || typeof glyph !== 'object') continue;
         const drawings = (glyph as { layers?: unknown }).layers;
-        if (!Array.isArray(drawings)) {
-            continue;
-        }
+        if (!Array.isArray(drawings)) continue;
         for (const drawing of drawings) {
-            if (!drawing || typeof drawing !== 'object') {
-                continue;
-            }
+            if (!drawing || typeof drawing !== 'object') continue;
             const shapes = (drawing as { shapes?: unknown }).shapes;
-            if (!Array.isArray(shapes)) {
-                continue;
-            }
-            for (const shape of shapes) {
-                stampShape(shape);
-            }
+            if (!Array.isArray(shapes)) continue;
+            for (const shape of shapes) stampShape(shape);
         }
     }
-
     return data;
 }
 
@@ -724,10 +653,7 @@ function assertFiniteDrawingWidth(
         operation: string;
     }
 ): asserts width is number {
-    if (typeof width === 'number' && Number.isFinite(width)) {
-        return;
-    }
-
+    if (typeof width === 'number' && Number.isFinite(width)) return;
     const glyphName = context.glyphName || '[unknown glyph]';
     const drawingId = context.layerId || '[unknown drawing]';
     throw new FontDataIntegrityError(
@@ -739,15 +665,9 @@ function assertBabelfontDrawingWidths(
     data: SerializableFontRecord,
     operation: string
 ): void {
-    if (!Array.isArray(data?.glyphs)) {
-        return;
-    }
-
+    if (!Array.isArray(data?.glyphs)) return;
     for (const glyph of data.glyphs) {
-        if (!Array.isArray(glyph?.layers)) {
-            continue;
-        }
-
+        if (!Array.isArray(glyph?.layers)) continue;
         for (const drawing of glyph.layers) {
             assertFiniteDrawingWidth(drawing?.width, {
                 glyphName: glyph?.name,
@@ -805,12 +725,8 @@ export type SourceSnapshot = {
 
 /** Remember what `font`'s source held when last read. */
 function applySourceSnapshot(font: OpenedFont, snapshot: SourceSnapshot): void {
-    if (snapshot.folderSource) {
-        font.folderSource = snapshot.folderSource;
-    }
-    if (snapshot.sourceFileHash) {
-        font.sourceFileHash = snapshot.sourceFileHash;
-    }
+    if (snapshot.folderSource) font.folderSource = snapshot.folderSource;
+    if (snapshot.sourceFileHash) font.sourceFileHash = snapshot.sourceFileHash;
 }
 
 export class OpenedFont {
@@ -840,7 +756,6 @@ export class OpenedFont {
      * saves in the version the font was read in.
      */
     glyphsSaveVersion: GlyphsFormatVersion | null = null;
-
     constructor(
         babelfontJson: string,
         path: string,
@@ -854,12 +769,10 @@ export class OpenedFont {
         this.sourcePlugin = sourcePlugin;
         this.fileHandle = fileHandle;
         this.directoryHandle = directoryHandle;
-
         assertBabelfontDrawingWidths(
             canonicalImport.fontData,
             'OpenedFont.constructor'
         );
-
         this.path = path;
         this.name =
             this.babelfontData?.names?.family_name?.dflt || 'Untitled Font';
@@ -869,7 +782,6 @@ export class OpenedFont {
         this.compileRequestVersion = 0;
         this.folderSaveTracker = new FolderSaveTracker();
     }
-
     /**
      * The font as `.babelfont` JSON. Import and sync do not build it: for a
      * large font (17,000 CJK glyphs) the string goes over the engine's
@@ -877,24 +789,19 @@ export class OpenedFont {
      * for any font uses `babelfontJsonSource` or `serializedFontData`.
      */
     get babelfontJson(): string {
-        if (this._babelfontJson !== null) {
-            return this._babelfontJson;
-        }
+        if (this._babelfontJson !== null) return this._babelfontJson;
         return this.fontModel.toJSONString({
             compileFacing: false
         });
     }
-
     set babelfontJson(json: string) {
         this._babelfontJson = json;
         this.serializationEpoch++;
     }
-
     /** The serialized font if built, without serializing it. */
     get builtBabelfontJson(): string {
         return this._babelfontJson ?? '';
     }
-
     /** The `.babelfont` JSON as one string if built, otherwise glyph by glyph. */
     babelfontJsonSource(): string | BabelfontJsonParts {
         return (
@@ -902,7 +809,6 @@ export class OpenedFont {
             this.fontModel.toJSONParts({ compileFacing: false })
         );
     }
-
     /** The parsed `.babelfont` JSON, built without one whole-font string. */
     serializedFontData(): Record<string, unknown> {
         const source = this.babelfontJsonSource();
@@ -910,7 +816,6 @@ export class OpenedFont {
             ? (JSON.parse(source) as Record<string, unknown>)
             : jsonPartsToData(source);
     }
-
     /** Install a font object already built from a linked-window snapshot. */
     static fromResidentData(
         fontData: Record<string, unknown>,
@@ -939,7 +844,6 @@ export class OpenedFont {
         opened.folderSaveTracker = new FolderSaveTracker();
         return opened;
     }
-
     /**
      * Mark font as changed:
      * - needsRecompile: auto-compile pipeline should rebuild editing font
@@ -958,9 +862,7 @@ export class OpenedFont {
         this.needsRecompile =
             requestEditingCompile ||
             (options?.keepPendingCompile === true && this.needsRecompile);
-        if (!this.isCloudBacked()) {
-            this.hasUnsavedChanges = true;
-        }
+        if (!this.isCloudBacked()) this.hasUnsavedChanges = true;
         this.changeVersion++;
         this.compileRequestVersion++;
         if (requestEditingCompile) {
@@ -970,7 +872,6 @@ export class OpenedFont {
             );
         }
     }
-
     /**
      * Request editing-font recompilation without marking font data as changed.
      * Use this when switching compilation mode (e.g. outline-only -> full)
@@ -986,11 +887,9 @@ export class OpenedFont {
             options?.compileContext
         );
     }
-
     isCloudBacked(): boolean {
         return this.sourcePlugin?.getId?.() === 'cloud';
     }
-
     /**
      * Sync the serialized font from the object model data.
      * Call this after making changes through the object model.
@@ -1008,14 +907,12 @@ export class OpenedFont {
             );
             this.normalizeComponentTransformsForRust(this.babelfontData.glyphs);
         }
-
         // `babelfontJson` backs bridge/worker seeding and must retain logical
         // automatic component placement. Rust owns physicalization at
         // compile-read; only explicit export asks for compile-facing JSON.
         this._babelfontJson = null;
         this.serializationEpoch++;
     }
-
     /** Prepare the glyphs' components for the Rust serializers. */
     private normalizeComponentTransformsForRust(
         glyphs: Babelfont.Glyph[] | undefined
@@ -1023,10 +920,8 @@ export class OpenedFont {
         for (const glyph of glyphs || []) {
             for (const drawing of glyph.layers || []) {
                 if (!drawing?.shapes) continue;
-
                 for (let i = 0; i < drawing.shapes.length; i++) {
                     const shape = drawing.shapes[i];
-
                     if (
                         shape &&
                         typeof shape === 'object' &&
@@ -1036,10 +931,8 @@ export class OpenedFont {
                             'Wrapped shapes are not allowed in syncJsonFromModel.'
                         );
                     }
-
                     const componentCandidate =
                         'reference' in shape ? shape : null;
-
                     if (componentCandidate) {
                         componentCandidate.transform =
                             normalizeComponentTransformForRust(
@@ -1050,7 +943,6 @@ export class OpenedFont {
             }
         }
     }
-
     /**
      * Save font using the source plugin's adapter
      */
@@ -1060,7 +952,6 @@ export class OpenedFont {
     }): Promise<void> {
         return withLoadingCursor(() => this.saveToSource(options));
     }
-
     private async saveToSource(options?: {
         stripOwned?: (fontJson: unknown) => unknown;
     }): Promise<void> {
@@ -1084,13 +975,10 @@ export class OpenedFont {
                 this.glyphsSaveVersion
             );
         }
-
         // For disk plugin, need file handle and permission check
         if (pluginId === 'disk') {
-            if (!this.fileHandle) {
+            if (!this.fileHandle)
                 throw new Error('No file handle available for disk save');
-            }
-
             // Check permission
             const permission = await (this.fileHandle as any).queryPermission({
                 mode: 'readwrite'
@@ -1099,11 +987,9 @@ export class OpenedFont {
                 const requestedPermission = await (
                     this.fileHandle as any
                 ).requestPermission({ mode: 'readwrite' });
-                if (requestedPermission !== 'granted') {
+                if (requestedPermission !== 'granted')
                     throw new Error('Write permission not granted');
-                }
             }
-
             // Write to file
             markManagedFileInternalWrite(pluginId, this.path);
             try {
@@ -1135,12 +1021,10 @@ export class OpenedFont {
         });
         this.folderSaveTracker.reset();
         this.sourceFileHash = hashBytes(fileContentsBytes(serializedFont));
-
         // Clear unsaved/sync flags after successful save
         this.needsRecompile = false;
         this.hasUnsavedChanges = false;
     }
-
     /**
      * Save a folder source, writing only the files whose content changed:
      * a glyph edit rewrites that glyph's file. Files a save makes obsolete
@@ -1161,11 +1045,9 @@ export class OpenedFont {
             if (
                 (await adapter.checkPermission()) !== 'granted' &&
                 (await adapter.requestPermission()) !== 'granted'
-            ) {
+            )
                 throw new Error('Write permission not granted');
-            }
         }
-
         const plan = this.folderSaveTracker.plan(
             format,
             this.hasUnsavedChanges
@@ -1261,13 +1143,10 @@ export class OpenedFont {
             const written = new Set(Object.keys(entries.files));
             stale = state.managedPaths().filter((path) => !written.has(path));
         }
-
         // A designspace may have gained or lost UFOs; their files belong to
         // the project from this save on.
-        if (document && entries.files[document] !== undefined) {
+        if (document && entries.files[document] !== undefined)
             state.setUfoDirs(await designspaceUfoDirs(entries.files[document]));
-        }
-
         const pluginId = this.sourcePlugin.getId();
         const changed = Object.entries(entries.files).filter(
             ([path, text]) => !state.isUnchanged(path, text)
@@ -1281,9 +1160,8 @@ export class OpenedFont {
                 await adapter.writeFile(path, text);
             }
         );
-        for (const relativePath of stale) {
+        for (const relativePath of stale)
             await adapter.deleteItem(joinSourcePath(root, relativePath), false);
-        }
         console.log(
             `Saved ${this.path}: ${changed.length} file(s) written, ${stale.length} removed`
         );
@@ -1292,18 +1170,13 @@ export class OpenedFont {
             glyphs: plan.full ? null : plan.glyphs,
             fontLevel: plan.full || plan.fontLevel
         });
-        for (const [relativePath, text] of changed) {
+        for (const [relativePath, text] of changed)
             state.record(relativePath, text);
-        }
-        for (const relativePath of stale) {
-            state.forget(relativePath);
-        }
-
+        for (const relativePath of stale) state.forget(relativePath);
         this.folderSaveTracker.reset();
         this.needsRecompile = false;
         this.hasUnsavedChanges = false;
     }
-
     /** The font as JSON for a folder save, with outlines only for `glyphs`. */
     private folderSourceJson(
         glyphs: ReadonlySet<string> | null,
@@ -1318,9 +1191,7 @@ export class OpenedFont {
             compileFacing: false,
             glyphBodies: glyphs ?? undefined
         });
-        if (!stripOwned) {
-            return parts;
-        }
+        if (!stripOwned) return parts;
         return JSON.stringify(stripOwned(jsonPartsToData(parts)));
     }
 }
@@ -1406,12 +1277,10 @@ function mergeFusedPreviewOverlay(
     }
 ): FusedPreviewOverlay {
     const layersByKey = new Map<string, FusedPreviewLayerUpdate>();
-    for (const u of base?.layerUpdates ?? []) {
+    for (const u of base?.layerUpdates ?? [])
         layersByKey.set(`${u.glyphName}\0${u.layerId}`, u);
-    }
-    for (const u of incoming.layerUpdates ?? []) {
+    for (const u of incoming.layerUpdates ?? [])
         layersByKey.set(`${u.glyphName}\0${u.layerId}`, u);
-    }
     const layerUpdates = Array.from(layersByKey.values());
     // PM-25: Preserve non-overlapping sharedPreviewTargets when layerUpdates
     // is non-empty, filtering out any target already covered by layerUpdates.
@@ -1419,7 +1288,6 @@ function mergeFusedPreviewOverlay(
         ...(base?.sharedPreviewTargets ?? []),
         ...(incoming.sharedPreviewTargets ?? [])
     ]).filter((t) => !layersByKey.has(`${t.glyphName}\0${t.layerId}`));
-
     const kerningByKey = new Map<string, FusedPreviewKerningUpdate>();
     for (const k of base?.kerningUpdates ?? []) {
         kerningByKey.set(
@@ -1447,7 +1315,6 @@ function mergeFusedPreviewOverlay(
         })),
         ...sharedPreviewTargets
     ]);
-
     return {
         layerUpdates,
         ...(sharedPreviewTargets.length > 0 ? { sharedPreviewTargets } : {}),
@@ -1486,9 +1353,7 @@ function expandComponentReferences(
     const queue = initialQueue ? [...initialQueue] : [...included];
     for (let index = 0; index < queue.length; index += 1) {
         const current = queue[index];
-        if (!current) {
-            continue;
-        }
+        if (!current) continue;
         const glyph = fontModel?.findGlyph?.(current);
         const drawings = Array.isArray(glyph?.drawings) ? glyph.drawings : [];
         for (const drawing of drawings) {
@@ -1508,11 +1373,8 @@ function expandComponentReferences(
                     allowReference(reference) &&
                     !included.has(reference)
                 ) {
-                    if (onAdd) {
-                        onAdd(reference);
-                    } else {
-                        included.add(reference);
-                    }
+                    if (onAdd) onAdd(reference);
+                    else included.add(reference);
                     queue.push(reference);
                 }
             }
@@ -1526,7 +1388,6 @@ class FontManager {
     fontNameElement: HTMLElement | null;
     fontRoleBadgeElement: HTMLElement | null;
     dirtyIndicator: HTMLElement | null;
-
     openedFonts: Map<string, OpenedFont>; // Record of fontId to OpenedFont
     currentFontId: string | null = null;
     editingFont: Uint8Array | null;
@@ -1591,38 +1452,30 @@ class FontManager {
         filterEpoch: 0,
         fontCacheEpoch: 0
     };
-
     /** Current explicit sparse-hydration state. */
     get sparseHydrationState(): SparseHydrationState {
         return this._sparseHydrationState;
     }
-
     get isExternalReloading(): boolean {
         return this._externalReloadInProgress;
     }
-
     private resetSparseHydrationState(): void {
         this._sparseHydrationState = { kind: 'idle' };
         this._sparseHydrationSetVersion += 1;
     }
-
     /** Invalidate cached sparse-hydration coverage after glyphs are unloaded. */
     invalidateSparseHydrationCoverage(): void {
         this.resetSparseHydrationState();
     }
-
     /** Current worker mirror health state. */
     get workerMirrorState(): WorkerMirrorState {
         return this._workerMirrorState;
     }
-
     /** Reset a broken worker mirror back to clean synced state (tests/session reset). */
     clearWorkerBrokenDocuments(): void {
-        if (this._workerMirrorState.kind === 'broken') {
+        if (this._workerMirrorState.kind === 'broken')
             this.resetWorkerMirrorState();
-        }
     }
-
     private resetWorkerMirrorState(): void {
         this._workerMirrorState = {
             kind: 'synced',
@@ -1631,18 +1484,15 @@ class FontManager {
             fontCacheEpoch: 0
         };
     }
-
     private quarantineWorkerMirror(reason: string): void {
-        if (this._workerMirrorState.kind !== 'broken') {
+        if (this._workerMirrorState.kind !== 'broken')
             this._workerMirrorState = { kind: 'quarantined', reason };
-        }
         fontCompilation?.setWorkerCacheDocumentReady(false);
     }
-
     private markWorkerDocumentBroken(documentId: string, error: Error): void {
-        if (this._workerMirrorState.kind === 'broken') {
+        if (this._workerMirrorState.kind === 'broken')
             this._workerMirrorState.errors.set(documentId, error);
-        } else {
+        else {
             this._workerMirrorState = {
                 kind: 'broken',
                 errors: new Map<string, Error>([[documentId, error]])
@@ -1668,12 +1518,10 @@ class FontManager {
     private _cloudBadgeDelayTimer: number | null = null;
     private _cloudBadgeDelayAssetId: string | null = null;
     private cloudStatusTippy: TippyInstance | null;
-
     /** Whether a cloud persist failure is currently latched. */
     get hasCloudPersistFailure(): boolean {
         return this._cloudPersistFailure !== null;
     }
-
     /**
      * Running counters for traffic across the JS \u2194 Rust/worker boundary.
      * See {@link BoundaryCrossingStats} and {@link getBoundaryCrossingStats}.
@@ -1689,7 +1537,6 @@ class FontManager {
         fullFontCrossings: 0,
         transmittedGlyphs: new Set<string>()
     };
-
     constructor() {
         this.fontDisplay = null;
         this.fontIconElement = null;
@@ -1726,7 +1573,6 @@ class FontManager {
         this._cloudBadgeDelayTimer = null;
         this._cloudBadgeDelayAssetId = null;
         this.cloudStatusTippy = null;
-
         window.addEventListener('cloudAssetRoleChanged', () => {
             this.updateFontDisplay();
         });
@@ -1740,7 +1586,6 @@ class FontManager {
         this.fontRoleBadgeElement =
             this.fontDisplay?.querySelector('.font-window-role-badge') || null;
         this.dirtyIndicator = document.getElementById('file-dirty-indicator');
-
         window.addEventListener('cloudAssetNoticeChanged', () => {
             this.updateFontDisplay();
         });
@@ -1795,24 +1640,17 @@ class FontManager {
                     'connected' &&
                 window.cloudPlugin?.getAssetWalHealth?.(assetId) !==
                     'unavailable'
-            ) {
+            )
                 this._cloudPersistFailure = null;
-            }
             if (this.dirtyIndicator || this.fontDisplay) {
                 this.updateFontDisplay();
                 void this.updateDirtyIndicator();
-            } else {
-                void this.updateDirtyIndicator();
-            }
+            } else void this.updateDirtyIndicator();
         });
     }
-
     private ensureCloudConnectionWarningBadge(): HTMLElement | null {
         const container = this.fontDisplay?.parentElement;
-        if (!container) {
-            return null;
-        }
-
+        if (!container) return null;
         let badge =
             (document.getElementById(
                 'cloud-status-chip'
@@ -1820,10 +1658,7 @@ class FontManager {
             (container.querySelector(
                 '.cloud-status-chip'
             ) as HTMLElement | null);
-        if (badge) {
-            return badge;
-        }
-
+        if (badge) return badge;
         badge = document.createElement('span');
         badge.id = 'cloud-status-chip';
         badge.className = 'cloud-status-chip';
@@ -1832,38 +1667,24 @@ class FontManager {
         badge.hidden = true;
         badge.innerHTML =
             '<span class="material-symbols-outlined">cloud_done</span>';
-
         const shareButton = document.getElementById('share-btn');
         const cloudAccessRoleBadge = document.getElementById(
             'cloud-access-role-badge'
         );
-
-        if (shareButton) {
-            container.insertBefore(badge, shareButton);
-        } else if (cloudAccessRoleBadge) {
+        if (shareButton) container.insertBefore(badge, shareButton);
+        else if (cloudAccessRoleBadge)
             container.insertBefore(badge, cloudAccessRoleBadge);
-        } else {
-            container.appendChild(badge);
-        }
-
+        else container.appendChild(badge);
         return badge;
     }
-
     private destroyCloudStatusTooltip(): void {
         this.cloudStatusTippy?.destroy();
         this.cloudStatusTippy = null;
     }
-
     private ensureCloudStatusTooltip(badge: HTMLElement): void {
-        if (
-            this.cloudStatusTippy &&
-            this.cloudStatusTippy.reference !== badge
-        ) {
+        if (this.cloudStatusTippy && this.cloudStatusTippy.reference !== badge)
             this.destroyCloudStatusTooltip();
-        }
-        if (this.cloudStatusTippy) {
-            return;
-        }
+        if (this.cloudStatusTippy) return;
         this.cloudStatusTippy = tippy(badge, {
             content: '',
             allowHTML: true,
@@ -1879,7 +1700,6 @@ class FontManager {
             }
         });
     }
-
     private buildCloudStatusTooltipContent(): string {
         const currentFont = this.currentFontId
             ? (this.openedFonts.get(this.currentFontId) ?? null)
@@ -1894,7 +1714,6 @@ class FontManager {
             : null;
         return html || warningState.title || '';
     }
-
     private syncCloudStatusTooltip(
         badge: HTMLElement,
         warningState: { visible: boolean; title: string }
@@ -1910,7 +1729,6 @@ class FontManager {
             );
         }
     }
-
     /**
      * Delay the connected pending-sync warning so brief durable-ack latency
      * does not flash the titlebar chip during normal cloud transmissions.
@@ -1930,12 +1748,10 @@ class FontManager {
             if (
                 this._cloudBadgeDelayTimer !== null &&
                 this._cloudBadgeDelayAssetId === assetId
-            ) {
+            )
                 this.clearPendingCloudBadgeDelayTimer();
-            }
             return false;
         }
-
         const delayMs = 1000;
         const now = Date.now();
         let visibleAt = this.pendingCloudBadgeVisibleAtByAssetId.get(assetId);
@@ -1943,21 +1759,17 @@ class FontManager {
             visibleAt = now + delayMs;
             this.pendingCloudBadgeVisibleAtByAssetId.set(assetId, visibleAt);
         }
-
         if (now >= visibleAt) {
             if (
                 this._cloudBadgeDelayTimer !== null &&
                 this._cloudBadgeDelayAssetId === assetId
-            ) {
+            )
                 this.clearPendingCloudBadgeDelayTimer();
-            }
             return true;
         }
-
         this.armPendingCloudBadgeDelayTimer(assetId, visibleAt - now);
         return false;
     }
-
     private armPendingCloudBadgeDelayTimer(
         assetId: string,
         delayMs: number
@@ -1965,10 +1777,8 @@ class FontManager {
         if (
             this._cloudBadgeDelayTimer !== null &&
             this._cloudBadgeDelayAssetId === assetId
-        ) {
+        )
             return;
-        }
-
         this.clearPendingCloudBadgeDelayTimer();
         const timer = window.setTimeout(
             () => {
@@ -1983,7 +1793,6 @@ class FontManager {
         this._cloudBadgeDelayTimer = timer;
         this._cloudBadgeDelayAssetId = assetId;
     }
-
     private clearPendingCloudBadgeDelayTimer(): void {
         if (this._cloudBadgeDelayTimer !== null) {
             window.clearTimeout(this._cloudBadgeDelayTimer);
@@ -1991,7 +1800,6 @@ class FontManager {
             this._cloudBadgeDelayAssetId = null;
         }
     }
-
     private getCloudConnectionWarningState(font: OpenedFont | null): {
         visible: boolean;
         title: string;
@@ -2004,16 +1812,9 @@ class FontManager {
             icon: 'cloud_done',
             tone: 'idle' as const
         };
-
-        if (!font?.isCloudBacked()) {
-            return hiddenState;
-        }
-
+        if (!font?.isCloudBacked()) return hiddenState;
         const assetId = this.normalizeCloudAssetId(font);
-        if (!assetId) {
-            return hiddenState;
-        }
-
+        if (!assetId) return hiddenState;
         const sizeWarningState =
             window.cloudPlugin?.getAssetSizeWarningState?.(assetId);
         if (sizeWarningState?.visible) {
@@ -2024,7 +1825,6 @@ class FontManager {
                 tone: sizeWarningState.tone
             };
         }
-
         const notice = window.cloudPlugin?.getAssetNotice?.(assetId);
         if (notice) {
             return {
@@ -2034,7 +1834,6 @@ class FontManager {
                 tone: notice.tone
             };
         }
-
         if (
             this._cloudPersistFailure !== null &&
             (this._cloudPersistFailure.assetId === null ||
@@ -2050,7 +1849,6 @@ class FontManager {
                 tone: 'error' as const
             };
         }
-
         const pendingSyncCount =
             window.cloudPlugin?.getAssetPendingSyncCount?.(assetId) ?? 0;
         const hasConnectionProblem =
@@ -2086,7 +1884,6 @@ class FontManager {
                       fallbackReason: `${pendingSyncCount} cloud edit${pendingSyncCount === 1 ? '' : 's'} waiting for durable sync`
                   }
                 : null;
-
         type CloudBadgePresentation = {
             icon: string;
             tone: 'idle' | 'warning' | 'error';
@@ -2140,7 +1937,6 @@ class FontManager {
                 (transferPresentation ?? connectedPendingPresentation)) ||
             (status ? statusPresentations[status] : undefined) ||
             fallbackPresentation;
-
         return {
             visible: true,
             title: `Cloud status: ${detail || presentation.fallbackReason}`,
@@ -2148,7 +1944,6 @@ class FontManager {
             tone: presentation.tone
         };
     }
-
     setEditingCompileContext(
         changeSource: string | null,
         editType: typeof this.lastEditType
@@ -2156,11 +1951,9 @@ class FontManager {
         this.lastChangeSource = changeSource;
         this.lastEditType = editType;
     }
-
     clearEditingCompileContext(): void {
         this.setEditingCompileContext(null, null);
     }
-
     recordEditingCompileRequestContext(
         compileRequestVersion: number,
         compileContext?: EditingCompileContext | null
@@ -2177,7 +1970,6 @@ class FontManager {
         });
         this.pruneEditingCompileRequestContexts(compileRequestVersion);
     }
-
     private getEditingCompileContextForRequest(
         revisionKey: string
     ): EditingCompileContext {
@@ -2186,11 +1978,9 @@ class FontManager {
             normalizeEditingCompileContext(null)
         );
     }
-
     private clearEditingCompileRequestContext(revisionKey: string): void {
         this.editingCompileContextsByRevision.delete(revisionKey);
     }
-
     private pruneEditingCompileRequestContexts(
         currentCompileRequestVersion: number
     ): void {
@@ -2199,43 +1989,31 @@ class FontManager {
             if (
                 Number.isFinite(revision) &&
                 revision < currentCompileRequestVersion - 20
-            ) {
+            )
                 this.editingCompileContextsByRevision.delete(revisionKey);
-            }
         }
     }
-
     private clearEditingCompileContextIfCurrentRequest(
         changeSource: string | null,
         editType: typeof this.lastEditType,
         revisionKey: string
     ): void {
         this.clearEditingCompileRequestContext(revisionKey);
-        if (!this.currentFont) {
+        if (!this.currentFont) return;
+        if (String(this.currentFont.compileRequestVersion) !== revisionKey)
             return;
-        }
-        if (String(this.currentFont.compileRequestVersion) !== revisionKey) {
-            return;
-        }
         if (
             this.lastChangeSource === changeSource &&
             this.lastEditType === editType
-        ) {
+        )
             this.clearEditingCompileContext();
-        }
     }
-
     private normalizeWorkerBatchUpdate(value: unknown): Uint8Array {
-        if (value instanceof Uint8Array) {
-            return value;
-        }
-        if (value instanceof ArrayBuffer) {
-            return new Uint8Array(value);
-        }
+        if (value instanceof Uint8Array) return value;
+        if (value instanceof ArrayBuffer) return new Uint8Array(value);
         // A batch without its packet is refused, never read as no edit.
         throw new TypeError('The worker batch returned no Yjs update.');
     }
-
     /**
      * The batch's per-document packets exactly as the worker returned them.
      * A malformed entry is refused: dropping it would lose that document's
@@ -2244,17 +2022,13 @@ class FontManager {
     private normalizeWorkerBatchUpdates(
         value: unknown
     ): RustBatchDocumentUpdate[] | undefined {
-        if (value === undefined || value === null) {
-            return undefined;
-        }
+        if (value === undefined || value === null) return undefined;
         if (!Array.isArray(value)) {
             throw new TypeError(
                 'The worker batch returned per-document packets that are not a list.'
             );
         }
-        if (value.length === 0) {
-            return undefined;
-        }
+        if (value.length === 0) return undefined;
         return value.map((entry) => {
             const record =
                 entry && typeof entry === 'object'
@@ -2275,11 +2049,9 @@ class FontManager {
             };
         });
     }
-
     private parseWorkerBatchMetadata(value: unknown): RustBatchMetadata {
-        if (typeof value !== 'string' || !value.length) {
+        if (typeof value !== 'string' || !value.length)
             throw new TypeError('The worker batch returned no metadata.');
-        }
         const rawMetadata = JSON.parse(value) as Record<string, unknown>;
         const changedGlyphs = Array.isArray(rawMetadata.changedGlyphs)
             ? rawMetadata.changedGlyphs.filter(
@@ -2301,12 +2073,8 @@ class FontManager {
                     : {};
             const glyphName = record.glyphName;
             const drawingId = record.layerId;
-            if (
-                typeof glyphName !== 'string' ||
-                typeof drawingId !== 'string'
-            ) {
+            if (typeof glyphName !== 'string' || typeof drawingId !== 'string')
                 throw new TypeError(missingMessage);
-            }
             return { glyphName, layerId: drawingId, record };
         };
         const drawingTargets = Array.isArray(rawMetadata.layerTargets)
@@ -2341,9 +2109,7 @@ class FontManager {
         const parseValueOperation = (
             raw: unknown
         ): { oldValue?: unknown; newValue: unknown } | null => {
-            if (!raw || typeof raw !== 'object') {
-                return null;
-            }
+            if (!raw || typeof raw !== 'object') return null;
             const record = raw as { oldValue?: unknown; newValue: unknown };
             return {
                 oldValue: record.oldValue ?? undefined,
@@ -2357,7 +2123,6 @@ class FontManager {
         const instancesOperation = parseValueOperation(
             rawMetadata.instancesOperation
         );
-
         return {
             changedGlyphs,
             layerTargets: drawingTargets,
@@ -2367,15 +2132,12 @@ class FontManager {
             instancesOperation
         };
     }
-
     private async requestRustBatchFromWorker(
         message: Record<string, unknown>
     ): Promise<RustBatchResult> {
         const initialized = await fontCompilation.initialize();
-        if (!initialized) {
+        if (!initialized)
             throw new Error('Font compilation worker is not initialized');
-        }
-
         await this.awaitWorkerCacheUpdate();
         await fontCompilation.awaitWorkerDocumentReadyForCompile();
         const response = (await fontCompilation.sendMessage(message)) as {
@@ -2383,14 +2145,12 @@ class FontManager {
             updates?: unknown;
             metadataJson?: unknown;
         };
-
         return {
             update: this.normalizeWorkerBatchUpdate(response.update),
             updates: this.normalizeWorkerBatchUpdates(response.updates),
             metadata: this.parseWorkerBatchMetadata(response.metadataJson)
         };
     }
-
     async buildWorkerReinterpolateDrawingBatch(
         glyphName: string,
         drawingId: string
@@ -2401,7 +2161,6 @@ class FontManager {
             layerId: drawingId
         });
     }
-
     async buildWorkerReinterpolateStationDrawingsBatch(
         stationId: string
     ): Promise<RustBatchResult> {
@@ -2410,7 +2169,6 @@ class FontManager {
             masterId: stationId
         });
     }
-
     async buildWorkerAddStationWithInterpolatedDrawingsBatch(
         station: Babelfont.Master,
         interpolationLocations?: AddStationInterpolationLocation[],
@@ -2423,7 +2181,6 @@ class FontManager {
             ...(axes ? { axes } : {})
         });
     }
-
     async buildWorkerAddAxisWithStationCopiesBatch(
         plan: AxisStationCopyPlan
     ): Promise<RustBatchResult> {
@@ -2432,7 +2189,6 @@ class FontManager {
             plan
         });
     }
-
     async buildWorkerRefineDrawingSnapshotsBatch(
         baseUpdate: Uint8Array,
         overrides: Array<{
@@ -2477,7 +2233,6 @@ class FontManager {
             baseUpdates
         });
     }
-
     async buildWorkerRemoveStationsBatch(
         stationIds: string[]
     ): Promise<RustBatchResult> {
@@ -2486,22 +2241,16 @@ class FontManager {
             masterIds: stationIds
         });
     }
-
     private ensureWindowRoleBadge(): HTMLElement | null {
-        if (!this.fontDisplay) {
-            return null;
-        }
-
+        if (!this.fontDisplay) return null;
         if (!this.fontRoleBadgeElement) {
             const badge = document.createElement('span');
             badge.className = 'font-window-role-badge';
             this.fontDisplay.appendChild(badge);
             this.fontRoleBadgeElement = badge;
         }
-
         return this.fontRoleBadgeElement;
     }
-
     private updateWindowTitle() {
         const worktreeName = window.WORKTREE_NAME || '';
         const baseTitle = worktreeName
@@ -2513,30 +2262,23 @@ class FontManager {
             this.shouldShowDirtyState(this.currentFont)
                 ? '● '
                 : '';
-
         if (this.currentFont?.name) {
             document.title = `${dirtyPrefix}${this.currentFont.name} ${roleSuffix} - ${baseTitle}`;
             return;
         }
-
         document.title = `${baseTitle} ${roleSuffix}`;
     }
-
     get currentFont(): OpenedFont | null {
         if (this.currentFontId && this.openedFonts.has(this.currentFontId)) {
             const font = this.openedFonts.get(this.currentFontId) || null;
             // Update global reference for Python/script access
-            if (font) {
-                window.currentFontModel = font.fontModel;
-            } else {
-                window.currentFontModel = null;
-            }
+            if (font) window.currentFontModel = font.fontModel;
+            else window.currentFontModel = null;
             return font;
         }
         window.currentFontModel = null;
         return null;
     }
-
     /**
      * Show the cloud asset notice for an undo or redo the engine refused
      * because a collaborator changed the same thing since. Other reasons
@@ -2546,17 +2288,13 @@ class FontManager {
     showHistoryReplayBlockedNotice(
         detail: { historyAction?: string; reason?: string } | null
     ): void {
-        if (detail?.reason !== 'collaborator-edit') {
-            return;
-        }
+        if (detail?.reason !== 'collaborator-edit') return;
         const font = this.currentFontId
             ? (this.openedFonts.get(this.currentFontId) ?? null)
             : null;
         const assetId = this.normalizeCloudAssetId(font);
         const plugin = window.cloudPlugin;
-        if (!assetId || !plugin?.setAssetNotice) {
-            return;
-        }
+        if (!assetId || !plugin?.setAssetNotice) return;
         const action = detail.historyAction === 'redo' ? 'Redo' : 'Undo';
         plugin.setAssetNotice(assetId, {
             kind: 'history-blocked',
@@ -2567,23 +2305,14 @@ class FontManager {
             plugin.clearAssetNotice?.(assetId, 'history-blocked');
         }, 8000);
     }
-
     private normalizeCloudAssetId(font: OpenedFont | null): string | null {
-        if (!font?.isCloudBacked()) {
-            return null;
-        }
-
+        if (!font?.isCloudBacked()) return null;
         return font.path.replace(/^cloud:\/\//, '').replace(/^\/+/, '') || null;
     }
-
     shouldShowDirtyState(font: OpenedFont | null): boolean {
-        if (!font) {
-            return false;
-        }
-
+        if (!font) return false;
         return this.hasUnsyncedChanges(font);
     }
-
     /**
      * Check whether a font has unsynced changes.
      *
@@ -2605,26 +2334,19 @@ class FontManager {
             (window.cloudPlugin?.getAssetPendingSyncCount?.(assetId) ?? 0) > 0
         );
     }
-
     hasAnyDirtyState(): boolean {
         for (const openedFont of this.openedFonts.values()) {
-            if (this.shouldShowDirtyState(openedFont)) {
-                return true;
-            }
+            if (this.shouldShowDirtyState(openedFont)) return true;
         }
-
         return false;
     }
-
     updateFontDisplay() {
         if (
             this.cloudStatusTippy &&
             !this.cloudStatusTippy.reference.isConnected
-        ) {
+        )
             this.destroyCloudStatusTooltip();
-        }
         if (!this.fontIconElement || !this.fontNameElement) return;
-
         const shareButton = document.getElementById('share-btn');
         const cloudAccessRoleBadge = document.getElementById(
             'cloud-access-role-badge'
@@ -2635,19 +2357,15 @@ class FontManager {
             window.cloudPlugin?.isVisibleInUI?.() !== false;
         const roleLabel = window.windowRole?.getRoleLabel() ?? 'Main';
         const roleBadge = this.ensureWindowRoleBadge();
-
         if (roleBadge) {
             roleBadge.textContent = roleLabel;
             roleBadge.setAttribute('title', `Window role: ${roleLabel}`);
         }
-
         if (this.openedFonts.size === 0 || !this.currentFontId) {
             // No fonts open
             this.fontIconElement.innerHTML = '';
             this.fontNameElement.textContent = 'No fonts open';
-            if (this.fontDisplay) {
-                this.fontDisplay.title = roleLabel;
-            }
+            if (this.fontDisplay) this.fontDisplay.title = roleLabel;
             if (shareButton) {
                 shareButton.classList.remove('visible');
                 shareButton.hidden = !isCloudPluginVisibleInUI;
@@ -2716,9 +2434,8 @@ class FontManager {
                             cloudConnectionWarningBadge.querySelector(
                                 '.material-symbols-outlined'
                             );
-                        if (iconElement) {
+                        if (iconElement)
                             iconElement.textContent = warningState.icon;
-                        }
                         this.syncCloudStatusTooltip(
                             cloudConnectionWarningBadge,
                             warningState
@@ -2787,19 +2504,13 @@ class FontManager {
                 }
             }
         }
-
         this.updateWindowTitle();
     }
-
     async updateDirtyIndicator() {
-        if (!this.dirtyIndicator) {
-            return;
-        }
-
+        if (!this.dirtyIndicator) return;
         const shouldShowIndicator =
             window.windowRole?.isMainWindow() &&
             this.shouldShowDirtyState(this.currentFont);
-
         if (this.currentFont?.isCloudBacked()) {
             const assetId = this.currentFont.path.replace(/^cloud:\/\//, '');
             const pendingCount =
@@ -2808,32 +2519,20 @@ class FontManager {
                 pendingCount > 0
                     ? `Syncing ${pendingCount} change${pendingCount !== 1 ? 's' : ''}…`
                     : 'Cloud font — changes sync continuously';
-        } else {
-            this.dirtyIndicator!.title = 'File has unsaved changes';
-        }
-
+        } else this.dirtyIndicator!.title = 'File has unsaved changes';
         // Update visual indicator
-        if (shouldShowIndicator) {
-            this.dirtyIndicator!.classList.add('visible');
-        } else {
-            this.dirtyIndicator!.classList.remove('visible');
-        }
-
+        if (shouldShowIndicator) this.dirtyIndicator!.classList.add('visible');
+        else this.dirtyIndicator!.classList.remove('visible');
         this.updateWindowTitle();
     }
-
     async onOpened() {
         await this.updateFontDisplay();
         // Update save button state
-        if (window.saveButton) {
-            window.saveButton.updateButtonState();
-        }
+        if (window.saveButton) window.saveButton.updateButtonState();
     }
-
     async onClosed() {
         await this.onOpened();
     }
-
     private resetStateForNewFont(): void {
         this.fontSessionEpoch += 1;
         this._externalReloadPendingPaths.clear();
@@ -2848,9 +2547,8 @@ class FontManager {
         if (
             this._editingCompileRunnerState.kind === 'running' &&
             this._editingCompileRunnerState.next
-        ) {
+        )
             this._editingCompileRunnerState.next.resolve(this.editingFont);
-        }
         this._editingCompileRunnerState = {
             kind: 'idle',
             lastSkippedNotReady: false
@@ -2871,26 +2569,19 @@ class FontManager {
         this.resetWorkerMirrorState();
         window.currentFontModel = null;
         (window.fontInterpolation as any)?.resetRequestTracking?.();
-
-        if (window.glyphCanvas) {
+        if (window.glyphCanvas)
             window.glyphCanvas.resetForOpenedFontReplacement();
-        }
     }
-
     private async readFromFileHandle(
         fileHandle: FileSystemFileHandle,
         extension: string
     ): Promise<string | Uint8Array> {
         const file = await fileHandle.getFile();
         const bytes = new Uint8Array(await file.arrayBuffer());
-
-        if (extension === 'babelfont') {
+        if (extension === 'babelfont')
             return new TextDecoder('utf-8').decode(bytes);
-        }
-
         return bytes;
     }
-
     /**
      * Read and convert the font's source again. `snapshot` receives what was
      * read, for telling later external changes from Counterpunch's own.
@@ -2908,18 +2599,15 @@ class FontManager {
             font.sourcePlugin.getId() === 'disk' &&
             !font.directoryHandle &&
             !!font.fileHandle;
-
         let contents: string | Uint8Array | undefined;
         let packageEntries: Record<string, Uint8Array> | undefined;
         let projectEntries: Record<string, Uint8Array> | undefined;
-
         if (isDetachedDiskSource) {
             if (isGlyphsPackage || isUfoDirectory || isDesignspace) {
                 throw new Error(
                     'This source format requires folder context. Attach the containing folder in Disk context and reopen the source from there.'
                 );
             }
-
             contents = await this.readFromFileHandle(
                 font.fileHandle!,
                 extension
@@ -2943,17 +2631,13 @@ class FontManager {
                     'Invalid .glyphspackage: missing fontinfo.plist or order.plist'
                 );
             }
-            if (isGlyphsPackage) {
-                packageEntries = entries;
-            } else {
-                projectEntries = entries;
-            }
+            if (isGlyphsPackage) packageEntries = entries;
+            else projectEntries = entries;
             snapshot.folderSource = state;
         } else {
             contents = await font.sourcePlugin.getAdapter().readFile(font.path);
-            if (extension === 'babelfont' && contents instanceof Uint8Array) {
+            if (extension === 'babelfont' && contents instanceof Uint8Array)
                 contents = new TextDecoder('utf-8').decode(contents);
-            }
         }
         if (contents !== undefined) {
             snapshot.sourceFileHash = hashBytes(
@@ -2962,11 +2646,7 @@ class FontManager {
                     : contents
             );
         }
-
-        if (extension === 'babelfont') {
-            return contents as string;
-        }
-
+        if (extension === 'babelfont') return contents as string;
         return await requestOpenFontConversion({
             filename: font.path.split('/').pop() || font.path,
             contents,
@@ -2975,13 +2655,9 @@ class FontManager {
             preserveWorkerCache: true
         });
     }
-
     private captureGlyphCanvasState(): CapturedGlyphCanvasState | null {
         const glyphCanvas = window.glyphCanvas as any;
-        if (!glyphCanvas || !glyphCanvas.textRunEditor) {
-            return null;
-        }
-
+        if (!glyphCanvas || !glyphCanvas.textRunEditor) return null;
         return {
             wasEditMode: !!glyphCanvas.outlineEditor?.active,
             selectedGlyphIndex:
@@ -3007,55 +2683,43 @@ class FontManager {
                 : null
         };
     }
-
     private async restoreGlyphCanvasState(
         state: CapturedGlyphCanvasState
     ): Promise<void> {
         const glyphCanvas = window.glyphCanvas as any;
-        if (!glyphCanvas || !glyphCanvas.textRunEditor) {
-            return;
-        }
-
+        if (!glyphCanvas || !glyphCanvas.textRunEditor) return;
         if (state.variationSettings && glyphCanvas.axesManager) {
             glyphCanvas.axesManager.variationSettings = {
                 ...state.variationSettings
             };
         }
-
         // Font compile/reload captures are often older than live typing
         // (constructor default "Hamburgevons" vs setTextBuffer). Never
         // replace the live buffer from that snapshot.
         glyphCanvas.textRunEditor.shapeText();
-
         const maxCursorPosition = glyphCanvas.textRunEditor.textBuffer.length;
         glyphCanvas.textRunEditor.cursorPosition = Math.max(
             0,
             Math.min(state.cursorPosition, maxCursorPosition)
         );
         glyphCanvas.textRunEditor.updateCursorVisualPosition();
-
         if (state.wasEditMode && state.selectedGlyphIndex >= 0) {
             await glyphCanvas.textRunEditor.selectGlyphByIndex(
                 state.selectedGlyphIndex
             );
-
             if (state.selectedDrawingId) {
                 glyphCanvas.outlineEditor.selectedDrawingId =
                     state.selectedDrawingId;
             }
-        } else if (glyphCanvas.outlineEditor?.active) {
+        } else if (glyphCanvas.outlineEditor?.active)
             glyphCanvas.exitGlyphEditMode();
-        }
-
         if (state.viewport && glyphCanvas.viewportManager) {
             glyphCanvas.viewportManager.scale = state.viewport.scale;
             glyphCanvas.viewportManager.panX = state.viewport.panX;
             glyphCanvas.viewportManager.panY = state.viewport.panY;
         }
-
         glyphCanvas.render();
     }
-
     /**
      * React to files of the current font's source changing on disk. Files
      * that still hold what Counterpunch read or wrote (its own saves) are
@@ -3065,9 +2729,7 @@ class FontManager {
      */
     handleExternalSourceChanges(changedPaths: string[]): Promise<void> {
         const pendingPaths = this._externalReloadPendingPaths;
-        for (const path of changedPaths) {
-            pendingPaths.add(path);
-        }
+        for (const path of changedPaths) pendingPaths.add(path);
         const nextQueue = this._externalReloadQueueTail
             .then(() => this.processExternalSourceChanges(pendingPaths))
             .catch((error) => {
@@ -3079,16 +2741,13 @@ class FontManager {
         this._externalReloadQueueTail = nextQueue;
         return nextQueue;
     }
-
     private async processExternalSourceChanges(
         pendingPaths: Set<string>
     ): Promise<void> {
         const changedPaths = [...pendingPaths];
         pendingPaths.clear();
         const font = this.currentFont;
-        if (!font || changedPaths.length === 0) {
-            return;
-        }
+        if (!font || changedPaths.length === 0) return;
         const isSupersededSession = this.createSessionFence();
         const format = folderSourceFormatForPath(font.path);
         if (format && font.folderSource) {
@@ -3108,26 +2767,19 @@ class FontManager {
                           await (await font.fileHandle.getFile()).arrayBuffer()
                       )
                     : await readSourceFileOrNull(font.sourcePlugin, font.path);
-            if (isSupersededSession()) {
-                return;
-            }
-            if (bytes && hashBytes(bytes) === font.sourceFileHash) {
-                return;
-            }
+            if (isSupersededSession()) return;
+            if (bytes && hashBytes(bytes) === font.sourceFileHash) return;
         }
         await this.reloadWholeSourceUnlessKeepingLocal(
             font,
             isSupersededSession
         );
     }
-
     private async reloadWholeSourceUnlessKeepingLocal(
         font: OpenedFont,
         isSupersededSession: () => boolean = this.createSessionFence()
     ): Promise<void> {
-        if (isSupersededSession()) {
-            return;
-        }
+        if (isSupersededSession()) return;
         if (font.hasUnsavedChanges) {
             const shouldReload = await showProceedDialog(
                 'Font changed on disk',
@@ -3138,13 +2790,10 @@ class FontManager {
                     danger: true
                 }
             );
-            if (isSupersededSession() || !shouldReload) {
-                return;
-            }
+            if (isSupersededSession() || !shouldReload) return;
         }
         await this.reloadCurrentFontFromSource({ preserveUiState: true });
     }
-
     private async applyFolderSourceChanges(
         font: OpenedFont,
         format: FolderSourceFormat,
@@ -3169,20 +2818,14 @@ class FontManager {
                 font.sourcePlugin,
                 joinSourcePath(sourceRoot, relativePath)
             );
-            if (isSupersededSession()) {
-                return;
-            }
+            if (isSupersededSession()) return;
             const unchanged =
                 bytes === null
                     ? !state.has(relativePath)
                     : state.isUnchanged(relativePath, bytes);
-            if (!unchanged) {
-                changed.push({ path: relativePath, bytes });
-            }
+            if (!unchanged) changed.push({ path: relativePath, bytes });
         }
-        if (changed.length === 0) {
-            return;
-        }
+        if (changed.length === 0) return;
         const onlyGlyphFiles = changed.every(
             ({ path, bytes }) =>
                 bytes !== null &&
@@ -3197,18 +2840,14 @@ class FontManager {
                 changed as Array<{ path: string; bytes: Uint8Array }>,
                 isSupersededSession
             ))
-        ) {
+        )
             return;
-        }
-        if (isSupersededSession()) {
-            return;
-        }
+        if (isSupersededSession()) return;
         await this.reloadWholeSourceUnlessKeepingLocal(
             font,
             isSupersededSession
         );
     }
-
     /**
      * Update the glyphs whose files changed, from those files alone. Returns
      * false when the change needs a whole reload: a glyph is new, or (in a
@@ -3223,23 +2862,18 @@ class FontManager {
         const state = font.folderSource!;
         const sourceRoot = folderSourceRoot(font.path, format);
         const bridge = window.patchSyncEngine;
-        if (!bridge) {
-            return false;
-        }
+        if (!bridge) return false;
         const decoder = new TextDecoder();
         const liveData = font.babelfontData as Babelfont.Font;
         const liveGlyph = (name: string) => this.getGlyph(name);
         const stations = liveData.masters || [];
         let glyphs: Babelfont.Glyph[];
-
         if (format === 'ufo' || format === 'designspace') {
             const layoutJson = JSON.stringify(state.layoutEntries());
             const document = state.documentText();
             const stationId =
                 stations.length === 1 ? stations[0].id : undefined;
-            if (format === 'designspace' ? !document : !stationId) {
-                return false;
-            }
+            if (format === 'designspace' ? !document : !stationId) return false;
             const changedPaths = JSON.stringify(
                 changed.map(({ path }) => path)
             );
@@ -3254,12 +2888,8 @@ class FontManager {
                           changedPaths
                       ])
             ) as { glyphs: Record<string, string[]>; unknown: string[] };
-            if (isSupersededSession()) {
-                return true;
-            }
-            if (located.unknown.length > 0) {
-                return false;
-            }
+            if (isSupersededSession()) return true;
+            if (located.unknown.length > 0) return false;
             const changedText = new Map(
                 changed.map(({ path, bytes }) => [path, decoder.decode(bytes)])
             );
@@ -3271,12 +2901,8 @@ class FontManager {
                         font.sourcePlugin,
                         joinSourcePath(sourceRoot, path)
                     ).then((bytes) => (bytes ? decoder.decode(bytes) : null)));
-                if (isSupersededSession()) {
-                    return true;
-                }
-                if (text === null || text === undefined) {
-                    return false;
-                }
+                if (isSupersededSession()) return true;
+                if (text === null || text === undefined) return false;
                 glifs[path] = text;
             }
             const names = JSON.stringify(Object.keys(located.glyphs));
@@ -3295,15 +2921,11 @@ class FontManager {
                           stationId!
                       ])
             ) as Babelfont.Glyph[];
-            if (isSupersededSession()) {
-                return true;
-            }
+            if (isSupersededSession()) return true;
             glyphs = [];
             for (const diskGlyph of fromDisk) {
                 const live = liveGlyph(diskGlyph.name);
-                if (!live) {
-                    return false;
-                }
+                if (!live) return false;
                 // A .glif holds a glyph's drawings and codepoints; the rest is
                 // in lib.plist, which did not change.
                 glyphs.push({
@@ -3314,9 +2936,7 @@ class FontManager {
             }
         } else {
             const fontinfo = state.fontinfoText();
-            if (!fontinfo) {
-                return false;
-            }
+            if (!fontinfo) return false;
             const loaded = JSON.parse(
                 await callSourceWasmOp('load_glyphspackage_glyphs', [
                     fontinfo,
@@ -3333,9 +2953,7 @@ class FontManager {
                 glyphs: Babelfont.Glyph[];
                 kernGroups: Record<string, [string | null, string | null]>;
             };
-            if (isSupersededSession()) {
-                return true;
-            }
+            if (isSupersededSession()) return true;
             const groupOf = (
                 groups: Record<string, string[]> | undefined,
                 name: string
@@ -3349,13 +2967,11 @@ class FontManager {
                     !liveGlyph(glyph.name) ||
                     groupOf(liveData.first_kern_groups, glyph.name) !== first ||
                     groupOf(liveData.second_kern_groups, glyph.name) !== second
-                ) {
+                )
                     return false;
-                }
             }
             glyphs = loaded.glyphs;
         }
-
         const locallyEdited = glyphs
             .map((glyph) => glyph.name)
             .filter((name) => font.folderSaveTracker.isGlyphDirty(name));
@@ -3369,23 +2985,16 @@ class FontManager {
                     danger: true
                 }
             );
-            if (isSupersededSession()) {
-                return true;
-            }
+            if (isSupersededSession()) return true;
             if (!takeDisk) {
                 // Keeping the local glyphs: the next save writes them over these.
-                for (const { path, bytes } of changed) {
+                for (const { path, bytes } of changed)
                     state.record(path, bytes);
-                }
                 return true;
             }
         }
-
         await this.ensureLocalGlyphsHydrated(glyphs.map((g) => g.name));
-        if (isSupersededSession()) {
-            return true;
-        }
-
+        if (isSupersededSession()) return true;
         const wasClean = !font.hasUnsavedChanges;
         const result = bridge.applyExternalGlyphReload(
             canonicalizeImportedGlyphs(glyphs, stations) as unknown as Array<
@@ -3405,18 +3014,13 @@ class FontManager {
             }, 250);
             return true;
         }
-        for (const { path, bytes } of changed) {
-            state.record(path, bytes);
-        }
-        for (const glyph of glyphs) {
+        for (const { path, bytes } of changed) state.record(path, bytes);
+        for (const glyph of glyphs)
             font.folderSaveTracker.markGlyphClean(glyph.name);
-        }
         if (wasClean) {
             font.hasUnsavedChanges = false;
             await this.updateDirtyIndicator();
-            if (isSupersededSession()) {
-                return true;
-            }
+            if (isSupersededSession()) return true;
             window.saveButton?.updateButtonState();
         }
         console.log(
@@ -3424,52 +3028,36 @@ class FontManager {
         );
         return true;
     }
-
     async reloadCurrentFontFromSource(
         options: ReloadCurrentFontOptions = {}
     ): Promise<boolean> {
-        if (!this.currentFont || !this.currentFontId) {
-            return false;
-        }
-
-        if (this.isExternalReloading) {
-            return false;
-        }
-
+        if (!this.currentFont || !this.currentFontId) return false;
+        if (this.isExternalReloading) return false;
         let isSupersededSession = this.createSessionFence();
         const preserveUiState = options.preserveUiState !== false;
         const capturedUiState = preserveUiState
             ? this.captureGlyphCanvasState()
             : null;
-
         const previousFontId = this.currentFontId;
         const previousOpenedFont = this.currentFont;
         const previousEditingFont = this.editingFont;
         const previousGlyphOrderCache = this.glyphOrderCache;
         const bridge = window.patchSyncEngine;
-
         this._externalReloadInProgress = true;
         beginLoadingCursor();
-
         try {
             if (this.isLocalSparseFont()) {
                 await this.hydrateAllLocalGlyphs();
-                if (isSupersededSession()) {
-                    return false;
-                }
+                if (isSupersededSession()) return false;
             }
             const bridgeStateVector = bridge?.encodeBridgeStateVector();
-
             const snapshot: SourceSnapshot = {};
             const babelfontJson = await this.loadBabelfontJsonFromSource(
                 previousOpenedFont,
                 snapshot
             );
-            if (isSupersededSession()) {
-                return false;
-            }
+            if (isSupersededSession()) return false;
             const canonicalImport = canonicalizeImportedFontJson(babelfontJson);
-
             this.recordFullFontCrossing();
             let reloadedFont = previousOpenedFont;
             if (bridge && bridgeStateVector) {
@@ -3477,15 +3065,10 @@ class FontManager {
                     canonicalImport.fontData,
                     bridgeStateVector
                 );
-                if (reloadResult.status === 'stale') {
-                    return false;
-                }
-
+                if (reloadResult.status === 'stale') return false;
                 if (reloadResult.status === 'committed') {
                     await this.awaitWorkerCacheUpdate();
-                    if (isSupersededSession()) {
-                        return false;
-                    }
+                    if (isSupersededSession()) return false;
                 }
             } else {
                 const storeResult = await fontCompilation.sendMessage({
@@ -3496,15 +3079,12 @@ class FontManager {
                         })
                     )
                 });
-                if (isSupersededSession()) {
-                    return false;
-                }
+                if (isSupersededSession()) return false;
                 if (storeResult?.error) {
                     throw new Error(
                         `Failed to cache externally reloaded font: ${storeResult.error}`
                     );
                 }
-
                 reloadedFont = new OpenedFont(
                     babelfontJson,
                     previousOpenedFont.path,
@@ -3520,7 +3100,6 @@ class FontManager {
             applySourceSnapshot(reloadedFont, snapshot);
             reloadedFont.folderSaveTracker.reset();
             reloadedFont.hasUnsavedChanges = false;
-
             this.editingFont = null;
             this.glyphOrderCache = null;
             this.editingSubsetSnapshotGlyphs = [];
@@ -3529,14 +3108,12 @@ class FontManager {
             this.localSparseHydrator?.dispose();
             this.localSparseHydrator = null;
             this.setEditingCompileContext('external-reload', null);
-
             const subsetGlyphs =
                 window.glyphCanvas?.textRunEditor?.glyphNameBuffer;
             const textBuffer =
                 window.glyphCanvas?.textRunEditor?.textBuffer ||
                 this.currentText ||
                 '';
-
             await this.compileEditingFont(
                 textBuffer,
                 this.selectedFeatures,
@@ -3544,35 +3121,21 @@ class FontManager {
                     ? subsetGlyphs
                     : undefined
             );
-            if (isSupersededSession()) {
-                return false;
-            }
-
+            if (isSupersededSession()) return false;
             if (capturedUiState) {
                 await this.restoreGlyphCanvasState(capturedUiState);
-                if (isSupersededSession()) {
-                    return false;
-                }
+                if (isSupersededSession()) return false;
             }
-
             await this.updateFontDisplay();
-            if (isSupersededSession()) {
-                return false;
-            }
+            if (isSupersededSession()) return false;
             await this.updateDirtyIndicator();
-            if (isSupersededSession()) {
-                return false;
-            }
-            if (window.saveButton) {
-                window.saveButton.updateButtonState();
-            }
-
+            if (isSupersededSession()) return false;
+            if (window.saveButton) window.saveButton.updateButtonState();
             window.dispatchEvent(
                 new CustomEvent('fontReady', {
                     detail: { path: reloadedFont.path, reloaded: true }
                 })
             );
-
             return true;
         } catch (error) {
             if (!isSupersededSession()) {
@@ -3587,7 +3150,6 @@ class FontManager {
             endLoadingCursor();
         }
     }
-
     private installOpenedFont(
         newFont: OpenedFont,
         path: string,
@@ -3599,14 +3161,9 @@ class FontManager {
         this.currentFontId = newid;
         window.currentFontModel = newFont.fontModel;
         beforeTitleUpdate?.();
-
         // Reset initialFontLoaded flag in glyphCanvas when new font is loaded
-        if (window.glyphCanvas) {
-            window.glyphCanvas.initialFontLoaded = false;
-        }
-
+        if (window.glyphCanvas) window.glyphCanvas.initialFontLoaded = false;
         this.updateWindowTitle();
-
         // Notify the patch sync engine bootstrap pipeline that the font model is ready
         const readyDetail: FontModelReadyDetail = {
             path,
@@ -3619,7 +3176,6 @@ class FontManager {
         // The bridge could not load the font: the open stops here.
         this.abandonOpenWithoutBridge(readyDetail);
     }
-
     /**
      * Initialize the font manager when a font is loaded.
      *
@@ -3637,7 +3193,6 @@ class FontManager {
         directoryHandle?: FileSystemDirectoryHandle
     ) {
         this.resetStateForNewFont();
-
         const canonicalizeSpanId = timelineSpanStart(
             'font.loadFont.canonicalize'
         );
@@ -3651,7 +3206,6 @@ class FontManager {
         timelineSpanEnd(canonicalizeSpanId);
         this.installOpenedFont(newFont, path);
     }
-
     /**
      * Install a resident snapshot without parsing source JSON again.
      * babelfontJson stays empty until a later compile or save rebuilds it.
@@ -3678,7 +3232,6 @@ class FontManager {
             this.pendingBabelfontJsonSyncAfterDrag = true;
         });
     }
-
     /**
      * Install a locally opened font from `openFontSparse`'s compact core +
      * catalog + initial working-set glyphs without serializing or parsing a
@@ -3693,7 +3246,6 @@ class FontManager {
         directoryHandle?: FileSystemDirectoryHandle
     ): Promise<void> {
         this.resetStateForNewFont();
-
         const canonicalizeSpanId = timelineSpanStart(
             'font.loadFont.canonicalize'
         );
@@ -3718,7 +3270,6 @@ class FontManager {
             directoryHandle
         );
         timelineSpanEnd(canonicalizeSpanId);
-
         const workingGlyphIds = preparedGlyphs
             .map((g) => (typeof g.id === 'string' ? g.id : ''))
             .filter(Boolean);
@@ -3741,7 +3292,6 @@ class FontManager {
             }
         );
     }
-
     /**
      * A font whose bridge could not be built is not left open: nothing
      * would record or compile its edits. The previous font's bridge is
@@ -3749,14 +3299,11 @@ class FontManager {
      * why.
      */
     private abandonOpenWithoutBridge(readyDetail: FontModelReadyDetail): void {
-        if (!readyDetail.bridgeError) {
-            return;
-        }
+        if (!readyDetail.bridgeError) return;
         this.resetStateForNewFont();
         this.updateWindowTitle();
         throw readyDetail.bridgeError;
     }
-
     /**
      * Generate a minimal empty babelfont JSON string.
      * One station with design/export vertical metrics, hollow rectangular
@@ -3872,9 +3419,7 @@ class FontManager {
         };
         return JSON.stringify(fontData);
     }
-
     private _newFontInProgress = false;
-
     /**
      * Handle the "New" file action.
      *
@@ -3899,7 +3444,6 @@ class FontManager {
             console.log('[FontManager] handleNewFont', {
                 hasCurrentFont: !!currentFont
             });
-
             // Prompt if there are unsynced changes (works for cloud and non-cloud)
             if (currentFont && this.hasUnsyncedChanges(currentFont)) {
                 console.log('[FontManager] handleNewFont: showing dialog');
@@ -3911,17 +3455,11 @@ class FontManager {
                 );
                 if (choice === 'cancel') return;
                 if (choice === 'save') {
-                    if (
-                        !currentFont.fileHandle &&
-                        !currentFont.isCloudBacked()
-                    ) {
+                    if (!currentFont.fileHandle && !currentFont.isCloudBacked())
                         await window.saveFontAs?.();
-                    } else {
-                        await window.saveButton?.handleSave?.();
-                    }
+                    else await window.saveButton?.handleSave?.();
                 }
             }
-
             console.log('[FontManager] handleNewFont: clearing caches');
             fontCompilation.setCompileFeatureOverlay('');
             fullFontCompilation.setCompileFeatureOverlay('');
@@ -3937,13 +3475,11 @@ class FontManager {
                     );
                 }
             }
-
             // Reset all JS-side caches. Linked windows show this document
             // and the new font has none, so they close.
             if (window.windowSync) {
-                if (window.windowRole?.isMainWindow()) {
+                if (window.windowRole?.isMainWindow())
                     window.windowSync.announceMainWindowClosing();
-                }
                 window.windowSync.destroy();
                 window.windowSync = undefined;
             }
@@ -3958,7 +3494,6 @@ class FontManager {
             } catch {
                 // localStorage may not be available
             }
-
             // Clear stale URL params
             if (window.history?.replaceState) {
                 const url = new URL(window.location.href);
@@ -3972,24 +3507,19 @@ class FontManager {
                 url.searchParams.delete('isAnimating');
                 window.history.replaceState(null, '', formatUrl(url));
             }
-
             // Reset the state manager's cached location so the startup
             // state restore doesn't re-apply the previous font's axis
             // values to the new empty font (which has no axes).
-            if (window.stateManager) {
+            if (window.stateManager)
                 window.stateManager.editor_variation_location = {};
-            }
-
             // Use disk plugin (no file handle → Save redirects to Save As)
             const plugin =
                 window.pluginRegistry?.get('disk') ??
                 window.pluginRegistry?.get('memory');
-
             // Dispatch fontLoaded — the existing open-font pipeline handles
             // compilation singletons, loadFont, fontModelReady, bridge init,
             // worker Yjs seed, compile editing font, etc.
             const emptyFontJson = this.generateEmptyFontJson();
-
             window.dispatchEvent(
                 new CustomEvent('fontLoaded', {
                     detail: {
@@ -4003,7 +3533,6 @@ class FontManager {
             this._newFontInProgress = false;
         }
     }
-
     /**
      * Get glyph names for the given text using the editing font
      *
@@ -4011,17 +3540,12 @@ class FontManager {
      * @returns {Promise<Array<string>>} - Array of glyph names
      */
     async getGlyphNamesForText(text: string): Promise<string[]> {
-        if (!this.editingFont) {
-            throw new Error('Editing font not compiled yet');
-        }
-
+        if (!this.editingFont) throw new Error('Editing font not compiled yet');
         return await window.shapeTextWithFont(this.editingFont, text);
     }
-
     private createSubsetKey(glyphNames: string[]): string {
         return [...new Set(glyphNames)].sort().join('\u0000');
     }
-
     private normalizeSubsetGlyphs(glyphNames: string[]): string[] {
         const normalized: string[] = [];
         const seen = new Set<string>();
@@ -4030,22 +3554,17 @@ class FontManager {
                 typeof glyphName !== 'string' ||
                 !glyphName.length ||
                 seen.has(glyphName)
-            ) {
+            )
                 continue;
-            }
             normalized.push(glyphName);
             seen.add(glyphName);
         }
         return normalized;
     }
-
     updateEditingSubsetSnapshot(subsetGlyphs: string[]): boolean {
         const normalized = this.normalizeSubsetGlyphs(subsetGlyphs || []);
         const subsetKey = this.createSubsetKey(normalized);
-        if (subsetKey === this.editingSubsetSnapshotKey) {
-            return false;
-        }
-
+        if (subsetKey === this.editingSubsetSnapshotKey) return false;
         this.editingSubsetSnapshotGlyphs = normalized;
         this.editingSubsetSnapshotKey = subsetKey;
         if (typeof window !== 'undefined' && window.dispatchEvent) {
@@ -4057,34 +3576,22 @@ class FontManager {
         }
         return true;
     }
-
     getEditingSubsetSnapshot(): string[] {
         return [...this.editingSubsetSnapshotGlyphs];
     }
-
     resolveEditingTextForCompile(explicitText: string = ''): string {
-        if (explicitText) {
-            return explicitText;
-        }
-
+        if (explicitText) return explicitText;
         // The one-shot startup compile runs before URL/state restore applies
         // `?text=` to the live buffer. Prefer that URL/state text over the
         // constructor default ("Hamburgevons") so glyphs like adieresis are
         // in the first editing subset.
         if (!isStartupStateReady()) {
             const urlText = readUrlState().text;
-            if (urlText) {
-                return urlText;
-            }
-            if (readUrlState().sparse === true) {
-                return '';
-            }
+            if (urlText) return urlText;
+            if (readUrlState().sparse === true) return '';
             const stateText = window.stateManager?.editor_text_buffer;
-            if (stateText) {
-                return stateText;
-            }
+            if (stateText) return stateText;
         }
-
         return (
             window.glyphCanvas?.textRunEditor?.textBuffer ||
             this.currentText ||
@@ -4092,14 +3599,10 @@ class FontManager {
             'Hamburgevons'
         );
     }
-
     resolveEditingFeaturesForCompile(
         explicitFeatures: string[] = []
     ): string[] {
-        if (explicitFeatures.length > 0) {
-            return explicitFeatures;
-        }
-
+        if (explicitFeatures.length > 0) return explicitFeatures;
         // Startup compile runs before URL restore applies `?features=` to
         // FeaturesManager. Use the URL/state tags so layout closure and the
         // first shaping pass include those discretionary features.
@@ -4107,23 +3610,17 @@ class FontManager {
             const urlFeatures = readUrlState().features;
             if (urlFeatures) {
                 const decoded = decodeFeatures(urlFeatures);
-                if (decoded && decoded.length > 0) {
-                    return decoded;
-                }
+                if (decoded && decoded.length > 0) return decoded;
             }
             const stateFeatures = Object.entries(
                 window.stateManager?.editor_opentype_features_in_subset || {}
             )
                 .filter(([, enabled]) => enabled)
                 .map(([tag]) => tag);
-            if (stateFeatures.length > 0) {
-                return stateFeatures;
-            }
+            if (stateFeatures.length > 0) return stateFeatures;
         }
-
         return explicitFeatures;
     }
-
     getLiveVisibleGlyphNames(options?: {
         includeSnapshot?: boolean;
     }): string[] {
@@ -4134,57 +3631,43 @@ class FontManager {
             options?.includeSnapshot === false
                 ? []
                 : this.getEditingSubsetSnapshot();
-
         return this.normalizeSubsetGlyphs([
             ...snapshot,
             ...glyphNameBuffer,
             ...(activeGlyphName ? [activeGlyphName] : [])
         ]);
     }
-
     getActiveEditorGlyphName(): string | null {
         const outlineEditor = window.glyphCanvas?.outlineEditor;
-        if (!outlineEditor?.active) {
-            return null;
-        }
+        if (!outlineEditor?.active) return null;
         const name =
             outlineEditor.currentGlyphName ||
             window.glyphCanvas?.getCurrentGlyphName?.() ||
             null;
-        if (!name || name === 'undefined') {
-            return null;
-        }
+        if (!name || name === 'undefined') return null;
         return name;
     }
-
     notifyActiveEditorGlyphRoom(): void {
-        if (typeof window === 'undefined' || !window.dispatchEvent) {
-            return;
-        }
+        if (typeof window === 'undefined' || !window.dispatchEvent) return;
         window.dispatchEvent(
             new CustomEvent('activeEditorGlyphChanged', {
                 detail: { glyphName: this.getActiveEditorGlyphName() }
             })
         );
     }
-
     getHydratedGlyphNames(): string[] {
         const glyphs = this.currentFont?.fontModel?.glyphs;
-        if (!Array.isArray(glyphs)) {
-            return [];
-        }
+        if (!Array.isArray(glyphs)) return [];
         return this.normalizeSubsetGlyphs(
             glyphs
                 .map((glyph) => glyph?.name)
                 .filter((name): name is string => !!name)
         );
     }
-
     isHydrationSparse(): boolean {
         const { resident, total } = this.getGlyphResidency();
         return total > resident;
     }
-
     /**
      * Glyphs whose bodies are loaded versus every glyph the font defines.
      * Locally opened fonts load every glyph; sparse cloud sessions only hold
@@ -4203,9 +3686,7 @@ class FontManager {
                 : null;
         const catalogCount = catalogObject
             ? Object.values(catalogObject).filter((entry) => {
-                  if (!entry || typeof entry !== 'object') {
-                      return false;
-                  }
+                  if (!entry || typeof entry !== 'object') return false;
                   return (entry as { deleted?: unknown }).deleted !== true;
               }).length
             : 0;
@@ -4226,11 +3707,9 @@ class FontManager {
             total: Math.max(universe, hydratedCount)
         };
     }
-
     private _sparseHydrationSetVersion = 0;
     private _derivedSubsetCache: SubsetCacheEntry | null = null;
     private _constrainedSubsetCache: SubsetCacheEntry | null = null;
-
     private readSubsetCache(
         cache: SubsetCacheEntry | null,
         fontModel: object | undefined,
@@ -4253,12 +3732,10 @@ class FontManager {
             cache.isHydrationSparse !== isSparse ||
             cache.hydratedCount !== hydratedCount ||
             cache.key !== key
-        ) {
+        )
             return null;
-        }
         return [...cache.result];
     }
-
     private buildSubsetCacheEntry(
         fontModel: object | undefined,
         isSparse: boolean,
@@ -4280,7 +3757,6 @@ class FontManager {
             result
         };
     }
-
     constrainSubsetToHydratedGlyphs(glyphNames: string[]): string[] {
         const fontModel = this.currentFont?.fontModel;
         const isSparse = this.isHydrationSparse?.() ?? false;
@@ -4294,12 +3770,8 @@ class FontManager {
             inputKey
         );
         if (cached) return cached;
-
         const hydrated = new Set(hydratedList);
-        if (!hydrated.size) {
-            return this.normalizeSubsetGlyphs(glyphNames);
-        }
-
+        if (!hydrated.size) return this.normalizeSubsetGlyphs(glyphNames);
         const included = new Set(
             this.normalizeSubsetGlyphs(glyphNames).filter((name) =>
                 hydrated.has(name)
@@ -4308,13 +3780,10 @@ class FontManager {
         expandComponentReferences(fontModel, included, (reference) =>
             hydrated.has(reference)
         );
-
         let result: string[];
-        if (included.size > 0) {
-            result = [...included];
-        } else if (hydrated.has('.notdef')) {
-            result = ['.notdef'];
-        } else {
+        if (included.size > 0) result = [...included];
+        else if (hydrated.has('.notdef')) result = ['.notdef'];
+        else {
             const firstHydrated = [...hydrated][0];
             result = firstHydrated ? [firstHydrated] : [];
         }
@@ -4328,7 +3797,6 @@ class FontManager {
         if (entry) this._constrainedSubsetCache = entry;
         return [...result];
     }
-
     /**
      * True when the live text maps to hydrated glyphs that are not in the
      * last compiled editing subset, or to catalog glyphs still waiting to
@@ -4337,28 +3805,18 @@ class FontManager {
      * glyphs (cmap missing → .notdef).
      */
     needsEditingCompileForText(text: string): boolean {
-        if (!text) {
-            return false;
-        }
+        if (!text) return false;
         const derived = this.deriveSubsetGlyphsFromText(text);
         const constrained = this.constrainSubsetToHydratedGlyphs(derived);
         const compiled = new Set(this.getEditingSubsetSnapshot());
         const constrainedSet = new Set(constrained);
-        if (!compiled.size && constrained.length > 0) {
-            return true;
-        }
+        if (!compiled.size && constrained.length > 0) return true;
         for (const name of constrained) {
-            if (!compiled.has(name)) {
-                return true;
-            }
+            if (!compiled.has(name)) return true;
         }
         for (const name of derived) {
-            if (!name || name === '.notdef') {
-                continue;
-            }
-            if (!constrainedSet.has(name)) {
-                return true;
-            }
+            if (!name || name === '.notdef') continue;
+            if (!constrainedSet.has(name)) return true;
         }
         const compiledNameMap =
             window.glyphCanvas?.textRunEditor?.editingFontNameToGid;
@@ -4376,26 +3834,21 @@ class FontManager {
                           }
                         | null
                         | undefined;
-                    if (glyph?.exported === false) {
-                        continue;
-                    }
+                    if (glyph?.exported === false) continue;
                     if (
                         typeof glyph?.production_name === 'string' &&
                         compiledNameMap.has(glyph.production_name)
-                    ) {
+                    )
                         continue;
-                    }
                     return true;
                 }
             }
         }
         return false;
     }
-
     isLocalSparseFont(): boolean {
         return !!this.localSparseHydrator?.isActive();
     }
-
     /**
      * During interactive keystroke typing, keep the typing subset sticky across
      * consecutive keystrokes (capped at MAX_STICKY_TYPING_GLYPHS) and pre-warm
@@ -4416,17 +3869,13 @@ class FontManager {
             return baseGlyphs;
         }
         const addSticky = (name?: string | null) => {
-            if (!name || this.stickyTypingSubsetGlyphs.has(name)) {
-                return;
-            }
+            if (!name || this.stickyTypingSubsetGlyphs.has(name)) return;
             this.stickyTypingSubsetGlyphs.add(name);
             if (this.stickyTypingSubsetGlyphs.size > MAX_STICKY_TYPING_GLYPHS) {
                 const oldest = this.stickyTypingSubsetGlyphs
                     .values()
                     .next().value;
-                if (oldest) {
-                    this.stickyTypingSubsetGlyphs.delete(oldest);
-                }
+                if (oldest) this.stickyTypingSubsetGlyphs.delete(oldest);
             }
         };
         if (/[\u0600-\u06FF]/.test(resolvedText)) {
@@ -4437,20 +3886,15 @@ class FontManager {
                     (typeof this.findCatalogGlyphByCodepoint === 'function'
                         ? this.findCatalogGlyphByCodepoint(cp)
                         : null);
-                if (glyph?.name) {
-                    addSticky(glyph.name);
-                }
+                if (glyph?.name) addSticky(glyph.name);
             }
         }
-        for (const name of baseGlyphs) {
-            addSticky(name);
-        }
+        for (const name of baseGlyphs) addSticky(name);
         return this.normalizeSubsetGlyphs([
             ...baseGlyphs,
             ...this.stickyTypingSubsetGlyphs
         ]);
     }
-
     /**
      * Look up a glyph by Unicode codepoint across both resident glyphs and
      * the sparse glyph catalog (local or cloud), so typing an unhydrated
@@ -4483,9 +3927,7 @@ class FontManager {
             const ids = bootstrap.codepointIndex[String(codepoint)];
             if (ids && ids.length > 0) {
                 for (const id of ids) {
-                    if (isStaleCatalogGlyphId(id)) {
-                        continue;
-                    }
+                    if (isStaleCatalogGlyphId(id)) continue;
                     const entry = bootstrap.glyphCatalog[id];
                     if (entry?.name) {
                         return {
@@ -4512,15 +3954,11 @@ class FontManager {
               }
             | undefined;
         const rawCatalog = rawData?.glyphCatalog;
-        if (!rawCatalog || typeof rawCatalog !== 'object') {
-            return null;
-        }
+        if (!rawCatalog || typeof rawCatalog !== 'object') return null;
         const indexedIds = rawData?.codepointIndex?.[String(codepoint)];
         if (Array.isArray(indexedIds)) {
             for (const id of indexedIds) {
-                if (isStaleCatalogGlyphId(id)) {
-                    continue;
-                }
+                if (isStaleCatalogGlyphId(id)) continue;
                 const entry = rawCatalog[id];
                 if (entry?.name && entry.deleted !== true) {
                     return {
@@ -4547,26 +3985,19 @@ class FontManager {
         }
         return null;
     }
-
     async ensureLocalGlyphsHydrated(names: string[]): Promise<void> {
-        if (!this.localSparseHydrator?.isActive() || !names.length) {
-            return;
-        }
+        if (!this.localSparseHydrator?.isActive() || !names.length) return;
         await this.localSparseHydrator.ensureHydrated({
             glyphNames: names,
             purpose: 'ui'
         });
         this._sparseHydrationSetVersion += 1;
     }
-
     async hydrateAllLocalGlyphs(): Promise<void> {
-        if (!this.localSparseHydrator?.isActive()) {
-            return;
-        }
+        if (!this.localSparseHydrator?.isActive()) return;
         await this.localSparseHydrator.hydrateAll();
         this._sparseHydrationSetVersion += 1;
     }
-
     async ensureSparseHydration(input: {
         text?: string;
         glyphNames?: string[];
@@ -4598,14 +4029,11 @@ class FontManager {
         }
         return [];
     }
-
     async ensureSparseHydrationForCompile(
         textOverride?: string,
         explicitGlyphNames?: string[]
     ): Promise<void> {
-        if (!this.isHydrationSparse()) {
-            return;
-        }
+        if (!this.isHydrationSparse()) return;
         const isLocal = this.localSparseHydrator?.isActive() === true;
         const plugin = window.cloudPlugin as
             | {
@@ -4621,9 +4049,8 @@ class FontManager {
             !isLocal &&
             (typeof plugin?.ensureSparseHydration !== 'function' ||
                 !plugin.activeAssetId)
-        ) {
+        )
             return;
-        }
         const currentGlyphName =
             window.glyphCanvas?.outlineEditor?.currentGlyphName ||
             window.glyphCanvas?.getCurrentGlyphName?.() ||
@@ -4685,9 +4112,8 @@ class FontManager {
                 existingCoverage.glyphs.has(name)
             ) &&
             allCoveredGlyphsResident
-        ) {
+        )
             return;
-        }
         if (
             currentHydrationState.kind === 'hydrating' &&
             currentHydrationState.key === coverageKey
@@ -4706,19 +4132,16 @@ class FontManager {
         const isSupersededSession = this.createSessionFence();
         let completedCoverage: SparseHydrationCoverage | null = null;
         const run = (async () => {
-            if (typeof this.ensureSparseHydration === 'function') {
+            if (typeof this.ensureSparseHydration === 'function')
                 await this.ensureSparseHydration(request);
-            } else if (isLocal && this.localSparseHydrator) {
+            else if (isLocal && this.localSparseHydrator)
                 await this.localSparseHydrator.ensureHydrated(request);
-            } else if (typeof plugin?.ensureSparseHydration === 'function') {
+            else if (typeof plugin?.ensureSparseHydration === 'function')
                 await plugin.ensureSparseHydration(request);
-            }
             this._sparseHydrationSetVersion += 1;
             // A font switch while hydration was in flight invalidates this run;
             // never stamp the old font's coverage onto the newly opened font.
-            if (isSupersededSession()) {
-                return;
-            }
+            if (isSupersededSession()) return;
             const prior =
                 this._sparseHydrationState.kind === 'covered'
                     ? this._sparseHydrationState.covered
@@ -4730,9 +4153,7 @@ class FontManager {
                 prior.version === changeVersion &&
                 prior.text === text
             ) {
-                for (const name of sortedGlyphNames) {
-                    prior.glyphs.add(name);
-                }
+                for (const name of sortedGlyphNames) prior.glyphs.add(name);
                 completedCoverage = prior;
             } else {
                 completedCoverage = {
@@ -4764,7 +4185,6 @@ class FontManager {
             }
         }
     }
-
     getAutomaticCompositionDragScopeGlyphNames(
         sourceGlyphName: string,
         fontModel:
@@ -4773,10 +4193,7 @@ class FontManager {
             | undefined = this.currentFont?.fontModel
     ): Set<string> {
         const scopedGlyphNames = new Set<string>();
-        if (!sourceGlyphName || !fontModel) {
-            return scopedGlyphNames;
-        }
-
+        if (!sourceGlyphName || !fontModel) return scopedGlyphNames;
         const visibleGlyphNames = new Set(this.getLiveVisibleGlyphNames());
         visibleGlyphNames.add(sourceGlyphName);
         return fontModel.collectComponentDependentGlyphs([sourceGlyphName], {
@@ -4784,7 +4201,6 @@ class FontManager {
             retainGlyphNames: visibleGlyphNames
         });
     }
-
     syncSerializedDrawingIntoObjectModel(
         glyphName: string,
         drawingId: string,
@@ -4794,11 +4210,7 @@ class FontManager {
         const modelDrawing = currentFont?.fontModel
             ?.findGlyph(glyphName)
             ?.findDrawingById(drawingId);
-
-        if (!modelDrawing) {
-            return null;
-        }
-
+        if (!modelDrawing) return null;
         if (typeof modelDrawing.syncFromEditorDrawingData === 'function') {
             withSuppressedModelRecording(() => {
                 modelDrawing.syncFromEditorDrawingData({
@@ -4823,7 +4235,6 @@ class FontManager {
                         : {})
                 });
             });
-
             const syncedDrawingData = modelDrawing.toJSON() as Babelfont.Layer &
                 Record<string, unknown>;
             Object.assign(syncedDrawingData, {
@@ -4852,57 +4263,40 @@ class FontManager {
                     : {}),
                 id: drawingId
             });
-
             modelDrawing.invalidateContentCaches();
             return syncedDrawingData;
         }
-
         const rawDrawingData = modelDrawing.toJSON() as Babelfont.Layer &
             Record<string, unknown>;
         Object.assign(rawDrawingData, drawingData);
-
         modelDrawing.invalidateContentCaches();
-
         return rawDrawingData;
     }
-
     private syncSerializedDrawingIntoStoredFontData(
         glyphName: string,
         drawingId: string,
         drawingData: Babelfont.Layer
     ): Babelfont.Layer | null {
         const glyph = this.getGlyph(glyphName);
-        if (!glyph?.layers) {
-            return null;
-        }
-
+        if (!glyph?.layers) return null;
         const storedDrawing = glyph.layers.find(
             (drawing) => drawing.id === drawingId
         );
-        if (!storedDrawing) {
-            return null;
-        }
-
+        if (!storedDrawing) return null;
         const mutableStoredDrawing = storedDrawing as unknown as Record<
             string,
             unknown
         >;
-
         for (const key of Object.keys(storedDrawing)) {
-            if (!Object.prototype.hasOwnProperty.call(drawingData, key)) {
+            if (!Object.prototype.hasOwnProperty.call(drawingData, key))
                 delete mutableStoredDrawing[key];
-            }
         }
-
         Object.assign(storedDrawing, drawingData);
         return storedDrawing;
     }
-
     private normalizeShapeForRust(shape: any): any {
-        if (!shape || typeof shape !== 'object' || Array.isArray(shape)) {
+        if (!shape || typeof shape !== 'object' || Array.isArray(shape))
             return shape;
-        }
-
         const hasPathWrapper =
             'Path' in shape && shape.Path && typeof shape.Path === 'object';
         const hasComponentWrapper =
@@ -4911,23 +4305,19 @@ class FontManager {
             typeof shape.Component === 'object';
         const hasFlatPathFields = 'nodes' in shape;
         const hasFlatComponentFields = 'reference' in shape;
-
         if ((hasPathWrapper || hasFlatPathFields) && hasFlatComponentFields) {
             console.warn(
                 '[FontManager] Normalizing invalid hybrid shape to path payload during Rust normalization',
                 shape
             );
         }
-
         const pathCandidate = hasPathWrapper ? shape.Path : shape;
-
         if ('nodes' in pathCandidate) {
             if (!Array.isArray(pathCandidate.nodes)) {
                 throw new TypeError(
                     'Path shape nodes must be an array before Rust normalization.'
                 );
             }
-
             return {
                 ...(pathCandidate.id && { id: pathCandidate.id }),
                 nodes: pathCandidate.nodes,
@@ -4937,11 +4327,9 @@ class FontManager {
                 })
             };
         }
-
         const componentCandidate = hasComponentWrapper
             ? shape.Component
             : shape;
-
         if ('reference' in componentCandidate && !hasFlatPathFields) {
             const normalizedLocation = this.normalizeLocationForRust(
                 componentCandidate.location
@@ -4960,16 +4348,13 @@ class FontManager {
                 })
             };
         }
-
         return { ...shape };
     }
-
     private normalizeOptionalFiniteNumber(value: any): number | undefined {
         return typeof value === 'number' && Number.isFinite(value)
             ? value
             : undefined;
     }
-
     private normalizeLocationForRust(
         location: any
     ): Record<string, number> | undefined {
@@ -4977,40 +4362,31 @@ class FontManager {
             !location ||
             typeof location !== 'object' ||
             Array.isArray(location)
-        ) {
+        )
             return undefined;
-        }
-
         const normalizedEntries = Object.entries(location).filter(
             ([, value]) => typeof value === 'number' && Number.isFinite(value)
         ) as Array<[string, number]>;
-
         return normalizedEntries.length
             ? Object.fromEntries(normalizedEntries)
             : undefined;
     }
-
     private normalizeDrawingForRust(drawingData: any): any {
-        if (!drawingData || typeof drawingData !== 'object') {
-            return drawingData;
-        }
+        if (!drawingData || typeof drawingData !== 'object') return drawingData;
         // CW-11: Eagerly materialize any live RustDocStore Proxy so nested
         // objects (`master`, `format_specific`, `color`) never collapse to `{}`
         // if the backing layer is deleted before an async worker send.
         drawingData = unwrapRustDocProxiesForStructuredClone(drawingData);
-
         assertFiniteDrawingWidth(drawingData.width, {
             layerId:
                 typeof drawingData.id === 'string' ? drawingData.id : undefined,
             operation: 'normalizeDrawingForRust'
         });
-
         const shapes = Array.isArray(drawingData.shapes)
             ? drawingData.shapes.map((shape: any) =>
                   this.normalizeShapeForRust(shape)
               )
             : [];
-
         const normalizedDrawing = {
             ...drawingData,
             shapes,
@@ -5053,37 +4429,24 @@ class FontManager {
                   }
                 : {})
         };
-
         const normalizedHeight = this.normalizeOptionalFiniteNumber(
             drawingData.height
         );
-        if (normalizedHeight === undefined) {
-            delete normalizedDrawing.height;
-        } else {
-            normalizedDrawing.height = normalizedHeight;
-        }
-
+        if (normalizedHeight === undefined) delete normalizedDrawing.height;
+        else normalizedDrawing.height = normalizedHeight;
         const normalizedVertWidth = this.normalizeOptionalFiniteNumber(
             drawingData.vertWidth
         );
-        if (normalizedVertWidth === undefined) {
+        if (normalizedVertWidth === undefined)
             delete normalizedDrawing.vertWidth;
-        } else {
-            normalizedDrawing.vertWidth = normalizedVertWidth;
-        }
-
+        else normalizedDrawing.vertWidth = normalizedVertWidth;
         const normalizedLocation = this.normalizeLocationForRust(
             drawingData.location
         );
-        if (normalizedLocation) {
-            normalizedDrawing.location = normalizedLocation;
-        } else {
-            delete normalizedDrawing.location;
-        }
-
+        if (normalizedLocation) normalizedDrawing.location = normalizedLocation;
+        else delete normalizedDrawing.location;
         return normalizedDrawing;
     }
-
     /**
      * Compile the editing font for display in canvas.
      * Subset to the provided glyph names for faster compilation.
@@ -5096,25 +4459,18 @@ class FontManager {
     get editingCompileRunnerState(): Readonly<EditingCompileRunnerState> {
         return Object.freeze({ ...this._editingCompileRunnerState });
     }
-
     /** Whether a fused live-preview overlay is currently staged. */
     get hasFusedPreviewOverlay(): boolean {
         return this._fusedPreviewOverlay !== null;
     }
-
     async compileEditingFont(
         text: string = '',
         features: string[] = [],
         subsetGlyphs?: string[]
     ): Promise<unknown> {
-        if (!this.currentFont) {
-            throw new Error('No font loaded');
-        }
-
-        if (!fontCompilation || !fontCompilation.isInitialized) {
+        if (!this.currentFont) throw new Error('No font loaded');
+        if (!fontCompilation || !fontCompilation.isInitialized)
             throw new Error('Font compilation system not initialized');
-        }
-
         if (this._editingCompileRunnerState.kind === 'running') {
             if (
                 typeof this.currentFont.requestRecompileWithoutDataChange ===
@@ -5157,10 +4513,8 @@ class FontManager {
             };
             return nextPromise;
         }
-
         return this.launchEditingCompileRun(text, features, subsetGlyphs);
     }
-
     private launchEditingCompileRun(
         text: string,
         features: string[],
@@ -5181,9 +4535,7 @@ class FontManager {
         };
         const finalize = () => {
             const state = this._editingCompileRunnerState;
-            if (state.kind !== 'running' || state.run !== run) {
-                return;
-            }
+            if (state.kind !== 'running' || state.run !== run) return;
             const queued = state.next;
             if (queued && !isSupersededSession()) {
                 const nextRun = this.launchEditingCompileRun(
@@ -5194,9 +4546,7 @@ class FontManager {
                 nextRun.then(queued.resolve, queued.reject);
                 return;
             }
-            if (queued) {
-                queued.resolve(this.editingFont);
-            }
+            if (queued) queued.resolve(this.editingFont);
             this._editingCompileRunnerState = {
                 kind: 'idle',
                 lastSkippedNotReady: state.lastSkippedNotReady
@@ -5213,34 +4563,25 @@ class FontManager {
             }
         );
     }
-
     private async compileEditingFontUnqueued(
         text: string = '',
         features: string[] = [],
         subsetGlyphs?: string[]
     ) {
-        if (!this.currentFont) {
-            throw new Error('No font loaded');
-        }
-
-        if (!fontCompilation || !fontCompilation.isInitialized) {
+        if (!this.currentFont) throw new Error('No font loaded');
+        if (!fontCompilation || !fontCompilation.isInitialized)
             throw new Error('Font compilation system not initialized');
-        }
-
         const isSupersededSession = this.createSessionFence();
-
         this._editingCompileRunnerState = {
             ...this._editingCompileRunnerState,
             lastSkippedNotReady: false
         };
-
         // Store current text and features for future use
         const resolvedText = this.resolveEditingTextForCompile(text);
         this.currentText = resolvedText;
         const resolvedFeatures =
             this.resolveEditingFeaturesForCompile(features);
         this.selectedFeatures = resolvedFeatures;
-
         const readCompileRequestContext = (revisionKey: string) => {
             const context =
                 this.getEditingCompileContextForRequest(revisionKey);
@@ -5264,7 +4605,6 @@ class FontManager {
                 isIncrementalEditingCompile
             };
         };
-
         let responseRevisionKey = String(
             this.currentFont.compileRequestVersion
         );
@@ -5277,7 +4617,6 @@ class FontManager {
             isMouseDragSource,
             isKeyboardSource
         } = readCompileRequestContext(requestedRevisionKey);
-
         const hasExplicitWorkerFreshnessAtRequest = () =>
             dataFreshnessModeAtRequest === 'authoritative-worker-yjs' ||
             dataFreshnessModeAtRequest === 'live-drag-worker-preview';
@@ -5294,28 +4633,20 @@ class FontManager {
             ? window.glyphCanvas?.outlineEditor?.selectedDrawingId || null
             : null;
         const canUseIncrementalDirtyDrawingPatch = (() => {
-            if (!activeDirtyGlyphName || !activeDirtyDrawingId) {
-                return false;
-            }
-
+            if (!activeDirtyGlyphName || !activeDirtyDrawingId) return false;
             const dirtyGlyph =
                 this.currentFont.fontModel?.findGlyph?.(activeDirtyGlyphName) ??
                 this.currentFont.fontModel?.glyphs?.find(
                     (glyph: any) => glyph?.name === activeDirtyGlyphName
                 );
-            if (!dirtyGlyph) {
-                return false;
-            }
-
+            if (!dirtyGlyph) return false;
             return dirtyGlyph.drawings?.some(
                 (drawing: any) => drawing?.id === activeDirtyDrawingId
             );
         })();
-
         // Capture whether JSON was stale before sync clears the flag,
         // so validateFontDataForRust knows to run.
         const wasJsonStale = this.pendingBabelfontJsonSyncAfterDrag;
-
         // Always sync when the JSON is stale (e.g. after undo/redo/remote sync),
         // even during incremental editing compiles, so the Rust compiler never
         // receives stale format artifacts from the model.
@@ -5342,7 +4673,6 @@ class FontManager {
             canKeepStaleJsonDuringActiveMouseDrag ||
             canSkipCanonicalJsonSyncForStartupCompile ||
             canSkipCanonicalJsonSyncForTextInput;
-
         if (
             (!isIncrementalEditingCompile || wasJsonStale) &&
             !canSkipCanonicalJsonSyncForRequest
@@ -5363,14 +4693,12 @@ class FontManager {
             }
             this.pendingBabelfontJsonSyncAfterDrag = false;
         }
-
         const startTime = performance.now();
         const compileEditingSpanId = timelineSpanStart('font.compileEditing', {
             textBuffer: text,
             features: resolvedFeatures,
             subsetGlyphs: subsetGlyphs || []
         });
-
         let consumedStartupCompileSlot = false;
         const skipEditingCompile = (reason: string): Uint8Array | null => {
             console.log(`[FontManager] ${reason}`);
@@ -5382,7 +4710,6 @@ class FontManager {
             window.glyphCanvas?.releaseDeferredPaintAfterFailedCompile?.();
             return this.editingFont;
         };
-
         try {
             const preCompileContext = this.getEditingCompileContextForRequest(
                 String(this.currentFont.compileRequestVersion)
@@ -5395,7 +4722,6 @@ class FontManager {
                 this.isLocalSparseFont() &&
                 window.glyphCanvas?.textRunEditor
                     ?.lastTextChangeWasKeystroke === true;
-
             const isLiveDragPreviewRequest =
                 dataFreshnessModeAtRequest === 'live-drag-worker-preview';
             if (!isLocalSparseTextInput && !isLiveDragPreviewRequest) {
@@ -5403,9 +4729,7 @@ class FontManager {
                     resolvedText,
                     subsetGlyphs
                 );
-                if (isSupersededSession()) {
-                    return this.editingFont;
-                }
+                if (isSupersededSession()) return this.editingFont;
             }
             // Compute layout closure subset
             let glyphsToInclude = subsetGlyphs;
@@ -5425,19 +4749,18 @@ class FontManager {
                 const fallbackText =
                     this.resolveEditingTextForCompile(resolvedText);
                 glyphsToInclude = this.deriveSubsetGlyphsFromText(fallbackText);
-
                 if (!glyphsToInclude.length) {
                     const snapshotSubsetGlyphs =
                         this.getEditingSubsetSnapshot();
-                    if (snapshotSubsetGlyphs.length > 0) {
+                    if (snapshotSubsetGlyphs.length > 0)
                         glyphsToInclude = snapshotSubsetGlyphs;
-                    } else {
+                    else {
                         const fallbackSubsetGlyphs =
                             window.glyphCanvas?.textRunEditor
                                 ?.glyphNameBuffer || [];
-                        if (fallbackSubsetGlyphs.length > 0) {
+                        if (fallbackSubsetGlyphs.length > 0)
                             glyphsToInclude = fallbackSubsetGlyphs;
-                        } else {
+                        else {
                             return skipEditingCompile(
                                 'Skipping editing font compile without subset glyphs'
                             );
@@ -5445,23 +4768,20 @@ class FontManager {
                     }
                 }
             }
-
             if (isTextInputRequest) {
                 glyphsToInclude = this.expandStickyTypingSubset(
                     resolvedText,
                     glyphsToInclude
                 );
             }
-
             const activeEditedGlyphName =
                 window.glyphCanvas?.outlineEditor?.currentGlyphName ||
                 window.glyphCanvas?.getCurrentGlyphName?.();
             if (
                 activeEditedGlyphName &&
                 !glyphsToInclude.includes(activeEditedGlyphName)
-            ) {
+            )
                 glyphsToInclude = [...glyphsToInclude, activeEditedGlyphName];
-            }
             if (isLocalSparseTextInput) {
                 // `fontc-worker`'s FONT_CACHE already holds the complete local
                 // font, so compile immediately in 1 worker hop and hydrate
@@ -5472,9 +4792,7 @@ class FontManager {
                     const filtered = glyphsToInclude.filter((name) =>
                         catalogByName.has(name)
                     );
-                    if (filtered.length > 0) {
-                        glyphsToInclude = filtered;
-                    }
+                    if (filtered.length > 0) glyphsToInclude = filtered;
                 }
             } else {
                 glyphsToInclude =
@@ -5482,7 +4800,6 @@ class FontManager {
             }
             this.updateEditingSubsetSnapshot(glyphsToInclude);
             this.notifyActiveEditorGlyphRoom();
-
             if (fontOpenSessionState.kind !== 'idle') {
                 const incomingSubsetKey = `${this.currentFont.compileRequestVersion}\0${this.createSubsetKey(glyphsToInclude)}`;
                 if (
@@ -5497,16 +4814,13 @@ class FontManager {
                 fontOpenSessionState.compiledSubsetKey = incomingSubsetKey;
                 consumedStartupCompileSlot = true;
             }
-
             const baseSubsetGlyphs = glyphsToInclude;
-
             const closureToCompileBridgeSpanId = timelineSpanStart(
                 'font.compileEditing.closureToCompileBridge',
                 {
                     subsetGlyphCount: glyphsToInclude?.length || 0
                 }
             );
-
             // Compile editing font with layout closure subset
             console.log(
                 `🔨 Compiling editing font, subset_glyphs: ${glyphsToInclude ? glyphsToInclude.length + ' glyphs' : 'none (full font)'}`
@@ -5524,7 +4838,6 @@ class FontManager {
                 timelineMark(
                     'font.compileEditing.closureToCompileBridge.beforeCompileFromJson'
                 );
-
                 const normalizeSubsetSpanId = timelineSpanStart(
                     'font.compileEditing.normalizeSubsetForCompile',
                     {
@@ -5535,7 +4848,6 @@ class FontManager {
                     ? [...baseSubsetGlyphs]
                     : baseSubsetGlyphs;
                 timelineSpanEnd(normalizeSubsetSpanId);
-
                 requestedRevisionKey = String(
                     this.currentFont.compileRequestVersion
                 );
@@ -5551,9 +4863,8 @@ class FontManager {
                     isMouseDragSource ||
                     !!window.glyphCanvas?.outlineEditor?.draggingSomething;
                 const forceFullWorkerCompile = forceFullWorkerCompileAtStart;
-                if (forceFullWorkerCompile) {
+                if (forceFullWorkerCompile)
                     this.forceFullEditingCacheRefresh = false;
-                }
                 const plan = compilationPlan({
                     changeSource: incrementalChangeSource,
                     editType: editTypeAtRequest,
@@ -5564,7 +4875,6 @@ class FontManager {
                     ? 'full'
                     : plan.compilationMode;
                 const optionOverrides = plan.optionOverrides;
-
                 const compileFilters = optionOverrides?.skip_features
                     ? {
                           drawingUpdates: [] as Array<{
@@ -5580,15 +4890,12 @@ class FontManager {
                               dataFreshnessModeAtRequest ===
                                   'live-drag-worker-preview'
                       });
-                if (isSupersededSession()) {
-                    return this.editingFont;
-                }
+                if (isSupersededSession()) return this.editingFont;
                 if (!optionOverrides?.skip_features) {
                     fontCompilation.setCompileFeatureOverlay(
                         compileFilters.features || ''
                     );
                 }
-
                 const latestFreshnessMode =
                     this.editingCompileContextsByRevision.get(
                         String(this.currentFont?.compileRequestVersion ?? '')
@@ -5604,15 +4911,12 @@ class FontManager {
                     dataFreshnessModeAtRequest === 'live-drag-worker-preview'
                         ? this._fusedPreviewOverlay
                         : null;
-                if (fusedPreviewOverlay) {
-                    this._fusedPreviewOverlay = null;
-                }
+                if (fusedPreviewOverlay) this._fusedPreviewOverlay = null;
                 const livePreviewForFilterMerge: FusedPreviewOverlay | null =
                     fusedPreviewOverlay ??
                     (dataFreshnessModeAtRequest === 'live-drag-worker-preview'
                         ? this._stagedNonFusedPreviewOverlay
                         : null);
-
                 const hasFilterDrawingUpdates =
                     compileFilters.drawingUpdates.length > 0;
                 let compileFilterOverlay:
@@ -5680,36 +4984,24 @@ class FontManager {
                         invalidateLayoutClosure: true
                     };
                 }
-
                 const canSkipAnchorGposForLiveDrag = (() => {
                     if (
                         dataFreshnessModeAtRequest !==
                             'live-drag-worker-preview' ||
                         editTypeAtRequest !== 'anchor' ||
                         fusedPreviewOverlay?.kerningUpdates?.length
-                    ) {
+                    )
                         return false;
-                    }
                     const sourceName = activeEditedGlyphName;
-                    if (!sourceName) {
-                        return false;
-                    }
+                    if (!sourceName) return false;
                     const shapedNames =
                         window.glyphCanvas?.textRunEditor?.glyphNameBuffer;
-                    if (
-                        !Array.isArray(shapedNames) ||
-                        shapedNames.length === 0
-                    ) {
+                    if (!Array.isArray(shapedNames) || shapedNames.length === 0)
                         return false;
-                    }
-                    if (shapedNames.includes(sourceName)) {
-                        return false;
-                    }
+                    if (shapedNames.includes(sourceName)) return false;
                     const sourceGlyph =
                         this.currentFont?.fontModel?.findGlyph?.(sourceName);
-                    if (sourceGlyph?.category === 'Mark') {
-                        return false;
-                    }
+                    if (sourceGlyph?.category === 'Mark') return false;
                     // CW-30: If any changed/composite-dependent glyph in the
                     // overlay appears in the shaped run alongside a mark, anchor
                     // GPOS positioning on that glyph can move the mark.
@@ -5729,9 +5021,8 @@ class FontManager {
                             overlayChangedGlyphs.some((name) =>
                                 shapedSet.has(name)
                             )
-                        ) {
+                        )
                             return false;
-                        }
                     }
                     return true;
                 })();
@@ -5741,7 +5032,6 @@ class FontManager {
                           skip_anchor_gpos_splice: true
                       }
                     : optionOverrides;
-
                 result = await fontCompilation.compileEditingFromJsonCached(
                     requestedRevisionKey,
                     subsetForCompile ?? [],
@@ -5767,14 +5057,10 @@ class FontManager {
                             : undefined)
                     }
                 );
-                if (isSupersededSession()) {
-                    return this.editingFont;
-                }
-
+                if (isSupersededSession()) return this.editingFont;
                 timelineMark(
                     'font.compileEditing.closureToCompileBridge.compileResultReceived'
                 );
-
                 const currentRevisionKey = String(
                     this.currentFont.compileRequestVersion
                 );
@@ -5796,17 +5082,14 @@ class FontManager {
                     responseRevisionKey !== currentRevisionKey &&
                     !mayApplyLivePreview &&
                     !mayApplyKerningProgress;
-                if (isStaleCompileResult) {
+                if (isStaleCompileResult)
                     timelineMark('font.compileEditing.staleResultObserved');
-                }
-
                 timelineMark(
                     'font.compileEditing.closureToCompileBridge.afterCompileFromJson'
                 );
             } finally {
                 timelineSpanEnd(closureToCompileBridgeSpanId);
             }
-
             if (isStaleCompileResult) {
                 console.log(
                     `[FontManager] Ignoring stale editing compile result (response v${responseRevisionKey}, current v${this.currentFont.compileRequestVersion})`
@@ -5814,7 +5097,6 @@ class FontManager {
                 this.clearEditingCompileRequestContext(responseRevisionKey);
                 return this.editingFont;
             }
-
             const applyCompiledResultSpanId = timelineSpanStart(
                 'font.compileEditing.applyCompiledResult',
                 { byteLength: result.result.byteLength }
@@ -5845,23 +5127,19 @@ class FontManager {
                 }, 0);
             }
             const duration = (performance.now() - startTime).toFixed(2);
-
             const sourceInfo = incrementalChangeSource
                 ? ` [triggered by: ${incrementalChangeSource}]`
                 : '';
             console.log(
                 `✅ Editing font compiled in ${duration}ms (${this.editingFont.length} bytes)${sourceInfo}`
             );
-
             // A successful compile resolves both ordinary and sticky edit errors.
             sidebarErrorDisplay.hideError(true);
-
             // Live drag previews are not commit-safe debug artifacts. Persist
             // only the authoritative Yjs compile that follows the drag.
             const isOutlineDragActive = dragActiveAtRequest;
             const isAuthoritativeCommittedCompile =
                 dataFreshnessModeAtRequest === 'authoritative-worker-yjs';
-
             const debugSaveSpanId = timelineSpanStart(
                 'font.compileEditing.debugFontSaveCheck',
                 {
@@ -5870,14 +5148,11 @@ class FontManager {
                     isOutlineDragActive
                 }
             );
-            if (!isOutlineDragActive || isAuthoritativeCommittedCompile) {
+            if (!isOutlineDragActive || isAuthoritativeCommittedCompile)
                 this.saveEditingFontToFileSystem();
-            }
             timelineSpanEnd(debugSaveSpanId);
-
             // Track compilation mode for axis/drawing switch gating
             this.lastCompilationMode = compilationMode;
-
             // Dispatch event to notify canvas that new font is ready
             timelineMark(
                 'font.compileEditing.dispatchEvent.editingFontCompiled'
@@ -5913,12 +5188,9 @@ class FontManager {
                     responseRevisionKey
                 );
             }
-
             return this.editingFont;
         } catch (error) {
-            if (isSupersededSession()) {
-                return this.editingFont;
-            }
+            if (isSupersededSession()) return this.editingFont;
             this.clearEditingCompileContextIfCurrentRequest(
                 incrementalChangeSource,
                 editTypeAtRequest,
@@ -5928,9 +5200,8 @@ class FontManager {
                 consumedStartupCompileSlot &&
                 fontOpenSessionState.kind !== 'idle' &&
                 fontOpenSessionState.editingCompileCount > 0
-            ) {
+            )
                 fontOpenSessionState.editingCompileCount -= 1;
-            }
             const errorMsg = (error as Error)?.message || String(error);
             if (
                 errorMsg.includes(
@@ -5952,13 +5223,9 @@ class FontManager {
             timelineSpanEnd(compileEditingSpanId);
         }
     }
-
     deriveSubsetGlyphsFromText(text: string): string[] {
         const fontModel = this.currentFont?.fontModel;
-        if (!fontModel || !text) {
-            return [];
-        }
-
+        if (!fontModel || !text) return [];
         const isSparse = this.isHydrationSparse?.() ?? false;
         const hydratedCount = isSparse
             ? this.getHydratedGlyphNames().length
@@ -5971,19 +5238,14 @@ class FontManager {
             text
         );
         if (cached) return cached;
-
         const subset: string[] = [];
         const seen = new Set<string>();
         const notdefName = fontModel.findGlyph('.notdef')?.name || null;
-
         const pushGlyph = (name?: string | null) => {
-            if (!name || seen.has(name)) {
-                return;
-            }
+            if (!name || seen.has(name)) return;
             subset.push(name);
             seen.add(name);
         };
-
         const pushMappedGlyph = (
             glyph?: { name?: string | null; exported?: boolean } | null
         ) => {
@@ -5996,15 +5258,11 @@ class FontManager {
                 return;
             }
             pushGlyph(glyph.name);
-            if (glyph.exported === false) {
-                pushGlyph(notdefName);
-            }
+            if (glyph.exported === false) pushGlyph(notdefName);
         };
-
         let index = 0;
         while (index < text.length) {
             const char = text[index];
-
             if (
                 char === '/' &&
                 index + 1 < text.length &&
@@ -6017,24 +5275,20 @@ class FontManager {
                 index += 2;
                 continue;
             }
-
             if (char === '/') {
                 let cursor = index + 1;
                 while (
                     cursor < text.length &&
                     text[cursor] !== '/' &&
                     !/\s/.test(text[cursor])
-                ) {
+                )
                     cursor++;
-                }
-
                 const tokenName = text.slice(index + 1, cursor);
                 const terminator = cursor < text.length ? text[cursor] : '';
                 const validTerminator =
                     terminator === '/' ||
                     terminator === '' ||
                     /\s/.test(terminator);
-
                 if (tokenName && validTerminator) {
                     const tokenKnown =
                         typeof fontModel._hasKnownGlyphName === 'function'
@@ -6043,14 +5297,11 @@ class FontManager {
                     if (tokenKnown) {
                         pushGlyph(tokenName);
                         index = cursor;
-                        if (terminator && /\s/.test(terminator)) {
-                            index += 1;
-                        }
+                        if (terminator && /\s/.test(terminator)) index += 1;
                         continue;
                     }
                 }
             }
-
             const codepoint = text.codePointAt(index);
             if (codepoint !== undefined) {
                 const glyph =
@@ -6060,11 +5311,8 @@ class FontManager {
                         : null);
                 pushMappedGlyph(glyph);
                 index += codepoint > 0xffff ? 2 : 1;
-            } else {
-                index += 1;
-            }
+            } else index += 1;
         }
-
         const fontJson = this.currentFont?.babelfontData as
             Record<string, unknown> | undefined;
         const isLocalSparse =
@@ -6075,33 +5323,28 @@ class FontManager {
             const idToName = new Map(
                 catalog.map((entry) => [entry.glyphId, entry.name])
             );
-            for (const glyphId of seedGlyphIdsFromText(fontJson, text)) {
+            for (const glyphId of seedGlyphIdsFromText(fontJson, text))
                 pushGlyph(idToName.get(glyphId));
-            }
             for (const name of layoutSubstitutionNamesFromSeeds({
                 fontJson,
                 seedNames: subset.filter((name) => name !== notdefName)
-            })) {
+            }))
                 pushGlyph(name);
-            }
             for (const name of closeComponentNamesFromFontJson({
                 fontJson,
                 seedNames: subset.filter((name) => name !== notdefName)
-            })) {
+            }))
                 pushGlyph(name);
-            }
             const depsDoc = window.patchSyncEngine?.depsDoc;
             if (depsDoc) {
                 for (const name of closeReverseComponentNamesFromDeps({
                     edges: readFontDepsIndex(depsDoc.getMap('deps')).edges,
                     seedNames: subset.filter((name) => name !== notdefName),
                     catalog: catalogEntriesForDepsParse(fontJson)
-                })) {
+                }))
                     pushGlyph(name);
-                }
             }
         }
-
         expandComponentReferences(
             fontModel,
             seen,
@@ -6109,7 +5352,6 @@ class FontManager {
             (reference) => pushGlyph(reference),
             subset.filter((name) => name !== notdefName)
         );
-
         const entry = this.buildSubsetCacheEntry?.(
             fontModel,
             isSparse,
@@ -6120,7 +5362,6 @@ class FontManager {
         if (entry) this._derivedSubsetCache = entry;
         return [...subset];
     }
-
     /**
      * Recompile editing font after font data changes
      * Implements continuous fresh-start compilation: if data changes during
@@ -6130,22 +5371,17 @@ class FontManager {
      */
     async recompileEditingFont(): Promise<boolean> {
         if (!this.currentFont) return false;
-
         const isSupersededSession = this.createSessionFence();
-
         // Multi-drawing structural edits can enqueue an explicit worker cache
         // refresh before requesting recompilation. Wait for that refresh so the
         // editing-font compile never races against stale Rust cache contents.
         await this.awaitWorkerCacheUpdate();
-        if (isSupersededSession()) {
+        if (isSupersededSession())
             return Boolean(this.currentFont?.needsRecompile);
-        }
-
         // Capture change version at start of compilation
         const startChangeVersion = this.currentFont.changeVersion;
         const startCompileRequestVersion =
             this.currentFont.compileRequestVersion;
-
         const startCompileContext = this.getEditingCompileContextForRequest(
             String(startCompileRequestVersion)
         );
@@ -6154,9 +5390,7 @@ class FontManager {
             changeSource.startsWith('mouse-drag') ||
             changeSource.startsWith('keyboard') ||
             changeSource === 'station-reinterpolate-batch';
-
         let subsetGlyphs = this.getEditingSubsetSnapshot();
-
         // A stale narrow snapshot (e.g. a one-glyph forced compile while the
         // text run still shows more glyphs) must not win over the current
         // editing text / visible run. Merge text-derived and live-visible
@@ -6165,9 +5399,8 @@ class FontManager {
             this.currentText || ''
         );
         await this.ensureSparseHydrationForCompile();
-        if (isSupersededSession()) {
+        if (isSupersededSession())
             return Boolean(this.currentFont?.needsRecompile);
-        }
         subsetGlyphs = this.normalizeSubsetGlyphs([
             ...subsetGlyphs,
             ...this.getLiveVisibleGlyphNames()
@@ -6182,7 +5415,6 @@ class FontManager {
                 this.deriveSubsetGlyphsFromText('Hamburgevons')
             );
         }
-
         if (subsetGlyphs.length > 0) {
             subsetGlyphs = this.constrainSubsetToHydratedGlyphs(subsetGlyphs);
             this.updateEditingSubsetSnapshot(subsetGlyphs);
@@ -6192,24 +5424,20 @@ class FontManager {
                 window.glyphCanvas?.textRunEditor?.glyphNameBuffer || []
             );
         }
-
         // Compile with current data
         await this.compileEditingFont(
             this.currentText,
             this.selectedFeatures,
             subsetGlyphs.length > 0 ? subsetGlyphs : undefined
         );
-        if (isSupersededSession()) {
+        if (isSupersededSession())
             return Boolean(this.currentFont?.needsRecompile);
-        }
-
         if (this._editingCompileRunnerState.lastSkippedNotReady) {
             // Worker was not ready for this compile; keep needsRecompile set
             // so the auto-compile loop retries once the worker becomes ready
             // instead of leaving a stale font on screen.
             return false;
         }
-
         // After compilation, check if data changed during the compilation
         if (
             this.currentFont.compileRequestVersion !==
@@ -6228,7 +5456,6 @@ class FontManager {
             return false; // No recompilation needed
         }
     }
-
     /**
      * Save editing font to file system
      */
@@ -6236,11 +5463,7 @@ class FontManager {
         if (!APP_SETTINGS.FONT_MANAGER?.SAVE_DEBUG_FONTS) {
             return; // Feature disabled in settings
         }
-
-        if (!this.editingFont) {
-            return;
-        }
-
+        if (!this.editingFont) return;
         window.uploadFiles(
             [
                 new File(
@@ -6255,7 +5478,6 @@ class FontManager {
             }
         );
     }
-
     /**
      * Ensure a full editing font (with features/kerning) has been compiled.
      * Call this before axis slider changes or drawing switches that depend
@@ -6287,11 +5509,8 @@ class FontManager {
         const waitForFullCompile = new Promise<void>((resolve) => {
             let settled = false;
             let timeoutId: number | null = null;
-
             const finish = () => {
-                if (settled) {
-                    return;
-                }
+                if (settled) return;
                 settled = true;
                 if (timeoutId !== null) {
                     window.clearTimeout(timeoutId);
@@ -6300,7 +5519,6 @@ class FontManager {
                 window.removeEventListener('editingFontCompiled', handler);
                 resolve();
             };
-
             const handler = (event: Event) => {
                 const detail = (event as CustomEvent).detail;
                 const fontRevision = Number(detail?.fontRevisionKey);
@@ -6309,11 +5527,9 @@ class FontManager {
                     (!Number.isFinite(targetRevision) ||
                         (Number.isFinite(fontRevision) &&
                             fontRevision >= targetRevision))
-                ) {
+                )
                     finish();
-                }
             };
-
             window.addEventListener('editingFontCompiled', handler);
             timeoutId = window.setTimeout(() => {
                 console.warn(
@@ -6325,13 +5541,9 @@ class FontManager {
         window.autoCompileManager?.checkAndSchedule?.();
         await waitForFullCompile;
     }
-
     private syncBabelfontJsonFromCurrentModel(): boolean {
         const currentFont = this.currentFont;
-        if (!currentFont) {
-            return false;
-        }
-
+        if (!currentFont) return false;
         try {
             currentFont.syncJsonFromModel();
             window.currentFontModel = currentFont.fontModel;
@@ -6344,16 +5556,12 @@ class FontManager {
             throw error;
         }
     }
-
     /**
      * Get the glyph order (array of glyph names) from the source font
      */
     getGlyphOrder() {
         // Return cached glyph order if available
-        if (this.glyphOrderCache) {
-            return this.glyphOrderCache;
-        }
-
+        if (this.glyphOrderCache) return this.glyphOrderCache;
         // Extract from compiled editing font using WASM
         if (this.editingFont) {
             try {
@@ -6369,7 +5577,6 @@ class FontManager {
                 );
             }
         }
-
         const modelGlyphOrder =
             this.currentFont?.fontModel?.glyphs
                 ?.map((glyph) => glyph?.name)
@@ -6378,44 +5585,34 @@ class FontManager {
             this.glyphOrderCache = modelGlyphOrder;
             return modelGlyphOrder;
         }
-
         return [];
     }
-
     /**
      * Get glyph name by GID from source font
      */
     getGlyphName(gid: number): string {
         const glyphOrder = this.getGlyphOrder();
-        if (gid >= 0 && gid < glyphOrder.length) {
-            return glyphOrder[gid];
-        }
+        if (gid >= 0 && gid < glyphOrder.length) return glyphOrder[gid];
         return `GID${gid}`;
     }
-
     /**
      * Check if fonts are ready
      */
     isReady() {
         return this.editingFont !== null;
     }
-
     private _glyphByNameCache: {
         glyphsRef: Babelfont.Glyph[];
         length: number;
         byName: Map<string, Babelfont.Glyph>;
     } | null = null;
-
     getGlyph(glyphName: string): Babelfont.Glyph | null {
         // Get glyph data for a specific glyph name in O(1) via RustDoc index or a self-validating JS index.
-        if (typeof glyphName !== 'string' || !glyphName || !this.currentFont) {
+        if (typeof glyphName !== 'string' || !glyphName || !this.currentFont)
             return null;
-        }
         const glyphs: Babelfont.Glyph[] | undefined =
             this.currentFont.babelfontData?.glyphs;
-        if (!glyphs) {
-            return null;
-        }
+        if (!glyphs) return null;
         const docHandle = getRustDocHandle(glyphs);
         if (docHandle !== null) {
             const idx = getRustDocBackend().doc_glyph_index_by_name(
@@ -6433,25 +5630,20 @@ class FontManager {
             const byName = new Map<string, Babelfont.Glyph>();
             for (let i = 0; i < glyphs.length; i += 1) {
                 const entry = glyphs[i];
-                if (entry?.name && !byName.has(entry.name)) {
+                if (entry?.name && !byName.has(entry.name))
                     byName.set(entry.name, entry);
-                }
             }
             cache = { glyphsRef: glyphs, length: glyphs.length, byName };
             this._glyphByNameCache = cache;
         }
         const cached = cache.byName.get(glyphName);
-        if (cached && cached.name === glyphName) {
-            return cached;
-        }
+        if (cached && cached.name === glyphName) return cached;
         // In-place rename can mutate `glyph.name` without changing array ref/length.
         const live = glyphs.find((g) => g?.name === glyphName) ?? null;
-        if (cached !== undefined || live !== null) {
+        if (cached !== undefined || live !== null)
             this._glyphByNameCache = null;
-        }
         return live;
     }
-
     private serializeDrawingForStorage(
         glyphName: string,
         drawingId: string,
@@ -6467,7 +5659,6 @@ class FontManager {
             typeof value === 'object' &&
             !Array.isArray(value) &&
             Object.keys(value).length > 0;
-
         const copyPersistedDrawingFields = (value: Record<string, unknown>) => {
             const {
                 anchors: _anchors,
@@ -6477,7 +5668,6 @@ class FontManager {
             } = omitRestingDrawingRuntimeKeys(value);
             return persistedFields;
         };
-
         const cleanShapeForSaving = (shape: Babelfont.Shape): any => {
             return toRestingShapeJson(shape, {
                 allowWrapped: true,
@@ -6485,17 +5675,13 @@ class FontManager {
                 context: 'drawing storage serialization'
             });
         };
-
         const originalDrawing = this.getGlyph(glyphName)?.layers?.find(
             (entry: any) => entry.id === drawingId
         );
-        if (!originalDrawing && !drawingData) {
-            return null;
-        }
+        if (!originalDrawing && !drawingData) return null;
         const authoritativeOptionalDrawingFields = new Set(
             options?.authoritativeOptionalDrawingFields
         );
-
         // This writes a whole drawing: its width and shapes come from the
         // drawing being written, never from the stored copy. A drawing
         // without them is refused rather than completed from storage.
@@ -6516,7 +5702,6 @@ class FontManager {
             );
         }
         const storedShapes = drawingData.shapes.map(cleanShapeForSaving);
-
         const cleanAnchors =
             Array.isArray(drawingData.anchors) &&
             (drawingData.anchors.length > 0 ||
@@ -6535,7 +5720,6 @@ class FontManager {
                       };
                   })
                 : originalDrawing?.anchors;
-
         const cleanGuides =
             Array.isArray(drawingData.guides) &&
             (drawingData.guides.length > 0 ||
@@ -6558,7 +5742,6 @@ class FontManager {
                       };
                   })
                 : originalDrawing?.guides;
-
         const formatSpecific =
             hasOwnKeys(drawingData.format_specific) ||
             authoritativeOptionalDrawingFields.has('format_specific')
@@ -6566,9 +5749,7 @@ class FontManager {
                 : hasOwnKeys(originalDrawing?.format_specific)
                   ? originalDrawing?.format_specific
                   : undefined;
-
         const drawingName = drawingData.name ?? originalDrawing?.name;
-
         return toRestingDrawingJson(
             {
                 ...(originalDrawing
@@ -6625,42 +5806,32 @@ class FontManager {
             }
         ) as unknown as Babelfont.Layer;
     }
-
     private findStoredDrawingSlot(
         glyphName: string,
         drawingId: string
     ): { layers: Babelfont.Layer[]; index: number } | null {
         const layers = this.getGlyph(glyphName)?.layers;
-        if (!layers) {
-            return null;
-        }
+        if (!layers) return null;
         const index = layers.findIndex((drawing) => drawing.id === drawingId);
         return index === -1 ? null : { layers, index };
     }
-
     private updateStoredDrawingData(
         glyphName: string,
         drawingId: string,
         drawingData: Babelfont.Layer
     ): boolean {
         const slot = this.findStoredDrawingSlot(glyphName, drawingId);
-        if (!slot) {
-            return false;
-        }
+        if (!slot) return false;
         slot.layers[slot.index] = drawingData;
         return true;
     }
-
     syncDrawingFromModelToStorage(
         glyphName: string,
         drawingId: string
     ): boolean {
         const glyph = this.currentFont?.fontModel?.findGlyph(glyphName);
         const drawing = glyph?.findDrawingById(drawingId);
-        if (!drawing) {
-            return false;
-        }
-
+        if (!drawing) return false;
         const serializedDrawing = this.serializeDrawingForStorage(
             glyphName,
             drawingId,
@@ -6676,39 +5847,30 @@ class FontManager {
             )
         );
     }
-
     removeStoredDrawingData(glyphName: string, drawingId: string): boolean {
         const slot = this.findStoredDrawingSlot(glyphName, drawingId);
-        if (!slot) {
-            return false;
-        }
+        if (!slot) return false;
         slot.layers.splice(slot.index, 1);
         return true;
     }
-
     private getWorkerDrawingFingerprintKey(
         glyphName: string,
         drawingId: string
     ): string {
         return `${glyphName}::${drawingId}`;
     }
-
     /** Build a full binary Yjs snapshot from the current in-memory font data for worker refreshes. */
     private buildWorkerYjsStateFromCurrentFont(): Uint8Array | null {
         const bridge = window.patchSyncEngine;
-        if (bridge?.fontMap && typeof bridge.encodeBridgeState === 'function') {
+        if (bridge?.fontMap && typeof bridge.encodeBridgeState === 'function')
             return bridge.encodeBridgeState();
-        }
-
         const currentFont = this.currentFont;
         const currentFontData = currentFont?.babelfontData;
         if (
             (!currentFontData || typeof currentFontData !== 'object') &&
             !currentFont?.babelfontJson
-        ) {
+        )
             return null;
-        }
-
         const parsed = currentFontData
             ? (JSON.parse(JSON.stringify(currentFontData)) as Record<
                   string,
@@ -6722,12 +5884,10 @@ class FontManager {
         jsonToYDoc(parsed, yDoc.getMap('font'));
         return Y.encodeStateAsUpdate(yDoc);
     }
-
     /** Public accessor so window-sync can build a Rust-compatible seed state. */
     buildWorkerSeedYjsState(): Uint8Array | null {
         return this.buildWorkerYjsStateFromCurrentFont();
     }
-
     buildWorkerSeedDocumentSet(options?: { copyBytes?: boolean }): Array<{
         documentId: string;
         bytes: Uint8Array;
@@ -6751,30 +5911,21 @@ class FontManager {
             for (const [glyphId, entry] of Object.entries(
                 catalog.glyphCatalog
             )) {
-                if (entry?.deleted === true) {
+                if (entry?.deleted === true)
                     (excludeGlyphIds ??= new Set()).add(glyphId);
-                }
             }
         }
         const encodeOptions: {
             excludeGlyphIds?: ReadonlySet<string>;
             copyBytes?: boolean;
         } = {};
-        if (excludeGlyphIds) {
-            encodeOptions.excludeGlyphIds = excludeGlyphIds;
-        }
-        if (options?.copyBytes === false) {
-            encodeOptions.copyBytes = false;
-        }
+        if (excludeGlyphIds) encodeOptions.excludeGlyphIds = excludeGlyphIds;
+        if (options?.copyBytes === false) encodeOptions.copyBytes = false;
         const shards = bridge?.encodeDocumentSet?.(
             Object.keys(encodeOptions).length > 0 ? encodeOptions : undefined
         );
-        if (!shards?.length) {
-            return null;
-        }
-        if (!fontJson) {
-            return shards;
-        }
+        if (!shards?.length) return null;
+        if (!fontJson) return shards;
         const glyphs = Array.isArray(fontJson.glyphs) ? fontJson.glyphs : null;
         let liveGlyphIds: Set<string> | null = null;
         if (glyphs && glyphs.length > 0) {
@@ -6793,31 +5944,21 @@ class FontManager {
                 }
                 ids.add(id);
             }
-            if (allHaveIds) {
-                liveGlyphIds = ids;
-            }
+            if (allHaveIds) liveGlyphIds = ids;
         }
-        if (!catalog && !liveGlyphIds) {
-            return shards;
-        }
+        if (!catalog && !liveGlyphIds) return shards;
         // Omit glyph shards that are already tombstoned in the catalog or
         // absent from the live font snapshot (e.g. a remote glyph delete whose
         // font-core/catalog update landed ahead of the glyph shard's catch-up).
         return shards.filter((shard) => {
-            if (!shard.documentId.startsWith('glyph:')) {
-                return true;
-            }
+            if (!shard.documentId.startsWith('glyph:')) return true;
             const glyphId = shard.documentId.slice('glyph:'.length);
-            if (catalog?.glyphCatalog?.[glyphId]?.deleted === true) {
+            if (catalog?.glyphCatalog?.[glyphId]?.deleted === true)
                 return false;
-            }
-            if (liveGlyphIds && !liveGlyphIds.has(glyphId)) {
-                return false;
-            }
+            if (liveGlyphIds && !liveGlyphIds.has(glyphId)) return false;
             return true;
         });
     }
-
     /**
      * Build a Yjs binary state from a raw babelfont JSON string, without
      * touching the current font or any bridge. Used to seed the worker's
@@ -6827,7 +5968,6 @@ class FontManager {
     private invalidateWorkerCacheMirror(reason = 'invalidated'): void {
         this.quarantineWorkerMirror(reason);
     }
-
     private readBridgeDrawingYValue(
         glyphName: string,
         drawingId: string
@@ -6842,19 +5982,15 @@ class FontManager {
                   isGlyphDocAwake?: (glyphName: string) => boolean;
               })
             | undefined;
-        if (!bridge?.fontMap) {
-            return undefined;
-        }
-        if (typeof bridge.getAwakeDrawingYValue === 'function') {
+        if (!bridge?.fontMap) return undefined;
+        if (typeof bridge.getAwakeDrawingYValue === 'function')
             return bridge.getAwakeDrawingYValue(glyphName, drawingId);
-        }
         if (typeof bridge.getYValue === 'function') {
             if (
                 typeof bridge.isGlyphDocAwake === 'function' &&
                 !bridge.isGlyphDocAwake(glyphName)
-            ) {
+            )
                 return undefined;
-            }
             return bridge.getYValue(['glyphs', glyphName, 'layers', drawingId]);
         }
         return getYPath(bridge.fontMap, [
@@ -6864,36 +6000,25 @@ class FontManager {
             drawingId
         ]);
     }
-
     private workerDrawingTargetsAreResting(
         drawingTargets: WorkerReplayTarget[]
     ): boolean {
-        if (!drawingTargets.length) {
-            return true;
-        }
-        if (!window.patchSyncEngine?.fontMap) {
-            return true;
-        }
-
+        if (!drawingTargets.length) return true;
+        if (!window.patchSyncEngine?.fontMap) return true;
         for (const target of drawingTargets) {
-            if (!target?.glyphName || !target?.layerId) {
-                continue;
-            }
+            if (!target?.glyphName || !target?.layerId) continue;
             const drawingValue = this.readBridgeDrawingYValue(
                 target.glyphName,
                 target.layerId
             );
-            if (drawingValue === undefined || drawingValue === null) {
-                continue;
-            }
+            if (drawingValue === undefined || drawingValue === null) continue;
             const drawingJson = fromYDrawing(drawingValue);
             if (
                 !drawingJson ||
                 typeof drawingJson !== 'object' ||
                 Array.isArray(drawingJson)
-            ) {
+            )
                 continue;
-            }
             const violation = describeRestingDrawingViolation(
                 omitRestingDrawingRuntimeKeys(
                     drawingJson as Record<string, unknown>
@@ -6908,7 +6033,6 @@ class FontManager {
         }
         return true;
     }
-
     private async sendWorkerYjsUpdate(
         update: Uint8Array,
         changedGlyphs: string[],
@@ -6921,32 +6045,23 @@ class FontManager {
     ): Promise<boolean> {
         const isSupersededSession = this.createSessionFence();
         const runSend = async (): Promise<boolean> => {
-            if (isSupersededSession() || !fontCompilation) {
-                return false;
-            }
-
+            if (isSupersededSession() || !fontCompilation) return false;
             // Bridge initialization starts the authoritative worker seed
             // asynchronously. A commit can arrive while that seed is in
             // flight; queue its incremental delta behind the seed rather than
             // dropping it before Rust has a compatible Y.Doc. This promise is
             // already settled for the steady-state hot path.
             await fontCompilation.awaitWorkerDocumentSync();
-
-            if (isSupersededSession() || !fontCompilation?.isInitialized) {
+            if (isSupersededSession() || !fontCompilation?.isInitialized)
                 return false;
-            }
-
             // A document the worker lost an update for stays refused: its
             // later updates would build on the gap.
             const workerDocumentId = documentId ?? 'font-core';
             if (this._workerMirrorState.kind === 'broken') {
                 const brokenError =
                     this._workerMirrorState.errors.get(workerDocumentId);
-                if (brokenError) {
-                    throw brokenError;
-                }
+                if (brokenError) throw brokenError;
             }
-
             // Quarantine is an exceptional failure state (e.g. a prior
             // applyYjsUpdate throw). Re-seed from the authoritative bridge
             // once so later incremental edits are not stuck forever; this is
@@ -6962,11 +6077,9 @@ class FontManager {
                     isSupersededSession() ||
                     !recovered ||
                     this.workerMirrorState.kind !== 'synced'
-                ) {
+                )
                     return false;
-                }
             }
-
             const hasRefreshMetadata =
                 changedGlyphs.length > 0 ||
                 nonGlyphChangeHints.length > 0 ||
@@ -6994,11 +6107,7 @@ class FontManager {
                     : hasRefreshMetadata
                       ? NO_OP_YJS_UPDATE
                       : update;
-
-            if (!updateToSend.length) {
-                return true;
-            }
-
+            if (!updateToSend.length) return true;
             const normalizedDrawingTargets =
                 normalizeWorkerReplayTargets(drawingTargets);
             // CT-31: In shared-memory unified mode, local commits were just
@@ -7017,7 +6126,6 @@ class FontManager {
                 );
                 return false;
             }
-
             // In shared-memory unified 1-copy mode, main thread DOC_STORE and
             // fontc-worker share the exact same Arc<babelfont::Glyph> instances
             // via SHARED_ACTIVE_FONT. Publish the updated Arc pointer (~2 µs)
@@ -7027,9 +6135,8 @@ class FontManager {
                 if (
                     typeof documentId === 'string' &&
                     documentId.startsWith('catalog:')
-                ) {
+                )
                     return !isSupersededSession();
-                }
                 const metaChanged =
                     invalidateLayoutClosure ||
                     nonGlyphChangeHints.length > 0 ||
@@ -7041,11 +6148,8 @@ class FontManager {
                     metaChanged,
                     mergeIntoExisting: this.isLocalSparseFont?.() === true
                 });
-                if (synced) {
-                    return !isSupersededSession();
-                }
+                if (synced) return !isSupersededSession();
             }
-
             // A glyph delete empties the glyph's map. The worker must still
             // see that packet: it drops the emptied glyph, and a later packet
             // of the same document (an undo of the delete) builds on it.
@@ -7054,9 +6158,7 @@ class FontManager {
                 // glyph, or one loaded since the seed) gets its whole state
                 // first; the worker refuses an update for it otherwise.
                 await fontCompilation.ensureWorkerHoldsDocument(documentId);
-                if (isSupersededSession()) {
-                    return false;
-                }
+                if (isSupersededSession()) return false;
                 const response = await fontCompilation.sendMessage({
                     type: 'applyYjsUpdate',
                     update: updateToSend,
@@ -7069,10 +6171,7 @@ class FontManager {
                     invalidateLayoutClosure,
                     documentId
                 });
-                if (isSupersededSession()) {
-                    return false;
-                }
-
+                if (isSupersededSession()) return false;
                 // Keep incremental worker updates strictly serialized.
                 // Overlapping applyYjsUpdate calls can otherwise race the
                 // worker-side Y.Doc/cache state during rapid GUI edits.
@@ -7089,14 +6188,12 @@ class FontManager {
                         'applyYjsUpdate skipped; worker Y.Doc missing'
                     );
                 }
-
                 if (response?.skipped === 'catalog_document') {
                     // The worker compiles nothing from the catalog rooms
                     // (glyph names come from glyph documents), so skipping
                     // one leaves its cache as coherent as it was.
                     return true;
                 }
-
                 const workerCacheStatus = response?.workerCacheStatus;
                 if (
                     !workerCacheStatus ||
@@ -7114,7 +6211,6 @@ class FontManager {
                     );
                     return false;
                 }
-
                 if (this._workerMirrorState.kind === 'synced') {
                     this._workerMirrorState.documentEpoch =
                         workerCacheStatus.documentEpoch;
@@ -7127,12 +6223,9 @@ class FontManager {
                             workerCacheStatus.fontCacheEpoch;
                     }
                 }
-
                 return true;
             } catch (error) {
-                if (isSupersededSession()) {
-                    return false;
-                }
+                if (isSupersededSession()) return false;
                 if (isTerminalWorkerDocumentError(error)) {
                     // The worker's copy lost an update or is broken. Mark the
                     // document broken and surface the error; nothing retries
@@ -7169,7 +6262,6 @@ class FontManager {
                 throw error;
             }
         };
-
         const queuedSend = this.workerYjsSendQueue
             .catch(() => undefined)
             .then(async () => {
@@ -7179,7 +6271,6 @@ class FontManager {
         this.workerYjsSendQueue = queuedSend.catch(() => undefined);
         return queuedSend;
     }
-
     /**
      * Replace the editing worker's Y.Doc set with the bridge's, in order
      * after any incremental packets already queued.
@@ -7193,17 +6284,13 @@ class FontManager {
             .catch(() => undefined)
             .then(async () => {
                 await this.workerPreviewSendQueue.catch(() => undefined);
-                if (isSupersededSession()) {
-                    return false;
-                }
+                if (isSupersededSession()) return false;
                 // A failed sync is what a reseed repairs: wait for it to
                 // settle, not to succeed.
                 await fontCompilation
                     ?.awaitWorkerDocumentSync()
                     .catch(() => undefined);
-                if (isSupersededSession()) {
-                    return false;
-                }
+                if (isSupersededSession()) return false;
                 this._fusedPreviewOverlay = null;
                 this.clearStagedNonFusedPreviewOverlay();
                 return this.recoverWorkerCacheFromAuthoritativeState(reason, {
@@ -7214,7 +6301,6 @@ class FontManager {
         this.trackWorkerCacheUpdate(queuedReseed);
         return queuedReseed;
     }
-
     private trackWorkerCacheUpdate(work: Promise<unknown>): Promise<void> {
         const previous = this.workerCacheUpdatePromise;
         const tracked = (
@@ -7225,14 +6311,12 @@ class FontManager {
         // only clears the tail slot when no newer update has chained behind it.
         void tracked
             .finally(() => {
-                if (this.workerCacheUpdatePromise === tracked) {
+                if (this.workerCacheUpdatePromise === tracked)
                     this.workerCacheUpdatePromise = null;
-                }
             })
             .catch(() => undefined);
         return tracked;
     }
-
     private createSessionFence(): () => boolean {
         const startSessionEpoch = this.fontSessionEpoch;
         const startedFont = this.currentFont;
@@ -7240,7 +6324,6 @@ class FontManager {
             this.fontSessionEpoch !== startSessionEpoch ||
             this.currentFont !== startedFont;
     }
-
     private enqueueWorkerPreviewSend<T>(
         runSend: (isSupersededSession: () => boolean) => Promise<T>,
         supersededValue: T
@@ -7256,7 +6339,6 @@ class FontManager {
         this.workerPreviewSendQueue = queuedSend.catch(() => undefined);
         return queuedSend;
     }
-
     private async sendWorkerPreviewDrawingOverlay(
         drawingUpdates: Array<{
             glyphName: string;
@@ -7275,14 +6357,9 @@ class FontManager {
             if (
                 !fontCompilation?.isInitialized ||
                 (shouldContinue && !shouldContinue())
-            ) {
+            )
                 return false;
-            }
-
-            if (!drawingUpdates.length) {
-                return true;
-            }
-
+            if (!drawingUpdates.length) return true;
             try {
                 const normalizedDrawingTargets =
                     normalizeWorkerReplayTargets(drawingTargets);
@@ -7296,15 +6373,12 @@ class FontManager {
                         : undefined),
                     invalidateLayoutClosure
                 });
-
                 if (
                     isSupersededSession() ||
                     response?.success === false ||
                     response?.error
-                ) {
+                )
                     return false;
-                }
-
                 return true;
             } catch (error) {
                 console.warn(
@@ -7318,10 +6392,8 @@ class FontManager {
                 return false;
             }
         };
-
         return this.enqueueWorkerPreviewSend(runSend, false);
     }
-
     private async recoverWorkerCacheFromAuthoritativeState(
         reason: string,
         options?: { quiet?: boolean }
@@ -7350,7 +6422,6 @@ class FontManager {
                 `Cannot rebuild the compile worker’s documents without the editor’s documents (${reason}).`
             );
         }
-
         try {
             const recovery = documentSet?.length
                 ? fontCompilation.seedWorkerDocumentSet(documentSet)
@@ -7365,9 +6436,8 @@ class FontManager {
                 fontCompilation.workerDocCacheState.epoch !== seedEpoch ||
                 fontCompilation.workerDocCacheState.replaceEpoch !==
                     seedReplaceEpoch
-            ) {
+            )
                 return false;
-            }
             this.acknowledgeWorkerBridgeReseed();
             if (!options?.quiet) {
                 console.warn(
@@ -7377,9 +6447,7 @@ class FontManager {
             }
             return true;
         } catch (error) {
-            if (isSupersededSession()) {
-                return false;
-            }
+            if (isSupersededSession()) return false;
             console.error(
                 '[FontManager] Failed to recover worker cache from bridge state:',
                 reason,
@@ -7400,7 +6468,6 @@ class FontManager {
             throw error;
         }
     }
-
     /**
      * Mark the editing worker as aligned with the bridge after an explicit
      * bootstrap/rebaseline `seedYdoc`. Clears quarantine so later incremental
@@ -7418,11 +6485,9 @@ class FontManager {
             cacheKind !== 'unseeded' &&
             cacheKind !== 'seeding' &&
             cacheKind !== 'mutating'
-        ) {
+        )
             fontCompilation?.setWorkerCacheDocumentReady(true);
-        }
     }
-
     async forwardWorkerYjsUpdate(
         update: Uint8Array,
         changedGlyphs: string[],
@@ -7444,9 +6509,8 @@ class FontManager {
                 !!this._fusedPreviewOverlay?.kerningUpdates?.length &&
                 !this._fusedPreviewOverlay?.layerUpdates?.length &&
                 !this._fusedPreviewOverlay?.sharedPreviewTargets?.length;
-            if (!hasOnlyKerningPreview || isKerningDoc) {
+            if (!hasOnlyKerningPreview || isKerningDoc)
                 this._fusedPreviewOverlay = null;
-            }
             this.clearStagedNonFusedPreviewOverlay();
         }
         const forwardedUpdatePromise = this.forwardWorkerYjsUpdateInternal(
@@ -7455,10 +6519,8 @@ class FontManager {
             options
         );
         this.trackWorkerCacheUpdate(forwardedUpdatePromise);
-
         return await forwardedUpdatePromise;
     }
-
     private async forwardWorkerYjsUpdateInternal(
         update: Uint8Array,
         changedGlyphs: string[],
@@ -7473,7 +6535,6 @@ class FontManager {
         const normalizedDrawingTargets = normalizeWorkerReplayTargets(
             options?.layerTargets || []
         );
-
         const sent = await this.sendWorkerYjsUpdate(
             update,
             normalizedChangedGlyphs,
@@ -7484,30 +6545,23 @@ class FontManager {
             options?.documentId,
             options?.skipRestingCheck === true
         );
-
-        if (!sent) {
-            return false;
-        }
-
+        if (!sent) return false;
         const transmittedDrawingCount =
             normalizedDrawingTargets.length || normalizedChangedGlyphs.length;
         if (transmittedDrawingCount > 0) {
             this._boundaryCrossingStats.submitBatchCalls++;
             this._boundaryCrossingStats.drawingsTransmitted +=
                 transmittedDrawingCount;
-            for (const glyphName of normalizedChangedGlyphs) {
+            for (const glyphName of normalizedChangedGlyphs)
                 this._boundaryCrossingStats.transmittedGlyphs.add(glyphName);
-            }
             for (const target of normalizedDrawingTargets) {
                 this._boundaryCrossingStats.transmittedGlyphs.add(
                     target.glyphName
                 );
             }
         }
-
         return true;
     }
-
     private prepareCompileFacingDrawingUpdate(
         glyphName: string,
         drawingId: string,
@@ -7535,7 +6589,6 @@ class FontManager {
                     : { ...rawDrawingData, width: resolvedWidth }
         };
     }
-
     private indexExplicitDrawingData(
         inputs?: Iterable<ExplicitDrawingCacheInput>
     ): Map<string, Babelfont.Layer> {
@@ -7553,7 +6606,6 @@ class FontManager {
         }
         return explicitDrawingData;
     }
-
     private serializeCompileFacingDrawingUpdate(
         glyphName: string,
         drawingId: string,
@@ -7580,7 +6632,6 @@ class FontManager {
             rawDrawingData
         );
     }
-
     private collectChangedDrawingUpdatesFromTargets(
         targets: Iterable<WorkerReplayTarget>,
         options?: {
@@ -7588,20 +6639,13 @@ class FontManager {
         }
     ): DrawingCacheUpdate[] | null {
         const normalizedTargets = normalizeWorkerReplayTargets(targets);
-        if (normalizedTargets.length === 0) {
-            return [];
-        }
-
+        if (normalizedTargets.length === 0) return [];
         const currentFont = this.currentFont;
-        if (!currentFont) {
-            return null;
-        }
-
+        if (!currentFont) return null;
         const updates: DrawingCacheUpdate[] = [];
         const explicitDrawingData = this.indexExplicitDrawingData(
             options?.explicitDrawingData
         );
-
         for (const target of normalizedTargets) {
             const modelGlyph = currentFont.fontModel?.findGlyph?.(
                 target.glyphName
@@ -7623,10 +6667,8 @@ class FontManager {
                 )
             );
         }
-
         return updates;
     }
-
     private collectChangedDrawingUpdatesFromModel(
         glyphNames: Iterable<string>,
         preferredDrawingId?: string | null,
@@ -7635,10 +6677,7 @@ class FontManager {
         }
     ): DrawingCacheUpdate[] | null {
         const currentFont = this.currentFont;
-        if (!currentFont) {
-            return null;
-        }
-
+        if (!currentFont) return null;
         const updates: DrawingCacheUpdate[] = [];
         const explicitDrawingData = this.indexExplicitDrawingData(
             options?.explicitDrawingData
@@ -7657,14 +6696,10 @@ class FontManager {
                           (drawing: any) => drawing?.id === preferredDrawingId
                       )
                 : null;
-
         for (const glyphName of glyphNameList) {
             const modelGlyph = currentFont.fontModel?.findGlyph(glyphName);
             const storedGlyph = this.getGlyph(glyphName);
-            if (!modelGlyph || !storedGlyph?.layers) {
-                return null;
-            }
-
+            if (!modelGlyph || !storedGlyph?.layers) return null;
             const modelDrawings = preferredDrawingId
                 ? [
                       glyphName === sourceGlyphName
@@ -7678,7 +6713,6 @@ class FontManager {
                             )
                   ].filter(Boolean)
                 : modelGlyph.drawings || [];
-
             if (preferredDrawingId && modelDrawings.length === 0) {
                 console.warn(
                     '[FontManager] Failed to resolve matching drawing for dependent glyph',
@@ -7689,12 +6723,9 @@ class FontManager {
                     }
                 );
             }
-
             for (const modelDrawing of modelDrawings) {
                 const drawingId = modelDrawing?.id;
-                if (typeof drawingId !== 'string' || !drawingId) {
-                    return null;
-                }
+                if (typeof drawingId !== 'string' || !drawingId) return null;
                 updates.push(
                     this.serializeCompileFacingDrawingUpdate(
                         glyphName,
@@ -7705,10 +6736,8 @@ class FontManager {
                 );
             }
         }
-
         return updates;
     }
-
     private async submitDrawingUpdatesToWorkerPreview(
         updates: DrawingCacheUpdate[],
         options?: {
@@ -7716,21 +6745,14 @@ class FontManager {
             shouldContinue?: () => boolean;
         }
     ): Promise<boolean> {
-        if (!this.currentFont || !fontCompilation?.isInitialized) {
-            return false;
-        }
-
-        if (!updates.length) {
-            return true;
-        }
-
+        if (!this.currentFont || !fontCompilation?.isInitialized) return false;
+        if (!updates.length) return true;
         try {
             const normalizedUpdates = updates.map((update) => ({
                 glyphName: update.glyphName,
                 layerId: update.layerId,
                 layerData: this.normalizeDrawingForRust(update.layerData)
             }));
-
             const generation = ++this._nonFusedPreviewGeneration;
             const applied = await this.sendWorkerPreviewDrawingOverlay(
                 normalizedUpdates,
@@ -7772,7 +6794,6 @@ class FontManager {
             return false;
         }
     }
-
     /**
      * Snapshot the running JS ↔ Rust/worker boundary-crossing counters.
      * Call {@link resetBoundaryCrossingStats} at the start of an edit
@@ -7790,7 +6811,6 @@ class FontManager {
             fullFontCrossings: this._boundaryCrossingStats.fullFontCrossings
         };
     }
-
     /**
      * Read-only sizes for the Preferences memory breakdown. Does not
      * serialize the font or walk model wrappers.
@@ -7819,7 +6839,6 @@ class FontManager {
             glyphOrderCache: this.glyphOrderCache
         };
     }
-
     /**
      * Reset the running boundary-crossing counters. Tests and the AI
      * profiling harness call this between edits to measure per-edit
@@ -7831,7 +6850,6 @@ class FontManager {
         this._boundaryCrossingStats.fullFontCrossings = 0;
         this._boundaryCrossingStats.transmittedGlyphs.clear();
     }
-
     /**
      * Record a full-font crossing (`storeFontJson`). Centralised so the
      * boundary-crossing counters cover every full-font path.
@@ -7839,32 +6857,22 @@ class FontManager {
     recordFullFontCrossing(): void {
         this._boundaryCrossingStats.fullFontCrossings++;
     }
-
     async refreshWorkerCacheForReplayTargets(
         targets: Iterable<WorkerReplayTarget>
     ): Promise<boolean> {
         const refreshPromise = (async () => {
             const currentFont = this.currentFont;
-            if (!currentFont || !fontCompilation?.isInitialized) {
-                return false;
-            }
-
+            if (!currentFont || !fontCompilation?.isInitialized) return false;
             const normalizedTargets = normalizeWorkerReplayTargets(targets);
-            if (!normalizedTargets.length) {
-                return false;
-            }
-
+            if (!normalizedTargets.length) return false;
             // Worker mutation arrives via forwarded bridge Yjs updates; await
             // that sync here so a failed worker sync is surfaced as an error.
             await fontCompilation.awaitWorkerDocumentSync();
-
             return true;
         })();
-
         this.trackWorkerCacheUpdate(refreshPromise);
         return await refreshPromise;
     }
-
     /**
      * Looks for a font-level format_specific key in the current font
      *
@@ -7874,7 +6882,6 @@ class FontManager {
     getFormatSpecific(key: string): any {
         return this.currentFont?.babelfontData?.format_specific?.[key];
     }
-
     /**
      * Sets a font-level format_specific key in the current font
      *
@@ -7883,22 +6890,17 @@ class FontManager {
      */
     setFormatSpecific(key: string, value: any) {
         if (this.currentFont?.babelfontData) {
-            if (!this.currentFont.babelfontData.format_specific) {
+            if (!this.currentFont.babelfontData.format_specific)
                 this.currentFont.babelfontData.format_specific = {};
-            }
             this.currentFont.babelfontData.format_specific[key] = value;
         }
     }
-
     fetchGlyphData(glyphName: string): GlyphData | null {
         let glyph = this.getGlyph(glyphName);
-        if (!glyph) {
-            return null;
-        }
+        if (!glyph) return null;
         let stationIds = new Set<string>();
-        for (let station of this.currentFont!.babelfontData.masters) {
+        for (let station of this.currentFont!.babelfontData.masters)
             stationIds.add(station.id);
-        }
         let drawingsData: any[] = [];
         for (let drawing of glyph.layers || []) {
             // Include non-background drawings that are either:
@@ -7919,7 +6921,6 @@ class FontManager {
                 const hasBraceLocation =
                     !!drawing.location &&
                     Object.keys(drawing.location).length > 0;
-
                 if (
                     isDefaultDrawing ||
                     (isAssociatedDrawing && hasBraceLocation)
@@ -7939,7 +6940,6 @@ class FontManager {
         }
         const axes = this.currentFont!.babelfontData.axes || [];
         let axes_order = axes.map((axis: Babelfont.Axis) => axis.tag);
-
         let stationsData: any[] = [];
         for (let station of this.currentFont!.babelfontData
             .masters as Babelfont.Master[]) {
@@ -7967,7 +6967,6 @@ class FontManager {
             axesOrder: axes_order
         };
     }
-
     serializeDrawingForCommittedSync(
         glyphName: string,
         drawingId: string,
@@ -7985,7 +6984,6 @@ class FontManager {
             options
         );
     }
-
     async saveDrawingData(
         glyphName: string,
         drawingId: string,
@@ -8004,11 +7002,9 @@ class FontManager {
             );
             return;
         }
-
         const isInteractiveEdit =
             changeSource.startsWith('mouse-drag') ||
             changeSource.startsWith('keyboard');
-
         let glyph = this.getGlyph(glyphName);
         if (!glyph) {
             console.error(
@@ -8017,7 +7013,6 @@ class FontManager {
             );
             return;
         }
-
         if (!glyph.layers) {
             console.error(
                 `[FontManager]`,
@@ -8025,7 +7020,6 @@ class FontManager {
             );
             return;
         }
-
         const rustDocHandle = getRustDocHandle(this.currentFont?.babelfontData);
         const modelDocHandle = getRustDocHandle(
             this.currentFont?.fontModel?.toJSON?.()
@@ -8064,75 +7058,53 @@ class FontManager {
                 );
                 return;
             }
-
             this.syncSerializedDrawingIntoObjectModel(
                 glyphName,
                 drawingId,
                 storedDrawing
             );
         }
-
         // Local drawing saves mutate the authoritative font object in place.
         // Re-point the bridge snapshot immediately so the subsequent Yjs sync
         // diffs against the just-saved drawing instead of a stale detached JSON.
         window.patchSyncEngine?.setFontJson?.(this.currentFont!.babelfontData);
-
-        if (isInteractiveEdit) {
-            this.pendingBabelfontJsonSyncAfterDrag = true;
-        } else {
-            if (!this.syncBabelfontJsonFromCurrentModel()) {
-                return;
-            }
+        if (isInteractiveEdit) this.pendingBabelfontJsonSyncAfterDrag = true;
+        else {
+            if (!this.syncBabelfontJsonFromCurrentModel()) return;
             this.pendingBabelfontJsonSyncAfterDrag = false;
         }
-
-        if (isInteractiveEdit) {
-            this.clearEditingCompileContext();
-        } else {
-            this.setEditingCompileContext(changeSource, null);
-        }
-
+        if (isInteractiveEdit) this.clearEditingCompileContext();
+        else this.setEditingCompileContext(changeSource, null);
         if (isInteractiveEdit) {
             this.currentFont!.markDirty(changeSource, {
                 requestEditingCompile: false
             });
-        } else {
-            this.currentFont!.markDirty(changeSource);
-        }
+        } else this.currentFont!.markDirty(changeSource);
         await this.updateDirtyIndicator();
     }
-
     /**
      * Re-seed the Rust worker document from the authoritative bridge state.
      * Kept for API compatibility; does not encode whole drawings into Yjs.
      */
     async forceFullWorkerCacheUpdate(): Promise<void> {
-        if (!this.currentFont || !fontCompilation?.isInitialized) {
-            return;
-        }
-
+        if (!this.currentFont || !fontCompilation?.isInitialized) return;
         const cacheUpdatePromise = (async () => {
             this.pendingBabelfontJsonSyncAfterDrag = false;
             await this.recoverWorkerCacheFromAuthoritativeState(
                 'forceFullWorkerCacheUpdate'
             );
         })();
-
         this.trackWorkerCacheUpdate(cacheUpdatePromise);
         await cacheUpdatePromise;
     }
-
     async awaitWorkerCacheUpdate(): Promise<void> {
         while (this.workerCacheUpdatePromise) {
             const current = this.workerCacheUpdatePromise;
             // A failed worker update is surfaced to the caller.
             await current;
-            if (this.workerCacheUpdatePromise === current) {
-                return;
-            }
+            if (this.workerCacheUpdatePromise === current) return;
         }
     }
-
     private normalizeGlyphNames(glyphNames?: Iterable<unknown>): string[] {
         return Array.from(
             new Set(
@@ -8143,7 +7115,6 @@ class FontManager {
             )
         );
     }
-
     private dispatchGlyphChangedEvent(
         uniqueGlyphNames: string[],
         drawingId?: string | null,
@@ -8173,7 +7144,6 @@ class FontManager {
                       };
         window.dispatchEvent(new CustomEvent('glyphChanged', { detail }));
     }
-
     async refreshGlyphsAfterModelBatch(
         glyphNames: Iterable<string>,
         drawingId?: string | null,
@@ -8186,25 +7156,16 @@ class FontManager {
         const refreshPromise = (async () => {
             const currentFont = this.currentFont;
             const uniqueGlyphNames = this.normalizeGlyphNames(glyphNames);
-
-            if (!currentFont || !uniqueGlyphNames.length) {
-                return;
-            }
-
+            if (!currentFont || !uniqueGlyphNames.length) return;
             // With PatchSyncEngine, worker mutation already flows through
             // forwardWorkerYjsUpdate; do not whole-drawing encode.
             // Without a bridge, still avoid deleted submit paths — dispatch only.
-            if (options?.dispatchGlyphChanged === false) {
-                return;
-            }
-
+            if (options?.dispatchGlyphChanged === false) return;
             this.dispatchGlyphChangedEvent(uniqueGlyphNames, drawingId);
         })();
-
         this.trackWorkerCacheUpdate(refreshPromise);
         await refreshPromise;
     }
-
     async stageLiveDragPreviewFromModel(
         glyphNamesOrTargets: Iterable<string> | Iterable<WorkerReplayTarget>,
         drawingId?: string | null,
@@ -8231,18 +7192,13 @@ class FontManager {
                     ? (glyphNamesOrTargets as Iterable<WorkerReplayTarget>)
                     : null)
         );
-
         const uniqueGlyphNames =
             explicitTargets.length > 0
                 ? this.normalizeGlyphNames(
                       explicitTargets.map((target) => target.glyphName)
                   )
                 : this.normalizeGlyphNames(glyphNamesOrTargets);
-
-        if (!this.currentFont || uniqueGlyphNames.length === 0) {
-            return;
-        }
-
+        if (!this.currentFont || uniqueGlyphNames.length === 0) return;
         const previewPromise = (async () => {
             const canUseSharedPreview =
                 (options?.fuseWithNextCompile ||
@@ -8277,7 +7233,6 @@ class FontManager {
                 };
                 return;
             }
-
             const collectOptions = options?.explicitDrawingData
                 ? { explicitDrawingData: options.explicitDrawingData }
                 : undefined;
@@ -8292,7 +7247,6 @@ class FontManager {
                           drawingId,
                           collectOptions
                       );
-
             if (
                 (options?.fuseWithNextCompile ||
                     options?.dispatchGlyphChanged === false) &&
@@ -8325,7 +7279,6 @@ class FontManager {
                     (await this.submitDrawingUpdatesToWorkerPreview(
                         pendingDrawingUpdates
                     ));
-
                 if (!updatedIncrementally) {
                     throw new Error(
                         'Incremental worker preview overlay failed during live drag refresh'
@@ -8337,43 +7290,32 @@ class FontManager {
                 stagedAt: performance.now()
             };
         })();
-
         this.trackWorkerCacheUpdate(previewPromise);
         await previewPromise;
-
-        if (options?.dispatchGlyphChanged === false) {
-            return;
-        }
-
+        if (options?.dispatchGlyphChanged === false) return;
         this.dispatchGlyphChangedEvent(
             uniqueGlyphNames,
             drawingId,
             explicitTargets
         );
     }
-
     private consumeStagedLinkedPreview(
         maxAgeMs: number
     ): DrawingCacheUpdate[] | null {
         const current = this._consumeStagedLinkedPreviewEntry(maxAgeMs);
-        if (!current) {
-            return null;
-        }
+        if (!current) return null;
         return current.updates ?? null;
     }
-
     private _consumeStagedLinkedPreviewEntry(maxAgeMs: number): {
         updates?: DrawingCacheUpdate[];
         targets?: WorkerReplayTarget[];
     } | null {
         const current = this._stagedLinkedPreview;
         this._stagedLinkedPreview = null;
-        if (!current || performance.now() - current.stagedAt >= maxAgeMs) {
+        if (!current || performance.now() - current.stagedAt >= maxAgeMs)
             return null;
-        }
         return current;
     }
-
     /**
      * Post the drawings staged last to the linked windows, so they follow the
      * gesture before it commits (see linked-live-preview.ts).
@@ -8385,36 +7327,26 @@ class FontManager {
         const stagedEntry = this._consumeStagedLinkedPreviewEntry(
             LINKED_PREVIEW_STAGE_MAX_AGE_MS
         );
-        if (!stagedEntry) {
-            return;
-        }
+        if (!stagedEntry) return;
         const layerIds = stagedEntry.updates
             ? stagedEntry.updates.map((update) => update.layerId)
             : (stagedEntry.targets ?? []).map((target) => target.layerId);
-        if (layerIds.length === 0) {
-            return;
-        }
+        if (layerIds.length === 0) return;
         window.patchSyncEngine?.noteLivePreviewTick?.(layerIds);
-        if (!sync?.hasLinkedPeers?.()) {
-            return;
-        }
+        if (!sync?.hasLinkedPeers?.()) return;
         const staged =
             stagedEntry.updates ??
             this.collectChangedDrawingUpdatesFromTargets(
                 stagedEntry.targets ?? []
             );
-        if (!staged?.length) {
-            return;
-        }
+        if (!staged?.length) return;
         const model: LivePreviewDrawingRecord[] = [];
         for (const update of staged) {
             const drawing = this.currentFont?.fontModel
                 ?.findGlyph?.(update.glyphName)
                 ?.findDrawingById?.(update.layerId);
             // Automatic drawings recompose in the receiving window.
-            if (!drawing || drawing.isAutomaticAlignedDrawing?.()) {
-                continue;
-            }
+            if (!drawing || drawing.isAutomaticAlignedDrawing?.()) continue;
             const drawingData = drawing.toJSON?.();
             if (drawingData && typeof drawingData === 'object') {
                 model.push({
@@ -8441,23 +7373,17 @@ class FontManager {
             compile
         });
     }
-
     private async drainPendingWorkerCacheUpdates(
         shouldContinue?: () => boolean
     ): Promise<boolean> {
         for (let attempt = 0; attempt < 5; attempt += 1) {
             const pending = this.workerCacheUpdatePromise;
-            if (!pending) {
-                break;
-            }
+            if (!pending) break;
             await pending.catch(() => undefined);
-            if (shouldContinue && !shouldContinue()) {
-                return false;
-            }
+            if (shouldContinue && !shouldContinue()) return false;
         }
         return !shouldContinue || shouldContinue();
     }
-
     /**
      * Stage a collaborator’s cascade, recomposed here ahead of its documents
      * (see remote-cascade-preview.ts), as the worker’s preview overlay. It
@@ -8468,9 +7394,7 @@ class FontManager {
         targets: WorkerReplayTarget[],
         options?: { shouldCommit?: () => boolean }
     ): Promise<boolean> {
-        if (!this.currentFont || !fontCompilation?.isInitialized) {
-            return false;
-        }
+        if (!this.currentFont || !fontCompilation?.isInitialized) return false;
         const isSupersededSession = this.createSessionFence();
         // A remote cascade preview uses applyPreviewDrawingOverlay directly
         // and triggers a live-drag-worker-preview compile; never let it sweep
@@ -8479,18 +7403,14 @@ class FontManager {
         const shouldContinue = () =>
             !isSupersededSession() &&
             (!options?.shouldCommit || options.shouldCommit());
-        if (!(await this.drainPendingWorkerCacheUpdates(shouldContinue))) {
+        if (!(await this.drainPendingWorkerCacheUpdates(shouldContinue)))
             return false;
-        }
         const updates = this.collectChangedDrawingUpdatesFromTargets(targets);
-        if (!updates?.length || !shouldContinue()) {
-            return false;
-        }
+        if (!updates?.length || !shouldContinue()) return false;
         return this.submitDrawingUpdatesToWorkerPreview(updates, {
             shouldContinue
         });
     }
-
     /** A linked window stages what the editing window posted. */
     async stageLinkedLivePreviewOverlay(
         records: LivePreviewDrawingRecord[]
@@ -8501,12 +7421,10 @@ class FontManager {
             !(await this.drainPendingWorkerCacheUpdates(
                 () => !isSupersededSession()
             ))
-        ) {
+        )
             return false;
-        }
         return this.submitDrawingUpdatesToWorkerPreview(records);
     }
-
     /**
      * Stage a transient kerning preview overlay (LTR or RTL, glyph or group keys)
      * to be fused into the next `previewOverlayAndCompile` worker RPC.
@@ -8524,9 +7442,8 @@ class FontManager {
             !this.currentFont ||
             !updates.length ||
             !fontCompilation.supportsFusedPreviewCompile?.()
-        ) {
+        )
             return false;
-        }
         this.clearStagedNonFusedPreviewOverlay();
         this._fusedPreviewOverlay = mergeFusedPreviewOverlay(
             this._fusedPreviewOverlay,
@@ -8538,12 +7455,10 @@ class FontManager {
         );
         return true;
     }
-
     private clearStagedNonFusedPreviewOverlay(): void {
         this._stagedNonFusedPreviewOverlay = null;
         this._nonFusedPreviewGeneration += 1;
     }
-
     /**
      * Drop any staged JS-side fused preview overlay without touching the
      * worker (used when authoritative document replaces/reseeds already clear
@@ -8553,12 +7468,9 @@ class FontManager {
         this._fusedPreviewOverlay = null;
         this.clearStagedNonFusedPreviewOverlay();
     }
-
     private enqueueClearPreviewOverlay(warnMessage: string): Promise<void> {
         this.clearStagedNonFusedPreviewOverlay();
-        if (!fontCompilation?.isInitialized) {
-            return Promise.resolve();
-        }
+        if (!fontCompilation?.isInitialized) return Promise.resolve();
         return this.enqueueWorkerPreviewSend(async () => {
             try {
                 await fontCompilation.sendMessage({
@@ -8569,23 +7481,19 @@ class FontManager {
             }
         }, undefined);
     }
-
     clearStagedLinkedPreview(): void {
         this._stagedLinkedPreview = null;
     }
-
     clearLiveDragPreview(options?: { notifyPeers?: boolean }): void {
         this._stagedLinkedPreview = null;
         this._fusedPreviewOverlay = null;
         this.clearStagedNonFusedPreviewOverlay();
-        if (options?.notifyPeers !== false) {
+        if (options?.notifyPeers !== false)
             window.windowSync?.endLivePreview?.();
-        }
         void this.enqueueClearPreviewOverlay(
             '[FontManager] Failed to clear worker preview drawing overlay:'
         );
     }
-
     /**
      * Drop a collaborator cascade's preview overlay. Only an update the
      * worker takes drops it otherwise, and a preview reverted to drawings
@@ -8614,10 +7522,7 @@ export default fontManager;
 
 // Wait for font compilation system to be ready
 async function fontCompilationReady(): Promise<boolean> {
-    if (fontCompilation?.isInitialized) {
-        return true;
-    }
-
+    if (fontCompilation?.isInitialized) return true;
     const initialized = await fontCompilation.initialize();
     if (!initialized) {
         console.error(
@@ -8626,7 +7531,6 @@ async function fontCompilationReady(): Promise<boolean> {
         );
         return false;
     }
-
     return true;
 }
 
@@ -8678,16 +7582,13 @@ function waitForInitialOverviewRender(openSessionId: string): Promise<void> {
     if (
         !(window as Window & { glyphOverviewInstance?: unknown })
             .glyphOverviewInstance
-    ) {
+    )
         return Promise.resolve();
-    }
     return new Promise<void>((resolve) => {
         const onOverviewRendered = (event: Event) => {
             const detail = (event as CustomEvent<{ openSessionId?: string }>)
                 .detail;
-            if (detail?.openSessionId !== openSessionId) {
-                return;
-            }
+            if (detail?.openSessionId !== openSessionId) return;
             window.removeEventListener(
                 'overviewInitialRenderComplete',
                 onOverviewRendered
@@ -8709,9 +7610,8 @@ function releaseStartupInteractivity(
         !isActiveOpenSession(openSessionId) ||
         fontOpenSessionState.kind === 'idle' ||
         fontOpenSessionState.interactivityReleased
-    ) {
+    )
         return;
-    }
     fontOpenSessionState.interactivityReleased = true;
     window.autoCompileManager?.setStartupBlocked?.(false);
     emitOpenLifecycle(openSessionId, 'startupInteractivityReleased', {
@@ -8737,20 +7637,16 @@ async function releaseStartupGates(
     if (
         !isActiveOpenSession(openSessionId) ||
         fontOpenSessionState.kind === 'idle'
-    ) {
+    )
         return;
-    }
     const session = fontOpenSessionState;
     fontOpenSessionState = { kind: 'idle' };
     clearActiveOpenSessionResources(session);
-
     if (!session.interactivityReleased) {
         window.autoCompileManager?.setStartupBlocked?.(false);
         endStartupInteractionLock();
     }
-
     emitOpenLifecycle(openSessionId, 'startupReleased', { reason });
-
     if (dispatchReady) {
         const overviewRender = waitForInitialOverviewRender(openSessionId);
         window.dispatchEvent(
@@ -8766,9 +7662,7 @@ async function releaseStartupGates(
         await overviewRender;
     }
     endLoadingCursor();
-    if (session.spanId) {
-        timelineSpanEnd(session.spanId);
-    }
+    if (session.spanId) timelineSpanEnd(session.spanId);
 }
 
 async function finalizeStartupReadiness(openSessionId: string): Promise<void> {
@@ -8777,9 +7671,8 @@ async function finalizeStartupReadiness(openSessionId: string): Promise<void> {
         fontOpenSessionState.openSessionId !== openSessionId ||
         !fontOpenSessionState.canvasReady ||
         !fontOpenSessionState.modelLoaded
-    ) {
+    )
         return;
-    }
     fontOpenSessionState = {
         kind: 'finalizing',
         openSessionId: fontOpenSessionState.openSessionId,
@@ -8792,11 +7685,9 @@ async function finalizeStartupReadiness(openSessionId: string): Promise<void> {
         canvasListener: fontOpenSessionState.canvasListener,
         timeoutId: fontOpenSessionState.timeoutId
     };
-
     try {
-        if (window.glyphCanvas) {
+        if (window.glyphCanvas)
             await ensureStartupStateReady(window.glyphCanvas);
-        }
         emitOpenLifecycle(openSessionId, 'startupStateReady');
         await releaseStartupGates(openSessionId, 'canvas+state-ready');
     } catch (error) {
@@ -8819,10 +7710,8 @@ window.addEventListener('fontLoaded', async (event: Event) => {
     const currentCloudAssetId = window.cloudPlugin?.activeAssetId;
     // Cloud open sets activeAssetId before dispatching fontLoaded. Tearing
     // that session down here left URL/invitee opens with no font installed.
-    if (!incomingCloudAssetId || currentCloudAssetId !== incomingCloudAssetId) {
+    if (!incomingCloudAssetId || currentCloudAssetId !== incomingCloudAssetId)
         window.cloudPlugin?.disconnectFromRoom?.();
-    }
-
     // CW-211b: Clear stale worker cache readiness synchronously BEFORE
     // `await fontCompilationReady()`. For a linked-window snapshot open,
     // `WindowSync` dispatches `fontLoaded` and immediately calls
@@ -8837,30 +7726,20 @@ window.addEventListener('fontLoaded', async (event: Event) => {
     fullFontCompilation.setCompileFeatureOverlay('');
     fullFontCompilation.resetStoreFontJsonState();
     fullFontCompilation.lastEditingSubsetKey = null;
-
-    if (!(await fontCompilationReady())) {
-        return;
-    }
-
+    if (!(await fontCompilationReady())) return;
     cancelActiveOpenSession();
-
     const openSessionSpanId = timelineSpanStart('font.openSession');
     const detail = (event as CustomEvent).detail;
     const openSessionId = createOpenSessionId();
     const openedAt = performance.now();
-
     try {
         // Each open must re-run URL/state restore; otherwise a concurrent setFont
         // can keep stomping axes to the font default after the first session.
         resetStartupStateReady();
-
         // A replaced font opens in text mode. The URL and state manager still
         // hold the previous font's edit-mode cursor, which the restore above
         // must not apply to a different font.
-        if (fontManager?.currentFont) {
-            clearEditCursorForReplacedFont();
-        }
-
+        if (fontManager?.currentFont) clearEditCursorForReplacedFont();
         // Listen before loading: a compile still landing from an earlier open
         // in this window can shape and signal this session while its font
         // loads, and the canvas sends that signal once per session.
@@ -8869,20 +7748,17 @@ window.addEventListener('fontLoaded', async (event: Event) => {
             if (
                 canvasDetail?.openSessionId &&
                 canvasDetail.openSessionId !== openSessionId
-            ) {
+            )
                 return;
-            }
             if (
                 fontOpenSessionState.kind !== 'loading' ||
                 fontOpenSessionState.openSessionId !== openSessionId
-            ) {
+            )
                 return;
-            }
             fontOpenSessionState.canvasReady = true;
             emitOpenLifecycle(openSessionId, 'canvasInitialReady');
             void finalizeStartupReadiness(openSessionId);
         };
-
         fontOpenSessionState = {
             kind: 'loading',
             openSessionId,
@@ -8899,14 +7775,11 @@ window.addEventListener('fontLoaded', async (event: Event) => {
         };
         beginStartupInteractionLock();
         window.addEventListener('canvasInitialReady', canvasListener);
-
         emitOpenLifecycle(openSessionId, 'fontLoaded', {
             path: detail.path,
             sourcePluginId: detail.sourcePlugin?.id || null
         });
-
         window.autoCompileManager?.setStartupBlocked?.(true);
-
         // Load font into font manager. A linked snapshot already built the
         // object from the main window's resident shards.
         const residentFontData = (
@@ -8950,21 +7823,14 @@ window.addEventListener('fontLoaded', async (event: Event) => {
             const sourceSnapshot = (
                 detail as { sourceSnapshot?: SourceSnapshot }
             ).sourceSnapshot;
-            if (sourceSnapshot && fontManager!.currentFont) {
+            if (sourceSnapshot && fontManager!.currentFont)
                 applySourceSnapshot(fontManager!.currentFont, sourceSnapshot);
-            }
         }
-
-        if (!isActiveOpenSession(openSessionId)) {
-            return;
-        }
-
+        if (!isActiveOpenSession(openSessionId)) return;
         emitOpenLifecycle(openSessionId, 'loadFontComplete', {
             openedAt
         });
-
         releaseStartupInteractivity(openSessionId, 'font-model-ready');
-
         if (
             fontOpenSessionState.kind === 'loading' &&
             fontOpenSessionState.openSessionId === openSessionId
@@ -8972,15 +7838,10 @@ window.addEventListener('fontLoaded', async (event: Event) => {
             fontOpenSessionState.modelLoaded = true;
             void finalizeStartupReadiness(openSessionId);
         }
-
         // Update display
         await fontManager!.onOpened();
-        if (!isActiveOpenSession(openSessionId)) {
-            return;
-        }
-
+        if (!isActiveOpenSession(openSessionId)) return;
         emitOpenLifecycle(openSessionId, 'onOpenedComplete');
-
         // Trigger initial editing compile and capture the first result.
         emitOpenLifecycle(openSessionId, 'editingCompileStart');
         window.addEventListener(
@@ -8993,7 +7854,6 @@ window.addEventListener('fontLoaded', async (event: Event) => {
             },
             { once: true }
         );
-
         fontManager!.compileEditingFont().catch((error) => {
             console.error(
                 '[FontManager]',
@@ -9001,14 +7861,11 @@ window.addEventListener('fontLoaded', async (event: Event) => {
                 error
             );
         });
-
         const activeSessionForTimer = getActiveOpenSession(openSessionId);
         if (activeSessionForTimer) {
             activeSessionForTimer.timeoutId = window.setTimeout(() => {
                 const currentSession = getActiveOpenSession(openSessionId);
-                if (!currentSession) {
-                    return;
-                }
+                if (!currentSession) return;
                 const startupFinalizeStarted =
                     currentSession.kind === 'finalizing';
                 const canvasReady =
@@ -9023,7 +7880,6 @@ window.addEventListener('fontLoaded', async (event: Event) => {
                         startupFinalizeStarted
                     }
                 );
-
                 // The deadline releases without waiting for the restore: parts
                 // of it wait for animation frames, which a background tab or
                 // hidden pane never runs, so waiting here held `fontReady` back
@@ -9039,7 +7895,6 @@ window.addEventListener('fontLoaded', async (event: Event) => {
                         }
                     );
                 }
-
                 void releaseStartupGates(
                     openSessionId,
                     'startup-ready-timeout'
@@ -9049,7 +7904,6 @@ window.addEventListener('fontLoaded', async (event: Event) => {
     } catch (error) {
         void releaseStartupGates(openSessionId, 'error', false);
         timelineMark('font.openSession.error');
-
         console.error('[FontManager]', 'Failed to initialize font manager:');
         console.error(
             '[FontManager]',

@@ -1,12 +1,3 @@
-/**
- * PatchSyncEngine — Central patch-driven sync processor.
- *
- * Every mutation to the babelfont model goes through this class.
- * It keeps a Yjs Y.Doc in sync with the JSON, maintains the change log
- * (the only undo/redo source, replayed per history item), and broadcasts
- * updates to other windows via BroadcastChannel.
- */
-
 import { MAX_YJS_PACKET_BYTES } from './generated/collab-protocol-limits';
 import * as Y from './rust-yrs';
 import { extractRootMapStringValuesV1, inspectYjsUpdateV1 } from './rust-yrs';
@@ -269,9 +260,8 @@ function collectKerningPairsByBucket(
 ): Map<string, Map<string, unknown>> {
     const byBucket = new Map<string, Map<string, unknown>>();
     if (includeEmptyRooms) {
-        for (const documentId of kerningRoomIds(layout)) {
+        for (const documentId of kerningRoomIds(layout))
             byBucket.set(documentId, new Map());
-        }
     }
     for (const station of Array.isArray(stations) ? stations : []) {
         const record = (station ?? {}) as Record<string, unknown>;
@@ -296,11 +286,6 @@ function collectKerningPairsByBucket(
     return byBucket;
 }
 
-/**
- * One envelope for the packets of a held send. A burst writes the same value
- * many times; the room and its collaborators need the change once, from the
- * value before the burst to the value after it, under the burst’s own label.
- */
 function mergeBurstEnvelopes(
     envelopes: CollaborationMessageEnvelope[],
     documentId: string,
@@ -316,9 +301,8 @@ function mergeBurstEnvelopes(
         }
         return merged;
     };
-    if (!isBurst) {
+    if (!isBurst)
         return requireMerged(mergeEnvelopesForWire(envelopes, { documentId }));
-    }
     const collapsed: CollaborationMessageEnvelope['changes'] = [];
     for (const change of envelopes.flatMap((envelope) => envelope.changes)) {
         const previous = collapsed[collapsed.length - 1];
@@ -612,15 +596,11 @@ function glyphRevisionCommit(
     revision: string
 ): { key: string; size: number } | null {
     const match = /^(.+):(\d+)\/(\d+)-(\d+)$/.exec(revision);
-    if (!match) {
-        return null;
-    }
+    if (!match) return null;
     const first = Number(match[3]);
     const last = Number(match[4]);
     const size = last - first + 1;
-    if (!(size > 1) || size > 100_000) {
-        return null;
-    }
+    if (!(size > 1) || size > 100_000) return null;
     return { key: `${match[1]}:${first}-${last}`, size };
 }
 
@@ -781,15 +761,11 @@ function transactionWroteSomething(
     doc: Y.Doc,
     transaction: Y.Transaction
 ): boolean {
-    if (transaction.deleteSet.clients.size > 0) {
-        return true;
-    }
+    if (transaction.deleteSet.clients.size > 0) return true;
     for (const [client, clock] of Y.decodeStateVector(
         Y.encodeStateVector(doc)
     )) {
-        if (clock > (transaction.beforeState.get(client) ?? 0)) {
-            return true;
-        }
+        if (clock > (transaction.beforeState.get(client) ?? 0)) return true;
     }
     return false;
 }
@@ -817,9 +793,8 @@ const NETWORK_ORIGINS: ReadonlySet<unknown> = new Set<unknown>([
 const EMPTY_YJS_UPDATE: YjsUpdate = new Uint8Array([0, 0]);
 
 function assertCloudAssetMutable(): void {
-    if (window.cloudPlugin?.canMutateCurrentAsset?.() === false) {
+    if (window.cloudPlugin?.canMutateCurrentAsset?.() === false)
         throw new Error('Cloud asset is read-only');
-    }
 }
 
 export type ApplyRemoteUpdateOptions = {
@@ -877,23 +852,14 @@ function keyedCollectionPathsOverlap(
 ): boolean {
     const isMember = (area: string) =>
         area === listKey || area === byIdKey || area === orderKey;
-    if (!isMember(leftArea) || !isMember(rightArea)) {
-        return false;
-    }
-    if (leftArea === orderKey || rightArea === orderKey) {
-        return true;
-    }
+    if (!isMember(leftArea) || !isMember(rightArea)) return false;
+    if (leftArea === orderKey || rightArea === orderKey) return true;
     if (leftArea !== rightArea) {
         // Cross-representation: list path vs *ById path.
         return true;
     }
-    if (
-        leftArea === listKey &&
-        leftSub !== undefined &&
-        rightSub !== undefined
-    ) {
+    if (leftArea === listKey && leftSub !== undefined && rightSub !== undefined)
         return /^\d+$/.test(leftSub) !== /^\d+$/.test(rightSub);
-    }
     return false;
 }
 
@@ -918,9 +884,7 @@ function historyPathSegmentsOverlap(
     leftSegments: string[],
     rightSegments: string[]
 ): boolean {
-    if (!leftSegments.length || !rightSegments.length) {
-        return false;
-    }
+    if (!leftSegments.length || !rightSegments.length) return false;
     const shared = Math.min(leftSegments.length, rightSegments.length);
     let prefixMatches = true;
     for (let index = 0; index < shared; index += 1) {
@@ -929,10 +893,7 @@ function historyPathSegmentsOverlap(
             break;
         }
     }
-    if (prefixMatches) {
-        return true;
-    }
-
+    if (prefixMatches) return true;
     if (
         leftSegments.length >= 5 &&
         rightSegments.length >= 5 &&
@@ -945,25 +906,20 @@ function historyPathSegmentsOverlap(
     ) {
         const leftArea = leftSegments[4];
         const rightArea = rightSegments[4];
-
         if (
             (leftArea === 'geometryTopology' &&
                 DRAWING_ALL_GEOMETRY_AREAS.has(rightArea)) ||
             (rightArea === 'geometryTopology' &&
                 DRAWING_ALL_GEOMETRY_AREAS.has(leftArea))
-        ) {
+        )
             return true;
-        }
-
         if (
             (leftArea === 'shapes' &&
                 DRAWING_GEOMETRY_STORAGE_AREAS.has(rightArea)) ||
             (rightArea === 'shapes' &&
                 DRAWING_GEOMETRY_STORAGE_AREAS.has(leftArea))
-        ) {
+        )
             return true;
-        }
-
         if (
             keyedCollectionPathsOverlap(
                 leftArea,
@@ -983,11 +939,9 @@ function historyPathSegmentsOverlap(
                 'guidesById',
                 'guideOrder'
             )
-        ) {
+        )
             return true;
-        }
     }
-
     // `layerOrder` overlaps another `layerOrder` edit, a whole-`layers` list
     // write (length 3), or a numeric-indexed `layers.<digits>` path whose slot
     // shifts on reorder. Keyed-by-ID `layers.<drawingId>.*` entries live in a
@@ -1008,10 +962,8 @@ function historyPathSegmentsOverlap(
                 layersOverlapLayerOrder(rightSegments))) ||
             (rightSegments[2] === 'layerOrder' &&
                 layersOverlapLayerOrder(leftSegments)))
-    ) {
+    )
         return true;
-    }
-
     if (
         leftSegments.length >= 2 &&
         rightSegments.length >= 2 &&
@@ -1026,10 +978,8 @@ function historyPathSegmentsOverlap(
             'featuresById',
             'featureOrder'
         )
-    ) {
+    )
         return true;
-    }
-
     return false;
 }
 
@@ -1042,9 +992,7 @@ type KerningPairTarget = {
 function parseKerningPairTarget(
     pathSegments: ReadonlyArray<string | number>
 ): KerningPairTarget | null {
-    if (pathSegments.length !== 4 || pathSegments[0] !== 'masters') {
-        return null;
-    }
+    if (pathSegments.length !== 4 || pathSegments[0] !== 'masters') return null;
     const stationIndex = Number(pathSegments[1]);
     const field = pathSegments[2];
     if (
@@ -1054,9 +1002,8 @@ function parseKerningPairTarget(
         (field !== 'kerning' && field !== 'kerning_rtl') ||
         typeof pathSegments[3] !== 'string' ||
         pathSegments[3].length === 0
-    ) {
+    )
         return null;
-    }
     return {
         stationIndex,
         kerningField: field,
@@ -1071,9 +1018,7 @@ function collectSidebearingKeyMetadataGlyphNames(
     for (const entry of entries) {
         if (isSidebearingKeyMetadataPath(entry.path)) {
             const glyphName = deriveGlyphNameFromPath(entry.path);
-            if (glyphName) {
-                glyphNames.add(glyphName);
-            }
+            if (glyphName) glyphNames.add(glyphName);
         }
     }
     return glyphNames;
@@ -1106,21 +1051,16 @@ function collaboratorTouchPathForEntry(entry: {
     path?: string;
 }): string {
     const path = String(entry.path || '');
-    if (!path || (entry.op !== 'add' && entry.op !== 'remove')) {
-        return path;
-    }
+    if (!path || (entry.op !== 'add' && entry.op !== 'remove')) return path;
     const segments = historyPathSegments(path);
-    if (segments.length < 2) {
-        return path;
-    }
+    if (segments.length < 2) return path;
     const last = segments[segments.length - 1];
     const collection = segments[segments.length - 2];
     if (
         /^\d+$/.test(last) &&
         INDEXED_COLLABORATOR_COLLECTION_KEYS.has(collection)
-    ) {
+    )
         return joinPathWithGlyphSeparator(segments.slice(0, -1));
-    }
     return path;
 }
 
@@ -1151,9 +1091,8 @@ function conflictTouchPathsForEntry(entry: {
             typeof entry.newValue === 'string' &&
             entry.newValue &&
             entry.newValue !== segments[1]
-        ) {
+        )
             paths.push(joinPathWithGlyphSeparator(['glyphs', entry.newValue]));
-        }
     }
     for (const rename of normalizeGlyphRenames(entry.glyphRenames)) {
         paths.push(joinPathWithGlyphSeparator(['glyphs', rename.oldName]));
@@ -1173,9 +1112,8 @@ function drawingSetChangeGlyphName(path: string): string | null {
         segments.length >= 3 &&
         segments.length <= 4 &&
         segments[2] === 'layers'
-    ) {
+    )
         return segments[1] ?? null;
-    }
     return null;
 }
 
@@ -1194,21 +1132,17 @@ function entryChangesDrawingSet(entry: {
     newValue?: unknown;
 }): string | null {
     const segments = historyPathSegments(String(entry.path || ''));
-    if (segments[0] !== 'glyphs' || segments[2] !== 'layers' || !segments[1]) {
+    if (segments[0] !== 'glyphs' || segments[2] !== 'layers' || !segments[1])
         return null;
-    }
-    if (segments.length === 3) {
-        return segments[1];
-    }
+    if (segments.length === 3) return segments[1];
     if (segments.length === 4) {
         if (
             entry.op === 'add' ||
             entry.op === 'remove' ||
             (entry.oldValue == null && entry.newValue != null) ||
             (entry.oldValue != null && entry.newValue == null)
-        ) {
+        )
             return segments[1];
-        }
     }
     return null;
 }
@@ -1223,17 +1157,13 @@ function asPlainRecord(value: unknown): Record<string, unknown> {
 
 /** What makes a node interpolation-compatible: its type. Null when unknown. */
 function nodeStructureSignature(node: unknown): string | null {
-    if (!isPlainRecord(node)) {
-        return null;
-    }
+    if (!isPlainRecord(node)) return null;
     const nodeType = node.nodetype ?? node.type;
     return typeof nodeType === 'string' ? nodeType : null;
 }
 
 function nodesStructureSignature(nodes: unknown): string | null {
-    if (!Array.isArray(nodes)) {
-        return null;
-    }
+    if (!Array.isArray(nodes)) return null;
     const signatures = nodes.map(nodeStructureSignature);
     return signatures.every((signature) => signature !== null)
         ? signatures.join(',')
@@ -1242,20 +1172,15 @@ function nodesStructureSignature(nodes: unknown): string | null {
 
 /** A path's open/closed state and node types, or a component's glyph. */
 function shapeStructureSignature(shape: unknown): string | null {
-    if (!isPlainRecord(shape)) {
-        return null;
-    }
-    if (typeof shape.reference === 'string') {
+    if (!isPlainRecord(shape)) return null;
+    if (typeof shape.reference === 'string')
         return `component:${shape.reference}`;
-    }
     const nodes = nodesStructureSignature(shape.nodes);
     return nodes === null ? null : `path:${String(shape.closed)}:${nodes}`;
 }
 
 function shapesStructureSignature(shapes: unknown): string | null {
-    if (!Array.isArray(shapes)) {
-        return null;
-    }
+    if (!Array.isArray(shapes)) return null;
     const signatures = shapes.map(shapeStructureSignature);
     return signatures.every((signature) => signature !== null)
         ? signatures.join('|')
@@ -1264,16 +1189,12 @@ function shapesStructureSignature(shapes: unknown): string | null {
 
 /** An anchor's interpolation identity: its name. Null when unknown. */
 function anchorStructureSignature(anchor: unknown): string | null {
-    if (!isPlainRecord(anchor)) {
-        return null;
-    }
+    if (!isPlainRecord(anchor)) return null;
     return typeof anchor.name === 'string' ? anchor.name : null;
 }
 
 function anchorsStructureSignature(anchors: unknown): string | null {
-    if (!Array.isArray(anchors)) {
-        return null;
-    }
+    if (!Array.isArray(anchors)) return null;
     const names = anchors.map(anchorStructureSignature);
     return names.every((name): name is string => name !== null)
         ? [...names].sort().join('\0')
@@ -1313,28 +1234,17 @@ function historyEntryChangesInterpolationStructure(
     entry: ChangeLogEntry
 ): boolean {
     const segments = historyPathSegments(String(entry.path || ''));
-    if (segments[0] !== 'glyphs' || segments.length < 2) {
-        return false;
-    }
-    if (segments.length < 4) {
+    if (segments[0] !== 'glyphs' || segments.length < 2) return false;
+    if (segments.length < 4)
         return segments.length === 2 || segments[2] === 'layers';
-    }
-    if (segments[2] !== 'layers') {
-        return false;
-    }
+    if (segments[2] !== 'layers') return false;
     const addsOrRemoves = entry.op === 'add' || entry.op === 'remove';
     const oldValue = historyReplayValue(entry, 'undo');
     const newValue = historyReplayValue(entry, 'redo');
     if (segments.length === 4) {
-        if (isBackgroundDrawingEntry(entry)) {
-            return false;
-        }
-        if (addsOrRemoves || !isPlainRecord(oldValue)) {
-            return true;
-        }
-        if (!isPlainRecord(newValue)) {
-            return true;
-        }
+        if (isBackgroundDrawingEntry(entry)) return false;
+        if (addsOrRemoves || !isPlainRecord(oldValue)) return true;
+        if (!isPlainRecord(newValue)) return true;
         return (
             structureSignaturesDiffer(
                 shapesStructureSignature,
@@ -1350,9 +1260,7 @@ function historyEntryChangesInterpolationStructure(
     }
     const area = segments[4];
     const rest = segments.slice(5);
-    if (area === 'geometryTopology') {
-        return true;
-    }
+    if (area === 'geometryTopology') return true;
     if (area === 'anchors' || area === 'anchorsById') {
         if (rest.length === 0) {
             const normalizeAnchorList = (value: unknown) =>
@@ -1385,13 +1293,9 @@ function historyEntryChangesInterpolationStructure(
         );
     }
     if (area === 'shapeDataById') {
-        if (rest.length === 0) {
-            return true;
-        }
+        if (rest.length === 0) return true;
         if (rest.length === 1) {
-            if (addsOrRemoves) {
-                return true;
-            }
+            if (addsOrRemoves) return true;
             const oldRef = isPlainRecord(oldValue)
                 ? oldValue.reference
                 : undefined;
@@ -1444,9 +1348,7 @@ function historyEntryChangesInterpolationStructure(
                 (addsOrRemoves || oldValue !== newValue)
             );
         }
-        if (key !== 'nodes') {
-            return false;
-        }
+        if (key !== 'nodes') return false;
         if (rest.length === 3) {
             return (
                 addsOrRemoves ||
@@ -1531,9 +1433,7 @@ function getSemanticEntriesForHistoryItem(
             ? item.entries[0].semanticChangeLogEntries
             : item.entries
         : null;
-    if (!sourceEntries?.length) {
-        return null;
-    }
+    if (!sourceEntries?.length) return null;
     return sourceEntries.map((itemEntry) =>
         cloneChangeLogEntryForHistoryAction(
             itemEntry,
@@ -1612,18 +1512,13 @@ function getDrawingFingerprintTargetKey(
 }
 
 function getComponentReferenceFromShape(shape: Unsafe): string {
-    if (!shape || typeof shape !== 'object') {
-        return '';
-    }
-
+    if (!shape || typeof shape !== 'object') return '';
     if (
         'Component' in shape &&
         shape.Component &&
         typeof shape.Component === 'object'
-    ) {
+    )
         return String((shape.Component as Unsafe).reference || '');
-    }
-
     return String(shape.reference || '');
 }
 
@@ -1654,12 +1549,8 @@ function isOmittedCloudOwnedProperty(value: unknown): boolean {
 }
 
 function normalizeCloudOwnedScalar(value: unknown): unknown {
-    if (value === null || value === undefined) {
-        return null;
-    }
-    if (typeof value === 'number') {
-        return Number.isFinite(value) ? value : null;
-    }
+    if (value === null || value === undefined) return null;
+    if (typeof value === 'number') return Number.isFinite(value) ? value : null;
     return value;
 }
 
@@ -1672,25 +1563,19 @@ function normalizeCloudOwnedScalar(value: unknown): unknown {
 function areCloudOwnedValuesEqual(left: unknown, right: unknown): boolean {
     const a = normalizeCloudOwnedScalar(left);
     const b = normalizeCloudOwnedScalar(right);
-    if (a === b) {
-        return true;
-    }
+    if (a === b) return true;
     if (
         a === null ||
         b === null ||
         typeof a !== 'object' ||
         typeof b !== 'object'
-    ) {
+    )
         return false;
-    }
     if (Array.isArray(a) || Array.isArray(b)) {
-        if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) {
+        if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length)
             return false;
-        }
         for (let i = 0; i < a.length; i += 1) {
-            if (!areCloudOwnedValuesEqual(a[i], b[i])) {
-                return false;
-            }
+            if (!areCloudOwnedValuesEqual(a[i], b[i])) return false;
         }
         return true;
     }
@@ -1699,32 +1584,23 @@ function areCloudOwnedValuesEqual(left: unknown, right: unknown): boolean {
     let aDefinedCount = 0;
     for (const key of Object.keys(aObj)) {
         const rawA = aObj[key];
-        if (isOmittedCloudOwnedProperty(rawA)) {
-            continue;
-        }
+        if (isOmittedCloudOwnedProperty(rawA)) continue;
         aDefinedCount += 1;
         const rawB = bObj[key];
-        if (isOmittedCloudOwnedProperty(rawB)) {
-            return false;
-        }
+        if (isOmittedCloudOwnedProperty(rawB)) return false;
         if (key === 'codepoints') {
             if (
                 !areCloudOwnedValuesEqual(
                     codepointsAsSortedNumbers(rawA),
                     codepointsAsSortedNumbers(rawB)
                 )
-            ) {
+            )
                 return false;
-            }
-        } else if (!areCloudOwnedValuesEqual(rawA, rawB)) {
-            return false;
-        }
+        } else if (!areCloudOwnedValuesEqual(rawA, rawB)) return false;
     }
     let bDefinedCount = 0;
     for (const key of Object.keys(bObj)) {
-        if (!isOmittedCloudOwnedProperty(bObj[key])) {
-            bDefinedCount += 1;
-        }
+        if (!isOmittedCloudOwnedProperty(bObj[key])) bDefinedCount += 1;
     }
     return aDefinedCount === bDefinedCount;
 }
@@ -1740,9 +1616,7 @@ function areCloudOwnedValuesEqual(left: unknown, right: unknown): boolean {
  * count against the room limit until the window reloads.
  */
 function collectedEncodedByteLength(doc: Y.Doc): number {
-    if (doc.gc) {
-        return Y.encodeStateAsUpdate(doc).byteLength;
-    }
+    if (doc.gc) return Y.encodeStateAsUpdate(doc).byteLength;
     const collected = new Y.Doc({ gc: true });
     try {
         Y.applyUpdate(collected, Y.encodeStateAsUpdate(doc));
@@ -1810,9 +1684,7 @@ const utf8Encoder = new TextEncoder();
 
 /** UTF-8 size of a value's JSON. */
 function jsonByteLength(value: unknown): number {
-    if (value === undefined) {
-        return 0;
-    }
+    if (value === undefined) return 0;
     return utf8Encoder.encode(JSON.stringify(value) ?? '').byteLength;
 }
 
@@ -1885,12 +1757,10 @@ export class PatchSyncEngine {
     getGlyphShardState(glyphId: string): GlyphShardState | undefined {
         return this._glyphShards.get(glyphId);
     }
-
     private _liveGlyphDoc(glyphId: string): Y.Doc | undefined {
         const entry = this._glyphShards.get(glyphId);
         return entry?.kind === 'live' ? entry.doc : undefined;
     }
-
     private _setLiveGlyphShard(glyphId: string, doc: Y.Doc): void {
         const existing = this._glyphShards.get(glyphId);
         this._glyphShards.set(glyphId, {
@@ -1978,7 +1848,6 @@ export class PatchSyncEngine {
      * recomposed dependent targets, and rollback snapshots while replaying.
      */
     private _historyReplaySession: HistoryReplaySessionState = { kind: 'idle' };
-
     /** Current undo/redo history-replay session state. */
     get historyReplaySessionState(): HistoryReplaySessionState {
         return this._historyReplaySession;
@@ -1996,7 +1865,6 @@ export class PatchSyncEngine {
     private _docHandle: number | null = null;
     private _ownsDocHandle = false;
     private _docRootView: Record<string, Unsafe> | null = null;
-
     private _releaseOwnedDocHandle(): void {
         const handle = this._docHandle;
         const owned = this._ownsDocHandle;
@@ -2011,22 +1879,17 @@ export class PatchSyncEngine {
             }
         }
     }
-
     /**
      * Stateless Rust-backed Proxy view over the live font document (no JS `_fontJson` copy).
      */
     getDocView(): Record<string, Unsafe> | null {
         return this._docView();
     }
-
     attachDocView(fontJson: Record<string, Unsafe> | null | undefined): void {
         this._attachDoc(fontJson);
     }
-
     private _docView(): Record<string, Unsafe> | null {
-        if (this._docHandle === null) {
-            return null;
-        }
+        if (this._docHandle === null) return null;
         if (!this._docRootView) {
             this._docRootView = createRustDocRootView<Record<string, Unsafe>>(
                 this._docHandle
@@ -2034,7 +1897,6 @@ export class PatchSyncEngine {
         }
         return this._docRootView;
     }
-
     private _attachDoc(
         fontJson: Record<string, Unsafe> | null | undefined
     ): void {
@@ -2066,7 +1928,6 @@ export class PatchSyncEngine {
             this._docHandle
         );
     }
-
     private _ensureDoc(): Record<string, Unsafe> {
         if (this._docHandle === null) {
             this._docHandle = openRustDoc({});
@@ -2116,7 +1977,6 @@ export class PatchSyncEngine {
      */
     private readonly _glyphCatchUpInFlight = new Set<string>();
     private readonly _glyphCatchUpPending = new Set<string>();
-
     private _cloudHold = new CloudSendHold({
         minGapMs: APP_SETTINGS.CLOUD_SEND_MIN_GAP_MS,
         trailingMs: APP_SETTINGS.CLOUD_SEND_TRAILING_MS,
@@ -2163,7 +2023,6 @@ export class PatchSyncEngine {
     /** Apply-path classification (replaces suppress-flag cluster). */
     private _applyKind: ApplyKind = ApplyKind.Local;
     private _applyKindStack: ApplyKind[] = [];
-
     /**
      * Optional callback that receives every Yjs binary update (local and
      * remote) together with the ChangeLogEntry list so the compilation worker
@@ -2255,7 +2114,6 @@ export class PatchSyncEngine {
     /** Nested HTTP hydrate applies one Font.fromData at the end, not per shard. */
     private _afterSyncDeferDepth = 0;
     private _afterSyncSkipped = false;
-
     /** Index into _changeLog marking the last entry emitted to local-update listeners */
     private _lastLocalUpdateLogIndex = 0;
     private _glyphRevisionClock = 0;
@@ -2271,7 +2129,6 @@ export class PatchSyncEngine {
     >();
     /** Optional callback that can append derived operations before commit */
     private _transactionFinalizer: TransactionFinalizer | null = null;
-
     /**
      * Fast deep equality that is deterministic about object key order
      * (same semantics as the old _stableStringify comparison) but avoids
@@ -2284,26 +2141,21 @@ export class PatchSyncEngine {
     private _getWindowRoleLabel(): string {
         return window.windowRole?.getRoleLabel() ?? windowRole.getRoleLabel();
     }
-
     private _createHistoryItemId(): string {
         return `history-item-${this._nextHistoryItemId++}`;
     }
-
     /** Current transaction lifecycle state. */
     get transactionState(): PatchSyncTransactionState {
         return this._tx;
     }
-
     /** Current nesting depth of open transactions (`0` when idle or committing). */
     get txDepth(): number {
         return this._tx.kind === 'open' ? this._tx.depth : 0;
     }
-
     /** @internal Buffered operations of the active transaction (empty when idle). */
     private get _txBufferedOperations(): TransactionBufferedOperation[] {
         return this._tx.kind !== 'idle' ? this._tx.bufferedOperations : [];
     }
-
     private _getCurrentHistoryItemId(): string {
         return (
             (this._tx.kind !== 'idle' ? this._tx.historyItemId : null) ??
@@ -2311,16 +2163,12 @@ export class PatchSyncEngine {
             this._createHistoryItemId()
         );
     }
-
     private _collectDrawingFingerprintSnapshot(
         targets?: DrawingFingerprintTarget[] | null
     ): Map<string, DrawingFingerprintSnapshotEntry> {
         const snapshot = new Map<string, DrawingFingerprintSnapshotEntry>();
         const glyphs = (this._docView() as Unsafe)?.glyphs;
-        if (!Array.isArray(glyphs)) {
-            return snapshot;
-        }
-
+        if (!Array.isArray(glyphs)) return snapshot;
         // Targeted fast path: when the caller scoped this to a small set of
         // (glyph, drawing) pairs, do an indexed lookup instead of iterating
         // every glyph and every drawing in the font. For 1058 glyphs with
@@ -2333,17 +2181,14 @@ export class PatchSyncEngine {
                 const glyphName = target?.glyphName;
                 const drawingId = target?.layerId;
                 if (!glyphName || !drawingId) continue;
-
                 const targetKey = getDrawingFingerprintTargetKey(
                     glyphName,
                     drawingId
                 );
                 if (dedupe.has(targetKey)) continue;
                 dedupe.add(targetKey);
-
                 const glyph = this._findFontJsonGlyphByName(glyphs, glyphName);
                 if (!glyph) continue;
-
                 const drawings = Array.isArray(glyph.layers)
                     ? glyph.layers
                     : [];
@@ -2354,7 +2199,6 @@ export class PatchSyncEngine {
                         typeof l?.id === 'string' && l.id === drawingId
                 );
                 if (!drawing) continue;
-
                 snapshot.set(targetKey, {
                     glyphName,
                     layerId: drawingId,
@@ -2363,23 +2207,16 @@ export class PatchSyncEngine {
             }
             return snapshot;
         }
-
         // Untargeted path: full font scan. Used for full Yjs rebuilds.
         for (const glyph of glyphs) {
             const glyphName =
                 typeof glyph?.name === 'string' ? glyph.name : null;
-            if (!glyphName) {
-                continue;
-            }
-
+            if (!glyphName) continue;
             const drawings = Array.isArray(glyph.layers) ? glyph.layers : [];
             for (const drawing of drawings) {
                 const drawingId =
                     typeof drawing?.id === 'string' ? drawing.id : null;
-                if (!drawingId) {
-                    continue;
-                }
-
+                if (!drawingId) continue;
                 const targetKey = getDrawingFingerprintTargetKey(
                     glyphName,
                     drawingId
@@ -2391,39 +2228,26 @@ export class PatchSyncEngine {
                 });
             }
         }
-
         return snapshot;
     }
-
     private _emitDrawingFingerprintChangedEvents(
         previousSnapshot: Map<string, DrawingFingerprintSnapshotEntry>,
         nextSnapshot: Map<string, DrawingFingerprintSnapshotEntry>
     ): void {
-        if (typeof window === 'undefined') {
-            return;
-        }
-
+        if (typeof window === 'undefined') return;
         const targetKeys = new Set<string>([
             ...previousSnapshot.keys(),
             ...nextSnapshot.keys()
         ]);
-
         for (const targetKey of targetKeys) {
             const previous = previousSnapshot.get(targetKey) ?? null;
             const next = nextSnapshot.get(targetKey) ?? null;
             const previousFingerprint = previous?.fingerprint ?? null;
             const nextFingerprint = next?.fingerprint ?? null;
-
-            if (previousFingerprint === nextFingerprint) {
-                continue;
-            }
-
+            if (previousFingerprint === nextFingerprint) continue;
             const glyphName = next?.glyphName ?? previous?.glyphName;
             const drawingId = next?.layerId ?? previous?.layerId;
-            if (!glyphName || !drawingId) {
-                continue;
-            }
-
+            if (!glyphName || !drawingId) continue;
             window.dispatchEvent(
                 new CustomEvent('drawingFingerprintChanged', {
                     detail: {
@@ -2434,7 +2258,6 @@ export class PatchSyncEngine {
             );
         }
     }
-
     constructor(windowId?: string) {
         this.windowId = windowId ?? windowRole.instanceId;
         this.yDoc = new Y.Doc({ gc: true });
@@ -2443,7 +2266,6 @@ export class PatchSyncEngine {
             this._depsVersion += 1;
         });
         this.fontMap = this.yDoc.getMap('font');
-
         const LOCAL_EDIT_ORIGINS: Set<string> = new Set([
             USER_EDIT_ORIGIN,
             FONT_EDIT_ORIGIN,
@@ -2462,25 +2284,20 @@ export class PatchSyncEngine {
         this.yDoc.getMap(LAYOUT_MOVED_FROM_KEY).observe(() => {
             this._roomLayoutCache = undefined;
             const layout = this.roomLayout;
-            if (layout) {
-                this._dropLayoutDocsOutside(layout);
-            }
+            if (layout) this._dropLayoutDocsOutside(layout);
         });
         this.yDoc.getMap(LAYOUT_MAP_KEY).observe(() => {
             this._roomLayoutCache = undefined;
             const after = this.roomLayout;
-            if (after) {
-                this._dropLayoutDocsOutside(after);
-            }
+            if (after) this._dropLayoutDocsOutside(after);
             // Compare with what listeners last heard, not with the cache:
             // code running in the same remote apply may already have read
             // the new layout.
             const key = JSON.stringify(after);
             if (key !== this._notifiedRoomLayoutKey) {
                 this._notifiedRoomLayoutKey = key;
-                for (const listener of [...this._roomLayoutListeners]) {
+                for (const listener of [...this._roomLayoutListeners])
                     listener(after);
-                }
             }
         });
         this._unbindBurstFinalize = this._editBursts.onFinalize((burst) => {
@@ -2497,9 +2314,7 @@ export class PatchSyncEngine {
             window.addEventListener('pagehide', this._pageHideHandler);
         }
     }
-
     private _isLocalEditOrigin: (origin: unknown) => boolean = () => false;
-
     private _encodeDocCached(doc: Y.Doc): Uint8Array {
         let bytes = this._encodedDocCache.get(doc);
         if (!bytes) {
@@ -2508,24 +2323,20 @@ export class PatchSyncEngine {
         }
         return bytes;
     }
-
     private _bindDocUpdates(doc: Y.Doc, documentId: string): void {
         this._encodedDocCache.delete(doc);
         const handler = (update: YjsUpdate, origin: unknown) => {
             // Invalidate before the NETWORK_ORIGINS early return so both local
             // and remote updates always drop stale cached shard bytes.
             this._encodedDocCache.delete(doc);
-            if (NETWORK_ORIGINS.has(origin)) {
-                return;
-            }
+            if (NETWORK_ORIGINS.has(origin)) return;
             this._queueLocalUpdate(documentId, update);
             if (
                 this._isLocalEditOrigin(origin) &&
                 !this._isApplyingRemote &&
                 !this._suppressAutomaticLocalUpdateEmission
-            ) {
+            )
                 this._emitRawLocalUpdate(documentId);
-            }
         };
         this._docUpdateUnsubById.get(documentId)?.();
         const glyphId = glyphIdFromDocumentId(documentId);
@@ -2537,12 +2348,10 @@ export class PatchSyncEngine {
                         GLYPH_SYNC_MAP_KEY,
                         GLYPH_SYNC_REVISION_KEY
                     );
-                    for (const value of revisions) {
+                    for (const value of revisions)
                         this._recordAppliedGlyphRevision(glyphId, value);
-                    }
-                    for (const value of doc.takeLastSyncRevisions()) {
+                    for (const value of doc.takeLastSyncRevisions())
                         this._recordAppliedGlyphRevision(glyphId, value);
-                    }
                 } catch {
                     // Ignore non-decodable synthetic updates in tests.
                 }
@@ -2555,7 +2364,6 @@ export class PatchSyncEngine {
             this._encodedDocCache.delete(doc);
         });
     }
-
     private _queueLocalUpdate(documentId: string, update: YjsUpdate): void {
         if (
             documentId === FONT_CORE_DOCUMENT_ID &&
@@ -2566,13 +2374,9 @@ export class PatchSyncEngine {
             return;
         }
         const queue = this._outbox.get(documentId);
-        if (queue) {
-            queue.push(update);
-        } else {
-            this._outbox.set(documentId, [update]);
-        }
+        if (queue) queue.push(update);
+        else this._outbox.set(documentId, [update]);
     }
-
     /**
      * Take every queued local update of `documentId`, merged in order. The
      * caller sends it; an empty update when nothing is queued.
@@ -2580,33 +2384,23 @@ export class PatchSyncEngine {
     private _takeOutbox(documentId: string): YjsUpdate {
         const queue = this._outbox.get(documentId);
         this._outbox.delete(documentId);
-        if (!queue?.length) {
-            return EMPTY_YJS_UPDATE;
-        }
+        if (!queue?.length) return EMPTY_YJS_UPDATE;
         return queue.length === 1 ? queue[0] : Y.mergeUpdates(queue);
     }
-
     /**
      * Put an update taken from the outbox back at its front: its packet
      * could not be made, and it stays queued ahead of later updates.
      */
     private _requeueUnsent(documentId: string, update: YjsUpdate): void {
-        if (isEmptyYjsUpdate(update)) {
-            return;
-        }
+        if (isEmptyYjsUpdate(update)) return;
         const queue = this._outbox.get(documentId);
-        if (queue) {
-            queue.unshift(update);
-        } else {
-            this._outbox.set(documentId, [update]);
-        }
+        if (queue) queue.unshift(update);
+        else this._outbox.set(documentId, [update]);
     }
-
     /** True while this window holds updates of `documentId` no packet carried. */
     hasUnsentLocalUpdates(documentId: string): boolean {
         return (this._outbox.get(documentId)?.length ?? 0) > 0;
     }
-
     /**
      * The document’s whole state reaches its room as a snapshot (a load, or a
      * seed of a new room), so its queued updates travel in that snapshot and
@@ -2615,7 +2409,6 @@ export class PatchSyncEngine {
     private _noteWholeStateDelivered(documentId: string): void {
         this._outbox.delete(documentId);
     }
-
     /**
      * Send what a remote apply, catch-up or checkpoint left queued: local
      * writes observers made while it ran. Each goes out described as its
@@ -2627,9 +2420,8 @@ export class PatchSyncEngine {
             this._isApplyingRemote ||
             this._suppressAutomaticLocalUpdateEmission ||
             !this._outbox.size
-        ) {
+        )
             return;
-        }
         const packets: Array<{
             update: YjsUpdate;
             entries: ChangeLogEntry[];
@@ -2637,9 +2429,7 @@ export class PatchSyncEngine {
         }> = [];
         for (const documentId of [...this._outbox.keys()]) {
             const update = this._takeOutbox(documentId);
-            if (isEmptyYjsUpdate(update)) {
-                continue;
-            }
+            if (isEmptyYjsUpdate(update)) continue;
             packets.push({
                 update,
                 entries: [
@@ -2648,11 +2438,8 @@ export class PatchSyncEngine {
                 documentId
             });
         }
-        if (packets.length) {
-            this._emitLocalUpdateBatch(packets);
-        }
+        if (packets.length) this._emitLocalUpdateBatch(packets);
     }
-
     /**
      * Describes a packet whose document changed without entries of its own
      * (an undo stamp, an observer write): receivers re-read the whole glyph,
@@ -2665,12 +2452,9 @@ export class PatchSyncEngine {
      */
     private _forgetGlyphNameForId(glyphId: string): void {
         const glyphName = this._glyphNameById.get(glyphId);
-        if (glyphName) {
-            this._removedGlyphNameById.set(glyphId, glyphName);
-        }
+        if (glyphName) this._removedGlyphNameById.set(glyphId, glyphName);
         this._glyphNameById.delete(glyphId);
     }
-
     /**
      * Remove `glyphName` from `_glyphIdByName` only when it still points to
      * `glyphId`, so unloading or flushing a retired/renamed glyph never wipes
@@ -2680,11 +2464,9 @@ export class PatchSyncEngine {
         glyphName: string | undefined,
         glyphId: string
     ): void {
-        if (glyphName && this._glyphIdByName.get(glyphName) === glyphId) {
+        if (glyphName && this._glyphIdByName.get(glyphName) === glyphId)
             this._glyphIdByName.delete(glyphName);
-        }
     }
-
     private _wholeDocumentEntry(
         documentId: string,
         label: string,
@@ -2735,15 +2517,12 @@ export class PatchSyncEngine {
             ...(glyphName ? { undoScope: 'glyph' as const } : {})
         });
     }
-
     // ── Room layout 2 (cloud-room-layout.ts) ─────────────────────
-
     private _roomLayoutCache: RoomLayout | null | undefined = undefined;
     private _roomLayoutListeners = new Set<
         (layout: RoomLayout | null) => void
     >();
     private _notifiedRoomLayoutKey = 'null';
-
     /** Called when font-core's layout changes (a peer upgraded the font). */
     onRoomLayoutChange(
         listener: (layout: RoomLayout | null) => void
@@ -2755,29 +2534,23 @@ export class PatchSyncEngine {
     private _routingLayout(): RoomLayout | null {
         return this.roomLayout;
     }
-
     /**
      * Rooms besides its own that one write reaches: a whole catalog, station
      * list, station or kerning map spreads over the buckets.
      */
     private _extraLayoutDocumentIds(path: Array<string | number>): string[] {
         const layout = this._routingLayout();
-        if (!layout) {
-            return [];
-        }
-        if (path[0] === CORE_GLYPH_CATALOG_KEY && path.length === 1) {
+        if (!layout) return [];
+        if (path[0] === CORE_GLYPH_CATALOG_KEY && path.length === 1)
             return catalogRoomIds(layout);
-        }
         if (
             path[0] === 'masters' &&
             (path.length <= 2 ||
                 (path.length === 3 && kerningFieldDirection(String(path[2]))))
-        ) {
+        )
             return kerningRoomIds(layout);
-        }
         return [];
     }
-
     /** The asset's room layout, or null while it keeps everything in core. */
     get roomLayout(): RoomLayout | null {
         if (this._roomLayoutCache === undefined) {
@@ -2787,13 +2560,11 @@ export class PatchSyncEngine {
         }
         return this._roomLayoutCache;
     }
-
     /** Document ids of the features, catalog and kerning rooms. */
     layoutDocumentIds(): string[] {
         const layout = this.roomLayout;
         return layout ? layoutDocumentIds(layout) : [];
     }
-
     /**
      * After a rebase, rooms the layout no longer names are not read. A room
      * the rebase moved away from is kept aside (retired) while font-core
@@ -2819,15 +2590,12 @@ export class PatchSyncEngine {
         const retiredDocs = this._getRetiredLayoutDocs();
         if (retiredDocs) {
             for (const documentId of [...retiredDocs.keys()]) {
-                if (!moved.has(documentId) || keep.has(documentId)) {
+                if (!moved.has(documentId) || keep.has(documentId))
                     this._dropRetiredLayoutDoc(documentId);
-                }
             }
         }
     }
-
     // ── Rebase hand-over: old rooms' late edits ──────────────────
-
     /**
      * Explicit lifecycle for retired layout rooms after a rebase:
      * - `idle`: no retired rooms are held.
@@ -2842,21 +2610,17 @@ export class PatchSyncEngine {
     private _retiredLayoutForwarding = false;
     private _retiredLayoutForwardGeneration = 0;
     private _retiredLayoutForwardScheduled = false;
-
     private _getRetiredLayoutDocs(): Map<string, Y.Doc> | null {
         return this._retiredLayoutDocs;
     }
-
     private _holdRetiredLayoutDoc(documentId: string, doc: Y.Doc): void {
-        if (!this._retiredLayoutDocs) {
+        if (!this._retiredLayoutDocs)
             this._retiredLayoutDocs = new Map<string, Y.Doc>();
-        }
         this._retiredLayoutDocs.set(documentId, doc);
         this._retiredLayoutForwarding = false;
         this._retiredLayoutForwardScheduled = false;
         this._retiredLayoutForwardGeneration += 1;
     }
-
     private _dropRetiredLayoutDoc(documentId: string): void {
         const docs = this._retiredLayoutDocs;
         const doc = docs?.get(documentId);
@@ -2873,18 +2637,15 @@ export class PatchSyncEngine {
             this._retiredLayoutForwardGeneration += 1;
         }
     }
-
     /** Room ids font-core lists as moved away from by a rebase. */
     layoutMovedFromRoomIds(): string[] {
         return [...this.yDoc.getMap(LAYOUT_MOVED_FROM_KEY).keys()];
     }
-
     /** Old rooms this window still holds after a rebase. */
     retiredLayoutDocumentIds(): string[] {
         const docs = this._getRetiredLayoutDocs();
         return docs ? [...docs.keys()] : [];
     }
-
     /**
      * Hold every room font-core lists as moved away from (empty until
      * caught up), so the owner can carry over edits that reached them after
@@ -2892,18 +2653,15 @@ export class PatchSyncEngine {
      */
     retireMovedLayoutRooms(): string[] {
         const layout = this.roomLayout;
-        if (!layout) {
-            return [];
-        }
+        if (!layout) return [];
         const current = new Set(layoutDocumentIds(layout));
         for (const documentId of this.layoutMovedFromRoomIds()) {
             if (
                 current.has(documentId) ||
                 this._getRetiredLayoutDocs()?.has(documentId) ||
                 !isLayoutDocumentId(documentId)
-            ) {
+            )
                 continue;
-            }
             const doc = new Y.Doc({ gc: false });
             this._holdRetiredLayoutDoc(documentId, doc);
             this._allocateResidencyToken(documentId);
@@ -2911,30 +2669,25 @@ export class PatchSyncEngine {
         }
         return this.retiredLayoutDocumentIds();
     }
-
     /** Stop holding the old rooms (their late edits were carried over). */
     dropRetiredLayoutDocs(): void {
         const docs = this._retiredLayoutDocs;
         if (docs) {
-            for (const documentId of [...docs.keys()]) {
+            for (const documentId of [...docs.keys()])
                 this._dropRetiredLayoutDoc(documentId);
-            }
         }
         this._retiredLayoutDocs = null;
         this._retiredLayoutForwarding = false;
         this._retiredLayoutForwardScheduled = false;
         this._retiredLayoutForwardGeneration += 1;
     }
-
     /** A room update for an old room: kept there, carried over later. */
     private _applyRetiredLayoutUpdate(
         documentId: string,
         update: Uint8Array
     ): boolean {
         const doc = this._getRetiredLayoutDocs()?.get(documentId);
-        if (!doc || !update?.length) {
-            return false;
-        }
+        if (!doc || !update?.length) return false;
         applyUpdateWithIntegrity(
             doc,
             update,
@@ -2945,50 +2698,40 @@ export class PatchSyncEngine {
         this._scheduleRetiredForward();
         return true;
     }
-
     /**
      * A catalog or kerning room the layout does not name and this window
      * does not hold: an old room. Its updates are not read (they would
      * otherwise recreate it as a current room).
      */
     private _isReleasedLayoutRoom(documentId: string | undefined): boolean {
-        if (!documentId || this._getRetiredLayoutDocs()?.has(documentId)) {
+        if (!documentId || this._getRetiredLayoutDocs()?.has(documentId))
             return false;
-        }
         const kind = layoutDocumentKind(documentId);
-        if (kind !== 'catalog' && kind !== 'kerning') {
-            return false;
-        }
+        if (kind !== 'catalog' && kind !== 'kerning') return false;
         const layout = this.roomLayout;
         return !!layout && !layoutDocumentIds(layout).includes(documentId);
     }
-
     private _scheduleRetiredForward(): void {
         if (
             this._destroyed ||
             this._readOnlyReason !== null ||
             !this._retiredLayoutForwarding ||
             this._retiredLayoutForwardScheduled
-        ) {
+        )
             return;
-        }
         const capturedGen = this._retiredLayoutForwardGeneration;
         this._retiredLayoutForwardScheduled = true;
         queueMicrotask(() => {
             if (
                 !this._retiredLayoutForwarding ||
                 this._retiredLayoutForwardGeneration !== capturedGen
-            ) {
+            )
                 return;
-            }
             this._retiredLayoutForwardScheduled = false;
-            if (this._destroyed || this._readOnlyReason !== null) {
-                return;
-            }
+            if (this._destroyed || this._readOnlyReason !== null) return;
             this.forwardRetiredLayoutEdits();
         });
     }
-
     /**
      * Carry edits that reached the old rooms after a rebase copied them into
      * the new rooms. Call once the new rooms hold the copy here; from then on
@@ -3001,36 +2744,26 @@ export class PatchSyncEngine {
      * of keys written.
      */
     forwardRetiredLayoutEdits(): number {
-        if (this._destroyed || this._readOnlyReason !== null) {
-            return 0;
-        }
+        if (this._destroyed || this._readOnlyReason !== null) return 0;
         const retiredDocs = this._retiredLayoutDocs;
-        if (!retiredDocs) {
-            return 0;
-        }
+        if (!retiredDocs) return 0;
         if (!this._retiredLayoutForwarding) {
             this._retiredLayoutForwarding = true;
             this._retiredLayoutForwardScheduled = false;
             this._retiredLayoutForwardGeneration += 1;
         }
         const layout = this.roomLayout;
-        if (!layout || !retiredDocs.size) {
-            return 0;
-        }
+        if (!layout || !retiredDocs.size) return 0;
         const movedFrom = this.yDoc.getMap(LAYOUT_MOVED_FROM_KEY);
         const seeds = this.yDoc.getMap(LAYOUT_SEEDS_KEY);
         const current = new Set(layoutDocumentIds(layout));
         const byTarget = new Map<string, Map<string, unknown>>();
         for (const [documentId, doc] of retiredDocs) {
             const kind = layoutDocumentKind(documentId);
-            if (kind !== 'catalog' && kind !== 'kerning') {
-                continue;
-            }
+            if (kind !== 'catalog' && kind !== 'kerning') continue;
             const record = movedFrom.get(documentId) as
                 MovedRoomRecord | undefined;
-            if (!record?.snapshot) {
-                continue;
-            }
+            if (!record?.snapshot) continue;
             let snapshot: Y.Snapshot;
             try {
                 snapshot = Y.decodeSnapshot(base64ToBytes(record.snapshot));
@@ -3042,20 +2775,15 @@ export class PatchSyncEngine {
             );
             for (const key of keysChangedSinceSnapshot(doc, root, snapshot)) {
                 let target: string | null = null;
-                if (kind === 'catalog') {
-                    target = catalogRoomFor(layout, key);
-                } else {
+                if (kind === 'catalog') target = catalogRoomFor(layout, key);
+                else {
                     const parsed = parseKerningKey(key);
                     target = parsed
                         ? kerningRoomFor(layout, parsed.pair)
                         : null;
                 }
-                if (!target || !current.has(target)) {
-                    continue;
-                }
-                if (!byTarget.has(target)) {
-                    byTarget.set(target, new Map());
-                }
+                if (!target || !current.has(target)) continue;
+                if (!byTarget.has(target)) byTarget.set(target, new Map());
                 byTarget.get(target)!.set(key, yValueJson(root.get(key)));
             }
         }
@@ -3073,33 +2801,22 @@ export class PatchSyncEngine {
             const writes: Array<[string, unknown]> = [];
             for (const [key, value] of entries) {
                 const now = yValueJson(map.get(key));
-                if (stableJson(now) === stableJson(value)) {
-                    continue;
-                }
+                if (stableJson(now) === stableJson(value)) continue;
                 const untouched =
                     !map.has(key) ||
                     (seed ? isUntouchedSeedEntry(doc, map, key, seed) : false);
-                if (
-                    untouched ||
-                    forwardedValueMatches(forwarded.get(key), now)
-                ) {
+                if (untouched || forwardedValueMatches(forwarded.get(key), now))
                     writes.push([key, value]);
-                }
             }
-            if (!writes.length) {
-                continue;
-            }
+            if (!writes.length) continue;
             assertDocumentWritable(doc, target, this._brokenScope);
             this._transactOrMarkBroken(
                 doc,
                 target,
                 () => {
                     for (const [key, value] of writes) {
-                        if (value === undefined) {
-                            map.delete(key);
-                        } else {
-                            map.set(key, toYType(value));
-                        }
+                        if (value === undefined) map.delete(key);
+                        else map.set(key, toYType(value));
                         forwarded.set(key, forwardedValueOf(value));
                     }
                 },
@@ -3136,23 +2853,19 @@ export class PatchSyncEngine {
             }
         }
         if (written) {
-            for (const key of touchedKeys) {
+            for (const key of touchedKeys)
                 this._syncTopLevelFontKeyFromYDoc(key);
-            }
             this._emitAfterSync();
             this._onDirty?.();
         }
         return written;
     }
-
     /**
      * Forget moves older than `cutoff`: their old rooms are no longer read
      * and get purged. The core change is sent with publishAdoptedRoomLayout.
      */
     pruneLayoutMoves(cutoff: number): boolean {
-        if (this._layoutCoreOutbox) {
-            return false;
-        }
+        if (this._layoutCoreOutbox) return false;
         const maps = [
             this.yDoc.getMap(LAYOUT_MOVED_FROM_KEY),
             this.yDoc.getMap(LAYOUT_SEEDS_KEY)
@@ -3165,9 +2878,7 @@ export class PatchSyncEngine {
                 })
                 .map(([key]) => key)
         );
-        if (!stale.some((keys) => keys.length)) {
-            return false;
-        }
+        if (!stale.some((keys) => keys.length)) return false;
         this._layoutCoreOutbox = [];
         this._pushApplyKind(ApplyKind.ManualEmit);
         this._capturingLayoutCore = true;
@@ -3186,7 +2897,6 @@ export class PatchSyncEngine {
         }
         return true;
     }
-
     /** How full the current layout's buckets are, for rebasedRoomLayout. */
     roomLayoutFill(): {
         largestCatalogBucket: number;
@@ -3194,9 +2904,7 @@ export class PatchSyncEngine {
         glyphs: number;
         kerningPairs: number;
     } | null {
-        if (!this.roomLayout) {
-            return null;
-        }
+        if (!this.roomLayout) return null;
         const catalogSizes = this._catalogBucketMaps().map((map) => map.size);
         const kerningSizes = this._kerningBucketMaps().map((map) => map.size);
         return {
@@ -3206,7 +2914,6 @@ export class PatchSyncEngine {
             kerningPairs: kerningSizes.reduce((a, b) => a + b, 0)
         };
     }
-
     /**
      * Move to a layout with more buckets (fresh room ids): write the catalog
      * and kerning into the new rooms and point font-core's layout at them.
@@ -3215,18 +2922,14 @@ export class PatchSyncEngine {
      */
     rebaseRoomLayout(next: RoomLayout): boolean {
         const current = this.roomLayout;
-        if (!current || this._layoutCoreOutbox) {
-            return false;
-        }
+        if (!current || this._layoutCoreOutbox) return false;
         const catalogMoves =
             next.catalogBuckets !== current.catalogBuckets ||
             (next.catalogBase ?? 0) !== (current.catalogBase ?? 0);
         const kerningMoves =
             next.kerningBuckets !== current.kerningBuckets ||
             (next.kerningBase ?? 0) !== (current.kerningBase ?? 0);
-        if (!catalogMoves && !kerningMoves) {
-            return false;
-        }
+        if (!catalogMoves && !kerningMoves) return false;
         const catalog = catalogMoves ? (this._readCatalogJson() ?? {}) : {};
         const stations = kerningMoves
             ? ((this._readTopLevelJsonFromY('masters') as unknown[]) ?? [])
@@ -3262,9 +2965,8 @@ export class PatchSyncEngine {
                 map.set('catalogBase', next.catalogBase ?? 0);
                 map.set('kerningBase', next.kerningBase ?? 0);
                 const moved = this.yDoc.getMap(LAYOUT_MOVED_FROM_KEY);
-                for (const [documentId, record] of movedFrom) {
+                for (const [documentId, record] of movedFrom)
                     moved.set(documentId, record);
-                }
             }, FONT_EDIT_ORIGIN);
             this._roomLayoutCache = next;
             this._notifiedRoomLayoutKey = JSON.stringify(this.roomLayout);
@@ -3273,9 +2975,8 @@ export class PatchSyncEngine {
                 if (!byRoom.has(documentId)) byRoom.set(documentId, []);
                 byRoom.get(documentId)!.push([key, value]);
             };
-            for (const [glyphId, entry] of Object.entries(catalog)) {
+            for (const [glyphId, entry] of Object.entries(catalog))
                 add(catalogRoomFor(next, glyphId), glyphId, toYType(entry));
-            }
             for (const station of Array.isArray(stations) ? stations : []) {
                 const record = (station ?? {}) as Record<string, unknown>;
                 const stationId =
@@ -3303,9 +3004,7 @@ export class PatchSyncEngine {
                         : KERNING_ROOT_KEY;
                 doc.transact(() => {
                     const map = doc.getMap(root);
-                    for (const [key, value] of entries) {
-                        map.set(key, value);
-                    }
+                    for (const [key, value] of entries) map.set(key, value);
                 }, FONT_EDIT_ORIGIN);
             }
             // Which items of the new rooms are the copy: a value made only
@@ -3313,9 +3012,8 @@ export class PatchSyncEngine {
             this.yDoc.transact(() => {
                 const seeds = this.yDoc.getMap(LAYOUT_SEEDS_KEY);
                 for (const documentId of nextIds) {
-                    if (layoutDocumentIds(current).includes(documentId)) {
+                    if (layoutDocumentIds(current).includes(documentId))
                         continue;
-                    }
                     const doc = this._ensureLayoutDoc(documentId);
                     seeds.set(documentId, {
                         at,
@@ -3349,11 +3047,8 @@ export class PatchSyncEngine {
         ]);
         return true;
     }
-
     private _notifyWorkerDocumentReplace(documentIds: string[]): void {
-        if (!this._workerDocumentReplaceCallback) {
-            return;
-        }
+        if (!this._workerDocumentReplaceCallback) return;
         for (const documentId of documentIds) {
             const doc = this._docForId(documentId);
             if (doc) {
@@ -3364,7 +3059,6 @@ export class PatchSyncEngine {
             }
         }
     }
-
     private _destroyLayoutDocs(): void {
         for (const [documentId, doc] of this._layoutDocs) {
             this._docUpdateUnsubById.get(documentId)?.();
@@ -3378,7 +3072,6 @@ export class PatchSyncEngine {
         this.dropRetiredLayoutDocs();
         this._layoutCoreOutbox = null;
     }
-
     private _ensureLayoutDoc(documentId: string): Y.Doc {
         let doc = this._layoutDocs.get(documentId);
         if (!doc) {
@@ -3391,7 +3084,6 @@ export class PatchSyncEngine {
         }
         return doc;
     }
-
     /**
      * The features room stores `features` exactly as font-core did: root map
      * `font`, key `features`, so paths and the indexed feature list match.
@@ -3401,57 +3093,45 @@ export class PatchSyncEngine {
             FEATURES_ROOT_KEY
         );
     }
-
     private _featuresYMap(): Y.Map<unknown> | null {
         const value = this.roomLayout
             ? this._featuresRoot().get('features')
             : this.fontMap.get('features');
         return value instanceof Y.Map ? value : null;
     }
-
     private _catalogBucketMap(glyphId: string): Y.Map<unknown> {
         const layout = this.roomLayout as RoomLayout;
         return this._ensureLayoutDoc(catalogRoomFor(layout, glyphId)).getMap(
             CATALOG_ROOT_KEY
         );
     }
-
     private _catalogBucketMaps(): Array<Y.Map<unknown>> {
         const layout = this.roomLayout;
-        if (!layout) {
-            return [];
-        }
+        if (!layout) return [];
         return catalogRoomIds(layout).map((documentId) =>
             this._ensureLayoutDoc(documentId).getMap(CATALOG_ROOT_KEY)
         );
     }
-
     private _kerningBucketMaps(): Array<Y.Map<unknown>> {
         const layout = this.roomLayout;
-        if (!layout) {
-            return [];
-        }
+        if (!layout) return [];
         return kerningRoomIds(layout).map((documentId) =>
             this._ensureLayoutDoc(documentId).getMap(KERNING_ROOT_KEY)
         );
     }
-
     private _kerningBucketMap(pair: string): Y.Map<unknown> {
         const layout = this.roomLayout as RoomLayout;
         return this._ensureLayoutDoc(kerningRoomFor(layout, pair)).getMap(
             KERNING_ROOT_KEY
         );
     }
-
     /** Catalog entry from whichever store this asset uses. */
     private _catalogYEntry(glyphId: string): unknown {
-        if (this.roomLayout) {
+        if (this.roomLayout)
             return this._catalogBucketMap(glyphId).get(glyphId);
-        }
         const yCatalog = this.fontMap.get(CORE_GLYPH_CATALOG_KEY);
         return yCatalog instanceof Y.Map ? yCatalog.get(glyphId) : undefined;
     }
-
     /** Every catalog entry, as JSON, from whichever store this asset uses. */
     private _readCatalogJson(): Record<string, unknown> | undefined {
         if (!this.roomLayout) {
@@ -3461,17 +3141,13 @@ export class PatchSyncEngine {
                 : undefined;
         }
         const catalog: Record<string, unknown> = {};
-        for (const map of this._catalogBucketMaps()) {
+        for (const map of this._catalogBucketMaps())
             Object.assign(catalog, fromYType(map) as Record<string, unknown>);
-        }
         return catalog;
     }
-
     private _stationIdAt(index: number): string | null {
         const stations = this.fontMap.get('masters');
-        if (!(stations instanceof Y.Array)) {
-            return null;
-        }
+        if (!(stations instanceof Y.Array)) return null;
         const station = stations.get(index);
         const id =
             station instanceof Y.Map
@@ -3479,12 +3155,9 @@ export class PatchSyncEngine {
                 : (station as { id?: unknown } | undefined)?.id;
         return typeof id === 'string' && id ? id : null;
     }
-
     private _stationIds(): string[] {
         const stations = this.fontMap.get('masters');
-        if (!(stations instanceof Y.Array)) {
-            return [];
-        }
+        if (!(stations instanceof Y.Array)) return [];
         return stations
             .toArray()
             .map((station) =>
@@ -3494,7 +3167,6 @@ export class PatchSyncEngine {
             )
             .filter((id): id is string => typeof id === 'string' && !!id);
     }
-
     /** All kerning pairs grouped by station id and direction in a single bucket pass. */
     private _readAllKerningPairsByStation(): Map<
         string,
@@ -3507,9 +3179,7 @@ export class PatchSyncEngine {
         for (const map of this._kerningBucketMaps()) {
             map.forEach((value, key) => {
                 const parsed = parseKerningKey(key);
-                if (!parsed) {
-                    return;
-                }
+                if (!parsed) return;
                 let entry = byStation.get(parsed.masterId);
                 if (!entry) {
                     entry = { l: {}, r: {} };
@@ -3520,7 +3190,6 @@ export class PatchSyncEngine {
         }
         return byStation;
     }
-
     /** Flat pairs of one station and direction from the kerning rooms. */
     private _readKerningPairs(
         stationId: string,
@@ -3534,14 +3203,12 @@ export class PatchSyncEngine {
                     parsed &&
                     parsed.masterId === stationId &&
                     parsed.direction === direction
-                ) {
+                )
                     pairs[parsed.pair] = value;
-                }
             });
         }
         return pairs;
     }
-
     /** Make one station's pairs in one direction equal `next`. */
     private _writeKerningPairs(
         stationId: string,
@@ -3583,66 +3250,43 @@ export class PatchSyncEngine {
         for (const [bucket, ops] of opsByBucket) {
             const apply = () => {
                 for (const op of ops) {
-                    if (op.op === 'delete') {
-                        bucket.delete(op.key);
-                    } else {
-                        bucket.set(op.key, op.value);
-                    }
+                    if (op.op === 'delete') bucket.delete(op.key);
+                    else bucket.set(op.key, op.value);
                 }
             };
-            if (bucket.doc) {
-                bucket.doc.transact(apply);
-            } else {
-                apply();
-            }
+            if (bucket.doc) bucket.doc.transact(apply);
+            else apply();
         }
     }
-
     private _deleteStationKerning(stationId: string): void {
         for (const map of this._kerningBucketMaps()) {
             const keysToDelete: string[] = [];
             map.forEach((_value, key) => {
                 const parsed = parseKerningKey(key);
-                if (parsed && parsed.masterId === stationId) {
+                if (parsed && parsed.masterId === stationId)
                     keysToDelete.push(key);
-                }
             });
-            if (!keysToDelete.length) {
-                continue;
-            }
+            if (!keysToDelete.length) continue;
             const apply = () => {
-                for (const key of keysToDelete) {
-                    map.delete(key);
-                }
+                for (const key of keysToDelete) map.delete(key);
             };
-            if (map.doc) {
-                map.doc.transact(apply);
-            } else {
-                apply();
-            }
+            if (map.doc) map.doc.transact(apply);
+            else apply();
         }
     }
-
     /** A station as stored in core under layout 2: without its kerning. */
     private _withoutKerning(station: unknown): unknown {
-        if (!isPlainRecord(station)) {
-            return station;
-        }
+        if (!isPlainRecord(station)) return station;
         const { kerning, kerning_rtl, ...rest } = station;
         void kerning;
         void kerning_rtl;
         return rest;
     }
-
     /** Move a station value's kerning fields into the kerning rooms. */
     private _writeStationKerningFromValue(station: unknown): void {
-        if (!isPlainRecord(station)) {
-            return;
-        }
+        if (!isPlainRecord(station)) return;
         const stationId = typeof station.id === 'string' ? station.id : null;
-        if (!stationId) {
-            return;
-        }
+        if (!stationId) return;
         for (const direction of ['l', 'r'] as const) {
             const field = kerningFieldForDirection(direction);
             if (field in station) {
@@ -3654,7 +3298,6 @@ export class PatchSyncEngine {
             }
         }
     }
-
     /**
      * Layout 2 writes that no single Y path can express. Returns true when
      * the write was handled here.
@@ -3669,9 +3312,7 @@ export class PatchSyncEngine {
             return true;
         }
         const layout = this.roomLayout;
-        if (!layout) {
-            return false;
-        }
+        if (!layout) return false;
         const root = path[0];
         if (root === 'features' && path.length === 1) {
             setYPath(this._featuresRoot(), ['features'], value);
@@ -3685,9 +3326,7 @@ export class PatchSyncEngine {
             const next = asPlainRecord(value);
             for (const map of this._catalogBucketMaps()) {
                 for (const glyphId of [...map.keys()]) {
-                    if (!(glyphId in next)) {
-                        map.delete(glyphId);
-                    }
+                    if (!(glyphId in next)) map.delete(glyphId);
                 }
             }
             for (const [glyphId, entry] of Object.entries(next)) {
@@ -3699,9 +3338,7 @@ export class PatchSyncEngine {
             }
             return true;
         }
-        if (root !== 'masters') {
-            return false;
-        }
+        if (root !== 'masters') return false;
         if (path.length === 1) {
             const next = Array.isArray(value) ? value : [];
             const keep = new Set(
@@ -3710,9 +3347,7 @@ export class PatchSyncEngine {
                     .filter((id): id is string => typeof id === 'string')
             );
             for (const stationId of this._stationIds()) {
-                if (!keep.has(stationId)) {
-                    this._deleteStationKerning(stationId);
-                }
+                if (!keep.has(stationId)) this._deleteStationKerning(stationId);
             }
             const existing = new Set(this._stationIds());
             this._replaceYMapEntry(
@@ -3725,9 +3360,8 @@ export class PatchSyncEngine {
             // before the kerning rooms loaded would otherwise wipe them.
             for (const station of next) {
                 const id = (station as { id?: unknown } | null)?.id;
-                if (typeof id === 'string' && !existing.has(id)) {
+                if (typeof id === 'string' && !existing.has(id))
                     this._writeStationKerningFromValue(station);
-                }
             }
             return true;
         }
@@ -3736,19 +3370,13 @@ export class PatchSyncEngine {
             const isNew =
                 typeof id === 'string' && !this._stationIds().includes(id);
             setYPath(this.fontMap, path, this._withoutKerning(value), options);
-            if (isNew) {
-                this._writeStationKerningFromValue(value);
-            }
+            if (isNew) this._writeStationKerningFromValue(value);
             return true;
         }
         const direction = kerningFieldDirection(String(path[2]));
-        if (!direction) {
-            return false;
-        }
+        if (!direction) return false;
         const stationId = this._stationIdAt(Number(path[1]));
-        if (!stationId) {
-            return true;
-        }
+        if (!stationId) return true;
         if (path.length === 3) {
             this._writeKerningPairs(
                 stationId,
@@ -3761,66 +3389,46 @@ export class PatchSyncEngine {
         const bucket = this._kerningBucketMap(pair);
         const key = kerningKey(stationId, direction, pair);
         if (value === undefined || value === null) {
-            if (bucket.has(key)) {
-                bucket.delete(key);
-            }
-        } else if (bucket.get(key) !== value) {
-            bucket.set(key, value);
-        }
+            if (bucket.has(key)) bucket.delete(key);
+        } else if (bucket.get(key) !== value) bucket.set(key, value);
         return true;
     }
-
     private _layoutDeletePath(path: Array<string | number>): boolean {
         if (path[0] === LAYOUT_MAP_KEY) {
             // A layout is never taken back; a rebase replaces it.
             return true;
         }
         const layout = this.roomLayout;
-        if (!layout) {
-            return false;
-        }
+        if (!layout) return false;
         const root = path[0];
         if (root === 'features' && path.length === 1) {
             this._featuresRoot().delete('features');
             return true;
         }
-        if (root === CORE_CODEPOINT_INDEX_KEY) {
-            return true;
-        }
+        if (root === CORE_CODEPOINT_INDEX_KEY) return true;
         if (root === CORE_GLYPH_CATALOG_KEY && path.length === 1) {
             for (const map of this._catalogBucketMaps()) {
-                for (const glyphId of [...map.keys()]) {
-                    map.delete(glyphId);
-                }
+                for (const glyphId of [...map.keys()]) map.delete(glyphId);
             }
             return true;
         }
-        if (root !== 'masters') {
-            return false;
-        }
+        if (root !== 'masters') return false;
         if (path.length === 1) {
-            for (const stationId of this._stationIds()) {
+            for (const stationId of this._stationIds())
                 this._deleteStationKerning(stationId);
-            }
             this.fontMap.delete('masters');
             return true;
         }
         if (path.length === 2) {
             const stationId = this._stationIdAt(Number(path[1]));
-            if (stationId) {
-                this._deleteStationKerning(stationId);
-            }
+            if (stationId) this._deleteStationKerning(stationId);
             deleteYPath(this.fontMap, path);
             return true;
         }
         const direction = kerningFieldDirection(String(path[2]));
-        if (!direction) {
-            return false;
-        }
+        if (!direction) return false;
         const stationId = this._stationIdAt(Number(path[1]));
-        if (!stationId) {
-            return true;
-        }
+        if (!stationId) return true;
         if (path.length === 3) {
             this._writeKerningPairs(stationId, direction, null);
             return true;
@@ -3831,7 +3439,6 @@ export class PatchSyncEngine {
         );
         return true;
     }
-
     /** Layout 2 reads that no single Y path can express; undefined if not. */
     private _layoutGetPath(path: Array<string | number>): {
         handled: boolean;
@@ -3849,25 +3456,17 @@ export class PatchSyncEngine {
                           )
             };
         }
-        if (!this.roomLayout) {
-            return { handled: false };
-        }
+        if (!this.roomLayout) return { handled: false };
         const root = path[0];
-        if (root === CORE_CODEPOINT_INDEX_KEY) {
+        if (root === CORE_CODEPOINT_INDEX_KEY)
             return { handled: true, value: undefined };
-        }
-        if (root === CORE_GLYPH_CATALOG_KEY && path.length === 1) {
+        if (root === CORE_GLYPH_CATALOG_KEY && path.length === 1)
             return { handled: true, value: this._readCatalogJson() };
-        }
         if (root === 'masters' && path.length >= 3) {
             const direction = kerningFieldDirection(String(path[2]));
-            if (!direction) {
-                return { handled: false };
-            }
+            if (!direction) return { handled: false };
             const stationId = this._stationIdAt(Number(path[1]));
-            if (!stationId) {
-                return { handled: true, value: undefined };
-            }
+            if (!stationId) return { handled: true, value: undefined };
             if (path.length === 3) {
                 return {
                     handled: true,
@@ -3884,7 +3483,6 @@ export class PatchSyncEngine {
         }
         return { handled: false };
     }
-
     /**
      * Logical top-level font value as JSON: layout 2 assembles features,
      * the catalog and station kerning from their rooms.
@@ -3898,17 +3496,12 @@ export class PatchSyncEngine {
                     ? { classes: {}, prefixes: {}, features: [] }
                     : fromYType(features);
             }
-            if (key === CORE_GLYPH_CATALOG_KEY) {
-                return this._readCatalogJson();
-            }
-            if (key === CORE_CODEPOINT_INDEX_KEY) {
+            if (key === CORE_GLYPH_CATALOG_KEY) return this._readCatalogJson();
+            if (key === CORE_CODEPOINT_INDEX_KEY)
                 return codepointIndexFromCatalog(this._readCatalogJson());
-            }
             if (key === 'masters') {
                 const stations = this.fontMap.get('masters');
-                if (stations === undefined) {
-                    return undefined;
-                }
+                if (stations === undefined) return undefined;
                 const json = fromYType(stations);
                 if (Array.isArray(json)) {
                     const kerningByStation =
@@ -3929,7 +3522,6 @@ export class PatchSyncEngine {
         const value = this.fontMap.get(key);
         return value === undefined ? undefined : fromYType(value);
     }
-
     /** Top-level keys of the logical font, across core and layout rooms. */
     private _logicalTopLevelKeys(): Set<string> {
         const keys = new Set<string>();
@@ -3943,7 +3535,6 @@ export class PatchSyncEngine {
         }
         return keys;
     }
-
     /**
      * Writing the layout map. The first layout moves this asset's features,
      * catalog and station kerning out of core in the same core transaction;
@@ -3952,9 +3543,7 @@ export class PatchSyncEngine {
      */
     private _setRoomLayoutValue(value: unknown): void {
         const layout = parseRoomLayout(value);
-        if (!layout) {
-            return;
-        }
+        if (!layout) return;
         const previous = this.roomLayout;
         if (
             previous &&
@@ -3970,9 +3559,7 @@ export class PatchSyncEngine {
         map.set('catalogBuckets', layout.catalogBuckets);
         map.set('kerningBuckets', layout.kerningBuckets);
         this._roomLayoutCache = layout;
-        if (previous) {
-            return;
-        }
+        if (previous) return;
         this.fontMap.delete('features');
         this.fontMap.delete(CORE_GLYPH_CATALOG_KEY);
         this.fontMap.delete(CORE_CODEPOINT_INDEX_KEY);
@@ -3986,7 +3573,6 @@ export class PatchSyncEngine {
             }
         }
     }
-
     /**
      * True between adoptRoomLayout and publishAdoptedRoomLayout: this window
      * is the one moving the asset to layout 2 and may seed its empty rooms.
@@ -3994,7 +3580,6 @@ export class PatchSyncEngine {
     isAdoptingRoomLayout(): boolean {
         return this._layoutCoreOutbox !== null;
     }
-
     /**
      * Move a layout 1 asset to room layout 2 in this window: core gets the
      * layout and loses its features, catalog and station kerning; the rooms
@@ -4007,9 +3592,7 @@ export class PatchSyncEngine {
         layout: RoomLayout,
         options: { seedsWholeAsset?: boolean } = {}
     ): boolean {
-        if (this.roomLayout) {
-            return false;
-        }
+        if (this.roomLayout) return false;
         const features = this._readTopLevelJsonFromY('features');
         const catalog = this._readTopLevelJsonFromY(CORE_GLYPH_CATALOG_KEY);
         const stations = this._readTopLevelJsonFromY('masters');
@@ -4033,18 +3616,16 @@ export class PatchSyncEngine {
                 (catalog as Record<string, unknown> | undefined) ?? {}
             )) {
                 const documentId = catalogRoomFor(layout, glyphId);
-                if (!byCatalogBucket.has(documentId)) {
+                if (!byCatalogBucket.has(documentId))
                     byCatalogBucket.set(documentId, []);
-                }
                 byCatalogBucket.get(documentId)!.push([glyphId, entry]);
             }
             for (const [documentId, entries] of byCatalogBucket) {
                 const doc = this._ensureLayoutDoc(documentId);
                 doc.transact(() => {
                     const map = doc.getMap(CATALOG_ROOT_KEY);
-                    for (const [glyphId, entry] of entries) {
+                    for (const [glyphId, entry] of entries)
                         map.set(glyphId, toYType(entry));
-                    }
                 }, FONT_EDIT_ORIGIN);
             }
             const byKerningBucket = collectKerningPairsByBucket(
@@ -4055,14 +3636,11 @@ export class PatchSyncEngine {
                 const doc = this._ensureLayoutDoc(documentId);
                 doc.transact(() => {
                     const map = doc.getMap(KERNING_ROOT_KEY);
-                    for (const [key, value] of entries) {
-                        map.set(key, value);
-                    }
+                    for (const [key, value] of entries) map.set(key, value);
                 }, FONT_EDIT_ORIGIN);
             }
-            for (const documentId of layoutDocumentIds(layout)) {
+            for (const documentId of layoutDocumentIds(layout))
                 this._ensureLayoutDoc(documentId);
-            }
         } finally {
             this._capturingLayoutCore = false;
             this._popApplyKind();
@@ -4085,7 +3663,6 @@ export class PatchSyncEngine {
         ]);
         return true;
     }
-
     /**
      * Build normalized Room Layout 2 seed shards on a detached clone so
      * `saveAs()` from a live cloud session never mutates the live bridge
@@ -4109,16 +3686,13 @@ export class PatchSyncEngine {
                 clone._docRootView = createRustDocRootView<
                     Record<string, Unsafe>
                 >(clone._docHandle);
-            } else {
+            } else
                 clone._attachDoc(JSON.parse(JSON.stringify(options.fontJson)));
-            }
             clone.syncCloudOwnedProjection(options.owned);
             const wroteDeps = clone.syncCompleteFontDepsFromLoadedGlyphs(
                 options.fontJson
             );
-            if (!wroteDeps) {
-                return { shards: [], wroteDeps: false };
-            }
+            if (!wroteDeps) return { shards: [], wroteDeps: false };
             clone.adoptRoomLayout(options.layout, { seedsWholeAsset: true });
             return {
                 shards: clone.encodeDocumentSetForSeed(),
@@ -4128,7 +3702,6 @@ export class PatchSyncEngine {
             clone.destroy();
         }
     }
-
     /**
      * After disconnecting Cloud Font A during `saveAs()`, merge Pass 1's
      * detached non-glyph shards (core layout, deps, and layout docs) into the
@@ -4147,7 +3720,6 @@ export class PatchSyncEngine {
         const preApplyStations = wasLayout1
             ? this._readTopLevelJsonFromY('masters')
             : undefined;
-
         const nonGlyphShards = options.shards.filter(
             (shard) =>
                 shard.documentId === FONT_CORE_DOCUMENT_ID ||
@@ -4158,9 +3730,7 @@ export class PatchSyncEngine {
             this.applySnapshotBytes(nonGlyphShards);
             this._roomLayoutCache = undefined;
         }
-
         const layout = this.roomLayout;
-
         if (wasLayout1 && layout) {
             // Remove any Layout 1 keys resurrected by concurrent edits during Pass 1.
             this._pushApplyKind(ApplyKind.ManualEmit);
@@ -4198,7 +3768,6 @@ export class PatchSyncEngine {
                         }
                     }, FONT_EDIT_ORIGIN);
                 }
-
                 // Carry over any features edit that happened in Layout 1 during Pass 1.
                 const existingFeatures = fromYType(
                     this._featuresRoot().get('features')
@@ -4215,14 +3784,11 @@ export class PatchSyncEngine {
                                     ['features'],
                                     preApplyFeatures
                                 );
-                            } else {
-                                this._featuresRoot().delete('features');
-                            }
+                            } else this._featuresRoot().delete('features');
                         },
                         FONT_EDIT_ORIGIN
                     );
                 }
-
                 // Carry over any kerning edits that happened in Layout 1 during Pass 1.
                 const desiredKerningByDoc = collectKerningPairsByBucket(
                     layout,
@@ -4250,14 +3816,10 @@ export class PatchSyncEngine {
                     if (dirty) {
                         doc.transact(() => {
                             for (const [key, value] of desired) {
-                                if (map.get(key) !== value) {
-                                    map.set(key, value);
-                                }
+                                if (map.get(key) !== value) map.set(key, value);
                             }
                             for (const key of [...map.keys()]) {
-                                if (!desired.has(key)) {
-                                    map.delete(key);
-                                }
+                                if (!desired.has(key)) map.delete(key);
                             }
                         }, FONT_EDIT_ORIGIN);
                     }
@@ -4265,14 +3827,12 @@ export class PatchSyncEngine {
             } finally {
                 this._popApplyKind();
             }
-
             this._notifyWorkerDocumentReplace([
                 FONT_CORE_DOCUMENT_ID,
                 FONT_FEATURES_DOCUMENT_ID,
                 ...kerningRoomIds(layout)
             ]);
         }
-
         if (layout) {
             for (const documentId of layoutDocumentIds(layout)) {
                 this._ensureLayoutDoc(documentId);
@@ -4283,15 +3843,12 @@ export class PatchSyncEngine {
             this._noteWholeStateDelivered(FONT_DEPS_DOCUMENT_ID);
             this._layoutCoreOutbox = null;
         }
-
         this.syncCloudOwnedProjection(options.owned);
         const existingDeps = readFontDepsIndex(this.depsDoc.getMap('deps'));
         const desiredDeps = buildFontDepsIndex(options.fontJson);
-        if (JSON.stringify(existingDeps) !== JSON.stringify(desiredDeps)) {
+        if (JSON.stringify(existingDeps) !== JSON.stringify(desiredDeps))
             this.syncCompleteFontDepsFromLoadedGlyphs(options.fontJson);
-        }
     }
-
     /**
      * Send the core half of adoptRoomLayout once the layout rooms are seeded:
      * peers read the layout and stop reading features, the catalog and
@@ -4299,13 +3856,9 @@ export class PatchSyncEngine {
      */
     publishAdoptedRoomLayout(): boolean {
         const queued = this._layoutCoreOutbox;
-        if (!queued || !this.roomLayout) {
-            return false;
-        }
+        if (!queued || !this.roomLayout) return false;
         this._layoutCoreOutbox = null;
-        if (!queued.length) {
-            return false;
-        }
+        if (!queued.length) return false;
         const update = queued.length === 1 ? queued[0] : Y.mergeUpdates(queued);
         const historyItemId = this._createHistoryItemId();
         const entries = [
@@ -4337,16 +3890,12 @@ export class PatchSyncEngine {
         });
         return true;
     }
-
     documentIdForPath(path: Array<string | number>): string {
         const layout = this._routingLayout();
         if (layout) {
-            if (path[0] === 'features') {
-                return FONT_FEATURES_DOCUMENT_ID;
-            }
-            if (path[0] === CORE_GLYPH_CATALOG_KEY && path.length >= 2) {
+            if (path[0] === 'features') return FONT_FEATURES_DOCUMENT_ID;
+            if (path[0] === CORE_GLYPH_CATALOG_KEY && path.length >= 2)
                 return catalogRoomFor(layout, String(path[1]));
-            }
             if (
                 path[0] === 'masters' &&
                 path.length >= 3 &&
@@ -4367,12 +3916,10 @@ export class PatchSyncEngine {
                 key;
             return glyphDocumentId(glyphId);
         }
-        if (path[0] === 'fontDeps' || path[0] === 'deps') {
+        if (path[0] === 'fontDeps' || path[0] === 'deps')
             return FONT_DEPS_DOCUMENT_ID;
-        }
         return FONT_CORE_DOCUMENT_ID;
     }
-
     private _collectGlyphRenamesFromEntries(
         entries: ChangeLogEntry[]
     ): GlyphRename[] {
@@ -4380,49 +3927,38 @@ export class PatchSyncEngine {
             normalizeGlyphRenames(entry.glyphRenames)
         );
     }
-
     private _liveGlyphName(
         pathName: string,
         renames: GlyphRename[] = []
     ): string {
-        if (this._glyphIdByName.has(pathName)) {
-            return pathName;
-        }
+        if (this._glyphIdByName.has(pathName)) return pathName;
         for (const rename of renames) {
             if (
                 rename.oldName === pathName &&
                 this._glyphIdByName.has(rename.newName)
-            ) {
+            )
                 return rename.newName;
-            }
             if (
                 rename.newName === pathName &&
                 this._glyphIdByName.has(rename.oldName)
-            ) {
+            )
                 return rename.oldName;
-            }
         }
         return pathName;
     }
-
     private _recordStationIdForHistoryEntry(entry: ChangeLogEntry): void {
-        if (entry.historyAction !== 'change' || !entry.path || !entry.id) {
+        if (entry.historyAction !== 'change' || !entry.path || !entry.id)
             return;
-        }
         const segments = this._parseEntryPath(entry.path);
         if (
             segments[0] !== 'masters' ||
             segments.length < 3 ||
             !/^\d+$/.test(String(segments[1]))
-        ) {
+        )
             return;
-        }
         const stationId = this._stationIdAt(Number(segments[1]));
-        if (stationId) {
-            this._stationIdByHistoryEntryId.set(entry.id, stationId);
-        }
+        if (stationId) this._stationIdByHistoryEntryId.set(entry.id, stationId);
     }
-
     private _resolveStationPathForHistoryEntry(
         entry: ChangeLogEntry,
         path: Array<string | number>
@@ -4452,14 +3988,11 @@ export class PatchSyncEngine {
         }
         return path;
     }
-
     private _documentIdForHistoryEntry(
         entry: ChangeLogEntry,
         extraRenames: GlyphRename[] = []
     ): string {
-        if (!entry.path || entry.path === 'font') {
-            return FONT_CORE_DOCUMENT_ID;
-        }
+        if (!entry.path || entry.path === 'font') return FONT_CORE_DOCUMENT_ID;
         const segments = this._resolveStationPathForHistoryEntry(
             entry,
             this._toYDocPath(this._parseEntryPath(entry.path))
@@ -4477,7 +4010,6 @@ export class PatchSyncEngine {
         }
         return this.documentIdForPath(segments);
     }
-
     /**
      * The Y.Doc object that holds a document here, or null when it is not
      * loaded. Its identity changes when the document is unloaded or
@@ -4486,7 +4018,6 @@ export class PatchSyncEngine {
     getDocumentInstance(documentId: string): Y.Doc | null {
         return this._docForId(documentId);
     }
-
     /**
      * Non-waking residency check: true when `documentId` is held in this
      * window (live or dormant), without waking dormant glyph shards.
@@ -4494,16 +4025,13 @@ export class PatchSyncEngine {
     hasDocumentInstance(documentId: string): boolean {
         return this._hasDocForId(documentId);
     }
-
     /**
      * Stable residency token for `documentId`, or null when not loaded.
      * Preserved across `_parkGlyphDoc`/`_wakeGlyphDoc` and replaced only when
      * the document is truly unloaded, replaced, or reinitialized.
      */
     getDocumentResidencyToken(documentId: string): object | null {
-        if (!this._hasDocForId(documentId)) {
-            return null;
-        }
+        if (!this._hasDocForId(documentId)) return null;
         const canonicalId = this._canonicalDocumentId(documentId);
         let token = this._documentResidencyTokens.get(canonicalId);
         if (!token) {
@@ -4512,39 +4040,30 @@ export class PatchSyncEngine {
         }
         return token;
     }
-
     private _canonicalDocumentId(documentId: string): string {
         if (
             documentId === FONT_CORE_DOCUMENT_ID ||
             documentId === FONT_DEPS_DOCUMENT_ID ||
             isLayoutDocumentId(documentId) ||
             documentId.startsWith('glyph:')
-        ) {
+        )
             return documentId;
-        }
         return glyphDocumentId(documentId);
     }
-
     private _allocateResidencyToken(documentId: string): object {
         const canonicalId = this._canonicalDocumentId(documentId);
         const token = {};
         this._documentResidencyTokens.set(canonicalId, token);
         return token;
     }
-
     private _deleteResidencyToken(documentId: string): void {
         this._documentResidencyTokens.delete(
             this._canonicalDocumentId(documentId)
         );
     }
-
     private _docForId(documentId: string): Y.Doc | null {
-        if (documentId === FONT_CORE_DOCUMENT_ID) {
-            return this.yDoc;
-        }
-        if (documentId === FONT_DEPS_DOCUMENT_ID) {
-            return this.depsDoc;
-        }
+        if (documentId === FONT_CORE_DOCUMENT_ID) return this.yDoc;
+        if (documentId === FONT_DEPS_DOCUMENT_ID) return this.depsDoc;
         if (isLayoutDocumentId(documentId)) {
             return (
                 this._layoutDocs.get(documentId) ||
@@ -4559,7 +4078,6 @@ export class PatchSyncEngine {
         }
         return this._wakeGlyphDoc(documentId) || null;
     }
-
     /**
      * Non-waking residency check matching `_docForId(documentId) !== null`,
      * without waking dormant glyph shards from `_dormantGlyphStates`.
@@ -4568,36 +4086,30 @@ export class PatchSyncEngine {
         if (
             documentId === FONT_CORE_DOCUMENT_ID ||
             documentId === FONT_DEPS_DOCUMENT_ID
-        ) {
+        )
             return true;
-        }
         if (isLayoutDocumentId(documentId)) {
             return (
                 this._layoutDocs.has(documentId) ||
                 this._getRetiredLayoutDocs()?.has(documentId) === true
             );
         }
-        if (documentId.startsWith('glyph:')) {
+        if (documentId.startsWith('glyph:'))
             return this._hasHeldGlyphDoc(documentId.slice('glyph:'.length));
-        }
         return this._hasHeldGlyphDoc(documentId);
     }
-
     /** True when this window holds the glyph shard (either live or dormant). */
     private _hasHeldGlyphDoc(glyphId: string): boolean {
         return this._glyphShards.has(glyphId);
     }
-
     private _heldGlyphDocCount(): number {
         return this._glyphShards.size;
     }
-
     private _touchLiveGlyphDoc(glyphId: string): void {
         // Refresh Set insertion order for O(1) LRU tracking.
         this._liveGlyphLruOrder.delete(glyphId);
         this._liveGlyphLruOrder.add(glyphId);
     }
-
     /**
      * Return the live Y.Doc for `glyphId`, rehydrating a dormant shard on
      * demand while preserving exact CRDT item IDs, clientIDs, clocks, and
@@ -4605,9 +4117,7 @@ export class PatchSyncEngine {
      */
     private _wakeGlyphDoc(glyphId: string): Y.Doc | null {
         const entry = this._glyphShards.get(glyphId);
-        if (!entry) {
-            return null;
-        }
+        if (!entry) return null;
         if (entry.kind === 'live') {
             this._touchLiveGlyphDoc(glyphId);
             return entry.doc;
@@ -4615,9 +4125,8 @@ export class PatchSyncEngine {
         const documentId = glyphDocumentId(glyphId);
         const doc = new Y.Doc({ gc: true });
         Y.applyUpdate(doc, entry.bytes, SYSTEM_REMOTE_ORIGIN);
-        if (entry.checkpointSha256) {
+        if (entry.checkpointSha256)
             this._documentCheckpoints.set(doc, entry.checkpointSha256);
-        }
         this._glyphShards.set(glyphId, {
             kind: 'live',
             doc,
@@ -4636,19 +4145,14 @@ export class PatchSyncEngine {
         }
         return doc;
     }
-
     /**
      * Compact a live glyph Y.Doc back into a dormant shard and destroy its
      * decoded CRDT tree when it has no pending/unsent/in-flight state.
      */
     private _parkGlyphDoc(glyphId: string, protectGlyphId?: string): boolean {
-        if (glyphId === protectGlyphId) {
-            return false;
-        }
+        if (glyphId === protectGlyphId) return false;
         const entry = this._glyphShards.get(glyphId);
-        if (!entry || entry.kind !== 'live') {
-            return false;
-        }
+        if (!entry || entry.kind !== 'live') return false;
         const doc = entry.doc;
         const documentId = glyphDocumentId(glyphId);
         if (
@@ -4657,13 +4161,10 @@ export class PatchSyncEngine {
             this.hasGlyphCatchUp(documentId) ||
             isDocumentBroken(doc) ||
             this.isDocumentIdBroken(documentId)
-        ) {
+        )
             return false;
-        }
         const bytes = this._encodeDocCached(doc);
-        if (doc.hasNoPendingState()) {
-            this._verifiedDormantStates.add(bytes);
-        }
+        if (doc.hasNoPendingState()) this._verifiedDormantStates.add(bytes);
         const checkpoint =
             this._documentCheckpoints.get(doc) ?? entry.checkpointSha256;
         const rawRevision = doc
@@ -4690,7 +4191,6 @@ export class PatchSyncEngine {
         doc.destroy();
         return true;
     }
-
     /**
      * Run `fn` with LRU glyph-doc eviction suspended so multi-glyph batches do
      * not destroy earlier woken docs mid-operation, then evict back to
@@ -4705,54 +4205,43 @@ export class PatchSyncEngine {
             return fn();
         } finally {
             this._glyphEvictionSuspendDepth -= 1;
-            if (this._glyphEvictionSuspendDepth === 0) {
+            if (this._glyphEvictionSuspendDepth === 0)
                 this._evictIdleLiveGlyphDocs(maxLive);
-            }
         }
     }
-
     /**
      * Read a resident glyph shard's `__sync.revision` token without waking
      * dormant shards whose revision was cached at park time.
      */
     private _readGlyphSyncRevision(glyphId: string): string | null {
         const entry = this._glyphShards.get(glyphId);
-        if (!entry) {
-            return null;
-        }
+        if (!entry) return null;
         if (entry.kind === 'live') {
             const raw = entry.doc
                 .getMap(GLYPH_SYNC_MAP_KEY)
                 .get(GLYPH_SYNC_REVISION_KEY);
             return typeof raw === 'string' && raw ? raw : null;
         }
-        if (entry.syncRevision !== undefined) {
-            return entry.syncRevision;
-        }
+        if (entry.syncRevision !== undefined) return entry.syncRevision;
         const doc = this._wakeGlyphDoc(glyphId);
         const raw = doc
             ?.getMap(GLYPH_SYNC_MAP_KEY)
             .get(GLYPH_SYNC_REVISION_KEY);
         return typeof raw === 'string' && raw ? raw : null;
     }
-
     /**
      * Read a resident glyph shard's `glyph.name` without waking dormant shards
      * whose stored name was cached at park time.
      */
     private _readGlyphStoredName(glyphId: string): string | null {
         const entry = this._glyphShards.get(glyphId);
-        if (!entry) {
-            return null;
-        }
+        if (!entry) return null;
         if (entry.kind === 'live') {
             const glyphMap = entry.doc.getMap('glyph');
             const raw = glyphMap.size > 0 ? glyphMap.get('name') : null;
             return typeof raw === 'string' && raw ? raw : null;
         }
-        if (entry.storedName !== undefined) {
-            return entry.storedName;
-        }
+        if (entry.storedName !== undefined) return entry.storedName;
         const glyphMap = this._wakeGlyphDoc(glyphId)?.getMap('glyph');
         const raw =
             glyphMap instanceof Y.Map && glyphMap.size > 0
@@ -4760,7 +4249,6 @@ export class PatchSyncEngine {
                 : null;
         return typeof raw === 'string' && raw ? raw : null;
     }
-
     /**
      * Authoritative per-shard teardown: unsubscribes update listeners, destroys
      * any live `Y.Doc`, and drops all residency, byte-size, and revision state
@@ -4771,9 +4259,7 @@ export class PatchSyncEngine {
         this._docUpdateUnsubById.get(documentId)?.();
         this._docUpdateUnsubById.delete(documentId);
         const shard = this._glyphShards.get(glyphId);
-        if (shard?.kind === 'live') {
-            shard.doc.destroy();
-        }
+        if (shard?.kind === 'live') shard.doc.destroy();
         this._glyphShards.delete(glyphId);
         this._liveGlyphLruOrder.delete(glyphId);
         this._deleteResidencyToken(documentId);
@@ -4784,7 +4270,6 @@ export class PatchSyncEngine {
         this._documentsLoadedPendingNotice.delete(documentId);
         this._blockedShardPreviousName.delete(glyphId);
     }
-
     /**
      * Evict least-recently-used live glyph Y.Docs back to dormant bytes until
      * at most `maxLive` remain decoded.
@@ -4793,9 +4278,7 @@ export class PatchSyncEngine {
         maxLive: number = PatchSyncEngine.MAX_LIVE_GLYPH_DOCS,
         protectGlyphId?: string
     ): number {
-        if (this._liveGlyphLruOrder.size <= maxLive) {
-            return 0;
-        }
+        if (this._liveGlyphLruOrder.size <= maxLive) return 0;
         const activeGlyphName =
             typeof window !== 'undefined'
                 ? (
@@ -4811,19 +4294,12 @@ export class PatchSyncEngine {
             : undefined;
         let parked = 0;
         for (const glyphId of [...this._liveGlyphLruOrder]) {
-            if (this._liveGlyphLruOrder.size <= maxLive) {
-                break;
-            }
-            if (glyphId === activeGlyphId) {
-                continue;
-            }
-            if (this._parkGlyphDoc(glyphId, protectGlyphId)) {
-                parked += 1;
-            }
+            if (this._liveGlyphLruOrder.size <= maxLive) break;
+            if (glyphId === activeGlyphId) continue;
+            if (this._parkGlyphDoc(glyphId, protectGlyphId)) parked += 1;
         }
         return parked;
     }
-
     /**
      * The document `documentId` names. One this window does not hold is an
      * error: its bytes or writes never go into another document instead.
@@ -4837,7 +4313,6 @@ export class PatchSyncEngine {
         }
         return doc;
     }
-
     /**
      * A glyph this window does not hold is made only from its complete
      * state. A delta names only what changed, and a glyph made from it would
@@ -4852,38 +4327,28 @@ export class PatchSyncEngine {
     ): void {
         assertCompleteGlyphState(update, documentId);
     }
-
     private _glyphMapForName(glyphName: string): Y.Map<unknown> | null {
         const glyphId = this._glyphIdByName.get(glyphName);
         if (glyphId) {
             const doc = this._wakeGlyphDoc(glyphId);
             const glyphMap = doc?.getMap('glyph');
-            if (glyphMap instanceof Y.Map) {
-                return glyphMap;
-            }
+            if (glyphMap instanceof Y.Map) return glyphMap;
         }
         return null;
     }
-
     /**
      * A remote glyphOrder update drops a name whose map is still empty.
      * The body arrives in a later packet, after that index pass, so bind the
      * document that this update just wrote before JSON is read from it.
      */
     private _bindAppliedGlyphDocument(documentId: string): void {
-        if (!documentId.startsWith('glyph:')) {
-            return;
-        }
+        if (!documentId.startsWith('glyph:')) return;
         const glyphId = documentId.slice('glyph:'.length);
         const doc = this._liveGlyphDoc(glyphId);
         const glyphMap = doc?.getMap('glyph');
-        if (!(glyphMap instanceof Y.Map) || glyphMap.size === 0) {
-            return;
-        }
+        if (!(glyphMap instanceof Y.Map) || glyphMap.size === 0) return;
         const glyphName = glyphMap.get('name');
-        if (typeof glyphName !== 'string' || !glyphName) {
-            return;
-        }
+        if (typeof glyphName !== 'string' || !glyphName) return;
         const previousName = this._glyphNameById.get(glyphId);
         this._retiredGlyphIdByName.delete(glyphName);
         this._pendingDestroyedGlyphIds.delete(glyphId);
@@ -4908,19 +4373,15 @@ export class PatchSyncEngine {
                     (existingBoundIdx < 0 ||
                         (typeof glyphs[existingBoundIdx]?.id === 'string' &&
                             glyphs[existingBoundIdx].id !== glyphId))));
-        if (needsBoundPatch) {
-            this._patchGlyphFromYDoc(boundName!);
-        }
+        if (needsBoundPatch) this._patchGlyphFromYDoc(boundName!);
         for (const unblockedName of unblockedNames) {
             if (
                 unblockedName !== boundName &&
                 this._glyphIdByName.has(unblockedName)
-            ) {
+            )
                 this._patchGlyphFromYDoc(unblockedName);
-            }
         }
     }
-
     private _wakeOrCreateGlyphDoc(
         glyphId: string,
         markStateLoaded = false
@@ -4934,13 +4395,10 @@ export class PatchSyncEngine {
             this._allocateResidencyToken(docId);
             this._bindDocUpdates(doc, docId);
             this._noteDocumentLoaded(docId);
-            if (markStateLoaded) {
-                this._stateLoadedDocumentIds.add(docId);
-            }
+            if (markStateLoaded) this._stateLoadedDocumentIds.add(docId);
         }
         return doc;
     }
-
     private _ensureGlyphDoc(
         glyphId: string,
         glyphName: string,
@@ -4960,18 +4418,15 @@ export class PatchSyncEngine {
                 fillGlyphYMap(glyphJson, glyphMap);
                 // A glyph's drawings map exists from its creation on, even
                 // when it has no drawings yet.
-                if (glyphMap.get('layers') === undefined) {
+                if (glyphMap.get('layers') === undefined)
                     createGlyphDrawingsMap(glyphMap);
-                }
             }, USER_EDIT_ORIGIN);
         }
         return doc;
     }
-
     private _destroyGlyphDocs(): void {
-        for (const glyphId of [...this._glyphShards.keys()]) {
+        for (const glyphId of [...this._glyphShards.keys()])
             this._teardownGlyphShard(glyphId);
-        }
         this._glyphShards.clear();
         this._liveGlyphLruOrder.clear();
         this._appliedGlyphRevisions.clear();
@@ -4981,31 +4436,22 @@ export class PatchSyncEngine {
         this._recentShardRenames.clear();
         this._blockedShardPreviousName.clear();
     }
-
     /** The name the index gives a glyph id, or null. */
     glyphNameForId(glyphId: string): string | null {
         return this._glyphNameById.get(glyphId) ?? null;
     }
-
     glyphDocumentIdForName(glyphName: string): string | null {
         const glyphId = this._glyphIdByName.get(glyphName);
         return glyphId ? glyphDocumentId(glyphId) : null;
     }
-
     /** Playwright/debug: first path node x from the glyph Y.Doc, or null. */
     private debugGlyphFirstNodeX(glyphName: string): number | null {
         const glyphMap = this._glyphMapForName(glyphName);
-        if (!glyphMap) {
-            return null;
-        }
+        if (!glyphMap) return null;
         const drawings = glyphMap.get('layers');
-        if (!(drawings instanceof Y.Map) || drawings.size === 0) {
-            return null;
-        }
+        if (!(drawings instanceof Y.Map) || drawings.size === 0) return null;
         const firstDrawing = drawings.values().next().value;
-        if (!(firstDrawing instanceof Y.Map)) {
-            return null;
-        }
+        if (!(firstDrawing instanceof Y.Map)) return null;
         try {
             const shapes = readDrawingGeometry(firstDrawing);
             const nodes = Array.isArray(shapes?.[0]?.nodes)
@@ -5017,7 +4463,6 @@ export class PatchSyncEngine {
             return null;
         }
     }
-
     debugCollabGlyphSnapshot(glyphName: string): Record<string, unknown> {
         const modelGlyph = (
             window as Window & {
@@ -5060,13 +4505,11 @@ export class PatchSyncEngine {
             yDocX: this.debugGlyphFirstNodeX(glyphName)
         };
     }
-
     listLiveGlyphDocumentIds(): string[] {
         return [...this._glyphShards.keys()]
             .filter((glyphId) => this._glyphNameById.has(glyphId))
             .map((glyphId) => glyphDocumentId(glyphId));
     }
-
     /**
      * Cached Yjs encode sizes for the live tooltip. Encodes a shard when the
      * cache has never seen it so hover stays accurate after sparse hydrate.
@@ -5082,23 +4525,17 @@ export class PatchSyncEngine {
             doc: Y.Doc | null | undefined
         ): number => {
             const cached = this._lastEncodedShardBytes.get(documentId);
-            if (typeof cached === 'number' && Number.isFinite(cached)) {
+            if (typeof cached === 'number' && Number.isFinite(cached))
                 return cached;
-            }
-            if (!doc) {
-                return 0;
-            }
+            if (!doc) return 0;
             const byteLength = this._encodeDocCached(doc).byteLength;
             this._lastEncodedShardBytes.set(documentId, byteLength);
             return byteLength;
         };
-
         let largestGlyphBytes = 0;
         let largestGlyphName: string | null = null;
         for (const [glyphId, shard] of this._glyphShards) {
-            if (!this._glyphNameById.has(glyphId)) {
-                continue;
-            }
+            if (!this._glyphNameById.has(glyphId)) continue;
             const byteLength =
                 shard.kind === 'live'
                     ? encodedLength(glyphDocumentId(glyphId), shard.doc)
@@ -5108,7 +4545,6 @@ export class PatchSyncEngine {
                 largestGlyphName = this._glyphNameById.get(glyphId) ?? null;
             }
         }
-
         return {
             fontCoreBytes: encodedLength(FONT_CORE_DOCUMENT_ID, this.yDoc),
             fontDepsBytes: encodedLength(FONT_DEPS_DOCUMENT_ID, this.depsDoc),
@@ -5116,44 +4552,31 @@ export class PatchSyncEngine {
             largestGlyphName
         };
     }
-
     beginSparseWorkingSet(glyphIds: string[] = []): void {
         this._sparseSession = true;
         this._sparseWorkingGlyphIds = new Set(glyphIds.filter(Boolean));
     }
-
     hasSparseWorkingSet(): boolean {
         return this._sparseSession;
     }
-
     listSparseWorkingGlyphIds(): string[] {
         return [...this._sparseWorkingGlyphIds];
     }
-
     isSparseWorkingGlyphName(glyphName: string): boolean {
         const glyphId = this._glyphIdByName.get(glyphName);
-        if (!glyphId) {
-            return false;
-        }
+        if (!glyphId) return false;
         return this._sparseWorkingGlyphIds.has(glyphId);
     }
-
     isSparseGlyphUnloaded(glyphName: string): boolean {
-        if (!this._sparseSession || !glyphName) {
-            return false;
-        }
+        if (!this._sparseSession || !glyphName) return false;
         const knownId = this._glyphIdByName.get(glyphName);
-        if (knownId && this._hasHeldGlyphDoc(knownId)) {
-            return false;
-        }
+        if (knownId && this._hasHeldGlyphDoc(knownId)) return false;
         for (const glyphId of this.listLiveCatalogGlyphIds()) {
-            if (this._catalogGlyphName(glyphId) === glyphName) {
+            if (this._catalogGlyphName(glyphId) === glyphName)
                 return !this._hasHeldGlyphDoc(glyphId);
-            }
         }
         return false;
     }
-
     private _getSparseWriteDepsCache() {
         // The closure depends only on font-deps; residency is checked live.
         // Cache both the parsed font-deps edge map and per-source closures for
@@ -5169,7 +4592,6 @@ export class PatchSyncEngine {
         }
         return this._sparseWriteDepsCache;
     }
-
     private _resolveCachedSparseDeps(
         sourceIds: Iterable<string>,
         bucket: 'closures' | 'reverseDependents',
@@ -5180,13 +4602,9 @@ export class PatchSyncEngine {
             >['edges'];
         }) => string[]
     ): string[] {
-        if (!this._sparseSession) {
-            return [];
-        }
+        if (!this._sparseSession) return [];
         const sortedSourceIds = [...new Set(sourceIds)].filter(Boolean).sort();
-        if (!sortedSourceIds.length) {
-            return [];
-        }
+        if (!sortedSourceIds.length) return [];
         const cache = this._getSparseWriteDepsCache();
         const sourceKey = sortedSourceIds.join('\0');
         const map = cache[bucket];
@@ -5200,7 +4618,6 @@ export class PatchSyncEngine {
         }
         return ids;
     }
-
     private _sparseWriteClosureGlyphIdsForSourceIds(
         sourceIds: Iterable<string>
     ): string[] {
@@ -5210,7 +4627,6 @@ export class PatchSyncEngine {
             sparseWriteClosureIds
         );
     }
-
     private _sparseReverseDependentGlyphIdsForSourceIds(
         sourceIds: Iterable<string>
     ): string[] {
@@ -5220,33 +4636,25 @@ export class PatchSyncEngine {
             sparseReverseDependentIds
         );
     }
-
     private _listSparseWriteBlockerGlyphIdsForSourceIds(
         sourceIds: Iterable<string>,
         liveCatalogIds?: Set<string>
     ): string[] {
         const closureIds =
             this._sparseWriteClosureGlyphIdsForSourceIds(sourceIds);
-        if (!closureIds.length) {
-            return [];
-        }
+        if (!closureIds.length) return [];
         const missing = closureIds.filter((id) => !this._hasHeldGlyphDoc(id));
-        if (!missing.length) {
-            return [];
-        }
+        if (!missing.length) return [];
         const live = liveCatalogIds ?? new Set(this.listLiveCatalogGlyphIds());
         return missing.filter((id) => live.has(id));
     }
-
     private _resolveSparseSourceGlyphIds(glyphNames: Iterable<string>): {
         sourceIds: Set<string>;
         liveCatalogIds?: Set<string>;
     } {
         const uniqueNames = [...new Set(glyphNames)];
         const sourceIds = new Set<string>();
-        if (!uniqueNames.length) {
-            return { sourceIds };
-        }
+        if (!uniqueNames.length) return { sourceIds };
         let liveCatalogIds: Set<string> | undefined;
         let catalogIdByName: Map<string, string> | null = null;
         for (const name of uniqueNames) {
@@ -5258,37 +4666,28 @@ export class PatchSyncEngine {
                     catalogIdByName = new Map<string, string>();
                     for (const glyphId of liveIds) {
                         const catalogName = this._catalogGlyphName(glyphId);
-                        if (catalogName && !catalogIdByName.has(catalogName)) {
+                        if (catalogName && !catalogIdByName.has(catalogName))
                             catalogIdByName.set(catalogName, glyphId);
-                        }
                     }
                 }
                 id = catalogIdByName.get(name);
             }
-            if (id) {
-                sourceIds.add(id);
-            }
+            if (id) sourceIds.add(id);
         }
         return { sourceIds, liveCatalogIds };
     }
-
     private _listSparseWriteBlockerGlyphIds(
         glyphNames: Iterable<string>
     ): string[] {
-        if (!this._sparseSession) {
-            return [];
-        }
+        if (!this._sparseSession) return [];
         const { sourceIds, liveCatalogIds } =
             this._resolveSparseSourceGlyphIds(glyphNames);
-        if (!sourceIds.size) {
-            return [];
-        }
+        if (!sourceIds.size) return [];
         return this._listSparseWriteBlockerGlyphIdsForSourceIds(
             sourceIds,
             liveCatalogIds
         );
     }
-
     /**
      * Catalog glyphs that an edit of `glyphNames` would rewrite (composites,
      * metrics-key inheritors, transitively, from live font-deps) but that are
@@ -5300,19 +4699,14 @@ export class PatchSyncEngine {
             (id) => this._catalogGlyphName(id) || id
         );
     }
-
     private _listNonResidentMetricsKeyReferences(
         rawKey: string
     ): Array<{ name: string; glyphId: string }> {
-        if (!this._sparseSession) {
-            return [];
-        }
+        if (!this._sparseSession) return [];
         const idByName = new Map<string, string>();
         for (const glyphId of this.listLiveCatalogGlyphIds()) {
             const name = this._catalogGlyphName(glyphId);
-            if (name) {
-                idByName.set(name, glyphId);
-            }
+            if (name) idByName.set(name, glyphId);
         }
         const namesByLength = [...idByName.keys()].sort(
             (left, right) => right.length - left.length
@@ -5323,13 +4717,11 @@ export class PatchSyncEngine {
             namesByLength
         )) {
             const glyphId = idByName.get(name);
-            if (glyphId && !this._hasHeldGlyphDoc(glyphId)) {
+            if (glyphId && !this._hasHeldGlyphDoc(glyphId))
                 refs.push({ name, glyphId });
-            }
         }
         return refs;
     }
-
     /**
      * Catalog glyphs a metrics-key string names that are not resident here.
      * Applying such a key would store it without resolving its value.
@@ -5339,7 +4731,6 @@ export class PatchSyncEngine {
             (ref) => ref.name
         );
     }
-
     /**
      * Expand a kerning operand (`glyphName` or `@groupName`) to concrete glyph
      * names using the current `_fontJson` kerning groups.
@@ -5348,9 +4739,7 @@ export class PatchSyncEngine {
         operand: string,
         side: 'first' | 'second'
     ): string[] {
-        if (!operand) {
-            return [];
-        }
+        if (!operand) return [];
         if (operand.startsWith('@')) {
             const groupKey = operand.slice(1);
             const groups = (
@@ -5359,9 +4748,7 @@ export class PatchSyncEngine {
                     : this._docView()?.second_kern_groups
             ) as Record<string, unknown> | undefined;
             const members = groups?.[groupKey];
-            if (!Array.isArray(members)) {
-                return [];
-            }
+            if (!Array.isArray(members)) return [];
             return members.filter(
                 (member): member is string =>
                     typeof member === 'string' && member.length > 0
@@ -5369,7 +4756,6 @@ export class PatchSyncEngine {
         }
         return [operand];
     }
-
     /**
      * Resolve non-resident live blocker glyph IDs for kerning (`masters.<idx>.kerning*`)
      * and kerning-group (`first_kern_groups`, `second_kern_groups`) mutations.
@@ -5382,17 +4768,16 @@ export class PatchSyncEngine {
         kind: 'kerning' | 'kern-groups' | null;
         blockerGlyphIds: string[];
     } {
-        if (!this._sparseSession || path.length === 0) {
+        if (!this._sparseSession || path.length === 0)
             return { kind: null, blockerGlyphIds: [] };
-        }
         if (
             path[0] === 'masters' &&
             (path[2] === 'kerning' || path[2] === 'kerning_rtl')
         ) {
             const changedPairs: string[] = [];
-            if (path.length >= 4 && typeof path[3] === 'string') {
+            if (path.length >= 4 && typeof path[3] === 'string')
                 changedPairs.push(path[3]);
-            } else {
+            else {
                 const prevMap = asPlainRecord(oldVal);
                 const nextMap = asPlainRecord(newVal);
                 const pairKeys = new Set([
@@ -5400,9 +4785,7 @@ export class PatchSyncEngine {
                     ...Object.keys(nextMap)
                 ]);
                 for (const key of pairKeys) {
-                    if (prevMap[key] !== nextMap[key]) {
-                        changedPairs.push(key);
-                    }
+                    if (prevMap[key] !== nextMap[key]) changedPairs.push(key);
                 }
             }
             const blockers = new Set<string>();
@@ -5410,9 +4793,7 @@ export class PatchSyncEngine {
             const isRtl = path[2] === 'kerning_rtl';
             for (const pairKey of changedPairs) {
                 const sep = pairKey.indexOf(':');
-                if (sep <= 0 || sep >= pairKey.length - 1) {
-                    continue;
-                }
+                if (sep <= 0 || sep >= pairKey.length - 1) continue;
                 const firstGlyphs = this._expandKerningOperandGlyphNames(
                     pairKey.slice(0, sep),
                     isRtl ? 'second' : 'first'
@@ -5421,32 +4802,22 @@ export class PatchSyncEngine {
                     pairKey.slice(sep + 1),
                     isRtl ? 'first' : 'second'
                 );
-                if (!firstGlyphs.length || !secondGlyphs.length) {
-                    continue;
-                }
+                if (!firstGlyphs.length || !secondGlyphs.length) continue;
                 const firstResolved =
                     this._resolveSparseSourceGlyphIds(firstGlyphs);
-                if (firstResolved.liveCatalogIds) {
+                if (firstResolved.liveCatalogIds)
                     liveCatalogIds = firstResolved.liveCatalogIds;
-                }
-                if (!firstResolved.sourceIds.size) {
-                    continue;
-                }
+                if (!firstResolved.sourceIds.size) continue;
                 const secondResolved =
                     this._resolveSparseSourceGlyphIds(secondGlyphs);
-                if (secondResolved.liveCatalogIds) {
+                if (secondResolved.liveCatalogIds)
                     liveCatalogIds = secondResolved.liveCatalogIds;
-                }
-                if (!secondResolved.sourceIds.size) {
-                    continue;
-                }
+                if (!secondResolved.sourceIds.size) continue;
                 const firstDependents =
                     this._sparseReverseDependentGlyphIdsForSourceIds(
                         firstResolved.sourceIds
                     );
-                if (!firstDependents.length) {
-                    continue;
-                }
+                if (!firstDependents.length) continue;
                 const secondDependentSet = new Set(
                     this._sparseReverseDependentGlyphIdsForSourceIds(
                         secondResolved.sourceIds
@@ -5455,9 +4826,7 @@ export class PatchSyncEngine {
                 const affectedLigatureIds = firstDependents.filter((id) =>
                     secondDependentSet.has(id)
                 );
-                if (!affectedLigatureIds.length) {
-                    continue;
-                }
+                if (!affectedLigatureIds.length) continue;
                 const requiredIds = new Set<string>([
                     ...affectedLigatureIds,
                     ...this._sparseWriteClosureGlyphIdsForSourceIds(
@@ -5467,16 +4836,11 @@ export class PatchSyncEngine {
                 const missingIds = [...requiredIds].filter(
                     (id) => !this._hasHeldGlyphDoc(id)
                 );
-                if (!missingIds.length) {
-                    continue;
-                }
-                if (!liveCatalogIds) {
+                if (!missingIds.length) continue;
+                if (!liveCatalogIds)
                     liveCatalogIds = new Set(this.listLiveCatalogGlyphIds());
-                }
                 for (const id of missingIds) {
-                    if (liveCatalogIds.has(id)) {
-                        blockers.add(id);
-                    }
+                    if (liveCatalogIds.has(id)) blockers.add(id);
                 }
             }
             return { kind: 'kerning', blockerGlyphIds: [...blockers] };
@@ -5510,28 +4874,24 @@ export class PatchSyncEngine {
                     if (!prev.has(m)) changedMembers.add(m);
                 }
             };
-            if (path.length >= 2) {
-                diffMembers(oldVal, newVal);
-            } else {
+            if (path.length >= 2) diffMembers(oldVal, newVal);
+            else {
                 const prevMap = asPlainRecord(oldVal);
                 const nextMap = asPlainRecord(newVal);
                 for (const key of new Set([
                     ...Object.keys(prevMap),
                     ...Object.keys(nextMap)
-                ])) {
+                ]))
                     diffMembers(prevMap[key], nextMap[key]);
-                }
             }
             const { sourceIds, liveCatalogIds } =
                 this._resolveSparseSourceGlyphIds(changedMembers);
-            if (!sourceIds.size) {
+            if (!sourceIds.size)
                 return { kind: 'kern-groups', blockerGlyphIds: [] };
-            }
             const affectedDependentIds =
                 this._sparseReverseDependentGlyphIdsForSourceIds(sourceIds);
-            if (!affectedDependentIds.length) {
+            if (!affectedDependentIds.length)
                 return { kind: 'kern-groups', blockerGlyphIds: [] };
-            }
             const requiredIds = new Set<string>([
                 ...affectedDependentIds,
                 ...this._sparseWriteClosureGlyphIdsForSourceIds(
@@ -5541,9 +4901,8 @@ export class PatchSyncEngine {
             const missingIds = [...requiredIds].filter(
                 (id) => !this._hasHeldGlyphDoc(id)
             );
-            if (!missingIds.length) {
+            if (!missingIds.length)
                 return { kind: 'kern-groups', blockerGlyphIds: [] };
-            }
             const live =
                 liveCatalogIds ?? new Set(this.listLiveCatalogGlyphIds());
             return {
@@ -5553,16 +4912,13 @@ export class PatchSyncEngine {
         }
         return { kind: null, blockerGlyphIds: [] };
     }
-
     /** Refuse a write whose dependent glyphs (composites/ligatures/metrics-key followers) are not resident. */
     private _assertSparseWriteClosureResident(
         path: Array<string | number>,
         oldVal?: unknown,
         newVal?: unknown
     ): void {
-        if (!this._sparseSession || path.length === 0) {
-            return;
-        }
+        if (!this._sparseSession || path.length === 0) return;
         if (path[0] === 'glyphs' && path[1]) {
             const glyphName = String(path[1]);
             const blockers = this.listSparseWriteBlockers([glyphName]);
@@ -5575,9 +4931,7 @@ export class PatchSyncEngine {
         }
         const { kind, blockerGlyphIds } =
             this._listSparseKerningWriteBlockerGlyphIds(path, oldVal, newVal);
-        if (!blockerGlyphIds.length) {
-            return;
-        }
+        if (!blockerGlyphIds.length) return;
         const list = blockerGlyphIds.map(
             (id) => this._catalogGlyphName(id) || id
         );
@@ -5592,7 +4946,6 @@ export class PatchSyncEngine {
             );
         }
     }
-
     /**
      * Return catalog glyph names for any non-resident ligature write blockers
      * that must be hydrated before editing a kerning pair in a sparse session.
@@ -5603,9 +4956,7 @@ export class PatchSyncEngine {
         secondKey: string,
         isRtl: boolean = false
     ): string[] {
-        if (!this._sparseSession || !firstKey || !secondKey) {
-            return [];
-        }
+        if (!this._sparseSession || !firstKey || !secondKey) return [];
         const pairKey = `${firstKey}:${secondKey}`;
         const prop = isRtl ? 'kerning_rtl' : 'kerning';
         const { blockerGlyphIds } = this._listSparseKerningWriteBlockerGlyphIds(
@@ -5613,11 +4964,9 @@ export class PatchSyncEngine {
         );
         return blockerGlyphIds.map((id) => this._catalogGlyphName(id) || id);
     }
-
     replaceSparseWorkingGlyphIds(glyphIds: string[]): void {
         this.beginSparseWorkingSet(glyphIds);
     }
-
     /** Install or clear the sparse working set relayed from the main window. */
     setSparseResidency(active: boolean, workingGlyphIds: string[] = []): void {
         if (!active) {
@@ -5626,25 +4975,20 @@ export class PatchSyncEngine {
         }
         this.beginSparseWorkingSet(workingGlyphIds);
     }
-
     private _clearSparseWorkingSet(): void {
         this._sparseSession = false;
         this._sparseWorkingGlyphIds.clear();
     }
-
     encodeDocumentState(documentId: string = FONT_CORE_DOCUMENT_ID): YjsUpdate {
         if (documentId.startsWith('glyph:')) {
             const shard = this._glyphShards.get(
                 documentId.slice('glyph:'.length)
             );
-            if (shard?.kind === 'dormant') {
-                return shard.bytes.slice();
-            }
+            if (shard?.kind === 'dormant') return shard.bytes.slice();
         }
         const doc = this._docForId(documentId);
         return doc ? this._encodeDocCached(doc).slice() : new Uint8Array();
     }
-
     /**
      * Encode `documentId` after verifying it is not broken and holds no
      * unplaced Yjs structs or deletions. Uses O(1) `assertEncodableLiveDoc`
@@ -5672,14 +5016,11 @@ export class PatchSyncEngine {
             }
         }
         const doc = this._docForId(documentId);
-        if (!doc) {
-            return new Uint8Array();
-        }
+        if (!doc) return new Uint8Array();
         assertEncodableLiveDoc(doc, documentId);
         const cached = this._encodeDocCached(doc);
         return copyBytes ? cached.slice() : cached;
     }
-
     encodeDocumentStateVector(
         documentId: string = FONT_CORE_DOCUMENT_ID
     ): YjsUpdate {
@@ -5687,25 +5028,20 @@ export class PatchSyncEngine {
             const shard = this._glyphShards.get(
                 documentId.slice('glyph:'.length)
             );
-            if (shard?.kind === 'dormant') {
+            if (shard?.kind === 'dormant')
                 return Y.encodeStateVectorFromUpdate(shard.bytes);
-            }
         }
         const doc = this._docForId(documentId);
         return doc ? Y.encodeStateVector(doc) : new Uint8Array();
     }
-
     applyDocumentCheckpoint(documentId: string, state: YjsUpdate): void {
-        if (!state?.length) {
-            return;
-        }
+        if (!state?.length) return;
         this._withGlyphModelRebuild(
             'checkpoint',
             this._glyphNamesForRebuildHint(documentId, undefined),
             () => this._applyDocumentCheckpoint(documentId, state)
         );
     }
-
     private _rollbackCreatedGlyphDoc(
         glyphId: string,
         glyphName: string | null,
@@ -5713,16 +5049,13 @@ export class PatchSyncEngine {
     ): void {
         this._teardownGlyphShard(glyphId);
         if (glyphName !== null) {
-            if (this._glyphNameById.get(glyphId) === glyphName) {
+            if (this._glyphNameById.get(glyphId) === glyphName)
                 this._glyphNameById.delete(glyphId);
-            }
             this._deleteGlyphNameIfOwned(glyphName, glyphId);
-            if (previousOwnerId && previousOwnerId !== glyphId) {
+            if (previousOwnerId && previousOwnerId !== glyphId)
                 this._glyphIdByName.set(glyphName, previousOwnerId);
-            }
         }
     }
-
     private _rollbackCreatedLayoutDoc(documentId: string): void {
         this._docUpdateUnsubById.get(documentId)?.();
         this._docUpdateUnsubById.delete(documentId);
@@ -5733,30 +5066,23 @@ export class PatchSyncEngine {
         this._stateLoadedDocumentIds.delete(documentId);
         this._documentsLoadedPendingNotice.delete(documentId);
     }
-
     private static _transactionDidChange(transaction: Y.Transaction): boolean {
         if (
             transaction.changed.size > 0 ||
             transaction.deleteSet.clients.size > 0
-        ) {
+        )
             return true;
-        }
         for (const [client, clock] of transaction.afterState) {
-            if (clock > (transaction.beforeState.get(client) ?? 0)) {
-                return true;
-            }
+            if (clock > (transaction.beforeState.get(client) ?? 0)) return true;
         }
         return false;
     }
-
     private _removeEmptiedGlyphFromFontJson(
         glyphId: string,
         glyphNameBefore: string | null
     ): void {
         const fontRecord = this._docView() as Record<string, unknown> | null;
-        if (!fontRecord || !Array.isArray(fontRecord.glyphs)) {
-            return;
-        }
+        if (!fontRecord || !Array.isArray(fontRecord.glyphs)) return;
         const glyphs = fontRecord.glyphs as Unsafe[];
         // Match strictly by glyphId (or legacy id-less entry by name)
         // so a newly re-added glyph sharing the same name is never spliced.
@@ -5766,9 +5092,7 @@ export class PatchSyncEngine {
                 glyphs,
                 glyphNameBefore
             );
-            if (byNameIdx >= 0 && !glyphs[byNameIdx]?.id) {
-                idx = byNameIdx;
-            }
+            if (byNameIdx >= 0 && !glyphs[byNameIdx]?.id) idx = byNameIdx;
         }
         if (idx >= 0) {
             glyphs.splice(idx, 1);
@@ -5788,11 +5112,9 @@ export class PatchSyncEngine {
             replacementId &&
             replacementId !== glyphId &&
             !glyphs.some((g) => g?.id === replacementId)
-        ) {
+        )
             this._patchGlyphFromYDoc(glyphNameBefore);
-        }
     }
-
     private _applyDocumentCheckpoint(
         documentId: string,
         state: YjsUpdate,
@@ -5801,19 +5123,14 @@ export class PatchSyncEngine {
             deferGeometryIntegrityPoison?: boolean;
         }
     ): { didChange: boolean } {
-        if (!state?.length) {
-            return { didChange: false };
-        }
+        if (!state?.length) return { didChange: false };
         if (this._getRetiredLayoutDocs()?.has(documentId)) {
             const applied = this._applyRetiredLayoutUpdate(documentId, state);
             return { didChange: applied };
         }
-        if (this._isReleasedLayoutRoom(documentId)) {
+        if (this._isReleasedLayoutRoom(documentId)) return { didChange: false };
+        if (this._isTombstonedGlyphDocument(documentId))
             return { didChange: false };
-        }
-        if (this._isTombstonedGlyphDocument(documentId)) {
-            return { didChange: false };
-        }
         let repairedGlyphName: string | null = null;
         let didChange = false;
         const hadFontJsonBefore = this._docView() !== null;
@@ -5851,9 +5168,7 @@ export class PatchSyncEngine {
                 });
                 createdGlyphId = glyphIdBefore;
             }
-            if (!doc) {
-                doc = this._requireDocForId(documentId);
-            }
+            if (!doc) doc = this._requireDocForId(documentId);
             const glyphNameBefore = glyphIdBefore
                 ? (this._glyphNameById.get(glyphIdBefore) ??
                   (typeof doc.getMap('glyph').get('name') === 'string'
@@ -5876,12 +5191,10 @@ export class PatchSyncEngine {
                     this._brokenScope
                 );
             } catch (error) {
-                if (createdGlyphId) {
+                if (createdGlyphId)
                     this._rollbackCreatedGlyphDoc(createdGlyphId, null);
-                }
-                if (createdLayoutDocId) {
+                if (createdLayoutDocId)
                     this._rollbackCreatedLayoutDoc(createdLayoutDocId);
-                }
                 throw error;
             } finally {
                 doc.off('afterTransaction', observeCheckpointTransaction);
@@ -5910,9 +5223,9 @@ export class PatchSyncEngine {
                     const glyphId = glyphIdBefore!;
                     const glyphMap = doc.getMap('glyph');
                     let unblockedNames: string[] = [];
-                    if (glyphMap.size === 0) {
+                    if (glyphMap.size === 0)
                         this._rebuildGlyphNameIndexFromDocs();
-                    } else {
+                    else {
                         unblockedNames = this._syncSingleGlyphNameIndexFromDoc(
                             glyphId,
                             doc
@@ -5938,9 +5251,8 @@ export class PatchSyncEngine {
                         if (
                             unblockedName !== glyphName &&
                             this._glyphIdByName.has(unblockedName)
-                        ) {
+                        )
                             this._patchGlyphFromYDoc(unblockedName);
-                        }
                     }
                 }
                 this._emitAfterSync();
@@ -5987,7 +5299,6 @@ export class PatchSyncEngine {
         this._flushStrandedOutboxes();
         return { didChange };
     }
-
     applyDocumentCatchUp(
         documentId: string,
         update: YjsUpdate,
@@ -6010,9 +5321,7 @@ export class PatchSyncEngine {
         expectedRevision?: string,
         options?: ApplyDocumentCatchUpOptions
     ): boolean {
-        if (!update?.length) {
-            return false;
-        }
+        if (!update?.length) return false;
         const isOptionsArg =
             !!_collaborationMessagesOrOptions &&
             !Array.isArray(_collaborationMessagesOrOptions);
@@ -6036,7 +5345,6 @@ export class PatchSyncEngine {
                 )
         );
     }
-
     private _applyDocumentCatchUp(
         documentId: string,
         update: YjsUpdate,
@@ -6045,29 +5353,20 @@ export class PatchSyncEngine {
         expectedRevision?: string,
         options?: ApplyDocumentCatchUpOptions
     ): boolean {
-        if (!update?.length) {
-            return false;
-        }
-        if (this._getRetiredLayoutDocs()?.has(documentId)) {
+        if (!update?.length) return false;
+        if (this._getRetiredLayoutDocs()?.has(documentId))
             return this._applyRetiredLayoutUpdate(documentId, update);
-        }
-        if (this._isReleasedLayoutRoom(documentId)) {
-            return false;
-        }
+        if (this._isReleasedLayoutRoom(documentId)) return false;
         // A catch-up started before the glyph was deleted (a rename's, say)
         // can land after the deletion; it must not bring the glyph back.
         // If this window already holds the pre-deletion shard, still apply an
         // incoming deletion so the local Y.Doc and the compile worker drop it
         // from GLYPH_ID_BY_NAME and recompile without the stale glyph.
         if (this._isTombstonedGlyphDocument(documentId)) {
-            if (!this.hasResidentGlyphDocument(documentId)) {
-                return false;
-            }
+            if (!this.hasResidentGlyphDocument(documentId)) return false;
             const glyphId = glyphIdFromDocumentId(documentId);
             const doc = glyphId ? this._wakeGlyphDoc(glyphId) : null;
-            if (!glyphId || !doc) {
-                return false;
-            }
+            if (!glyphId || !doc) return false;
             const glyphMapBefore = doc.getMap('glyph');
             const hadGlyphDataBefore =
                 glyphMapBefore instanceof Y.Map && glyphMapBefore.size > 0;
@@ -6226,12 +5525,10 @@ export class PatchSyncEngine {
         if (
             expectedRevision &&
             !this.glyphHasCatchUpRevision(documentId, expectedRevision)
-        ) {
+        )
             return false;
-        }
         return true;
     }
-
     private _notifyCatchUpDocumentApplied(
         documentId: string,
         update: YjsUpdate,
@@ -6244,9 +5541,8 @@ export class PatchSyncEngine {
             // Worker replace seeds an empty Yrs doc, so it must receive a
             // full encodeStateAsUpdate of the merged JS shard.
             const workerState = this.encodeDocumentState(documentId);
-            if (workerState.length) {
+            if (workerState.length)
                 this._workerDocumentReplaceCallback?.(documentId, workerState);
-            }
         }
         const described = describedBefore
             ? this._emitCatchUpCommittedChange(
@@ -6271,7 +5567,6 @@ export class PatchSyncEngine {
             ]);
         }
     }
-
     /**
      * What a catch-up may change, read before it applies: the glyph of a
      * resident glyph shard, or the core keys of a hydrated font. Null for a
@@ -6301,9 +5596,7 @@ export class PatchSyncEngine {
             return snapshot ? { kind: 'layout', keys, snapshot } : null;
         }
         const glyphId = glyphIdFromDocumentId(documentId);
-        if (!glyphId || !this.hasResidentGlyphDocument(documentId)) {
-            return null;
-        }
+        if (!glyphId || !this.hasResidentGlyphDocument(documentId)) return null;
         const glyphName = this._glyphNameById.get(glyphId);
         let snapshot = glyphName
             ? this._readNormalizedGlyphSnapshotFromYDoc(glyphName, {
@@ -6335,37 +5628,29 @@ export class PatchSyncEngine {
         }
         return snapshot ? { kind: 'glyph', glyphId, snapshot } : null;
     }
-
     private _readCoreSnapshot(
         keys: string[] | null,
         clone: boolean
     ): Record<string, unknown> | null {
         const fontRecord = this._docView() as Record<string, unknown> | null;
-        if (!fontRecord) {
-            return null;
-        }
+        if (!fontRecord) return null;
         const snapshot: Record<string, unknown> = {};
         if (keys) {
             for (const key of keys) {
-                if (key in fontRecord && fontRecord[key] !== undefined) {
+                if (key in fontRecord && fontRecord[key] !== undefined)
                     snapshot[key] = fontRecord[key];
-                }
             }
         } else {
             for (const [key, value] of Object.entries(fontRecord)) {
-                if (key !== 'glyphs' && key !== GLYPH_REVISIONS_KEY) {
+                if (key !== 'glyphs' && key !== GLYPH_REVISIONS_KEY)
                     snapshot[key] = value;
-                }
             }
         }
-        if (!Object.keys(snapshot).length) {
-            return keys ? {} : null;
-        }
+        if (!Object.keys(snapshot).length) return keys ? {} : null;
         return clone
             ? (cloneHistoryValue(snapshot) as Record<string, unknown>)
             : snapshot;
     }
-
     /** Specific core keys of the font JSON, for scoped layout-room catch-ups. */
     private _readCoreKeysCatchUpSnapshot(
         keys: string[],
@@ -6373,14 +5658,12 @@ export class PatchSyncEngine {
     ): Record<string, unknown> | null {
         return this._readCoreSnapshot(keys, clone);
     }
-
     /** Core keys of the font JSON; glyphs live in their own shards. */
     private _readCoreCatchUpSnapshot(
         clone = true
     ): Record<string, unknown> | null {
         return this._readCoreSnapshot(null, clone);
     }
-
     /**
      * A catch-up is a checkpoint, not a packet, but for this window it is a
      * collaborator’s edit like any other: it must reach the committed funnel
@@ -6421,9 +5704,8 @@ export class PatchSyncEngine {
                     path[0] === GLYPH_REVISIONS_KEY ||
                     path[0] === FONT_DEPS_ENTRY_PATH ||
                     (before.kind === 'glyph' && path[0] === 'glyphOrder')
-                ) {
+                )
                     return [];
-                }
                 const glyphName =
                     path[0] === 'glyphs' && path.length >= 2
                         ? String(path[1])
@@ -6465,9 +5747,7 @@ export class PatchSyncEngine {
                 ];
             }
         );
-        if (!entries.length) {
-            return entries;
-        }
+        if (!entries.length) return entries;
         // A glyph catch-up brings writes this window did not make. Like a
         // live collaborator packet, its drawings are cascade sources: a
         // composite stored by a concurrent writer from an older view of
@@ -6486,33 +5766,25 @@ export class PatchSyncEngine {
         }
         return entries;
     }
-
     /** True when the catalog says the glyph was deleted. */
     isDeletedGlyphDocument(documentId: string): boolean {
         return this._isTombstonedGlyphDocument(documentId);
     }
-
     /** True when a resident glyph shard holds an empty glyph map (deleted). */
     isEmptyGlyphDocument(documentId: string): boolean {
         const glyphId = glyphIdFromDocumentId(documentId);
-        if (!glyphId || !this._hasHeldGlyphDoc(glyphId)) {
-            return false;
-        }
+        if (!glyphId || !this._hasHeldGlyphDoc(glyphId)) return false;
         return this._readGlyphStoredName(glyphId) === null;
     }
-
     /** A glyph shard whose catalog entry is a tombstone (the glyph was deleted). */
     private _isTombstonedGlyphDocument(documentId: string): boolean {
-        if (!documentId.startsWith('glyph:') || !this._docView()) {
-            return false;
-        }
+        if (!documentId.startsWith('glyph:') || !this._docView()) return false;
         const glyphId = documentId.slice('glyph:'.length);
         const docView = this._docView() as Record<string, unknown>;
         const topCatalog = docView[CORE_GLYPH_CATALOG_KEY] as
             Record<string, { deleted?: unknown }> | undefined;
-        if (topCatalog && typeof topCatalog === 'object') {
+        if (topCatalog && typeof topCatalog === 'object')
             return topCatalog[glyphId]?.deleted === true;
-        }
         const formatSpecific = docView.format_specific as
             Record<string, unknown> | undefined;
         const nestedOwned = formatSpecific?.[CLOUD_PLUGIN_OWNED_KEY] as
@@ -6520,21 +5792,17 @@ export class PatchSyncEngine {
             | undefined;
         return nestedOwned?.glyphCatalog?.[glyphId]?.deleted === true;
     }
-
     isTombstonedGlyphDocument(documentId: string): boolean {
         return this._isTombstonedGlyphDocument(documentId);
     }
-
     private _hasAppliedGlyphRevision(
         glyphId: string,
         revision: string
     ): boolean {
-        if (this._appliedGlyphRevisions.get(glyphId)?.has(revision) === true) {
+        if (this._appliedGlyphRevisions.get(glyphId)?.has(revision) === true)
             return true;
-        }
         return this._readGlyphSyncRevision(glyphId) === revision;
     }
-
     private _addAwaitingGlyphRevision(glyphId: string, revision: string): void {
         let awaiting = this._glyphRevisionsAwaitingFetch.get(glyphId);
         if (!awaiting) {
@@ -6543,7 +5811,6 @@ export class PatchSyncEngine {
         }
         awaiting.add(revision);
     }
-
     private _deleteAwaitingGlyphRevision(
         glyphId: string,
         revision?: string
@@ -6553,15 +5820,11 @@ export class PatchSyncEngine {
             return;
         }
         const awaiting = this._glyphRevisionsAwaitingFetch.get(glyphId);
-        if (!awaiting) {
-            return;
-        }
+        if (!awaiting) return;
         awaiting.delete(revision);
-        if (awaiting.size === 0) {
+        if (awaiting.size === 0)
             this._glyphRevisionsAwaitingFetch.delete(glyphId);
-        }
     }
-
     private _trackGlyphRevisionAwaitingFetch(
         glyphId: string,
         revision: string,
@@ -6571,48 +5834,35 @@ export class PatchSyncEngine {
             skipDeletedFetch ||
             (this._hasHeldGlyphDoc(glyphId) &&
                 this._hasAppliedGlyphRevision(glyphId, revision))
-        ) {
+        )
             this._deleteAwaitingGlyphRevision(glyphId, revision);
-        } else {
-            this._addAwaitingGlyphRevision(glyphId, revision);
-        }
+        else this._addAwaitingGlyphRevision(glyphId, revision);
     }
-
     glyphHasCatchUpRevision(documentId: string, revision: string): boolean {
         const glyphId = glyphIdFromDocumentId(documentId);
-        if (!glyphId) {
-            return false;
-        }
+        if (!glyphId) return false;
         // Any collaborator revision still awaiting fetch (including a late
         // write released after a newer one or an in-flight multi-part HTTP
         // publish) is not here until catch-up or live socket delivers it.
-        if (this._glyphRevisionsAwaitingFetch.has(glyphId)) {
-            return false;
-        }
+        if (this._glyphRevisionsAwaitingFetch.has(glyphId)) return false;
         return this._hasAppliedGlyphRevision(glyphId, revision);
     }
-
     /** True when this window already has the glyph shard, even if it is not on screen. */
     hasResidentGlyphDocument(documentId: string): boolean {
         const glyphId = glyphIdFromDocumentId(documentId);
         return !!glyphId && this._hasHeldGlyphDoc(glyphId);
     }
-
     /** True when the font model lists the catalog name for this shard. */
     catalogGlyphIsInModel(documentId: string): boolean {
         const glyphId = glyphIdFromDocumentId(documentId);
-        if (!glyphId || !this._docView()) {
-            return false;
-        }
+        if (!glyphId || !this._docView()) return false;
         const owned = catalogFromCoreJson(
             this._docView() as Record<string, unknown>
         );
         const name =
             owned?.glyphCatalog[glyphId]?.name ||
             this._glyphNameById.get(glyphId);
-        if (!name || name === glyphId) {
-            return false;
-        }
+        if (!name || name === glyphId) return false;
         const glyphs = (this._docView() as Record<string, unknown>).glyphs;
         return (
             Array.isArray(glyphs) &&
@@ -6625,7 +5875,6 @@ export class PatchSyncEngine {
             )
         );
     }
-
     /** Copy a resident shard into the font model under its catalog name. */
     materializeResidentCatalogGlyph(documentId: string): void {
         this._withGlyphModelRebuild(
@@ -6634,38 +5883,29 @@ export class PatchSyncEngine {
             () => this._materializeResidentCatalogGlyph(documentId)
         );
     }
-
     private _materializeResidentCatalogGlyph(documentId: string): void {
         // A catch-up can finish after the glyph's deletion arrived; the
         // glyph room and font-core are not ordered with each other.
         if (
             !documentId.startsWith('glyph:') ||
             this._isTombstonedGlyphDocument(documentId)
-        ) {
+        )
             return;
-        }
         const glyphId = documentId.slice('glyph:'.length);
         // A delete empties the glyph's map. Its catalog tombstone can still
         // be on its way, and the name its index entry keeps may already
         // belong to a glyph added again under it.
         const storedName = this._readGlyphStoredName(glyphId);
-        if (!storedName) {
-            return;
-        }
+        if (!storedName) return;
         this._aliasSingleResidentGlyphNameFromCatalog(glyphId);
         const name = this._glyphNameById.get(glyphId);
-        if (!name || name === glyphId) {
-            return;
-        }
+        if (!name || name === glyphId) return;
         this._patchGlyphFromYDoc(name);
     }
-
     /** Glyph name from the core catalog, also for glyphs that are not resident. */
     private _catalogGlyphName(glyphId: string): string | null {
         const known = this._glyphNameById.get(glyphId);
-        if (known) {
-            return known;
-        }
+        if (known) return known;
         const entry = this._catalogYEntry(glyphId) ?? null;
         const name =
             entry instanceof Y.Map
@@ -6673,7 +5913,6 @@ export class PatchSyncEngine {
                 : (entry as { name?: unknown } | null)?.name;
         return typeof name === 'string' && name ? name : null;
     }
-
     /** Non-deleted catalog glyph ids, read from font-core without building font JSON. */
     listLiveCatalogGlyphIds(): string[] {
         const maps = this.roomLayout
@@ -6688,14 +5927,11 @@ export class PatchSyncEngine {
                     entry instanceof Y.Map
                         ? entry.get('deleted')
                         : (entry as { deleted?: unknown } | null)?.deleted;
-                if (glyphId && deleted !== true) {
-                    ids.push(glyphId);
-                }
+                if (glyphId && deleted !== true) ids.push(glyphId);
             });
         }
         return ids;
     }
-
     /** Non-deleted catalog glyph names, read from font-core without building font JSON. */
     listLiveCatalogGlyphNames(): string[] {
         const maps = this.roomLayout
@@ -6719,16 +5955,12 @@ export class PatchSyncEngine {
         const seen = new Set<string>();
         for (const yCatalog of maps) {
             yCatalog.forEach((entry, glyphId) => {
-                if (!glyphId) {
-                    return;
-                }
+                if (!glyphId) return;
                 const deleted =
                     entry instanceof Y.Map
                         ? entry.get('deleted')
                         : (entry as { deleted?: unknown } | null)?.deleted;
-                if (deleted === true) {
-                    return;
-                }
+                if (deleted === true) return;
                 // A resident shard whose `glyph` map is already cleared has
                 // been deleted even if its separate `catalog:*` tombstone
                 // packet is still in flight.
@@ -6736,9 +5968,8 @@ export class PatchSyncEngine {
                 if (
                     residentShard?.kind === 'live' &&
                     residentShard.doc.getMap('glyph').size === 0
-                ) {
+                )
                     return;
-                }
                 const rawName =
                     entry instanceof Y.Map
                         ? entry.get('name')
@@ -6752,9 +5983,7 @@ export class PatchSyncEngine {
                 // from `glyphOrder` is a stale pre-projection entry for a glyph
                 // already deleted or renamed away (even if `_glyphIdByName` has
                 // not yet been pruned by the async catalog projection).
-                if (glyphOrderSet && name && !glyphOrderSet.has(name)) {
-                    return;
-                }
+                if (glyphOrderSet && name && !glyphOrderSet.has(name)) return;
                 if (name && !seen.has(name)) {
                     seen.add(name);
                     names.push(name);
@@ -6767,9 +5996,8 @@ export class PatchSyncEngine {
                 if (
                     residentShard?.kind === 'live' &&
                     residentShard.doc.getMap('glyph').size === 0
-                ) {
+                )
                     continue;
-                }
                 if (name && !seen.has(name)) {
                     seen.add(name);
                     names.push(name);
@@ -6778,26 +6006,20 @@ export class PatchSyncEngine {
         }
         return names;
     }
-
     /** True when any non-deleted catalog glyph currently holds `name`. */
     hasLiveCatalogGlyphName(name: string): boolean {
-        if (!name) {
-            return false;
-        }
+        if (!name) return false;
         return this.listLiveCatalogGlyphNames().includes(name);
     }
-
     listGlyphRevisionTokens(): Array<{ glyphId: string; revision: string }> {
         return [...this._glyphRevisionFeed].map(([glyphId, revision]) => ({
             glyphId,
             revision
         }));
     }
-
     getGlyphRevisionToken(glyphId: string): string | undefined {
         return this._glyphRevisionFeed.get(glyphId);
     }
-
     /**
      * Apply revision tokens from the room's feed (main window) or from the
      * main window's relay (linked windows). Returns the glyphs whose token
@@ -6825,9 +6047,8 @@ export class PatchSyncEngine {
                 typeof entry.revision !== 'string' ||
                 !entry.glyphId ||
                 !entry.revision
-            ) {
+            )
                 continue;
-            }
             if (this._ownGlyphRevisions.has(entry.revision)) {
                 traced.push(`${entry.glyphId} ${entry.revision} own`);
                 continue;
@@ -6861,7 +6082,6 @@ export class PatchSyncEngine {
             options.trackAwaitingFetch !== false
         );
     }
-
     /**
      * A catch-up brought this collaborator revision, or the glyph's live
      * socket delivers it: this window's own writes may name the glyph's
@@ -6872,18 +6092,14 @@ export class PatchSyncEngine {
         revision?: string,
         options?: { applied?: boolean }
     ): void {
-        if (revision && options?.applied !== false) {
+        if (revision && options?.applied !== false)
             this._recordAppliedGlyphRevision(glyphId, revision);
-        }
         // A catch-up to the room's tail (current feed head or full socket
         // sync) brings every row after the cursor, late older writes included.
-        if (!revision || this._glyphRevisionFeed.get(glyphId) === revision) {
+        if (!revision || this._glyphRevisionFeed.get(glyphId) === revision)
             this._glyphRevisionsAwaitingFetch.delete(glyphId);
-        } else {
-            this._deleteAwaitingGlyphRevision(glyphId, revision);
-        }
+        else this._deleteAwaitingGlyphRevision(glyphId, revision);
     }
-
     private _applyReadyGlyphRevisions(
         ready: HeldGlyphRevision[],
         initial: boolean,
@@ -6896,9 +6112,8 @@ export class PatchSyncEngine {
             // one to catch up to. This window's own write to the glyph would
             // otherwise replace it, and the catch-up, finding its own stamp,
             // would never fetch the collaborator's write.
-            if (own && this._glyphRevisionsAwaitingFetch.has(item.glyphId)) {
+            if (own && this._glyphRevisionsAwaitingFetch.has(item.glyphId))
                 continue;
-            }
             const documentId = glyphDocumentId(item.glyphId);
             const skipDeletedFetch =
                 this._isTombstonedGlyphDocument(documentId) &&
@@ -6929,9 +6144,8 @@ export class PatchSyncEngine {
                                 skipDeletedFetch
                             );
                         }
-                        if (!changed.includes(item.glyphId)) {
+                        if (!changed.includes(item.glyphId))
                             changed.push(item.glyphId);
-                        }
                     }
                     continue;
                 }
@@ -6942,9 +6156,7 @@ export class PatchSyncEngine {
             );
             if (previousFeedRevision !== item.revision) {
                 this._glyphRevisionFeed.set(item.glyphId, item.revision);
-                if (!changed.includes(item.glyphId)) {
-                    changed.push(item.glyphId);
-                }
+                if (!changed.includes(item.glyphId)) changed.push(item.glyphId);
                 if (!own && !initial && trackAwaitingFetch) {
                     if (
                         skipDeletedFetch ||
@@ -6983,20 +6195,16 @@ export class PatchSyncEngine {
                 // if an earlier catch-up only saw leading parts before the
                 // final part stamped the revision in the glyph Y.Doc, keep
                 // re-triggering catch-up so trailing parts are fetched.
-                if (!changed.includes(item.glyphId)) {
-                    changed.push(item.glyphId);
-                }
+                if (!changed.includes(item.glyphId)) changed.push(item.glyphId);
                 this._addAwaitingGlyphRevision(item.glyphId, item.revision);
             }
         }
         if (changed.length || initial) {
-            for (const cb of [...this._glyphRevisionFeedListeners]) {
+            for (const cb of [...this._glyphRevisionFeedListeners])
                 cb(changed, { initial });
-            }
         }
         return changed;
     }
-
     /**
      * The revisions to apply now for this one: none while its commit is
      * incomplete, all of the commit's once the last arrives.
@@ -7005,9 +6213,7 @@ export class PatchSyncEngine {
         entry: HeldGlyphRevision
     ): HeldGlyphRevision[] {
         const commit = glyphRevisionCommit(entry.revision);
-        if (!commit) {
-            return [entry];
-        }
+        if (!commit) return [entry];
         let held = this._heldGlyphRevisions.get(commit.key);
         if (!held) {
             const key = commit.key;
@@ -7031,24 +6237,18 @@ export class PatchSyncEngine {
             ? []
             : this._takeHeldGlyphRevisions(commit.key);
     }
-
     private _takeHeldGlyphRevisions(key: string): HeldGlyphRevision[] {
         const held = this._heldGlyphRevisions.get(key);
-        if (!held) {
-            return [];
-        }
+        if (!held) return [];
         clearTimeout(held.timer);
         this._heldGlyphRevisions.delete(key);
         return [...held.entries.values()];
     }
-
     private _clearHeldGlyphRevisions(): void {
-        for (const held of this._heldGlyphRevisions.values()) {
+        for (const held of this._heldGlyphRevisions.values())
             clearTimeout(held.timer);
-        }
         this._heldGlyphRevisions.clear();
     }
-
     /** Clear all per-glyph revision feed, awaiting-fetch, and commit-hold state. */
     private _resetGlyphRevisionTracking(): void {
         this._glyphRevisionFeed.clear();
@@ -7058,33 +6258,24 @@ export class PatchSyncEngine {
         this._ownGlyphRevisions.clear();
         this._clearHeldGlyphRevisions();
     }
-
     private _noteOwnGlyphRevision(revision: unknown): void {
-        if (typeof revision !== 'string' || !revision) {
-            return;
-        }
+        if (typeof revision !== 'string' || !revision) return;
         this._ownGlyphRevisions.add(revision);
         if (this._ownGlyphRevisions.size > MAX_OWN_GLYPH_REVISIONS) {
             const oldest = this._ownGlyphRevisions.values().next().value;
-            if (oldest !== undefined) {
-                this._ownGlyphRevisions.delete(oldest);
-            }
+            if (oldest !== undefined) this._ownGlyphRevisions.delete(oldest);
         }
     }
-
     onGlyphRevisionFeed(cb: GlyphRevisionFeedListener): () => void {
         this._glyphRevisionFeedListeners.add(cb);
         return () => this._glyphRevisionFeedListeners.delete(cb);
     }
-
     onCoreHydrated(cb: () => void): void {
         this._coreHydratedListeners.add(cb);
     }
-
     offCoreHydrated(cb: () => void): void {
         this._coreHydratedListeners.delete(cb);
     }
-
     /**
      * Copy the Y.Doc catalog onto the live font JSON before a sparse fetch.
      * A font-core update can be encoded and relayed before the model key is
@@ -7095,19 +6286,13 @@ export class PatchSyncEngine {
             this._syncTopLevelFontKeyFromYDoc(CORE_GLYPH_CATALOG_KEY);
             return;
         }
-        if (this.fontMap.get(CORE_GLYPH_CATALOG_KEY) === undefined) {
-            return;
-        }
+        if (this.fontMap.get(CORE_GLYPH_CATALOG_KEY) === undefined) return;
         this._syncTopLevelFontKeyFromYDoc(CORE_GLYPH_CATALOG_KEY);
-        if (this.fontMap.get(CORE_CODEPOINT_INDEX_KEY) !== undefined) {
+        if (this.fontMap.get(CORE_CODEPOINT_INDEX_KEY) !== undefined)
             this._syncTopLevelFontKeyFromYDoc(CORE_CODEPOINT_INDEX_KEY);
-        }
     }
-
     syncCloudOwnedProjection(owned: CloudOwnedFontData): void {
-        if (!this._docView()) {
-            this._ensureDoc();
-        }
+        if (!this._docView()) this._ensureDoc();
         const fontRecord = this._docView() as Record<string, unknown>;
         const existingFormat =
             fontRecord.format_specific &&
@@ -7133,9 +6318,7 @@ export class PatchSyncEngine {
             !areCloudOwnedValuesEqual(previous, next);
         const operations: TransactionBufferedOperation[] = [];
         for (const [glyphId, entry] of Object.entries(owned.glyphCatalog)) {
-            if (!catalogChanged(previousCatalog[glyphId], entry)) {
-                continue;
-            }
+            if (!catalogChanged(previousCatalog[glyphId], entry)) continue;
             operations.push({
                 op: 'set',
                 path: [CORE_GLYPH_CATALOG_KEY, glyphId],
@@ -7145,9 +6328,7 @@ export class PatchSyncEngine {
             });
         }
         for (const glyphId of Object.keys(previousCatalog)) {
-            if (owned.glyphCatalog[glyphId]) {
-                continue;
-            }
+            if (owned.glyphCatalog[glyphId]) continue;
             operations.push({
                 op: 'remove',
                 path: [CORE_GLYPH_CATALOG_KEY, glyphId],
@@ -7159,9 +6340,7 @@ export class PatchSyncEngine {
         for (const [codepoint, glyphIds] of Object.entries(
             layoutActive ? {} : owned.codepointIndex
         )) {
-            if (!catalogChanged(previousIndex[codepoint], glyphIds)) {
-                continue;
-            }
+            if (!catalogChanged(previousIndex[codepoint], glyphIds)) continue;
             operations.push({
                 op: 'set',
                 path: [CORE_CODEPOINT_INDEX_KEY, codepoint],
@@ -7171,9 +6350,7 @@ export class PatchSyncEngine {
             });
         }
         for (const codepoint of Object.keys(previousIndex)) {
-            if (owned.codepointIndex[codepoint] && !layoutActive) {
-                continue;
-            }
+            if (owned.codepointIndex[codepoint] && !layoutActive) continue;
             operations.push({
                 op: 'remove',
                 path: [CORE_CODEPOINT_INDEX_KEY, codepoint],
@@ -7192,22 +6369,18 @@ export class PatchSyncEngine {
                 compileEditType: null
             });
         }
-        if (operations.length) {
+        if (operations.length)
             this._queueOrCommitOperations(operations, 'Update cloud catalog');
-        }
         fontRecord[CORE_GLYPH_CATALOG_KEY] = owned.glyphCatalog;
         fontRecord[CORE_CODEPOINT_INDEX_KEY] = owned.codepointIndex;
         if (CLOUD_PLUGIN_OWNED_KEY in existingFormat) {
             const nextFormat = { ...existingFormat };
             delete nextFormat[CLOUD_PLUGIN_OWNED_KEY];
-            if (Object.keys(nextFormat).length) {
+            if (Object.keys(nextFormat).length)
                 fontRecord.format_specific = nextFormat;
-            } else {
-                delete fontRecord.format_specific;
-            }
+            else delete fontRecord.format_specific;
         }
     }
-
     /**
      * Write font-deps and send the delta with collaboration metadata. Peers
      * refuse an undescribed packet, and a plain local-edit transaction here
@@ -7227,9 +6400,7 @@ export class PatchSyncEngine {
             this._popApplyKind();
         }
         const update = this._takeOutbox(FONT_DEPS_DOCUMENT_ID);
-        if (isEmptyYjsUpdate(update)) {
-            return;
-        }
+        if (isEmptyYjsUpdate(update)) return;
         const entry = createLogEntry({
             timestamp: Date.now(),
             windowId: this.windowId,
@@ -7252,7 +6423,6 @@ export class PatchSyncEngine {
             envelopeEntries: [entry]
         });
     }
-
     syncFontDepsFromFontJson(
         fontJson: Record<string, unknown>,
         glyphNames?: string[],
@@ -7271,15 +6441,13 @@ export class PatchSyncEngine {
                     const edges = depsMap.get('edges');
                     const sourceRevision = depsMap.get('sourceRevision');
                     for (const glyphId of deletedIds) {
-                        if (edges instanceof Y.Map && edges.has(glyphId)) {
+                        if (edges instanceof Y.Map && edges.has(glyphId))
                             edges.delete(glyphId);
-                        }
                         if (
                             sourceRevision instanceof Y.Map &&
                             sourceRevision.has(glyphId)
-                        ) {
+                        )
                             sourceRevision.delete(glyphId);
-                        }
                     }
                 }
                 if (glyphNames === undefined) {
@@ -7287,9 +6455,8 @@ export class PatchSyncEngine {
                     return;
                 }
                 if (glyphNames.length === 0) {
-                    if (deletedIds.length === 0) {
+                    if (deletedIds.length === 0)
                         writeCompleteFontDepsIfLoaded(depsMap, fontJson);
-                    }
                     return;
                 }
                 const glyphs = listGlyphRecords(fontJson);
@@ -7306,9 +6473,7 @@ export class PatchSyncEngine {
                             glyphs,
                             name
                         );
-                        if (idx < 0) {
-                            return null;
-                        }
+                        if (idx < 0) return null;
                         const glyph = glyphs[idx];
                         const sourceId =
                             this._glyphIdByName.get(name) ||
@@ -7318,9 +6483,7 @@ export class PatchSyncEngine {
                     const glyph = glyphs.find(
                         (g) => String(g.name || '') === name
                     );
-                    if (!glyph) {
-                        return null;
-                    }
+                    if (!glyph) return null;
                     return { sourceId: ensureImmutableGlyphId(glyph), glyph };
                 };
                 if (catalog.length > 0 && fontJson === this._docView()) {
@@ -7379,9 +6542,7 @@ export class PatchSyncEngine {
                             }
                         }
                         for (const name of glyphNames) {
-                            if (seenNames.has(name)) {
-                                continue;
-                            }
+                            if (seenNames.has(name)) continue;
                             const resolved = resolveGlyphAndId(name);
                             if (resolved && !seenIds.has(resolved.sourceId)) {
                                 overlaid.push({
@@ -7406,9 +6567,7 @@ export class PatchSyncEngine {
                             }
                         }
                         nameIndex = catalogNameIndexFromEntries(overlaid);
-                    } else {
-                        nameIndex = cachedIndex;
-                    }
+                    } else nameIndex = cachedIndex;
                 } else {
                     const catalogIds = new Set<string>();
                     const catalogNames = new Set<string>();
@@ -7434,9 +6593,7 @@ export class PatchSyncEngine {
                 }
                 for (const name of glyphNames) {
                     const resolved = resolveGlyphAndId(name);
-                    if (!resolved) {
-                        continue;
-                    }
+                    if (!resolved) continue;
                     const { sourceId, glyph } = resolved;
                     const sourceRevision =
                         this._readGlyphSyncRevision(sourceId);
@@ -7450,7 +6607,6 @@ export class PatchSyncEngine {
             }
         );
     }
-
     syncCompleteFontDepsFromLoadedGlyphs(
         fontJson: Record<string, unknown>
     ): boolean {
@@ -7463,7 +6619,6 @@ export class PatchSyncEngine {
         });
         return wrote;
     }
-
     encodeDocumentSet(options?: {
         excludeGlyphIds?: ReadonlySet<string>;
         copyBytes?: boolean;
@@ -7491,9 +6646,7 @@ export class PatchSyncEngine {
             });
         }
         for (const [glyphId, shard] of this._glyphShards) {
-            if (excludeGlyphIds?.has(glyphId)) {
-                continue;
-            }
+            if (excludeGlyphIds?.has(glyphId)) continue;
             shards.push({
                 documentId: glyphDocumentId(glyphId),
                 bytes: maybeCopy(
@@ -7511,7 +6664,6 @@ export class PatchSyncEngine {
         }
         return shards;
     }
-
     /**
      * The document set as a new cloud asset stores it: each document passed
      * through a garbage-collected copy, so content this window deleted (the
@@ -7558,42 +6710,33 @@ export class PatchSyncEngine {
             }
         });
     }
-
     getEstimatedLiveEncodedBytes(): number {
         let total = 0;
         for (const byteLength of this._lastEncodedShardBytes.values()) {
-            if (Number.isFinite(byteLength) && byteLength > 0) {
+            if (Number.isFinite(byteLength) && byteLength > 0)
                 total += byteLength;
-            }
         }
         return total;
     }
-
     private _glyphHasRetainedLocalState(
         glyphId: string,
         glyphName: string | undefined
     ): boolean {
-        if (this._tx.kind !== 'idle') {
-            return true;
-        }
+        if (this._tx.kind !== 'idle') return true;
         const documentId = glyphDocumentId(glyphId);
         if (
             this.hasUnsentLocalUpdates(documentId) ||
             (this._heldCloudDocumentCounts.get(documentId) ?? 0) > 0 ||
             this._cloudDeliveryGates.has(documentId) ||
             this._heldStageChains.has(documentId)
-        ) {
+        )
             return true;
-        }
         // A deleted glyph's name is forgotten for its id, but history may
         // still name it: undoing the delete writes into this document.
         const name = glyphName ?? this._removedGlyphNameById.get(glyphId);
-        if (!name) {
-            return false;
-        }
+        if (!name) return false;
         return this._glyphNamesWithHistory().has(name);
     }
-
     /**
      * Undo replays into glyph documents, so glyphs with history stay
      * resident. A rename's entry names the old name in its path; the glyph
@@ -7614,13 +6757,9 @@ export class PatchSyncEngine {
             index++
         ) {
             const entry = this._changeLog[index];
-            if (entry.historyAction !== 'change') {
-                continue;
-            }
+            if (entry.historyAction !== 'change') continue;
             const glyphName = deriveGlyphNameFromPath(entry.path);
-            if (glyphName) {
-                state.names.add(glyphName);
-            }
+            if (glyphName) state.names.add(glyphName);
             for (const rename of normalizeGlyphRenames(entry.glyphRenames)) {
                 state.names.add(rename.oldName);
                 state.names.add(rename.newName);
@@ -7630,44 +6769,32 @@ export class PatchSyncEngine {
         this._historyGlyphNames = state;
         return state.names;
     }
-
     /**
      * The cloud plugin reports a glyph document's catch-up running
      * (`active`) and finished. While it runs, the glyph is never unloaded,
      * whoever asks: its rows apply to the instance the cursor came from.
      */
     noteGlyphCatchUpInFlight(documentId: string, active: boolean): void {
-        if (active) {
-            this._glyphCatchUpInFlight.add(documentId);
-        } else {
-            this._glyphCatchUpInFlight.delete(documentId);
-        }
+        if (active) this._glyphCatchUpInFlight.add(documentId);
+        else this._glyphCatchUpInFlight.delete(documentId);
     }
-
     /**
      * The cloud plugin reports a glyph document's catch-up queued to run
      * again (`pending`) and taken off that queue. A queued glyph is not
      * unloaded either.
      */
     noteGlyphCatchUpPending(documentId: string, pending: boolean): void {
-        if (pending) {
-            this._glyphCatchUpPending.add(documentId);
-        } else {
-            this._glyphCatchUpPending.delete(documentId);
-        }
+        if (pending) this._glyphCatchUpPending.add(documentId);
+        else this._glyphCatchUpPending.delete(documentId);
     }
-
     /** Number of glyph documents currently guarded from unload by catch-ups. */
     get glyphCatchUpGuardCount(): number {
         let count = this._glyphCatchUpInFlight.size;
         for (const id of this._glyphCatchUpPending) {
-            if (!this._glyphCatchUpInFlight.has(id)) {
-                count += 1;
-            }
+            if (!this._glyphCatchUpInFlight.has(id)) count += 1;
         }
         return count;
     }
-
     /** True while the glyph document has a catch-up running or queued. */
     hasGlyphCatchUp(documentId: string): boolean {
         return (
@@ -7675,13 +6802,11 @@ export class PatchSyncEngine {
             this._glyphCatchUpPending.has(documentId)
         );
     }
-
     /** The cloud session ended: no catch-up runs or waits any more. */
     clearGlyphCatchUps(): void {
         this._glyphCatchUpInFlight.clear();
         this._glyphCatchUpPending.clear();
     }
-
     /**
      * True when this window holds `documentId`'s whole state: loaded from
      * the room, built here from the font, or a glyph made from its complete
@@ -7694,7 +6819,6 @@ export class PatchSyncEngine {
             this._hasDocForId(documentId)
         );
     }
-
     unloadCleanGlyphDocuments(
         keepIds: Iterable<string>,
         options?: { ignorePeers?: boolean }
@@ -7703,7 +6827,6 @@ export class PatchSyncEngine {
             this._unloadCleanGlyphDocuments(keepIds, options)
         );
     }
-
     /**
      * True when a resident glyph shard has an empty `glyph` map AND carries
      * Yjs deletion tombstones (`DeleteSet` non-empty) — i.e., a collaborator
@@ -7716,20 +6839,14 @@ export class PatchSyncEngine {
             !glyphId ||
             !this._hasHeldGlyphDoc(glyphId) ||
             !this.isEmptyGlyphDocument(documentId)
-        ) {
+        )
             return false;
-        }
         const doc = this._wakeGlyphDoc(glyphId);
-        if (!doc) {
-            return false;
-        }
+        if (!doc) return false;
         const glyphMap = doc.getMap('glyph');
-        if (!(glyphMap instanceof Y.Map) || glyphMap.size > 0) {
-            return false;
-        }
+        if (!(glyphMap instanceof Y.Map) || glyphMap.size > 0) return false;
         return doc.hasDeletions();
     }
-
     /**
      * Drop a resident glyph shard that is already tombstoned in the catalog
      * (or cleared by Yjs deletion tombstones in its own shard) and holds no
@@ -7743,21 +6860,17 @@ export class PatchSyncEngine {
             !this.isEmptyGlyphDocument(documentId) ||
             (!this._isTombstonedGlyphDocument(documentId) &&
                 !this.isDeletedEmptyGlyphShard(documentId))
-        ) {
+        )
             return false;
-        }
         const name = this._glyphNameById.get(glyphId);
         if (
             this._glyphHasRetainedLocalState(glyphId, name) ||
             this.hasGlyphCatchUp(documentId) ||
             this.isDocumentIdBroken(documentId)
-        ) {
+        )
             return false;
-        }
         const shard = this._glyphShards.get(glyphId);
-        if (shard?.kind === 'live' && isDocumentBroken(shard.doc)) {
-            return false;
-        }
+        if (shard?.kind === 'live' && isDocumentBroken(shard.doc)) return false;
         this._teardownGlyphShard(glyphId);
         this._forgetGlyphNameForId(glyphId);
         this._deleteGlyphNameIfOwned(name, glyphId);
@@ -7765,7 +6878,6 @@ export class PatchSyncEngine {
         this._workerDocumentUnloadCallback?.([documentId]);
         return true;
     }
-
     private _unloadCleanGlyphDocuments(
         keepIds: Iterable<string>,
         options?: { ignorePeers?: boolean }
@@ -7780,9 +6892,8 @@ export class PatchSyncEngine {
             !options?.ignorePeers &&
             linkedPeers &&
             Number(linkedPeers.size) > 0
-        ) {
+        )
             return [];
-        }
         const liveName =
             (
                 window as Window & {
@@ -7800,25 +6911,21 @@ export class PatchSyncEngine {
             null;
         if (liveName) {
             const liveId = this._glyphIdByName.get(liveName);
-            if (liveId) {
-                keep.add(liveId);
-            }
+            if (liveId) keep.add(liveId);
         }
         const unloaded: string[] = [];
         const keptForCatchUp: string[] = [];
         for (const glyphId of [...this._glyphShards.keys()]) {
-            if (keep.has(glyphId) || this._sparseWorkingGlyphIds.has(glyphId)) {
+            if (keep.has(glyphId) || this._sparseWorkingGlyphIds.has(glyphId))
                 continue;
-            }
             const name = this._glyphNameById.get(glyphId);
             // `.notdef` has no Unicode codepoint so text-based hydration seeds
             // omit it, yet every compiled font requires it for unmapped glyphs.
             if (
                 name === '.notdef' ||
                 this._glyphHasRetainedLocalState(glyphId, name)
-            ) {
+            )
                 continue;
-            }
             const documentId = glyphDocumentId(glyphId);
             // A catch-up running or queued for this glyph applies its rows
             // to this instance; unloaded, they would land in nothing (or a
@@ -7834,9 +6941,8 @@ export class PatchSyncEngine {
             if (
                 (residentDoc && isDocumentBroken(residentDoc)) ||
                 this.isDocumentIdBroken(documentId)
-            ) {
+            )
                 continue;
-            }
             this._teardownGlyphShard(glyphId);
             this._forgetGlyphNameForId(glyphId);
             this._deleteGlyphNameIfOwned(name, glyphId);
@@ -7882,14 +6988,12 @@ export class PatchSyncEngine {
         }
         return unloaded;
     }
-
     /**
      * Room checkpoints a document was loaded from, by sha256. Kept on the
      * document object itself, so a document that is dropped and made again
      * never claims a checkpoint it does not hold.
      */
     private _documentCheckpoints = new WeakMap<Y.Doc, string>();
-
     private _noteShardCheckpoint(doc: Y.Doc, shard: EncodedShard): void {
         const sha256 = String(shard.checkpointSha256 || '').toLowerCase();
         if (/^[0-9a-f]{64}$/.test(sha256)) {
@@ -7898,13 +7002,10 @@ export class PatchSyncEngine {
                 const entry = this._glyphShards.get(
                     shard.documentId.slice('glyph:'.length)
                 );
-                if (entry) {
-                    entry.checkpointSha256 = sha256;
-                }
+                if (entry) entry.checkpointSha256 = sha256;
             }
         }
     }
-
     /** The checkpoint (sha256) this document was loaded from, if known. */
     documentCheckpointSha256(documentId: string): string | null {
         if (documentId.startsWith('glyph:')) {
@@ -7922,13 +7023,11 @@ export class PatchSyncEngine {
         const doc = this._docForId(documentId);
         return doc ? (this._documentCheckpoints.get(doc) ?? null) : null;
     }
-
     applyDocumentSetState(shards: EncodedShard[]): void {
         this._withGlyphModelRebuild('snapshot', null, () =>
             this._applyDocumentSetState(shards)
         );
     }
-
     private _applyEncodedShards(shards: EncodedShard[]): void {
         for (const shard of shards) {
             const doc = this._docForShard(shard);
@@ -7947,7 +7046,6 @@ export class PatchSyncEngine {
             );
         }
     }
-
     private _applyDocumentSetState(shards: EncodedShard[]): void {
         this._pushApplyKind(ApplyKind.Remote);
         try {
@@ -7965,16 +7063,13 @@ export class PatchSyncEngine {
         this._assertGeometryCompleteAfterConvergedState();
         this._flushStrandedOutboxes();
     }
-
     /**
      * Install snapshot shard bytes without rebuilding the font model.
      * Linked-window batches use this so a full resident set does not
      * rehydrate once per batch.
      */
     applySnapshotBytes(shards: EncodedShard[]): void {
-        if (!shards.length) {
-            return;
-        }
+        if (!shards.length) return;
         this._pushApplyKind(ApplyKind.Remote);
         try {
             this._ensureDoc();
@@ -7983,7 +7078,6 @@ export class PatchSyncEngine {
             this._popApplyKind();
         }
     }
-
     /**
      * Build the font JSON once after every resident snapshot shard is in.
      */
@@ -7992,11 +7086,8 @@ export class PatchSyncEngine {
             this._materializeSnapshotFont()
         );
     }
-
     private _materializeSnapshotFont(): Record<string, Unsafe> {
-        if (!this._docView()) {
-            this._ensureDoc();
-        }
+        if (!this._docView()) this._ensureDoc();
         this._rebuildGlyphNameIndexFromDocs(true);
         this._rehydrateEntireFontJsonFromYDoc();
         this._canonicalizeFullStateRawFontJson();
@@ -8008,39 +7099,27 @@ export class PatchSyncEngine {
         this._ownsDocHandle = false;
         return this._docView()!;
     }
-
     private _docForShard(shard: EncodedShard): Y.Doc {
-        if (shard.documentId === FONT_CORE_DOCUMENT_ID) {
-            return this.yDoc;
-        }
-        if (shard.documentId === FONT_DEPS_DOCUMENT_ID) {
-            return this.depsDoc;
-        }
-        if (isLayoutDocumentId(shard.documentId)) {
+        if (shard.documentId === FONT_CORE_DOCUMENT_ID) return this.yDoc;
+        if (shard.documentId === FONT_DEPS_DOCUMENT_ID) return this.depsDoc;
+        if (isLayoutDocumentId(shard.documentId))
             return this._ensureLayoutDoc(shard.documentId);
-        }
         return this._ensureGlyphDocFromShard(shard);
     }
-
     private _ensureGlyphDocFromShard(shard: EncodedShard): Y.Doc {
         const glyphId = shard.documentId.startsWith('glyph:')
             ? shard.documentId.slice('glyph:'.length)
             : shard.documentId;
         return this._wakeOrCreateGlyphDoc(glyphId);
     }
-
     private _rebuildGlyphNameIndexFromDocs(
         preferLiveYDocCatalog = false
     ): void {
         const previousDormantNames = new Map<string, string>();
         for (const [glyphId, shard] of this._glyphShards) {
-            if (shard.kind !== 'dormant') {
-                continue;
-            }
+            if (shard.kind !== 'dormant') continue;
             const existing = this._glyphNameById.get(glyphId);
-            if (existing) {
-                previousDormantNames.set(glyphId, existing);
-            }
+            if (existing) previousDormantNames.set(glyphId, existing);
         }
         const previousGlyphIdByName = new Map(this._glyphIdByName);
         this._glyphIdByName.clear();
@@ -8073,9 +7152,8 @@ export class PatchSyncEngine {
             if (
                 isCatalogTombstone(catalog, glyphId) ||
                 this._pendingDestroyedGlyphIds.has(glyphId)
-            ) {
+            )
                 continue;
-            }
             this._glyphIdByName.set(name, glyphId);
             this._glyphNameById.set(glyphId, name);
         }
@@ -8084,9 +7162,8 @@ export class PatchSyncEngine {
                 shard.kind !== 'live' ||
                 isCatalogTombstone(catalog, glyphId) ||
                 this._pendingDestroyedGlyphIds.has(glyphId)
-            ) {
+            )
                 continue;
-            }
             const glyphMap = shard.doc.getMap('glyph');
             const nameValue = glyphMap.get('name');
             const name =
@@ -8100,15 +7177,12 @@ export class PatchSyncEngine {
                 // deleted shard woken up by an in-flight catch-up before its
                 // catalog tombstone arrives vs a newly re-added glyph), keep
                 // whichever id already owned the name before this rebuild.
-                if (catalog?.[glyphId]?.name !== name) {
-                    continue;
-                }
+                if (catalog?.[glyphId]?.name !== name) continue;
                 if (
                     catalog?.[holder]?.name === name &&
                     previousGlyphIdByName.get(name) === holder
-                ) {
+                )
                     continue;
-                }
                 this._forgetGlyphNameForId(holder);
             }
             this._glyphIdByName.set(name, glyphId);
@@ -8116,7 +7190,6 @@ export class PatchSyncEngine {
         }
         this._aliasResidentGlyphNamesFromCatalog();
     }
-
     /**
      * O(1) incremental glyph-name index update for a single loaded glyph shard,
      * preserving catalog tombstone guards (PM-51), stale-name cleanup on
@@ -8200,18 +7273,16 @@ export class PatchSyncEngine {
                 catalog?.[glyphId]?.deleted !== true &&
                 catalog?.[glyphId]?.name === name &&
                 catalog?.[holder]?.name !== name;
-            if (!holderMovedAway && !catalogPrefersIncoming) {
-                blocked = true;
-            } else {
+            if (!holderMovedAway && !catalogPrefersIncoming) blocked = true;
+            else {
                 this._deleteGlyphNameIfOwned(name, holder);
                 this._forgetGlyphNameForId(holder);
                 if (
                     name !== holder &&
                     !isCatalogTombstone(catalog, holder) &&
                     !this._pendingDestroyedGlyphIds.has(holder)
-                ) {
+                )
                     this._blockedShardPreviousName.set(holder, name);
-                }
             }
         }
         if (!blocked) {
@@ -8224,38 +7295,31 @@ export class PatchSyncEngine {
                 effectivePrev &&
                 effectivePrev !== name &&
                 effectivePrev !== glyphId
-            ) {
+            )
                 this._recentShardRenames.set(effectivePrev, name);
-            }
         } else if (
             previousName &&
             previousName !== name &&
             previousName !== glyphId
-        ) {
+        )
             this._blockedShardPreviousName.set(glyphId, previousName);
-        }
         // If `glyphId` just released one or more names (e.g. the second half
         // of a cyclic rename `A <-> B` arriving after the first half was
         // temporarily blocked), immediately re-index any live resident shard
         // whose `docName` matches a newly freed name so it can be materialized.
         const unblockedNames: string[] = [];
         for (const freedName of freedNames) {
-            if (this._glyphIdByName.has(freedName)) {
-                continue;
-            }
+            if (this._glyphIdByName.has(freedName)) continue;
             for (const [candidateId, shard] of this._glyphShards) {
                 if (
                     candidateId === glyphId ||
                     shard.kind !== 'live' ||
                     isCatalogTombstone(catalog, candidateId) ||
                     this._pendingDestroyedGlyphIds.has(candidateId)
-                ) {
+                )
                     continue;
-                }
                 const candidateMap = shard.doc.getMap('glyph');
-                if (candidateMap.size === 0) {
-                    continue;
-                }
+                if (candidateMap.size === 0) continue;
                 if (candidateMap.get('name') === freedName) {
                     const candidatePrev =
                         this._blockedShardPreviousName.get(candidateId);
@@ -8266,9 +7330,8 @@ export class PatchSyncEngine {
                         candidatePrev &&
                         candidatePrev !== freedName &&
                         candidatePrev !== candidateId
-                    ) {
+                    )
                         this._recentShardRenames.set(candidatePrev, freedName);
-                    }
                     unblockedNames.push(freedName);
                     break;
                 }
@@ -8276,7 +7339,6 @@ export class PatchSyncEngine {
         }
         return unblockedNames;
     }
-
     /**
      * A name the index gave a glyph the catalog has since deleted is free: a
      * catalog tombstone can arrive after the glyph's last catch-up indexed
@@ -8292,18 +7354,11 @@ export class PatchSyncEngine {
      */
     private _dropTombstonedGlyphsMissingFromOrder(): void {
         const fontRecord = this._docView() as Record<string, unknown> | null;
-        if (!fontRecord || !Array.isArray(fontRecord.glyphs)) {
-            return;
-        }
+        if (!fontRecord || !Array.isArray(fontRecord.glyphs)) return;
         const catalog = catalogFromCoreJson(fontRecord)?.glyphCatalog;
         const glyphOrder = this.fontMap.get('glyphOrder');
-        if (
-            !catalog ||
-            !(glyphOrder instanceof Y.Array) ||
-            !glyphOrder.length
-        ) {
+        if (!catalog || !(glyphOrder instanceof Y.Array) || !glyphOrder.length)
             return;
-        }
         const ordered = new Set(glyphOrder.toArray().map(String));
         const glyphs = fontRecord.glyphs as Unsafe[];
         for (let index = glyphs.length - 1; index >= 0; index -= 1) {
@@ -8324,17 +7379,12 @@ export class PatchSyncEngine {
             }
         }
     }
-
     private _dropDeletedGlyphNamesFromIndex(): void {
-        if (!this._docView()) {
-            return;
-        }
+        if (!this._docView()) return;
         const catalog = catalogFromCoreJson(
             this._docView() as Record<string, unknown>
         )?.glyphCatalog;
-        if (!catalog) {
-            return;
-        }
+        if (!catalog) return;
         for (const [glyphName, glyphId] of [...this._glyphIdByName]) {
             if (isCatalogTombstone(catalog, glyphId)) {
                 this._glyphIdByName.delete(glyphName);
@@ -8342,7 +7392,6 @@ export class PatchSyncEngine {
             }
         }
     }
-
     /**
      * Single-glyph O(1) counterpart of `_aliasResidentGlyphNamesFromCatalog`,
      * used when materializing one resident glyph shard. Prefers the shard’s
@@ -8350,64 +7399,45 @@ export class PatchSyncEngine {
      * never steals a name already owned by another glyph id.
      */
     private _aliasSingleResidentGlyphNameFromCatalog(glyphId: string): void {
-        if (!this._docView() || !glyphId || !this._hasHeldGlyphDoc(glyphId)) {
+        if (!this._docView() || !glyphId || !this._hasHeldGlyphDoc(glyphId))
             return;
-        }
         const liveDoc = this._liveGlyphDoc(glyphId);
-        if (liveDoc && liveDoc.getMap('glyph').size === 0) {
-            return;
-        }
+        if (liveDoc && liveDoc.getMap('glyph').size === 0) return;
         const indexedName = this._glyphNameById.get(glyphId);
-        if (indexedName && indexedName !== glyphId) {
-            return;
-        }
+        if (indexedName && indexedName !== glyphId) return;
         const owned = catalogFromCoreJson(
             this._docView() as Record<string, unknown>
         );
         const entry = owned?.glyphCatalog?.[glyphId];
-        if (!entry?.glyphId || entry.deleted === true) {
-            return;
-        }
+        if (!entry?.glyphId || entry.deleted === true) return;
         const docName = liveDoc?.getMap('glyph').get('name');
         const targetName =
             typeof docName === 'string' && docName && docName !== glyphId
                 ? docName
                 : entry.name;
-        if (!targetName) {
-            return;
-        }
+        if (!targetName) return;
         const previousId = this._glyphIdByName.get(targetName);
-        if (previousId && previousId !== glyphId) {
-            return;
-        }
+        if (previousId && previousId !== glyphId) return;
         this._glyphIdByName.set(targetName, glyphId);
         this._glyphNameById.set(glyphId, targetName);
     }
-
     /**
      * A caught-up shard can be resident before its Y.Map has a name, so the
      * index falls back to the glyph id. The catalog already knows the name.
      */
     private _aliasResidentGlyphNamesFromCatalog(): string[] {
         const aliased: string[] = [];
-        if (!this._docView()) {
-            return aliased;
-        }
+        if (!this._docView()) return aliased;
         const owned = catalogFromCoreJson(
             this._docView() as Record<string, unknown>
         );
-        if (!owned) {
-            return aliased;
-        }
+        if (!owned) return aliased;
         const queue = Object.values(owned.glyphCatalog);
         for (let i = 0; i < queue.length; i += 1) {
             const entry = queue[i];
-            if (!entry?.glyphId || !entry.name || entry.deleted === true) {
+            if (!entry?.glyphId || !entry.name || entry.deleted === true)
                 continue;
-            }
-            if (!this._hasHeldGlyphDoc(entry.glyphId)) {
-                continue;
-            }
+            if (!this._hasHeldGlyphDoc(entry.glyphId)) continue;
             const liveDoc = this._liveGlyphDoc(entry.glyphId);
             if (liveDoc && liveDoc.getMap('glyph').size === 0) {
                 // A deleted shard has an empty glyph map; never alias it back
@@ -8418,9 +7448,7 @@ export class PatchSyncEngine {
             // A real glyph name wins. The catalog only fills the id fallback
             // used when a shard arrives before its name field or was orphaned
             // by an out-of-order cyclic rename.
-            if (indexedName && indexedName !== entry.glyphId) {
-                continue;
-            }
+            if (indexedName && indexedName !== entry.glyphId) continue;
             const previousId = this._glyphIdByName.get(entry.name);
             if (previousId && previousId !== entry.glyphId) {
                 const prevCatalogEntry = owned.glyphCatalog[previousId];
@@ -8432,15 +7460,12 @@ export class PatchSyncEngine {
                         prevCatalogEntry.deleted !== true &&
                         prevCatalogEntry.name === entry.name) ||
                     prevDocName === entry.name;
-                if (prevStillOwnsName) {
-                    continue;
-                }
+                if (prevStillOwnsName) continue;
                 this._deleteGlyphNameIfOwned(entry.name, previousId);
                 if (this._glyphNameById.get(previousId) === entry.name) {
                     this._forgetGlyphNameForId(previousId);
-                    if (prevCatalogEntry && prevCatalogEntry.deleted !== true) {
+                    if (prevCatalogEntry && prevCatalogEntry.deleted !== true)
                         queue.push(prevCatalogEntry);
-                    }
                 }
             }
             this._glyphIdByName.set(entry.name, entry.glyphId);
@@ -8449,7 +7474,6 @@ export class PatchSyncEngine {
         }
         return aliased;
     }
-
     private _routedYPath(
         path: Array<string | number>,
         options?: { forWrite?: boolean }
@@ -8528,7 +7552,6 @@ export class PatchSyncEngine {
             documentId
         };
     }
-
     private _setRoutedYPath(
         path: Array<string | number>,
         value: unknown,
@@ -8547,60 +7570,43 @@ export class PatchSyncEngine {
             this._removeGlyphDoc(String(path[1]));
             return;
         }
-        if (this._layoutSetPath(path, value, options)) {
-            return;
-        }
+        if (this._layoutSetPath(path, value, options)) return;
         const routed = this._routedYPath(path, { forWrite: true });
         setYPath(routed.map, routed.path, value, options);
     }
-
     private _deleteRoutedYPath(path: Array<string | number>): void {
         if (path[0] === 'glyphs' && path.length === 2) {
             this._removeGlyphDoc(String(path[1]));
             return;
         }
-        if (this._layoutDeletePath(path)) {
-            return;
-        }
+        if (this._layoutDeletePath(path)) return;
         const routed = this._routedYPath(path);
         deleteYPath(routed.map, routed.path);
     }
-
     private _getRoutedYPath(path: Array<string | number>): unknown {
-        if (path[0] === 'glyphs' && path.length === 2) {
+        if (path[0] === 'glyphs' && path.length === 2)
             return this._glyphMapForName(String(path[1])) || undefined;
-        }
         const layoutRead = this._layoutGetPath(path);
-        if (layoutRead.handled) {
-            return layoutRead.value;
-        }
+        if (layoutRead.handled) return layoutRead.value;
         const routed = this._routedYPath(path);
-        if (path[0] === 'glyphs' && path.length >= 2 && routed.path === path) {
+        if (path[0] === 'glyphs' && path.length >= 2 && routed.path === path)
             return undefined;
-        }
         return getYPath(routed.map, routed.path);
     }
-
     getYValue(path: Array<string | number>): unknown {
         return this._getRoutedYPath(path);
     }
-
     /**
      * Read a drawing Y.Map only when its glyph shard is already awake in
      * `_glyphShards`, so preflight checks never wake dormant glyph shards.
      */
     getAwakeDrawingYValue(glyphName: string, drawingId: string): unknown {
         const glyphId = this._glyphIdByName.get(glyphName);
-        if (!glyphId) {
-            return undefined;
-        }
+        if (!glyphId) return undefined;
         const doc = this._liveGlyphDoc(glyphId);
-        if (!doc) {
-            return undefined;
-        }
+        if (!doc) return undefined;
         return getYPath(doc.getMap('glyph'), ['layers', drawingId]);
     }
-
     private _pendingDestroyedGlyphIds = new Set<string>();
     /** Collaborator revisions per glyph id (latest or late) awaiting fetch. */
     private _glyphRevisionsAwaitingFetch = new Map<string, Set<string>>();
@@ -8614,82 +7620,61 @@ export class PatchSyncEngine {
      */
     private static readonly MAX_APPLIED_GLYPH_REVISIONS_PER_GLYPH = 32;
     private _appliedGlyphRevisions = new Map<string, Set<string>>();
-
     private _recordAppliedGlyphRevision(
         glyphId: string,
         revision: unknown
     ): void {
-        if (typeof revision !== 'string' || !revision) {
-            return;
-        }
+        if (typeof revision !== 'string' || !revision) return;
         let applied = this._appliedGlyphRevisions.get(glyphId);
         if (!applied) {
             applied = new Set<string>();
             this._appliedGlyphRevisions.set(glyphId, applied);
         }
-        if (applied.has(revision)) {
-            applied.delete(revision);
-        }
+        if (applied.has(revision)) applied.delete(revision);
         applied.add(revision);
         if (
             applied.size > PatchSyncEngine.MAX_APPLIED_GLYPH_REVISIONS_PER_GLYPH
         ) {
             const oldest = applied.values().next().value;
-            if (oldest !== undefined) {
-                applied.delete(oldest);
-            }
+            if (oldest !== undefined) applied.delete(oldest);
         }
         this._deleteAwaitingGlyphRevision(glyphId, revision);
     }
-
     private _recordAppliedGlyphRevisionsFromMessages(
         documentId: string,
         collaborationMessages?: CollaborationMessageEnvelope[] | null,
         doc?: Y.Doc | null
     ): void {
         const glyphId = glyphIdFromDocumentId(documentId);
-        if (!glyphId) {
-            return;
-        }
+        if (!glyphId) return;
         const recordToken = (token: unknown): void => {
-            if (typeof token === 'string' && token) {
+            if (typeof token === 'string' && token)
                 this._recordAppliedGlyphRevision(glyphId, token);
-            }
         };
         if (collaborationMessages?.length) {
-            for (const message of collaborationMessages) {
+            for (const message of collaborationMessages)
                 recordToken(message?.glyphRevision);
-            }
         }
         recordToken(
             doc?.getMap(GLYPH_SYNC_MAP_KEY).get(GLYPH_SYNC_REVISION_KEY)
         );
     }
     private _retiredGlyphIdByName = new Map<string, string>();
-
     private _removeGlyphDoc(glyphName: string): void {
         const glyphId = this._glyphIdByName.get(glyphName);
-        if (glyphId) {
-            this._removedGlyphNameById.set(glyphId, glyphName);
-        }
+        if (glyphId) this._removedGlyphNameById.set(glyphId, glyphName);
         const glyphMap = this._glyphMapForName(glyphName);
         if (glyphMap instanceof Y.Map) {
-            for (const key of [...glyphMap.keys()]) {
-                glyphMap.delete(key);
-            }
+            for (const key of [...glyphMap.keys()]) glyphMap.delete(key);
         }
         const glyphsMap = this.fontMap.get('glyphs');
-        if (glyphsMap instanceof Y.Map && glyphsMap.has(glyphName)) {
+        if (glyphsMap instanceof Y.Map && glyphsMap.has(glyphName))
             glyphsMap.delete(glyphName);
-        }
-        if (!glyphId) {
-            return;
-        }
+        if (!glyphId) return;
         this._retiredGlyphIdByName.set(glyphName, glyphId);
         this._pendingDestroyedGlyphIds.add(glyphId);
         this._glyphRevisionsAwaitingFetch.delete(glyphId);
     }
-
     private _flushDestroyedGlyphDocs(): void {
         for (const glyphId of this._pendingDestroyedGlyphIds) {
             const glyphName = this._glyphNameById.get(glyphId);
@@ -8698,29 +7683,21 @@ export class PatchSyncEngine {
         }
         this._pendingDestroyedGlyphIds.clear();
     }
-
     private _syncGlyphNameIndexToOrder(options?: {
         pairSingleRename?: boolean;
     }): void {
         const remaining = new Set(this._readYGlyphOrderNames());
         const displaced = new Set<string>();
         for (const [glyphName, glyphId] of [...this._glyphIdByName]) {
-            if (remaining.has(glyphName)) {
-                continue;
-            }
+            if (remaining.has(glyphName)) continue;
             this._glyphIdByName.delete(glyphName);
-            if (this._hasHeldGlyphDoc(glyphId)) {
-                displaced.add(glyphId);
-            } else {
-                this._forgetGlyphNameForId(glyphId);
-            }
+            if (this._hasHeldGlyphDoc(glyphId)) displaced.add(glyphId);
+            else this._forgetGlyphNameForId(glyphId);
         }
         let liveIdByName: Map<string, string> | null = null;
         let dormantIdByName: Map<string, string> | null = null;
         for (const glyphName of remaining) {
-            if (this._glyphIdByName.has(glyphName)) {
-                continue;
-            }
+            if (this._glyphIdByName.has(glyphName)) continue;
             if (!liveIdByName || !dormantIdByName) {
                 liveIdByName = new Map<string, string>();
                 dormantIdByName = new Map<string, string>();
@@ -8731,14 +7708,12 @@ export class PatchSyncEngine {
                             typeof nameValue === 'string' &&
                             nameValue &&
                             !liveIdByName.has(nameValue)
-                        ) {
+                        )
                             liveIdByName.set(nameValue, glyphId);
-                        }
                     } else {
                         const dormantName = this._glyphNameById.get(glyphId);
-                        if (dormantName && !dormantIdByName.has(dormantName)) {
+                        if (dormantName && !dormantIdByName.has(dormantName))
                             dormantIdByName.set(dormantName, glyphId);
-                        }
                     }
                 }
             }
@@ -8771,13 +7746,11 @@ export class PatchSyncEngine {
         for (const glyphId of displaced) {
             const mapped = this._glyphNameById.get(glyphId);
             if (!mapped || !remaining.has(mapped)) {
-                if (!this._hasHeldGlyphDoc(glyphId)) {
+                if (!this._hasHeldGlyphDoc(glyphId))
                     this._forgetGlyphNameForId(glyphId);
-                }
             }
         }
     }
-
     private _applyGlyphNameRemapsFromEntries(
         entries: ChangeLogEntry[],
         direction: 'undo' | 'redo',
@@ -8799,9 +7772,7 @@ export class PatchSyncEngine {
                 );
             }
         }
-        if (!remaps.length) {
-            return;
-        }
+        if (!remaps.length) return;
         const batchOldNames = new Set(remaps.map((remap) => remap.oldName));
         const pendingRemaps: Array<{ oldName: string; newName: string }> = [];
         const landedGlyphIds = new Set<string>();
@@ -8812,16 +7783,10 @@ export class PatchSyncEngine {
             this._recentShardRenames.delete(remap.oldName);
             if (alreadyLanded) {
                 const landedId = this._glyphIdByName.get(remap.newName);
-                if (landedId) {
-                    landedGlyphIds.add(landedId);
-                }
-            } else {
-                pendingRemaps.push(remap);
-            }
+                if (landedId) landedGlyphIds.add(landedId);
+            } else pendingRemaps.push(remap);
         }
-        if (!pendingRemaps.length) {
-            return;
-        }
+        if (!pendingRemaps.length) return;
         const resolved = pendingRemaps.flatMap((remap) => {
             let glyphId: string | undefined;
             if (options?.skipLandedShardRenames) {
@@ -8835,15 +7800,13 @@ export class PatchSyncEngine {
             }
             if (!glyphId) {
                 const candidate = this._glyphIdByName.get(remap.oldName);
-                if (candidate && !landedGlyphIds.has(candidate)) {
+                if (candidate && !landedGlyphIds.has(candidate))
                     glyphId = candidate;
-                }
             }
             if (!glyphId && !batchOldNames.has(remap.newName)) {
                 const candidate = this._glyphIdByName.get(remap.newName);
-                if (candidate && !landedGlyphIds.has(candidate)) {
+                if (candidate && !landedGlyphIds.has(candidate))
                     glyphId = candidate;
-                }
             }
             if (!glyphId) {
                 for (const [id, glyphName] of this._glyphNameById) {
@@ -8856,20 +7819,16 @@ export class PatchSyncEngine {
                     }
                 }
             }
-            if (!glyphId) {
-                return [];
-            }
+            if (!glyphId) return [];
             return [{ ...remap, glyphId }];
         });
-        for (const remap of resolved) {
+        for (const remap of resolved)
             this._deleteGlyphNameIfOwned(remap.oldName, remap.glyphId);
-        }
         for (const remap of resolved) {
             this._glyphIdByName.set(remap.newName, remap.glyphId);
             this._glyphNameById.set(remap.glyphId, remap.newName);
         }
     }
-
     private _emitRawLocalUpdate(
         documentId: string = FONT_CORE_DOCUMENT_ID
     ): void {
@@ -8878,14 +7837,12 @@ export class PatchSyncEngine {
             this._lastLocalUpdateLogIndex = this._changeLog.length;
             return;
         }
-
         this._emitLocalUpdate(
             update,
             this._getNewChangeLogEntriesForLocalUpdate(),
             documentId
         );
     }
-
     /**
      * Emit one Yjs packet per document, tagged so a multi-glyph commit
      * refreshes the overview once instead of once per glyph.
@@ -8966,7 +7923,6 @@ export class PatchSyncEngine {
             }
         }
     }
-
     /**
      * Splits one commit's entries across its packets by the document each
      * entry lives in. Entries whose document has no packet go with the font
@@ -8982,9 +7938,7 @@ export class PatchSyncEngine {
         const byDocument = new Map<string, ChangeLogEntry[]>(
             documentIds.map((documentId) => [documentId, []])
         );
-        if (!entries.length) {
-            return byDocument;
-        }
+        if (!entries.length) return byDocument;
         const fallbackDocumentId = byDocument.has(FONT_CORE_DOCUMENT_ID)
             ? FONT_CORE_DOCUMENT_ID
             : documentIds[0];
@@ -9002,9 +7956,7 @@ export class PatchSyncEngine {
                     matchedAny = true;
                 }
             }
-            if (matchedAny) {
-                continue;
-            }
+            if (matchedAny) continue;
             const documentId = targetDocIds[0] ?? FONT_CORE_DOCUMENT_ID;
             // A glyph document that sent no packet did not change: its
             // drawing entries describe no packet, least of all another
@@ -9012,15 +7964,12 @@ export class PatchSyncEngine {
             if (
                 documentId.startsWith('glyph:') &&
                 this._isGlyphDrawingPath(entry.path)
-            ) {
+            )
                 continue;
-            }
             byDocument.get(fallbackDocumentId)?.push(entry);
         }
         for (const [documentId, own] of byDocument) {
-            if (own.length) {
-                continue;
-            }
+            if (own.length) continue;
             const glyphName = documentId.startsWith('glyph:')
                 ? this._glyphNameById.get(documentId.slice('glyph:'.length))
                 : undefined;
@@ -9051,7 +8000,6 @@ export class PatchSyncEngine {
         }
         return byDocument;
     }
-
     private _emitLocalUpdate(
         update: YjsUpdate,
         changeLogEntries: ChangeLogEntry[],
@@ -9071,13 +8019,10 @@ export class PatchSyncEngine {
             );
         } catch (error) {
             // A packet that could not be made leaves its updates queued.
-            if (!handedOff) {
-                this._requeueUnsent(documentId, update);
-            }
+            if (!handedOff) this._requeueUnsent(documentId, update);
             throw error;
         }
     }
-
     private _describeAndDeliverLocalUpdate(
         update: YjsUpdate,
         changeLogEntries: ChangeLogEntry[],
@@ -9129,9 +8074,7 @@ export class PatchSyncEngine {
                         windowId: this.windowId
                     }
                 );
-            if (reuseBody) {
-                reuseBody.envelope = collaborationMessage;
-            }
+            if (reuseBody) reuseBody.envelope = collaborationMessage;
         }
         if (!collaborationMessage) {
             throw new Error(
@@ -9166,9 +8109,7 @@ export class PatchSyncEngine {
                     this._deriveForwardChangesFromChangeLogEntries(
                         describedEntries
                     );
-                if (reuseBody) {
-                    reuseBody.forwardChanges = forwardChanges;
-                }
+                if (reuseBody) reuseBody.forwardChanges = forwardChanges;
             }
             this._appendCollaborationLogItems([
                 this._createCollaborationLogItem(
@@ -9199,12 +8140,8 @@ export class PatchSyncEngine {
                 entries: emissionEntries.length
             });
             for (const cb of this._localUpdateListeners) {
-                if (
-                    !includeCloudListeners &&
-                    this._cloudLocalListeners.has(cb)
-                ) {
+                if (!includeCloudListeners && this._cloudLocalListeners.has(cb))
                     continue;
-                }
                 cb(
                     update,
                     collaborationMessage,
@@ -9313,7 +8250,6 @@ export class PatchSyncEngine {
         }
         deliver();
     }
-
     /**
      * Write a packet's device outbox row after the rows before it. A storage
      * failure (`CloudWalPersistError`) keeps the row in memory and is only
@@ -9367,9 +8303,7 @@ export class PatchSyncEngine {
                         // CloudLiveSession kept the merged row in WAL memory;
                         // drop any superseded staged burst row now.
                         onWritten?.();
-                    } else {
-                        this.markDocumentBroken(documentId, failure);
-                    }
+                    } else this.markDocumentBroken(documentId, failure);
                 }
             )
             .then(
@@ -9380,7 +8314,6 @@ export class PatchSyncEngine {
                 this._cloudEmitPersistsInFlight -= 1;
             });
     }
-
     /** True while a local edit is still on its way into the cloud outbox. */
     get hasCloudPersistInFlight(): boolean {
         // A burst the room has not been sent yet is still on its way too.
@@ -9390,7 +8323,6 @@ export class PatchSyncEngine {
             this._cloudDeliveryGates.size > 0
         );
     }
-
     private _reportCloudPersistFailure(
         documentId: string,
         failure: string | Error
@@ -9407,7 +8339,6 @@ export class PatchSyncEngine {
             })
         );
     }
-
     private _documentIdsForHistoryItem(
         item: HistoryStackItem | null | undefined,
         fallbackDocumentId: string
@@ -9424,13 +8355,11 @@ export class PatchSyncEngine {
             for (const documentId of this._documentIdsForHistoryEntry(
                 entry,
                 itemRenames
-            )) {
+            ))
                 documentIds.add(documentId);
-            }
         }
         return [...documentIds];
     }
-
     /**
      * Every room one history entry writes: its own, plus the buckets a whole
      * kerning map or catalog spreads over (see _extraLayoutDocumentIds), so
@@ -9441,9 +8370,7 @@ export class PatchSyncEngine {
         renames: GlyphRename[] = []
     ): string[] {
         const primary = this._documentIdForHistoryEntry(entry, renames);
-        if (!entry.path || entry.path === 'font') {
-            return [primary];
-        }
+        if (!entry.path || entry.path === 'font') return [primary];
         const extra = this._extraLayoutDocumentIds(
             this._resolveStationPathForHistoryEntry(
                 entry,
@@ -9452,17 +8379,13 @@ export class PatchSyncEngine {
         );
         return extra.length ? [...new Set([primary, ...extra])] : [primary];
     }
-
     private _captureDocumentBaselines(documentIds: string[]): Set<string> {
         const baselines = new Set<string>();
         for (const documentId of documentIds) {
-            if (this._hasDocForId(documentId)) {
-                baselines.add(documentId);
-            }
+            if (this._hasDocForId(documentId)) baselines.add(documentId);
         }
         return baselines;
     }
-
     /**
      * Send what an undo or redo queued: the rooms it was expected to write
      * first, then any other room it reached. A room that changed without an
@@ -9490,13 +8413,10 @@ export class PatchSyncEngine {
         ];
         for (const documentId of documentIds) {
             const incrementalUpdate = this._takeOutbox(documentId);
-            if (isEmptyYjsUpdate(incrementalUpdate)) {
-                continue;
-            }
+            if (isEmptyYjsUpdate(incrementalUpdate)) continue;
             const ownEntries = allEntries.filter((entry) => {
-                if (!entry.path || entry.path === 'font') {
+                if (!entry.path || entry.path === 'font')
                     return documentId === FONT_CORE_DOCUMENT_ID;
-                }
                 return this._documentIdsForHistoryEntry(
                     entry,
                     historyRenames
@@ -9544,21 +8464,17 @@ export class PatchSyncEngine {
         }
         this._emitLocalUpdateBatch(packets);
     }
-
     private _documentIdForUndoTarget(target: {
         glyphName: string | null;
         layerId?: string | null;
     }): string {
-        if (target.glyphName) {
+        if (target.glyphName)
             return this.documentIdForPath(['glyphs', target.glyphName]);
-        }
         return FONT_CORE_DOCUMENT_ID;
     }
-
     getFontJsonSnapshot(): Record<string, Unsafe> | null {
         return this._docView()!;
     }
-
     /**
      * Read-only sizes for the Preferences memory breakdown.
      * Does not encode the Y.Doc (that would allocate and move Used).
@@ -9579,9 +8495,7 @@ export class PatchSyncEngine {
         };
         countDoc(this.yDoc);
         countDoc(this.depsDoc);
-        for (const doc of this._layoutDocs.values()) {
-            countDoc(doc);
-        }
+        for (const doc of this._layoutDocs.values()) countDoc(doc);
         let dormantGlyphBytes = 0;
         let liveGlyphCount = 0;
         let dormantGlyphCount = 0;
@@ -9594,7 +8508,6 @@ export class PatchSyncEngine {
                 dormantGlyphCount += 1;
             }
         }
-
         return {
             fontJson: this._docView(),
             yDocStore: null,
@@ -9606,9 +8519,7 @@ export class PatchSyncEngine {
             collaborationLog: this._collaborationLog
         };
     }
-
     // ── Lifecycle ────────────────────────────────────────────────
-
     /**
      * Initialize the Y.Doc from the current babelfont JSON.
      * Call this once after a font is loaded, before steady-state incremental
@@ -9633,9 +8544,7 @@ export class PatchSyncEngine {
                   ) as Record<string, Unsafe>)
                 : fontJson;
         stampImmutableGlyphIds(readSource);
-        if (catalogFromCoreJson(readSource)) {
-            applyCloudOwnedData(readSource);
-        }
+        if (catalogFromCoreJson(readSource)) applyCloudOwnedData(readSource);
         this._destroyGlyphDocs();
         this._destroyLayoutDocs();
         this._pushApplyKind(ApplyKind.ManualEmit);
@@ -9645,9 +8554,7 @@ export class PatchSyncEngine {
                     this.fontMap.delete(k);
                 });
                 const layoutMap = this.yDoc.getMap(LAYOUT_MAP_KEY);
-                for (const key of [...layoutMap.keys()]) {
-                    layoutMap.delete(key);
-                }
+                for (const key of [...layoutMap.keys()]) layoutMap.delete(key);
                 jsonToCoreFontMap(readSource, this.fontMap);
             }, USER_EDIT_ORIGIN);
             this._roomLayoutCache = undefined;
@@ -9674,14 +8581,12 @@ export class PatchSyncEngine {
         this._noteWholeStateDelivered(FONT_DEPS_DOCUMENT_ID);
         this._stateLoadedDocumentIds.add(FONT_CORE_DOCUMENT_ID);
         this._stateLoadedDocumentIds.add(FONT_DEPS_DOCUMENT_ID);
-        for (const glyphId of this._liveGlyphLruOrder) {
+        for (const glyphId of this._liveGlyphLruOrder)
             this._noteWholeStateDelivered(glyphDocumentId(glyphId));
-        }
         // Park excess initial glyph Y.Docs into compact encoded bytes so large
         // fonts do not retain hundreds/thousands of decoded CRDT trees in heap.
         this._evictIdleLiveGlyphDocs(PatchSyncEngine.INITIAL_LIVE_GLYPH_DOCS);
     }
-
     /**
      * Populate `depsDoc` directly from precomputed dependency edges during
      * local sparse open without emitting a user edit packet.
@@ -9700,7 +8605,6 @@ export class PatchSyncEngine {
         this._noteWholeStateDelivered(FONT_DEPS_DOCUMENT_ID);
         this._stateLoadedDocumentIds.add(FONT_DEPS_DOCUMENT_ID);
     }
-
     /**
      * Hydrate one or more local sparse glyphs fetched from `fontc-worker`'s
      * complete `FONT_CACHE` into `PatchSyncEngine` + `_fontJson`, returning
@@ -9715,32 +8619,25 @@ export class PatchSyncEngine {
     hydrateLocalGlyphsFromSharedWorker(
         pairs: Array<{ glyphId: string; glyphName: string }>
     ): EncodedShard[] | null {
-        if (!pairs.length || this._docHandle === null) {
-            return null;
-        }
+        if (!pairs.length || this._docHandle === null) return null;
         const pending: Array<{ glyphId: string; glyphName: string }> = [];
         for (const { glyphId, glyphName } of pairs) {
             const documentId = glyphDocumentId(glyphId);
             if (
                 this._hasHeldGlyphDoc(glyphId) ||
                 this._isTombstonedGlyphDocument(documentId)
-            ) {
+            )
                 continue;
-            }
             pending.push({ glyphId, glyphName });
         }
-        if (!pending.length) {
-            return [];
-        }
+        if (!pending.length) return [];
         const clientIdBase = Math.floor(Math.random() * 0x7fff_0000) + 1;
         const batchResults = hydrateLocalGlyphsFromSharedWorkerInRust(
             this._docHandle,
             pending,
             clientIdBase
         );
-        if (batchResults === null) {
-            return null;
-        }
+        if (batchResults === null) return null;
         const encodedShards: EncodedShard[] = [];
         const hydratedNames: string[] = [];
         return this._withGlyphEvictionSuspended(() => {
@@ -9768,7 +8665,6 @@ export class PatchSyncEngine {
             return encodedShards;
         });
     }
-
     private _commitRustHydratedGlyphShards(
         pending: ReadonlyArray<{ glyphId: string; glyphName: string }>,
         batchResults: ReadonlyArray<{ glyphId: string; bytes: Uint8Array }>,
@@ -9777,9 +8673,7 @@ export class PatchSyncEngine {
     ): void {
         this._docGlyphIndexSource = null;
         const nameById = new Map<string, string>();
-        for (const item of pending) {
-            nameById.set(item.glyphId, item.glyphName);
-        }
+        for (const item of pending) nameById.set(item.glyphId, item.glyphName);
         for (const { glyphId, bytes } of batchResults) {
             const glyphName = nameById.get(glyphId) ?? '';
             const documentId = glyphDocumentId(glyphId);
@@ -9809,7 +8703,6 @@ export class PatchSyncEngine {
             hydratedNames.push(glyphName);
         }
     }
-
     hydrateLocalGlyphsFromWorker(
         items: Array<{
             glyphId: string;
@@ -9817,9 +8710,7 @@ export class PatchSyncEngine {
             glyphJson: Record<string, unknown>;
         }>
     ): EncodedShard[] {
-        if (!items.length) {
-            return [];
-        }
+        if (!items.length) return [];
         const encodedShards: EncodedShard[] = [];
         const hydratedNames: string[] = [];
         return this._withGlyphEvictionSuspended(() => {
@@ -9836,14 +8727,12 @@ export class PatchSyncEngine {
                     if (
                         this._hasHeldGlyphDoc(glyphId) ||
                         this._isTombstonedGlyphDocument(documentId)
-                    ) {
+                    )
                         continue;
-                    }
                     sanitizeGlyphEmptyReferenceComponents(glyphJson);
                     glyphJson.id = glyphId;
                     pending.push({ glyphId, glyphName, glyphJson });
                 }
-
                 if (pending.length && this._docHandle !== null) {
                     const clientIdBase =
                         Math.floor(Math.random() * 0x7fff_0000) + 1;
@@ -9899,9 +8788,8 @@ export class PatchSyncEngine {
                         'hydrate',
                         hydratedNames,
                         () => {
-                            for (const glyphName of hydratedNames) {
+                            for (const glyphName of hydratedNames)
                                 this._patchGlyphFromYDoc(glyphName);
-                            }
                         },
                         { silent: true }
                     );
@@ -9910,7 +8798,6 @@ export class PatchSyncEngine {
             return encodedShards;
         });
     }
-
     /**
      * Set the font JSON reference without populating the Y.Doc.
      * Used by sync (secondary) windows that will receive the Y.Doc
@@ -9919,12 +8806,10 @@ export class PatchSyncEngine {
     setFontJson(fontJson: Record<string, Unsafe>): void {
         this._attachDoc(fontJson);
     }
-
     /** Register a callback for when a remote change modifies local JSON. */
     onRemoteChange(cb: (entries: ChangeLogEntry[]) => void): void {
         this._onRemoteChange = cb;
     }
-
     onCollaborationLogUpdate(
         cb: (items: CollaborationLogItem[]) => void
     ): () => void {
@@ -9934,26 +8819,20 @@ export class PatchSyncEngine {
             this._collaborationLogListeners.delete(cb);
         };
     }
-
     /** Register a callback for local Y.Doc updates (for broadcasting). */
     onLocalUpdate(
         cb: LocalUpdateListener,
         options?: LocalUpdateListenerOptions
     ): void {
         this._localUpdateListeners.add(cb);
-        if (options?.cloud) {
-            this._cloudLocalListeners.add(cb);
-        }
+        if (options?.cloud) this._cloudLocalListeners.add(cb);
     }
-
     /** Unregister a callback previously passed to onLocalUpdate. */
     offLocalUpdate(cb: LocalUpdateListener): void {
         this._localUpdateListeners.delete(cb);
         this._cloudLocalListeners.delete(cb);
     }
-
     // ── Edit bursts ──────────────────────────────────────────────
-
     /**
      * Run a gesture tick (one key repeat, one arrow-adjusted field step) as
      * part of burst `key`. Transactions that `fn` begins before it returns
@@ -9977,12 +8856,9 @@ export class PatchSyncEngine {
             return fn();
         } finally {
             const index = this._ambientBursts.lastIndexOf(burst);
-            if (index >= 0) {
-                this._ambientBursts.splice(index, 1);
-            }
+            if (index >= 0) this._ambientBursts.splice(index, 1);
         }
     }
-
     /**
      * A drag or key nudge stages its drawings without committing. Each stage
      * is a tick of a burst that the commit ends: the commit becomes the
@@ -9990,9 +8866,7 @@ export class PatchSyncEngine {
      */
     noteLivePreviewTick(drawingIds: string[]): void {
         const ids = [...new Set(drawingIds)].sort();
-        if (!ids.length) {
-            return;
-        }
+        if (!ids.length) return;
         const key = `live:${ids.join(',')}`;
         this._editBursts.tick(key, {
             shareHistory: false,
@@ -10001,27 +8875,20 @@ export class PatchSyncEngine {
         });
         this._liveBurstDrawings.set(key, new Set(ids));
     }
-
     private _finalizeLiveBursts(
         committedDrawingIds: string[],
         historyItemId: string
     ): void {
         const committed = new Set(committedDrawingIds);
         for (const [key, drawingIds] of [...this._liveBurstDrawings]) {
-            if (
-                ![...drawingIds].some((drawingId) => committed.has(drawingId))
-            ) {
+            if (![...drawingIds].some((drawingId) => committed.has(drawingId)))
                 continue;
-            }
             this._liveBurstDrawings.delete(key);
             const burst = this._editBursts.get(key);
-            if (burst) {
-                burst.historyItemId = historyItemId;
-            }
+            if (burst) burst.historyItemId = historyItemId;
             void this._editBursts.finalize(key);
         }
     }
-
     /** The burst a commit made now belongs to, if any. */
     private _currentBurst(): EditBurst | null {
         return (
@@ -10030,11 +8897,9 @@ export class PatchSyncEngine {
             null
         );
     }
-
     private _currentBurstKey(): string | null {
         return this._currentBurst()?.key ?? null;
     }
-
     /**
      * Packets of one commit share an id for the cloud rate limit: a commit
      * starts here, and packets emitted without one (font-deps writes)
@@ -10044,17 +8909,13 @@ export class PatchSyncEngine {
         this._cloudCommitSerial += 1;
         this._openCloudCommitWindow();
     }
-
     private _openCloudCommitWindow(): void {
-        if (this._cloudCommitOpen) {
-            return;
-        }
+        if (this._cloudCommitOpen) return;
         this._cloudCommitOpen = true;
         queueMicrotask(() => {
             this._cloudCommitOpen = false;
         });
     }
-
     private _currentCloudCommitId(): number {
         if (!this._cloudCommitOpen) {
             this._cloudCommitSerial += 1;
@@ -10062,7 +8923,6 @@ export class PatchSyncEngine {
         }
         return this._cloudCommitSerial;
     }
-
     /**
      * A packet another window of this font made, relayed by main to the
      * room. Burst packets and quick series are held and merged exactly like
@@ -10145,19 +9005,16 @@ export class PatchSyncEngine {
         }
         // A held packet was staged in the device outbox by `onHeld`.
     }
-
     /** Send everything held back to the room now (save, close, undo). */
     async flushPendingCloudSends(): Promise<void> {
         await this._editBursts.finalizeAll();
         this._cloudHold.flushAll();
         await this.waitForPendingCloudCommits();
     }
-
     /** True while a burst's cloud send is still held. */
     get hasHeldCloudSends(): boolean {
         return this._cloudHold.hasPending();
     }
-
     /**
      * Held packets already in the device outbox, per run: one row per run
      * of one document's packets of one kind (see `_heldRunKey`), rewritten
@@ -10174,7 +9031,6 @@ export class PatchSyncEngine {
             written: Promise<unknown>;
         }
     >();
-
     /**
      * One envelope for held packets of a document. An envelope no lossless
      * step fits (EnvelopeTooLargeError) is never dropped or cut down: the
@@ -10188,13 +9044,11 @@ export class PatchSyncEngine {
         try {
             return mergeBurstEnvelopes(envelopes, documentId, isBurst);
         } catch (error) {
-            if (error instanceof EnvelopeTooLargeError) {
+            if (error instanceof EnvelopeTooLargeError)
                 this.markDocumentBroken(documentId, error);
-            }
             throw error;
         }
     }
-
     /**
      * The last run of held packets of each document since the last flush.
      * A run is a stretch of one document's held packets of one kind (this
@@ -10209,7 +9063,6 @@ export class PatchSyncEngine {
     >();
     /** Device outbox writes of held packets, chained per document. */
     private _heldStageChains = new Map<string, Promise<unknown>>();
-
     /** The run key a held packet joins, advancing the document's cursor. */
     private _heldRunKey(
         cursor: Map<string, { kind: HeldCloudPacket['kind']; index: number }>,
@@ -10225,7 +9078,6 @@ export class PatchSyncEngine {
         cursor.set(packet.documentId, { kind: packet.kind, index });
         return `${packet.kind}\u0000${packet.documentId}\u0000${index}`;
     }
-
     private _stageHeldCloudPacket(packet: HeldCloudPacket): void {
         this._heldCloudDocumentCounts.set(
             packet.documentId,
@@ -10238,9 +9090,8 @@ export class PatchSyncEngine {
         if (
             !packet.envelope ||
             typeof plugin?.stageHeldCloudUpdate !== 'function'
-        ) {
+        )
             return;
-        }
         const previous = this._stagedHeld.get(groupKey);
         const update = previous
             ? Y.mergeUpdates([previous.update, packet.update])
@@ -10308,12 +9159,10 @@ export class PatchSyncEngine {
         });
         this._heldStageChains.set(packet.documentId, written);
         void written.then(() => {
-            if (this._heldStageChains.get(packet.documentId) === written) {
+            if (this._heldStageChains.get(packet.documentId) === written)
                 this._heldStageChains.delete(packet.documentId);
-            }
         });
     }
-
     /**
      * The staged row of a held group being flushed: `written` settles once
      * its outbox writes are done; `release` drops the row after the merged
@@ -10325,9 +9174,7 @@ export class PatchSyncEngine {
     ): { written: Promise<unknown>; release: () => void } {
         const staged = this._stagedHeld.get(groupKey);
         this._stagedHeld.delete(groupKey);
-        if (!staged) {
-            return { written: Promise.resolve(), release: () => {} };
-        }
+        if (!staged) return { written: Promise.resolve(), release: () => {} };
         const finalId = finalEnvelope
             ? collaborationMessageKey(finalEnvelope)
             : null;
@@ -10345,16 +9192,13 @@ export class PatchSyncEngine {
             }
         };
     }
-
     private _flushHeldCloudPackets(packets: HeldCloudPacket[]): void {
         for (const packet of packets) {
             const count =
                 (this._heldCloudDocumentCounts.get(packet.documentId) ?? 0) - 1;
-            if (count > 0) {
+            if (count > 0)
                 this._heldCloudDocumentCounts.set(packet.documentId, count);
-            } else {
-                this._heldCloudDocumentCounts.delete(packet.documentId);
-            }
+            else this._heldCloudDocumentCounts.delete(packet.documentId);
         }
         // Staging starts over with the next held packet.
         this._heldRunCursor.clear();
@@ -10368,11 +9212,8 @@ export class PatchSyncEngine {
         for (const packet of packets) {
             const groupKey = this._heldRunKey(cursor, packet);
             const group = groups.get(groupKey);
-            if (group) {
-                group.push(packet);
-            } else {
-                groups.set(groupKey, [packet]);
-            }
+            if (group) group.push(packet);
+            else groups.set(groupKey, [packet]);
         }
         // Glyph rows first: the core revision row depends on them. The sort
         // is stable, so each document's runs stay in arrival order.
@@ -10432,9 +9273,8 @@ export class PatchSyncEngine {
                     },
                     staged.written
                 );
-                if (envelope && isGlyphDocument) {
+                if (envelope && isGlyphDocument)
                     dependsOn.push(collaborationMessageKey(envelope));
-                }
                 continue;
             }
             const entries = group.flatMap((packet) => packet.entries);
@@ -10446,12 +9286,10 @@ export class PatchSyncEngine {
                 packetDependsOn,
                 staged
             );
-            if (envelope && isGlyphDocument) {
+            if (envelope && isGlyphDocument)
                 dependsOn.push(collaborationMessageKey(envelope));
-            }
         }
     }
-
     /**
      * Drop a held run's staged row once its relayed row is durable. A relay
      * that settles false (or no relay at all) keeps the staged row, so the
@@ -10483,7 +9321,6 @@ export class PatchSyncEngine {
             }
         );
     }
-
     /**
      * Deliver one of `documentId`'s cloud packets in order: now when nothing
      * of that document waits, otherwise behind what waits. `waitFor` holds
@@ -10510,13 +9347,11 @@ export class PatchSyncEngine {
                 );
             })
             .then(() => {
-                if (this._cloudDeliveryGates.get(documentId) === next) {
+                if (this._cloudDeliveryGates.get(documentId) === next)
                     this._cloudDeliveryGates.delete(documentId);
-                }
             });
         this._cloudDeliveryGates.set(documentId, next);
     }
-
     /** Hand the packet to the cloud listeners and queue its outbox row. */
     private _persistAndDeliverToCloud(
         update: YjsUpdate,
@@ -10534,9 +9369,8 @@ export class PatchSyncEngine {
         const deliverToCloud = (): void => {
             // Revision rows travel the same way: the core socket takes them
             // from this hook, as it does every other core packet.
-            for (const cb of cloudListeners) {
+            for (const cb of cloudListeners)
                 cb(update, envelope, entries, documentId, meta);
-            }
         };
         if (typeof plugin?.persistOutgoingCloudUpdate !== 'function') {
             deliverToCloud();
@@ -10563,7 +9397,6 @@ export class PatchSyncEngine {
         );
         this._deliverToCloudInOrder(documentId, deliverToCloud);
     }
-
     /**
      * Wait until pending cloud outbox persists and ordered cloud delivery gates
      * queued by this engine have settled.
@@ -10577,12 +9410,10 @@ export class PatchSyncEngine {
             if (
                 this._cloudEmitPersistChain === persistChain &&
                 this._cloudDeliveryGates.size === 0
-            ) {
+            )
                 return;
-            }
         }
     }
-
     /** Register a callback for committed local and remote changes. */
     onCommittedChange(cb: CommittedChangeListener): () => void {
         this._committedChangeListeners.add(cb);
@@ -10590,7 +9421,6 @@ export class PatchSyncEngine {
             this._committedChangeListeners.delete(cb);
         };
     }
-
     /**
      * Register a callback that runs synchronously before the engine
      * replaces model glyph or drawing data with the documents' state (a
@@ -10610,7 +9440,6 @@ export class PatchSyncEngine {
             this._beforeGlyphModelRebuildListeners.delete(listener);
         };
     }
-
     /**
      * Register a callback for model glyph or drawing data the engine
      * replaced with the documents' state. An editor re-resolves the
@@ -10622,7 +9451,6 @@ export class PatchSyncEngine {
             this._glyphModelRebuiltListeners.delete(listener);
         };
     }
-
     /**
      * Register a callback for an undo or redo that was refused before any
      * write, or failed and was rolled back. Linked windows learn of it
@@ -10634,7 +9462,6 @@ export class PatchSyncEngine {
             this._historyReplayProblemListeners.delete(listener);
         };
     }
-
     private _announceHistoryReplayProblem(problem: HistoryReplayProblem): void {
         const { kind, ...detail } = problem;
         window.dispatchEvent(
@@ -10656,7 +9483,6 @@ export class PatchSyncEngine {
             }
         }
     }
-
     /**
      * Run `replace`, which overwrites model glyph or drawing data with the
      * documents' state, inside a rebuild scope. The outermost reported
@@ -10711,7 +9537,6 @@ export class PatchSyncEngine {
         this._closeGlyphModelRebuildScope(scope);
         return result;
     }
-
     private _runBeforeGlyphModelRebuild(event: GlyphModelRebuildEvent): void {
         if (
             !this._beforeGlyphModelRebuildListeners.size ||
@@ -10721,28 +9546,21 @@ export class PatchSyncEngine {
             this._commitDepth > 0 ||
             this._suppressRecording ||
             this._isSyncing
-        ) {
+        )
             return;
-        }
         this._runningBeforeGlyphModelRebuild = true;
         try {
-            for (const listener of [
-                ...this._beforeGlyphModelRebuildListeners
-            ]) {
+            for (const listener of [...this._beforeGlyphModelRebuildListeners])
                 listener(event);
-            }
         } finally {
             this._runningBeforeGlyphModelRebuild = false;
         }
     }
-
     /** Drop or incrementally update cached component & metrics-key dependency graphs on the active Font model. */
     private _invalidateFontModelCaches(
         glyphNames?: readonly string[] | null
     ): void {
-        if (Array.isArray(glyphNames) && glyphNames.length === 0) {
-            return;
-        }
+        if (Array.isArray(glyphNames) && glyphNames.length === 0) return;
         const globalObj = globalThis as {
             fontManager?: {
                 currentFont?: {
@@ -10769,13 +9587,10 @@ export class PatchSyncEngine {
             glyphNames.length > 0 &&
             typeof fontModel?.invalidateReverseComponentIndexForGlyphs ===
                 'function'
-        ) {
+        )
             fontModel.invalidateReverseComponentIndexForGlyphs(glyphNames);
-        } else {
-            fontModel?.invalidateReverseComponentIndex?.();
-        }
+        else fontModel?.invalidateReverseComponentIndex?.();
     }
-
     /** Hand a finished scope's glyphs to its parent, or report them. */
     private _closeGlyphModelRebuildScope(scope: GlyphModelRebuildScope): void {
         if (scope.silent) {
@@ -10791,9 +9606,7 @@ export class PatchSyncEngine {
             }
             return;
         }
-        if (!scope.all && !scope.glyphs.size) {
-            return;
-        }
+        if (!scope.all && !scope.glyphs.size) return;
         const parent =
             this._glyphModelRebuildScopes[
                 this._glyphModelRebuildScopes.length - 1
@@ -10801,9 +9614,8 @@ export class PatchSyncEngine {
         if (parent) {
             if (!parent.silent) {
                 parent.all ||= scope.all;
-                for (const glyphName of scope.glyphs) {
+                for (const glyphName of scope.glyphs)
                     parent.glyphs.add(glyphName);
-                }
             }
             return;
         }
@@ -10812,7 +9624,6 @@ export class PatchSyncEngine {
             cause: scope.cause
         });
     }
-
     /**
      * Note model data replaced from the documents: `null` for every glyph.
      * Outside any scope it is reported at once as a read-back.
@@ -10831,18 +9642,13 @@ export class PatchSyncEngine {
             }
             return;
         }
-        if (scope.silent) {
-            return;
-        }
+        if (scope.silent) return;
         if (glyphNames === null) {
             scope.all = true;
             return;
         }
-        for (const glyphName of glyphNames) {
-            scope.glyphs.add(glyphName);
-        }
+        for (const glyphName of glyphNames) scope.glyphs.add(glyphName);
     }
-
     private _reportGlyphModelRebuilt(event: GlyphModelRebuildEvent): void {
         // Granular Y.Doc rebuilds (_patchGlyphFromYDoc, _patchDrawingFromYDoc,
         // _syncAllGlyphsFromYDoc) mutate `_fontJson` in place without going
@@ -10850,7 +9656,6 @@ export class PatchSyncEngine {
         // dependency graphs so subsequent local/cascade recompositions see
         // remote metrics-key, component, or glyph-set changes.
         this._invalidateFontModelCaches(event.glyphs);
-
         recordCollabTrace('model-glyph-rebuilt', event.glyphs ?? [], {
             glyphs: event.glyphs ?? 'all',
             cause: event.cause
@@ -10864,13 +9669,11 @@ export class PatchSyncEngine {
             }
         }
         if (errors.length) {
-            for (const error of errors.slice(1)) {
+            for (const error of errors.slice(1))
                 console.error('A model rebuild listener failed', error);
-            }
             throw errors[0];
         }
     }
-
     /** Glyph names a remote packet or catch-up for `documentId` may replace. */
     private _glyphNamesForRebuildHint(
         documentId: string | undefined,
@@ -10880,9 +9683,7 @@ export class PatchSyncEngine {
         const glyphId = documentId ? glyphIdFromDocumentId(documentId) : null;
         if (glyphId) {
             const name = this._glyphNameById.get(glyphId);
-            if (name) {
-                names.add(name);
-            }
+            if (name) names.add(name);
         }
         for (const entry of entries ?? []) {
             // A rename or a new glyph order re-reads every glyph
@@ -10890,25 +9691,18 @@ export class PatchSyncEngine {
             if (
                 normalizeGlyphRenames(entry.glyphRenames).length ||
                 getPathSegments(String(entry.path || ''))[0] === 'glyphOrder'
-            ) {
+            )
                 return null;
-            }
             const name = this._deriveGlyphNameFromPath(entry.path || '');
-            if (name) {
-                names.add(name);
-            }
-            for (const target of entry.workerReplayTargets ?? []) {
+            if (name) names.add(name);
+            for (const target of entry.workerReplayTargets ?? [])
                 names.add(target.glyphName);
-            }
         }
         // Font-core may rename or reorder any glyph; a glyph document named
         // nothing yet may become any name.
-        if (!names.size) {
-            return null;
-        }
+        if (!names.size) return null;
         return [...names];
     }
-
     /**
      * Register a callback for glyph and layout documents that become loaded
      * here (created from a complete state, a snapshot, a hydrate or a
@@ -10921,7 +9715,6 @@ export class PatchSyncEngine {
             this._documentLoadedListeners.delete(listener);
         };
     }
-
     /**
      * Record that `documentId` is now held here. Listeners and the
      * linked-window relay hear of it after the current operation, so held
@@ -10930,22 +9723,17 @@ export class PatchSyncEngine {
      */
     private _noteDocumentLoaded(documentId: string): void {
         this._documentsLoadedPendingNotice.add(documentId);
-        if (this._documentLoadedNoticeScheduled) {
-            return;
-        }
+        if (this._documentLoadedNoticeScheduled) return;
         this._documentLoadedNoticeScheduled = true;
         queueMicrotask(() => this._announceLoadedDocuments());
     }
-
     private _announceLoadedDocuments(): void {
         this._documentLoadedNoticeScheduled = false;
         const documentIds = [...this._documentsLoadedPendingNotice].filter(
             (documentId) => this._hasDocForId(documentId)
         );
         this._documentsLoadedPendingNotice.clear();
-        if (this._destroyed || !documentIds.length) {
-            return;
-        }
+        if (this._destroyed || !documentIds.length) return;
         const errors: unknown[] = [];
         for (const documentId of documentIds) {
             for (const listener of [...this._documentLoadedListeners]) {
@@ -10971,17 +9759,14 @@ export class PatchSyncEngine {
             throw errors[0];
         }
     }
-
     /** Unregister a callback previously passed to onCommittedChange. */
     offCommittedChange(cb: CommittedChangeListener): void {
         this._committedChangeListeners.delete(cb);
     }
-
     /** Register a callback to mark the font as dirty. */
     onDirty(cb: () => void): void {
         this._onDirty = cb;
     }
-
     /** Register a callback for after _syncJsonFromYDoc (undo/redo/remote). */
     onAfterSync(
         cb: (options?: {
@@ -10991,7 +9776,6 @@ export class PatchSyncEngine {
     ): void {
         this._onAfterSync = cb;
     }
-
     /**
      * Coalesce Font.fromData / compile-context resets across a burst of
      * glyph-shard catch-ups (sparse typing hydrate).
@@ -10999,7 +9783,6 @@ export class PatchSyncEngine {
     beginDeferredAfterSync(): void {
         this._afterSyncDeferDepth += 1;
     }
-
     endDeferredAfterSync(): void {
         this._afterSyncDeferDepth = Math.max(0, this._afterSyncDeferDepth - 1);
         if (this._afterSyncDeferDepth === 0 && this._afterSyncSkipped) {
@@ -11024,7 +9807,6 @@ export class PatchSyncEngine {
             }
         }
     }
-
     /**
      * Run the after-sync hook, which rebuilds the whole font model from the
      * patched font data, as a model rebuild of every glyph. A deferred one
@@ -11036,20 +9818,16 @@ export class PatchSyncEngine {
         cause: GlyphModelRebuildCause,
         syncedEntries?: ChangeLogEntry[]
     ): void {
-        if (!this._onAfterSync) {
-            return;
-        }
+        if (!this._onAfterSync) return;
         this._withGlyphModelRebuild(cause, null, () => {
             this._onAfterSync?.(syncedEntries ? { syncedEntries } : undefined);
             this._noteGlyphModelRebuilt(null);
         });
     }
-
     private _remoteAfterSyncBatch: {
         pending: boolean;
         entries: ChangeLogEntry[];
     } | null = null;
-
     /**
      * Apply several remote updates in one synchronous batch (a linked-window
      * BroadcastChannel flush) with one after-sync model rebuild at the end.
@@ -11075,25 +9853,18 @@ export class PatchSyncEngine {
         } finally {
             this._releaseCatalogDefer();
             this._remoteAfterSyncBatch = null;
-            if (batch.pending) {
+            if (batch.pending)
                 this._runAfterSyncRebuild('remote-update', batch.entries);
-            }
         }
     }
-
     /** End one catalog-defer window; the last one writes what was queued. */
     private _releaseCatalogDefer(): void {
         this._catalogDeferDepth = Math.max(0, this._catalogDeferDepth - 1);
-        if (this._catalogDeferDepth !== 0) {
-            return;
-        }
+        if (this._catalogDeferDepth !== 0) return;
         const owners = [...this._deferredCatalogOwners];
         this._deferredCatalogOwners.clear();
-        for (const owner of owners) {
-            owner.flushDeferredCatalogProjection?.();
-        }
+        for (const owner of owners) owner.flushDeferredCatalogProjection?.();
     }
-
     private _emitAfterSync(): void {
         if (this._afterSyncDeferDepth > 0) {
             this._afterSyncSkipped = true;
@@ -11101,18 +9872,13 @@ export class PatchSyncEngine {
         }
         this._onAfterSync?.();
     }
-
     setTransactionFinalizer(cb: TransactionFinalizer | null): void {
         this._transactionFinalizer = cb;
     }
-
     /** Attach a value the feature-generator finalizer can read for this transaction. */
     setTransactionIntent(key: string, value: unknown): void {
-        if (this._tx.kind === 'open') {
-            this._tx.intents[key] = value;
-        }
+        if (this._tx.kind === 'open') this._tx.intents[key] = value;
     }
-
     /** Clean up resources. */
     destroy(): void {
         this._cloudHold.flushAll();
@@ -11127,9 +9893,7 @@ export class PatchSyncEngine {
         }
         this._cloudLocalListeners.clear();
         this._liveBurstDrawings.clear();
-        for (const unsub of this._docUpdateUnsubById.values()) {
-            unsub();
-        }
+        for (const unsub of this._docUpdateUnsubById.values()) unsub();
         this._docUpdateUnsubById.clear();
         this._destroyGlyphDocs();
         this._destroyLayoutDocs();
@@ -11181,7 +9945,6 @@ export class PatchSyncEngine {
         this._outbox.clear();
         this._layoutCoreOutbox = null;
     }
-
     onChangeLogUpdate(cb: (entries: ChangeLogEntry[]) => void): () => void {
         this._changeLogListeners.add(cb);
         cb(this.getChangeLog());
@@ -11189,7 +9952,6 @@ export class PatchSyncEngine {
             this._changeLogListeners.delete(cb);
         };
     }
-
     private _stabilizeRecordedPath(
         path: (string | number)[]
     ): (string | number)[] {
@@ -11204,14 +9966,11 @@ export class PatchSyncEngine {
             }
             return path;
         }
-        if (path[0] === 'features' && this.roomLayout) {
+        if (path[0] === 'features' && this.roomLayout)
             return stabilizeIndexedMapPath(this._featuresRoot(), path);
-        }
         return stabilizeIndexedMapPath(this.fontMap, path);
     }
-
     // ── Change recording ─────────────────────────────────────────
-
     /**
      * Record a property change. Called by model setters.
      *
@@ -11227,12 +9986,9 @@ export class PatchSyncEngine {
         newVal: unknown
     ): void {
         if (this._suppressRecording || this._isSyncing) return;
-        if (this._tx.kind !== 'open') {
-            this._assertLocalWriteAllowed('edit');
-        }
+        if (this._tx.kind !== 'open') this._assertLocalWriteAllowed('edit');
         assertCloudAssetMutable();
         this._assertSparseWriteClosureResident([...path, prop], oldVal, newVal);
-
         const fullPath = this._stabilizeRecordedPath([...path, prop]);
         this._queueOrCommitOperations(
             [
@@ -11249,7 +10005,6 @@ export class PatchSyncEngine {
             true
         );
     }
-
     private _recordSinglePathOp(
         op: 'add' | 'remove',
         path: (string | number)[],
@@ -11257,12 +10012,9 @@ export class PatchSyncEngine {
         newValue: unknown
     ): void {
         if (this._suppressRecording || this._isSyncing) return;
-        if (this._tx.kind !== 'open') {
-            this._assertLocalWriteAllowed('edit');
-        }
+        if (this._tx.kind !== 'open') this._assertLocalWriteAllowed('edit');
         assertCloudAssetMutable();
         this._assertSparseWriteClosureResident(path, oldValue, newValue);
-
         const primaryOp: TransactionBufferedOperation =
             op === 'add'
                 ? (() => {
@@ -11294,7 +10046,6 @@ export class PatchSyncEngine {
                       newValue: undefined
                   };
         const operations: TransactionBufferedOperation[] = [primaryOp];
-
         if (this._isGlyphRootPath(path)) {
             const glyphName = String(path[1]);
             const glyphOrderOp =
@@ -11302,11 +10053,8 @@ export class PatchSyncEngine {
                 (op === 'remove'
                     ? this._createGlyphOrderRemoveOperation(glyphName)
                     : null);
-            if (glyphOrderOp) {
-                operations.push(glyphOrderOp);
-            }
+            if (glyphOrderOp) operations.push(glyphOrderOp);
         }
-
         this._queueOrCommitOperations(
             operations,
             undefined,
@@ -11315,7 +10063,6 @@ export class PatchSyncEngine {
             true
         );
     }
-
     /**
      * Record an add operation (new glyph, drawing, shape, etc.).
      * Glyph-root adds also sync `glyphOrder` from the model array when the
@@ -11325,14 +10072,12 @@ export class PatchSyncEngine {
     recordAdd(path: (string | number)[], value: unknown): void {
         this._recordSinglePathOp('add', path, undefined, value);
     }
-
     /**
      * Record a remove operation.
      */
     recordRemove(path: (string | number)[], oldValue: unknown): void {
         this._recordSinglePathOp('remove', path, oldValue, undefined);
     }
-
     /**
      * True when the Y.Doc glyph map still holds `glyphName`.
      * Used to preflight renames before model mutation.
@@ -11341,7 +10086,6 @@ export class PatchSyncEngine {
         const glyphMap = this._glyphMapForName(glyphName);
         return glyphMap instanceof Y.Map && glyphMap.size > 0;
     }
-
     /**
      * Rename glyph-map keys while preserving their order and storage encoding.
      * Removes every old key before inserting new keys so swaps stay collision-free.
@@ -11354,12 +10098,10 @@ export class PatchSyncEngine {
         }>,
         label: string
     ): void {
-        if (!renames.length || this._suppressRecording || this._isSyncing) {
+        if (!renames.length || this._suppressRecording || this._isSyncing)
             return;
-        }
         this._assertLocalWriteAllowed(label ? `edit “${label}”` : 'edit');
         assertCloudAssetMutable();
-
         const prepared = renames.map(({ oldName, newName }) => {
             this._assertSparseWriteClosureResident(['glyphs', oldName]);
             if (!this.hasGlyphInYDoc(oldName)) {
@@ -11369,35 +10111,28 @@ export class PatchSyncEngine {
             }
             return { oldName, newName };
         });
-
         const oldNamesBeingRenamed = new Set(
             prepared.map(({ oldName }) => oldName)
         );
         const oldGlyphIdsBeingRenamed = new Set<string>();
         for (const { oldName } of prepared) {
             const glyphId = this._glyphIdByName.get(oldName);
-            if (glyphId) {
-                oldGlyphIdsBeingRenamed.add(glyphId);
-            }
+            if (glyphId) oldGlyphIdsBeingRenamed.add(glyphId);
         }
         const occupiedCatalogNames = new Set<string>();
         for (const glyphId of this.listLiveCatalogGlyphIds()) {
-            if (oldGlyphIdsBeingRenamed.has(glyphId)) {
-                continue;
-            }
+            if (oldGlyphIdsBeingRenamed.has(glyphId)) continue;
             const catalogName = this._catalogGlyphName(glyphId);
-            if (catalogName && !oldNamesBeingRenamed.has(catalogName)) {
+            if (catalogName && !oldNamesBeingRenamed.has(catalogName))
                 occupiedCatalogNames.add(catalogName);
-            }
         }
         for (const [existingName, existingId] of this._glyphIdByName) {
             if (
                 existingName &&
                 !oldGlyphIdsBeingRenamed.has(existingId) &&
                 !oldNamesBeingRenamed.has(existingName)
-            ) {
+            )
                 occupiedCatalogNames.add(existingName);
-            }
         }
         for (const { oldName, newName } of prepared) {
             if (occupiedCatalogNames.has(newName)) {
@@ -11406,7 +10141,6 @@ export class PatchSyncEngine {
                 );
             }
         }
-
         const fontJson = this._docView() as {
             glyphs?: Array<{ name?: string }>;
         } | null;
@@ -11421,7 +10155,6 @@ export class PatchSyncEngine {
         );
         const nextOrder = oldOrder.map((name) => renameMap.get(name) || name);
         const operations: TransactionBufferedOperation[] = [];
-
         for (const { oldName, newName } of prepared) {
             operations.push({
                 op: 'set',
@@ -11431,7 +10164,6 @@ export class PatchSyncEngine {
                 glyphRenames: [{ oldName, newName }]
             });
         }
-
         operations.push({
             op: 'set',
             path: ['glyphOrder'],
@@ -11444,7 +10176,6 @@ export class PatchSyncEngine {
         });
         this._queueOrCommitOperations(operations, label);
     }
-
     applySyntheticChangeSet(
         label: string,
         operations: SyntheticChangeOperation[],
@@ -11454,12 +10185,9 @@ export class PatchSyncEngine {
             compileEditType?: string | null;
         }
     ): void {
-        if (!operations.length || !this._docView() || this._isSyncing) {
+        if (!operations.length || !this._docView() || this._isSyncing) return;
+        if (this._suppressRecording && !options?.ignoreRecordingSuppression)
             return;
-        }
-        if (this._suppressRecording && !options?.ignoreRecordingSuppression) {
-            return;
-        }
         const stamped = assertCompileStamp(
             options?.compileChangeSource ??
                 operations.find((operation) => operation.compileChangeSource)
@@ -11472,11 +10200,7 @@ export class PatchSyncEngine {
         );
         this._assertLocalWriteAllowed(label ? `edit “${label}”` : 'edit');
         assertCloudAssetMutable();
-
-        if (!operations.some((operation) => operation.path.length > 0)) {
-            return;
-        }
-
+        if (!operations.some((operation) => operation.path.length > 0)) return;
         const preparedOperations = operations.map((operation) => {
             const path =
                 operation.op === 'set'
@@ -11493,7 +10217,6 @@ export class PatchSyncEngine {
                 path.length === 4 &&
                 path[0] === 'glyphs' &&
                 path[2] === 'layers';
-
             return {
                 op: operation.op,
                 path,
@@ -11519,7 +10242,6 @@ export class PatchSyncEngine {
                           : ('default' as BatchApplyMode)
             };
         });
-
         this._queueOrCommitOperations(
             preparedOperations,
             label,
@@ -11528,7 +10250,6 @@ export class PatchSyncEngine {
             true
         );
     }
-
     /**
      * Commit an externally edited source snapshot through the regular Yjs
      * change path. The caller supplies the state vector captured before the
@@ -11545,17 +10266,14 @@ export class PatchSyncEngine {
                 expectedStateVector,
                 Y.encodeStateVector(this.yDoc)
             )
-        ) {
+        )
             return { status: 'stale', commit: null };
-        }
-
         return this._commitExternalReload(
             this._captureYDocFontJson(),
             fontSnapshot,
             this._docView()
         );
     }
-
     /**
      * Commit glyphs re-read from their own files in a folder source, like
      * applyExternalSourceReload for those glyphs alone: no whole-font capture
@@ -11565,9 +10283,8 @@ export class PatchSyncEngine {
     applyExternalGlyphReload(
         glyphSnapshots: Array<Record<string, unknown>>
     ): ExternalSourceReloadResult {
-        if (!this._canApplyExternalReload()) {
+        if (!this._canApplyExternalReload())
             return { status: 'stale', commit: null };
-        }
         const liveGlyphs = (this._docView()?.glyphs || []) as Array<
             Record<string, unknown>
         >;
@@ -11579,9 +10296,7 @@ export class PatchSyncEngine {
             const live = liveGlyphs.find(
                 (candidate) => candidate.name === name
             );
-            if (!previous || !live) {
-                return { status: 'stale', commit: null };
-            }
+            if (!previous || !live) return { status: 'stale', commit: null };
             previousGlyphs.push(previous);
             liveGlyphsByName.push(live);
         }
@@ -11591,7 +10306,6 @@ export class PatchSyncEngine {
             { glyphs: liveGlyphsByName }
         );
     }
-
     private _canApplyExternalReload(): boolean {
         return (
             !!this._docView() &&
@@ -11601,7 +10315,6 @@ export class PatchSyncEngine {
             this._tx.kind !== 'open'
         );
     }
-
     /** Diff a reloaded snapshot against the live one and commit the difference. */
     private _commitExternalReload(
         liveYDocSnapshot: unknown,
@@ -11640,10 +10353,8 @@ export class PatchSyncEngine {
             normalizedPreviousSnapshot,
             liveJsonSnapshot
         );
-        if (this._isDeepEqual(normalizedPreviousSnapshot, nextSnapshot)) {
+        if (this._isDeepEqual(normalizedPreviousSnapshot, nextSnapshot))
             return { status: 'noop', commit: null };
-        }
-
         const commit = this._queueOrCommitOperations(
             diffFontDataToPatchPairs(
                 normalizedPreviousSnapshot,
@@ -11660,7 +10371,6 @@ export class PatchSyncEngine {
                     path.length === 4 &&
                     path[0] === 'glyphs' &&
                     path[2] === 'layers';
-
                 return {
                     op:
                         forward.op === 'replace'
@@ -11682,7 +10392,6 @@ export class PatchSyncEngine {
             'Reload external source',
             true
         );
-
         if (commit) {
             this._withGlyphModelRebuild(
                 'external-reload',
@@ -11696,13 +10405,11 @@ export class PatchSyncEngine {
             );
             this._onAfterSync?.({ syncedEntries: commit.changeLogEntries });
         }
-
         return {
             status: commit ? 'committed' : 'noop',
             commit
         };
     }
-
     private _normalizeExternalSourceReloadSnapshot(value: unknown): unknown {
         const normalizeShapes = (
             candidate: unknown,
@@ -11713,10 +10420,7 @@ export class PatchSyncEngine {
                     normalizeShapes(item, isShapeEntry)
                 );
             }
-            if (!candidate || typeof candidate !== 'object') {
-                return candidate;
-            }
-
+            if (!candidate || typeof candidate !== 'object') return candidate;
             const record = candidate as Record<string, unknown>;
             const normalizedRecord = isShapeEntry
                 ? normalizeValueForYDocWrite(record)
@@ -11736,7 +10440,6 @@ export class PatchSyncEngine {
                             : node
                 );
             }
-
             return Object.fromEntries(
                 Object.entries(normalizedRecord).map(([key, item]) => [
                     key,
@@ -11744,12 +10447,9 @@ export class PatchSyncEngine {
                 ])
             );
         };
-
         return this._prepareStorageValue(normalizeShapes(value));
     }
-
     // ── Transactions ─────────────────────────────────────────────
-
     /**
      * Start a named batch transaction.
      * Nested calls increment a depth counter; only the outermost commits.
@@ -11799,7 +10499,6 @@ export class PatchSyncEngine {
             afterOutermostCommit: []
         };
     }
-
     /** Update presentation metadata for the current outermost transaction. */
     updateTransactionMetadata(
         promptGroupId: string,
@@ -11809,15 +10508,12 @@ export class PatchSyncEngine {
         if (
             this._tx.kind !== 'open' ||
             this._tx.promptGroupId !== promptGroupId
-        ) {
+        )
             return false;
-        }
-
         this._tx.label = label;
         this._tx.historySummary = historySummary;
         return true;
     }
-
     /**
      * End the current batch transaction.
      */
@@ -11832,9 +10528,8 @@ export class PatchSyncEngine {
         // and after-commit callbacks so partial mutations never commit.
         if (closing.aborted) {
             this._resetOutermostTransactionState();
-            if (closing.restoreModelOnAbort) {
+            if (closing.restoreModelOnAbort)
                 this._restoreFontJsonFromCommittedYDoc(closing);
-            }
             return null;
         }
         // Transition to 'committing' so `inTransaction` / `txDepth` report 0
@@ -11870,12 +10565,9 @@ export class PatchSyncEngine {
             throw error;
         }
         this._resetOutermostTransactionState();
-        for (const callback of closing.afterOutermostCommit) {
-            callback();
-        }
+        for (const callback of closing.afterOutermostCommit) callback();
         return commitResult;
     }
-
     /**
      * Abort the current batch transaction without committing buffered ops.
      * For nested transactions, marks the enclosing transaction aborted so an
@@ -11890,14 +10582,11 @@ export class PatchSyncEngine {
     }): void {
         if (this._tx.kind !== 'open') return;
         this._tx.aborted = true;
-        if (options?.restoreModel) {
-            this._tx.restoreModelOnAbort = true;
-        }
+        if (options?.restoreModel) this._tx.restoreModelOnAbort = true;
         if (options?.glyphNames) {
             for (const glyphName of options.glyphNames) {
-                if (typeof glyphName === 'string' && glyphName.length > 0) {
+                if (typeof glyphName === 'string' && glyphName.length > 0)
                     this._tx.restoreModelGlyphNames.add(glyphName);
-                }
             }
         }
         if (this._tx.depth > 1) {
@@ -11906,17 +10595,13 @@ export class PatchSyncEngine {
         }
         const closing = this._tx;
         this._resetOutermostTransactionState();
-        if (closing.restoreModelOnAbort) {
+        if (closing.restoreModelOnAbort)
             this._restoreFontJsonFromCommittedYDoc(closing);
-        }
     }
-
     private _restoreFontJsonFromCommittedYDoc(
         closing: PatchSyncTransactionPayload
     ): void {
-        if (!this._docView() || this.yDoc.getMap('font').size === 0) {
-            return;
-        }
+        if (!this._docView() || this.yDoc.getMap('font').size === 0) return;
         this._isSyncing = true;
         try {
             const glyphNamesToWake = new Set<string>(
@@ -11927,14 +10612,12 @@ export class PatchSyncEngine {
                     operation.path[0] === 'glyphs' &&
                     typeof operation.path[1] === 'string' &&
                     operation.path[1].length > 0
-                ) {
+                )
                     glyphNamesToWake.add(operation.path[1]);
-                }
             }
             this._withGlyphEvictionSuspended(() => {
-                for (const glyphName of glyphNamesToWake) {
+                for (const glyphName of glyphNamesToWake)
                     this._glyphMapForName(glyphName);
-                }
                 this._withGlyphModelRebuild(
                     'read-back',
                     null,
@@ -11951,11 +10634,9 @@ export class PatchSyncEngine {
             this._isSyncing = false;
         }
     }
-
     private _resetOutermostTransactionState(): void {
         this._tx = { kind: 'idle' };
     }
-
     /**
      * Run `callback` once the outermost transaction has committed, or now
      * when no transaction is open.
@@ -11967,33 +10648,27 @@ export class PatchSyncEngine {
         }
         callback();
     }
-
     /** Whether a transaction is currently open. */
     get inTransaction(): boolean {
         return this._tx.kind === 'open';
     }
-
     /** Catalog projection should queue until the current commit finishes emitting. */
     get deferCatalogProjection(): boolean {
         return this._catalogDeferDepth > 0;
     }
-
     /** Remember which plugin queued catalog work for this commit. */
     noteDeferredCatalogOwner(owner: {
         flushDeferredCatalogProjection?: () => void;
     }): void {
         this._deferredCatalogOwners.add(owner);
     }
-
     private _pushApplyKind(kind: ApplyKind): void {
         this._applyKindStack.push(this._applyKind);
         this._applyKind = kind;
     }
-
     private _popApplyKind(): void {
         this._applyKind = this._applyKindStack.pop() ?? ApplyKind.Local;
     }
-
     private _runWithApplyKind<T>(kind: ApplyKind, fn: () => T): T {
         this._pushApplyKind(kind);
         try {
@@ -12002,7 +10677,6 @@ export class PatchSyncEngine {
             this._popApplyKind();
         }
     }
-
     /** Remote or catch-up apply — suppress outbound local broadcast semantics. */
     private get _isApplyingRemote(): boolean {
         return (
@@ -12010,7 +10684,6 @@ export class PatchSyncEngine {
             this._applyKind === ApplyKind.CatchUp
         );
     }
-
     /** Local and ManualEmit still record (or already recorded). */
     private get _suppressRecording(): boolean {
         return (
@@ -12018,7 +10691,6 @@ export class PatchSyncEngine {
             this._applyKind !== ApplyKind.ManualEmit
         );
     }
-
     /**
      * Local and Silent still allow automatic yDoc update emission.
      * Remote / CatchUp / UndoRedo / ManualEmit suppress it.
@@ -12029,20 +10701,15 @@ export class PatchSyncEngine {
             this._applyKind !== ApplyKind.Silent
         );
     }
-
     setRecordingSuppressed(suppressed: boolean): void {
         if (suppressed) {
-            if (this._applyKind === ApplyKind.Local) {
+            if (this._applyKind === ApplyKind.Local)
                 this._pushApplyKind(ApplyKind.Silent);
-            }
             return;
         }
-        while (this._applyKindStack.length > 0) {
-            this._popApplyKind();
-        }
+        while (this._applyKindStack.length > 0) this._popApplyKind();
         this._applyKind = ApplyKind.Local;
     }
-
     /**
      * Suppress model recording until the returned release function is called.
      * Each release is idempotent so overlapping lifecycle cleanup is safe.
@@ -12051,22 +10718,17 @@ export class PatchSyncEngine {
         this._pushApplyKind(ApplyKind.Silent);
         let released = false;
         return () => {
-            if (released) {
-                return;
-            }
+            if (released) return;
             released = true;
             this._popApplyKind();
         };
     }
-
     runWithoutRecording<T>(fn: () => T): T {
         return withSuppressedModelRecording(() =>
             this._runWithApplyKind(ApplyKind.Silent, fn)
         );
     }
-
     // ── Bulk sync (after drag / external mutation) ───────────────
-
     /**
      * Sync a glyph's current JSON data into the Y.Doc.
      *
@@ -12103,7 +10765,6 @@ export class PatchSyncEngine {
                 : undefined
         );
     }
-
     /**
      * Sync multiple changed drawings into Y.Doc in one transaction.
      * Each target stays on the drawing fast path so linked windows only
@@ -12141,7 +10802,6 @@ export class PatchSyncEngine {
             }
             return null;
         }
-
         const drawingsMap = glyphMap.get('layers') as
             Y.Map<unknown> | undefined;
         if (!drawingsMap) {
@@ -12152,7 +10812,6 @@ export class PatchSyncEngine {
             }
             return null;
         }
-
         const yDrawingMap = drawingsMap.get(drawingId);
         const yDrawingJson =
             yDrawingMap instanceof Y.Map ? fromYDrawing(yDrawingMap) : null;
@@ -12178,11 +10837,8 @@ export class PatchSyncEngine {
                 'format_specific'
             ] as OptionalDrawingField[]) {
                 if (authoritativeFields.has(key)) {
-                    if (
-                        !Object.prototype.hasOwnProperty.call(drawingJson, key)
-                    ) {
+                    if (!Object.prototype.hasOwnProperty.call(drawingJson, key))
                         delete storageDrawingJson[key];
-                    }
                     continue;
                 }
                 if (
@@ -12191,9 +10847,7 @@ export class PatchSyncEngine {
                     storageDrawingJson[key] = cloneHistoryValue(
                         existingDrawing[key]
                     );
-                } else {
-                    delete storageDrawingJson[key];
-                }
+                } else delete storageDrawingJson[key];
             }
         }
         return this._buildDrawingSyncOperations(
@@ -12216,7 +10870,6 @@ export class PatchSyncEngine {
             yDrawingJson
         );
     }
-
     private _commitDrawingSyncTargets(
         resolvedTargets: DrawingSnapshotSyncTarget[],
         label: string,
@@ -12233,10 +10886,7 @@ export class PatchSyncEngine {
             logPrefix: string;
         }
     ): void {
-        if (!resolvedTargets.length) {
-            return;
-        }
-
+        if (!resolvedTargets.length) return;
         if (this._sparseSession) {
             const checkedGlyphs = new Set<string>();
             for (const { glyphName } of resolvedTargets) {
@@ -12249,7 +10899,6 @@ export class PatchSyncEngine {
                 }
             }
         }
-
         const operations: TransactionBufferedOperation[] = [];
         for (const {
             glyphName,
@@ -12276,11 +10925,8 @@ export class PatchSyncEngine {
                     throwOnMissingShard: true
                 }
             );
-            if (collected?.length) {
-                operations.push(...collected);
-            }
+            if (collected?.length) operations.push(...collected);
         }
-
         const notifyNoop = () => {
             this._notifyLocalDrawingSnapshotNoop(
                 resolvedTargets,
@@ -12294,7 +10940,6 @@ export class PatchSyncEngine {
                 options.compileEditType
             );
         };
-
         if (!operations.length) {
             if (options.notifyOnNoop) {
                 // Nothing to write: no packet goes to any room.
@@ -12302,10 +10947,8 @@ export class PatchSyncEngine {
             }
             return;
         }
-
         const wasInTransaction = this._tx.kind === 'open';
         const commitResult = this._queueOrCommitOperations(operations, label);
-
         if (options.notifyOnNoop) {
             // When the commit was reduced away or refused, read the written
             // drawings back from Yjs so the model matches the documents. Successful
@@ -12337,14 +10980,12 @@ export class PatchSyncEngine {
                 return;
             }
         }
-
         console.log(
             `${options.logPrefix} for ${resolvedTargets
                 .map((target) => `${target.glyphName}/${target.layerId}`)
                 .join(', ')} (${label}) [batched fast path]`
         );
     }
-
     syncDrawingsFromJson(
         drawingTargets: WorkerReplayTarget[],
         label: string,
@@ -12356,49 +10997,35 @@ export class PatchSyncEngine {
         compileChangeSource?: string | null,
         compileEditType?: string | null
     ): void {
-        if (!this._docView() || this._suppressRecording || this._isSyncing) {
+        if (!this._docView() || this._suppressRecording || this._isSyncing)
             return;
-        }
-
         assertCompileStamp(compileChangeSource, compileEditType);
         this._assertLocalWriteAllowed(label ? `edit “${label}”` : 'edit');
         assertCloudAssetMutable();
-
         const uniqueTargets = normalizeWorkerReplayTargets(drawingTargets);
-        if (!uniqueTargets.length) {
-            return;
-        }
-
+        if (!uniqueTargets.length) return;
         const glyphs = (this._docView() as Unsafe).glyphs;
-        if (!Array.isArray(glyphs)) {
-            return;
-        }
-
+        if (!Array.isArray(glyphs)) return;
         const resolvedTargets: DrawingSnapshotSyncTarget[] = [];
         for (const { glyphName, layerId: drawingId } of uniqueTargets) {
             const glyphJson = this._findFontJsonGlyphByName(
                 glyphs,
                 glyphName
             ) as Record<string, unknown> | undefined;
-            if (!glyphJson) {
-                continue;
-            }
+            if (!glyphJson) continue;
             const glyphDrawings = (glyphJson.layers ?? []) as Array<
                 Record<string, unknown>
             >;
             const drawingJson = glyphDrawings.find(
                 (drawing: Record<string, unknown>) => drawing.id === drawingId
             );
-            if (!drawingJson) {
-                continue;
-            }
+            if (!drawingJson) continue;
             resolvedTargets.push({
                 glyphName,
                 layerId: drawingId,
                 drawingJson
             });
         }
-
         this._commitDrawingSyncTargets(resolvedTargets, label, {
             oldValue,
             newValue,
@@ -12412,7 +11039,6 @@ export class PatchSyncEngine {
             logPrefix: 'Drawing sync committed'
         });
     }
-
     /**
      * Sync explicit changed-drawing snapshots into Y.Doc in one transaction.
      * Use this when the caller already has committed next-drawing JSON and the
@@ -12429,29 +11055,22 @@ export class PatchSyncEngine {
         compileChangeSource?: string | null,
         compileEditType?: string | null
     ): void {
-        if (this._suppressRecording || this._isSyncing) {
-            return;
-        }
+        if (this._suppressRecording || this._isSyncing) return;
         assertCompileStamp(compileChangeSource, compileEditType);
         this._assertLocalWriteAllowed(label ? `edit “${label}”` : 'edit');
         assertCloudAssetMutable();
-
         const uniqueTargets: DrawingSnapshotSyncTarget[] = [];
         const seenTargets = new Set<string>();
         for (const target of drawingTargets) {
-            if (!target.glyphName || !target.layerId || !target.drawingJson) {
+            if (!target.glyphName || !target.layerId || !target.drawingJson)
                 continue;
-            }
             const key =
                 getDrawingTouchKey(target.glyphName, target.layerId) ??
                 `${target.glyphName}@@${target.layerId}`;
-            if (seenTargets.has(key)) {
-                continue;
-            }
+            if (seenTargets.has(key)) continue;
             seenTargets.add(key);
             uniqueTargets.push(target);
         }
-
         this._commitDrawingSyncTargets(uniqueTargets, label, {
             oldValue,
             newValue,
@@ -12465,7 +11084,6 @@ export class PatchSyncEngine {
             logPrefix: 'Drawing snapshot sync committed'
         });
     }
-
     /**
      * A drawing-snapshot sync that wrote nothing still refreshes compile
      * and caches for its replay targets, in this window only: committed-
@@ -12486,10 +11104,7 @@ export class PatchSyncEngine {
     ): void {
         const normalizedReplayTargets =
             normalizeWorkerReplayTargets(workerReplayTargets);
-        if (!normalizedReplayTargets.length) {
-            return;
-        }
-
+        if (!normalizedReplayTargets.length) return;
         const timestamp = Date.now();
         const historyItemId = this._createHistoryItemId();
         const changeLogEntries = uniqueTargets.map((target) =>
@@ -12537,7 +11152,6 @@ export class PatchSyncEngine {
             }
         }
     }
-
     /**
      * True when glyphs live in documents of their own (every current font),
      * so a glyph path never belongs in font-core.
@@ -12545,16 +11159,12 @@ export class PatchSyncEngine {
     private _fontHasGlyphDocuments(): boolean {
         return this._heldGlyphDocCount() > 0 || this._glyphIdByName.size > 0;
     }
-
     /** True for a path inside a glyph's drawings (`glyphs.<name>:layers…`). */
     private _isGlyphDrawingPath(path: string | null | undefined): boolean {
-        if (!path) {
-            return false;
-        }
+        if (!path) return false;
         const segments = this._getPathSegments(String(path));
         return segments[0] === 'glyphs' && segments[2] === 'layers';
     }
-
     private _buildDrawingSyncOperations(
         glyphName: string,
         drawingId: string,
@@ -12588,7 +11198,6 @@ export class PatchSyncEngine {
             applyNewValue,
             applyMode: 'drawing-snapshot' as BatchApplyMode
         });
-
         const yDrawingJson =
             predecodedYDrawingJson !== undefined
                 ? predecodedYDrawingJson
@@ -12605,14 +11214,12 @@ export class PatchSyncEngine {
                 )
             ];
         }
-
         const previousDrawing = yDrawingJson as Record<string, unknown>;
         if (
             !Object.prototype.hasOwnProperty.call(storageDrawingJson, 'name') &&
             Object.prototype.hasOwnProperty.call(previousDrawing, 'name')
-        ) {
+        )
             storageDrawingJson.name = cloneHistoryValue(previousDrawing.name);
-        }
         if (
             this._shouldUseGranularSingleDrawingSync(
                 glyphName,
@@ -12630,17 +11237,13 @@ export class PatchSyncEngine {
                 metadata
             );
         }
-
         const sparseDrawingDelta = this._buildSparseDrawingDelta(
             previousDrawing,
             storageDrawingJson,
             drawingId,
             metadata.preserveOmittedFields
         );
-        if (!sparseDrawingDelta) {
-            return [];
-        }
-
+        if (!sparseDrawingDelta) return [];
         return [
             buildDrawingSnapshotOp(
                 oldValue ?? glyphName,
@@ -12650,7 +11253,6 @@ export class PatchSyncEngine {
             )
         ];
     }
-
     private _buildGranularDrawingSyncOperations(
         glyphName: string,
         drawingId: string,
@@ -12671,17 +11273,13 @@ export class PatchSyncEngine {
             metadata
         );
     }
-
     private _buildGranularValueSyncOperations(
         path: (string | number)[],
         previousValue: unknown,
         nextValue: unknown,
         metadata: DrawingSyncMetadata
     ): TransactionBufferedOperation[] {
-        if (this._isDeepEqual(previousValue, nextValue)) {
-            return [];
-        }
-
+        if (this._isDeepEqual(previousValue, nextValue)) return [];
         const lastSegment = path[path.length - 1];
         if (
             typeof lastSegment === 'string' &&
@@ -12697,7 +11295,6 @@ export class PatchSyncEngine {
                 metadata
             );
         }
-
         if (isPlainRecord(previousValue) && isPlainRecord(nextValue)) {
             const keys = new Set([
                 ...Object.keys(previousValue),
@@ -12705,15 +11302,12 @@ export class PatchSyncEngine {
             ]);
             const operations: TransactionBufferedOperation[] = [];
             for (const key of keys) {
-                if (key === 'id') {
-                    continue;
-                }
+                if (key === 'id') continue;
                 if (
                     metadata.preserveOmittedFields &&
                     !Object.prototype.hasOwnProperty.call(nextValue, key)
-                ) {
+                )
                     continue;
-                }
                 operations.push(
                     ...this._buildGranularValueSyncOperations(
                         [...path, key],
@@ -12725,7 +11319,6 @@ export class PatchSyncEngine {
             }
             return operations;
         }
-
         // Paths have no persisted IDs, so numeric child paths cannot safely
         // replay a contour insertion, deletion, or structural replacement.
         // Keep coordinate-only node edits granular. Unkeyed arrays also have
@@ -12753,7 +11346,6 @@ export class PatchSyncEngine {
             }
             return operations;
         }
-
         if (previousValue === undefined) {
             return [
                 this._createGranularDrawingOperation(
@@ -12786,20 +11378,13 @@ export class PatchSyncEngine {
             )
         ];
     }
-
     private _haveShapeStructuresChanged(
         previousShapes: unknown[],
         nextShapes: unknown[]
     ): boolean {
-        if (previousShapes.length !== nextShapes.length) {
-            return true;
-        }
-
+        if (previousShapes.length !== nextShapes.length) return true;
         const shapeSignature = (shape: unknown): string => {
-            if (!isPlainRecord(shape)) {
-                return typeof shape;
-            }
-
+            if (!isPlainRecord(shape)) return typeof shape;
             const record = shape;
             if (Array.isArray(record.nodes)) {
                 const booleanFlag = pathHasSubtractionFlag(
@@ -12811,18 +11396,14 @@ export class PatchSyncEngine {
                     : '';
                 return `path:${record.nodes.length}:${String(record.closed)}${booleanFlag}`;
             }
-            if (typeof record.reference === 'string') {
-                return 'component';
-            }
+            if (typeof record.reference === 'string') return 'component';
             return 'shape';
         };
-
         return previousShapes.some(
             (shape, index) =>
                 shapeSignature(shape) !== shapeSignature(nextShapes[index])
         );
     }
-
     private _buildGranularIndexedArraySyncOperations(
         path: (string | number)[],
         arrayKey: string,
@@ -12841,10 +11422,7 @@ export class PatchSyncEngine {
         ];
         const previousById = this._mapArrayItemsById(previousArray);
         const nextById = this._mapArrayItemsById(nextArray);
-        if (!previousById || !nextById) {
-            return replaceWholeArray();
-        }
-
+        if (!previousById || !nextById) return replaceWholeArray();
         const operations: TransactionBufferedOperation[] = [];
         const previousIds = previousArray.map((item) =>
             String((item as Record<string, unknown>).id)
@@ -12852,14 +11430,11 @@ export class PatchSyncEngine {
         const nextIds = nextArray.map((item) =>
             String((item as Record<string, unknown>).id)
         );
-
         // Indexed positions are not stable when membership or order changes.
         // Replace the collection as one ordered Yjs value so undo and redo
         // restore the same IDs and order rather than replaying shifted indices.
-        if (!this._isDeepEqual(previousIds, nextIds)) {
+        if (!this._isDeepEqual(previousIds, nextIds))
             return replaceWholeArray();
-        }
-
         nextIds.forEach((id) => {
             const nextItem = nextById.get(id);
             operations.push(
@@ -12871,10 +11446,8 @@ export class PatchSyncEngine {
                 )
             );
         });
-
         return operations;
     }
-
     private _createGranularDrawingOperation(
         op: ChangeOp,
         path: (string | number)[],
@@ -12904,24 +11477,18 @@ export class PatchSyncEngine {
             originatingLayerId: originatingDrawingId
         };
     }
-
     private _mapArrayItemsById(
         items: unknown[]
     ): Map<string, Record<string, unknown>> | null {
         const map = new Map<string, Record<string, unknown>>();
         for (const item of items) {
-            if (!isPlainRecord(item)) {
-                return null;
-            }
+            if (!isPlainRecord(item)) return null;
             const id = item.id;
-            if (typeof id !== 'string' || !id) {
-                return null;
-            }
+            if (typeof id !== 'string' || !id) return null;
             map.set(id, item);
         }
         return map;
     }
-
     private _adoptIndexedDrawingIds(
         previousDrawing: Record<string, unknown>,
         nextDrawing: Record<string, unknown>,
@@ -12943,14 +11510,12 @@ export class PatchSyncEngine {
             replaceExistingIds
         );
     }
-
     private _alignReloadShapeIdentities(
         previousShapes: unknown,
         nextShapes: unknown
     ): void {
-        if (!Array.isArray(previousShapes) || !Array.isArray(nextShapes)) {
+        if (!Array.isArray(previousShapes) || !Array.isArray(nextShapes))
             return;
-        }
         if (previousShapes.length !== nextShapes.length) {
             this._adoptIndexedArrayIds(previousShapes, nextShapes, true);
             return;
@@ -12958,18 +11523,14 @@ export class PatchSyncEngine {
         for (let index = 0; index < nextShapes.length; index += 1) {
             const previousShape = previousShapes[index];
             const nextShape = nextShapes[index];
-            if (!isPlainRecord(previousShape) || !isPlainRecord(nextShape)) {
+            if (!isPlainRecord(previousShape) || !isPlainRecord(nextShape))
                 continue;
-            }
             const previousId = previousShape.id;
-            if (typeof previousId === 'string' && previousId) {
+            if (typeof previousId === 'string' && previousId)
                 nextShape.id = previousId;
-            } else {
-                delete nextShape.id;
-            }
+            else delete nextShape.id;
         }
     }
-
     private _stampLiveShapeIdsOnReloadSnapshots(
         liveSnapshot: unknown,
         previousSnapshot: unknown,
@@ -12994,9 +11555,7 @@ export class PatchSyncEngine {
             const name = String(nextGlyph.name || '');
             const liveGlyph = liveByName.get(name);
             const previousGlyph = previousByName.get(name);
-            if (!liveGlyph && !previousGlyph) {
-                continue;
-            }
+            if (!liveGlyph && !previousGlyph) continue;
             const liveDrawings = new Map(
                 this._coerceGlyphDrawingSnapshots(liveGlyph?.layers).map(
                     (drawing) => [String(drawing.id || ''), drawing]
@@ -13025,7 +11584,6 @@ export class PatchSyncEngine {
             }
         }
     }
-
     private _adoptIndexedFontDrawingIds(
         previousSnapshot: unknown,
         nextSnapshot: unknown
@@ -13044,7 +11602,6 @@ export class PatchSyncEngine {
                 station
             ])
         );
-
         for (const nextStation of nextStations) {
             const previousStation = previousStationsById.get(
                 String(nextStation.id || '')
@@ -13057,9 +11614,8 @@ export class PatchSyncEngine {
                     ) &&
                     isPlainRecord(nextStation.kerning_rtl) &&
                     Object.keys(nextStation.kerning_rtl).length === 0
-                ) {
+                )
                     delete nextStation.kerning_rtl;
-                }
                 this._adoptIndexedArrayIds(
                     previousStation.guides,
                     nextStation.guides,
@@ -13067,7 +11623,6 @@ export class PatchSyncEngine {
                 );
             }
         }
-
         const previousGlyphs = this._coerceFontGlyphSnapshots(
             (previousSnapshot as Record<string, unknown>)?.glyphs
         );
@@ -13077,15 +11632,11 @@ export class PatchSyncEngine {
         const previousGlyphsByName = new Map(
             previousGlyphs.map((glyph) => [String(glyph.name || ''), glyph])
         );
-
         for (const nextGlyph of nextGlyphs) {
             const previousGlyph = previousGlyphsByName.get(
                 String(nextGlyph.name || '')
             );
-            if (!previousGlyph) {
-                continue;
-            }
-
+            if (!previousGlyph) continue;
             const previousDrawingsById = new Map(
                 this._coerceGlyphDrawingSnapshots(previousGlyph.layers).map(
                     (drawing) => [String(drawing.id || ''), drawing]
@@ -13111,7 +11662,6 @@ export class PatchSyncEngine {
             }
         }
     }
-
     private _adoptGlyphIds(
         previousSnapshot: unknown,
         nextSnapshot: unknown
@@ -13130,7 +11680,6 @@ export class PatchSyncEngine {
                 .map((glyph) => (typeof glyph.id === 'string' ? glyph.id : ''))
                 .filter((id) => id.length > 0)
         );
-
         for (const nextGlyph of nextGlyphs) {
             const previousGlyph = previousByName.get(
                 String(nextGlyph.name || '')
@@ -13150,7 +11699,6 @@ export class PatchSyncEngine {
             usedIds.add(incomingId);
         }
     }
-
     private _preserveLiveCoreKeysAbsentFromSource(
         incomingSnapshot: unknown,
         previousSnapshot: unknown,
@@ -13163,24 +11711,15 @@ export class PatchSyncEngine {
             ? previousSnapshot
             : null;
         const next = isPlainRecord(nextSnapshot) ? nextSnapshot : null;
-        if (!previous || !next) {
-            return;
-        }
+        if (!previous || !next) return;
         for (const key of [CORE_GLYPH_CATALOG_KEY, CORE_CODEPOINT_INDEX_KEY]) {
-            if (
-                incoming &&
-                Object.prototype.hasOwnProperty.call(incoming, key)
-            ) {
+            if (incoming && Object.prototype.hasOwnProperty.call(incoming, key))
                 continue;
-            }
-            if (Object.prototype.hasOwnProperty.call(previous, key)) {
+            if (Object.prototype.hasOwnProperty.call(previous, key))
                 next[key] = previous[key];
-            } else {
-                delete next[key];
-            }
+            else delete next[key];
         }
     }
-
     private _omitLiveOnlyModelKeys(
         nextSnapshot: unknown,
         previousSnapshot: unknown,
@@ -13191,9 +11730,7 @@ export class PatchSyncEngine {
             previousRecord: Record<string, unknown> | null,
             liveRecord: Record<string, unknown> | null
         ): void => {
-            if (!liveRecord) {
-                return;
-            }
+            if (!liveRecord) return;
             for (const key of Object.keys(nextRecord)) {
                 const previousHasKey =
                     !!previousRecord &&
@@ -13218,14 +11755,10 @@ export class PatchSyncEngine {
                 }
             }
         };
-
         const nextFont = nextSnapshot as Record<string, unknown> | null;
         const previousFont = previousSnapshot as Record<string, unknown> | null;
         const liveFont = liveSnapshot as Record<string, unknown> | null;
-        if (!nextFont || !previousFont || !liveFont) {
-            return;
-        }
-
+        if (!nextFont || !previousFont || !liveFont) return;
         const nextGlyphs = this._coerceFontGlyphSnapshots(nextFont.glyphs);
         const previousGlyphs = this._coerceFontGlyphSnapshots(
             previousFont.glyphs
@@ -13237,7 +11770,6 @@ export class PatchSyncEngine {
         const liveByName = new Map(
             liveGlyphs.map((glyph) => [String(glyph.name || ''), glyph])
         );
-
         for (const nextGlyph of nextGlyphs) {
             const name = String(nextGlyph.name || '');
             omitFromRecord(
@@ -13276,29 +11808,23 @@ export class PatchSyncEngine {
             }
         }
     }
-
     private _adoptIndexedArrayIds(
         previousValue: unknown,
         nextValue: unknown,
         replaceExistingIds = false
     ): void {
-        if (!Array.isArray(previousValue) || !Array.isArray(nextValue)) {
-            return;
-        }
+        if (!Array.isArray(previousValue) || !Array.isArray(nextValue)) return;
         nextValue.forEach((nextItem, index) => {
             const previousItem = previousValue[index];
-            if (!isPlainRecord(nextItem) || !isPlainRecord(previousItem)) {
+            if (!isPlainRecord(nextItem) || !isPlainRecord(previousItem))
                 return;
-            }
             if (
                 (replaceExistingIds || !nextItem.id) &&
                 typeof previousItem.id === 'string'
-            ) {
+            )
                 nextItem.id = previousItem.id;
-            }
         });
     }
-
     private _isCompleteDrawingSnapshot(
         nextDrawing: Record<string, unknown>
     ): boolean {
@@ -13308,36 +11834,26 @@ export class PatchSyncEngine {
             Object.prototype.hasOwnProperty.call(nextDrawing, 'shapes')
         );
     }
-
     private _shouldUseGranularSingleDrawingSync(
         glyphName: string,
         drawingId: string,
         previousDrawing: Record<string, unknown>,
         nextDrawing: Record<string, unknown>
     ): boolean {
-        if (this._hasBufferedDrawingRootOperation(glyphName, drawingId)) {
+        if (this._hasBufferedDrawingRootOperation(glyphName, drawingId))
             return false;
-        }
-
         // Partial drawing fragments must stay on the sparse drawing-delta path so
         // omitted fields remain untouched. Granular sync is only safe for
         // complete drawing snapshots that carry the drawing's core fields.
-        if (!this._isCompleteDrawingSnapshot(nextDrawing)) {
-            return false;
-        }
-
+        if (!this._isCompleteDrawingSnapshot(nextDrawing)) return false;
         return true;
     }
-
     private _hasBufferedDrawingRootOperation(
         glyphName: string,
         drawingId: string
     ): boolean {
         return this._txBufferedOperations.some((operation) => {
-            if (operation.path.length !== 4) {
-                return false;
-            }
-
+            if (operation.path.length !== 4) return false;
             return (
                 operation.path[0] === 'glyphs' &&
                 operation.path[1] === glyphName &&
@@ -13346,7 +11862,6 @@ export class PatchSyncEngine {
             );
         });
     }
-
     private _buildSparseDrawingDelta(
         previousDrawing: Record<string, unknown> | null,
         nextDrawing: Record<string, unknown>,
@@ -13367,7 +11882,6 @@ export class PatchSyncEngine {
             }
         );
     }
-
     /**
      * Sync multiple glyph JSON payloads into Y.Doc in one transaction.
      * This keeps paired root/component edits aligned as a single undo step.
@@ -13387,24 +11901,17 @@ export class PatchSyncEngine {
     ): void {
         if (!this._docView() || this._suppressRecording || this._isSyncing)
             return;
-
         assertCompileStamp(compileChangeSource, compileEditType);
         this._assertLocalWriteAllowed(label ? `edit “${label}”` : 'edit');
         assertCloudAssetMutable();
-
         const uniqueGlyphNames = Array.from(
             new Set(glyphNames.filter((name) => typeof name === 'string'))
         );
-        if (!uniqueGlyphNames.length) {
-            return;
-        }
-
+        if (!uniqueGlyphNames.length) return;
         if (this._sparseSession) {
-            for (const glyphName of uniqueGlyphNames) {
+            for (const glyphName of uniqueGlyphNames)
                 this._assertSparseWriteClosureResident(['glyphs', glyphName]);
-            }
         }
-
         // Fast path: single glyph + known drawing → compare and sync only
         // the affected drawing, avoiding full-glyph JSON reconstruction,
         // deep-equality checks, and cloning.
@@ -13422,63 +11929,43 @@ export class PatchSyncEngine {
                     compileChangeSource,
                     compileEditType
                 )
-            ) {
+            )
                 return;
-            }
         }
-
         const glyphs = (this._docView() as Unsafe).glyphs;
         if (!Array.isArray(glyphs)) return;
-
         const targets: Array<{
             glyphName: string;
             previousGlyphJson: Record<string, unknown>;
             glyphJson: Record<string, unknown>;
         }> = [];
-
         for (const glyphName of uniqueGlyphNames) {
             const glyphJson = this._findFontJsonGlyphByName(
                 glyphs,
                 glyphName
             ) as Record<string, unknown> | undefined;
-            if (!glyphJson) {
-                continue;
-            }
-
+            if (!glyphJson) continue;
             const glyphMap = this._glyphMapForName(glyphName);
-            if (!glyphMap) {
-                continue;
-            }
-
+            if (!glyphMap) continue;
             const yGlyphJson = this._readNormalizedGlyphSnapshotFromYDoc(
                 glyphName,
                 { existingGlyph: glyphJson }
             );
-            if (!yGlyphJson) {
-                continue;
-            }
+            if (!yGlyphJson) continue;
             const storageGlyphJson = this._prepareStorageValue(
                 glyphJson
             ) as Record<string, unknown>;
-            if (this._isDeepEqual(yGlyphJson, storageGlyphJson)) {
-                continue;
-            }
-
+            if (this._isDeepEqual(yGlyphJson, storageGlyphJson)) continue;
             const previousGlyphJson = previousGlyphSnapshots?.[glyphName]
                 ? cloneHistoryValue(previousGlyphSnapshots[glyphName])
                 : cloneHistoryValue(yGlyphJson);
-
             targets.push({
                 glyphName,
                 previousGlyphJson,
                 glyphJson: storageGlyphJson
             });
         }
-
-        if (!targets.length) {
-            return;
-        }
-
+        if (!targets.length) return;
         const undoScope = this._deriveBulkUndoScope(targets, drawingId ?? null);
         this._queueOrCommitOperations(
             targets.map((target) => {
@@ -13541,7 +12028,6 @@ export class PatchSyncEngine {
                               ).find((drawing) => drawing?.id)?.id ?? ''
                           ) || null
                         : null);
-
                 const drawingPathId = syncDrawingId ?? drawingId ?? '';
                 return {
                     op: 'set' as ChangeOp,
@@ -13579,12 +12065,10 @@ export class PatchSyncEngine {
             }),
             label
         );
-
         console.log(
             `Glyph sync committed for ${targets.map((target) => target.glyphName).join(', ')} (${label})`
         );
     }
-
     /**
      * Instead of reconstructing the entire glyph from the Y.Doc,
      * deep-comparing the whole glyph, and cloning it multiple times,
@@ -13610,11 +12094,9 @@ export class PatchSyncEngine {
     ): boolean {
         const glyphs = (this._docView() as Unsafe).glyphs;
         if (!Array.isArray(glyphs)) return false;
-
         const glyphJson = this._findFontJsonGlyphByName(glyphs, glyphName) as
             Record<string, unknown> | undefined;
         if (!glyphJson) return false;
-
         const glyphDrawings = (glyphJson.layers ?? []) as Array<
             Record<string, unknown>
         >;
@@ -13622,7 +12104,6 @@ export class PatchSyncEngine {
             (l: Record<string, unknown>) => l.id === drawingId
         );
         if (!drawingJson) return false;
-
         const operations = this._collectDrawingSyncOperations(
             glyphName,
             drawingId,
@@ -13641,20 +12122,14 @@ export class PatchSyncEngine {
             }
         );
         if (!operations) return false;
-        if (!operations.length) {
-            return true;
-        }
-
+        if (!operations.length) return true;
         this._queueOrCommitOperations(operations, label);
-
         console.log(
             `Glyph sync committed for ${glyphName} drawing ${drawingId} (${label}) [fast path]`
         );
         return true;
     }
-
     // ── Undo / Redo ──────────────────────────────────────────────
-
     /**
      * Undo the most recently applied history item on the given surface.
      *
@@ -13675,7 +12150,6 @@ export class PatchSyncEngine {
             surface
         );
     }
-
     /** Redo the most recently undone history item on the given surface. */
     redo(
         glyphName?: string,
@@ -13691,7 +12165,6 @@ export class PatchSyncEngine {
             surface
         );
     }
-
     /** Check if undo is available. */
     canUndo(
         glyphName?: string,
@@ -13707,7 +12180,6 @@ export class PatchSyncEngine {
             surface
         );
     }
-
     /** Check if redo is available. */
     canRedo(
         glyphName?: string,
@@ -13723,28 +12195,23 @@ export class PatchSyncEngine {
             surface
         );
     }
-
     private _getReplayEligibility(
         historyItem: HistoryStackItem,
         historyAction: 'undo' | 'redo'
     ): 'ok' | 'collaborator-edit' | 'own-overlap' | 'not-replayable' {
-        if (this._historyItemOverlapsLaterCollaboratorEdit(historyItem)) {
+        if (this._historyItemOverlapsLaterCollaboratorEdit(historyItem))
             return 'collaborator-edit';
-        }
         if (
             this._historyItemOverlapsLaterActiveOwnItem(
                 historyItem,
                 historyAction
             )
-        ) {
+        )
             return 'own-overlap';
-        }
-        if (!this._canReplayHistoryItem(historyItem, historyAction)) {
+        if (!this._canReplayHistoryItem(historyItem, historyAction))
             return 'not-replayable';
-        }
         return 'ok';
     }
-
     private _canReplayHistoryAction(
         historyAction: 'undo' | 'redo',
         glyphName?: string,
@@ -13759,9 +12226,7 @@ export class PatchSyncEngine {
             historyTargetKey,
             surface
         );
-        if (!historyItem) {
-            return false;
-        }
+        if (!historyItem) return false;
         const eligibility = this._getReplayEligibility(
             historyItem,
             historyAction
@@ -13770,7 +12235,6 @@ export class PatchSyncEngine {
         // announces HistoryReplayProblem (author-only undo).
         return eligibility === 'ok' || eligibility === 'collaborator-edit';
     }
-
     private _replayHistoryAction(
         historyAction: 'undo' | 'redo',
         glyphName: string | undefined,
@@ -13794,7 +12258,6 @@ export class PatchSyncEngine {
             { runBeforeListeners: false }
         );
     }
-
     private _replayHistoryActionInScope(
         historyAction: 'undo' | 'redo',
         glyphName: string | undefined,
@@ -13814,9 +12277,7 @@ export class PatchSyncEngine {
             historyTargetKey,
             surface
         );
-        if (!historyItem) {
-            return null;
-        }
+        if (!historyItem) return null;
         const eligibility = this._getReplayEligibility(
             historyItem,
             historyAction
@@ -13856,9 +12317,7 @@ export class PatchSyncEngine {
                     historyItem,
                     historyAction
                 );
-                if (!prepared) {
-                    return null;
-                }
+                if (!prepared) return null;
                 const target = this._targetFromHistoryItem(
                     historyItem,
                     glyphName ?? null,
@@ -13882,9 +12341,7 @@ export class PatchSyncEngine {
                     this.windowId,
                     this._getWindowRoleLabel()
                 );
-                if (!metadataEntries?.length && !target.glyphName) {
-                    return null;
-                }
+                if (!metadataEntries?.length && !target.glyphName) return null;
                 const workerReplayTargets = normalizeWorkerReplayTargets([
                     ...historyItem.workerReplayTargets,
                     ...(target.glyphName && target.layerId
@@ -13935,7 +12392,6 @@ export class PatchSyncEngine {
                     ? this._snapshotGlyphNameMaps()
                     : null;
                 const committed: Array<[string, ChangeLogEntry[]]> = [];
-
                 const replaySession: Extract<
                     HistoryReplaySessionState,
                     { kind: 'replaying' }
@@ -14007,25 +12463,20 @@ export class PatchSyncEngine {
                         (t) =>
                             !syncedTargets.has(`${t.glyphName}\0${t.layerId}`)
                     );
-                    if (unsyncedDrawingTargets.length > 0) {
+                    if (unsyncedDrawingTargets.length > 0)
                         this._syncJsonFromYDoc(unsyncedDrawingTargets);
-                    }
                 } else {
-                    if (metadataEntries?.length) {
+                    if (metadataEntries?.length)
                         this._syncRemoteJsonFromYDoc(metadataEntries);
-                    } else {
-                        this._syncRemoteJsonFromYDoc([entry]);
-                    }
+                    else this._syncRemoteJsonFromYDoc([entry]);
                     if (dependentTargets.length) {
                         const patchableDependents = dependentTargets.filter(
                             (target) => this._canPatchDrawingFromYDoc(target)
                         );
-                        if (patchableDependents.length) {
+                        if (patchableDependents.length)
                             this._syncJsonFromYDoc(patchableDependents);
-                        }
                     }
                 }
-
                 const syncedEntries = metadataEntries?.length
                     ? metadataEntries
                     : [entry];
@@ -14052,13 +12503,10 @@ export class PatchSyncEngine {
                     historyItem
                 };
             } finally {
-                if (pushedApplyKind) {
-                    this._popApplyKind();
-                }
+                if (pushedApplyKind) this._popApplyKind();
             }
         });
     }
-
     /**
      * Drawing-patch the JSON shadow when every path the item touched lives
      * under a patchable drawing covered by the replay targets; otherwise the
@@ -14069,16 +12517,13 @@ export class PatchSyncEngine {
         scope: UndoScope,
         workerReplayTargets: WorkerReplayTarget[]
     ): WorkerReplayTarget[] | null {
-        if (scope !== 'layer' || !workerReplayTargets.length) {
-            return null;
-        }
+        if (scope !== 'layer' || !workerReplayTargets.length) return null;
         if (
             !workerReplayTargets.every((replayTarget) =>
                 this._canPatchDrawingFromYDoc(replayTarget)
             )
-        ) {
+        )
             return null;
-        }
         const coveredDrawingKeys = new Set(
             workerReplayTargets.map((replayTarget) =>
                 getDrawingTouchKey(replayTarget.glyphName, replayTarget.layerId)
@@ -14094,7 +12539,6 @@ export class PatchSyncEngine {
         );
         return everyPathCovered ? workerReplayTargets : null;
     }
-
     /** Public JSON of a glyph or drawing root, or null when absent. */
     private _readReplaySnapshot(entryPath: string): unknown {
         const path = this._toYDocPath(this._parseEntryPath(entryPath));
@@ -14106,7 +12550,6 @@ export class PatchSyncEngine {
         const value = this.getYValue(path);
         return value instanceof Y.Map ? fromYType(value) : null;
     }
-
     /**
      * Envelopes may omit glyph/drawing snapshot bodies to stay under the
      * packet limit. The receiver reads them from its own Y.Doc around the
@@ -14117,29 +12560,20 @@ export class PatchSyncEngine {
         snapshotFillEntries: ChangeLogEntry[],
         snapshotsBefore: unknown[]
     ): ChangeLogEntry[] {
-        if (!snapshotFillEntries.length) {
-            return entries;
-        }
+        if (!snapshotFillEntries.length) return entries;
         const fillIndexByEntry = new Map<ChangeLogEntry, number>();
-        for (let i = 0; i < snapshotFillEntries.length; i += 1) {
+        for (let i = 0; i < snapshotFillEntries.length; i += 1)
             fillIndexByEntry.set(snapshotFillEntries[i], i);
-        }
         return entries.map((entry) => {
             const index = fillIndexByEntry.get(entry);
-            if (index === undefined) {
-                return entry;
-            }
+            if (index === undefined) return entry;
             const before = snapshotsBefore[index];
             const after = this._readReplaySnapshot(entry.path);
-            if (this._isDeepEqual(before, after)) {
-                return entry;
-            }
+            if (this._isDeepEqual(before, after)) return entry;
             return { ...entry, replayOldValue: before, replayNewValue: after };
         });
     }
-
     // ── Cross-window ─────────────────────────────────────────────
-
     /**
      * Apply a remote Y.Doc update from another window.
      * Optionally import accompanying change log entries.
@@ -14185,7 +12619,6 @@ export class PatchSyncEngine {
             throw errors[0];
         }
     }
-
     /**
      * Register a callback for each change of this font’s read-only state
      * (setReadOnly, destroy): the new reason, or null once it is writable
@@ -14197,21 +12630,16 @@ export class PatchSyncEngine {
             this._readOnlyChangedListeners.delete(listener);
         };
     }
-
     /** Set the read-only reason and tell listeners; returns their errors. */
     private _changeReadOnlyReason(reason: string | null): unknown[] {
-        if (this._readOnlyReason === reason) {
-            return [];
-        }
+        if (this._readOnlyReason === reason) return [];
         this._readOnlyReason = reason;
         const errors: unknown[] = [];
         for (const listener of [...this._readOnlyChangedListeners]) {
             // A listener changed the state again: that nested change has
             // already told every listener the newer state, so the rest must
             // not hear this stale one after it.
-            if (this._readOnlyReason !== reason) {
-                break;
-            }
+            if (this._readOnlyReason !== reason) break;
             try {
                 listener(reason);
             } catch (error) {
@@ -14222,29 +12650,23 @@ export class PatchSyncEngine {
             this._readOnlyReason === null &&
             !this._destroyed &&
             this._retiredLayoutForwarding
-        ) {
+        )
             this._scheduleRetiredForward();
-        }
         return errors;
     }
-
     /** True while local writes to this font are refused (setReadOnly). */
     isReadOnly(): boolean {
         return this._readOnlyReason !== null;
     }
-
     /** Throws `ReadOnlyFontError` while this font is read-only. */
     assertLocalWriteAllowed(context: string): void {
         this._assertLocalWriteAllowed(context);
     }
-
     /** Throws `ReadOnlyFontError` while this font is read-only. */
     private _assertLocalWriteAllowed(context: string): void {
-        if (this._readOnlyReason !== null) {
+        if (this._readOnlyReason !== null)
             throw new ReadOnlyFontError(this._readOnlyReason, context);
-        }
     }
-
     /** Record that `documentId` lost an update; it refuses edits from now on. */
     markDocumentBroken(documentId: string, error: Error): void {
         // Kept by id too: a document this window does not hold yet is
@@ -14256,17 +12678,14 @@ export class PatchSyncEngine {
             this._brokenScope
         );
     }
-
     /** True when `documentId` tripped a gate in this font session. */
     isDocumentIdBroken(documentId: string): boolean {
         return isDocumentIdBroken(this._brokenScope, documentId);
     }
-
     /** Throws when `documentId` is broken: nothing may load or write it. */
     private _assertDocumentIdWritable(documentId: string): void {
         assertDocumentWritable(null, documentId, this._brokenScope);
     }
-
     applyRemoteUpdate(
         update: Uint8Array,
         remoteEntries?: ChangeLogEntry[],
@@ -14278,9 +12697,8 @@ export class PatchSyncEngine {
         // read-only state reached that window: refused here like an edit
         // made in this window, before anything changes. A collaborator's
         // update still applies.
-        if (options?.fromLinkedWindow) {
+        if (options?.fromLinkedWindow)
             this._assertLocalWriteAllowed('edit in another window');
-        }
         const changed = this._withGlyphModelRebuild(
             'remote-update',
             this._glyphNamesForRebuildHint(documentId, remoteEntries),
@@ -14296,7 +12714,6 @@ export class PatchSyncEngine {
         this._flushStrandedOutboxes();
         return changed;
     }
-
     private _applyRemoteUpdate(
         update: Uint8Array,
         remoteEntries?: ChangeLogEntry[],
@@ -14305,12 +12722,9 @@ export class PatchSyncEngine {
         options?: ApplyRemoteUpdateOptions
     ): boolean {
         const captureInUndo = options?.captureInUndo !== false;
-        if (documentId && this._getRetiredLayoutDocs()?.has(documentId)) {
+        if (documentId && this._getRetiredLayoutDocs()?.has(documentId))
             return this._applyRetiredLayoutUpdate(documentId, update);
-        }
-        if (this._isReleasedLayoutRoom(documentId)) {
-            return false;
-        }
+        if (this._isReleasedLayoutRoom(documentId)) return false;
         this._pushApplyKind(ApplyKind.Remote);
         try {
             this._ensureDoc();
@@ -14336,9 +12750,8 @@ export class PatchSyncEngine {
                 );
             }
             if (!describedEntries.length && !wholeDocumentMessages.length) {
-                if (this._isRemoteUpdateNoopOnAnyDoc(update, documentId)) {
+                if (this._isRemoteUpdateNoopOnAnyDoc(update, documentId))
                     return false;
-                }
                 throw new MetadataFreeRemoteUpdateError();
             }
             const resolvedDocumentId =
@@ -14377,9 +12790,7 @@ export class PatchSyncEngine {
                 const catalog = catalogFromCoreJson(
                     this._docView() as Record<string, unknown>
                 )?.glyphCatalog;
-                if (isCatalogTombstone(catalog, glyphId)) {
-                    return false;
-                }
+                if (isCatalogTombstone(catalog, glyphId)) return false;
                 // Only a complete state makes a glyph here: a new glyph's
                 // first packet (ClockGapError otherwise).
                 this._assertCompleteGlyphState(update, resolvedDocumentId);
@@ -14438,9 +12849,8 @@ export class PatchSyncEngine {
                         createdGlyphRollback.previousOwnerId
                     );
                 }
-                if (createdLayoutDocId) {
+                if (createdLayoutDocId)
                     this._rollbackCreatedLayoutDoc(createdLayoutDocId);
-                }
             };
             targetDoc.on('afterTransaction', observeRemoteTransaction);
             try {
@@ -14493,9 +12903,8 @@ export class PatchSyncEngine {
                     effectiveRemoteEntries
                 );
             }
-            if (effectiveRemoteEntries.length) {
+            if (effectiveRemoteEntries.length)
                 this._syncRemoteJsonFromYDoc(effectiveRemoteEntries);
-            }
             // A document-wide envelope on a document that holds no glyph
             // data (font-core in a sharded font, a layout room) has nothing
             // to re-read: its kept paths describe the rest.
@@ -14530,9 +12939,8 @@ export class PatchSyncEngine {
                 this._remoteAfterSyncBatch.entries.push(
                     ...effectiveRemoteEntries
                 );
-            } else {
+            } else
                 this._onAfterSync?.({ syncedEntries: effectiveRemoteEntries });
-            }
             this._onDirty?.();
             if (undoableRemoteEntries.length > 0) {
                 this._appendChangeLogEntries(
@@ -14577,7 +12985,6 @@ export class PatchSyncEngine {
             this._popApplyKind();
         }
     }
-
     /**
      * The glyphs a document-wide envelope (`metadata.allGlyphsChanged`)
      * stands for: the glyph of a glyph document, the glyphs font-core
@@ -14606,9 +13013,7 @@ export class PatchSyncEngine {
                 }));
             }
         }
-        if (!glyphs.length) {
-            return [];
-        }
+        if (!glyphs.length) return [];
         return messages.flatMap((message) => {
             const entries =
                 createChangeLogEntriesFromCollaborationMessageEnvelope(
@@ -14634,7 +13039,6 @@ export class PatchSyncEngine {
             }));
         });
     }
-
     /** A glyph document renamed by the packet re-reads its new name. */
     private _renameWholeDocumentGlyphEntries(
         wholeDocumentEntries: Array<{
@@ -14644,12 +13048,10 @@ export class PatchSyncEngine {
     ): void {
         for (const { entry, glyphId } of wholeDocumentEntries) {
             const name = glyphId ? this._glyphNameById.get(glyphId) : null;
-            if (name && entry.path !== `glyphs.${name}:`) {
+            if (name && entry.path !== `glyphs.${name}:`)
                 entry.path = `glyphs.${name}:`;
-            }
         }
     }
-
     /**
      * Replay targets of a document-wide envelope, from this window’s own
      * font: every drawing of each re-read glyph, plus every drawing of the
@@ -14661,9 +13063,7 @@ export class PatchSyncEngine {
             glyphId: string | null;
         }>
     ): void {
-        if (!wholeDocumentEntries.length) {
-            return;
-        }
+        if (!wholeDocumentEntries.length) return;
         const glyphs = Array.isArray(this._docView()?.glyphs)
             ? (this._docView()!.glyphs as Unsafe[])
             : [];
@@ -14672,9 +13072,7 @@ export class PatchSyncEngine {
         for (const glyph of glyphs) {
             const glyphName =
                 glyph && typeof glyph.name === 'string' ? glyph.name : '';
-            if (!glyphName) {
-                continue;
-            }
+            if (!glyphName) continue;
             const drawings: Unsafe[] = Array.isArray(glyph.layers)
                 ? glyph.layers
                 : [];
@@ -14696,9 +13094,7 @@ export class PatchSyncEngine {
                     const reference = getComponentReferenceFromShape(
                         shape as Unsafe
                     );
-                    if (!reference) {
-                        continue;
-                    }
+                    if (!reference) continue;
                     const users = usersByReference.get(reference) ?? new Set();
                     users.add(glyphName);
                     usersByReference.set(reference, users);
@@ -14707,9 +13103,7 @@ export class PatchSyncEngine {
         }
         for (const { entry } of wholeDocumentEntries) {
             const glyphName = this._deriveGlyphNameFromPath(entry.path);
-            if (!glyphName) {
-                continue;
-            }
+            if (!glyphName) continue;
             const affected = new Set<string>([glyphName]);
             const queue = [glyphName];
             while (queue.length) {
@@ -14731,14 +13125,11 @@ export class PatchSyncEngine {
             );
         }
     }
-
     private _reconcileGlyphDocsAfterRemoteEntries(
         remoteEntries: ChangeLogEntry[],
         resolvedDocumentId: string = FONT_CORE_DOCUMENT_ID
     ): void {
-        if (resolvedDocumentId !== FONT_CORE_DOCUMENT_ID) {
-            return;
-        }
+        if (resolvedDocumentId !== FONT_CORE_DOCUMENT_ID) return;
         const glyphOrderTouched = remoteEntries.some((entry) => {
             const segments = getPathSegments(String(entry.path || ''));
             return segments[0] === 'glyphOrder';
@@ -14756,9 +13147,8 @@ export class PatchSyncEngine {
             });
         }
         if (glyphOrderTouched || glyphRootRemoved) {
-            if (glyphOrderTouched) {
+            if (glyphOrderTouched)
                 this._remapGlyphIndexFromOrderEntries(remoteEntries);
-            }
             this._syncGlyphNameIndexToOrder({
                 pairSingleRename: remoteEntries.some(
                     (entry) =>
@@ -14773,7 +13163,6 @@ export class PatchSyncEngine {
             });
         }
     }
-
     private _remapGlyphIndexFromOrderEntries(
         remoteEntries: ChangeLogEntry[]
     ): void {
@@ -14784,9 +13173,7 @@ export class PatchSyncEngine {
                 : Array.isArray(entry.replayOldValue)
                   ? entry.replayOldValue
                   : null;
-            if (segments[0] !== 'glyphOrder' || !previousNames) {
-                continue;
-            }
+            if (segments[0] !== 'glyphOrder' || !previousNames) continue;
             const oldNames = previousNames.map((name) => String(name));
             const nextNames = Array.isArray(entry.newValue)
                 ? entry.newValue
@@ -14796,36 +13183,26 @@ export class PatchSyncEngine {
             const newNames = nextNames
                 ? nextNames.map((name) => String(name))
                 : this._readYGlyphOrderNames();
-            if (!oldNames.length || oldNames.length !== newNames.length) {
+            if (!oldNames.length || oldNames.length !== newNames.length)
                 continue;
-            }
             const changes: Array<{ oldName: string; newName: string }> = [];
             for (let index = 0; index < oldNames.length; index += 1) {
                 const oldName = oldNames[index];
                 const newName = newNames[index];
-                if (!oldName || !newName || oldName === newName) {
-                    continue;
-                }
+                if (!oldName || !newName || oldName === newName) continue;
                 changes.push({ oldName, newName });
             }
-            if (changes.length !== 1) {
-                continue;
-            }
+            if (changes.length !== 1) continue;
             const { oldName, newName } = changes[0];
             const glyphId = this._glyphIdByName.get(oldName);
-            if (!glyphId) {
-                continue;
-            }
+            if (!glyphId) continue;
             const owner = this._glyphIdByName.get(newName);
-            if (owner && owner !== glyphId) {
-                continue;
-            }
+            if (owner && owner !== glyphId) continue;
             this._glyphIdByName.delete(oldName);
             this._glyphIdByName.set(newName, glyphId);
             this._glyphNameById.set(glyphId, newName);
         }
     }
-
     private _isRemoteUpdateNoopOnAnyDoc(
         update: Uint8Array,
         documentId?: string
@@ -14843,13 +13220,9 @@ export class PatchSyncEngine {
                 inspected.maxClocks
             )) {
                 const knownClock = sv.get(Number(clientKey)) ?? 0;
-                if (neededClock > knownClock) {
-                    return false;
-                }
+                if (neededClock > knownClock) return false;
             }
-            if (!hasDeletes) {
-                return true;
-            }
+            if (!hasDeletes) return true;
             const woken = this._wakeGlyphDoc(glyphId);
             return !!woken && this._isRemoteUpdateNoop(update, woken);
         };
@@ -14857,17 +13230,13 @@ export class PatchSyncEngine {
             if (documentId.startsWith('glyph:')) {
                 const glyphId = documentId.slice('glyph:'.length);
                 const shard = this._glyphShards.get(glyphId);
-                if (!shard) {
-                    return false;
-                }
+                if (!shard) return false;
                 return shard.kind === 'live'
                     ? this._isRemoteUpdateNoop(update, shard.doc)
                     : isDormantGlyphNoop(glyphId, shard.bytes);
             }
             const targetDoc = this._docForId(documentId);
-            if (targetDoc) {
-                return this._isRemoteUpdateNoop(update, targetDoc);
-            }
+            if (targetDoc) return this._isRemoteUpdateNoop(update, targetDoc);
             return false;
         }
         const docs: Y.Doc[] = [
@@ -14876,37 +13245,29 @@ export class PatchSyncEngine {
             ...this._layoutDocs.values(),
             ...(this._getRetiredLayoutDocs()?.values() ?? [])
         ];
-        if (docs.some((doc) => this._isRemoteUpdateNoop(update, doc))) {
+        if (docs.some((doc) => this._isRemoteUpdateNoop(update, doc)))
             return true;
-        }
         for (const [glyphId, shard] of this._glyphShards) {
             const noop =
                 shard.kind === 'live'
                     ? this._isRemoteUpdateNoop(update, shard.doc)
                     : isDormantGlyphNoop(glyphId, shard.bytes);
-            if (noop) {
-                return true;
-            }
+            if (noop) return true;
         }
         return false;
     }
-
     private _isRemoteUpdateNoop(
         update: Uint8Array,
         doc: Y.Doc = this.yDoc
     ): boolean {
         return doc.isUpdateNoop(update);
     }
-
     /**
      * Patch live babelfont JSON for a remote Yjs update using only the
      * touched branches identified by change-log metadata.
      */
     private _syncRemoteJsonFromYDoc(remoteEntries?: ChangeLogEntry[]): void {
-        if (!this._docView()) {
-            return;
-        }
-
+        if (!this._docView()) return;
         const entries = remoteEntries ?? [];
         const drawingTargets = new Map<
             string,
@@ -14917,7 +13278,6 @@ export class PatchSyncEngine {
         let allMastersEntriesAreKerningPairs = true;
         const kerningPairTargets: KerningPairTarget[] = [];
         let syncEntireFont = entries.length === 0;
-
         const parsedEntries: Array<{
             glyphName: string | null;
             drawingId: string | null;
@@ -14937,12 +13297,10 @@ export class PatchSyncEngine {
                 drawingId,
                 explicitDrawingTargets
             });
-
             if (!pathSegments.length) {
                 syncEntireFont = true;
                 continue;
             }
-
             const topLevelKey = pathSegments[0];
             if (topLevelKey === 'font') {
                 syncEntireFont = true;
@@ -14951,28 +13309,22 @@ export class PatchSyncEngine {
             if (
                 topLevelKey === GLYPH_REVISIONS_KEY ||
                 topLevelKey === FONT_DEPS_ENTRY_PATH
-            ) {
+            )
                 continue;
-            }
             if (topLevelKey !== 'glyphs') {
                 topLevelKeys.add(topLevelKey);
                 if (topLevelKey === 'masters') {
                     const target = parseKerningPairTarget(pathSegments);
-                    if (target) {
-                        kerningPairTargets.push(target);
-                    } else {
-                        allMastersEntriesAreKerningPairs = false;
-                    }
+                    if (target) kerningPairTargets.push(target);
+                    else allMastersEntriesAreKerningPairs = false;
                 }
                 continue;
             }
-
             const hasExplicitDrawingTargets = explicitDrawingTargets.length > 0;
             if (!glyphName) {
                 syncEntireFont = true;
                 continue;
             }
-
             // A bare `glyphs.X:` set means "re-read this glyph": envelope
             // fitting collapses changes to it, whatever the history scope.
             const isGlyphRootSet =
@@ -14989,13 +13341,11 @@ export class PatchSyncEngine {
                 pathSegments.length === 4 &&
                 pathSegments[2] === 'layers' &&
                 !hasExplicitDrawingTargets;
-
             if (isWholeGlyphChange || isWholeDrawingChange) {
                 glyphNames.add(glyphName);
                 continue;
             }
         }
-
         if (!syncEntireFont) {
             for (const {
                 glyphName,
@@ -15003,9 +13353,7 @@ export class PatchSyncEngine {
                 explicitDrawingTargets
             } of parsedEntries) {
                 for (const target of explicitDrawingTargets) {
-                    if (glyphNames.has(target.glyphName)) {
-                        continue;
-                    }
+                    if (glyphNames.has(target.glyphName)) continue;
                     drawingTargets.set(
                         getDrawingFingerprintTargetKey(
                             target.glyphName,
@@ -15014,28 +13362,23 @@ export class PatchSyncEngine {
                         target
                     );
                 }
-
                 // Always include the entry's own path drawing too: cascade
                 // producers can stamp `workerReplayTargets` keyed on the
                 // source station while also mutating a sibling/variation
                 // drawing in the same transaction.
-                if (!glyphName || !drawingId || glyphNames.has(glyphName)) {
+                if (!glyphName || !drawingId || glyphNames.has(glyphName))
                     continue;
-                }
-
                 drawingTargets.set(
                     getDrawingFingerprintTargetKey(glyphName, drawingId),
                     { glyphName, layerId: drawingId }
                 );
             }
         }
-
         if (syncEntireFont) {
             throw new Error(
                 'Remote Yjs updates require scoped change metadata.'
             );
         }
-
         const fingerprintTargets = this._collectRemoteFingerprintTargets(
             glyphNames,
             Array.from(drawingTargets.values())
@@ -15044,34 +13387,25 @@ export class PatchSyncEngine {
             fingerprintTargets !== undefined
                 ? this._collectDrawingFingerprintSnapshot(fingerprintTargets)
                 : null;
-
-        for (const glyphName of glyphNames) {
-            this._patchGlyphFromYDoc(glyphName);
-        }
+        for (const glyphName of glyphNames) this._patchGlyphFromYDoc(glyphName);
         const fallbackGlyphNames = new Set<string>();
         for (const target of drawingTargets.values()) {
-            if (glyphNames.has(target.glyphName)) {
-                continue;
-            }
-            if (!this._patchDrawingFromYDoc(target)) {
+            if (glyphNames.has(target.glyphName)) continue;
+            if (!this._patchDrawingFromYDoc(target))
                 fallbackGlyphNames.add(target.glyphName);
-            }
         }
-        for (const glyphName of fallbackGlyphNames) {
+        for (const glyphName of fallbackGlyphNames)
             this._patchGlyphFromYDoc(glyphName);
-        }
         for (const key of topLevelKeys) {
             if (
                 key === 'masters' &&
                 allMastersEntriesAreKerningPairs &&
                 kerningPairTargets.length > 0 &&
                 this._patchKerningPairsFromYDoc(kerningPairTargets)
-            ) {
+            )
                 continue;
-            }
             this._syncTopLevelFontKeyFromYDoc(key);
         }
-
         if (previousFingerprintSnapshot) {
             this._emitDrawingFingerprintChangedEvents(
                 previousFingerprintSnapshot,
@@ -15079,7 +13413,6 @@ export class PatchSyncEngine {
             );
         }
     }
-
     /**
      * Rehydrate every top-level font key and glyph snapshot from the current
      * Y.Doc after an explicit full-state bootstrap or rebaseline.
@@ -15088,33 +13421,19 @@ export class PatchSyncEngine {
         mergeExistingGlyphs?: boolean;
         preserveDormantExisting?: boolean;
     }): void {
-        if (!this._docView()) {
-            return;
-        }
+        if (!this._docView()) return;
         this._invalidateFontJsonGlyphIndex();
-
         const fontRecord = this._docView() as Record<string, unknown>;
         const nextTopLevelKeys = this._logicalTopLevelKeys();
-
         for (const key of nextTopLevelKeys) {
-            if (key === 'glyphs' || key === 'glyphOrder') {
-                continue;
-            }
+            if (key === 'glyphs' || key === 'glyphOrder') continue;
             this._syncTopLevelFontKeyFromYDoc(key);
         }
-
         for (const key of Object.keys(fontRecord)) {
-            if (key === 'glyphs' || key === 'glyphOrder') {
-                continue;
-            }
-            if (key === CORE_CODEPOINT_INDEX_KEY && this.roomLayout) {
-                continue;
-            }
-            if (!nextTopLevelKeys.has(key)) {
-                delete fontRecord[key];
-            }
+            if (key === 'glyphs' || key === 'glyphOrder') continue;
+            if (key === CORE_CODEPOINT_INDEX_KEY && this.roomLayout) continue;
+            if (!nextTopLevelKeys.has(key)) delete fontRecord[key];
         }
-
         const preserveDormantExisting =
             options?.preserveDormantExisting === true;
         if (!preserveDormantExisting) {
@@ -15130,7 +13449,6 @@ export class PatchSyncEngine {
             });
         }
     }
-
     private _collectRemoteFingerprintTargets(
         glyphNames: Set<string>,
         drawingTargets: Array<{ glyphName: string; layerId: string }>
@@ -15153,10 +13471,8 @@ export class PatchSyncEngine {
                 );
             }
         }
-
         return targets.length > 0 ? targets : undefined;
     }
-
     private _appendGlyphDrawingFingerprintTargets(
         glyphName: string,
         targets: DrawingFingerprintTarget[],
@@ -15173,20 +13489,15 @@ export class PatchSyncEngine {
                 )
             );
         const pushTarget = (drawingId: string | null) => {
-            if (!drawingId) {
-                return;
-            }
+            if (!drawingId) return;
             const targetKey = getDrawingFingerprintTargetKey(
                 glyphName,
                 drawingId
             );
-            if (seenKeys.has(targetKey)) {
-                return;
-            }
+            if (seenKeys.has(targetKey)) return;
             seenKeys.add(targetKey);
             targets.push({ glyphName, layerId: drawingId });
         };
-
         const glyphsList = Array.isArray((this._docView() as Unsafe)?.glyphs)
             ? ((this._docView() as Unsafe).glyphs as Unsafe[])
             : null;
@@ -15200,23 +13511,16 @@ export class PatchSyncEngine {
         const existingDrawings = Array.isArray(glyphs?.layers)
             ? (glyphs.layers as Unsafe[])
             : [];
-        for (const drawing of existingDrawings) {
+        for (const drawing of existingDrawings)
             pushTarget(typeof drawing?.id === 'string' ? drawing.id : null);
-        }
-
         const glyphMap = this._glyphMapForName(glyphName);
-        if (!(glyphMap instanceof Y.Map)) {
-            return;
-        }
+        if (!(glyphMap instanceof Y.Map)) return;
         const drawingsMap = glyphMap.get('layers');
-        if (!(drawingsMap instanceof Y.Map)) {
-            return;
-        }
+        if (!(drawingsMap instanceof Y.Map)) return;
         drawingsMap.forEach((_value: unknown, drawingId: string) => {
             pushTarget(drawingId);
         });
     }
-
     private _orderedGlyphNamesFromYDoc(
         liveCatalog?: Parameters<typeof isCatalogTombstone>[0],
         dropGlyphIds?: ReadonlySet<string>
@@ -15238,22 +13542,18 @@ export class PatchSyncEngine {
                         !entry ||
                         entry.deleted === true ||
                         dropGlyphIds?.has(glyphId)
-                    ) {
+                    )
                         continue;
-                    }
                     // When a rename's `glyphOrder` packet lands before its
                     // `catalog` packet, `liveCatalog` still carries the old
                     // name for this `glyphId`; skip it once the glyph's new
                     // indexed name is already in `orderedSet`.
                     const currentName = this._glyphNameById.get(glyphId);
-                    if (currentName && orderedSet.has(currentName)) {
-                        continue;
-                    }
+                    if (currentName && orderedSet.has(currentName)) continue;
                     const name =
                         typeof entry.name === 'string' ? entry.name : '';
-                    if (name && !orderedSet.has(name)) {
+                    if (name && !orderedSet.has(name))
                         missingLiveNames.add(name);
-                    }
                 }
             }
             for (const [name, glyphId] of this._glyphIdByName) {
@@ -15262,36 +13562,29 @@ export class PatchSyncEngine {
                     orderedSet.has(name) ||
                     dropGlyphIds?.has(glyphId) ||
                     isCatalogTombstone(liveCatalog, glyphId)
-                ) {
+                )
                     continue;
-                }
                 const shard = this._glyphShards.get(glyphId);
                 if (
                     shard &&
                     (shard.kind === 'dormant' ||
                         shard.doc.getMap('glyph').size > 0)
-                ) {
+                )
                     missingLiveNames.add(name);
-                }
             }
-            if (missingLiveNames.size > 0) {
+            if (missingLiveNames.size > 0)
                 orderedGlyphNames.push(...[...missingLiveNames].sort());
-            }
         }
         return orderedGlyphNames;
     }
-
     /** Build a canonical font JSON snapshot from the current Y.Doc state. */
     captureYDocFontJson(): Record<string, unknown> {
         return this._captureYDocFontJson();
     }
-
     private _captureYDocFontJson(): Record<string, unknown> {
         const snapshot: Record<string, unknown> = {};
         this.fontMap.forEach((value: unknown, key: string) => {
-            if (key === 'glyphs' || key === 'glyphOrder') {
-                return;
-            }
+            if (key === 'glyphs' || key === 'glyphOrder') return;
             snapshot[key] = fromYType(value);
         });
         const liveCatalog = catalogFromCoreJson(snapshot)?.glyphCatalog;
@@ -15300,22 +13593,18 @@ export class PatchSyncEngine {
         for (const glyphName of orderedGlyphNames) {
             const glyphSnapshot =
                 this._readNormalizedGlyphSnapshotFromYDoc(glyphName);
-            if (glyphSnapshot) {
-                glyphs.push(glyphSnapshot);
-            }
+            if (glyphSnapshot) glyphs.push(glyphSnapshot);
         }
         snapshot.glyphs = glyphs;
         return snapshot;
     }
-
     private _assignJsonObjectInPlace(
         target: Record<string, unknown>,
         source: Record<string, unknown>
     ): void {
         for (const key of Object.keys(target)) {
-            if (!Object.prototype.hasOwnProperty.call(source, key)) {
+            if (!Object.prototype.hasOwnProperty.call(source, key))
                 delete target[key];
-            }
         }
         for (const [key, value] of Object.entries(source)) {
             if (
@@ -15323,13 +13612,11 @@ export class PatchSyncEngine {
                 target[key] === value &&
                 (value !== undefined ||
                     Object.prototype.hasOwnProperty.call(target, key))
-            ) {
+            )
                 continue;
-            }
             target[key] = value;
         }
     }
-
     private _assignGlyphSnapshotInPlace(
         existing: Unsafe,
         snapshot: Unsafe
@@ -15342,9 +13629,8 @@ export class PatchSyncEngine {
             : [];
         const drawingsById = new Map<string, Unsafe>();
         for (const drawing of existingDrawings) {
-            if (typeof drawing?.id === 'string' && drawing.id) {
+            if (typeof drawing?.id === 'string' && drawing.id)
                 drawingsById.set(drawing.id, drawing);
-            }
         }
         const nextDrawings: Unsafe[] = [];
         for (const drawingSnapshot of snapshotDrawings) {
@@ -15352,9 +13638,8 @@ export class PatchSyncEngine {
                 typeof drawingSnapshot?.id === 'string'
                     ? drawingSnapshot.id
                     : '';
-            if (!drawingId) {
+            if (!drawingId)
                 throw new Error('malformed glyph snapshot: drawing missing id');
-            }
             const existingDrawing = drawingsById.get(drawingId);
             if (
                 existingDrawing &&
@@ -15366,16 +13651,13 @@ export class PatchSyncEngine {
                     drawingSnapshot as Record<string, unknown>
                 );
                 nextDrawings.push(existingDrawing);
-            } else {
-                nextDrawings.push(drawingSnapshot);
-            }
+            } else nextDrawings.push(drawingSnapshot);
         }
         this._assignJsonObjectInPlace(existing as Record<string, unknown>, {
             ...(snapshot as Record<string, unknown>),
             layers: nextDrawings
         });
     }
-
     private _stampOrderedGlyphName(glyph: Unsafe, glyphName: string): void {
         if (
             !glyph ||
@@ -15383,14 +13665,12 @@ export class PatchSyncEngine {
             Array.isArray(glyph) ||
             typeof (glyph as { name?: unknown }).name !== 'string' ||
             (glyph as { name?: string }).name === glyphName
-        ) {
+        )
             return;
-        }
         withSuppressedModelRecording(() => {
             (glyph as { name: string }).name = glyphName;
         });
     }
-
     /**
      * Glyph-root adds still sitting in an open transaction are not in the
      * Yjs glyph order yet. A rebuild must keep them until that transaction
@@ -15400,18 +13680,12 @@ export class PatchSyncEngine {
         const names: string[] = [];
         const seen = new Set<string>();
         for (const operation of this._txBufferedOperations) {
-            if (!this._isGlyphRootPath(operation.path)) {
-                continue;
-            }
+            if (!this._isGlyphRootPath(operation.path)) continue;
             const glyphName = String(operation.path[1] || '');
-            if (!glyphName) {
-                continue;
-            }
+            if (!glyphName) continue;
             if (operation.op === 'remove') {
                 const index = names.indexOf(glyphName);
-                if (index >= 0) {
-                    names.splice(index, 1);
-                }
+                if (index >= 0) names.splice(index, 1);
                 seen.delete(glyphName);
                 continue;
             }
@@ -15422,7 +13696,6 @@ export class PatchSyncEngine {
         }
         return names;
     }
-
     private _syncAllGlyphsFromYDoc(
         mergeExistingGlyphs = false,
         options?: {
@@ -15431,13 +13704,10 @@ export class PatchSyncEngine {
             preserveLiveExisting?: boolean;
         }
     ): void {
-        if (!this._docView()) {
-            return;
-        }
+        if (!this._docView()) return;
         this._syncAllGlyphsFromYDocInner(mergeExistingGlyphs, options);
         this._noteGlyphModelRebuilt(null);
     }
-
     private _syncAllGlyphsFromYDocInner(
         mergeExistingGlyphs: boolean,
         options?: {
@@ -15446,15 +13716,12 @@ export class PatchSyncEngine {
             preserveLiveExisting?: boolean;
         }
     ): void {
-        if (!this._docView()) {
-            return;
-        }
+        if (!this._docView()) return;
         this._aliasResidentGlyphNamesFromCatalog();
         const dropGlyphIds = new Set(options?.dropGlyphIds || []);
         const preserveDormantExisting =
             options?.preserveDormantExisting === true;
         const preserveLiveExisting = options?.preserveLiveExisting === true;
-
         const fontRecord = this._docView() as Record<string, unknown>;
         const liveCatalog = catalogFromCoreJson(fontRecord)?.glyphCatalog;
         const catalog =
@@ -15484,21 +13751,17 @@ export class PatchSyncEngine {
             existingGlyphsById = new Map<string, Unsafe>();
             for (const glyph of existingGlyphs) {
                 if (!glyph) continue;
-                if (typeof glyph.name === 'string') {
+                if (typeof glyph.name === 'string')
                     existingGlyphsByName.set(String(glyph.name), glyph);
-                }
-                if (typeof glyph.id === 'string' && glyph.id) {
+                if (typeof glyph.id === 'string' && glyph.id)
                     existingGlyphsById.set(String(glyph.id), glyph);
-                }
             }
             return {
                 byName: existingGlyphsByName,
                 byId: existingGlyphsById
             };
         };
-        if (needsExistingScan) {
-            ensureExistingGlyphMaps();
-        }
+        if (needsExistingScan) ensureExistingGlyphMaps();
         const nextGlyphs: Unsafe[] = [];
         const orderedGlyphNames = this._orderedGlyphNamesFromYDoc(
             liveCatalog,
@@ -15596,9 +13859,7 @@ export class PatchSyncEngine {
                         preserveExisting: true
                     });
                     reconstructedNames.add(glyphName);
-                    if (existingId) {
-                        reconstructedIds.add(existingId);
-                    }
+                    if (existingId) reconstructedIds.add(existingId);
                 }
                 continue;
             }
@@ -15608,24 +13869,16 @@ export class PatchSyncEngine {
                 glyphSnapshot
             });
             reconstructedNames.add(glyphName);
-            if (glyphId) {
-                reconstructedIds.add(glyphId);
-            }
+            if (glyphId) reconstructedIds.add(glyphId);
         }
         for (const glyphName of this._uncommittedLocalGlyphAdds()) {
-            if (reconstructedNames.has(glyphName)) {
-                continue;
-            }
+            if (reconstructedNames.has(glyphName)) continue;
             const existingGlyph =
                 ensureExistingGlyphMaps().byName.get(glyphName);
             const existingId =
                 typeof existingGlyph?.id === 'string' ? existingGlyph.id : '';
-            if (
-                !existingGlyph ||
-                (existingId && dropGlyphIds.has(existingId))
-            ) {
+            if (!existingGlyph || (existingId && dropGlyphIds.has(existingId)))
                 continue;
-            }
             reconstructed.push({
                 glyphName,
                 glyphId:
@@ -15664,12 +13917,9 @@ export class PatchSyncEngine {
                 nextGlyphs.push(glyphSnapshot);
             }
         }
-
-        if (nextGlyphs.length > 0 || Array.isArray(fontRecord.glyphs)) {
+        if (nextGlyphs.length > 0 || Array.isArray(fontRecord.glyphs))
             fontRecord.glyphs = nextGlyphs;
-        }
     }
-
     /**
      * Patch individual kerning pair entries on `fontRecord.masters[idx]`
      * directly from the kerning shard (layout 2) or station Y.Map (legacy),
@@ -15677,36 +13927,26 @@ export class PatchSyncEngine {
      */
     private _patchKerningPairsFromYDoc(targets: KerningPairTarget[]): boolean {
         const fontRecord = this._docView() as Record<string, unknown> | null;
-        if (!fontRecord || !Array.isArray(fontRecord.masters)) {
-            return false;
-        }
+        if (!fontRecord || !Array.isArray(fontRecord.masters)) return false;
         const masters = fontRecord.masters as unknown[];
         const layout = this.roomLayout;
-
         for (const { stationIndex, kerningField, pair } of targets) {
-            if (stationIndex < 0 || stationIndex >= masters.length) {
+            if (stationIndex < 0 || stationIndex >= masters.length)
                 return false;
-            }
             const station = masters[stationIndex];
             if (
                 !station ||
                 typeof station !== 'object' ||
                 Array.isArray(station)
-            ) {
+            )
                 return false;
-            }
             const stationRecord = station as Record<string, unknown>;
-
             let nextValue: unknown;
             if (layout) {
                 const direction = kerningFieldDirection(kerningField);
-                if (!direction) {
-                    return false;
-                }
+                if (!direction) return false;
                 const stationId = this._stationIdAt(stationIndex);
-                if (!stationId) {
-                    return false;
-                }
+                if (!stationId) return false;
                 nextValue = this._kerningBucketMap(pair).get(
                     kerningKey(stationId, direction, pair)
                 );
@@ -15719,36 +13959,28 @@ export class PatchSyncEngine {
                 ]);
                 nextValue = yVal === undefined ? undefined : fromYType(yVal);
             }
-
             const existingMap = stationRecord[kerningField];
             if (nextValue === undefined || nextValue === null) {
                 if (
                     existingMap &&
                     typeof existingMap === 'object' &&
                     !Array.isArray(existingMap)
-                ) {
+                )
                     delete (existingMap as Record<string, unknown>)[pair];
-                }
             } else {
                 if (
                     !existingMap ||
                     typeof existingMap !== 'object' ||
                     Array.isArray(existingMap)
-                ) {
+                )
                     stationRecord[kerningField] = { [pair]: nextValue };
-                } else {
-                    (existingMap as Record<string, unknown>)[pair] = nextValue;
-                }
+                else (existingMap as Record<string, unknown>)[pair] = nextValue;
             }
         }
         return true;
     }
-
     private _syncTopLevelFontKeyFromYDoc(key: string): void {
-        if (!this._docView()) {
-            return;
-        }
-
+        if (!this._docView()) return;
         if (key === 'glyphOrder') {
             this._syncAllGlyphsFromYDoc(false, {
                 preserveDormantExisting: true,
@@ -15760,7 +13992,6 @@ export class PatchSyncEngine {
             this._syncAllGlyphsFromYDoc();
             return;
         }
-
         const fontRecord = this._docView() as Record<string, unknown>;
         const value = this._readTopLevelJsonFromY(key);
         if (value === undefined) {
@@ -15771,7 +14002,6 @@ export class PatchSyncEngine {
             delete fontRecord[key];
             return;
         }
-
         fontRecord[key] = value;
         if (key === CORE_GLYPH_CATALOG_KEY && this.roomLayout) {
             // The index is derived from the catalog under layout 2.
@@ -15793,9 +14023,8 @@ export class PatchSyncEngine {
                 if (
                     aliasedId &&
                     (!existingGlyph || existingGlyph.id !== aliasedId)
-                ) {
+                )
                     this._patchGlyphFromYDoc(aliasedName);
-                }
             }
             // Checkpoint and live font-core applies both land here. The
             // committed-change listener misses a catalog that arrived as a
@@ -15811,16 +14040,12 @@ export class PatchSyncEngine {
             }
         }
     }
-
     private _readNormalizedGlyphSnapshotFromYDoc(
         glyphName: string,
         readOptions?: { ignoreExisting?: boolean; existingGlyph?: unknown }
     ): Unsafe | null {
         const glyphMap = this._glyphMapForName(glyphName);
-        if (!(glyphMap instanceof Y.Map) || glyphMap.size === 0) {
-            return null;
-        }
-
+        if (!(glyphMap instanceof Y.Map) || glyphMap.size === 0) return null;
         const glyphSnapshot = this._normalizeGlyphSnapshot(
             fromYType(glyphMap),
             readOptions?.existingGlyph,
@@ -15832,7 +14057,6 @@ export class PatchSyncEngine {
         ) as Unsafe;
         return glyphSnapshot;
     }
-
     private _invalidateFontJsonGlyphIndex(): void {
         this._docGlyphIndexSource = null;
         this._docGlyphIndexLength = -1;
@@ -15840,7 +14064,6 @@ export class PatchSyncEngine {
         this._docGlyphIndexById = null;
         this._docGlyphDuplicateIds = null;
     }
-
     private _noteFontJsonGlyphInserted(
         glyphs: Unsafe[],
         insertIndex: number,
@@ -15850,37 +14073,29 @@ export class PatchSyncEngine {
             !this._docGlyphIndexByName ||
             !this._docGlyphIndexById ||
             !this._docGlyphDuplicateIds
-        ) {
+        )
             return;
-        }
         if (insertIndex < this._docGlyphIndexLength) {
             for (const [k, idx] of this._docGlyphIndexByName) {
-                if (idx >= insertIndex) {
+                if (idx >= insertIndex)
                     this._docGlyphIndexByName.set(k, idx + 1);
-                }
             }
             for (const [k, idx] of this._docGlyphIndexById) {
-                if (idx >= insertIndex) {
-                    this._docGlyphIndexById.set(k, idx + 1);
-                }
+                if (idx >= insertIndex) this._docGlyphIndexById.set(k, idx + 1);
             }
         }
         const name = glyphSnapshot.name;
-        if (typeof name === 'string' && !this._docGlyphIndexByName.has(name)) {
+        if (typeof name === 'string' && !this._docGlyphIndexByName.has(name))
             this._docGlyphIndexByName.set(name, insertIndex);
-        }
         const id = glyphSnapshot.id;
         if (typeof id === 'string' && id) {
-            if (this._docGlyphIndexById.has(id)) {
+            if (this._docGlyphIndexById.has(id))
                 this._docGlyphDuplicateIds.add(id);
-            } else {
-                this._docGlyphIndexById.set(id, insertIndex);
-            }
+            else this._docGlyphIndexById.set(id, insertIndex);
         }
         this._docGlyphIndexSource = glyphs;
         this._docGlyphIndexLength = glyphs.length;
     }
-
     private _ensureFontJsonGlyphIndex(glyphs: Unsafe[]): void {
         const sameGlyphSource =
             this._docGlyphIndexSource === glyphs ||
@@ -15893,25 +14108,20 @@ export class PatchSyncEngine {
             this._docGlyphIndexByName &&
             this._docGlyphIndexById &&
             this._docGlyphDuplicateIds
-        ) {
+        )
             return;
-        }
         const byName = new Map<string, number>();
         const byId = new Map<string, number>();
         const duplicateIds = new Set<string>();
         for (let i = 0; i < glyphs.length; i += 1) {
             const g = glyphs[i];
             const name = g?.name;
-            if (typeof name === 'string' && !byName.has(name)) {
+            if (typeof name === 'string' && !byName.has(name))
                 byName.set(name, i);
-            }
             const id = g?.id;
             if (typeof id === 'string' && id) {
-                if (byId.has(id)) {
-                    duplicateIds.add(id);
-                } else {
-                    byId.set(id, i);
-                }
+                if (byId.has(id)) duplicateIds.add(id);
+                else byId.set(id, i);
             }
         }
         this._docGlyphIndexSource = glyphs;
@@ -15920,7 +14130,6 @@ export class PatchSyncEngine {
         this._docGlyphIndexById = byId;
         this._docGlyphDuplicateIds = duplicateIds;
     }
-
     private _isGlyphModeledInFontJson(
         glyphId: string,
         glyphName: string | null
@@ -15928,24 +14137,17 @@ export class PatchSyncEngine {
         const glyphs = Array.isArray(this._docView()?.glyphs)
             ? (this._docView()!.glyphs as Unsafe[])
             : null;
-        if (!glyphs) {
-            return false;
-        }
-        if (this._findFontJsonGlyphIndexById(glyphs, glyphId) >= 0) {
-            return true;
-        }
+        if (!glyphs) return false;
+        if (this._findFontJsonGlyphIndexById(glyphs, glyphId) >= 0) return true;
         if (glyphName) {
             const byNameIndex = this._findFontJsonGlyphIndexByName(
                 glyphs,
                 glyphName
             );
-            if (byNameIndex >= 0 && !glyphs[byNameIndex]?.id) {
-                return true;
-            }
+            if (byNameIndex >= 0 && !glyphs[byNameIndex]?.id) return true;
         }
         return false;
     }
-
     private _findFontJsonGlyphByName(
         glyphs: Unsafe[],
         glyphName: string
@@ -15953,7 +14155,6 @@ export class PatchSyncEngine {
         const index = this._findFontJsonGlyphIndexByName(glyphs, glyphName);
         return index >= 0 ? glyphs[index] : undefined;
     }
-
     private _findFontJsonGlyphIndex(
         glyphs: Unsafe[],
         key: string,
@@ -15965,9 +14166,7 @@ export class PatchSyncEngine {
                 ? this._docGlyphIndexByName!
                 : this._docGlyphIndexById!;
         const cached = indexMap.get(key);
-        if (cached !== undefined && glyphs[cached]?.[by] === key) {
-            return cached;
-        }
+        if (cached !== undefined && glyphs[cached]?.[by] === key) return cached;
         // A glyph name can be mutated in place on `_fontJson.glyphs` without
         // changing the array reference or length, so confirm misses against
         // the live array and rebuild the index only when it turns out stale.
@@ -15978,34 +14177,25 @@ export class PatchSyncEngine {
         }
         return liveIndex;
     }
-
     private _findFontJsonGlyphIndexByName(
         glyphs: Unsafe[],
         glyphName: string
     ): number {
         return this._findFontJsonGlyphIndex(glyphs, glyphName, 'name');
     }
-
     private _findFontJsonGlyphIndexById(
         glyphs: Unsafe[],
         glyphId: string
     ): number {
         return this._findFontJsonGlyphIndex(glyphs, glyphId, 'id');
     }
-
     private _patchGlyphFromYDoc(glyphName: string): boolean {
         const patched = this._patchGlyphFromYDocInner(glyphName);
-        if (patched) {
-            this._noteGlyphModelRebuilt([glyphName]);
-        }
+        if (patched) this._noteGlyphModelRebuilt([glyphName]);
         return patched;
     }
-
     private _patchGlyphFromYDocInner(glyphName: string): boolean {
-        if (!this._docView()) {
-            return false;
-        }
-
+        if (!this._docView()) return false;
         const fontRecord = this._docView() as Record<string, unknown>;
         const glyphs = Array.isArray(fontRecord.glyphs)
             ? (fontRecord.glyphs as Unsafe[])
@@ -16014,20 +14204,17 @@ export class PatchSyncEngine {
             fontRecord.glyphs = glyphs;
             this._invalidateFontJsonGlyphIndex();
         }
-
         let glyphIndex = this._findFontJsonGlyphIndexByName(glyphs, glyphName);
         const glyphSnapshot = this._readNormalizedGlyphSnapshotFromYDoc(
             glyphName,
             { ignoreExisting: true }
         );
-
         if (!glyphSnapshot) {
             const glyphId = this._glyphIdByName.get(glyphName) ?? null;
             if (glyphId) {
                 const byId = this._findFontJsonGlyphIndexById(glyphs, glyphId);
-                if (byId >= 0) {
-                    glyphIndex = byId;
-                } else if (glyphIndex >= 0 && glyphs[glyphIndex]?.id) {
+                if (byId >= 0) glyphIndex = byId;
+                else if (glyphIndex >= 0 && glyphs[glyphIndex]?.id) {
                     glyphIndex = glyphs.findIndex(
                         (glyph) =>
                             glyph?.id === glyphId ||
@@ -16041,7 +14228,6 @@ export class PatchSyncEngine {
             }
             return true;
         }
-
         // One entry per glyph: a glyph's room can name it by a name core has
         // already renamed (a catch-up older than the rename). Find the entry
         // by its immutable id too, and drop any second entry with that id,
@@ -16051,9 +14237,8 @@ export class PatchSyncEngine {
             (typeof (glyphSnapshot as { id?: unknown }).id === 'string'
                 ? ((glyphSnapshot as { id?: string }).id as string)
                 : null);
-        if (glyphIndex < 0 && glyphId) {
+        if (glyphIndex < 0 && glyphId)
             glyphIndex = this._findFontJsonGlyphIndexById(glyphs, glyphId);
-        }
         if (
             glyphId &&
             (this._docGlyphDuplicateIds?.has(glyphId) ||
@@ -16064,16 +14249,11 @@ export class PatchSyncEngine {
                 if (index !== glyphIndex && glyphs[index]?.id === glyphId) {
                     glyphs.splice(index, 1);
                     spliced = true;
-                    if (index < glyphIndex) {
-                        glyphIndex -= 1;
-                    }
+                    if (index < glyphIndex) glyphIndex -= 1;
                 }
             }
-            if (spliced) {
-                this._invalidateFontJsonGlyphIndex();
-            }
+            if (spliced) this._invalidateFontJsonGlyphIndex();
         }
-
         if (glyphIndex >= 0) {
             const existingGlyph = glyphs[glyphIndex];
             const prevName = existingGlyph?.name;
@@ -16106,25 +14286,20 @@ export class PatchSyncEngine {
                         glyphSnapshot
                     );
                 }
-            } else {
-                glyphs[glyphIndex] = glyphSnapshot;
-            }
+            } else glyphs[glyphIndex] = glyphSnapshot;
             if (
                 glyphs[glyphIndex]?.name !== prevName ||
                 glyphs[glyphIndex]?.id !== prevId
-            ) {
+            )
                 this._invalidateFontJsonGlyphIndex();
-            }
             return true;
         }
-
         const yGlyphsMap = this.fontMap.get('glyphs');
         if (!(yGlyphsMap instanceof Y.Map) && !this._heldGlyphDocCount()) {
             glyphs.push(glyphSnapshot);
             this._invalidateFontJsonGlyphIndex();
             return true;
         }
-
         // Prefer glyphOrder over Y.Map insertion order so newly added glyphs
         // land next to their namesake instead of at the end of the array.
         const glyphOrder = this.fontMap.get('glyphOrder');
@@ -16132,16 +14307,14 @@ export class PatchSyncEngine {
             glyphOrder instanceof Y.Array
                 ? glyphOrder.toArray().map(String)
                 : [];
-        if (orderedGlyphNames.length === 0) {
+        if (orderedGlyphNames.length === 0)
             orderedGlyphNames.push(...this._glyphIdByName.keys());
-        }
         const glyphOrderIndex = orderedGlyphNames.indexOf(glyphName);
         if (glyphOrderIndex < 0) {
             glyphs.push(glyphSnapshot);
             this._invalidateFontJsonGlyphIndex();
             return true;
         }
-
         this._ensureFontJsonGlyphIndex(glyphs);
         let indexByGlyphName = this._docGlyphIndexByName!;
         let insertIndex = -1;
@@ -16171,19 +14344,16 @@ export class PatchSyncEngine {
             this._noteFontJsonGlyphInserted(glyphs, newIdx, glyphSnapshot);
             return true;
         }
-
         glyphs.splice(insertIndex, 0, glyphSnapshot);
         this._noteFontJsonGlyphInserted(glyphs, insertIndex, glyphSnapshot);
         return true;
     }
-
     /**
      * Export the full Y.Doc state for bootstrapping a new window.
      */
     getFullState(): YjsUpdate {
         return this._encodeDocCached(this.yDoc).slice();
     }
-
     /**
      * Apply a full state snapshot (for new window bootstrap).
      * The receiving window should NOT call initFromJson() before this —
@@ -16198,7 +14368,6 @@ export class PatchSyncEngine {
             this._applyFullState(state)
         );
     }
-
     private _applyFullState(state: YjsUpdate): void {
         let applied = false;
         this._pushApplyKind(ApplyKind.Remote);
@@ -16227,17 +14396,14 @@ export class PatchSyncEngine {
             this._flushStrandedOutboxes();
         }
     }
-
     /** Encode the full Y.Doc state as a Yjs update binary. */
     encodeBridgeState(): YjsUpdate {
         return this.encodeDocumentState(FONT_CORE_DOCUMENT_ID);
     }
-
     /** Encode the Y.Doc state vector (compact — one entry per known client). */
     encodeBridgeStateVector(): YjsUpdate {
         return this.encodeDocumentStateVector(FONT_CORE_DOCUMENT_ID);
     }
-
     /**
      * Encode the minimal update diff that a peer (described by peerStateVector)
      * is missing. Returns an empty update if we have nothing new to share.
@@ -16247,12 +14413,10 @@ export class PatchSyncEngine {
         documentId: string = FONT_CORE_DOCUMENT_ID
     ): YjsUpdate {
         const doc = this._requireDocForId(documentId);
-        if (!peerStateVector?.byteLength) {
+        if (!peerStateVector?.byteLength)
             return this._encodeDocCached(doc).slice();
-        }
         return Y.encodeStateAsUpdate(doc, peerStateVector);
     }
-
     /**
      * Register a callback that will be called with every binary Yjs update
      * (both local edits and remote/undo changes) and the accompanying
@@ -16265,19 +14429,16 @@ export class PatchSyncEngine {
     setYjsWorkerCallback(cb: YjsWorkerCallback | null): void {
         this._yjsWorkerCallback = cb;
     }
-
     setWorkerDocumentReplaceCallback(
         cb: ((documentId: string, state: YjsUpdate) => void) | null
     ): void {
         this._workerDocumentReplaceCallback = cb;
     }
-
     setWorkerDocumentUnloadCallback(
         cb: ((documentIds: string[]) => void) | null
     ): void {
         this._workerDocumentUnloadCallback = cb;
     }
-
     /**
      * Apply a Yjs update directly to the Y.Doc without triggering compilation
      * or JSON synchronisation.  Used by CloudAdapter to re-seed the Y.Doc
@@ -16301,7 +14462,6 @@ export class PatchSyncEngine {
         // The whole state of the replaced engine's document.
         this._stateLoadedDocumentIds.add(documentId);
     }
-
     private _createOperationChangeLogEntry(
         operation: TransactionBufferedOperation,
         ctx: {
@@ -16401,7 +14561,6 @@ export class PatchSyncEngine {
             originatingLayerId: ctx.originatingDrawing.layerId
         });
     }
-
     applyLocalGeneratedYjsUpdate(
         update: YjsUpdate,
         operations: TransactionBufferedOperation[],
@@ -16428,9 +14587,8 @@ export class PatchSyncEngine {
         if (
             (!update?.length && !packets.length) ||
             !normalizedOperations.length
-        ) {
+        )
             return null;
-        }
         if (this._tx.kind === 'open') {
             throw new Error(
                 'applyLocalGeneratedYjsUpdate does not support open transactions'
@@ -16450,9 +14608,7 @@ export class PatchSyncEngine {
                 '[PatchSyncEngine] Refusing a worker update that spans several documents without one packet per document'
             );
         }
-
         const scopeInfo = this._deriveBufferedScope(normalizedOperations);
-
         const nextHistoryItemId = this._createHistoryItemId();
         const timestamp = Date.now();
         const undoSurfaceAffinity = this._resolveCommitUndoSurfaceAffinity({
@@ -16476,7 +14632,6 @@ export class PatchSyncEngine {
                     replaySetOnly: true
                 })
         );
-
         const uniqueDocumentIds = [
             ...new Set(
                 normalizedOperations.map((operation) =>
@@ -16547,14 +14702,11 @@ export class PatchSyncEngine {
                     !station ||
                     typeof station !== 'object' ||
                     Array.isArray(station)
-                ) {
+                )
                     return station;
-                }
                 const record = station as Record<string, unknown>;
                 const id = typeof record.id === 'string' ? record.id : '';
-                if (!id || !removedSet.has(id)) {
-                    return station;
-                }
+                if (!id || !removedSet.has(id)) return station;
                 const entry = kerningByStation.get(id);
                 return {
                     ...record,
@@ -16590,7 +14742,6 @@ export class PatchSyncEngine {
                 this._brokenScope
             );
         }
-
         this._pushApplyKind(ApplyKind.ManualEmit);
         try {
             // The worker's bytes never go out themselves: applying them here
@@ -16618,14 +14769,12 @@ export class PatchSyncEngine {
                 // Mirror _layoutSetPath's Layout 2 station-list kerning sync:
                 // write copied/new station kerning into kerning:* shards and
                 // delete removed stations' kerning so shards stay coherent.
-                for (const stationId of removedStationIds) {
+                for (const stationId of removedStationIds)
                     this._deleteStationKerning(stationId);
-                }
                 for (const station of nextStationsList) {
                     const id = (station as { id?: unknown } | null)?.id;
-                    if (typeof id === 'string' && !prevStationIds.has(id)) {
+                    if (typeof id === 'string' && !prevStationIds.has(id))
                         this._writeStationKerningFromValue(station);
-                    }
                 }
             }
             for (const documentId of postApplyDocIds) {
@@ -16642,9 +14791,8 @@ export class PatchSyncEngine {
                     targetDoc,
                     documentId,
                     () => {
-                        for (const operation of opsForDoc) {
+                        for (const operation of opsForDoc)
                             this._applyBufferedOperation(operation);
-                        }
                     },
                     this._originForDocument(documentId, scopeInfo.origin)
                 );
@@ -16664,7 +14812,6 @@ export class PatchSyncEngine {
             );
             this._onAfterSync?.({ syncedEntries: changeLogEntries });
             this._onDirty?.();
-
             if (
                 this._lastLocalUpdateLogIndex ===
                 localUpdateLogIndexBeforeCommit
@@ -16704,10 +14851,8 @@ export class PatchSyncEngine {
             this._popApplyKind();
         }
         this._flushStrandedOutboxes();
-
         return this._buildCommitResult(changeLogEntries);
     }
-
     private _buildCommitResult(
         changeLogEntries: ChangeLogEntry[]
     ): TransactionCommitResult {
@@ -16736,27 +14881,20 @@ export class PatchSyncEngine {
             ]
         };
     }
-
     // ── Change log ───────────────────────────────────────────────
-
     /** Get the full change log. */
     getChangeLog(): ChangeLogEntry[] {
         return this._changeLog;
     }
-
     getCollaborationLog(): CollaborationLogItem[] {
         return this._collaborationLog;
     }
-
     getChangeLogForGlyph(glyphName?: string | null): ChangeLogEntry[] {
-        if (!glyphName) {
-            return this._changeLog;
-        }
+        if (!glyphName) return this._changeLog;
         return this._changeLog.filter(
             (entry) => this._deriveGlyphNameFromPath(entry.path) === glyphName
         );
     }
-
     /** Import change log entries (e.g. from another window). */
     importChangeLog(entries: ChangeLogEntry[]): void {
         this._changeLog = entries.map((entry) =>
@@ -16767,7 +14905,6 @@ export class PatchSyncEngine {
         this._historyGlyphNames = null;
         this._notifyChangeLogListeners();
     }
-
     /**
      * Export collaborator-touch and station-id history metadata shifted to a
      * linked-window bootstrap change-log slice starting at `sliceStartIndex`.
@@ -16805,13 +14942,10 @@ export class PatchSyncEngine {
         if (this._stationIdByHistoryEntryId.size > 0) {
             for (let i = offset; i < this._changeLog.length; i += 1) {
                 const entryId = this._changeLog[i]?.id;
-                if (typeof entryId !== 'number') {
-                    continue;
-                }
+                if (typeof entryId !== 'number') continue;
                 const stationId = this._stationIdByHistoryEntryId.get(entryId);
-                if (stationId) {
+                if (stationId)
                     stationIdByHistoryEntryId.push([entryId, stationId]);
-                }
             }
         }
         return {
@@ -16823,7 +14957,6 @@ export class PatchSyncEngine {
                 : undefined)
         };
     }
-
     /**
      * Install collaborator-touch and station-id history metadata received
      * alongside `importChangeLog` during linked-window bootstrap.
@@ -16831,9 +14964,7 @@ export class PatchSyncEngine {
     importCollaboratorTouchState(
         snapshot: CollaboratorTouchSnapshot | null | undefined
     ): void {
-        if (!snapshot || typeof snapshot !== 'object') {
-            return;
-        }
+        if (!snapshot || typeof snapshot !== 'object') return;
         const maxSeq = this._changeLog.length;
         this._collaboratorTouches = Array.isArray(snapshot.touches)
             ? snapshot.touches
@@ -16884,35 +15015,29 @@ export class PatchSyncEngine {
                     typeof pair[0] === 'number' &&
                     typeof pair[1] === 'string' &&
                     pair[1].length > 0
-                ) {
+                )
                     this._stationIdByHistoryEntryId.set(pair[0], pair[1]);
-                }
             }
         }
     }
-
     importCollaborationMessages(messages: CollaborationLogItem[]): void {
         this._collaborationLog = [...messages];
         this._notifyCollaborationLogListeners();
     }
-
     mergeImportedCollaborationMessages(messages: CollaborationLogItem[]): void {
         const existing = new Map<string, CollaborationLogItem>();
-        for (const item of [...messages, ...this._collaborationLog]) {
+        for (const item of [...messages, ...this._collaborationLog])
             existing.set(item.id, item);
-        }
         this._collaborationLog = [...existing.values()].sort(
             (left, right) => left.timestamp - right.timestamp
         );
         this._notifyCollaborationLogListeners();
     }
-
     private _getNewChangeLogEntriesForLocalUpdate(): ChangeLogEntry[] {
         const entries = this._changeLog.slice(this._lastLocalUpdateLogIndex);
         this._lastLocalUpdateLogIndex = this._changeLog.length;
         return entries;
     }
-
     /** Reset state (for tests). */
     reset(): void {
         this._changeLog = [];
@@ -16933,9 +15058,7 @@ export class PatchSyncEngine {
         this._notifyChangeLogListeners();
         this._notifyCollaborationLogListeners();
     }
-
     // ── Internal ─────────────────────────────────────────────────
-
     /**
      * Convert a babelfont JSON path to a Y.Doc path.
      *
@@ -16963,10 +15086,8 @@ export class PatchSyncEngine {
                 ];
             }
         }
-
         return path;
     }
-
     /**
      * Sync the local babelfont JSON from the current Y.Doc state.
      * Called after remote updates or undo/redo.
@@ -17000,12 +15121,10 @@ export class PatchSyncEngine {
               ? normalizeWorkerReplayTargets([scopeHints])
               : [];
         if (!this._docView()) return;
-
         const fingerprintTargets =
             normalizedScopeHints.length > 0 ? normalizedScopeHints : null;
         const previousFingerprintSnapshot =
             this._collectDrawingFingerprintSnapshot(fingerprintTargets);
-
         // Fast path: only reconstruct the touched drawings from Y.Doc.
         if (
             normalizedScopeHints.length > 0 &&
@@ -17020,12 +15139,10 @@ export class PatchSyncEngine {
             );
             return;
         }
-
         throw new Error(
             'Steady-state Yjs synchronization requires valid drawing scope hints.'
         );
     }
-
     private _canPatchDrawingFromYDoc(scopeHint: {
         glyphName: string;
         layerId: string;
@@ -17045,54 +15162,35 @@ export class PatchSyncEngine {
             )
         );
     }
-
     private _patchDrawingFromYDoc(scopeHint: {
         glyphName: string;
         layerId: string;
     }): boolean {
         const patched = this._patchDrawingFromYDocInner(scopeHint);
-        if (patched) {
-            this._noteGlyphModelRebuilt([scopeHint.glyphName]);
-        }
+        if (patched) this._noteGlyphModelRebuilt([scopeHint.glyphName]);
         return patched;
     }
-
     private _patchDrawingFromYDocInner(scopeHint: {
         glyphName: string;
         layerId: string;
     }): boolean {
         const glyphMap = this._glyphMapForName(scopeHint.glyphName);
-        if (!(glyphMap instanceof Y.Map)) {
-            return false;
-        }
-
+        if (!(glyphMap instanceof Y.Map)) return false;
         const drawingsMap = glyphMap.get('layers');
-        if (!(drawingsMap instanceof Y.Map)) {
-            return false;
-        }
-
+        if (!(drawingsMap instanceof Y.Map)) return false;
         const drawingMap = drawingsMap.get(scopeHint.layerId);
-        if (!(drawingMap instanceof Y.Map)) {
-            return false;
-        }
-
+        if (!(drawingMap instanceof Y.Map)) return false;
         const glyphs = (this._docView() as Unsafe).glyphs as
             Unsafe[] | undefined;
         const glyphIdx = glyphs
             ? this._findFontJsonGlyphIndexByName(glyphs, scopeHint.glyphName)
             : -1;
-        if (glyphIdx < 0 || !glyphs) {
-            return false;
-        }
-
+        if (glyphIdx < 0 || !glyphs) return false;
         const drawings = glyphs[glyphIdx].layers as Unsafe[] | undefined;
         const drawingIdx =
             drawings?.findIndex((l: Unsafe) => l.id === scopeHint.layerId) ??
             -1;
-        if (drawingIdx < 0 || !drawings) {
-            return false;
-        }
-
+        if (drawingIdx < 0 || !drawings) return false;
         const patchedDrawing = this._normalizeDrawingSnapshot(
             scopeHint.layerId,
             fromYDrawing(drawingMap),
@@ -17102,7 +15200,6 @@ export class PatchSyncEngine {
             true,
             true
         ) as Unsafe;
-
         if (
             getRustDocHandle(drawings) === null &&
             drawings[drawingIdx] &&
@@ -17116,12 +15213,9 @@ export class PatchSyncEngine {
                 drawings[drawingIdx] as Record<string, unknown>,
                 patchedDrawing as Record<string, unknown>
             );
-        } else {
-            drawings[drawingIdx] = patchedDrawing;
-        }
+        } else drawings[drawingIdx] = patchedDrawing;
         return true;
     }
-
     /**
      * Show another window's uncommitted drawings in this window's model
      * without recording a change or touching the documents. The commit that
@@ -17146,7 +15240,6 @@ export class PatchSyncEngine {
         });
         modelDrawing.invalidateContentCaches?.();
     }
-
     applyLivePreviewDrawings(
         records: Array<{
             glyphName: string;
@@ -17156,9 +15249,7 @@ export class PatchSyncEngine {
     ): void {
         const fontModel = (window as Unsafe).fontManager?.currentFont
             ?.fontModel;
-        if (!fontModel) {
-            return;
-        }
+        if (!fontModel) return;
         withSuppressedModelRecording(() => {
             for (const record of records) {
                 const modelDrawing = fontModel
@@ -17168,14 +15259,12 @@ export class PatchSyncEngine {
                 if (
                     !modelDrawing ||
                     typeof modelDrawing.syncFromEditorDrawingData !== 'function'
-                ) {
+                )
                     continue;
-                }
                 this._applyDrawingDataToModelDrawing(modelDrawing, data);
             }
         });
     }
-
     /** The model drawings go back to what the documents hold. */
     /**
      * A drawing as its document holds it, decoded to drawing JSON, or null
@@ -17188,9 +15277,7 @@ export class PatchSyncEngine {
         const drawingsMap = this._glyphMapForName(glyphName)?.get('layers');
         const drawingMap =
             drawingsMap instanceof Y.Map ? drawingsMap.get(drawingId) : null;
-        if (!(drawingMap instanceof Y.Map)) {
-            return null;
-        }
+        if (!(drawingMap instanceof Y.Map)) return null;
         // A drawing that breaks an invariant throws here too: diagnostics
         // must show the damage, not hide it.
         return this._normalizeDrawingSnapshot(
@@ -17202,7 +15289,6 @@ export class PatchSyncEngine {
             true
         ) as Record<string, unknown>;
     }
-
     /**
      * Where a model drawing departs from what its document holds, in words,
      * or null when they match (fuzz and e2e diagnostics).
@@ -17222,7 +15308,6 @@ export class PatchSyncEngine {
             )
         };
     }
-
     /** The touched drawings of a remote update, as stored after it (collab-trace.ts). */
     private _traceRemoteUpdate(
         kind: string,
@@ -17235,14 +15320,10 @@ export class PatchSyncEngine {
         for (const entry of entries) {
             const path = String(entry.path || '');
             const glyphName = this._deriveGlyphNameFromPath(path);
-            if (!glyphName) {
-                continue;
-            }
+            if (!glyphName) continue;
             glyphNames.add(glyphName);
             const drawingId = this._deriveDrawingIdFromPath(path);
-            if (drawingId) {
-                drawings.set(`${glyphName}/${drawingId}`, '');
-            }
+            if (drawingId) drawings.set(`${glyphName}/${drawingId}`, '');
         }
         const glyphs = Array.isArray((this._docView() as Unsafe)?.glyphs)
             ? ((this._docView() as Unsafe).glyphs as Unsafe[])
@@ -17277,7 +15358,6 @@ export class PatchSyncEngine {
             stored: Object.fromEntries(drawings)
         });
     }
-
     /**
      * Write drawings the model shows ahead of the documents into them, and
      * send them. For a collaborator cascade whose stored result never caught
@@ -17295,9 +15375,7 @@ export class PatchSyncEngine {
         this._assertLocalWriteAllowed('edit');
         const fontModel = (window as Unsafe).fontManager?.currentFont
             ?.fontModel;
-        if (!fontModel || !this._docView()) {
-            return [];
-        }
+        if (!fontModel || !this._docView()) return [];
         const knownDiffering = options?.knownDiffering === true;
         // Suspend LRU glyph-doc eviction for the batch so waking >64 target
         // glyphs cannot destroy earlier woken docs before their writes land.
@@ -17326,9 +15404,8 @@ export class PatchSyncEngine {
                     !doc ||
                     !(drawingMap instanceof Y.Map) ||
                     !modelDrawing
-                ) {
+                )
                     continue;
-                }
                 const record = (
                     typeof modelDrawing.toJSON === 'function'
                         ? modelDrawing.toJSON()
@@ -17338,17 +15415,14 @@ export class PatchSyncEngine {
                     !knownDiffering &&
                     drawingFingerprint(record) ===
                         drawingFingerprint(fromYDrawing(drawingMap))
-                ) {
+                )
                     continue;
-                }
                 const writes = pendingWrites.get(glyphId) ?? [];
                 writes.push({ target, drawingMap, record });
                 pendingWrites.set(glyphId, writes);
             }
             const written: Array<{ glyphName: string; layerId: string }> = [];
-            if (!pendingWrites.size) {
-                return written;
-            }
+            if (!pendingWrites.size) return written;
             for (const glyphId of pendingWrites.keys()) {
                 assertDocumentWritable(
                     this._liveGlyphDoc(glyphId)!,
@@ -17429,7 +15503,6 @@ export class PatchSyncEngine {
             return written;
         });
     }
-
     /**
      * True when the model shows this drawing other than its document.
      * Inspects dormant shards via a short-lived temporary Y.Doc so checking
@@ -17446,9 +15519,7 @@ export class PatchSyncEngine {
             ?.findDrawingById?.(target.layerId);
         const glyphId = this._glyphIdByName.get(target.glyphName);
         const shard = glyphId ? this._glyphShards.get(glyphId) : undefined;
-        if (!shard || !modelDrawing) {
-            return false;
-        }
+        if (!shard || !modelDrawing) return false;
         const record =
             typeof modelDrawing.toJSON === 'function'
                 ? modelDrawing.toJSON()
@@ -17463,9 +15534,7 @@ export class PatchSyncEngine {
                     drawingFingerprint(fromYDrawing(drawingMap))
             );
         };
-        if (shard.kind === 'live') {
-            return differsFromDoc(shard.doc);
-        }
+        if (shard.kind === 'live') return differsFromDoc(shard.doc);
         const tempDoc = new Y.Doc();
         try {
             Y.applyUpdate(tempDoc, shard.bytes);
@@ -17474,15 +15543,12 @@ export class PatchSyncEngine {
             tempDoc.destroy();
         }
     }
-
     revertLivePreviewDrawings(
         targets: Array<{ glyphName: string; layerId: string }>
     ): void {
         // The Yjs documents are the authority; the stored JSON may share
         // objects with the model drawings the preview just replaced.
-        for (const target of targets) {
-            this._patchDrawingFromYDoc(target);
-        }
+        for (const target of targets) this._patchDrawingFromYDoc(target);
         this._syncPatchedDrawingsIntoObjectModel(targets);
         // CW-13: In shared-memory unified mode, an interleaved remote commit
         // during a live preview can publish the previewed DOC_STORE into
@@ -17519,7 +15585,6 @@ export class PatchSyncEngine {
                 });
         }
     }
-
     private _syncPatchedDrawingsIntoObjectModel(
         scopeHints: Array<{ glyphName: string; layerId: string }>
     ): void {
@@ -17528,31 +15593,20 @@ export class PatchSyncEngine {
         const glyphs = Array.isArray((this._docView() as Unsafe)?.glyphs)
             ? ((this._docView() as Unsafe).glyphs as Unsafe[])
             : [];
-        if (!fontModel || glyphs.length === 0) {
-            return;
-        }
-
+        if (!fontModel || glyphs.length === 0) return;
         const sharesBackingDrawing = (a: unknown, b: unknown): boolean => {
-            if (a === b) {
-                return true;
-            }
+            if (a === b) return true;
             const handleA = getRustDocHandle(a);
-            if (handleA === null || handleA !== getRustDocHandle(b)) {
+            if (handleA === null || handleA !== getRustDocHandle(b))
                 return false;
-            }
             const pathA = getRustDocPath(a);
             const pathB = getRustDocPath(b);
-            if (!pathA || !pathB || pathA.length !== pathB.length) {
-                return false;
-            }
+            if (!pathA || !pathB || pathA.length !== pathB.length) return false;
             for (let i = 0; i < pathA.length; i++) {
-                if (pathA[i] !== pathB[i]) {
-                    return false;
-                }
+                if (pathA[i] !== pathB[i]) return false;
             }
             return true;
         };
-
         withSuppressedModelRecording(() => {
             for (const scopeHint of scopeHints) {
                 const modelDrawing = fontModel
@@ -17565,15 +15619,11 @@ export class PatchSyncEngine {
                 const storedDrawing = storedGlyph?.layers?.find(
                     (drawing: Unsafe) => drawing?.id === scopeHint.layerId
                 );
-                if (!modelDrawing || !storedDrawing) {
-                    continue;
-                }
-
+                if (!modelDrawing || !storedDrawing) continue;
                 if (sharesBackingDrawing(modelDrawing.data, storedDrawing)) {
                     modelDrawing.invalidateContentCaches?.();
                     continue;
                 }
-
                 if (
                     typeof modelDrawing.syncFromEditorDrawingData === 'function'
                 ) {
@@ -17583,33 +15633,24 @@ export class PatchSyncEngine {
                     );
                     continue;
                 }
-
                 const rawDrawingData = modelDrawing.toJSON?.();
-                if (rawDrawingData && typeof rawDrawingData === 'object') {
+                if (rawDrawingData && typeof rawDrawingData === 'object')
                     Object.assign(rawDrawingData, storedDrawing);
-                }
                 modelDrawing.invalidateContentCaches?.();
             }
         });
     }
-
     private _syncPatchedDrawingTargetsFromYDoc(
         scopeHints: Array<{ glyphName: string; layerId: string }>
     ): Array<{ glyphName: string; layerId: string }> {
         const normalizedScopeHints = normalizeWorkerReplayTargets(scopeHints);
-        if (!normalizedScopeHints.length || !this._docView()) {
-            return [];
-        }
-
+        if (!normalizedScopeHints.length || !this._docView()) return [];
         const previousFingerprintSnapshot =
             this._collectDrawingFingerprintSnapshot(normalizedScopeHints);
         const patchedScopeHints = normalizedScopeHints.filter((scopeHint) =>
             this._patchDrawingFromYDoc(scopeHint)
         );
-        if (!patchedScopeHints.length) {
-            return [];
-        }
-
+        if (!patchedScopeHints.length) return [];
         this._syncPatchedDrawingsIntoObjectModel(patchedScopeHints);
         this._emitDrawingFingerprintChangedEvents(
             previousFingerprintSnapshot,
@@ -17617,30 +15658,23 @@ export class PatchSyncEngine {
         );
         return patchedScopeHints;
     }
-
     private _syncPatchedDrawingTargetsOnce(
         targets: Array<{ glyphName: string; layerId: string }>,
         syncedTargets?: Set<string>
     ): void {
-        if (!targets.length) {
-            return;
-        }
+        if (!targets.length) return;
         const unsynced = syncedTargets
             ? targets.filter(
                   (t) => !syncedTargets.has(`${t.glyphName}\0${t.layerId}`)
               )
             : targets;
-        if (!unsynced.length) {
-            return;
-        }
+        if (!unsynced.length) return;
         const patched = this._syncPatchedDrawingTargetsFromYDoc(unsynced);
         if (syncedTargets) {
-            for (const t of patched) {
+            for (const t of patched)
                 syncedTargets.add(`${t.glyphName}\0${t.layerId}`);
-            }
         }
     }
-
     /** Explicit history wipe: drops every undo and redo target. Rebaseline must not call this implicitly. */
     truncateUndoHistory(): void {
         this._changeLog = [];
@@ -17652,20 +15686,14 @@ export class PatchSyncEngine {
         this._lastLocalUpdateLogIndex = 0;
         this._notifyChangeLogListeners();
     }
-
     mergeRemoteUpdates(updates: Uint8Array[]): void {
-        if (!updates.length) {
-            return;
-        }
+        if (!updates.length) return;
         this._withGlyphModelRebuild('remote-update', null, () =>
             this._mergeRemoteUpdates(updates)
         );
     }
-
     private _mergeRemoteUpdates(updates: Uint8Array[]): void {
-        if (!updates.length) {
-            return;
-        }
+        if (!updates.length) return;
         this._pushApplyKind(ApplyKind.Remote);
         try {
             for (const update of updates) {
@@ -17686,20 +15714,14 @@ export class PatchSyncEngine {
             this._popApplyKind();
         }
     }
-
     private _deriveUndoScope(
         glyphName: string | null,
         drawingId: string | null
     ): UndoScope {
-        if (!glyphName) {
-            return 'font';
-        }
-        if (drawingId) {
-            return 'layer';
-        }
+        if (!glyphName) return 'font';
+        if (drawingId) return 'layer';
         return 'glyph';
     }
-
     private _resolveCommitUndoSurfaceAffinity(options: {
         label?: string | null;
         historyTarget?: TransactionHistoryTarget | null;
@@ -17731,7 +15753,6 @@ export class PatchSyncEngine {
             )
         });
     }
-
     private _resolveCommitOriginatingDrawing(
         operations: TransactionBufferedOperation[]
     ): { glyphName: string | null; layerId: string | null } {
@@ -17753,7 +15774,6 @@ export class PatchSyncEngine {
             operations
         });
     }
-
     private _collabSubmitPlugin(): {
         getId?: () => string;
         canSubmitCollabUpdate?: (
@@ -17774,26 +15794,19 @@ export class PatchSyncEngine {
             | undefined;
         return plugin ?? null;
     }
-
     private _askCollabSubmitPermission(
         requests: CollabSubmitRequest[]
     ): CollabSubmitDecision {
-        if (!requests.length) {
-            return { allowed: true };
-        }
+        if (!requests.length) return { allowed: true };
         const plugin = this._collabSubmitPlugin();
-        if (typeof plugin?.canSubmitCollabUpdate !== 'function') {
+        if (typeof plugin?.canSubmitCollabUpdate !== 'function')
             return { allowed: true };
-        }
         if (plugin.getId?.() === 'cloud') {
             const settingsDecision = evaluateCollabSubmit(requests);
-            if (!settingsDecision.allowed) {
-                return settingsDecision;
-            }
+            if (!settingsDecision.allowed) return settingsDecision;
         }
         return plugin.canSubmitCollabUpdate(requests);
     }
-
     /**
      * A refused commit wrote nothing to any document; only the model still
      * shows it. Read the model back from the documents and tell the plugin.
@@ -17806,11 +15819,9 @@ export class PatchSyncEngine {
         );
         this._onAfterSync?.();
         const plugin = this._collabSubmitPlugin();
-        if (typeof plugin?.notifyCollabSubmitRejected === 'function') {
+        if (typeof plugin?.notifyCollabSubmitRejected === 'function')
             plugin.notifyCollabSubmitRejected(decision);
-        }
     }
-
     /** Every room a commit's operations write, in first-write order. */
     private _documentIdsTouchedByOperations(
         operations: TransactionBufferedOperation[]
@@ -17826,16 +15837,13 @@ export class PatchSyncEngine {
                 this._ensureLayoutDoc(extraId);
                 docsTouched.add(extraId);
             }
-            if (isLayoutDocumentId(documentId)) {
+            if (isLayoutDocumentId(documentId))
                 this._ensureLayoutDoc(documentId);
-            }
-            if (operation.op === 'remove' && this._isGlyphRootPath(applyPath)) {
+            if (operation.op === 'remove' && this._isGlyphRootPath(applyPath))
                 docsTouched.add(FONT_CORE_DOCUMENT_ID);
-            }
         }
         return docsTouched;
     }
-
     /**
      * The submit limits judged before a commit writes anything: per room,
      * the JSON size of the values it writes, and when that is past the
@@ -17895,13 +15903,10 @@ export class PatchSyncEngine {
                     this._lastEncodedShardBytes.get(documentId) || 0,
                 packetBytes: size.total,
                 encodeFullShard: () => {
-                    if (!doc) {
-                        return size.total;
-                    }
+                    if (!doc) return size.total;
                     let replaced = 0;
-                    for (const item of size.operations) {
+                    for (const item of size.operations)
                         replaced += jsonByteLength(item.oldValue);
-                    }
                     return Math.max(
                         0,
                         collectedEncodedByteLength(doc) + size.total - replaced
@@ -17915,7 +15920,6 @@ export class PatchSyncEngine {
             };
         });
     }
-
     /**
      * A throw inside a local write that already wrote leaves its document
      * part written and unsendable: the document is marked broken and the
@@ -17949,7 +15953,6 @@ export class PatchSyncEngine {
             throw error;
         }
     }
-
     private _queueOrCommitOperations(
         operations: TransactionBufferedOperation[],
         label?: string | null,
@@ -17960,10 +15963,7 @@ export class PatchSyncEngine {
         const normalizedOperations = operations
             .filter((operation) => operation.path.length > 0)
             .map((operation) => this._normalizeBufferedOperation(operation));
-        if (!normalizedOperations.length) {
-            return null;
-        }
-
+        if (!normalizedOperations.length) return null;
         if (this._tx.kind === 'open' && !commitImmediately) {
             // Clone values before buffering — the model may mutate while the
             // transaction is still open. Callers that already deep-cloned
@@ -17996,7 +15996,6 @@ export class PatchSyncEngine {
             );
             return null;
         }
-
         const openTx = this._tx.kind === 'open' ? this._tx : null;
         return this._commitOperations(
             normalizedOperations,
@@ -18009,7 +16008,6 @@ export class PatchSyncEngine {
             skipTransactionFinalizer
         );
     }
-
     private _normalizeBufferedOperation(
         operation: TransactionBufferedOperation
     ): TransactionBufferedOperation {
@@ -18036,7 +16034,6 @@ export class PatchSyncEngine {
             originatingLayerId: operation.originatingLayerId ?? null
         };
     }
-
     private _cloneBufferedOperation(
         operation: TransactionBufferedOperation
     ): TransactionBufferedOperation {
@@ -18056,7 +16053,6 @@ export class PatchSyncEngine {
                     : cloneHistoryValue(operation.applyNewValue)
         };
     }
-
     /**
      * One history row for every document this commit touches. Shard packets
      * still go out separately; they are not additional collaboration commits.
@@ -18065,9 +16061,7 @@ export class PatchSyncEngine {
         entries: ChangeLogEntry[],
         packets: Array<{ documentId: string; update: YjsUpdate }>
     ): void {
-        if (!packets.length) {
-            return;
-        }
+        if (!packets.length) return;
         const collaborationMessage =
             createCollaborationMessageEnvelopeFromChangeLogEntries(entries, {
                 localSequence: this._nextCollaborationMessageSequence++,
@@ -18087,7 +16081,6 @@ export class PatchSyncEngine {
             )
         ]);
     }
-
     private _commitOperations(
         operations: TransactionBufferedOperation[],
         label: string | null,
@@ -18116,7 +16109,6 @@ export class PatchSyncEngine {
             this._commitDepth -= 1;
         }
     }
-
     private _commitOperationsInner(
         operations: TransactionBufferedOperation[],
         label: string | null,
@@ -18133,9 +16125,7 @@ export class PatchSyncEngine {
         const activeTx = this._tx.kind !== 'idle' ? this._tx : null;
         const txIntents = activeTx ? activeTx.intents : {};
         const hasIntents = Object.keys(txIntents).length > 0;
-        if (!normalizedOperations.length && !hasIntents) {
-            return null;
-        }
+        if (!normalizedOperations.length && !hasIntents) return null;
         if (!this._isApplyingRemote && this._readOnlyReason !== null) {
             // Refused before anything is written. The model already shows
             // the edit, so it is read back from the documents first, as a
@@ -18148,7 +16138,6 @@ export class PatchSyncEngine {
             this._onAfterSync?.();
             this._assertLocalWriteAllowed(label ? `edit “${label}”` : 'edit');
         }
-
         let finalizedOperations = normalizedOperations;
         if (this._transactionFinalizer && !skipTransactionFinalizer) {
             const derivedOperations = this._transactionFinalizer(
@@ -18178,7 +16167,6 @@ export class PatchSyncEngine {
                 ];
             }
         }
-
         // Snapshot-mode operations carry a full drawing/glyph object and are
         // always material changes, so skip the no-op reduction. Default-mode
         // property changes (e.g. feature code edits) may be no-ops and still
@@ -18197,10 +16185,7 @@ export class PatchSyncEngine {
             skipNoOpReduction || hasPythonSyntheticOps
                 ? finalizedOperations
                 : this._reduceToNetChangingOperations(finalizedOperations);
-        if (!effectiveOperations.length) {
-            return null;
-        }
-
+        if (!effectiveOperations.length) return null;
         const routedOperations =
             this._routeOperationsThroughPendingRenames(effectiveOperations);
         // Permission is decided before anything is written: a refused commit
@@ -18214,7 +16199,6 @@ export class PatchSyncEngine {
                 return null;
             }
         }
-
         // A write into a glyph without a document or into a broken document
         // throws here, before cloning history entries or recording an
         // uncommitted edit.
@@ -18228,9 +16212,7 @@ export class PatchSyncEngine {
                 this._brokenScope
             );
         }
-
         const scopeInfo = this._deriveBufferedScope(effectiveOperations);
-
         const nextHistoryItemId =
             historyItemId ?? this._getCurrentHistoryItemId();
         const timestamp = Date.now();
@@ -18268,7 +16250,6 @@ export class PatchSyncEngine {
                     fallbackCompileEditType: activeTx?.compileEditType ?? null
                 })
         );
-
         const glyphNameRemaps = routedOperations.flatMap((operation) => {
             const applyPath = this._toYDocPath(
                 operation.applyPath ?? operation.path
@@ -18277,14 +16258,11 @@ export class PatchSyncEngine {
                 applyPath.length !== 3 ||
                 applyPath[0] !== 'glyphs' ||
                 applyPath[2] !== 'name'
-            ) {
+            )
                 return [];
-            }
             const oldName = String(applyPath[1]);
             const glyphId = this._glyphIdByName.get(oldName);
-            if (!glyphId) {
-                return [];
-            }
+            if (!glyphId) return [];
             return [
                 {
                     glyphId,
@@ -18293,7 +16271,6 @@ export class PatchSyncEngine {
                 }
             ];
         });
-
         const revisionTokensForCommit = this._isApplyingRemote
             ? []
             : this._allocateGlyphRevisionTokens(
@@ -18333,9 +16310,7 @@ export class PatchSyncEngine {
                 for (const extraDocId of this._extraLayoutDocumentIds(
                     applyPath
                 )) {
-                    if (extraDocId === primaryDocId) {
-                        continue;
-                    }
+                    if (extraDocId === primaryDocId) continue;
                     let extraEntries = entriesByDocumentId.get(extraDocId);
                     if (!extraEntries) {
                         extraEntries = [];
@@ -18345,7 +16320,6 @@ export class PatchSyncEngine {
                 }
             }
         }
-
         let renewedGlyphOrder = false;
         const commitGlyphCatalog =
             revisionByGlyphId.size > 0
@@ -18368,9 +16342,8 @@ export class PatchSyncEngine {
                     documentId,
                     () => {
                         for (const operation of geometryOps) {
-                            if (this._applyBufferedOperation(operation)) {
+                            if (this._applyBufferedOperation(operation))
                                 renewedGlyphOrder = true;
-                            }
                         }
                         if (stampRevision && glyphIdForDoc) {
                             const sync = doc.getMap(GLYPH_SYNC_MAP_KEY);
@@ -18380,9 +16353,8 @@ export class PatchSyncEngine {
                             if (
                                 generation != null &&
                                 sync.get('generation') !== generation
-                            ) {
+                            )
                                 sync.set('generation', generation);
-                            }
                         }
                     },
                     this._originForDocument(documentId, scopeInfo.origin)
@@ -18391,14 +16363,10 @@ export class PatchSyncEngine {
         } finally {
             this._popApplyKind();
         }
-        if (renewedGlyphOrder) {
-            docsTouched.add(FONT_CORE_DOCUMENT_ID);
-        }
-
+        if (renewedGlyphOrder) docsTouched.add(FONT_CORE_DOCUMENT_ID);
         // Append to history only after every document transaction succeeded so
         // a write error never leaves phantom uncommitted entries in _changeLog.
         this._appendChangeLogEntries(changeLogEntries);
-
         // Every commit is sent, a commit made while a remote update applies
         // included: each touched room's packet is its queued updates.
         this._lastLocalUpdateLogIndex = this._changeLog.length;
@@ -18508,13 +16476,10 @@ export class PatchSyncEngine {
                 reusePreStampedTokens ? revisionTokensForCommit : undefined
             );
         } finally {
-            for (const remap of glyphNameRemaps) {
+            for (const remap of glyphNameRemaps)
                 this._deleteGlyphNameIfOwned(remap.oldName, remap.glyphId);
-            }
             for (const remap of glyphNameRemaps) {
-                if (!remap.newName) {
-                    continue;
-                }
+                if (!remap.newName) continue;
                 this._glyphIdByName.set(remap.newName, remap.glyphId);
                 this._glyphNameById.set(remap.glyphId, remap.newName);
             }
@@ -18525,11 +16490,8 @@ export class PatchSyncEngine {
                     releaseCatalogDefer,
                     releaseCatalogDefer
                 );
-            } else {
-                releaseCatalogDefer();
-            }
+            } else releaseCatalogDefer();
         }
-
         if (!this._isApplyingRemote) {
             // The commit reads back what it just wrote.
             this._withGlyphModelRebuild(
@@ -18539,10 +16501,8 @@ export class PatchSyncEngine {
                 { silent: true }
             );
         }
-
         this._flushDestroyedGlyphDocs();
         this._onDirty?.();
-
         if (this._liveBurstDrawings.size > 0 && !this._isApplyingRemote) {
             this._finalizeLiveBursts(
                 changeLogEntries
@@ -18553,50 +16513,35 @@ export class PatchSyncEngine {
                 nextHistoryItemId
             );
         }
-
         if (effectiveOperations.length === 1) {
             console.log(
                 `[PatchSyncEngine] Change recorded: ${joinPathWithGlyphSeparator(effectiveOperations[0].path)}`
             );
         }
-
         return this._buildCommitResult(changeLogEntries);
     }
-
     private _deriveWorkerReplayTargets(
         operation: TransactionBufferedOperation
     ): WorkerReplayTarget[] {
         const explicitTargets = normalizeWorkerReplayTargets(
             operation.workerReplayTargets
         );
-        if (explicitTargets.length) {
-            return explicitTargets;
-        }
-
+        if (explicitTargets.length) return explicitTargets;
         const applyPath = operation.applyPath ?? operation.path;
         const glyphName = deriveGlyphName(applyPath);
         const drawingId = deriveDrawingId(applyPath);
-
-        if (glyphName && drawingId) {
-            return [{ glyphName, layerId: drawingId }];
-        }
-
+        if (glyphName && drawingId) return [{ glyphName, layerId: drawingId }];
         if (
             operation.applyMode !== 'glyph-snapshot' ||
             operation.op !== 'set' ||
             !glyphName
-        ) {
+        )
             return [];
-        }
-
         const glyphSnapshot =
             operation.applyNewValue === undefined
                 ? operation.newValue
                 : operation.applyNewValue;
-        if (!glyphSnapshot || typeof glyphSnapshot !== 'object') {
-            return [];
-        }
-
+        if (!glyphSnapshot || typeof glyphSnapshot !== 'object') return [];
         const drawings = Array.isArray((glyphSnapshot as Unsafe).layers)
             ? ((glyphSnapshot as Unsafe).layers as Unsafe[])
             : [];
@@ -18615,7 +16560,6 @@ export class PatchSyncEngine {
             })
         );
     }
-
     private _reduceToNetChangingOperations(
         operations: TransactionBufferedOperation[]
     ): TransactionBufferedOperation[] {
@@ -18625,13 +16569,10 @@ export class PatchSyncEngine {
         ): boolean => {
             const minLen = Math.min(a.length, b.length);
             for (let i = 0; i < minLen; i += 1) {
-                if (String(a[i]) !== String(b[i])) {
-                    return false;
-                }
+                if (String(a[i]) !== String(b[i])) return false;
             }
             return true;
         };
-
         type Slot = {
             pathKey: string;
             applyPath: (string | number)[];
@@ -18641,7 +16582,6 @@ export class PatchSyncEngine {
             finalValue: unknown;
             coalesceable: boolean;
         };
-
         const slots: Slot[] = [];
         const lastSlotIndexByPathKey = new Map<string, number>();
         for (const operation of operations) {
@@ -18651,9 +16591,7 @@ export class PatchSyncEngine {
             let pathKey = '';
             for (let i = 0; i < applyPath.length; i += 1) {
                 const seg = applyPath[i];
-                if (i > 0) {
-                    pathKey += '\u0000';
-                }
+                if (i > 0) pathKey += '\u0000';
                 pathKey += typeof seg === 'number' ? `#${seg}` : `$${seg}`;
             }
             const finalValue =
@@ -18666,7 +16604,6 @@ export class PatchSyncEngine {
                 operation.applyOldValue === undefined
                     ? operation.oldValue
                     : operation.applyOldValue;
-
             // Never coalesce add/remove or snapshot-mode operations: removing
             // two elements at index 0 must stay two removes, and two sparse
             // drawing-snapshot deltas on the same drawing carry different
@@ -18692,7 +16629,6 @@ export class PatchSyncEngine {
                 });
                 continue;
             }
-
             // Coalesce `set` only with a prior `set` on the exact same path
             // when no intervening op touches an ancestor/descendant path.
             const priorIndex = lastSlotIndexByPathKey.get(pathKey);
@@ -18705,9 +16641,7 @@ export class PatchSyncEngine {
                         break;
                     }
                 }
-                if (!blocked) {
-                    mergeIndex = priorIndex;
-                }
+                if (!blocked) mergeIndex = priorIndex;
             }
             if (mergeIndex >= 0) {
                 slots[mergeIndex].last = operation;
@@ -18725,15 +16659,13 @@ export class PatchSyncEngine {
                 });
             }
         }
-
         const collapsed: TransactionBufferedOperation[] = [];
         for (const entry of slots) {
             if (
                 entry.coalesceable &&
                 this._isDeepEqual(entry.originalValue, entry.finalValue)
-            ) {
+            )
                 continue;
-            }
             const last = entry.last;
             const first = entry.first;
             if (first === last) {
@@ -18763,36 +16695,25 @@ export class PatchSyncEngine {
         }
         return collapsed;
     }
-
     private _collectRemovedNodeIds(
         operations: TransactionBufferedOperation[]
     ): Set<string> {
         const removed = new Set<string>();
         const collectFromShapes = (oldShapes: unknown, newShapes: unknown) => {
-            if (!Array.isArray(oldShapes) || !Array.isArray(newShapes)) {
-                return;
-            }
+            if (!Array.isArray(oldShapes) || !Array.isArray(newShapes)) return;
             const nextIds = new Set<string>();
             for (const shape of newShapes) {
                 const nodes = (shape as { nodes?: { id?: string }[] })?.nodes;
-                if (!Array.isArray(nodes)) {
-                    continue;
-                }
+                if (!Array.isArray(nodes)) continue;
                 for (const node of nodes) {
-                    if (node?.id) {
-                        nextIds.add(node.id);
-                    }
+                    if (node?.id) nextIds.add(node.id);
                 }
             }
             for (const shape of oldShapes) {
                 const nodes = (shape as { nodes?: { id?: string }[] })?.nodes;
-                if (!Array.isArray(nodes)) {
-                    continue;
-                }
+                if (!Array.isArray(nodes)) continue;
                 for (const node of nodes) {
-                    if (node?.id && !nextIds.has(node.id)) {
-                        removed.add(node.id);
-                    }
+                    if (node?.id && !nextIds.has(node.id)) removed.add(node.id);
                 }
             }
         };
@@ -18805,33 +16726,26 @@ export class PatchSyncEngine {
                     [{ nodes: operation.oldValue }],
                     [{ nodes: operation.newValue }]
                 );
-            } else if (path[path.length - 1] === 'shapes') {
+            } else if (path[path.length - 1] === 'shapes')
                 collectFromShapes(operation.oldValue, operation.newValue);
-            }
         }
         return removed;
     }
-
     private _dropObsoletePositionWrites(
         operations: TransactionBufferedOperation[]
     ): TransactionBufferedOperation[] {
         const removedNodeIds = this._collectRemovedNodeIds(operations);
-        if (!removedNodeIds.size) {
-            return operations;
-        }
+        if (!removedNodeIds.size) return operations;
         return operations.filter((operation) => {
             const path = this._toYDocPath(
                 operation.applyPath ?? operation.path
             );
             const positionIndex = path.indexOf('nodePositionsById');
-            if (positionIndex < 0) {
-                return true;
-            }
+            if (positionIndex < 0) return true;
             const nodeId = path[positionIndex + 1];
             return !removedNodeIds.has(String(nodeId));
         });
     }
-
     /**
      * A complete document-set state is a convergence boundary: every node a
      * drawing's topology names must have its position there. A missing one
@@ -18844,44 +16758,29 @@ export class PatchSyncEngine {
     ): void {
         let glyphNamesToCheck: Iterable<string>;
         if (documentId !== undefined) {
-            if (!documentId.startsWith('glyph:')) {
-                return;
-            }
+            if (!documentId.startsWith('glyph:')) return;
             const glyphId = documentId.slice('glyph:'.length);
             const glyphName = this._glyphNameById.get(glyphId);
-            if (!glyphName) {
-                return;
-            }
+            if (!glyphName) return;
             glyphNamesToCheck = [glyphName];
-        } else {
-            glyphNamesToCheck = new Set(this._glyphNameById.values());
-        }
+        } else glyphNamesToCheck = new Set(this._glyphNameById.values());
         const targetDoc = documentId ? this._docForId(documentId) : undefined;
         for (const glyphName of glyphNamesToCheck) {
             const glyphMap = this._glyphMapForName(glyphName);
-            if (!(glyphMap instanceof Y.Map)) {
-                continue;
-            }
-            if (targetDoc && glyphMap.doc !== targetDoc) {
-                continue;
-            }
+            if (!(glyphMap instanceof Y.Map)) continue;
+            if (targetDoc && glyphMap.doc !== targetDoc) continue;
             const drawingsMap = glyphMap.get('layers');
-            if (!(drawingsMap instanceof Y.Map)) {
-                continue;
-            }
+            if (!(drawingsMap instanceof Y.Map)) continue;
             drawingsMap.forEach((drawing, drawingId) => {
-                if (!(drawing instanceof Y.Map)) {
-                    return;
-                }
+                if (!(drawing instanceof Y.Map)) return;
                 try {
                     assertDrawingGeometryComplete(drawing);
                 } catch (cause) {
                     if (
                         options?.deferGeometryIntegrityPoison === true &&
                         cause instanceof DrawingGeometryIntegrityError
-                    ) {
+                    )
                         throw cause;
-                    }
                     const error = new DrawingInvariantError(
                         drawingId,
                         cause instanceof Error ? cause.message : String(cause),
@@ -18889,15 +16788,13 @@ export class PatchSyncEngine {
                     );
                     const glyphDocumentId =
                         this.glyphDocumentIdForName(glyphName);
-                    if (glyphDocumentId) {
+                    if (glyphDocumentId)
                         this.markDocumentBroken(glyphDocumentId, error);
-                    }
                     throw error;
                 }
             });
         }
     }
-
     private _applyBufferedOperation(
         operation: TransactionBufferedOperation
     ): boolean {
@@ -18909,7 +16806,6 @@ export class PatchSyncEngine {
             );
             return false;
         }
-
         const applyPath = this._toYDocPath(
             operation.applyPath ?? operation.path
         );
@@ -18917,23 +16813,19 @@ export class PatchSyncEngine {
             operation.applyNewValue === undefined
                 ? operation.newValue
                 : operation.applyNewValue;
-
         if (operation.op === 'remove') {
             this._deleteRoutedYPath(applyPath);
             return false;
         }
-
         if (
             operation.applyMode === 'glyph-snapshot' &&
             this._isGlyphRootPath(applyPath)
         ) {
             this._applyGlyphSnapshot(String(applyPath[1]), applyValue);
-            if (operation.op === 'add') {
+            if (operation.op === 'add')
                 return this._renewGlyphOrderEntry(String(applyPath[1]));
-            }
             return false;
         }
-
         if (
             operation.applyMode === 'drawing-snapshot' &&
             applyPath.length === 4 &&
@@ -18947,7 +16839,6 @@ export class PatchSyncEngine {
             );
             return false;
         }
-
         this._setRoutedYPath(
             applyPath,
             applyValue,
@@ -18955,7 +16846,6 @@ export class PatchSyncEngine {
         );
         return false;
     }
-
     private _deriveBufferedScope(operations: TransactionBufferedOperation[]): {
         scope: UndoScope;
         origin: string;
@@ -18966,25 +16856,17 @@ export class PatchSyncEngine {
         const touchedDrawingKeys = new Set<string>();
         let hasFontScopedChange = false;
         let hasGlyphScopedChange = false;
-
         for (const operation of operations) {
             const glyphName = deriveGlyphName(operation.path);
             const drawingId = deriveDrawingId(operation.path);
-            if (!glyphName) {
-                hasFontScopedChange = true;
-            }
-            if (glyphName) {
-                touchedGlyphNames.add(glyphName);
-            }
+            if (!glyphName) hasFontScopedChange = true;
+            if (glyphName) touchedGlyphNames.add(glyphName);
             if (glyphName && drawingId) {
                 touchedDrawingKeys.add(
                     getDrawingManagerKey(glyphName, drawingId)
                 );
-            } else if (glyphName) {
-                hasGlyphScopedChange = true;
-            }
+            } else if (glyphName) hasGlyphScopedChange = true;
         }
-
         if (!hasFontScopedChange && touchedGlyphNames.size === 1) {
             const glyphName = [...touchedGlyphNames][0];
             if (!hasGlyphScopedChange && touchedDrawingKeys.size === 1) {
@@ -19004,7 +16886,6 @@ export class PatchSyncEngine {
                 layerId: null
             };
         }
-
         return {
             scope: 'font',
             origin: FONT_EDIT_ORIGIN,
@@ -19012,7 +16893,6 @@ export class PatchSyncEngine {
             layerId: null
         };
     }
-
     private _ensureDocumentsForOperations(
         operations: TransactionBufferedOperation[]
     ): void {
@@ -19020,9 +16900,7 @@ export class PatchSyncEngine {
             const applyPath = this._toYDocPath(
                 operation.applyPath ?? operation.path
             );
-            if (applyPath[0] !== 'glyphs' || applyPath.length < 2) {
-                continue;
-            }
+            if (applyPath[0] !== 'glyphs' || applyPath.length < 2) continue;
             const glyphName = String(applyPath[1]);
             if (applyPath.length > 2) {
                 // Only a whole-glyph write creates a glyph; an edit inside
@@ -19051,9 +16929,8 @@ export class PatchSyncEngine {
                 this._glyphMapForName(glyphName) &&
                 (typeof addedId !== 'string' ||
                     this._glyphIdByName.get(glyphName) === addedId)
-            ) {
+            )
                 continue;
-            }
             const snapshot =
                 applyPath.length === 2 &&
                 operation.newValue &&
@@ -19064,7 +16941,6 @@ export class PatchSyncEngine {
             this._ensureGlyphDoc(glyphId, glyphName);
         }
     }
-
     /**
      * Address operations recorded after an in-transaction rename by the
      * glyph's pre-commit name. The name index only moves to the new names
@@ -19080,15 +16956,13 @@ export class PatchSyncEngine {
         const flushRun = (): void => {
             for (const { liveName } of pendingRun) {
                 for (const [pending, live] of liveNameByPendingName) {
-                    if (live === liveName) {
+                    if (live === liveName)
                         liveNameByPendingName.delete(pending);
-                    }
                 }
             }
             for (const { liveName, newName } of pendingRun) {
-                if (newName !== liveName) {
+                if (newName !== liveName)
                     liveNameByPendingName.set(newName, liveName);
-                }
             }
             pendingRun = [];
         };
@@ -19102,12 +16976,9 @@ export class PatchSyncEngine {
                 applyPath[2] === 'name' &&
                 operation.op === 'set' &&
                 typeof operation.newValue === 'string';
-            if (!isNameSet) {
-                flushRun();
-            }
-            if (applyPath[0] !== 'glyphs' || applyPath.length < 2) {
+            if (!isNameSet) flushRun();
+            if (applyPath[0] !== 'glyphs' || applyPath.length < 2)
                 return operation;
-            }
             const pathName = String(applyPath[1]);
             const liveName = liveNameByPendingName.get(pathName) ?? pathName;
             if (isNameSet) {
@@ -19116,29 +16987,21 @@ export class PatchSyncEngine {
                     newName: String(operation.newValue)
                 });
             }
-            if (liveName === pathName) {
-                return operation;
-            }
+            if (liveName === pathName) return operation;
             return {
                 ...operation,
                 applyPath: ['glyphs', liveName, ...applyPath.slice(2)]
             };
         });
     }
-
     private _originForDocument(
         documentId: string,
         fallbackOrigin: string
     ): string {
-        if (!documentId.startsWith('glyph:')) {
-            return FONT_EDIT_ORIGIN;
-        }
-        if (fallbackOrigin === FONT_EDIT_ORIGIN) {
-            return GLYPH_EDIT_ORIGIN;
-        }
+        if (!documentId.startsWith('glyph:')) return FONT_EDIT_ORIGIN;
+        if (fallbackOrigin === FONT_EDIT_ORIGIN) return GLYPH_EDIT_ORIGIN;
         return fallbackOrigin;
     }
-
     private _glyphIdsTouchedByOperations(
         operations: Array<{
             path: Array<string | number>;
@@ -19153,32 +17016,24 @@ export class PatchSyncEngine {
             const glyphId = glyphIdFromDocumentId(
                 this.documentIdForPath(applyPath)
             );
-            if (glyphId) {
-                ids.add(glyphId);
-            }
+            if (glyphId) ids.add(glyphId);
         }
         return [...ids];
     }
-
     private _glyphIdsFromDocumentIds(documentIds: Iterable<string>): string[] {
         const ids = new Set<string>();
         for (const documentId of documentIds) {
             const glyphId = glyphIdFromDocumentId(documentId);
-            if (glyphId) {
-                ids.add(glyphId);
-            }
+            if (glyphId) ids.add(glyphId);
         }
         return [...ids];
     }
-
     private _allocateGlyphRevisionTokens(glyphIds: string[]): Array<{
         glyphId: string;
         revision: string;
     }> {
         const uniqueIds = [...new Set(glyphIds.filter(Boolean))];
-        if (!uniqueIds.length || this._isApplyingRemote) {
-            return [];
-        }
+        if (!uniqueIds.length || this._isApplyingRemote) return [];
         // One commit's tokens name its clock range, so peers can wait until
         // the feed has brought all of its glyphs.
         const first = this._glyphRevisionClock + 1;
@@ -19189,15 +17044,12 @@ export class PatchSyncEngine {
             revision: `${this.windowId}:${++this._glyphRevisionClock}${range}`
         }));
     }
-
     private _stampGlyphCatchUpRevisions(
         tokens: Array<{ glyphId: string; revision: string }>
     ): void {
         for (const { glyphId, revision } of tokens) {
             const doc = this._wakeGlyphDoc(glyphId);
-            if (!doc) {
-                continue;
-            }
+            if (!doc) continue;
             doc.transact(() => {
                 const sync = doc.getMap(GLYPH_SYNC_MAP_KEY);
                 sync.set(GLYPH_SYNC_REVISION_KEY, revision);
@@ -19206,16 +17058,11 @@ export class PatchSyncEngine {
                 )?.glyphCatalog;
                 const generation = catalog?.[glyphId]?.generation;
                 // An unchanged value is not written again (no new item).
-                if (
-                    generation != null &&
-                    sync.get('generation') !== generation
-                ) {
+                if (generation != null && sync.get('generation') !== generation)
                     sync.set('generation', generation);
-                }
             }, GLYPH_REVISION_ORIGIN);
         }
     }
-
     private _withGlyphRevisionCatchUp(
         glyphIds: string[],
         emitLocalGlyphUpdates: () => void,
@@ -19243,9 +17090,7 @@ export class PatchSyncEngine {
             const token =
                 preStampedByGlyphId.get(glyphId) ??
                 newlyAllocatedByGlyphId.get(glyphId);
-            if (token) {
-                tokens.push(token);
-            }
+            if (token) tokens.push(token);
         }
         // Each glyph's envelope carries its token. The glyph room tells
         // font-core once the write is durable, and font-core pushes it to
@@ -19263,12 +17108,10 @@ export class PatchSyncEngine {
         // them from the feed listeners.
         if (tokens.length) {
             this.applyGlyphRevisionFeed(tokens, { hold: false, own: true });
-            for (const { revision } of tokens) {
+            for (const { revision } of tokens)
                 this._noteOwnGlyphRevision(revision);
-            }
         }
     }
-
     private _notifyCoreHydrated(): void {
         for (const cb of this._coreHydratedListeners) {
             try {
@@ -19278,35 +17121,25 @@ export class PatchSyncEngine {
             }
         }
     }
-
     private _getEditOrigin(
         glyphName: string | null,
         drawingId: string | null,
         scope: UndoScope
     ): string {
-        if (scope === 'layer' && glyphName && drawingId) {
+        if (scope === 'layer' && glyphName && drawingId)
             return getDrawingEditOrigin(glyphName, drawingId);
-        }
-        if (scope === 'glyph') {
-            return GLYPH_EDIT_ORIGIN;
-        }
+        if (scope === 'glyph') return GLYPH_EDIT_ORIGIN;
         return FONT_EDIT_ORIGIN;
     }
-
     private _deriveBulkUndoScope(
         targets: Array<{ glyphName: string }>,
         drawingId: string | null
     ): UndoScope {
         const glyphNames = new Set(targets.map((target) => target.glyphName));
-        if (glyphNames.size !== 1) {
-            return 'font';
-        }
-        if (drawingId) {
-            return 'layer';
-        }
+        if (glyphNames.size !== 1) return 'font';
+        if (drawingId) return 'layer';
         return 'glyph';
     }
-
     private _resolveUndoHistoryItem(
         glyphName: string | undefined,
         drawingId: string | null | undefined,
@@ -19322,13 +17155,11 @@ export class PatchSyncEngine {
             surface: surface ?? null
         });
     }
-
     private _deriveHistoryTarget(
         path: (string | number)[]
     ): HistoryTarget | null {
-        if (!this._docView() || path[0] !== 'features' || path.length < 3) {
+        if (!this._docView() || path[0] !== 'features' || path.length < 3)
             return null;
-        }
         const fontFeatures = (this._docView() as Unsafe).features;
         const features =
             fontFeatures &&
@@ -19336,7 +17167,6 @@ export class PatchSyncEngine {
             Array.isArray((fontFeatures as Unsafe).features)
                 ? ((fontFeatures as Unsafe).features as unknown[])
                 : [];
-
         if (path[1] === 'prefixes' && typeof path[2] === 'string') {
             return {
                 type: 'prefix',
@@ -19344,7 +17174,6 @@ export class PatchSyncEngine {
                 label: String(path[2])
             };
         }
-
         if (path[1] === 'classes' && typeof path[2] === 'string') {
             return {
                 type: 'class',
@@ -19352,15 +17181,10 @@ export class PatchSyncEngine {
                 label: String(path[2])
             };
         }
-
-        if (path[1] !== 'features') {
-            return null;
-        }
-
+        if (path[1] !== 'features') return null;
         let featureIndex = -1;
-        if (typeof path[2] === 'number') {
-            featureIndex = path[2];
-        } else if (typeof path[2] === 'string') {
+        if (typeof path[2] === 'number') featureIndex = path[2];
+        else if (typeof path[2] === 'string') {
             const featuresMap = this._featuresYMap();
             if (featuresMap instanceof Y.Map) {
                 const byId = featuresMap.get('featuresById');
@@ -19378,14 +17202,9 @@ export class PatchSyncEngine {
                 }
             }
         }
-        if (featureIndex < 0) {
-            return null;
-        }
+        if (featureIndex < 0) return null;
         const featureEntry = features[featureIndex];
-        if (!Array.isArray(featureEntry)) {
-            return null;
-        }
-
+        if (!Array.isArray(featureEntry)) return null;
         const tag = String(featureEntry[0] ?? '');
         if (!tag) {
             return {
@@ -19394,43 +17213,35 @@ export class PatchSyncEngine {
                 label: `#${featureIndex + 1}`
             };
         }
-
         let occurrence = 0;
         for (let index = 0; index <= featureIndex; index++) {
             if (
                 String(
                     (features[index] as unknown[] | undefined)?.[0] ?? ''
                 ) === tag
-            ) {
+            )
                 occurrence += 1;
-            }
         }
-
         return {
             type: 'feature',
             key: `feature:${tag}:${occurrence}`,
             label: occurrence > 1 ? `${tag} #${occurrence}` : tag
         };
     }
-
     private _getPathSegments(path: string): string[] {
         return getPathSegments(path);
     }
-
     private _deriveGlyphNameFromPath(path: string): string | null {
         return deriveGlyphNameFromPath(path);
     }
-
     private _deriveDrawingIdFromPath(path: string): string | null {
         return deriveDrawingIdFromPath(path);
     }
-
     private _parseEntryPath(path: string): (string | number)[] {
         return this._getPathSegments(path).map((segment) =>
             /^\d+$/.test(segment) ? Number.parseInt(segment, 10) : segment
         );
     }
-
     private _applyHistoryItem(
         item: HistoryStackItem,
         direction: 'undo' | 'redo',
@@ -19443,9 +17254,8 @@ export class PatchSyncEngine {
         if (
             prepared.itemRenames.length > 0 ||
             this._collectGlyphRenamesFromEntries(item.entries).length > 0
-        ) {
+        )
             return [];
-        }
         // Recompose stale automatic origin drawings and origin metrics keys
         // first so dependent composites and metrics-key followers settle
         // against the updated origin outline/width rather than the
@@ -19484,7 +17294,6 @@ export class PatchSyncEngine {
               ])
             : settled;
     }
-
     /**
      * When undo or redo changes station kerning (`masters.<idx>.kerning*`) or
      * kerning groups (`first_kern_groups` / `second_kern_groups`), multi-base
@@ -19500,28 +17309,19 @@ export class PatchSyncEngine {
         if (
             !fontModel ||
             typeof fontModel.rebuildAutomaticCompositesForGlyphs !== 'function'
-        ) {
+        )
             return [];
-        }
         let touchesStationKerning = false;
         let touchesKerningGroups = false;
         for (const entry of item.entries) {
-            if (isStationKerningPath(entry.path)) {
-                touchesStationKerning = true;
-            }
-            if (isKerningGroupPath(entry.path)) {
-                touchesKerningGroups = true;
-            }
+            if (isStationKerningPath(entry.path)) touchesStationKerning = true;
+            if (isKerningGroupPath(entry.path)) touchesKerningGroups = true;
         }
-        if (!touchesStationKerning && !touchesKerningGroups) {
-            return [];
-        }
+        if (!touchesStationKerning && !touchesKerningGroups) return [];
         const ligatureSeeds = new Set<string>(
             listAutomaticLigatureGlyphNames(fontModel)
         );
-        if (!ligatureSeeds.size) {
-            return [];
-        }
+        if (!ligatureSeeds.size) return [];
         if (touchesStationKerning) {
             let allMastersEntriesAreKerningPairs = true;
             const kerningPairTargets: KerningPairTarget[] = [];
@@ -19529,13 +17329,10 @@ export class PatchSyncEngine {
                 const pathSegments = this._getPathSegments(
                     String(entry.path || '')
                 );
-                if (pathSegments[0] !== 'masters') {
-                    continue;
-                }
+                if (pathSegments[0] !== 'masters') continue;
                 const target = parseKerningPairTarget(pathSegments);
-                if (target) {
-                    kerningPairTargets.push(target);
-                } else {
+                if (target) kerningPairTargets.push(target);
+                else {
                     allMastersEntriesAreKerningPairs = false;
                     break;
                 }
@@ -19544,9 +17341,8 @@ export class PatchSyncEngine {
                 !allMastersEntriesAreKerningPairs ||
                 kerningPairTargets.length === 0 ||
                 !this._patchKerningPairsFromYDoc(kerningPairTargets)
-            ) {
+            )
                 this._syncTopLevelFontKeyFromYDoc('masters');
-            }
         }
         if (touchesKerningGroups) {
             this._syncTopLevelFontKeyFromYDoc('first_kern_groups');
@@ -19557,9 +17353,7 @@ export class PatchSyncEngine {
                 fontModel.rebuildAutomaticCompositesForGlyphs(ligatureSeeds) ??
                 new Set<string>()
         );
-        if (!rebuiltGlyphNames.size) {
-            return [];
-        }
+        if (!rebuiltGlyphNames.size) return [];
         const metricsDeps: Set<string> =
             typeof fontModel.recomputeMetricsKeys === 'function'
                 ? this.runWithoutRecording(
@@ -19580,7 +17374,6 @@ export class PatchSyncEngine {
             (target) => !historyItemWritesDrawing(item, target)
         );
     }
-
     private _persistSettledReplayDrawingsForGlyphs(
         fontModel: Unsafe,
         glyphNames: Iterable<string>,
@@ -19596,9 +17389,7 @@ export class PatchSyncEngine {
             const glyph = fontModel.findGlyph?.(glyphName);
             for (const drawing of glyph?.drawings ?? []) {
                 const drawingId = drawing?.id;
-                if (!drawingId) {
-                    continue;
-                }
+                if (!drawingId) continue;
                 this._persistSettledReplayDrawingWithBackground(
                     { glyphName, layerId: drawingId },
                     seen,
@@ -19610,7 +17401,6 @@ export class PatchSyncEngine {
         }
         return written;
     }
-
     private _persistSettledReplayTarget(
         target: WorkerReplayTarget,
         seen: Set<string>,
@@ -19619,28 +17409,23 @@ export class PatchSyncEngine {
         shouldRecordDependent: boolean
     ): void {
         const key = `${target.glyphName}\0${target.layerId}`;
-        if (seen.has(key)) {
-            return;
-        }
+        if (seen.has(key)) return;
         seen.add(key);
         if (
             !this._applySettledDrawingFromFontJson(
                 target.glyphName,
                 target.layerId
             )
-        ) {
+        )
             return;
-        }
         written.push(target);
         syncedTargets?.delete(key);
         if (
             shouldRecordDependent &&
             this._historyReplaySession.kind === 'replaying'
-        ) {
+        )
             this._historyReplaySession.dependentTargets.push(target);
-        }
     }
-
     private _persistSettledReplayDrawingWithBackground(
         target: WorkerReplayTarget,
         seen: Set<string>,
@@ -19677,7 +17462,6 @@ export class PatchSyncEngine {
             );
         }
     }
-
     private _getOriginHistoryEntries(
         item: HistoryStackItem,
         entries: ChangeLogEntry[] = item.entries
@@ -19690,7 +17474,6 @@ export class PatchSyncEngine {
                 )
         );
     }
-
     /**
      * The item recorded no dependent composites (none followed the edit then,
      * for example because their automatic alignment was off), but some may
@@ -19702,13 +17485,10 @@ export class PatchSyncEngine {
         item: HistoryStackItem,
         syncedTargets?: Set<string>
     ): WorkerReplayTarget[] {
-        if (!this._getResettleFontModel()) {
-            return [];
-        }
+        if (!this._getResettleFontModel()) return [];
         const originEntries = this._getOriginHistoryEntries(item);
-        if (deriveEditKindsFromChangeLogEntries(originEntries).size === 0) {
+        if (deriveEditKindsFromChangeLogEntries(originEntries).size === 0)
             return [];
-        }
         const before =
             this._historyReplaySession.kind === 'replaying'
                 ? this._historyReplaySession.dependentTargets.length
@@ -19722,7 +17502,6 @@ export class PatchSyncEngine {
             ? targets
             : [];
     }
-
     /**
      * A replay restores stored component positions. When it switches
      * automatic alignment back on (or restores a composite whose base
@@ -19734,32 +17513,24 @@ export class PatchSyncEngine {
         syncedTargets?: Set<string>
     ): WorkerReplayTarget[] {
         const fontModel = this._getResettleFontModel() as Unsafe;
-        if (!fontModel) {
-            return [];
-        }
+        if (!fontModel) return [];
         const targets = this._collectOriginDrawingTargets(
             item,
             this._getOriginHistoryEntries(item)
         ).filter((target) => target.glyphName && target.layerId);
-        if (!targets.length) {
-            return [];
-        }
+        if (!targets.length) return [];
         this._syncPatchedDrawingTargetsOnce(targets, syncedTargets);
         const recomposed: WorkerReplayTarget[] = [];
         for (const target of targets) {
             const drawing = fontModel
                 .findGlyph?.(target.glyphName)
                 ?.findDrawingById?.(target.layerId);
-            if (!drawing?.isAutomaticAlignedDrawing?.()) {
-                continue;
-            }
+            if (!drawing?.isAutomaticAlignedDrawing?.()) continue;
             drawing.invalidateContentCaches?.();
             const changed = this.runWithoutRecording(
                 () => drawing.rebuildAutomaticComposition?.() === true
             );
-            if (!changed) {
-                continue;
-            }
+            if (!changed) continue;
             this._applySettledDrawingFromFontJson(
                 target.glyphName,
                 target.layerId
@@ -19769,7 +17540,6 @@ export class PatchSyncEngine {
         }
         return recomposed;
     }
-
     /**
      * When undo or redo changes an origin drawing's outline, components, or
      * sidebearing (e.g. undoing an earlier transform after a collaborator added
@@ -19781,40 +17551,30 @@ export class PatchSyncEngine {
         item: HistoryStackItem,
         syncedTargets?: Set<string>
     ): WorkerReplayTarget[] {
-        if (this._collectGlyphRenamesFromEntries(item.entries).length > 0) {
+        if (this._collectGlyphRenamesFromEntries(item.entries).length > 0)
             return [];
-        }
         const fontModel = this._getResettleFontModel() as Unsafe;
-        if (
-            !fontModel ||
-            typeof fontModel.recomputeMetricsKeys !== 'function'
-        ) {
+        if (!fontModel || typeof fontModel.recomputeMetricsKeys !== 'function')
             return [];
-        }
         const originEntries = this._getOriginHistoryEntries(item);
         const editKinds = deriveEditKindsFromChangeLogEntries(originEntries);
         if (
             !editKinds.has('outline') &&
             !editKinds.has('component') &&
             !editKinds.has('sidebearing')
-        ) {
+        )
             return [];
-        }
         const originTargets = this._collectOriginDrawingTargets(
             item,
             originEntries
         ).filter((target) => target.glyphName && target.layerId);
-        if (!originTargets.length) {
-            return [];
-        }
-
+        if (!originTargets.length) return [];
         const metadataGlyphNames = collectSidebearingKeyMetadataGlyphNames(
             item.entries
         );
         if (metadataGlyphNames.size > 0) {
-            for (const glyphName of metadataGlyphNames) {
+            for (const glyphName of metadataGlyphNames)
                 this._patchGlyphFromYDoc(glyphName);
-            }
             fontModel.invalidateMetricsKeyDependencyEntries?.();
             if (syncedTargets) {
                 for (const target of originTargets) {
@@ -19837,7 +17597,6 @@ export class PatchSyncEngine {
                 syncedTargets
             );
         }
-
         const eligibleTargets: WorkerReplayTarget[] = [];
         const originGlyphNames = new Set<string>();
         let anyHasMetricsKey = false;
@@ -19848,9 +17607,8 @@ export class PatchSyncEngine {
                 !drawing ||
                 drawing.is_background ||
                 drawing.isAutomaticAlignedDrawing?.()
-            ) {
+            )
                 continue;
-            }
             drawing.invalidateContentCaches?.();
             eligibleTargets.push(target);
             originGlyphNames.add(target.glyphName);
@@ -19861,14 +17619,10 @@ export class PatchSyncEngine {
                 glyph?.leftMetricsKey ||
                 glyph?.rightMetricsKey ||
                 glyph?.widthMetricsKey
-            ) {
+            )
                 anyHasMetricsKey = true;
-            }
         }
-        if (!originGlyphNames.size || !anyHasMetricsKey) {
-            return [];
-        }
-
+        if (!originGlyphNames.size || !anyHasMetricsKey) return [];
         const recomputedGlyphNames: Set<string> = this.runWithoutRecording(
             () =>
                 fontModel.recomputeMetricsKeys(originGlyphNames, {
@@ -19877,21 +17631,15 @@ export class PatchSyncEngine {
                     skipInitialAutomaticCompositeRebuild: true
                 }) ?? new Set<string>()
         );
-        if (!recomputedGlyphNames.size) {
-            return [];
-        }
-
+        if (!recomputedGlyphNames.size) return [];
         const written: WorkerReplayTarget[] = [];
         const seen = new Set<string>();
         const recordDependent = (
             target: WorkerReplayTarget,
             isBackground: boolean
         ): boolean => isBackground && !historyItemWritesDrawing(item, target);
-
         for (const target of eligibleTargets) {
-            if (!recomputedGlyphNames.has(target.glyphName)) {
-                continue;
-            }
+            if (!recomputedGlyphNames.has(target.glyphName)) continue;
             this._persistSettledReplayDrawingWithBackground(
                 target,
                 seen,
@@ -19902,7 +17650,6 @@ export class PatchSyncEngine {
         }
         return written;
     }
-
     /**
      * When undo or redo changes a glyph- or drawing-level metrics key
      * (`metric_left`, `metric_right`, `Glyphs.metricLeft`, `Glyphs.metricRight`),
@@ -19914,25 +17661,17 @@ export class PatchSyncEngine {
         item: HistoryStackItem,
         syncedTargets?: Set<string>
     ): WorkerReplayTarget[] {
-        if (this._collectGlyphRenamesFromEntries(item.entries).length > 0) {
+        if (this._collectGlyphRenamesFromEntries(item.entries).length > 0)
             return [];
-        }
         const fontModel = this._getResettleFontModel() as Unsafe;
-        if (
-            !fontModel ||
-            typeof fontModel.recomputeMetricsKeys !== 'function'
-        ) {
+        if (!fontModel || typeof fontModel.recomputeMetricsKeys !== 'function')
             return [];
-        }
         const metricsKeyGlyphNames = collectSidebearingKeyMetadataGlyphNames(
             item.entries
         );
-        if (!metricsKeyGlyphNames.size) {
-            return [];
-        }
-        for (const glyphName of metricsKeyGlyphNames) {
+        if (!metricsKeyGlyphNames.size) return [];
+        for (const glyphName of metricsKeyGlyphNames)
             this._patchGlyphFromYDoc(glyphName);
-        }
         fontModel.invalidateReverseComponentIndex?.();
         const recomputedGlyphNames: Set<string> = this.runWithoutRecording(
             () =>
@@ -19950,7 +17689,6 @@ export class PatchSyncEngine {
             () => true
         );
     }
-
     /**
      * Resolve and check everything an undo or redo of `item` writes, before
      * the history moves: the entries it replays, one bucket per document
@@ -19987,9 +17725,8 @@ export class PatchSyncEngine {
         const entriesByDocument = new Map<string, ChangeLogEntry[]>();
         const reached = new Set<string>();
         try {
-            if (needsTempUndoNameRemap) {
+            if (needsTempUndoNameRemap)
                 this._applyGlyphNameRemapsFromEntries(replayEntries, direction);
-            }
             for (const entry of replayEntries) {
                 const documentId = this._documentIdForHistoryEntry(
                     entry,
@@ -20001,14 +17738,11 @@ export class PatchSyncEngine {
                 for (const reachedId of this._documentIdsForHistoryEntry(
                     entry,
                     itemRenames
-                )) {
+                ))
                     reached.add(reachedId);
-                }
             }
         } finally {
-            if (nameMaps) {
-                this._restoreGlyphNameMaps(nameMaps);
-            }
+            if (nameMaps) this._restoreGlyphNameMaps(nameMaps);
         }
         // Font-core goes first: a drawing restored by undo (say of “Remove
         // station”) must find its station back in font-core.
@@ -20027,15 +17761,12 @@ export class PatchSyncEngine {
             const sourceGlyphIds: string[] = [];
             for (const documentId of documentIds) {
                 const glyphId = glyphIdFromDocumentId(documentId);
-                if (glyphId) {
-                    sourceGlyphIds.push(glyphId);
-                }
+                if (glyphId) sourceGlyphIds.push(glyphId);
             }
             for (const blockerId of this._listSparseWriteBlockerGlyphIdsForSourceIds(
                 sourceGlyphIds
-            )) {
+            ))
                 missingSet.add(glyphDocumentId(blockerId));
-            }
             for (const entry of replayEntries) {
                 if (entry.path) {
                     const entryPath = this._toYDocPath(
@@ -20047,9 +17778,8 @@ export class PatchSyncEngine {
                             this._getHistoryReplayValue(entry, 'undo'),
                             this._getHistoryReplayValue(entry, 'redo')
                         );
-                    for (const blockerId of blockerGlyphIds) {
+                    for (const blockerId of blockerGlyphIds)
                         missingSet.add(glyphDocumentId(blockerId));
-                    }
                 }
                 if (isSidebearingKeyMetadataPath(entry.path)) {
                     const replayValue = this._getHistoryReplayValue(
@@ -20059,9 +17789,8 @@ export class PatchSyncEngine {
                     if (typeof replayValue === 'string' && replayValue.trim()) {
                         for (const ref of this._listNonResidentMetricsKeyReferences(
                             replayValue
-                        )) {
+                        ))
                             missingSet.add(glyphDocumentId(ref.glyphId));
-                        }
                     }
                 }
             }
@@ -20087,12 +17816,10 @@ export class PatchSyncEngine {
                 this._brokenScope
             );
         }
-        for (const entry of replayEntries) {
+        for (const entry of replayEntries)
             this._assertHistoryReplayValue(entry, direction);
-        }
         return { replayEntries, resettleDerivedDrawings, itemRenames, buckets };
     }
-
     /**
      * A drawing never loses its id, width or station: a replay value that
      * would delete one is a broken history entry, refused before anything
@@ -20102,9 +17829,7 @@ export class PatchSyncEngine {
         entry: ChangeLogEntry,
         direction: 'undo' | 'redo'
     ): void {
-        if (!entry.path || entry.path === 'font') {
-            return;
-        }
+        if (!entry.path || entry.path === 'font') return;
         const path = this._toYDocPath(this._parseEntryPath(entry.path));
         if (
             path.length === 5 &&
@@ -20124,21 +17849,14 @@ export class PatchSyncEngine {
             }
         }
     }
-
     private _replayMayMutateGlyphNameMaps(
         prepared: PreparedHistoryReplay
     ): boolean {
-        if (prepared.itemRenames.length > 0) {
-            return true;
-        }
+        if (prepared.itemRenames.length > 0) return true;
         return prepared.replayEntries.some((entry) => {
             const path = entry.path;
-            if (path === 'glyphs') {
-                return true;
-            }
-            if (!path.startsWith('glyphs.')) {
-                return false;
-            }
+            if (path === 'glyphs') return true;
+            if (!path.startsWith('glyphs.')) return false;
             const segments = this._getPathSegments(path);
             return (
                 segments.length === 2 ||
@@ -20146,7 +17864,6 @@ export class PatchSyncEngine {
             );
         });
     }
-
     /** The glyph name index, copied, so a replay can put it back. */
     private _snapshotGlyphNameMaps(): GlyphNameMapsSnapshot {
         return {
@@ -20157,7 +17874,6 @@ export class PatchSyncEngine {
             pendingDestroyedIds: new Set(this._pendingDestroyedGlyphIds)
         };
     }
-
     private _restoreGlyphNameMaps(snapshot: GlyphNameMapsSnapshot): void {
         const refill = <K, V>(target: Map<K, V>, source: Map<K, V>): void => {
             target.clear();
@@ -20168,11 +17884,9 @@ export class PatchSyncEngine {
         refill(this._retiredGlyphIdByName, snapshot.retiredIdByName);
         refill(this._removedGlyphNameById, snapshot.removedNameById);
         this._pendingDestroyedGlyphIds.clear();
-        for (const glyphId of snapshot.pendingDestroyedIds) {
+        for (const glyphId of snapshot.pendingDestroyedIds)
             this._pendingDestroyedGlyphIds.add(glyphId);
-        }
     }
-
     /**
      * An undo or redo threw after its checks, part way through its writes.
      * The history does not move: its entry is taken out. The documents it
@@ -20286,9 +18000,7 @@ export class PatchSyncEngine {
                 );
             }
         }
-        if (replay.nameMaps) {
-            this._restoreGlyphNameMaps(replay.nameMaps);
-        }
+        if (replay.nameMaps) this._restoreGlyphNameMaps(replay.nameMaps);
         let takenBackHistoryItemId: string | undefined;
         if (replay.loggedEntry) {
             const entryIndex =
@@ -20304,9 +18016,8 @@ export class PatchSyncEngine {
             this._syncRemoteJsonFromYDoc(replay.prepared.replayEntries);
             // Derived drawings the replay already rewrote keep that write
             // (it is sent below); the font shows what the documents hold.
-            if (replay.dependentTargets.length) {
+            if (replay.dependentTargets.length)
                 this._syncJsonFromYDoc(replay.dependentTargets);
-            }
         } catch (error) {
             console.error(
                 `Could not refresh the font after a failed ${replay.historyAction}:`,
@@ -20347,7 +18058,6 @@ export class PatchSyncEngine {
             ...(takenBackHistoryItemId ? { takenBackHistoryItemId } : {})
         });
     }
-
     /**
      * Take out change-log entries at `indices`. A cursor past a removed
      * entry steps back over it, so the next entry is neither skipped nor
@@ -20357,26 +18067,17 @@ export class PatchSyncEngine {
         const sorted = [...new Set(indices)]
             .filter((index) => index >= 0 && index < this._changeLog.length)
             .sort((left, right) => right - left);
-        if (!sorted.length) {
-            return;
-        }
+        if (!sorted.length) return;
         for (const index of sorted) {
             const [removed] = this._changeLog.splice(index, 1);
-            if (removed?.id) {
-                this._stationIdByHistoryEntryId.delete(removed.id);
-            }
-            if (this._lastLocalUpdateLogIndex > index) {
+            if (removed?.id) this._stationIdByHistoryEntryId.delete(removed.id);
+            if (this._lastLocalUpdateLogIndex > index)
                 this._lastLocalUpdateLogIndex -= 1;
-            }
             for (const touch of this._collaboratorTouches) {
-                if (touch.seq > index) {
-                    touch.seq -= 1;
-                }
+                if (touch.seq > index) touch.seq -= 1;
             }
             for (const touch of this._collaboratorDrawingSetTouches) {
-                if (touch.seq > index) {
-                    touch.seq -= 1;
-                }
+                if (touch.seq > index) touch.seq -= 1;
             }
             if (
                 this._droppedCollaboratorTouchMaxSeq !== null &&
@@ -20392,7 +18093,6 @@ export class PatchSyncEngine {
         this._historyGlyphNames = null;
         this._notifyChangeLogListeners();
     }
-
     /**
      * Another window's undo or redo failed and was taken back there; take
      * the entries it relayed for it out of this window's change log too, so
@@ -20438,25 +18138,18 @@ export class PatchSyncEngine {
                 break;
             }
         }
-        if (newest < 0) {
-            return false;
-        }
+        if (newest < 0) return false;
         const runId = this._changeLog[newest].historyItemId;
         const indices: number[] = [newest];
         for (let index = newest - 1; index >= 0; index--) {
             const entry = this._changeLog[index];
-            if (entry.windowId !== takeBack.windowId) {
-                continue;
-            }
-            if (!matches(entry) || entry.historyItemId !== runId) {
-                break;
-            }
+            if (entry.windowId !== takeBack.windowId) continue;
+            if (!matches(entry) || entry.historyItemId !== runId) break;
             indices.push(index);
         }
         this._removeChangeLogEntriesAt(indices);
         return true;
     }
-
     /** Apply a prepared replay in the given direction, one Yjs transaction per document. */
     private _replayHistoryEntries(
         prepared: PreparedHistoryReplay,
@@ -20465,9 +18158,8 @@ export class PatchSyncEngine {
         collectDeletedContent = false
     ): void {
         const { replayEntries, itemRenames } = prepared;
-        if (direction === 'undo') {
+        if (direction === 'undo')
             this._applyGlyphNameRemapsFromEntries(replayEntries, direction);
-        }
         for (const [documentId, entries] of prepared.buckets) {
             const doc = this._requireDocForId(documentId);
             assertDocumentWritable(doc, documentId, this._brokenScope);
@@ -20494,11 +18186,9 @@ export class PatchSyncEngine {
             }
             committed.push([documentId, entries]);
         }
-        if (direction === 'redo') {
+        if (direction === 'redo')
             this._applyGlyphNameRemapsFromEntries(replayEntries, direction);
-        }
     }
-
     private _applyHistoryReplayEntry(
         entry: ChangeLogEntry,
         direction: 'undo' | 'redo',
@@ -20526,9 +18216,7 @@ export class PatchSyncEngine {
             typeof replayValue === 'string'
         ) {
             const glyphMap = this._glyphMapForName(String(path[1]));
-            if (glyphMap instanceof Y.Map) {
-                glyphMap.set('name', replayValue);
-            }
+            if (glyphMap instanceof Y.Map) glyphMap.set('name', replayValue);
             return;
         }
         if (this._isGlyphRootPath(path) && replayValue) {
@@ -20558,9 +18246,9 @@ export class PatchSyncEngine {
             return;
         }
         if (this._isDrawingRootPath(path)) {
-            if (replayValue === null || replayValue === undefined) {
+            if (replayValue === null || replayValue === undefined)
                 this._deleteRoutedYPath(path);
-            } else {
+            else {
                 this._applyDrawingDelta(
                     String(path[1]),
                     String(path[3]),
@@ -20575,9 +18263,9 @@ export class PatchSyncEngine {
                 return;
             }
             if (entry.op === 'remove' || entry.op === 'set') {
-                if (entry.op === 'set' && replayValue === undefined) {
+                if (entry.op === 'set' && replayValue === undefined)
                     this._deleteRoutedYPath(path);
-                } else {
+                else {
                     this._setRoutedYPath(
                         path,
                         replayValue,
@@ -20587,7 +18275,6 @@ export class PatchSyncEngine {
             }
             return;
         }
-
         if (entry.op === 'remove') {
             this._deleteRoutedYPath(path);
             return;
@@ -20602,23 +18289,19 @@ export class PatchSyncEngine {
             entry.op === 'add' ? { insert: true } : undefined
         );
     }
-
     private _getResettleFontModel(): FontModelLike | null {
         const fontModel = window.fontManager?.currentFont?.fontModel as
             FontModelLike | undefined;
-        if (!fontModel || typeof fontModel.findGlyph !== 'function') {
+        if (!fontModel || typeof fontModel.findGlyph !== 'function')
             return null;
-        }
         if (
             typeof fontModel.rebuildAutomaticCompositesForGlyphs !==
                 'function' &&
             typeof fontModel.recomputeMetricsKeys !== 'function'
-        ) {
+        )
             return null;
-        }
         return fontModel;
     }
-
     private _collectOriginDrawingTargets(
         item: HistoryStackItem,
         entries: ChangeLogEntry[]
@@ -20636,7 +18319,6 @@ export class PatchSyncEngine {
             }))
         ]);
     }
-
     private _getFontJsonDrawing(
         glyphName: string,
         drawingId: string
@@ -20650,12 +18332,9 @@ export class PatchSyncEngine {
                   (drawing) => drawing?.id === drawingId
               )
             : null;
-        if (!drawingJson || typeof drawingJson !== 'object') {
-            return null;
-        }
+        if (!drawingJson || typeof drawingJson !== 'object') return null;
         return drawingJson as Record<string, unknown>;
     }
-
     private _resettleDerivedDrawingsAfterOriginReplay(
         item: HistoryStackItem,
         syncedTargets?: Set<string>
@@ -20666,19 +18345,11 @@ export class PatchSyncEngine {
             item,
             originEntries
         );
-        if (!fontModel) {
-            return originTargets;
-        }
-
-        if (originTargets.length) {
+        if (!fontModel) return originTargets;
+        if (originTargets.length)
             this._syncPatchedDrawingTargetsOnce(originTargets, syncedTargets);
-        }
-
         const editKinds = deriveEditKindsFromChangeLogEntries(originEntries);
-        if (editKinds.size === 0 || !originTargets.length) {
-            return originTargets;
-        }
-
+        if (editKinds.size === 0 || !originTargets.length) return originTargets;
         const sourceTarget = originTargets[0];
         const closure = computeDrawingRecompositionClosure({
             sourceTargets: originTargets,
@@ -20690,15 +18361,12 @@ export class PatchSyncEngine {
                 sourceTarget?.glyphName ?? item.originatingGlyphName,
             suppressor: this
         });
-
         const originatingGlyphName = item.originatingGlyphName ?? null;
         const derivedTargets: WorkerReplayTarget[] = [];
         const seenDerived = new Set<string>();
         const pushDerivedTarget = (target: WorkerReplayTarget): void => {
             const key = `${target.glyphName}\0${target.layerId}`;
-            if (seenDerived.has(key)) {
-                return;
-            }
+            if (seenDerived.has(key)) return;
             seenDerived.add(key);
             derivedTargets.push(target);
         };
@@ -20706,16 +18374,13 @@ export class PatchSyncEngine {
             if (
                 originatingGlyphName &&
                 target.glyphName === originatingGlyphName
-            ) {
+            )
                 continue;
-            }
             const fgDrawing = this._getFontJsonDrawing(
                 target.glyphName,
                 target.layerId
             );
-            if (!fgDrawing) {
-                continue;
-            }
+            if (!fgDrawing) continue;
             pushDerivedTarget(target);
             // Left-sidebearing metrics-key recomposition shifts a foreground
             // drawing’s paired materialized background drawing in lockstep
@@ -20737,42 +18402,33 @@ export class PatchSyncEngine {
                 target.glyphName,
                 target.layerId
             );
-            if (changed) {
+            if (changed)
                 syncedTargets?.delete(`${target.glyphName}\0${target.layerId}`);
-            } else {
-                syncedTargets?.add(`${target.glyphName}\0${target.layerId}`);
-            }
+            else syncedTargets?.add(`${target.glyphName}\0${target.layerId}`);
             if (
                 changed &&
                 !historyItemWritesDrawing(item, target) &&
                 this._historyReplaySession.kind === 'replaying'
-            ) {
+            )
                 this._historyReplaySession.dependentTargets.push(target);
-            }
         }
         return normalizeWorkerReplayTargets([
             ...originTargets,
             ...derivedTargets
         ]);
     }
-
     private _applySettledDrawingFromFontJson(
         glyphName: string,
         drawingId: string
     ): boolean {
         const drawingJson = this._getFontJsonDrawing(glyphName, drawingId);
-        if (!drawingJson) {
-            return false;
-        }
+        if (!drawingJson) return false;
         const glyphMap = this._glyphMapForName(glyphName);
         const drawingsMap =
             glyphMap instanceof Y.Map ? glyphMap.get('layers') : null;
         const yDrawingMap =
             drawingsMap instanceof Y.Map ? drawingsMap.get(drawingId) : null;
-        if (!(yDrawingMap instanceof Y.Map)) {
-            return false;
-        }
-
+        if (!(yDrawingMap instanceof Y.Map)) return false;
         const yDrawingJson = fromYDrawing(yDrawingMap) as Record<
             string,
             unknown
@@ -20783,17 +18439,13 @@ export class PatchSyncEngine {
             drawingId,
             cloneHistoryValue
         );
-        if (!delta) {
-            return false;
-        }
+        if (!delta) return false;
         // The JSON can differ from the stored drawing in form only; then the
         // write changes nothing, and the room must not be baselined (a
         // baselined glyph gets a revision stamp, which would go unsent).
         const documentId = this.documentIdForPath(['glyphs', glyphName]);
         const doc = this._docForId(documentId);
-        if (doc) {
-            assertDocumentWritable(doc, documentId, this._brokenScope);
-        }
+        if (doc) assertDocumentWritable(doc, documentId, this._brokenScope);
         const baselined = this._noteHistoryReplayDocument(documentId);
         let didChange = !doc;
         if (doc) {
@@ -20817,13 +18469,10 @@ export class PatchSyncEngine {
             } finally {
                 doc.off('afterTransaction', observeReplayTransaction);
             }
-        } else {
-            this._applyDrawingDelta(glyphName, drawingId, delta);
-        }
+        } else this._applyDrawingDelta(glyphName, drawingId, delta);
         if (doc && !didChange) {
-            if (baselined && this._historyReplaySession.kind === 'replaying') {
+            if (baselined && this._historyReplaySession.kind === 'replaying')
                 this._historyReplaySession.baselines.delete(documentId);
-            }
             return false;
         }
         if (this._historyReplaySession.kind === 'replaying') {
@@ -20839,26 +18488,18 @@ export class PatchSyncEngine {
         }
         return true;
     }
-
     /**
      * Baseline a room the replay is about to write for the first time, so
      * its update is sent. True when this call added the baseline.
      */
     private _noteHistoryReplayDocument(documentId: string): boolean {
-        if (this._historyReplaySession.kind !== 'replaying') {
-            return false;
-        }
+        if (this._historyReplaySession.kind !== 'replaying') return false;
         const baselines = this._historyReplaySession.baselines;
-        if (baselines.has(documentId)) {
-            return false;
-        }
-        if (!this._hasDocForId(documentId)) {
-            return false;
-        }
+        if (baselines.has(documentId)) return false;
+        if (!this._hasDocForId(documentId)) return false;
         baselines.add(documentId);
         return true;
     }
-
     /**
      * Name the dependent drawings an undo or redo recomposed on its log entry,
      * so their rooms carry entries (and are sent) and collaborators note the
@@ -20869,9 +18510,7 @@ export class PatchSyncEngine {
         dependentTargets: WorkerReplayTarget[]
     ): void {
         const logged = this._changeLog[loggedEntryIndex];
-        if (!logged || !dependentTargets.length) {
-            return;
-        }
+        if (!logged || !dependentTargets.length) return;
         const { semanticChangeLogEntries, ...fields } = logged;
         const dependentEntries = normalizeWorkerReplayTargets(
             dependentTargets
@@ -20902,14 +18541,12 @@ export class PatchSyncEngine {
             ...dependentTargets
         ]);
     }
-
     private _getHistoryReplayValue(
         entry: ChangeLogEntry,
         direction: 'undo' | 'redo'
     ): unknown {
         return historyReplayValue(entry, direction);
     }
-
     private _prepareDrawingSnapshotForHistory(
         drawingId: string,
         drawingJson: unknown,
@@ -20925,9 +18562,8 @@ export class PatchSyncEngine {
             !Object.prototype.hasOwnProperty.call(prepared, 'shapes')
         ) {
             const yShapes = readDrawingGeometry(existingDrawingMap);
-            if (yShapes && yShapes.length > 0) {
+            if (yShapes && yShapes.length > 0)
                 prepared = { ...prepared, shapes: yShapes };
-            }
         }
         return this._normalizeDrawingSnapshot(
             drawingId,
@@ -20935,7 +18571,6 @@ export class PatchSyncEngine {
             existingDrawingJson
         ) as Record<string, unknown>;
     }
-
     private _prepareStorageValue(value: unknown): unknown {
         const stripEditorIds = (
             candidate: unknown,
@@ -20947,10 +18582,7 @@ export class PatchSyncEngine {
                     stripEditorIds(item, isShapeEntry, isNodeEntry)
                 );
             }
-            if (!candidate || typeof candidate !== 'object') {
-                return candidate;
-            }
-
+            if (!candidate || typeof candidate !== 'object') return candidate;
             const record = omitRestingDrawingRuntimeKeys(
                 candidate as Record<string, unknown>
             );
@@ -20972,7 +18604,6 @@ export class PatchSyncEngine {
                           unknown
                       >)
                     : storageRecord;
-
             return Object.fromEntries(
                 Object.entries(comparableRecord).map(([key, item]) => [
                     key,
@@ -20980,10 +18611,8 @@ export class PatchSyncEngine {
                 ])
             );
         };
-
         return stripEditorIds(value);
     }
-
     private _noteCollaboratorTouches(
         paths: string[],
         entries?: ChangeLogEntry[]
@@ -20993,18 +18622,15 @@ export class PatchSyncEngine {
         const backgroundDrawingKeys = new Set<string>();
         if (entries) {
             for (const entry of entries) {
-                if (!isBackgroundDrawingEntry(entry)) {
-                    continue;
-                }
+                if (!isBackgroundDrawingEntry(entry)) continue;
                 const segs = historyPathSegments(String(entry.path || ''));
                 if (
                     segs.length >= 4 &&
                     segs[0] === 'glyphs' &&
                     segs[2] === 'layers' &&
                     segs[3]
-                ) {
+                )
                     backgroundDrawingKeys.add(`${segs[1]}\0${segs[3]}`);
-                }
             }
         }
         for (const path of new Set(paths)) {
@@ -21025,30 +18651,24 @@ export class PatchSyncEngine {
                 });
                 if (!entries) {
                     const glyphName = drawingSetChangeGlyphName(path);
-                    if (glyphName && !(segs.length === 4 && isBackground)) {
+                    if (glyphName && !(segs.length === 4 && isBackground))
                         drawingSetGlyphs.add(glyphName);
-                    }
                 }
             }
         }
         if (entries) {
             for (const entry of entries) {
-                if (isBackgroundDrawingEntry(entry)) {
-                    continue;
-                }
+                if (isBackgroundDrawingEntry(entry)) continue;
                 const glyphName = entryChangesDrawingSet(entry);
-                if (!glyphName) {
-                    continue;
-                }
+                if (!glyphName) continue;
                 const segs = historyPathSegments(String(entry.path || ''));
                 if (
                     segs.length === 4 &&
                     segs[3] &&
                     (backgroundDrawingKeys.has(`${segs[1]}\0${segs[3]}`) ||
                         this._isBackgroundDrawing(segs[1], segs[3]))
-                ) {
+                )
                     continue;
-                }
                 drawingSetGlyphs.add(glyphName);
             }
         }
@@ -21059,9 +18679,7 @@ export class PatchSyncEngine {
             });
         }
         const trimTouchLog = (list: Array<{ seq: number }>) => {
-            if (list.length <= MAX_COLLABORATOR_TOUCHES) {
-                return;
-            }
+            if (list.length <= MAX_COLLABORATOR_TOUCHES) return;
             const dropped = list.splice(
                 0,
                 list.length - MAX_COLLABORATOR_TOUCHES
@@ -21079,7 +18697,6 @@ export class PatchSyncEngine {
         trimTouchLog(this._collaboratorTouches);
         trimTouchLog(this._collaboratorDrawingSetTouches);
     }
-
     private _isBackgroundDrawing(
         glyphName: string,
         drawingId: string,
@@ -21095,9 +18712,8 @@ export class PatchSyncEngine {
                     segs[2] === 'layers' &&
                     segs[3] === drawingId &&
                     isBackgroundDrawingEntry(entry)
-                ) {
+                )
                     return true;
-                }
             }
         }
         const glyphId = this._glyphIdByName.get(glyphName);
@@ -21110,9 +18726,8 @@ export class PatchSyncEngine {
                 drawingsMap instanceof Y.Map
                     ? drawingsMap.get(drawingId)
                     : null;
-            if (drawingMap instanceof Y.Map) {
+            if (drawingMap instanceof Y.Map)
                 return drawingMap.get('is_background') === true;
-            }
         }
         // For dormant shards (avoid waking LRU-parked Y.Docs on canUndo/canRedo
         // or touch checks) or a background drawing a collaborator deleted,
@@ -21120,14 +18735,11 @@ export class PatchSyncEngine {
         const preSyncDrawing = this._getFontJsonDrawing(glyphName, drawingId);
         return preSyncDrawing?.is_background === true;
     }
-
     private _isEntryOnBackgroundDrawing(
         entry: ChangeLogEntry,
         item: HistoryStackItem
     ): boolean {
-        if (isBackgroundDrawingEntry(entry)) {
-            return true;
-        }
+        if (isBackgroundDrawingEntry(entry)) return true;
         const segs = historyPathSegments(String(entry.path || ''));
         if (
             segs.length >= 4 &&
@@ -21135,12 +18747,10 @@ export class PatchSyncEngine {
             segs[2] === 'layers' &&
             segs[1] &&
             segs[3]
-        ) {
+        )
             return this._isBackgroundDrawing(segs[1], segs[3], item);
-        }
         return false;
     }
-
     private _interpolatingConflictGlyphSets(
         item: HistoryStackItem,
         entries: ChangeLogEntry[] = item.entries
@@ -21163,23 +18773,19 @@ export class PatchSyncEngine {
         );
         return { structurallyChangedGlyphs, drawingSetChangedGlyphs };
     }
-
     private _createHistoryPathOverlapMatcher(
         paths: string[]
     ): (otherPath: string, otherSegs?: string[]) => boolean {
         const pathSet = new Set(paths);
         const pathSegmentsList = paths.map(historyPathSegments);
         return (otherPath: string, otherSegs?: string[]): boolean => {
-            if (pathSet.has(otherPath)) {
-                return true;
-            }
+            if (pathSet.has(otherPath)) return true;
             const segs = otherSegs ?? historyPathSegments(otherPath);
             return pathSegmentsList.some((leftSegs) =>
                 historyPathSegmentsOverlap(leftSegs, segs)
             );
         };
     }
-
     private _isDrawingPathInGlyphSet(
         segs: string[],
         glyphSet: Set<string>
@@ -21191,22 +18797,19 @@ export class PatchSyncEngine {
             glyphSet.has(segs[1])
         );
     }
-
     private _historyItemOverlapsLaterCollaboratorEdit(
         item: HistoryStackItem
     ): boolean {
         if (
             this._droppedCollaboratorTouchMaxSeq !== null &&
             this._droppedCollaboratorTouchMaxSeq > item.transitionSeq
-        ) {
+        )
             return true;
-        }
         if (
             !this._collaboratorTouches.length &&
             !this._collaboratorDrawingSetTouches.length
-        ) {
+        )
             return false;
-        }
         const maxTouchSeq = Math.max(
             this._collaboratorTouches.length
                 ? this._collaboratorTouches[
@@ -21244,15 +18847,11 @@ export class PatchSyncEngine {
         );
         for (let i = this._collaboratorTouches.length - 1; i >= 0; i -= 1) {
             const touch = this._collaboratorTouches[i];
-            if (touch.seq <= item.transitionSeq) {
-                break;
-            }
+            if (touch.seq <= item.transitionSeq) break;
             const touchSegs = (touch.segments ??= historyPathSegments(
                 touch.path
             ));
-            if (matchesPath(touch.path, touchSegs)) {
-                return true;
-            }
+            if (matchesPath(touch.path, touchSegs)) return true;
         }
         // A drawing a collaborator added, removed or replaced later was made
         // to match this glyph’s drawings as they were then. Replaying a
@@ -21269,12 +18868,8 @@ export class PatchSyncEngine {
                 i -= 1
             ) {
                 const touch = this._collaboratorDrawingSetTouches[i];
-                if (touch.seq <= item.transitionSeq) {
-                    break;
-                }
-                if (structurallyChangedGlyphs.has(touch.glyphName)) {
-                    return true;
-                }
+                if (touch.seq <= item.transitionSeq) break;
+                if (structurallyChangedGlyphs.has(touch.glyphName)) return true;
             }
         }
         // Symmetric guard: if this item added or removed an interpolating
@@ -21287,9 +18882,7 @@ export class PatchSyncEngine {
         if (drawingSetChangedGlyphs.size > 0) {
             for (let i = this._collaboratorTouches.length - 1; i >= 0; i -= 1) {
                 const touch = this._collaboratorTouches[i];
-                if (touch.seq <= item.transitionSeq) {
-                    break;
-                }
+                if (touch.seq <= item.transitionSeq) break;
                 const segs = (touch.segments ??= historyPathSegments(
                     touch.path
                 ));
@@ -21298,23 +18891,20 @@ export class PatchSyncEngine {
                         segs,
                         drawingSetChangedGlyphs
                     )
-                ) {
+                )
                     continue;
-                }
                 if (
                     touch.isBackground ||
                     (segs.length >= 4 &&
                         segs[3] &&
                         this._isBackgroundDrawing(segs[1], segs[3]))
-                ) {
+                )
                     continue;
-                }
                 return true;
             }
         }
         return false;
     }
-
     /**
      * Multi-surface undo/redo may skip disjoint edits on other surfaces, but
      * must never jump over a newer active own edit whose touched paths overlap
@@ -21342,9 +18932,7 @@ export class PatchSyncEngine {
                 )
         );
         const paths = eligibleEntries.flatMap(conflictTouchPathsForEntry);
-        if (!paths.length) {
-            return false;
-        }
+        if (!paths.length) return false;
         const { structurallyChangedGlyphs, drawingSetChangedGlyphs } =
             this._interpolatingConflictGlyphSets(item, eligibleEntries);
         // On undo, any active edit applied/redone after `item` sits above
@@ -21370,50 +18958,42 @@ export class PatchSyncEngine {
         const conflictingCandidates = changedEarlierItems.length
             ? [...laterActiveItems, ...changedEarlierItems]
             : laterActiveItems;
-        if (!conflictingCandidates.length) {
-            return false;
-        }
+        if (!conflictingCandidates.length) return false;
         const matchesPath = this._createHistoryPathOverlapMatcher(paths);
         for (const other of conflictingCandidates) {
             if (
                 other.entries
                     .flatMap(conflictTouchPathsForEntry)
                     .some((otherPath) => matchesPath(otherPath))
-            ) {
+            )
                 return true;
-            }
             if (
                 structurallyChangedGlyphs.size > 0 &&
                 other.entries.some((otherEntry) => {
-                    if (this._isEntryOnBackgroundDrawing(otherEntry, other)) {
+                    if (this._isEntryOnBackgroundDrawing(otherEntry, other))
                         return false;
-                    }
                     const glyphName = entryChangesDrawingSet(otherEntry);
                     return Boolean(
                         glyphName && structurallyChangedGlyphs.has(glyphName)
                     );
                 })
-            ) {
+            )
                 return true;
-            }
             if (
                 drawingSetChangedGlyphs.size > 0 &&
                 other.entries.some((otherEntry) => {
-                    if (this._isEntryOnBackgroundDrawing(otherEntry, other)) {
+                    if (this._isEntryOnBackgroundDrawing(otherEntry, other))
                         return false;
-                    }
                     return this._isDrawingPathInGlyphSet(
                         historyPathSegments(String(otherEntry.path || '')),
                         drawingSetChangedGlyphs
                     );
                 })
-            ) {
+            )
                 return true;
-            }
         }
         return false;
     }
-
     private _canReplayHistoryItem(
         item: HistoryStackItem,
         direction: 'undo' | 'redo'
@@ -21434,10 +19014,7 @@ export class PatchSyncEngine {
                     )
                 )
         );
-        if (!entries.length) {
-            return false;
-        }
-
+        if (!entries.length) return false;
         return entries.every((entry) => {
             const replayValue = this._getHistoryReplayValue(entry, direction);
             // 'add' on undo and 'remove' on redo delete the path; undo of a
@@ -21446,27 +19023,19 @@ export class PatchSyncEngine {
                 (entry.op === 'add' && direction === 'undo') ||
                 (entry.op === 'remove' && direction === 'redo') ||
                 (entry.op === 'set' && replayValue === undefined);
-            if (deletesPath) {
-                return true;
-            }
+            if (deletesPath) return true;
             const path = this._toYDocPath(this._parseEntryPath(entry.path));
-            if (this._isDrawingRootPath(path) && replayValue == null) {
+            if (this._isDrawingRootPath(path) && replayValue == null)
                 return true;
-            }
-            if (replayValue === undefined) {
-                return false;
-            }
-            if (this._isGlyphRootPath(path) || this._isDrawingRootPath(path)) {
+            if (replayValue === undefined) return false;
+            if (this._isGlyphRootPath(path) || this._isDrawingRootPath(path))
                 return !!replayValue && typeof replayValue === 'object';
-            }
             return true;
         });
     }
-
     private _isGlyphRootPath(path: (string | number)[]): boolean {
         return path.length === 2 && path[0] === 'glyphs' && !!path[1];
     }
-
     private _isDrawingRootPath(path: (string | number)[]): boolean {
         return (
             path.length === 4 &&
@@ -21476,16 +19045,11 @@ export class PatchSyncEngine {
             typeof path[3] === 'string'
         );
     }
-
     /** Glyph names in current font JSON array order (model / `_fontJson`). */
     private _glyphNamesFromFontJson(): string[] {
-        if (!this._docView()) {
-            return [];
-        }
+        if (!this._docView()) return [];
         const glyphs = (this._docView() as Record<string, unknown>).glyphs;
-        if (!Array.isArray(glyphs)) {
-            return [];
-        }
+        if (!Array.isArray(glyphs)) return [];
         return glyphs
             .map((glyph) =>
                 glyph && typeof glyph === 'object'
@@ -21496,7 +19060,6 @@ export class PatchSyncEngine {
             )
             .filter((name) => name.length > 0);
     }
-
     /**
      * Give an added glyph its own glyphOrder entry. Its name can still be
      * listed for a glyph deleted elsewhere, whose delete has not reached
@@ -21509,9 +19072,7 @@ export class PatchSyncEngine {
      */
     private _renewGlyphOrderEntry(glyphName: string): boolean {
         const glyphOrder = this.fontMap.get('glyphOrder');
-        if (!(glyphOrder instanceof Y.Array)) {
-            return false;
-        }
+        if (!(glyphOrder instanceof Y.Array)) return false;
         const names = glyphOrder.toArray().map(String);
         const index = names.indexOf(glyphName);
         if (index >= 0) {
@@ -21521,9 +19082,7 @@ export class PatchSyncEngine {
         }
         const modelOrder = this._glyphNamesFromFontJson();
         const modelIndex = modelOrder.indexOf(glyphName);
-        if (modelIndex < 0) {
-            return false;
-        }
+        if (modelIndex < 0) return false;
         let insertAt = names.length;
         for (let before = modelIndex - 1; before >= 0; before -= 1) {
             const at = names.indexOf(modelOrder[before]);
@@ -21535,15 +19094,12 @@ export class PatchSyncEngine {
         glyphOrder.insert(insertAt, [glyphName]);
         return true;
     }
-
     private _readYGlyphOrderNames(): string[] {
         const glyphOrder = this.fontMap.get('glyphOrder');
-        if (glyphOrder instanceof Y.Array) {
+        if (glyphOrder instanceof Y.Array)
             return glyphOrder.toArray().map(String);
-        }
         return [];
     }
-
     /**
      * When the model array already reflects an add/remove, emit a `glyphOrder`
      * set so Yjs order matches insert position (not map-append order).
@@ -21554,40 +19110,30 @@ export class PatchSyncEngine {
     ): TransactionBufferedOperation | null {
         const modelOrder = this._glyphNamesFromFontJson();
         const nameInModel = modelOrder.includes(glyphName);
-        if (mode === 'add' && !nameInModel) {
-            return null;
-        }
-        if (mode === 'remove' && nameInModel) {
-            return null;
-        }
+        if (mode === 'add' && !nameInModel) return null;
+        if (mode === 'remove' && nameInModel) return null;
         const oldOrder = this._readYGlyphOrderNames();
         let nextOrder: string[];
         if (this._sparseSession && oldOrder.length > 0) {
-            if (mode === 'remove') {
+            if (mode === 'remove')
                 nextOrder = oldOrder.filter((name) => name !== glyphName);
-            } else if (oldOrder.includes(glyphName)) {
-                return null;
-            } else {
+            else if (oldOrder.includes(glyphName)) return null;
+            else {
                 nextOrder = [...oldOrder];
                 const modelIndex = modelOrder.indexOf(glyphName);
                 const prevName =
                     modelIndex > 0 ? modelOrder[modelIndex - 1] : null;
                 const prevIndex = prevName ? nextOrder.indexOf(prevName) : -1;
-                if (prevIndex >= 0) {
+                if (prevIndex >= 0)
                     nextOrder.splice(prevIndex + 1, 0, glyphName);
-                } else {
-                    nextOrder.push(glyphName);
-                }
+                else nextOrder.push(glyphName);
             }
-        } else {
-            nextOrder = modelOrder;
-        }
+        } else nextOrder = modelOrder;
         if (
             oldOrder.length === nextOrder.length &&
             oldOrder.every((name, index) => name === nextOrder[index])
-        ) {
+        )
             return null;
-        }
         return {
             op: 'set',
             path: ['glyphOrder'],
@@ -21595,15 +19141,12 @@ export class PatchSyncEngine {
             newValue: [...nextOrder]
         };
     }
-
     private _createGlyphOrderRemoveOperation(
         glyphName: string
     ): TransactionBufferedOperation | null {
         const oldOrder = this._readYGlyphOrderNames();
         const nextOrder = oldOrder.filter((name) => name !== glyphName);
-        if (nextOrder.length === oldOrder.length) {
-            return null;
-        }
+        if (nextOrder.length === oldOrder.length) return null;
         return {
             op: 'set',
             path: ['glyphOrder'],
@@ -21611,7 +19154,6 @@ export class PatchSyncEngine {
             newValue: nextOrder
         };
     }
-
     /**
      * Replace a Y.Array's contents without replacing the array object itself.
      * This keeps the shared container identity stable across windows.
@@ -21634,39 +19176,30 @@ export class PatchSyncEngine {
             currentValue instanceof Y.Map || currentValue instanceof Y.Array
                 ? fromYType(currentValue)
                 : currentValue;
-
-        if (this._isDeepEqual(currentJsonValue, nextValue)) {
-            return;
-        }
-
+        if (this._isDeepEqual(currentJsonValue, nextValue)) return;
         if (Array.isArray(nextValue)) {
-            if (currentValue instanceof Y.Array) {
+            if (currentValue instanceof Y.Array)
                 diffYArray(currentValue, nextValue);
-            } else {
-                targetMap.set(key, toYType(nextValue));
-            }
+            else targetMap.set(key, toYType(nextValue));
             return;
         }
-
         if (
             nextValue &&
             typeof nextValue === 'object' &&
             !Array.isArray(nextValue)
         ) {
             const nextRecord = nextValue as Record<string, unknown>;
-            if (currentValue instanceof Y.Map) {
+            if (currentValue instanceof Y.Map)
                 replaceYMapContents(currentValue, nextRecord);
-            } else {
+            else {
                 const nestedMap = new Y.Map<unknown>();
                 targetMap.set(key, nestedMap);
                 replaceYMapContents(nestedMap, nextRecord);
             }
             return;
         }
-
         targetMap.set(key, nextValue);
     }
-
     private _replaceDrawingMapContents(
         drawingMap: Y.Map<unknown>,
         nextRecord: Record<string, unknown>
@@ -21694,7 +19227,6 @@ export class PatchSyncEngine {
                 indexedStorageKeysToKeep.add(mapping.order);
             }
         }
-
         drawingMap.forEach((_value: unknown, key: string) => {
             if (
                 nextKeys.has(key) ||
@@ -21704,23 +19236,18 @@ export class PatchSyncEngine {
                 (RESTING_DRAWING_IDENTITY_KEYS as readonly string[]).includes(
                     key
                 )
-            ) {
+            )
                 return;
-            }
             if (key === DRAWING_FORMAT_SPECIFIC_KEY) {
                 // Emptied, never deleted: the map is created with the
                 // drawing so collaborators share it.
                 writeDrawingFormatSpecific(drawingMap, undefined);
                 return;
             }
-
             drawingMap.delete(key);
         });
-
-        for (const runtimeKey of RESTING_DRAWING_RUNTIME_KEYS) {
+        for (const runtimeKey of RESTING_DRAWING_RUNTIME_KEYS)
             drawingMap.delete(runtimeKey);
-        }
-
         for (const [key, value] of Object.entries(sanitizedRecord)) {
             if (key === 'shapes' && Array.isArray(value)) {
                 writeDrawingGeometry(
@@ -21760,7 +19287,6 @@ export class PatchSyncEngine {
                     'Y.Doc write'
                 );
             }
-
             this._replaceYMapEntry(drawingMap, key, value);
         }
         // Both callers write a whole drawing (the model's drawing, or a
@@ -21768,12 +19294,10 @@ export class PatchSyncEngine {
         // empty list out: a drawing without anchors or guides has none. The
         // keyed maps stay, emptied, like an explicit empty list.
         for (const key of ['anchors', 'guides'] as const) {
-            if (!Object.prototype.hasOwnProperty.call(sanitizedRecord, key)) {
+            if (!Object.prototype.hasOwnProperty.call(sanitizedRecord, key))
                 applyIndexedMapArrayToYMap(drawingMap, key, []);
-            }
         }
     }
-
     private _applyGlyphSnapshot(
         glyphName: string,
         glyphSnapshot: unknown
@@ -21782,7 +19306,6 @@ export class PatchSyncEngine {
             this._removeGlyphDoc(glyphName);
             return;
         }
-
         const glyphRecord = glyphSnapshot as Record<string, unknown>;
         const glyphId = ensureImmutableGlyphId(glyphRecord);
         const existedBefore = this._glyphShards.has(glyphId);
@@ -21797,7 +19320,6 @@ export class PatchSyncEngine {
                     `[PatchSyncEngine] Refusing the snapshot of glyph ${glyphName}: its document has no glyph map`
                 );
             }
-
             const existingFromYDoc =
                 glyphMap.size > 0 ? fromYType(glyphMap) : undefined;
             const glyphJson = this._normalizeGlyphSnapshot(
@@ -21816,16 +19338,13 @@ export class PatchSyncEngine {
             }
             // A glyph this snapshot creates gets its drawings map now, in the
             // same transaction as its name, so its first packet is whole.
-            if (glyphMap.size === 0) {
-                createGlyphDrawingsMap(glyphMap);
-            }
+            if (glyphMap.size === 0) createGlyphDrawingsMap(glyphMap);
             const layersAlreadyNormalized =
                 Object.prototype.hasOwnProperty.call(glyphRecord, 'layers');
             for (const [gk, gv] of Object.entries(glyphJson)) {
                 if (gk === 'layers' && Array.isArray(gv)) {
                     // Created with the glyph; any other state is refused.
                     const drawingsMap = ensureGlyphDrawingsMap(glyphMap);
-
                     const nextDrawingIds = new Set<string>();
                     // Every drawing is normalized and checked before any map is
                     // written, so a bad one leaves the glyph as it was.
@@ -21880,12 +19399,9 @@ export class PatchSyncEngine {
                         // inserted, so it never exists half-written.
                         drawingsMap.set(drawingId, drawingToYMap(json));
                     }
-
                     // Remove drawings that are no longer in the snapshot
                     drawingsMap.forEach((_value: unknown, key: string) => {
-                        if (!nextDrawingIds.has(key)) {
-                            drawingsMap.delete(key);
-                        }
+                        if (!nextDrawingIds.has(key)) drawingsMap.delete(key);
                     });
                     setYPath(
                         glyphMap,
@@ -21900,10 +19416,8 @@ export class PatchSyncEngine {
                     setYPath(glyphMap, ['codepoints'], gv);
                     continue;
                 }
-
                 this._replaceYMapEntry(glyphMap, gk, gv);
             }
-
             // Remove glyph-level keys no longer in the snapshot. The drawings
             // map and its order are created once, with the glyph, and never
             // deleted: a snapshot without `layers` leaves the drawings alone.
@@ -21911,9 +19425,7 @@ export class PatchSyncEngine {
             glyphKeys.add('layers');
             glyphKeys.add('layerOrder');
             glyphMap.forEach((_value: unknown, key: string) => {
-                if (!glyphKeys.has(key)) {
-                    glyphMap.delete(key);
-                }
+                if (!glyphKeys.has(key)) glyphMap.delete(key);
             });
         } catch (error) {
             if (createdGlyphDoc) {
@@ -21926,12 +19438,8 @@ export class PatchSyncEngine {
             throw error;
         }
     }
-
     private _applyFontSnapshot(fontSnapshot: unknown): void {
-        if (!isPlainRecord(fontSnapshot)) {
-            return;
-        }
-
+        if (!isPlainRecord(fontSnapshot)) return;
         const normalizedSnapshot = this._normalizeFontSnapshot(
             fontSnapshot,
             this._docView()
@@ -21940,35 +19448,24 @@ export class PatchSyncEngine {
             normalizedSnapshot.glyphs
         );
         const nextGlyphNames = new Set<string>();
-
         for (const glyph of nextGlyphs) {
             const glyphName =
                 glyph && typeof glyph === 'object'
                     ? String((glyph as Record<string, unknown>).name || '')
                     : '';
-            if (!glyphName) {
-                continue;
-            }
+            if (!glyphName) continue;
             nextGlyphNames.add(glyphName);
             this._applyGlyphSnapshot(glyphName, glyph);
         }
-
         const knownNames = new Set(this._glyphIdByName.keys());
         for (const glyphName of knownNames) {
-            if (!nextGlyphNames.has(glyphName)) {
-                this._removeGlyphDoc(glyphName);
-            }
+            if (!nextGlyphNames.has(glyphName)) this._removeGlyphDoc(glyphName);
         }
         setYPath(this.fontMap, ['glyphOrder'], [...nextGlyphNames]);
-
         const nextKeys = new Set(Object.keys(normalizedSnapshot));
         for (const [key, value] of Object.entries(normalizedSnapshot)) {
-            if (key === 'glyphs' || key === 'glyphOrder') {
-                continue;
-            }
-            if (this._layoutSetPath([key], value)) {
-                continue;
-            }
+            if (key === 'glyphs' || key === 'glyphOrder') continue;
+            if (this._layoutSetPath([key], value)) continue;
             if (
                 (key === 'first_kern_groups' || key === 'second_kern_groups') &&
                 isPlainRecord(value)
@@ -21989,23 +19486,17 @@ export class PatchSyncEngine {
                 key !== LAYOUT_MAP_KEY &&
                 key !== FONT_DEPS_ENTRY_PATH &&
                 !nextKeys.has(key)
-            ) {
+            )
                 this.fontMap.delete(key);
-            }
         });
-        if (this.roomLayout && !nextKeys.has('features')) {
+        if (this.roomLayout && !nextKeys.has('features'))
             this._layoutDeletePath(['features']);
-        }
     }
-
     private _normalizeFontSnapshot(
         fontSnapshot: unknown,
         existingFontSnapshot?: unknown
     ): unknown {
-        if (!isPlainRecord(fontSnapshot)) {
-            return fontSnapshot;
-        }
-
+        if (!isPlainRecord(fontSnapshot)) return fontSnapshot;
         const existingFontRecord = isPlainRecord(existingFontSnapshot)
             ? (cloneHistoryValue(existingFontSnapshot) as Record<
                   string,
@@ -22016,7 +19507,6 @@ export class PatchSyncEngine {
             string,
             unknown
         >;
-
         if (
             Object.prototype.hasOwnProperty.call(normalizedFontRecord, 'glyphs')
         ) {
@@ -22034,17 +19524,13 @@ export class PatchSyncEngine {
                     )
                     .map((glyph) => [String(glyph.name || ''), glyph])
             );
-
             normalizedFontRecord.glyphs = incomingGlyphs
                 .map((glyph) => {
                     const glyphName =
                         glyph && typeof glyph === 'object'
                             ? String(glyph.name || '')
                             : '';
-                    if (!glyphName) {
-                        return null;
-                    }
-
+                    if (!glyphName) return null;
                     return this._normalizeGlyphSnapshot(
                         glyph,
                         existingGlyphsByName.get(glyphName)
@@ -22052,17 +19538,13 @@ export class PatchSyncEngine {
                 })
                 .filter((glyph): glyph is Record<string, unknown> => !!glyph);
         }
-
         return normalizedFontRecord;
     }
-
     private _coerceFontGlyphSnapshots(
         glyphsSnapshot: unknown
     ): Array<Record<string, unknown>> {
-        if (Array.isArray(glyphsSnapshot)) {
+        if (Array.isArray(glyphsSnapshot))
             return glyphsSnapshot.filter(isPlainRecord);
-        }
-
         if (isPlainRecord(glyphsSnapshot)) {
             return Object.entries(glyphsSnapshot)
                 .filter(([, glyph]) => !!glyph && typeof glyph === 'object')
@@ -22074,16 +19556,13 @@ export class PatchSyncEngine {
                     if (
                         typeof glyphRecord.name !== 'string' ||
                         !glyphRecord.name.length
-                    ) {
+                    )
                         glyphRecord.name = glyphName;
-                    }
                     return glyphRecord;
                 });
         }
-
         return [];
     }
-
     private _normalizeGlyphSnapshot(
         glyphSnapshot: unknown,
         existingGlyphSnapshot?: unknown,
@@ -22094,10 +19573,7 @@ export class PatchSyncEngine {
             cloneExisting?: boolean;
         }
     ): unknown {
-        if (!isPlainRecord(glyphSnapshot)) {
-            return glyphSnapshot;
-        }
-
+        if (!isPlainRecord(glyphSnapshot)) return glyphSnapshot;
         const ignoreExisting = options?.ignoreExisting === true;
         const existingGlyphRecord =
             !ignoreExisting && isPlainRecord(existingGlyphSnapshot)
@@ -22119,7 +19595,6 @@ export class PatchSyncEngine {
                   ...existingGlyphRecord,
                   ...incomingGlyphRecord
               };
-
         if (
             Object.prototype.hasOwnProperty.call(incomingGlyphRecord, 'layers')
         ) {
@@ -22137,7 +19612,6 @@ export class PatchSyncEngine {
                     )
                     .map((drawing) => [String(drawing.id || ''), drawing])
             );
-
             mergedGlyphRecord.layers = incomingDrawings
                 .map((drawing) => {
                     const drawingId =
@@ -22167,17 +19641,13 @@ export class PatchSyncEngine {
                     (drawing): drawing is Record<string, unknown> => !!drawing
                 );
         }
-
         return mergedGlyphRecord;
     }
-
     private _coerceGlyphDrawingSnapshots(
         drawingsSnapshot: unknown
     ): Array<Record<string, unknown>> {
-        if (Array.isArray(drawingsSnapshot)) {
+        if (Array.isArray(drawingsSnapshot))
             return drawingsSnapshot.filter(isPlainRecord);
-        }
-
         if (isPlainRecord(drawingsSnapshot)) {
             return Object.entries(drawingsSnapshot)
                 .filter(
@@ -22202,26 +19672,17 @@ export class PatchSyncEngine {
                     return drawingRecord;
                 });
         }
-
         return [];
     }
-
     private _canonicalizeFullStateRawFontJson(): void {
         const fontJson = this._docView() as Unsafe;
-        if (!isPlainRecord(fontJson)) {
-            return;
-        }
-
+        if (!isPlainRecord(fontJson)) return;
         const stationNameById = new Map<string, string>();
         const stations = Array.isArray(fontJson.masters)
             ? (fontJson.masters as Unsafe[])
             : [];
-
         for (const station of stations) {
-            if (!isPlainRecord(station)) {
-                continue;
-            }
-
+            if (!isPlainRecord(station)) continue;
             const stationId =
                 typeof station.id === 'string' && station.id.length
                     ? station.id
@@ -22237,63 +19698,42 @@ export class PatchSyncEngine {
                             (station.name as Record<string, unknown>).dflt || ''
                         )
                       : '';
-
-            if (stationId && stationName) {
+            if (stationId && stationName)
                 stationNameById.set(stationId, stationName);
-            }
         }
-
         const glyphs = Array.isArray(fontJson.glyphs)
             ? (fontJson.glyphs as Unsafe[])
             : [];
         for (const glyph of glyphs) {
-            if (!isPlainRecord(glyph)) {
-                continue;
-            }
-
+            if (!isPlainRecord(glyph)) continue;
             const drawings = Array.isArray(glyph.layers)
                 ? (glyph.layers as Unsafe[])
                 : [];
             for (const drawing of drawings) {
-                if (!isPlainRecord(drawing)) {
-                    continue;
-                }
-
-                if (drawing.height === undefined) {
-                    delete drawing.height;
-                }
-                if (drawing.vertWidth === undefined) {
-                    delete drawing.vertWidth;
-                }
-                if (drawing.isInterpolated === false) {
+                if (!isPlainRecord(drawing)) continue;
+                if (drawing.height === undefined) delete drawing.height;
+                if (drawing.vertWidth === undefined) delete drawing.vertWidth;
+                if (drawing.isInterpolated === false)
                     delete drawing.isInterpolated;
-                }
-                if (drawing.name === undefined) {
-                    delete drawing.name;
-                }
-
+                if (drawing.name === undefined) delete drawing.name;
                 const station = drawing.master;
                 if (
                     !isPlainRecord(station) ||
                     station.type !== 'DefaultForMaster' ||
                     typeof station.master !== 'string' ||
                     !station.master.length
-                ) {
+                )
                     continue;
-                }
-
                 const stationName = stationNameById.get(station.master);
                 if (
                     typeof drawing.name === 'string' &&
                     (!drawing.name.length ||
                         (stationName && drawing.name === stationName))
-                ) {
+                )
                     delete drawing.name;
-                }
             }
         }
     }
-
     private _normalizeDrawingStationSnapshot(
         drawingRecord: Record<string, unknown>
     ): void {
@@ -22309,20 +19749,13 @@ export class PatchSyncEngine {
                 }
                 return null;
             }
-
-            if (Array.isArray(stationValue)) {
-                return null;
-            }
-
+            if (Array.isArray(stationValue)) return null;
             const stationRecord = cloneHistoryValue(stationValue) as Record<
                 string,
                 unknown
             >;
-
-            if (stationRecord.type === 'FreeFloating') {
+            if (stationRecord.type === 'FreeFloating')
                 return { type: 'FreeFloating' };
-            }
-
             if (
                 (stationRecord.type === 'DefaultForMaster' ||
                     stationRecord.type === 'AssociatedWithMaster') &&
@@ -22334,7 +19767,6 @@ export class PatchSyncEngine {
                     master: stationRecord.master
                 };
             }
-
             if (
                 typeof stationRecord.master === 'string' &&
                 stationRecord.master.length
@@ -22344,7 +19776,6 @@ export class PatchSyncEngine {
                     master: stationRecord.master
                 };
             }
-
             if (
                 typeof stationRecord.DefaultForMaster === 'string' &&
                 stationRecord.DefaultForMaster.length
@@ -22354,7 +19785,6 @@ export class PatchSyncEngine {
                     master: stationRecord.DefaultForMaster
                 };
             }
-
             if (
                 typeof stationRecord.default_for_master === 'string' &&
                 stationRecord.default_for_master.length
@@ -22364,7 +19794,6 @@ export class PatchSyncEngine {
                     master: stationRecord.default_for_master
                 };
             }
-
             if (
                 typeof stationRecord.AssociatedWithMaster === 'string' &&
                 stationRecord.AssociatedWithMaster.length
@@ -22374,7 +19803,6 @@ export class PatchSyncEngine {
                     master: stationRecord.AssociatedWithMaster
                 };
             }
-
             if (
                 typeof stationRecord.associated_with_master === 'string' &&
                 stationRecord.associated_with_master.length
@@ -22384,26 +19812,18 @@ export class PatchSyncEngine {
                     master: stationRecord.associated_with_master
                 };
             }
-
-            if ('FreeFloating' in stationRecord) {
+            if ('FreeFloating' in stationRecord)
                 return { type: 'FreeFloating' };
-            }
-
             return null;
         };
-
         const normalizedStation = normalizeStationValue(drawingRecord.master);
-
         // A station link the drawing does not carry is never taken from the
         // stored drawing: a whole drawing without one, or a delta that
         // writes a missing or unreadable one, is left as it is and refused
         // by the invariant checks that follow. A delta that does not touch
         // `master` never gets here.
-        if (normalizedStation) {
-            drawingRecord.master = normalizedStation;
-        }
+        if (normalizedStation) drawingRecord.master = normalizedStation;
     }
-
     /**
      * Every drawing has a finite width, a non-empty string id equal to its
      * key, and a station reference (`master`) naming a station by id or
@@ -22427,9 +19847,8 @@ export class PatchSyncEngine {
                 context
             );
         }
-        if (typeof record.id !== 'string' || !record.id.length) {
+        if (typeof record.id !== 'string' || !record.id.length)
             throw new DrawingInvariantError(drawingId, 'has no id', context);
-        }
         if (record.id !== drawingId) {
             throw new DrawingInvariantError(
                 drawingId,
@@ -22443,9 +19862,8 @@ export class PatchSyncEngine {
         const violation = describeDrawingStationViolation(record.master, {
             isBackground
         });
-        if (violation) {
+        if (violation)
             throw new DrawingInvariantError(drawingId, violation, context);
-        }
         // Whether the station exists is not checked here: it is a fact of
         // font-core, and adding or removing a station reaches font-core and
         // each glyph document in separate packets (undo replays them one
@@ -22454,7 +19872,6 @@ export class PatchSyncEngine {
         // point that makes a new drawing from this window’s own station
         // list (Glyph.addDrawing) checks it.
     }
-
     /**
      * `fromStore`: the snapshot is a whole drawing read from its Yjs
      * document (a projection into the model). Every top-level key then comes
@@ -22473,14 +19890,11 @@ export class PatchSyncEngine {
         fromStore = false,
         isIncomingFresh = false
     ): unknown {
-        if (!isPlainRecord(drawingSnapshot)) {
-            return drawingSnapshot;
-        }
+        if (!isPlainRecord(drawingSnapshot)) return drawingSnapshot;
         if (fromStore) {
             preserveMissingKeys = false;
             existingDrawingSnapshot = undefined;
         }
-
         const existingDrawingRecord = isPlainRecord(existingDrawingSnapshot)
             ? isExistingFresh
                 ? existingDrawingSnapshot
@@ -22502,18 +19916,15 @@ export class PatchSyncEngine {
         // from an older copy: a snapshot is a whole drawing, and one without
         // its width, id or station is refused below, not patched up.
         for (const key of RESTING_DRAWING_IDENTITY_KEYS as readonly string[]) {
-            if (incomingDrawingRecord[key] === undefined) {
+            if (incomingDrawingRecord[key] === undefined)
                 delete mergedDrawingRecord[key];
-            }
         }
-
         this._normalizeDrawingStationSnapshot(mergedDrawingRecord);
         this._assertDrawingInvariants(
             drawingId,
             mergedDrawingRecord,
             'projection'
         );
-
         const drawingStation = mergedDrawingRecord.master;
         if (
             isPlainRecord(drawingStation) &&
@@ -22538,17 +19949,12 @@ export class PatchSyncEngine {
                 !mergedDrawingRecord.name.length ||
                 (normalizedStationName &&
                     mergedDrawingRecord.name === normalizedStationName)
-            ) {
+            )
                 delete mergedDrawingRecord.name;
-            }
         }
-
         for (const [key, value] of Object.entries(mergedDrawingRecord)) {
-            if (value === undefined) {
-                delete mergedDrawingRecord[key];
-            }
+            if (value === undefined) delete mergedDrawingRecord[key];
         }
-
         const incomingHasShapes = Object.prototype.hasOwnProperty.call(
             incomingDrawingRecord,
             'shapes'
@@ -22559,13 +19965,10 @@ export class PatchSyncEngine {
             !incomingHasShapes &&
             Array.isArray(existingShapes) &&
             existingShapes.length > 0
-        ) {
+        )
             mergedDrawingRecord.shapes = existingShapes;
-        }
-
-        if (mergedDrawingRecord.isInterpolated === false) {
+        if (mergedDrawingRecord.isInterpolated === false)
             delete mergedDrawingRecord.isInterpolated;
-        }
         // An empty format_specific is the drawing having no format-specific
         // data, as the stored drawing says it (its empty map is read back
         // as no key; see fromYDrawingMap). It is not a missing value.
@@ -22573,17 +19976,14 @@ export class PatchSyncEngine {
         if (
             isPlainRecord(formatSpecific) &&
             Object.keys(formatSpecific).length === 0
-        ) {
+        )
             delete mergedDrawingRecord[DRAWING_FORMAT_SPECIFIC_KEY];
-        }
-
         return toRestingDrawingJson(mergedDrawingRecord, {
             existing: preserveMissingKeys ? existingDrawingRecord : undefined,
             mode: 'replace',
             context: 'history snapshot'
         });
     }
-
     /**
      * Apply a sparse drawing delta to the Y.Doc.
      *
@@ -22609,7 +20009,6 @@ export class PatchSyncEngine {
                 `[PatchSyncEngine] Refusing a ${context}: the glyph has no document`
             );
         }
-
         if (!isPlainRecord(delta)) {
             throw new DrawingInvariantError(
                 drawingId,
@@ -22617,15 +20016,10 @@ export class PatchSyncEngine {
                 context
             );
         }
-
         const deltaRecord = delta;
-
         // Empty delta → nothing to apply.
         const deltaKeys = Object.keys(deltaRecord);
-        if (deltaKeys.length === 0) {
-            return;
-        }
-
+        if (deltaKeys.length === 0) return;
         // The drawings map is created with the glyph; a glyph without one
         // is refused.
         const drawingsMap = ensureGlyphDrawingsMap(glyphMap);
@@ -22634,12 +20028,10 @@ export class PatchSyncEngine {
             existingDrawingValue instanceof Y.Map
                 ? existingDrawingValue
                 : undefined;
-
         // Read existing Y.Doc state for station normalization context.
         const existingYDocRecord = existingDrawingMap
             ? (fromYType(existingDrawingMap) as Record<string, unknown> | null)
             : null;
-
         // Clone the delta — _normalizeDrawingStationSnapshot mutates it. All
         // normalizing happens here, before any map is created or written.
         const workingRecord = toRestingDrawingJson(
@@ -22650,17 +20042,12 @@ export class PatchSyncEngine {
                 context: 'Y.Doc write'
             }
         ) as Record<string, unknown>;
-
         // Normalize station if it changed.
-        if ('master' in workingRecord) {
+        if ('master' in workingRecord)
             this._normalizeDrawingStationSnapshot(workingRecord);
-        }
-
         // An identity key in a delta is a value to write, never a deletion.
         for (const key of RESTING_DRAWING_IDENTITY_KEYS as readonly string[]) {
-            if (!(key in workingRecord)) {
-                continue;
-            }
+            if (!(key in workingRecord)) continue;
             const value = workingRecord[key];
             if (value === null || value === undefined) {
                 throw new DrawingInvariantError(
@@ -22688,7 +20075,6 @@ export class PatchSyncEngine {
                 context
             );
         }
-
         // The drawing after this delta must hold every identity key: a new
         // drawing is checked whole before its map exists.
         const resultingRecord: Record<string, unknown> = {
@@ -22696,7 +20082,6 @@ export class PatchSyncEngine {
             ...workingRecord
         };
         this._assertDrawingInvariants(drawingId, resultingRecord, context);
-
         if (!existingDrawingMap) {
             // A new drawing is built whole while detached, then inserted,
             // so it never exists half-written. A null key is simply absent.
@@ -22713,7 +20098,6 @@ export class PatchSyncEngine {
             return;
         }
         const drawingMap = existingDrawingMap;
-
         mergeDrawingDeltaIntoYMap(
             drawingMap,
             workingRecord,
@@ -22721,7 +20105,6 @@ export class PatchSyncEngine {
                 this._replaceYMapEntry(targetMap, key, value)
         );
     }
-
     private _targetFromHistoryItem(
         item: HistoryStackItem,
         fallbackGlyphName: string | null,
@@ -22752,23 +20135,15 @@ export class PatchSyncEngine {
             layerId: null
         };
     }
-
     private _scopeForTarget(target: UndoTarget): UndoScope {
-        if (target.glyphName && target.layerId) {
-            return 'layer';
-        }
-        if (target.glyphName) {
-            return 'glyph';
-        }
+        if (target.glyphName && target.layerId) return 'layer';
+        if (target.glyphName) return 'glyph';
         return 'font';
     }
-
     private _trimChangeLogIfNeeded(): void {
         const MAX_CHANGE_LOG_ITEMS = 2000;
         const MAX_CHANGE_LOG_ENTRIES = 20000;
-        if (this._changeLog.length <= MAX_CHANGE_LOG_ITEMS) {
-            return;
-        }
+        if (this._changeLog.length <= MAX_CHANGE_LOG_ITEMS) return;
         // Only trim entries already emitted to local-update listeners so
         // pending packet cursors stay intact, and never split a logical
         // historyItemId group.
@@ -22794,30 +20169,21 @@ export class PatchSyncEngine {
             }
         }
         targetTrim = Math.max(targetTrim, itemCutoff);
-        if (targetTrim <= 0) {
-            return;
-        }
+        if (targetTrim <= 0) return;
         let cut = Math.min(targetTrim, maxTrimmable);
-        if (cut <= 0) {
-            return;
-        }
+        if (cut <= 0) return;
         const boundaryItemId = this._changeLog[cut]?.historyItemId;
         if (boundaryItemId) {
             while (
                 cut > 0 &&
                 this._changeLog[cut - 1]?.historyItemId === boundaryItemId
-            ) {
+            )
                 cut -= 1;
-            }
         }
-        if (cut <= 0) {
-            return;
-        }
+        if (cut <= 0) return;
         const trimmed = this._changeLog.splice(0, cut);
         for (const removed of trimmed) {
-            if (removed?.id) {
-                this._stationIdByHistoryEntryId.delete(removed.id);
-            }
+            if (removed?.id) this._stationIdByHistoryEntryId.delete(removed.id);
         }
         invalidateHistoryStateCache(this._changeLog);
         this._lastLocalUpdateLogIndex = Math.max(
@@ -22851,9 +20217,8 @@ export class PatchSyncEngine {
             const shifted: Array<{ seq: number; glyphName: string }> = [];
             for (const touch of this._collaboratorDrawingSetTouches) {
                 const nextSeq = touch.seq - cut;
-                if (nextSeq >= 0) {
+                if (nextSeq >= 0)
                     shifted.push({ seq: nextSeq, glyphName: touch.glyphName });
-                }
             }
             this._collaboratorDrawingSetTouches = shifted;
         }
@@ -22862,7 +20227,6 @@ export class PatchSyncEngine {
             this._droppedCollaboratorTouchMaxSeq = nextSeq > 0 ? nextSeq : null;
         }
     }
-
     private _appendChangeLogEntry(entry: ChangeLogEntry): void {
         const normalized = normalizeChangeLogEntry(entry);
         this._recordStationIdForHistoryEntry(normalized);
@@ -22870,11 +20234,8 @@ export class PatchSyncEngine {
         this._trimChangeLogIfNeeded();
         this._notifyChangeLogListeners();
     }
-
     private _appendChangeLogEntries(entries: ChangeLogEntry[]): void {
-        if (!entries.length) {
-            return;
-        }
+        if (!entries.length) return;
         const normalizedEntries = entries.map((entry) => {
             const normalized = normalizeChangeLogEntry(entry);
             this._recordStationIdForHistoryEntry(normalized);
@@ -22884,7 +20245,6 @@ export class PatchSyncEngine {
         this._trimChangeLogIfNeeded();
         this._notifyChangeLogListeners();
     }
-
     private _deriveForwardChangesFromChangeLogEntries(
         entries: ChangeLogEntry[]
     ): DerivedForwardChange[] {
@@ -22904,7 +20264,6 @@ export class PatchSyncEngine {
             objectType: deriveObjectInfoFromPath(entry.path).objectType
         }));
     }
-
     private _deriveForwardChangesFromCollaborationMessage(
         message: CollaborationMessageEnvelope
     ): DerivedForwardChange[] {
@@ -22916,7 +20275,6 @@ export class PatchSyncEngine {
             objectType: deriveObjectInfoFromPath(change.path).objectType
         }));
     }
-
     private _createCollaborationLogItem(
         message: CollaborationMessageEnvelope,
         update: Uint8Array,
@@ -22990,12 +20348,8 @@ export class PatchSyncEngine {
             derivedForwardChanges
         };
     }
-
     private _appendCollaborationLogItems(items: CollaborationLogItem[]): void {
-        if (!items.length) {
-            return;
-        }
-
+        if (!items.length) return;
         const existingIds = new Set(
             this._collaborationLog.map((item) => item.id)
         );
@@ -23006,24 +20360,15 @@ export class PatchSyncEngine {
                       .timestamp
                 : Number.NEGATIVE_INFINITY;
         let requiresSort = false;
-
         for (const item of items) {
-            if (existingIds.has(item.id)) {
-                continue;
-            }
-            if (item.timestamp < lastTimestamp) {
-                requiresSort = true;
-            }
+            if (existingIds.has(item.id)) continue;
+            if (item.timestamp < lastTimestamp) requiresSort = true;
             this._collaborationLog.push(item);
             existingIds.add(item.id);
             lastTimestamp = item.timestamp;
             didAddItem = true;
         }
-
-        if (!didAddItem) {
-            return;
-        }
-
+        if (!didAddItem) return;
         if (requiresSort) {
             this._collaborationLog.sort(
                 (left, right) => left.timestamp - right.timestamp
@@ -23038,29 +20383,21 @@ export class PatchSyncEngine {
         }
         this._notifyCollaborationLogListeners();
     }
-
     private _notifyCollaborationLogListeners(): void {
         const items = this.getCollaborationLog();
-        for (const listener of this._collaborationLogListeners) {
-            listener(items);
-        }
+        for (const listener of this._collaborationLogListeners) listener(items);
     }
-
     private _toUpdateBase64Preview(update: Uint8Array): string {
         let binary = '';
         const previewLength = Math.min(update.length, 96);
-        for (let index = 0; index < previewLength; index++) {
+        for (let index = 0; index < previewLength; index++)
             binary += String.fromCharCode(update[index]);
-        }
         const base64 = btoa(binary);
         return update.length > previewLength ? `${base64}...` : base64;
     }
-
     private _notifyChangeLogListeners(): void {
         const entries = this.getChangeLog();
-        for (const listener of this._changeLogListeners) {
-            listener(entries);
-        }
+        for (const listener of this._changeLogListeners) listener(entries);
     }
 }
 

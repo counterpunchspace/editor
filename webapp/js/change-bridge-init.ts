@@ -1,16 +1,3 @@
-/**
- * change-bridge-init.ts — Initialize PatchSyncEngine and WindowSync when a font loads.
- *
- * Listens for the 'fontModelReady' CustomEvent and wires up:
- *  1. A PatchSyncEngine backed by the font's babelfontData JSON
- *  2. A WindowSync for cross-window collaboration
- *  3. Undo/redo dirty marking + babelfontJson resync callbacks
- *
- * If the URL contains `sync=true`, the bridge is created from the file path
- * before any source convert, skips `initFromJson()`, and requests the main
- * window's resident snapshot. The font is adopted once that snapshot ends.
- */
-
 import { ensureRustKernelReady } from './rust-kernel';
 import {
     getRustDocHandle,
@@ -148,14 +135,10 @@ export function getCatchUpRefreshState(): CatchUpRefreshState {
 }
 
 function clearPendingUndoRedoQueue(): void {
-    if (pendingUndoRedoQueue.length === 0) {
-        return;
-    }
+    if (pendingUndoRedoQueue.length === 0) return;
     const queued = pendingUndoRedoQueue;
     pendingUndoRedoQueue = [];
-    for (const item of queued) {
-        item.resolve();
-    }
+    for (const item of queued) item.resolve();
 }
 
 function resetBridgeLifecycleStates(): void {
@@ -191,11 +174,6 @@ function isCatchUpOnlyCommittedPacket(entries: ChangeLogEntry[]): boolean {
     );
 }
 
-/**
- * Catch-ups arrive one shard at a time (a station added elsewhere touches
- * every glyph). They all compile full, so the ones still queued behind a
- * running refresh merge into one refresh instead of one compile each.
- */
 function enqueueCatchUpRefresh(
     entries: ChangeLogEntry[],
     workerForwards: Promise<void>[]
@@ -211,9 +189,8 @@ function enqueueCatchUpRefresh(
         workerForwards: [...workerForwards]
     };
     enqueueCommittedChangeRefresh(() => {
-        if (catchUpRefreshState === pending) {
+        if (catchUpRefreshState === pending)
             catchUpRefreshState = { kind: 'idle' };
-        }
         return handleCommittedChangeRefresh(pending.entries, 'remote', {
             awaitWorkerSync: () =>
                 awaitWorkerReadyForRefresh(pending.workerForwards)
@@ -222,12 +199,6 @@ function enqueueCatchUpRefresh(
     catchUpRefreshState = pending;
 }
 
-/**
- * Wait for the compiler worker before a refresh compiles. A worker update
- * that fails is an error: the refresh stops and the failure is shown. The
- * worker is not reseeded behind it, which would compile from a document
- * that never received the update.
- */
 async function awaitWorkerReadyForRefresh(
     workerForwards: Promise<void>[]
 ): Promise<void> {
@@ -237,9 +208,7 @@ async function awaitWorkerReadyForRefresh(
 
 export function logRefreshFailure(error: unknown): void {
     // A worker failure the refresh awaited was shown when it happened.
-    if (wasWorkerFailureReported(error)) {
-        return;
-    }
+    if (wasWorkerFailureReported(error)) return;
     console.error('[ChangeBridge] Committed change refresh failed', error);
     sidebarErrorDisplay.showError(error, 'editing', { sticky: true });
 }
@@ -266,17 +235,10 @@ function wasWorkerFailureReported(error: unknown): boolean {
     );
 }
 
-/**
- * Show a compile worker document failure; it is never swallowed, and shown
- * once however many waiters see it.
- */
 function reportWorkerDocumentFailure(message: string, error: unknown): void {
-    if (wasWorkerFailureReported(error)) {
-        return;
-    }
-    if (typeof error === 'object' && error !== null) {
+    if (wasWorkerFailureReported(error)) return;
+    if (typeof error === 'object' && error !== null)
         reportedWorkerFailures.add(error);
-    }
     console.error(`[ChangeBridge] ${message}`, error);
     sidebarErrorDisplay.showError(error, 'editing', { sticky: true });
 }
@@ -288,9 +250,7 @@ function reportWorkerDocumentFailure(message: string, error: unknown): void {
 async function awaitWorkerCacheUpdateOrReport(
     awaitWorkerCacheUpdate: (() => Promise<void>) | undefined
 ): Promise<void> {
-    if (!awaitWorkerCacheUpdate) {
-        return;
-    }
+    if (!awaitWorkerCacheUpdate) return;
     try {
         await awaitWorkerCacheUpdate();
     } catch (error) {
@@ -354,10 +314,8 @@ function isWidthPath(path: (string | number)[]): boolean {
 }
 
 function drawingSnapshotTouchesCascade(snapshot: unknown): boolean {
-    if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) {
+    if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot))
         return false;
-    }
-
     const drawingSnapshot = snapshot as Record<string, unknown>;
     return 'width' in drawingSnapshot || 'anchors' in drawingSnapshot;
 }
@@ -376,10 +334,7 @@ function collectGlyphSnapshotCascadeTargets(
     operation: TransactionBufferedOperation
 ): WorkerReplayTarget[] {
     const glyphName = deriveGlyphName(operation.applyPath ?? operation.path);
-    if (!glyphName) {
-        return [];
-    }
-
+    if (!glyphName) return [];
     const beforeDrawingMap = drawingMapFromGlyphSnapshot(
         operation.applyOldValue
     );
@@ -390,7 +345,6 @@ function collectGlyphSnapshotCascadeTargets(
         ...beforeDrawingMap.keys(),
         ...afterDrawingMap.keys()
     ]);
-
     const targets: WorkerReplayTarget[] = [];
     for (const drawingId of drawingIds) {
         const beforeDrawing = beforeDrawingMap.get(drawingId);
@@ -398,11 +352,9 @@ function collectGlyphSnapshotCascadeTargets(
         if (
             drawingSnapshotTouchesCascade(beforeDrawing) ||
             drawingSnapshotTouchesCascade(afterDrawing)
-        ) {
+        )
             targets.push({ glyphName, layerId: drawingId });
-        }
     }
-
     return targets;
 }
 
@@ -410,18 +362,15 @@ function collectCascadeTriggerSourceTargets(
     operations: TransactionBufferedOperation[]
 ): WorkerReplayTarget[] {
     const targets: WorkerReplayTarget[] = [];
-
     for (const operation of operations) {
         const applyPath = operation.applyPath ?? operation.path;
         if (isWidthPath(applyPath) || isAnchorPath(applyPath)) {
             const glyphName = deriveGlyphName(applyPath);
             const drawingId = deriveDrawingId(applyPath);
-            if (glyphName && drawingId) {
+            if (glyphName && drawingId)
                 targets.push({ glyphName, layerId: drawingId });
-            }
             continue;
         }
-
         if (
             operation.applyMode === 'drawing-snapshot' &&
             applyPath.length === 4 &&
@@ -436,16 +385,13 @@ function collectCascadeTriggerSourceTargets(
             });
             continue;
         }
-
         if (
             operation.applyMode === 'glyph-snapshot' &&
             applyPath.length === 2 &&
             applyPath[0] === 'glyphs'
-        ) {
+        )
             targets.push(...collectGlyphSnapshotCascadeTargets(operation));
-        }
     }
-
     return normalizeWorkerReplayTargets(targets);
 }
 
@@ -454,7 +400,6 @@ export function collectWorkerDrawingTargetsFromChangeLogEntries(
 ): WorkerReplayTarget[] {
     const targets: WorkerReplayTarget[] = [];
     const wholeGlyphNames = new Set<string>();
-
     for (const entry of changeLogEntries) {
         // workerReplayTargets describe redraw/subset invalidation closure.
         // They may contain invalidate-only manual composites with no Yjs drawing
@@ -466,9 +411,9 @@ export function collectWorkerDrawingTargetsFromChangeLogEntries(
                 : [];
         const glyphName = deriveGlyphName(entryPath);
         const drawingId = deriveDrawingId(entryPath);
-        if (glyphName && drawingId) {
+        if (glyphName && drawingId)
             targets.push({ glyphName, layerId: drawingId });
-        } else if (glyphName) {
+        else if (glyphName) {
             // A glyph-level or glyph-root mutation (exported, codepoints,
             // category, production_name, direction, format_specific,
             // layerOrder, etc.) cannot be applied through Rust's sparse
@@ -477,11 +422,8 @@ export function collectWorkerDrawingTargetsFromChangeLogEntries(
             wholeGlyphNames.add(glyphName);
         }
     }
-
-    if (wholeGlyphNames.size === 0) {
+    if (wholeGlyphNames.size === 0)
         return normalizeWorkerReplayTargets(targets);
-    }
-
     return normalizeWorkerReplayTargets(
         targets.filter((target) => !wholeGlyphNames.has(target.glyphName))
     );
@@ -494,46 +436,29 @@ export function shouldInvalidateLayoutClosureForCommittedEntries(
         const path = typeof entry.path === 'string' ? entry.path : '';
         const hasReplayTargets =
             normalizeWorkerReplayTargets(entry.workerReplayTargets).length > 0;
-        if (!path) {
-            continue;
-        }
-
+        if (!path) continue;
         if (
             entry.transactionLabel === 'Reinterpolate drawing batch sync' &&
             hasReplayTargets
-        ) {
+        )
             continue;
-        }
-
         // Component graph changes alter the transitive source glyph closure.
         // Re-prime the existing Rust closure cache from the unchanged text roots.
-        if (changesComponentReferences(entry)) {
-            return true;
-        }
-
+        if (changesComponentReferences(entry)) return true;
         // Visual drawing-scoped paths must NOT invalidate layout closure.
         // This covers outline, anchor, sidebearing, component transforms,
         // guide, and drawing-visual edits that only change data inside the
         // existing closed glyph set.
-        if (path.includes('.layers.') || path.includes(':layers.')) {
-            continue;
-        }
-
-        if (path === 'features' || path.startsWith('features.')) {
-            return true;
-        }
-
+        if (path.includes('.layers.') || path.includes(':layers.')) continue;
+        if (path === 'features' || path.startsWith('features.')) return true;
         if (path.startsWith('glyphs.')) {
             // Glyph-level metrics-key metadata only changes width inheritance
             // formulas. It does not add/remove glyphs from the closed set, so
             // clearing SUBSET_JSON_CACHE would race later editing compiles.
-            if (isSidebearingKeyMetadataPath(path)) {
-                continue;
-            }
+            if (isSidebearingKeyMetadataPath(path)) continue;
             return true;
         }
     }
-
     return false;
 }
 
@@ -546,14 +471,10 @@ function resolveDrawingArrayIndex(
         (typeof segment === 'string' && /^\d+$/.test(segment))
     ) {
         const numericIndex = Number(segment);
-        if (!Number.isInteger(numericIndex) || numericIndex < 0) {
-            return null;
-        }
+        if (!Number.isInteger(numericIndex) || numericIndex < 0) return null;
         return numericIndex;
     }
-    if (typeof segment !== 'string' || !segment.length) {
-        return null;
-    }
+    if (typeof segment !== 'string' || !segment.length) return null;
     const found = items.findIndex(
         (item) =>
             !!item &&
@@ -562,227 +483,6 @@ function resolveDrawingArrayIndex(
             String((item as Record<string, unknown>).id) === segment
     );
     return found >= 0 ? found : null;
-}
-
-function applyDirectDrawingOperationToSnapshot(
-    snapshot: Record<string, unknown>,
-    operation: TransactionBufferedOperation,
-    glyphName: string,
-    drawingId: string
-): Record<string, unknown> {
-    const applyPath = operation.applyPath ?? operation.path;
-    if (
-        deriveGlyphName(applyPath) !== glyphName ||
-        deriveDrawingId(applyPath) !== drawingId
-    ) {
-        return snapshot;
-    }
-
-    if (
-        operation.applyMode === 'drawing-snapshot' &&
-        operation.applyNewValue &&
-        typeof operation.applyNewValue === 'object' &&
-        !Array.isArray(operation.applyNewValue)
-    ) {
-        const nextSnapshot = { ...snapshot };
-        for (const [key, value] of Object.entries(
-            operation.applyNewValue as Record<string, unknown>
-        )) {
-            if (value === null) {
-                delete nextSnapshot[key];
-                continue;
-            }
-            nextSnapshot[key] = cloneJsonValue(value);
-        }
-        return nextSnapshot;
-    }
-
-    if (
-        operation.applyMode === 'glyph-snapshot' &&
-        operation.applyNewValue &&
-        typeof operation.applyNewValue === 'object' &&
-        !Array.isArray(operation.applyNewValue)
-    ) {
-        const glyphDrawings = Array.isArray(
-            (operation.applyNewValue as Unsafe).layers
-        )
-            ? ((operation.applyNewValue as Unsafe).layers as Unsafe[])
-            : [];
-        const nextDrawingSnapshot = glyphDrawings.find(
-            (drawing) => drawing?.id === drawingId
-        );
-        return nextDrawingSnapshot && typeof nextDrawingSnapshot === 'object'
-            ? cloneJsonValue(nextDrawingSnapshot)
-            : snapshot;
-    }
-
-    if (
-        applyPath.length < 5 ||
-        applyPath[0] !== 'glyphs' ||
-        applyPath[2] !== 'layers'
-    ) {
-        return snapshot;
-    }
-
-    const propertyPath = applyPath.slice(4);
-    const nextSnapshot = cloneJsonValue(snapshot);
-
-    const applyPathOperation = (
-        rootValue: unknown,
-        path: (string | number)[],
-        op: 'set' | 'remove',
-        value: unknown
-    ): void => {
-        if (!path.length || !rootValue || typeof rootValue !== 'object') {
-            return;
-        }
-
-        let cursor = rootValue as Record<string, unknown> | unknown[];
-        for (let index = 0; index < path.length - 1; index++) {
-            const segment = path[index];
-            const nextSegment = path[index + 1];
-
-            if (Array.isArray(cursor)) {
-                const arrayIndex = resolveDrawingArrayIndex(cursor, segment);
-                if (arrayIndex === null) {
-                    return;
-                }
-                const isNumericSegment =
-                    typeof segment === 'number' ||
-                    (typeof segment === 'string' && /^\d+$/.test(segment));
-                if (
-                    cursor[arrayIndex] === undefined ||
-                    cursor[arrayIndex] === null ||
-                    typeof cursor[arrayIndex] !== 'object'
-                ) {
-                    if (!isNumericSegment) {
-                        return;
-                    }
-                    cursor[arrayIndex] =
-                        typeof nextSegment === 'number' ? [] : {};
-                }
-                cursor = cursor[arrayIndex] as
-                    Record<string, unknown> | unknown[];
-                continue;
-            }
-
-            const objectKey = String(segment);
-            const currentValue = (cursor as Record<string, unknown>)[objectKey];
-            if (
-                currentValue === undefined ||
-                currentValue === null ||
-                typeof currentValue !== 'object'
-            ) {
-                (cursor as Record<string, unknown>)[objectKey] =
-                    typeof nextSegment === 'number' ? [] : {};
-            }
-            cursor = (cursor as Record<string, unknown>)[objectKey] as
-                Record<string, unknown> | unknown[];
-        }
-
-        const terminalSegment = path[path.length - 1];
-        if (Array.isArray(cursor)) {
-            const arrayIndex = resolveDrawingArrayIndex(
-                cursor,
-                terminalSegment
-            );
-            if (arrayIndex === null) {
-                return;
-            }
-            if (op === 'remove') {
-                cursor.splice(arrayIndex, 1);
-                return;
-            }
-            cursor[arrayIndex] = cloneJsonValue(value);
-            return;
-        }
-
-        const objectKey = String(terminalSegment);
-        if (op === 'remove') {
-            delete (cursor as Record<string, unknown>)[objectKey];
-            return;
-        }
-        (cursor as Record<string, unknown>)[objectKey] = cloneJsonValue(value);
-    };
-
-    const value =
-        operation.applyNewValue === undefined
-            ? operation.newValue
-            : operation.applyNewValue;
-
-    // The snapshot is resting drawing JSON, but point, shape, and indexed-map
-    // writes address stored Y.Doc infrastructure keys. Copying any of those
-    // storage keys into it would make the cascade delta emit `null` and delete
-    // them from the drawing, so translate geometry writes and skip other
-    // infrastructure keys.
-    const storageKey = String(propertyPath[0]);
-    if (YMAP_INFRASTRUCTURE_KEYS.has(storageKey)) {
-        const shapes = Array.isArray(nextSnapshot.shapes)
-            ? (nextSnapshot.shapes as Unsafe[])
-            : [];
-        const elementId = String(propertyPath[1] ?? '');
-        if (
-            storageKey === DRAWING_NODE_POSITIONS_KEY &&
-            propertyPath.length === 2 &&
-            operation.op !== 'remove'
-        ) {
-            const { x, y } = decodePackedXY(value);
-            for (const shape of shapes) {
-                const node = Array.isArray(shape?.nodes)
-                    ? shape.nodes.find(
-                          (candidate: Unsafe) => candidate?.id === elementId
-                      )
-                    : null;
-                if (node) {
-                    node.x = x;
-                    node.y = y;
-                }
-            }
-        } else if (
-            storageKey === DRAWING_SHAPE_DATA_KEY &&
-            propertyPath.length >= 3
-        ) {
-            const shape = shapes.find(
-                (candidate) => candidate?.id === elementId
-            );
-            if (shape) {
-                applyPathOperation(
-                    shape,
-                    propertyPath.slice(2),
-                    operation.op === 'remove' ? 'remove' : 'set',
-                    value
-                );
-            }
-        }
-        return nextSnapshot;
-    }
-
-    applyPathOperation(
-        nextSnapshot,
-        propertyPath,
-        operation.op === 'remove' ? 'remove' : 'set',
-        value
-    );
-
-    return nextSnapshot;
-}
-
-function buildPostDirectDrawingSnapshot(
-    yDrawingJson: Record<string, unknown>,
-    operations: TransactionBufferedOperation[],
-    glyphName: string,
-    drawingId: string
-): Record<string, unknown> {
-    return operations.reduce(
-        (snapshot, operation) =>
-            applyDirectDrawingOperationToSnapshot(
-                snapshot,
-                operation,
-                glyphName,
-                drawingId
-            ),
-        cloneJsonValue(yDrawingJson)
-    );
 }
 
 /**
@@ -815,17 +515,10 @@ function operationCarriesCompleteGuiReplayTargets(
     const replayTargets = normalizeWorkerReplayTargets(
         operation.workerReplayTargets
     );
-
-    if (!replayTargets.length) {
-        return false;
-    }
-
+    if (!replayTargets.length) return false;
     const glyphName = deriveGlyphName(applyPath);
     const drawingId = deriveDrawingId(applyPath);
-    if (!glyphName || !drawingId) {
-        return false;
-    }
-
+    if (!glyphName || !drawingId) return false;
     return replayTargets.some((target) => target.glyphName === glyphName);
 }
 
@@ -841,10 +534,7 @@ function operationsIncludeSnapshotsForClaimedCascade(
     const replayTargets = normalizeWorkerReplayTargets(
         operations.flatMap((op) => op.workerReplayTargets || [])
     );
-    if (replayTargets.length <= 1) {
-        return true;
-    }
-
+    if (replayTargets.length <= 1) return true;
     const sourceTargetKeys = new Set(
         collectCascadeTriggerSourceTargets(operations).map(
             ({ glyphName, layerId: drawingId }) =>
@@ -856,15 +546,11 @@ function operationsIncludeSnapshotsForClaimedCascade(
             getDrawingTouchKey(glyphName, drawingId)
         )
     );
-
     return operations.some((op) => {
         const applyPath = op.applyPath ?? op.path ?? [];
         const glyphName = deriveGlyphName(applyPath);
         const drawingId = deriveDrawingId(applyPath);
-        if (!glyphName || !drawingId) {
-            return false;
-        }
-
+        if (!glyphName || !drawingId) return false;
         const targetKey = getDrawingTouchKey(glyphName, drawingId);
         return (
             !!targetKey &&
@@ -879,10 +565,7 @@ export function buildCascadingRecompositionOperations(
     operations: TransactionBufferedOperation[]
 ): TransactionBufferedOperation[] {
     const sourceTargets = collectCascadeTriggerSourceTargets(operations);
-    if (!sourceTargets.length) {
-        return [];
-    }
-
+    if (!sourceTargets.length) return [];
     // Drawing-snapshot writes are the authoritative producer output. A bare
     // width/anchor property `set` for a (glyph, drawing) that also has a
     // drawing snapshot in the same transaction is a by-product of the producer's
@@ -901,12 +584,9 @@ export function buildCascadingRecompositionOperations(
                 String(applyPath[1]),
                 String(applyPath[3])
             );
-            if (touchKey) {
-                snapshotCoveredDrawings.add(touchKey);
-            }
+            if (touchKey) snapshotCoveredDrawings.add(touchKey);
         }
     }
-
     // Check if every cascade-triggering operation already carries complete
     // GUI replay targets. If so, the producer already recomposed and
     // included the downstream drawing snapshots — skip duplicate recomposition.
@@ -917,7 +597,6 @@ export function buildCascadingRecompositionOperations(
             applyPath.length === 4 &&
             applyPath[0] === 'glyphs' &&
             applyPath[2] === 'layers';
-
         if (
             !isDrawingSnapshot &&
             (isWidthPath(applyPath) || isAnchorPath(applyPath))
@@ -925,11 +604,8 @@ export function buildCascadingRecompositionOperations(
             const glyphName = deriveGlyphName(applyPath);
             const drawingId = deriveDrawingId(applyPath);
             const touchKey = getDrawingTouchKey(glyphName, drawingId);
-            if (touchKey && snapshotCoveredDrawings.has(touchKey)) {
-                return true;
-            }
+            if (touchKey && snapshotCoveredDrawings.has(touchKey)) return true;
         }
-
         // Only check operations that are cascade triggers
         if (
             !isWidthPath(applyPath) &&
@@ -950,45 +626,31 @@ export function buildCascadingRecompositionOperations(
         }
         return operationCarriesCompleteGuiReplayTargets(op);
     });
-
     if (allOperationsComplete) {
         if (!operationsIncludeSnapshotsForClaimedCascade(operations)) {
             // Fall through to finalizer recomposition — producer stamped
             // multi-target replay metadata without writing layer snapshots.
-        } else {
-            return [];
-        }
+        } else return [];
     }
-
     // Use the shared recomposition closure. Infer edit kinds from the actual
     // buffered ops — never a universal outline+anchor+sidebearing+component
     // hammer — and only write cascade drawing snapshots for recomposeTargets.
     const fontModel = window.fontManager?.currentFont?.fontModel ?? null;
-    if (!fontModel) {
-        return [];
-    }
-
+    if (!fontModel) return [];
     const activeDrawingId = sourceTargets[0]?.layerId ?? null;
     const sourceGlyphName = sourceTargets[0]?.glyphName ?? null;
     const editKinds = deriveEditKindsFromOperations(operations);
     if (editKinds.size === 0) {
         // Cascade triggers are path-shaped (width/anchors); default to the
         // kinds those paths imply when inference finds nothing else.
-        if (
-            operations.some((op) => isWidthPath(op.applyPath ?? op.path ?? []))
-        ) {
+        if (operations.some((op) => isWidthPath(op.applyPath ?? op.path ?? [])))
             editKinds.add('sidebearing');
-        }
         if (
             operations.some((op) => isAnchorPath(op.applyPath ?? op.path ?? []))
-        ) {
+        )
             editKinds.add('anchor');
-        }
     }
-    if (editKinds.size === 0) {
-        return [];
-    }
-
+    if (editKinds.size === 0) return [];
     // Fast path: run cascading recomposition directly in Rust (`counterpunch-core`)
     // and emit granular Yjs ops (width / component transform / node / anchor)
     // instead of serializing and diffing full drawing-snapshot JSONs in JS.
@@ -1031,9 +693,7 @@ export function buildCascadingRecompositionOperations(
             for (const name of rustRes.mutated) {
                 const g = fontModel.findGlyph(name);
                 if (g) {
-                    for (const d of g.drawings || []) {
-                        d.invalidateLayoutCache();
-                    }
+                    for (const d of g.drawings || []) d.invalidateLayoutCache();
                 }
             }
             const derived: TransactionBufferedOperation[] = [];
@@ -1115,7 +775,6 @@ export function buildCascadingRecompositionOperations(
             return derived;
         }
     }
-
     return [];
 }
 
@@ -1137,9 +796,7 @@ type NonGlyphChangeHint =
 
 function pathTouchesRtlKerningFormatSpecific(path: string): boolean {
     const segments = getPathSegments(path);
-    if (segments[0] !== 'format_specific' || segments.length < 2) {
-        return false;
-    }
+    if (segments[0] !== 'format_specific' || segments.length < 2) return false;
     const rest = segments.slice(1).join('.');
     return (
         rest === 'com.schriftgestalt.Glyphs.kerningRTL' ||
@@ -1165,29 +822,18 @@ function packetMixesKerningAndGlyphEdits(entries: ChangeLogEntry[]): boolean {
             entry.compileEditType === 'kerning-value' ||
             entry.compileEditType === 'kerning-groups' ||
             kerningHintFromPath(path)
-        ) {
+        )
             hasKerningChange = true;
-        }
-        if (pathTouchesGlyphOrDrawing(path)) {
-            hasGlyphOrDrawingChange = true;
-        }
-        if (hasKerningChange && hasGlyphOrDrawingChange) {
-            return true;
-        }
+        if (pathTouchesGlyphOrDrawing(path)) hasGlyphOrDrawingChange = true;
+        if (hasKerningChange && hasGlyphOrDrawingChange) return true;
     }
     return false;
 }
 
 function kerningHintFromPath(path: string): CommittedCompileEditType {
-    if (isKerningGroupPath(path)) {
-        return 'kerning-groups';
-    }
-    if (
-        isStationKerningPath(path) ||
-        pathTouchesRtlKerningFormatSpecific(path)
-    ) {
+    if (isKerningGroupPath(path)) return 'kerning-groups';
+    if (isStationKerningPath(path) || pathTouchesRtlKerningFormatSpecific(path))
         return 'kerning-value';
-    }
     return null;
 }
 
@@ -1195,7 +841,6 @@ function collectNonGlyphChangeHints(
     entries: ChangeLogEntry[]
 ): NonGlyphChangeHint[] {
     const hints = new Set<NonGlyphChangeHint>();
-
     for (const entry of entries) {
         const path = entry.path ?? '';
         if (
@@ -1235,21 +880,16 @@ function collectNonGlyphChangeHints(
         }
         if (!hasSpecializedHint) {
             const topLevelKey = path.split(/[.:[\]]/, 1)[0];
-            if (topLevelKey && topLevelKey !== 'glyphs') {
+            if (topLevelKey && topLevelKey !== 'glyphs')
                 hints.add(`top-level:${topLevelKey}`);
-            }
         }
     }
-
     return [...hints];
 }
 
 function isSidebearingKeyCommittedEntry(entry: ChangeLogEntry): boolean {
     const label = (entry.transactionLabel ?? '').toLowerCase();
-    if (!label.includes('sidebearing')) {
-        return false;
-    }
-
+    if (!label.includes('sidebearing')) return false;
     const path = entry.path ?? '';
     return (
         entry.visualAnchorSide === 'left' ||
@@ -1286,9 +926,8 @@ function readStampForOrigin(
         const path = entry.path ?? '';
         return path === 'features' || path.startsWith('features.');
     });
-    if (touchesFeatures) {
+    if (touchesFeatures)
         return { editType: null, changeSource: 'feature-code' };
-    }
     const editType = packetMixesKerningAndGlyphEdits(entries)
         ? null
         : stamp.editType;
@@ -1309,9 +948,8 @@ function collectReplayTargetsFromEntries(
             targets.push(...entry.workerReplayTargets);
             const glyphName = deriveGlyphNameFromPath(entry.path);
             const drawingId = deriveDrawingIdFromPath(entry.path);
-            if (glyphName && drawingId) {
+            if (glyphName && drawingId)
                 targets.push({ glyphName, layerId: drawingId });
-            }
         }
     }
     return normalizeWorkerReplayTargets(targets);
@@ -1321,13 +959,8 @@ function getEntryWidth(
     value: unknown,
     allowScalarWidth: boolean = false
 ): number | null {
-    if (
-        allowScalarWidth &&
-        typeof value === 'number' &&
-        Number.isFinite(value)
-    ) {
+    if (allowScalarWidth && typeof value === 'number' && Number.isFinite(value))
         return value;
-    }
     if (value && typeof value === 'object' && !Array.isArray(value)) {
         const width = Number((value as Record<string, unknown>).width);
         return Number.isFinite(width) ? width : null;
@@ -1340,10 +973,7 @@ function collectLiveAdvanceDeltas(
     visibleDrawingId?: string | null,
     visibleGlyphName?: string | null
 ): Record<string, number> {
-    if (!visibleDrawingId || !visibleGlyphName) {
-        return {};
-    }
-
+    if (!visibleDrawingId || !visibleGlyphName) return {};
     const fontModel = window.fontManager?.currentFont?.fontModel;
     const findGlyph =
         fontModel && typeof fontModel.findGlyph === 'function'
@@ -1356,16 +986,10 @@ function collectLiveAdvanceDeltas(
     for (const outerEntry of entries) {
         for (const entry of flattenCommittedSemanticEntries([outerEntry])) {
             const path = entry.path;
-            if (!path) {
-                continue;
-            }
-
+            if (!path) continue;
             const pathSegments = getPathSegments(path);
             const glyphName = deriveGlyphName(pathSegments);
-            if (!glyphName) {
-                continue;
-            }
-
+            if (!glyphName) continue;
             const targetDrawingId =
                 glyphName === visibleGlyphName
                     ? visibleDrawingId
@@ -1377,10 +1001,8 @@ function collectLiveAdvanceDeltas(
             if (
                 !targetDrawingId ||
                 deriveDrawingId(pathSegments) !== targetDrawingId
-            ) {
+            )
                 continue;
-            }
-
             const oldValue = entry.replayOldValue ?? entry.oldValue;
             const newValue = entry.replayNewValue ?? entry.newValue;
             const isUndo =
@@ -1398,10 +1020,8 @@ function collectLiveAdvanceDeltas(
                 previousWidth === null ||
                 nextWidth === null ||
                 Math.abs(nextWidth - previousWidth) <= 0.01
-            ) {
+            )
                 continue;
-            }
-
             deltas[glyphName] =
                 (deltas[glyphName] ?? 0) + nextWidth - previousWidth;
         }
@@ -1417,32 +1037,23 @@ function refreshLiveTextRunAdvances(
 ): void {
     const gc = window.glyphCanvas;
     const textRunEditor = gc?.textRunEditor;
-    if (!textRunEditor) {
-        return;
-    }
-
+    if (!textRunEditor) return;
     const glyphAdvances: Record<string, number> = {};
     for (const [glyphName, advanceDelta] of Object.entries(
         glyphAdvanceDeltas
     )) {
-        if (!Number.isFinite(advanceDelta) || Math.abs(advanceDelta) <= 0.01) {
+        if (!Number.isFinite(advanceDelta) || Math.abs(advanceDelta) <= 0.01)
             continue;
-        }
         const previousAdvance =
             textRunEditor.intrinsicGlyphAdvances?.get(glyphName);
         if (
             typeof previousAdvance !== 'number' ||
             !Number.isFinite(previousAdvance)
-        ) {
+        )
             continue;
-        }
         glyphAdvances[glyphName] = previousAdvance + advanceDelta;
     }
-
-    if (Object.keys(glyphAdvances).length === 0) {
-        return;
-    }
-
+    if (Object.keys(glyphAdvances).length === 0) return;
     // Snapshot the preceding-advance delta BEFORE refreshing so we can
     // compensate panX for cascade-width changes in glyphs that precede
     // the active glyph in the buffer (e.g. 'a'/'n' reverted on undo of 'l').
@@ -1451,7 +1062,6 @@ function refreshLiveTextRunAdvances(
         precedingDelta =
             textRunEditor.computePrecedingAdvanceDelta?.(glyphAdvances) ?? 0;
     }
-
     recordLiveTextDiagnostic('bridge.advance-refresh', textRunEditor, {
         glyphAdvanceDeltas: { ...glyphAdvanceDeltas },
         glyphAdvances: { ...glyphAdvances },
@@ -1461,12 +1071,9 @@ function refreshLiveTextRunAdvances(
     textRunEditor.refreshGlyphAdvanceDeltasLive(glyphAdvanceDeltas, {
         render: false
     });
-
     if (options?.compensatePanX && Math.abs(precedingDelta) > 0.01) {
         const vm = gc?.viewportManager;
-        if (vm) {
-            vm.panX -= precedingDelta * vm.scale;
-        }
+        if (vm) vm.panX -= precedingDelta * vm.scale;
     }
 }
 
@@ -1476,15 +1083,9 @@ function getActiveEditedGlyphName(): string | null {
         ? gc.outlineEditor.parseGlyphStack()?.slice(-1)[0]?.glyphName
         : null;
     const currentGlyphName = gc?.getCurrentGlyphName?.();
-
-    if (stackGlyphName) {
-        return stackGlyphName;
-    }
-
-    if (currentGlyphName && currentGlyphName !== 'undefined') {
+    if (stackGlyphName) return stackGlyphName;
+    if (currentGlyphName && currentGlyphName !== 'undefined')
         return currentGlyphName;
-    }
-
     return stackGlyphName ?? null;
 }
 
@@ -1494,10 +1095,8 @@ function getActiveEditedGlyphName(): string | null {
  * the only steady-state worker mutation (COMPILATION_EDIT_POLICY §19).
  */
 async function refreshRustWorkerCache(): Promise<void> {
-    if (!window.fontManager?.currentFont || !fontCompilation?.isInitialized) {
+    if (!window.fontManager?.currentFont || !fontCompilation?.isInitialized)
         return;
-    }
-
     // A failed worker sync is an error, not something a later compile
     // papers over.
     await fontCompilation.awaitWorkerDocumentSync();
@@ -1520,9 +1119,7 @@ export async function syncRustCacheAndRefreshCanvas(
     const parsedStack = oe?.parseGlyphStack?.() || [];
     const refreshRootGlyphName =
         rootGlyphName ?? parsedStack[0]?.glyphName ?? undefined;
-
     await refreshRustWorkerCache();
-
     await refreshCanvasFromCommittedModelSync(
         refreshRootGlyphName,
         editedGlyphName,
@@ -1548,43 +1145,34 @@ async function refreshCanvasFromCommittedModelSync(
     const refreshRootGlyphName =
         rootGlyphName ?? parsedStack[0]?.glyphName ?? undefined;
     let selectedDrawingId = oe?.selectedDrawingId ?? undefined;
-
     if (gc) {
         // If a drag is in progress, loading drawing data from the model would
         // reset layerData to the pre-drag (Y.Doc) state, corrupting the drag
         // baseline and producing wrong undo history. Defer the refresh until
         // the drag ends (onMouseUp checks pendingRemoteRefreshAfterDrag).
         if (oe?.draggingSomething || oe?.isDragCommitInFlight) {
-            if (oe) {
-                oe.pendingRemoteRefreshAfterDrag = true;
-            }
+            if (oe) oe.pendingRemoteRefreshAfterDrag = true;
             return;
         }
-
         const selectionReconciled =
             (await oe?.reconcileSelectionAfterModelSync?.({
                 skipRender: true
             })) === true;
-
         selectedDrawingId = oe?.selectedDrawingId ?? undefined;
-
         const refreshOutlineEditor = async () => {
             const shouldInterpolateActiveGlyph =
                 gc.outlineEditor?.active && !selectedDrawingId;
-
             if (shouldInterpolateActiveGlyph) {
                 await options?.beforeWorkerFetch?.();
                 await gc.outlineEditor?.interpolateCurrentGlyph(true);
                 return;
             }
-
             const refreshedExactDrawingData =
                 !selectionReconciled &&
                 options?.preferExactDrawingDataRefresh === true &&
                 gc.outlineEditor?.canRefreshSelectedDrawingFromModelExactly?.() ===
                     true &&
                 gc.outlineEditor?.refreshSelectedDrawingFromModel?.() === true;
-
             if (
                 !refreshedExactDrawingData &&
                 (!options?.skipLayerDataFetch || selectionReconciled) &&
@@ -1596,25 +1184,18 @@ async function refreshCanvasFromCommittedModelSync(
                     refreshRootGlyphName
                 );
             }
-
             refreshLiveTextRunAdvances(options?.liveAdvanceDeltas || {});
         };
-
         if (gc.outlineEditor?.runDeterministicRefresh) {
             await gc.outlineEditor.runDeterministicRefresh(
                 refreshOutlineEditor
             );
-        } else {
-            await refreshOutlineEditor();
-        }
+        } else await refreshOutlineEditor();
         if (!options?.skipDeferredCanvasRepaint) {
-            if (typeof gc.requestRepaintAfterCompile === 'function') {
+            if (typeof gc.requestRepaintAfterCompile === 'function')
                 gc.requestRepaintAfterCompile();
-            } else if (typeof gc.render === 'function') {
-                gc.render();
-            }
+            else if (typeof gc.render === 'function') gc.render();
         }
-
         oe?.syncEditToolAvailability?.();
     }
 }
@@ -1631,14 +1212,11 @@ function requestPreviewOverlayCompile(compile: {
     if (
         fontCompilation?.isInitialized &&
         !fontCompilation.hasWorkerCacheDocument?.()
-    ) {
+    )
         return;
-    }
     const fm = window.fontManager;
     const currentFont = fm?.currentFont;
-    if (!fm || !currentFont) {
-        return;
-    }
+    if (!fm || !currentFont) return;
     // The editing window patches advances live during a sidebearing drag and
     // compiles outlines only. This window has no such patch, so it compiles
     // the way anchor previews do: the font includes layout and the text
@@ -1658,9 +1236,8 @@ function requestPreviewOverlayCompile(compile: {
     if (
         fm.lastChangeSource === compile.changeSource &&
         fm.lastEditType === editType
-    ) {
+    )
         fm.clearEditingCompileContext();
-    }
 }
 
 function isBusyWithOwnEdit(): boolean {
@@ -1714,31 +1291,24 @@ export function recomposeCollaboratorCascade(
     sources: CascadeSource[]
 ): CascadeDrawingTarget[] {
     const fontModel = window.fontManager?.currentFont?.fontModel as any;
-    if (!fontModel || !sources.length) {
-        return [];
-    }
+    if (!fontModel || !sources.length) return [];
     const sourceKeys = new Set(sources.map(cascadeTargetKey));
     const sourceGlyphNames = new Set(sources.map((s) => s.glyphName));
     const readDrawingData = (drawing: any): unknown => {
-        if (!drawing) {
-            return null;
-        }
+        if (!drawing) return null;
         // A drawing that cannot be read throws; reading it as absent would
         // hide a cascade change.
         return typeof drawing.toJSON === 'function'
             ? drawing.toJSON()
             : drawing;
     };
-
     // What the cascade may change, as it is now.
     const candidates = collectDependentGlyphNames(fontModel, sourceGlyphNames);
     const readDrawingStationId = (
         drawing: { station?: string | { master?: string } } | null | undefined
     ): string | null => {
         const stationRef = drawing?.station;
-        if (typeof stationRef === 'string') {
-            return stationRef;
-        }
+        if (typeof stationRef === 'string') return stationRef;
         return typeof stationRef?.master === 'string'
             ? stationRef.master
             : null;
@@ -1751,33 +1321,25 @@ export function recomposeCollaboratorCascade(
             .findGlyph?.(source.glyphName)
             ?.findDrawingById?.(source.layerId);
         const stationId = readDrawingStationId(sourceDrawing);
-        if (stationId) {
-            sourceStationIds.add(stationId);
-        } else {
-            hasUnscopedSource = true;
-        }
+        if (stationId) sourceStationIds.add(stationId);
+        else hasUnscopedSource = true;
     }
     const before = new Map<string, unknown>();
     for (const glyphName of candidates) {
         if (
             sourceGlyphNames.has(glyphName) ||
             !isGlyphResidentInBridge(bridge, glyphName)
-        ) {
+        )
             continue;
-        }
         for (const drawing of fontModel.findGlyph?.(glyphName)?.drawings ??
             []) {
             const drawingId = (drawing as { id?: string })?.id;
-            if (!drawingId) {
-                continue;
-            }
+            if (!drawingId) continue;
             if (!hasUnscopedSource && !sourceLayerIds.has(drawingId)) {
                 const stationId = readDrawingStationId(
                     drawing as { station?: string | { master?: string } }
                 );
-                if (stationId && !sourceStationIds.has(stationId)) {
-                    continue;
-                }
+                if (stationId && !sourceStationIds.has(stationId)) continue;
             }
             before.set(
                 cascadeTargetKey({ glyphName, layerId: drawingId }),
@@ -1785,7 +1347,6 @@ export function recomposeCollaboratorCascade(
             );
         }
     }
-
     const tracing = isCollabTraceOn();
     const sourceDrawingsBefore = tracing
         ? sourceDrawingFingerprints(fontModel, sourceGlyphNames)
@@ -1821,11 +1382,8 @@ export function recomposeCollaboratorCascade(
             }
         }
     }
-
     const changed = [...recomposed.values()].filter((target) => {
-        if (!isGlyphResidentInBridge(bridge, target.glyphName)) {
-            return false;
-        }
+        if (!isGlyphResidentInBridge(bridge, target.glyphName)) return false;
         const key = cascadeTargetKey(target);
         const afterDrawing = fontModel
             .findGlyph?.(target.glyphName)
@@ -1895,9 +1453,7 @@ export function recomposeForSettle(
     stillPending: CascadeDrawingTarget[] = []
 ): CascadeDrawingTarget[] {
     bridge.revertLivePreviewDrawings(targets);
-    if (!targets.length || !sources.length) {
-        return [];
-    }
+    if (!targets.length || !sources.length) return [];
     // A cascade that cannot be recomposed is an error; it is not settled
     // by leaving the drawings as they were.
     const changed = recomposeCollaboratorCascade(bridge, sources);
@@ -1916,15 +1472,11 @@ export function recomposeForSettle(
     const putBack: CascadeDrawingTarget[] = [];
     for (const target of changed) {
         const key = cascadeTargetKey(target);
-        if (targetKeys.has(key) || builtOnWritten.has(target.glyphName)) {
+        if (targetKeys.has(key) || builtOnWritten.has(target.glyphName))
             write.push(target);
-        } else if (!pendingKeys.has(key)) {
-            putBack.push(target);
-        }
+        else if (!pendingKeys.has(key)) putBack.push(target);
     }
-    if (putBack.length) {
-        bridge.revertLivePreviewDrawings(putBack);
-    }
+    if (putBack.length) bridge.revertLivePreviewDrawings(putBack);
     return write;
 }
 
@@ -1943,9 +1495,7 @@ export function recomposeStaleComposites(
     stillPending: CascadeDrawingTarget[] = []
 ): CascadeDrawingTarget[] {
     const fontModel = window.fontManager?.currentFont?.fontModel as any;
-    if (!fontModel || !glyphNames.length) {
-        return [];
-    }
+    if (!fontModel || !glyphNames.length) return [];
     // Held here. A document can never wait for updates it did not
     // receive: the integrity gate refuses such an update and marks the
     // document broken instead of applying part of it.
@@ -1967,12 +1517,9 @@ export function recomposeStaleComposites(
         seen: Set<string>
     ): { depth: number; allResident: boolean; cyclic: boolean } => {
         const known = graphInfo.get(glyphName);
-        if (known !== undefined) {
-            return { ...known, cyclic: false };
-        }
-        if (seen.has(glyphName)) {
+        if (known !== undefined) return { ...known, cyclic: false };
+        if (seen.has(glyphName))
             return { depth: 0, allResident: true, cyclic: true };
-        }
         seen.add(glyphName);
         let depth = 0;
         let allResident = isGlyphResidentInBridge(bridge, glyphName);
@@ -1982,31 +1529,21 @@ export function recomposeStaleComposites(
             for (const reference of references(drawing)) {
                 const sub = inspectInner(reference, seen);
                 depth = Math.max(depth, sub.depth + 1);
-                if (!sub.allResident) {
-                    allResident = false;
-                }
-                if (sub.cyclic) {
-                    cyclic = true;
-                }
+                if (!sub.allResident) allResident = false;
+                if (sub.cyclic) cyclic = true;
             }
         }
         seen.delete(glyphName);
-        if (!cyclic) {
-            graphInfo.set(glyphName, { depth, allResident });
-        }
+        if (!cyclic) graphInfo.set(glyphName, { depth, allResident });
         return { depth, allResident, cyclic };
     };
     const skippedKeys = new Set(stillPending.map(cascadeTargetKey));
     const rebuilt: CascadeDrawingTarget[] = [];
     const rebuiltKeys = new Set<string>();
     const addRebuiltTarget = (target: CascadeDrawingTarget): void => {
-        if (!target.layerId) {
-            return;
-        }
+        if (!target.layerId) return;
         const key = cascadeTargetKey(target);
-        if (skippedKeys.has(key) || rebuiltKeys.has(key)) {
-            return;
-        }
+        if (skippedKeys.has(key) || rebuiltKeys.has(key)) return;
         rebuiltKeys.add(key);
         rebuilt.push(target);
     };
@@ -2016,20 +1553,16 @@ export function recomposeStaleComposites(
     ): Set<string> => {
         const mutatedGlyphs = new Set<string>();
         const names = new Set(seedGlyphNames);
-        if (names.size === 0) {
-            return mutatedGlyphs;
-        }
+        if (names.size === 0) return mutatedGlyphs;
         for (const dependent of fontModel.collectComponentDependentGlyphs?.(
             names
-        ) ?? []) {
+        ) ?? [])
             names.add(dependent);
-        }
         const candidateInfos: Array<{ glyphName: string; depth: number }> = [];
         for (const glyphName of names) {
             const info = inspectInner(glyphName, new Set<string>());
-            if (info.allResident && info.depth > 0) {
+            if (info.allResident && info.depth > 0)
                 candidateInfos.push({ glyphName, depth: info.depth });
-            }
         }
         candidateInfos.sort((left, right) => left.depth - right.depth);
         for (const { glyphName } of candidateInfos) {
@@ -2039,13 +1572,9 @@ export function recomposeStaleComposites(
                     glyphName,
                     layerId: String(drawing?.id ?? '')
                 };
-                if (!target.layerId) {
-                    continue;
-                }
+                if (!target.layerId) continue;
                 const key = cascadeTargetKey(target);
-                if (skippedKeys.has(key)) {
-                    continue;
-                }
+                if (skippedKeys.has(key)) continue;
                 // Each component drawing as composition resolves it: by
                 // location, else the glyph's first drawing.
                 const componentDrawings = references(drawing).map(
@@ -2074,9 +1603,7 @@ export function recomposeStaleComposites(
                     skippedKeys.add(key);
                     continue;
                 }
-                if (!drawing.isAutomaticAlignedDrawing?.()) {
-                    continue;
-                }
+                if (!drawing.isAutomaticAlignedDrawing?.()) continue;
                 let mutated = false;
                 withSuppressedModelRecording(() => {
                     drawing.invalidateContentCaches?.();
@@ -2089,9 +1616,8 @@ export function recomposeStaleComposites(
                 if (mutated) {
                     const cacheKey =
                         drawing.getAutomaticCompositionSourceCacheKey?.();
-                    if (cacheKey && typeof cacheKey === 'object') {
+                    if (cacheKey && typeof cacheKey === 'object')
                         sourceDataCache.delete(cacheKey);
-                    }
                     addRebuiltTarget(target);
                     mutatedGlyphs.add(glyphName);
                 }
@@ -2105,13 +1631,10 @@ export function recomposeStaleComposites(
     const repairMetricsKeys = (
         seedGlyphNames: Iterable<string>
     ): Set<string> => {
-        if (typeof fontModel.recomputeMetricsKeys !== 'function') {
+        if (typeof fontModel.recomputeMetricsKeys !== 'function')
             return new Set<string>();
-        }
         const metricsSeeds = new Set<string>(seedGlyphNames);
-        if (metricsSeeds.size === 0) {
-            return new Set<string>();
-        }
+        if (metricsSeeds.size === 0) return new Set<string>();
         const metricsCandidates = new Set<string>([
             ...metricsSeeds,
             ...(fontModel.collectMetricsKeyDependentGlyphs?.(metricsSeeds) ??
@@ -2122,9 +1645,8 @@ export function recomposeStaleComposites(
             if (
                 !isGlyphResidentInBridge(bridge, glyphName) ||
                 pendingGlyphNames.has(glyphName)
-            ) {
+            )
                 continue;
-            }
             const prerequisites =
                 fontModel.collectMetricsKeyPrerequisiteGlyphs?.(
                     new Set([glyphName])
@@ -2139,24 +1661,18 @@ export function recomposeStaleComposites(
                     break;
                 }
             }
-            if (allPrerequisitesReady) {
-                eligibleMetricsGlyphs.add(glyphName);
-            }
+            if (allPrerequisitesReady) eligibleMetricsGlyphs.add(glyphName);
         }
-        if (eligibleMetricsGlyphs.size === 0) {
-            return new Set<string>();
-        }
+        if (eligibleMetricsGlyphs.size === 0) return new Set<string>();
         const allowedMetricsGlyphs = new Set<string>(eligibleMetricsGlyphs);
         for (const seedGlyphName of metricsSeeds) {
-            if (isGlyphResidentInBridge(bridge, seedGlyphName)) {
+            if (isGlyphResidentInBridge(bridge, seedGlyphName))
                 allowedMetricsGlyphs.add(seedGlyphName);
-            }
         }
         const preserveMetricsGlyphs = new Set<string>();
         for (const glyphName of allowedMetricsGlyphs) {
-            if (!eligibleMetricsGlyphs.has(glyphName)) {
+            if (!eligibleMetricsGlyphs.has(glyphName))
                 preserveMetricsGlyphs.add(glyphName);
-            }
         }
         let recomputedMetricsGlyphs = new Set<string>();
         withSuppressedModelRecording(() => {
@@ -2173,9 +1689,8 @@ export function recomposeStaleComposites(
                 []) {
                 const cacheKey =
                     drawing?.getAutomaticCompositionSourceCacheKey?.();
-                if (cacheKey && typeof cacheKey === 'object') {
+                if (cacheKey && typeof cacheKey === 'object')
                     sourceDataCache.delete(cacheKey);
-                }
                 addRebuiltTarget({
                     glyphName,
                     layerId: String(drawing?.id ?? '')
@@ -2201,13 +1716,9 @@ export function recomposeStaleComposites(
     ]);
     for (let pass = 0; pass < maxPasses; pass++) {
         const recomputedMetrics = repairMetricsKeys(nextMetricsSeeds);
-        if (recomputedMetrics.size === 0) {
-            break;
-        }
+        if (recomputedMetrics.size === 0) break;
         const chainedComposites = repairAutomaticComposites(recomputedMetrics);
-        if (chainedComposites.size === 0) {
-            break;
-        }
+        if (chainedComposites.size === 0) break;
         nextMetricsSeeds = chainedComposites;
     }
     const stale = rebuilt.filter((target) =>
@@ -2217,9 +1728,7 @@ export function recomposeStaleComposites(
     const unchanged = rebuilt.filter(
         (target) => !staleKeys.has(cascadeTargetKey(target))
     );
-    if (unchanged.length) {
-        bridge.revertLivePreviewDrawings(unchanged);
-    }
+    if (unchanged.length) bridge.revertLivePreviewDrawings(unchanged);
     return stale;
 }
 
@@ -2241,10 +1750,8 @@ function sourceDrawingFingerprints(
 ): Map<string, string> {
     const out = new Map<string, string>();
     for (const glyphName of glyphNames) {
-        for (const drawing of fontModel.findGlyph?.(glyphName)?.drawings ??
-            []) {
+        for (const drawing of fontModel.findGlyph?.(glyphName)?.drawings ?? [])
             out.set(`${glyphName}/${drawing.id}`, drawingFingerprint(drawing));
-        }
     }
     return out;
 }
@@ -2258,9 +1765,7 @@ export function traceCommittedLocalChange(
     entries: ChangeLogEntry[],
     context: { documentId?: string; localOnly?: boolean }
 ): boolean {
-    if (context.localOnly || !isCollabTraceOn()) {
-        return false;
-    }
+    if (context.localOnly || !isCollabTraceOn()) return false;
     traceLocalCommit(entries, context.documentId);
     return true;
 }
@@ -2273,9 +1778,7 @@ function traceLocalCommit(entries: ChangeLogEntry[], documentId?: string) {
     const glyphNames = new Set<string>();
     for (const entry of entries) {
         const [glyphName] = deriveGlyphNamesFromPaths([entry.path]);
-        if (!glyphName) {
-            continue;
-        }
+        if (!glyphName) continue;
         glyphNames.add(glyphName);
         const drawingId = deriveDrawingIdFromPath(entry.path);
         if (drawingId) {
@@ -2318,9 +1821,8 @@ function expandGlyphNamesWithComponentDependents(
     if (fontModel?.collectComponentDependentGlyphs && expanded.size > 0) {
         for (const dependentGlyphName of fontModel.collectComponentDependentGlyphs(
             expanded
-        )) {
+        ))
             expanded.add(dependentGlyphName);
-        }
     }
     return [...expanded];
 }
@@ -2334,9 +1836,7 @@ export function createRemoteCascadePreviewHost(
     isLinkedPreviewActive: () => boolean = () => false
 ): RemoteCascadePreviewHost & { dispose: () => void } {
     const notifyGlyphs = (glyphNames: string[]) => {
-        if (!glyphNames.length) {
-            return;
-        }
+        if (!glyphNames.length) return;
         const expandedNames =
             expandGlyphNamesWithComponentDependents(glyphNames);
         window.dispatchEvent(
@@ -2359,11 +1859,8 @@ export function createRemoteCascadePreviewHost(
         // the preview; previews still pending are staged again after this.
         const cleared =
             window.fontManager?.clearRemoteCascadePreviewOverlay?.();
-        if (cleared) {
-            void cleared.then(recompile);
-        } else {
-            recompile();
-        }
+        if (cleared) void cleared.then(recompile);
+        else recompile();
     };
     let cachedLigatureFontModel: unknown = null;
     let cachedLigatureGlyphCount = -1;
@@ -2374,18 +1871,13 @@ export function createRemoteCascadePreviewHost(
     const entryMayAffectAutomaticLigatures = (
         entry: ChangeLogEntry
     ): boolean => {
-        if (entry.glyphRenames?.length) {
-            return true;
-        }
+        if (entry.glyphRenames?.length) return true;
         const semantic = entry.semanticChangeLogEntries;
-        if (semantic?.length) {
+        if (semantic?.length)
             return semantic.some(entryMayAffectAutomaticLigatures);
-        }
         const segments = getPathSegments(entry.path);
         if (segments[0] === 'glyphs') {
-            if (segments.length <= 4) {
-                return true;
-            }
+            if (segments.length <= 4) return true;
             const drawingField = segments[4];
             return (
                 drawingField === 'shapes' ||
@@ -2398,14 +1890,12 @@ export function createRemoteCascadePreviewHost(
         return segments[0] === 'glyphOrder';
     };
     const unsubRebuilt = bridge.onGlyphModelRebuilt?.((event) => {
-        if (event.glyphs === null || event.glyphs.length > 0) {
+        if (event.glyphs === null || event.glyphs.length > 0)
             invalidateLigatureCache();
-        }
     });
     const unsubCommitted = bridge.onCommittedChange?.((entries) => {
-        if (entries.some(entryMayAffectAutomaticLigatures)) {
+        if (entries.some(entryMayAffectAutomaticLigatures))
             invalidateLigatureCache();
-        }
     });
     return {
         dispose: () => {
@@ -2450,18 +1940,15 @@ export function createRemoteCascadePreviewHost(
                             done.layerId === target.layerId
                     )
             );
-            if (unchanged.length) {
-                revert(unchanged);
-            }
+            if (unchanged.length) revert(unchanged);
             return written;
         },
         repairComposites: (glyphNames, stillPending) => {
             if (
                 bridge.isReadOnly?.() === true ||
                 window.cloudPlugin?.canMutateCurrentAsset?.() === false
-            ) {
+            )
                 return [];
-            }
             const stale = recomposeStaleComposites(
                 bridge,
                 glyphNames,
@@ -2485,9 +1972,8 @@ export function createRemoteCascadePreviewHost(
                 cachedLigatureNames !== null &&
                 cachedLigatureFontModel === fontModel &&
                 cachedLigatureGlyphCount === fontModel.glyphs.length
-            ) {
+            )
                 return cachedLigatureNames;
-            }
             const names = listAutomaticLigatureGlyphNames(fontModel);
             cachedLigatureFontModel = fontModel;
             cachedLigatureGlyphCount = fontModel.glyphs.length;
@@ -2580,10 +2066,7 @@ function syncImmediateUndoOutlineDrawingFromModel(
         refreshSelectedDrawingFromModel?: () => boolean;
         performHitDetection?: (event: MouseEvent | null) => void;
     } | null;
-    if (!gc || !outlineEditor || !glyphName || !drawingId) {
-        return false;
-    }
-
+    if (!gc || !outlineEditor || !glyphName || !drawingId) return false;
     const drawing = window.fontManager?.currentFont?.fontModel
         ?.findGlyph(glyphName)
         ?.findDrawingById(drawingId);
@@ -2591,17 +2074,12 @@ function syncImmediateUndoOutlineDrawingFromModel(
         drawing?.is_background === true ||
         drawingId.startsWith('background-') ||
         drawing?.isAutomaticAlignedDrawing?.() === true
-    ) {
+    )
         return false;
-    }
-
     outlineEditor?.cancelPendingDrawingSwitchAnimation?.();
-    if (!outlineEditor.canRefreshSelectedDrawingFromModelExactly?.()) {
+    if (!outlineEditor.canRefreshSelectedDrawingFromModelExactly?.())
         return false;
-    }
-    if (!outlineEditor.refreshSelectedDrawingFromModel?.()) {
-        return false;
-    }
+    if (!outlineEditor.refreshSelectedDrawingFromModel?.()) return false;
     gc.updatePropertyPanel?.();
     if (!deferRender) {
         outlineEditor?.performHitDetection?.(null);
@@ -2638,25 +2116,17 @@ async function awaitCommittedWorkerCacheSettled(
     awaitWorkerSync: () => Promise<void>
 ): Promise<void> {
     await awaitWorkerSync();
-
     const fontManager = window.fontManager as
         | {
               workerCacheUpdatePromise?: Promise<void> | null;
               awaitWorkerCacheUpdate?: () => Promise<void>;
           }
         | undefined;
-
-    if (typeof fontManager?.awaitWorkerCacheUpdate !== 'function') {
-        return;
-    }
-
+    if (typeof fontManager?.awaitWorkerCacheUpdate !== 'function') return;
     let awaitedPromise: Promise<void> | null = null;
     for (;;) {
         const pendingPromise = fontManager.workerCacheUpdatePromise ?? null;
-        if (!pendingPromise || pendingPromise === awaitedPromise) {
-            return;
-        }
-
+        if (!pendingPromise || pendingPromise === awaitedPromise) return;
         awaitedPromise = pendingPromise;
         await awaitWorkerCacheUpdateOrReport(
             fontManager.awaitWorkerCacheUpdate.bind(fontManager)
@@ -2714,9 +2184,7 @@ export function takeCommittedUiRefresh(
 ): CommittedUiRefreshPayload | null {
     const skipped = options?.skipped === true;
     if (!uiBatch || uiBatch.count <= 1) {
-        if (skipped) {
-            return null;
-        }
+        if (skipped) return null;
         return {
             entries,
             origin,
@@ -2744,14 +2212,10 @@ export function takeCommittedUiRefresh(
             pending.entries.push(...entries);
         }
         pending.workerForwards.push(workerForward);
-        if (undo) {
-            pending.undo = undo;
-        }
+        if (undo) pending.undo = undo;
     }
     pending.seen += 1;
-    if (pending.seen < pending.count) {
-        return null;
-    }
+    if (pending.seen < pending.count) return null;
     return flushCommittedUiBatch(uiBatch.id);
 }
 
@@ -2759,13 +2223,9 @@ export function flushCommittedUiBatch(
     batchId: string
 ): CommittedUiRefreshPayload | null {
     const pending = pendingCommittedUiRefreshes.get(batchId);
-    if (!pending) {
-        return null;
-    }
+    if (!pending) return null;
     pendingCommittedUiRefreshes.delete(batchId);
-    if (!pending.hasActionable) {
-        return null;
-    }
+    if (!pending.hasActionable) return null;
     return {
         entries: pending.entries,
         origin: pending.origin,
@@ -2826,7 +2286,6 @@ function getFallbackUndoRedoCommittedEntries(
             ? historyItem.entries[0].semanticChangeLogEntries
             : historyItem.entries
         : [];
-
     const fallbackTargets = collectReplayTargetsFromEntries(sourceEntries);
     if (!fallbackTargets.length && historyItem?.workerReplayTargets?.length) {
         fallbackTargets.push(
@@ -2852,7 +2311,6 @@ function getFallbackUndoRedoCommittedEntries(
                   fallbackDrawingTarget.layerId
               ])
             : undefined);
-
     return sourceEntries.map((entry) => {
         const entryTargets = normalizeWorkerReplayTargets(
             entry.workerReplayTargets
@@ -2897,9 +2355,7 @@ function applyLocalUndoRedoVisualSync(
             deferAdvanceRefreshUntilCommittedCanvas: false
         };
     }
-
     window.glyphCanvas?.outlineEditor?.reloadTransientAnchors?.();
-
     const historyItem = buildHistoryItemFromCommittedEntries(entries);
     const entryPaths = entries
         .map((entry) => entry.path)
@@ -2924,7 +2380,6 @@ function applyLocalUndoRedoVisualSync(
     if (!isSidebearingUndoRedo) {
         window.glyphCanvas?.outlineEditor?.clearPendingSidebearingBboxCenterAnchor?.();
     }
-
     // Live advances are only for outline-only commits that will not reshape
     // with kerning. Full (editType null) undo/redo waits for the authoritative
     // reshape; comparing drawing.width to kern-contaminated intrinsics here was
@@ -2935,7 +2390,6 @@ function applyLocalUndoRedoVisualSync(
         Object.keys(
             collectLiveAdvanceDeltas(entries, drawingId, editedGlyphName)
         ).length > 0;
-
     const deferUndoCanvasPaint =
         isSidebearingUndoRedo || deferAdvanceRefreshUntilCommittedCanvas;
     const refreshedExactDrawing = syncImmediateUndoOutlineDrawingFromModel(
@@ -2966,10 +2420,8 @@ async function awaitCommittedEditingCompileReady(
     if (
         !fontCompilation?.isInitialized ||
         typeof fontCompilation.hasWorkerCacheDocument !== 'function'
-    ) {
+    )
         return true;
-    }
-
     const currentWorkerCachePromise =
         (
             window.fontManager as
@@ -2979,10 +2431,8 @@ async function awaitCommittedEditingCompileReady(
         settledWorkerCachePromise !== undefined &&
         currentWorkerCachePromise === settledWorkerCachePromise &&
         fontCompilation.hasWorkerCacheDocument()
-    ) {
+    )
         return true;
-    }
-
     // An existing worker document is the previous packet. This compile waits
     // for the forward that belongs to the packet being committed.
     await awaitCommittedWorkerCacheSettled(awaitWorkerSync);
@@ -3006,11 +2456,9 @@ function flattenCommittedSemanticEntries(
 ): ChangeLogEntry[] {
     const flattened: ChangeLogEntry[] = [];
     for (const entry of entries) {
-        if (entry.semanticChangeLogEntries?.length) {
+        if (entry.semanticChangeLogEntries?.length)
             flattened.push(...entry.semanticChangeLogEntries);
-        } else {
-            flattened.push(entry);
-        }
+        else flattened.push(entry);
     }
     return flattened;
 }
@@ -3035,9 +2483,7 @@ function isIdleSidebearingLockEntry(entry: ChangeLogEntry): boolean {
 function committedPacketLocksActiveGlyphBbox(
     entries: ChangeLogEntry[]
 ): boolean {
-    if (!window.glyphCanvas?.outlineEditor?.active) {
-        return false;
-    }
+    if (!window.glyphCanvas?.outlineEditor?.active) return false;
     return flattenCommittedSemanticEntries(entries).some(
         isIdleSidebearingLockEntry
     );
@@ -3046,12 +2492,8 @@ function committedPacketLocksActiveGlyphBbox(
 function committedPacketLocksActiveGlyphRightEdge(
     entries: ChangeLogEntry[]
 ): boolean {
-    if (!window.glyphCanvas?.outlineEditor?.active) {
-        return false;
-    }
-    if (committedPacketLocksActiveGlyphBbox(entries)) {
-        return false;
-    }
+    if (!window.glyphCanvas?.outlineEditor?.active) return false;
+    if (committedPacketLocksActiveGlyphBbox(entries)) return false;
     return flattenCommittedSemanticEntries(entries).some(
         (entry) => entry.visualAnchorSide === 'left'
     );
@@ -3066,9 +2508,7 @@ function committedPacketLocksActiveGlyphRightEdge(
  */
 function applyIdleViewLock(entries: ChangeLogEntry[]): boolean {
     const gc = window.glyphCanvas;
-    if (!gc || typeof gc.captureIdleViewLock !== 'function') {
-        return false;
-    }
+    if (!gc || typeof gc.captureIdleViewLock !== 'function') return false;
     return gc.captureIdleViewLock({
         kerningPair: committedPacketLocksKerningPair(entries),
         bboxCenter: committedPacketLocksActiveGlyphBbox(entries),
@@ -3077,9 +2517,7 @@ function applyIdleViewLock(entries: ChangeLogEntry[]): boolean {
 }
 
 function reapplyIdleViewLockAfterModelSync(applied: boolean): void {
-    if (!applied) {
-        return;
-    }
+    if (!applied) return;
     window.glyphCanvas?.reapplyIdleViewLock?.();
     window.glyphCanvas?.updatePropertyPanel?.();
 }
@@ -3100,11 +2538,9 @@ export async function refreshGlyphOverviewFromGlyphNames(
 ): Promise<void> {
     const changedGlyphNames = new Set<string>();
     for (const glyphName of glyphNames) {
-        if (typeof glyphName === 'string' && glyphName.length > 0) {
+        if (typeof glyphName === 'string' && glyphName.length > 0)
             changedGlyphNames.add(glyphName);
-        }
     }
-
     // Include dependent composite glyphs (glyphs that use any changed
     // glyph as a component). Their rendered outlines also change when
     // the source glyph's outline, anchors, or sidebearings are modified.
@@ -3113,11 +2549,9 @@ export async function refreshGlyphOverviewFromGlyphNames(
     if (fontModel?.collectComponentDependentGlyphs) {
         for (const dependentGlyphName of fontModel.collectComponentDependentGlyphs(
             changedGlyphNames
-        )) {
+        ))
             changedGlyphNames.add(dependentGlyphName);
-        }
     }
-
     if (changedGlyphNames.size > 0) {
         const glyphNamesArray = [...changedGlyphNames];
         window.dispatchEvent(
@@ -3134,11 +2568,8 @@ export async function refreshGlyphOverviewFromGlyphNames(
                 }
             })
         );
-        if (!options?.forceFullRender) {
-            return;
-        }
+        if (!options?.forceFullRender) return;
     }
-
     if (options?.forceFullRender || options?.fallbackToFullRender !== false) {
         // Fallback: full overview re-render when no specific glyphs
         // can be identified from the change entries (or when a font-wide
@@ -3165,17 +2596,14 @@ function collectChangedGlyphNamesFromEntries(
         for (const target of normalizeWorkerReplayTargets(
             entry.workerReplayTargets
         )) {
-            if (target.glyphName) {
-                changedGlyphNames.add(target.glyphName);
-            }
+            if (target.glyphName) changedGlyphNames.add(target.glyphName);
         }
     }
     const entryPaths = entries
         .map((e) => e.path)
         .filter((p): p is string => !!p);
-    for (const glyphName of deriveGlyphNamesFromPaths(entryPaths)) {
+    for (const glyphName of deriveGlyphNamesFromPaths(entryPaths))
         changedGlyphNames.add(glyphName);
-    }
     return changedGlyphNames;
 }
 
@@ -3224,17 +2652,14 @@ async function refreshGlyphOverviewFromCommittedEntries(
             name: glyph.name,
             codepoints: glyph.codepoints
         }));
-        if (typeof window.glyphOverviewInstance.syncGlyphs === 'function') {
+        if (typeof window.glyphOverviewInstance.syncGlyphs === 'function')
             await window.glyphOverviewInstance.syncGlyphs(glyphs);
-        } else if (
+        else if (
             typeof window.glyphOverviewInstance.updateGlyphs === 'function'
-        ) {
+        )
             await window.glyphOverviewInstance.updateGlyphs(glyphs);
-        }
     }
-
     const changedGlyphNames = collectChangedGlyphNamesFromEntries(entries);
-
     await refreshGlyphOverviewFromGlyphNames(changedGlyphNames, {
         // Kerning, kern groups, features, font info metadata, instances, and
         // station name/guides/format_specific change no glyph outline tile.
@@ -3273,30 +2698,20 @@ export function isOverviewOutlineUnaffectedEntry(
     entry: ChangeLogEntry
 ): boolean {
     const semantic = entry.semanticChangeLogEntries;
-    if (semantic?.length) {
+    if (semantic?.length)
         return semantic.every(isOverviewOutlineUnaffectedEntry);
-    }
     const path = entry.path ?? '';
-    if (!path) {
-        return false;
-    }
-    if (isStationKerningPath(path) || isKerningGroupPath(path)) {
-        return true;
-    }
+    if (!path) return false;
+    if (isStationKerningPath(path) || isKerningGroupPath(path)) return true;
     const segments = getPathSegments(path);
-    if (!segments.length) {
-        return false;
-    }
-    if (OVERVIEW_OUTLINE_UNAFFECTED_ROOTS.has(segments[0])) {
-        return true;
-    }
+    if (!segments.length) return false;
+    if (OVERVIEW_OUTLINE_UNAFFECTED_ROOTS.has(segments[0])) return true;
     if (
         segments[0] === 'masters' &&
         segments.length >= 3 &&
         OVERVIEW_OUTLINE_UNAFFECTED_STATION_FIELDS.has(segments[2])
-    ) {
+    )
         return true;
-    }
     return false;
 }
 
@@ -3308,55 +2723,33 @@ export function isOverviewOutlineUnaffectedEntry(
 export function syncedEntriesTouchGlyphTopology(
     entries: ChangeLogEntry[]
 ): boolean {
-    if (!entries.length) {
-        return true;
-    }
+    if (!entries.length) return true;
     return entries.some((entry) => {
-        if (entry.glyphRenames?.length) {
-            return true;
-        }
+        if (entry.glyphRenames?.length) return true;
         if (entry.semanticChangeLogEntries?.length) {
             return syncedEntriesTouchGlyphTopology(
                 entry.semanticChangeLogEntries
             );
         }
         const path = entry.path ?? '';
-        if (!path) {
-            return true;
-        }
+        if (!path) return true;
         const segments = getPathSegments(path);
-        if (!segments.length) {
-            return true;
-        }
+        if (!segments.length) return true;
         const root = segments[0];
-        if (
-            root === 'font' ||
-            root === 'glyphOrder' ||
-            root === 'glyphCatalog'
-        ) {
+        if (root === 'font' || root === 'glyphOrder' || root === 'glyphCatalog')
             return true;
-        }
-        if (root !== 'glyphs') {
-            return false;
-        }
-        if (segments.length <= 2) {
-            return true;
-        }
-        if (segments[2] === 'name') {
-            return true;
-        }
+        if (root !== 'glyphs') return false;
+        if (segments.length <= 2) return true;
+        if (segments[2] === 'name') return true;
         if (segments[2] === 'layers') {
-            if (segments.length <= 4) {
-                return true;
-            }
+            if (segments.length <= 4) return true;
             const drawingField = segments[4];
             if (
                 drawingField === 'shapes' ||
                 drawingField === DRAWING_SHAPE_DATA_KEY ||
                 drawingField === 'shapeOrder'
-            ) {
+            )
                 return true;
-            }
         }
         return false;
     });
@@ -3368,9 +2761,7 @@ function changesComponentReferences(entry: ChangeLogEntry): boolean {
     const shapeContainerIndex = segments.findIndex(
         (segment) => segment === 'shapes' || segment === DRAWING_SHAPE_DATA_KEY
     );
-    if (shapeContainerIndex < 0) {
-        return false;
-    }
+    if (shapeContainerIndex < 0) return false;
     const tail = segments.slice(shapeContainerIndex + 1);
     // e.g. shapes.<idx>.reference, shapes.<idx>.Component.reference,
     // or shapeDataById.<id>.reference
@@ -3381,19 +2772,12 @@ function changesComponentReferences(entry: ChangeLogEntry): boolean {
             .some(
                 (segment) => segment === 'reference' || segment === 'Component'
             )
-    ) {
+    )
         return true;
-    }
-
-    if (tail.length !== 1) {
-        return false;
-    }
-
+    if (tail.length !== 1) return false;
     const hasDirectComponentReference = (value: unknown): boolean => {
-        if (!value || typeof value !== 'object' || Array.isArray(value)) {
+        if (!value || typeof value !== 'object' || Array.isArray(value))
             return false;
-        }
-
         const record = value as Record<string, unknown>;
         return (
             typeof record.reference === 'string' ||
@@ -3401,7 +2785,6 @@ function changesComponentReferences(entry: ChangeLogEntry): boolean {
                 ?.reference === 'string'
         );
     };
-
     return (
         hasDirectComponentReference(entry.replayOldValue ?? entry.oldValue) ||
         hasDirectComponentReference(entry.replayNewValue ?? entry.newValue)
@@ -3418,25 +2801,19 @@ export function committedEntriesTouchAxes(entries: ChangeLogEntry[]): boolean {
 
 function entriesTouchMasters(entries: ChangeLogEntry[]): boolean {
     return entries.some((entry) => {
-        if (entry.semanticChangeLogEntries?.length) {
+        if (entry.semanticChangeLogEntries?.length)
             return entriesTouchMasters(entry.semanticChangeLogEntries);
-        }
         const segments = getPathSegments(entry.path ?? '');
         return segments[0] === 'masters';
     });
 }
 
 function entriesTouchOnlyGlyphs(entries: ChangeLogEntry[]): boolean {
-    if (entries.length === 0) {
-        return false;
-    }
+    if (entries.length === 0) return false;
     return entries.every((entry) => {
-        if (entry.glyphRenames?.length) {
-            return false;
-        }
-        if (entry.semanticChangeLogEntries?.length) {
+        if (entry.glyphRenames?.length) return false;
+        if (entry.semanticChangeLogEntries?.length)
             return entriesTouchOnlyGlyphs(entry.semanticChangeLogEntries);
-        }
         const segments = getPathSegments(entry.path ?? '');
         return segments.length >= 2 && segments[0] === 'glyphs';
     });
@@ -3465,26 +2842,19 @@ export async function handleCommittedChangeRefresh(
     origin: CommittedChangeOrigin,
     dependencies?: CommittedChangeRefreshDeps
 ): Promise<void> {
-    if (origin === 'remote' && entries.length === 0) {
-        return;
-    }
-
+    if (origin === 'remote' && entries.length === 0) return;
     // Live sidebearing overlays are session-only. Idle committed packets
     // (property panel, undo/redo, remote, Python) must not keep a stale
     // advance on canvas; mouse/keyboard bursts keep theirs until session end.
     window.glyphCanvas?.outlineEditor?.clearIdleLiveSidebearingPreview?.();
-
     const appliedIdleViewLock = applyIdleViewLock(entries);
-
     const isUndoRedoPacket =
         isUndoRedoCommittedPacket(entries) ||
         dependencies?.localUndoRedoContext !== undefined;
-
     const deferIntermediateUndoBurstCompile =
         origin === 'local' &&
         isUndoRedoPacket &&
         pendingUndoRedoQueue.length > 0;
-
     const requestCompile =
         dependencies?.requestCompile ??
         ((changeSource, editType) =>
@@ -3508,19 +2878,15 @@ export async function handleCommittedChangeRefresh(
         (() => fontCompilation.awaitWorkerDocumentReadyForCompile());
     let postCommitUiRefreshed = false;
     const refreshPostCommitUi = async () => {
-        if (postCommitUiRefreshed) {
-            return;
-        }
+        if (postCommitUiRefreshed) return;
         postCommitUiRefreshed = true;
-        if (committedEntriesTouchAxes(entries)) {
+        if (committedEntriesTouchAxes(entries))
             await window.glyphCanvas?.axesManager?.updateAxesUI?.();
-        }
         await refreshGlyphOverviewFromCommittedEntries(entries);
         await window.glyphOverviewFilterManager?.handleCommittedChangeEntries(
             entries
         );
     };
-
     // The overview and filters follow the change even when the canvas
     // refresh or the compile fails; a tile otherwise keeps the old outline.
     let compileCompleted = false;
@@ -3533,7 +2899,6 @@ export async function handleCommittedChangeRefresh(
                       localCompileContext
                   )
                 : null;
-
         const replayTargets = collectReplayTargetsFromEntries(entries);
         const selectedDrawingId =
             window.glyphCanvas?.outlineEditor?.selectedDrawingId;
@@ -3594,7 +2959,6 @@ export async function handleCommittedChangeRefresh(
             !committedEntriesTouchAxes(entries) &&
             !entriesTouchMasters(entries) &&
             selectedDrawing?.isAutomaticAlignedDrawing?.() !== true;
-
         let refreshOptions: Parameters<
             typeof refreshCanvasFromCommittedModelSync
         >[2];
@@ -3639,7 +3003,6 @@ export async function handleCommittedChangeRefresh(
                 ...(includeLiveAdvanceDeltas ? { liveAdvanceDeltas } : {})
             };
         }
-
         const isInterpolatingActiveGlyph = Boolean(
             window.glyphCanvas?.outlineEditor?.active && !selectedDrawingId
         );
@@ -3649,7 +3012,6 @@ export async function handleCommittedChangeRefresh(
                 (refreshOptions.preferExactDrawingDataRefresh === true &&
                     window.glyphCanvas?.outlineEditor?.canRefreshSelectedDrawingFromModelExactly?.() ===
                         true));
-
         let settledWorkerCachePromise: Promise<void> | null;
         if (canRefreshBeforeWorkerSync) {
             const workerSettledPromise =
@@ -3686,7 +3048,6 @@ export async function handleCommittedChangeRefresh(
             });
             reapplyIdleViewLockAfterModelSync(appliedIdleViewLock);
         }
-
         if (
             !(await awaitCommittedEditingCompileReady(
                 isUndoRedoPacket,
@@ -3700,9 +3061,8 @@ export async function handleCommittedChangeRefresh(
         await requestCompile(changeSource, editType);
         compileCompleted = true;
     } finally {
-        if (appliedIdleViewLock && !compileCompleted) {
+        if (appliedIdleViewLock && !compileCompleted)
             window.glyphCanvas?.clearIdleViewLock?.();
-        }
         await refreshPostCommitUi();
     }
 }
@@ -3734,9 +3094,8 @@ export function runBridgeUndoRedo(
     surface?: HistoryUndoSurface | null
 ): Promise<void> {
     if (undoRedoLifecycleState.kind === 'running') {
-        if (pendingUndoRedoQueue.length >= MAX_PENDING_UNDO_REDO_QUEUE) {
+        if (pendingUndoRedoQueue.length >= MAX_PENDING_UNDO_REDO_QUEUE)
             return Promise.resolve();
-        }
         return new Promise<void>((resolve) => {
             pendingUndoRedoQueue.push({
                 action,
@@ -3754,16 +3113,13 @@ export function runBridgeUndoRedo(
         context: null
     };
     undoRedoLifecycleState = runState;
-
     const executeSingleUndoRedo = async (
         step: Omit<PendingUndoRedoRequest, 'resolve'>
     ): Promise<boolean> => {
         window.glyphCanvas?.flushLiveKerningPreview?.();
         await window.glyphCanvas?.outlineEditor?.prepareForHistoryUndoRedo?.();
         await window.glyphCanvas?.outlineEditor?.flushPendingKeyboardPreviewCommit?.();
-
         const activeElement = document.activeElement;
-
         const fontInfoRoot = document.querySelector(
             '#view-fontinfo.focused'
         ) as HTMLElement | null;
@@ -3777,7 +3133,6 @@ export function runBridgeUndoRedo(
                       }
                     | undefined
             )?.captureScrollPosition?.(fontInfoRoot) ?? (() => {});
-
         if (
             activeElement instanceof HTMLElement &&
             activeElement.classList.contains('fontinfo-axis-map-input')
@@ -3785,7 +3140,6 @@ export function runBridgeUndoRedo(
             activeElement.blur();
             restoreFontInfoScroll();
         }
-
         const bridge = window.patchSyncEngine;
         if (!bridge) {
             clearPendingUndoRedoQueue();
@@ -3811,7 +3165,6 @@ export function runBridgeUndoRedo(
         };
         const committedGenerationBefore = committedChangeRefreshGeneration;
         runState.context = localUndoRedoContext;
-
         let appliedChange: ReturnType<PatchSyncEngine['undo']>;
         try {
             appliedChange =
@@ -3835,23 +3188,18 @@ export function runBridgeUndoRedo(
             clearPendingUndoRedoQueue();
             return false;
         }
-
         if (!appliedChange) {
             runState.context = null;
             restoreFontInfoScroll();
             return true;
         }
-
         restoreFontInfoScroll();
-
         if (committedChangeRefreshGeneration !== committedGenerationBefore) {
             await committedChangeRefreshQueue;
             runState.context = null;
             return true;
         }
-
         runState.context = null;
-
         const historyItem =
             appliedChange.historyItem as HistoryStackItem | null;
         const fallbackEntries = getFallbackUndoRedoCommittedEntries(
@@ -3859,16 +3207,12 @@ export function runBridgeUndoRedo(
             step.action,
             localUndoRedoContext
         );
-        if (!fallbackEntries.length) {
-            return true;
-        }
-
+        if (!fallbackEntries.length) return true;
         await handleCommittedChangeRefresh(fallbackEntries, 'local', {
             localUndoRedoContext
         });
         return true;
     };
-
     return enqueueBridgeSync(async () => {
         let current: PendingUndoRedoRequest | null = {
             action,
@@ -3887,9 +3231,8 @@ export function runBridgeUndoRedo(
                 } finally {
                     current.resolve();
                 }
-                if (!shouldContinue || undoRedoLifecycleState !== runState) {
+                if (!shouldContinue || undoRedoLifecycleState !== runState)
                     break;
-                }
                 current = pendingUndoRedoQueue.shift() ?? null;
             }
         } finally {
@@ -3966,13 +3309,8 @@ function initializeBridge(detail: FontModelReadyDetail): void {
         linkedPeerBootstrapActive = false;
         return;
     }
-
-    if (!detail?.babelfontData) {
-        return;
-    }
-
+    if (!detail?.babelfontData) return;
     destroyExisting();
-
     const bridge = new PatchSyncEngine(window.windowRole?.instanceId);
     bridge.setTransactionFinalizer((operations, context) => {
         const recomposition = buildCascadingRecompositionOperations(
@@ -4001,7 +3339,6 @@ function initializeBridge(detail: FontModelReadyDetail): void {
         : null;
     delete bridgeWin.__pendingSparseSession;
     delete bridgeWin.__pendingSparseWorkingGlyphIds;
-
     // Called after _syncJsonFromYDoc in undo/redo/remote.
     // Rebuilds the Font model from the already-patched babelfontData.
     // babelfontJson is marked stale and rebuilt lazily:
@@ -4017,18 +3354,13 @@ function initializeBridge(detail: FontModelReadyDetail): void {
     bridge.onAfterSync((options) => {
         const fm = window.fontManager;
         if (!fm?.currentFont) return;
-
         // Reset compilation state so next compile is a clean full build
         fm.clearEditingCompileContext?.();
         // Mark babelfontJson as stale; it will be rebuilt lazily (see comment above).
         fm.pendingBabelfontJsonSyncAfterDrag = true;
-
         // CT-29: Drawing-scoped undo/redo already patched babelfontData and
         // synced the touched drawings into the live fontModel in place.
-        if (options?.drawingScoped === true && fm.currentFont.fontModel) {
-            return;
-        }
-
+        if (options?.drawingScoped === true && fm.currentFont.fontModel) return;
         const prevModel = fm.currentFont.fontModel;
         // Rebuild Font model from the patched babelfontData
         const nextModel = Font.fromData(fm.currentFont.babelfontData);
@@ -4036,15 +3368,12 @@ function initializeBridge(detail: FontModelReadyDetail): void {
             prevModel &&
             options?.syncedEntries?.length &&
             !syncedEntriesTouchGlyphTopology(options.syncedEntries)
-        ) {
+        )
             nextModel.carryPureTopologyCachesFrom(prevModel);
-        }
         fm.currentFont.fontModel = nextModel;
         window.currentFontModel = nextModel;
-
         window.dispatchEvent(new CustomEvent('fontModelSync'));
     });
-
     // Wire dirty marking: when PatchSyncEngine records a change, also mark
     // the font as unsaved. The committed-change funnel owns editing compile
     // requests so every request carries packet-explicit context.
@@ -4060,15 +3389,12 @@ function initializeBridge(detail: FontModelReadyDetail): void {
             window.saveButton?.updateButtonState?.();
         }
     });
-
     // Collect what each commit changed, so that saving a folder source
     // (.ufo, .glyphspackage) rewrites only those files. Glyphs reloaded from
     // their files already match them.
     bridge.onCommittedChange((entries) => {
         const tracker = window.fontManager?.currentFont?.folderSaveTracker;
-        if (!tracker) {
-            return;
-        }
+        if (!tracker) return;
         tracker.recordEntries(
             entries.filter(
                 (entry) =>
@@ -4076,7 +3402,6 @@ function initializeBridge(detail: FontModelReadyDetail): void {
             )
         );
     });
-
     let latestWorkerForward: Promise<void> = Promise.resolve();
     const dispatchCommittedUiRefresh = (refresh: {
         entries: ChangeLogEntry[];
@@ -4104,7 +3429,6 @@ function initializeBridge(detail: FontModelReadyDetail): void {
             })
         ).catch(logRefreshFailure);
     };
-
     // Route committed local and remote Yjs packets through one serialized
     // post-commit reaction funnel. Local edits enter immediately after the
     // authoritative Yjs packet is emitted; remote edits enter after apply.
@@ -4121,9 +3445,7 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                 !isGlyphRevisionPath(entry.path)
         );
         const skipped = allEntries.length > 0 && entries.length === 0;
-        if (!skipped) {
-            markAutoQaGlyphsFromCommittedEntries(entries);
-        }
+        if (!skipped) markAutoQaGlyphsFromCommittedEntries(entries);
         // Consume and reset so a subsequent localOnly or rename-partial commit
         // never inherits a stale (or previously rejected) worker forward.
         const workerForward = latestWorkerForward;
@@ -4135,9 +3457,8 @@ function initializeBridge(detail: FontModelReadyDetail): void {
             undoRedoLifecycleState.context
                 ? undoRedoLifecycleState.context
                 : undefined;
-        if (localUndoRedoContext && undoRedoLifecycleState.kind === 'running') {
+        if (localUndoRedoContext && undoRedoLifecycleState.kind === 'running')
             undoRedoLifecycleState.context = null;
-        }
         const refresh = takeCommittedUiRefresh(
             entries,
             context.origin,
@@ -4154,22 +3475,18 @@ function initializeBridge(detail: FontModelReadyDetail): void {
             if (batchId) {
                 queueMicrotask(() => {
                     const partial = flushCommittedUiBatch(batchId);
-                    if (partial) {
-                        dispatchCommittedUiRefresh(partial);
-                    }
+                    if (partial) dispatchCommittedUiRefresh(partial);
                 });
             }
             return;
         }
         dispatchCommittedUiRefresh(refresh);
     });
-
     // Main names a fresh channel for this document; a linked window joins
     // main's from its URL (one without it finds no main and latches).
     const channelName =
         (isSyncWindow() && linkedWindowSyncChannel(window.location.search)) ||
         createWindowSyncChannelName();
-
     const fontData = detail.babelfontData as Record<
         string,
         ReturnType<typeof JSON.parse>
@@ -4184,21 +3501,17 @@ function initializeBridge(detail: FontModelReadyDetail): void {
         // cloud HTTP hydrate we already downloaded so the UI is not empty
         // while the BroadcastChannel handshake completes.
         bridge.setFontJson(fontData);
-        if (hasBootstrapDocuments) {
+        if (hasBootstrapDocuments)
             bridge.applyDocumentSetState(bootstrapDocuments!);
-        } else if (hasBootstrapState) {
-            bridge.applyFullState(bootstrapState!);
-        }
-        if (!syncWindow && bootstrapChangeLog?.length) {
+        else if (hasBootstrapState) bridge.applyFullState(bootstrapState!);
+        if (!syncWindow && bootstrapChangeLog?.length)
             bridge.importChangeLog(bootstrapChangeLog);
-        }
     } else {
         // Primary window: populate Y.Doc from loaded font data.
         const initJsonSpanId = timelineSpanStart('font.bridge.initFromJson');
         bridge.initFromJson(fontData);
         timelineSpanEnd(initJsonSpanId);
     }
-
     const localSparseBootstrap = (
         detail as {
             localSparseBootstrap?: {
@@ -4207,14 +3520,11 @@ function initializeBridge(detail: FontModelReadyDetail): void {
             };
         }
     ).localSparseBootstrap;
-
     if (localSparseBootstrap) {
         bridge.seedFontDepsFromIndex(localSparseBootstrap.fontDeps);
         bridge.beginSparseWorkingSet(localSparseBootstrap.workingGlyphIds);
-    } else if (sparseWorkingGlyphIds) {
+    } else if (sparseWorkingGlyphIds)
         bridge.beginSparseWorkingSet(sparseWorkingGlyphIds);
-    }
-
     // ── Wire Yjs updates → Rust compilation worker ───────────────────────
     // Every local edit and remote change emits a small binary Yjs update.
     // Forward it to the WASM worker so the Rust Y.Doc + CANONICAL_JSON_CACHE
@@ -4245,11 +3555,8 @@ function initializeBridge(detail: FontModelReadyDetail): void {
             );
         }
     });
-
     bridge.setWorkerDocumentUnloadCallback((documentIds) => {
-        if (!documentIds.length) {
-            return;
-        }
+        if (!documentIds.length) return;
         (window as any).fontManager?.invalidateSparseHydrationCoverage?.();
         type WorkerDocumentUnloader = {
             unloadWorkerDocuments?: (ids: string[]) => Promise<void>;
@@ -4261,7 +3568,6 @@ function initializeBridge(detail: FontModelReadyDetail): void {
             fullFontCompilation as WorkerDocumentUnloader
         ).unloadWorkerDocuments?.(documentIds);
     });
-
     type PendingUnifiedWorkerBatch = {
         seen: number;
         count: number;
@@ -4283,7 +3589,6 @@ function initializeBridge(detail: FontModelReadyDetail): void {
         string,
         PendingUnifiedWorkerBatch
     >();
-
     const emitWorkerYjsUpdate = (params: {
         update: Uint8Array;
         changedGlyphs: string[];
@@ -4308,7 +3613,6 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                 ? { skipRestingCheck: true }
                 : undefined)
         };
-
         const forwarded =
             window.fontManager?.forwardWorkerYjsUpdate?.(
                 params.update,
@@ -4319,7 +3623,6 @@ function initializeBridge(detail: FontModelReadyDetail): void {
             forwarded,
             'Failed to forward a Yjs update to the compile worker'
         );
-
         // CT-32: In shared-memory unified mode, fontCompilation already
         // publishes SHARED_ACTIVE_FONT for this update; wait for it and
         // pass skipPublish: true so fullFontCompilation only invalidates
@@ -4354,12 +3657,9 @@ function initializeBridge(detail: FontModelReadyDetail): void {
         });
         return trackedForward;
     };
-
     const flushUnifiedWorkerBatch = (batchId: string): Promise<void> | null => {
         const batch = pendingUnifiedWorkerBatches.get(batchId);
-        if (!batch) {
-            return null;
-        }
+        if (!batch) return null;
         pendingUnifiedWorkerBatches.delete(batchId);
         const effectiveDocumentId = batch.metaChanged
             ? undefined
@@ -4377,7 +3677,6 @@ function initializeBridge(detail: FontModelReadyDetail): void {
         batch.resolveCompletion(tracked);
         return tracked;
     };
-
     bridge.setYjsWorkerCallback(
         (update, changeLogEntries, documentId, options) => {
             // The worker validates a rename against every renamed shard at once,
@@ -4399,11 +3698,9 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                 if (
                     typeof fullFontCompilation.resetWorkerDocumentTracking ===
                     'function'
-                ) {
+                )
                     fullFontCompilation.resetWorkerDocumentTracking();
-                } else {
-                    fullFontCompilation.setWorkerCacheDocumentReady?.(false);
-                }
+                else fullFontCompilation.setWorkerCacheDocumentReady?.(false);
                 return;
             }
             // Extract affected glyph names from the change-log entries so Rust can
@@ -4425,7 +3722,6 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                 shouldInvalidateLayoutClosureForCommittedEntries(
                     changeLogEntries
                 );
-
             // PM-34: In shared-memory unified mode, the compile workers hold no
             // Y.Docs and read SHARED_ACTIVE_FONT directly. Coalesce multi-shard
             // uiBatch commits into a single worker sync + mirror invalidation.
@@ -4467,27 +3763,22 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                 if (
                     typeof documentId === 'string' &&
                     documentId.startsWith('glyph:')
-                ) {
+                )
                     batch.lastGlyphDocumentId = documentId;
-                }
-                for (const glyphName of changedGlyphs) {
+                for (const glyphName of changedGlyphs)
                     batch.changedGlyphs.add(glyphName);
-                }
-                for (const hint of nonGlyphChangeHints) {
+                for (const hint of nonGlyphChangeHints)
                     batch.nonGlyphChangeHints.add(hint);
-                }
                 for (const target of drawingTargets) {
                     batch.drawingTargets.set(
                         `${target.glyphName}\0${target.layerId}`,
                         target
                     );
                 }
-                if (glyphRenames.length) {
+                if (glyphRenames.length)
                     batch.glyphRenames.push(...glyphRenames);
-                }
-                if (invalidateLayoutClosure) {
+                if (invalidateLayoutClosure)
                     batch.invalidateLayoutClosure = true;
-                }
                 const shardMetaChanged =
                     invalidateLayoutClosure ||
                     nonGlyphChangeHints.length > 0 ||
@@ -4495,12 +3786,8 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                     !documentId ||
                     (!documentId.startsWith('glyph:') &&
                         !documentId.startsWith('catalog:'));
-                if (shardMetaChanged) {
-                    batch.metaChanged = true;
-                }
-                if (options?.origin !== 'local') {
-                    batch.allLocal = false;
-                }
+                if (shardMetaChanged) batch.metaChanged = true;
+                if (options?.origin !== 'local') batch.allLocal = false;
                 if (batch.seen >= batch.count) {
                     latestWorkerForward =
                         flushUnifiedWorkerBatch(uiBatch.id) ??
@@ -4517,7 +3804,6 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                 }
                 return;
             }
-
             latestWorkerForward = emitWorkerYjsUpdate({
                 update,
                 changedGlyphs,
@@ -4530,7 +3816,6 @@ function initializeBridge(detail: FontModelReadyDetail): void {
             });
         }
     );
-
     // Seed the Rust Y.Doc immediately after bridge initialisation so that the
     // YJS_ONLY: Binary Yjs state sent to worker for seedYdoc (N3).
     // In unified shared-memory mode, skip encoding all Y.Docs to binary (which
@@ -4590,7 +3875,6 @@ function initializeBridge(detail: FontModelReadyDetail): void {
             }
         }
     }
-
     const sync = new WindowSync(bridge, channelName);
     window.windowSync = sync;
     const livePreviewReceiver = new LinkedLivePreviewReceiver(
@@ -4614,11 +3898,9 @@ function initializeBridge(detail: FontModelReadyDetail): void {
         if (
             context.fromCollaborator &&
             context.documentId?.startsWith('glyph:')
-        ) {
+        )
             remoteCascadePreview.noteCollaboratorEdit(entries);
-        } else {
-            remoteCascadePreview.noteStoredChange(entries);
-        }
+        else remoteCascadePreview.noteStoredChange(entries);
         const touchedTargets = new Set<string>();
         for (const entry of entries) {
             for (const target of entry.workerReplayTargets ?? []) {
@@ -4630,9 +3912,8 @@ function initializeBridge(detail: FontModelReadyDetail): void {
             }
             const glyphName = deriveGlyphNameFromPath(entry.path);
             const drawingId = deriveDrawingIdFromPath(entry.path);
-            if (glyphName && drawingId) {
+            if (glyphName && drawingId)
                 touchedTargets.add(`${glyphName}\u0000${drawingId}`);
-            }
         }
         livePreviewReceiver.settle(touchedTargets);
     });
@@ -4654,11 +3935,8 @@ function initializeBridge(detail: FontModelReadyDetail): void {
         });
     }
     sync.onMainWindowClosing(() => {
-        if (window.windowRole?.isLinkedWindow()) {
-            window.close();
-        }
+        if (window.windowRole?.isLinkedWindow()) window.close();
     });
-
     if (isSyncWindow()) {
         // Linked window: also request the full Y.Doc state from the
         // main window so undo history and pending edits are merged.
@@ -4666,9 +3944,7 @@ function initializeBridge(detail: FontModelReadyDetail): void {
         // never reopen the source as a second copy.
         sync.requestFullState();
         console.log('Sync window — initialised locally + requested peer state');
-    } else {
-        console.log('Main window — PatchSyncEngine initialised');
-    }
+    } else console.log('Main window — PatchSyncEngine initialised');
 }
 
 /**
@@ -4695,9 +3971,7 @@ function failBridgeInitialization(
 ): void {
     destroyExisting();
     const failure = error instanceof Error ? error : new Error(String(error));
-    if (detail) {
-        detail.bridgeError = failure;
-    }
+    if (detail) detail.bridgeError = failure;
     console.error(
         '[ChangeBridge] The font’s documents could not be loaded',
         failure
@@ -4719,18 +3993,14 @@ window.addEventListener('linkedWindowPeerOpen', (event: Event) => {
         path?: string;
         sourcePlugin?: FilesystemPlugin | null;
     };
-    if (!detail?.path || window.patchSyncEngine) {
-        return;
-    }
+    if (!detail?.path || window.patchSyncEngine) return;
     linkedPeerOpenDetail = {
         path: detail.path,
         sourcePlugin: detail.sourcePlugin ?? null
     };
     linkedPeerBootstrapActive = true;
     const runInit = () => {
-        if (window.patchSyncEngine) {
-            return;
-        }
+        if (window.patchSyncEngine) return;
         try {
             initializeBridge({
                 path: detail.path!,
@@ -4742,9 +4012,8 @@ window.addEventListener('linkedWindowPeerOpen', (event: Event) => {
             failBridgeInitialization(error);
         }
     };
-    if (isRustDocReady()) {
-        runInit();
-    } else {
+    if (isRustDocReady()) runInit();
+    else {
         void ensureRustKernelReady().then(
             () => runInit(),
             (error) => {
@@ -4759,13 +4028,9 @@ window.addEventListener('linkedWindowPeerOpen', (event: Event) => {
 // Fallback bootstrap: if a font is already loaded before this module
 // subscribed to fontModelReady, initialize the bridge from currentFont.
 queueMicrotask(() => {
-    if (window.patchSyncEngine && window.windowSync) {
-        return;
-    }
+    if (window.patchSyncEngine && window.windowSync) return;
     const currentFont = window.fontManager?.currentFont;
-    if (!currentFont?.babelfontData) {
-        return;
-    }
+    if (!currentFont?.babelfontData) return;
     try {
         initializeBridge({
             path: currentFont.path || 'unsaved',
@@ -4781,14 +4046,10 @@ queueMicrotask(() => {
 let didAnnounceWindowClose = false;
 
 function announceWindowClose(): void {
-    if (didAnnounceWindowClose) {
-        return;
-    }
+    if (didAnnounceWindowClose) return;
     didAnnounceWindowClose = true;
-
-    if (window.windowRole?.isMainWindow()) {
+    if (window.windowRole?.isMainWindow())
         window.windowSync?.announceMainWindowClosing();
-    }
     window.windowSync?.announceClose();
 }
 

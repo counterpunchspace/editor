@@ -1,10 +1,3 @@
-/**
- * CloudPlugin — FilesystemPlugin wrapper for CloudAdapter.
- *
- * Phase 1: eligibility check, openAsset, saveAs (seed DO), getAssets.
- * Exposed as window.cloudPlugin; window.cloudDebug kept for dev testing.
- */
-
 import {
     findRoomsThatDoNotFit,
     roomFitRefusalMessage
@@ -261,14 +254,8 @@ const GLYPH_ORPHAN_LIVE_LIST_LIMIT = 20000;
 /** Tries per glyph orphan post before waiting for the next catalog change. */
 const GLYPH_ORPHAN_SYNC_ATTEMPTS = 4;
 
-/**
- * A cloud packet arrived while a reconnect left no cloud session to keep its
- * outbox row. The row is kept in memory, in order, and written when the
- * session is back; like a storage failure, the edit is only not durable yet.
- */
 export class CloudSessionMissingError extends CloudWalPersistError {
     readonly documentId: string;
-
     constructor(documentId: string) {
         super(new Error('no cloud session'));
         this.message = `The edit to ${documentId} is kept in this window until the cloud connection is back; it isn’t stored on this device yet.`;
@@ -380,12 +367,8 @@ function preferSizeWarningState<T extends { tone: 'warning' | 'error' }>(
     piece: T | null,
     total: T | null
 ): T | null {
-    if (piece?.tone === 'error') {
-        return piece;
-    }
-    if (total?.tone === 'error') {
-        return total;
-    }
+    if (piece?.tone === 'error') return piece;
+    if (total?.tone === 'error') return total;
     return piece ?? total;
 }
 
@@ -407,7 +390,6 @@ export class CloudPlugin extends FilesystemPlugin {
     private _readOnlyEngine: PatchSyncEngine | null = null;
     private _editingSubsetListener: (() => void) | null = null;
     private _catalogProjection: CatalogProjectionState = { kind: 'idle' };
-
     /** Read-only view of the local catalog/deps projection lifecycle. */
     get catalogProjectionState(): CatalogProjectionState {
         return this._catalogProjection;
@@ -415,18 +397,15 @@ export class CloudPlugin extends FilesystemPlugin {
     private _activeAssetId: string | null = null;
     private _openAssetState: OpenAssetState = { kind: 'idle', generation: 0 };
     private _cancelPendingBootstrap: (() => void) | null = null;
-
     /** Read-only view of the cloud asset open / offline-retry lifecycle. */
     get openAssetState(): OpenAssetState {
         return this._openAssetState;
     }
     private _relayedState: RelayedCloudState = { kind: 'none' };
-
     /** Read-only view of main’s relayed cloud state in a linked window. */
     get relayedCloudState(): RelayedCloudState {
         return this._relayedState;
     }
-
     /** Pauses editing after a long disconnect; see offline-edit-limit.ts. */
     _offlineEditLimit = new OfflineEditLimit({
         limitMs: OFFLINE_EDIT_LIMIT_MS,
@@ -451,44 +430,33 @@ export class CloudPlugin extends FilesystemPlugin {
         queuedTarget: null,
         orphanState: null
     };
-
     /** Read-only view of the server-side catalog/glyph-count/orphan sync lifecycle. */
     get catalogSyncState(): CatalogSyncState {
         return this._catalogSyncState;
     }
-
     private _transitionCatalogSync(
         next: CatalogSyncState,
         abortReason?: string
     ): void {
         const prev = this._catalogSyncState;
-        if (prev === next) {
-            return;
-        }
-        if (prev.controller && prev.controller !== next.controller) {
+        if (prev === next) return;
+        if (prev.controller && prev.controller !== next.controller)
             prev.controller.abort(abortReason ?? 'transition');
-        }
         this._catalogSyncState = next;
     }
     private _activeAssetDisposers: Array<() => void> = [];
     private _residentClosureState: ResidentClosureState = { kind: 'idle' };
-
     /** Read-only view of the sparse resident-closure hydration lifecycle. */
     get residentClosureState(): ResidentClosureState {
         return this._residentClosureState;
     }
-
     private _transitionResidentClosure(next: ResidentClosureState): void {
         const prev = this._residentClosureState;
-        if (prev === next) {
-            return;
-        }
+        if (prev === next) return;
         if (prev.kind === 'scheduled') {
             const keptTimer =
                 next.kind === 'scheduled' && next.timer === prev.timer;
-            if (!keptTimer) {
-                window.clearTimeout(prev.timer);
-            }
+            if (!keptTimer) window.clearTimeout(prev.timer);
         }
         this._residentClosureState = next;
     }
@@ -499,19 +467,15 @@ export class CloudPlugin extends FilesystemPlugin {
     private _glyphRevisionSnapshotReady = false;
     private readonly _glyphCatchUpStates = new Map<string, GlyphCatchUpState>();
     private _glyphCatchUpRetryTimer: number | null = null;
-
     /** Read-only view of a glyph document's catch-up lifecycle state. */
     getGlyphCatchUpState(documentId: string): GlyphCatchUpState | undefined {
         return this._glyphCatchUpStates.get(documentId);
     }
-
     /** Force the next HTTP catch-up for `glyphId` to download the full body. */
     markGlyphCatchUpForceBody(glyphId: string): void {
         const docId = glyphDocumentId(glyphId);
         const existing = this._glyphCatchUpStates.get(docId);
-        if (existing?.kind === 'terminal') {
-            return;
-        }
+        if (existing?.kind === 'terminal') return;
         if (existing) {
             existing.forceBody = true;
             return;
@@ -523,7 +487,6 @@ export class CloudPlugin extends FilesystemPlugin {
             queuedForRetry: false
         });
     }
-
     /** Glyph ids (not document ids) whose catch-up is in flight or pending retry. */
     private _glyphIdsWithCatchUpInFlight(): string[] {
         const ids: string[] = [];
@@ -532,18 +495,14 @@ export class CloudPlugin extends FilesystemPlugin {
                 (state.kind === 'in-flight' ||
                     (state.kind === 'pending-retry' && state.queuedForRetry)) &&
                 documentId.startsWith('glyph:')
-            ) {
+            )
                 ids.push(documentId.slice('glyph:'.length));
-            }
         }
         return ids;
     }
-
     /** True while an HTTP catch-up for `glyphName` is in flight or queued for retry. */
     isGlyphCatchUpInFlight(glyphName: string): boolean {
-        if (!glyphName || this._glyphCatchUpStates.size === 0) {
-            return false;
-        }
+        if (!glyphName || this._glyphCatchUpStates.size === 0) return false;
         const bridge = this._activeAssetSizeBridge ?? window.patchSyncEngine;
         let documentId = bridge?.glyphDocumentIdForName?.(glyphName) ?? null;
         if (!documentId) {
@@ -553,13 +512,9 @@ export class CloudPlugin extends FilesystemPlugin {
                 glyph && 'id' in glyph && typeof glyph.id === 'string'
                     ? glyph.id
                     : '';
-            if (fallbackId) {
-                documentId = glyphDocumentId(fallbackId);
-            }
+            if (fallbackId) documentId = glyphDocumentId(fallbackId);
         }
-        if (!documentId) {
-            return false;
-        }
+        if (!documentId) return false;
         const state = this._glyphCatchUpStates.get(documentId);
         return (
             !!state &&
@@ -571,7 +526,6 @@ export class CloudPlugin extends FilesystemPlugin {
     private _cloudIoInFlight: Promise<unknown> | null = null;
     private _hydrationGeneration = 0;
     private _overviewHydrationState: OverviewHydrationState = { kind: 'idle' };
-
     /** Read-only view of the sparse overview / compile hydration lifecycle. */
     get overviewHydrationState(): OverviewHydrationState {
         return this._overviewHydrationState;
@@ -581,7 +535,6 @@ export class CloudPlugin extends FilesystemPlugin {
         string,
         CloudAssetConnectionRecord
     >();
-
     private _getOrCreateAssetConnectionRecord(
         assetId: string
     ): CloudAssetConnectionRecord {
@@ -598,16 +551,13 @@ export class CloudPlugin extends FilesystemPlugin {
         }
         return record;
     }
-
     private _clearAssetConnectionState(assetId: string): void {
         this._assetConnectionState.delete(assetId);
     }
-
     private _assetEstimatedBytesByAssetId = new Map<string, number>();
     private _activeAssetSizeBridge: PatchSyncEngine | null = null;
     private _activeAssetSizeRecomputeTimer: number | null = null;
     private _lastPreparedSeed: CloudPreparedSeedShards | null = null;
-
     private _getDeletedAssetRecoveryPath(): string {
         const currentFont = window.fontManager?.currentFont;
         const rawName = String(currentFont?.name || '').trim();
@@ -620,7 +570,6 @@ export class CloudPlugin extends FilesystemPlugin {
             : `${sanitizedBaseName}.babelfont`;
         return `/user/${fileName}`;
     }
-
     handleDeletedAsset(
         assetId: string,
         detail?: string,
@@ -636,22 +585,18 @@ export class CloudPlugin extends FilesystemPlugin {
             currentFont.sourcePlugin?.getId?.() !== 'cloud' ||
             !memoryPlugin ||
             currentAssetId !== assetId
-        ) {
+        )
             return;
-        }
-
         const recoveryPath = this._getDeletedAssetRecoveryPath();
         currentFont.sourcePlugin = memoryPlugin;
         currentFont.path = recoveryPath;
         currentFont.fileHandle = undefined;
         currentFont.directoryHandle = undefined;
         currentFont.hasUnsavedChanges = true;
-
         const prevAlertedError =
             this._assetConnectionState.get(assetId)?.lastAlertedError;
         this._disconnectCurrent();
         this._clearAssetConnectionState(assetId);
-
         void window.fontManager?.updateFontDisplay?.();
         void window.fontManager?.updateDirtyIndicator?.();
         window.saveButton?.updateButtonState?.();
@@ -664,7 +609,6 @@ export class CloudPlugin extends FilesystemPlugin {
                 }
             })
         );
-
         const alertMessage =
             detail === CLOUD_ASSET_DELETED_MESSAGE
                 ? 'Cloud asset was deleted. The open font was kept locally in Memory with unsaved changes.'
@@ -675,7 +619,6 @@ export class CloudPlugin extends FilesystemPlugin {
             alert(alertMessage);
         }
     }
-
     constructor(
         options: Omit<CloudAdapterOptions, 'assetId'> & {
             assetId?: string;
@@ -693,9 +636,8 @@ export class CloudPlugin extends FilesystemPlugin {
                 this._activeAssetId &&
                 this._liveSession &&
                 !window.windowRole?.isLinkedWindow?.()
-            ) {
+            )
                 this._offlineEditLimit.noteBrowserOffline();
-            }
         });
         setCollabIntegritySnapshotProvider((glyphName) =>
             this.captureCollabIntegritySnapshot(glyphName)
@@ -710,12 +652,10 @@ export class CloudPlugin extends FilesystemPlugin {
             if (detail?.isAuthenticated) {
                 // A session that expired mid-edit stopped the sync; resume it.
                 session?.resumeAfterSignIn();
-            } else if (detail?.isAuthenticated === false) {
+            } else if (detail?.isAuthenticated === false)
                 session?.markSignedOut?.();
-            }
         });
     }
-
     captureCollabIntegritySnapshot(
         glyphName?: string
     ): Record<string, unknown> {
@@ -741,31 +681,24 @@ export class CloudPlugin extends FilesystemPlugin {
             online: typeof navigator !== 'undefined' ? navigator.onLine : null
         };
     }
-
     private _getCloudAdapter(): CloudAdapter {
         return this.getAdapter() as unknown as CloudAdapter;
     }
-
     /**
      * Why local edits to the connected cloud font are refused, or null when
      * they are not: this user is a viewer, or the room refused an edit for
      * lack of write access in this session.
      */
     private _engineReadOnlyReason(): string | null {
-        if (this._offlineEditLimit.paused) {
+        if (this._offlineEditLimit.paused)
             return OFFLINE_PAUSED_READ_ONLY_REASON;
-        }
         const session = this._liveSession ?? this._attachingSession;
-        if (session?.readOnly === true) {
-            return WRITE_ACCESS_READ_ONLY_REASON;
-        }
+        if (session?.readOnly === true) return WRITE_ACCESS_READ_ONLY_REASON;
         const assetId = this._activeAssetId;
-        if (assetId && this.getCachedAssetRole(assetId) === 'viewer') {
+        if (assetId && this.getCachedAssetRole(assetId) === 'viewer')
             return WRITE_ACCESS_READ_ONLY_REASON;
-        }
         return null;
     }
-
     /**
      * Make the connected font's engine refuse local edits while this user
      * may not write, and accept them again when write access is back. A
@@ -773,17 +706,12 @@ export class CloudPlugin extends FilesystemPlugin {
      * verdict (applyRelayedConnectionState).
      */
     private _syncEngineReadOnly(): void {
-        if (window.windowRole?.isLinkedWindow?.() === true) {
-            return;
-        }
+        if (window.windowRole?.isLinkedWindow?.() === true) return;
         this._readOnlyEngine?.setReadOnly?.(this._engineReadOnlyReason());
     }
-
     /** The session stopped sending edits: lock the font now, here and in linked windows. */
     private _noteSessionReadOnly(assetId: string): void {
-        if (assetId !== this._activeAssetId) {
-            return;
-        }
+        if (assetId !== this._activeAssetId) return;
         this._syncEngineReadOnly();
         if (window.windowRole?.isMainWindow?.()) {
             window.windowSync?.broadcastCloudConnectionStatus?.(
@@ -791,15 +719,12 @@ export class CloudPlugin extends FilesystemPlugin {
             );
         }
     }
-
     private _cacheAssetRole(
         assetId: string,
         role: CloudAssetRole | null | undefined
     ): void {
         this._getCloudAdapter().cacheAssetRole(assetId, role);
-        if (assetId === this._activeAssetId) {
-            this._syncEngineReadOnly();
-        }
+        if (assetId === this._activeAssetId) this._syncEngineReadOnly();
         if (
             window.windowRole?.isMainWindow?.() &&
             assetId === this._activeAssetId
@@ -815,39 +740,30 @@ export class CloudPlugin extends FilesystemPlugin {
             })
         );
     }
-
     private get _websiteBaseUrl(): string {
         return window.authManager?.websiteURL || resolveWebsiteURL();
     }
-
     getAssetConnectionStatus(assetId: string): CloudConnectionStatus {
         return (
             this._assetConnectionState.get(assetId)?.status ?? 'disconnected'
         );
     }
-
     getAssetConnectionDetail(assetId: string): string | undefined {
         return this._assetConnectionState.get(assetId)?.detail;
     }
-
     getAssetNotice(assetId: string): CloudAssetNotice | null {
         return this._assetNoticeByAssetId.get(assetId) ?? null;
     }
-
     setAssetNotice(assetId: string, notice: CloudAssetNotice | null): void {
         const previous = this._assetNoticeByAssetId.get(assetId) ?? null;
         if (
             previous?.kind === notice?.kind &&
             previous?.title === notice?.title &&
             previous?.tone === notice?.tone
-        ) {
+        )
             return;
-        }
-        if (notice) {
-            this._assetNoticeByAssetId.set(assetId, notice);
-        } else {
-            this._assetNoticeByAssetId.delete(assetId);
-        }
+        if (notice) this._assetNoticeByAssetId.set(assetId, notice);
+        else this._assetNoticeByAssetId.delete(assetId);
         if (
             window.windowRole?.isMainWindow() &&
             assetId === this._activeAssetId
@@ -862,14 +778,11 @@ export class CloudPlugin extends FilesystemPlugin {
             })
         );
     }
-
     /** Clears a notice only if it is still the one of this kind. */
     clearAssetNotice(assetId: string, kind: string): void {
-        if (this._assetNoticeByAssetId.get(assetId)?.kind === kind) {
+        if (this._assetNoticeByAssetId.get(assetId)?.kind === kind)
             this.setAssetNotice(assetId, null);
-        }
     }
-
     getAssetSizeWarningState(
         assetId: string
     ): CloudAssetSizeWarningState | null {
@@ -888,7 +801,6 @@ export class CloudPlugin extends FilesystemPlugin {
                 : null;
         return preferSizeWarningState(piece, total);
     }
-
     private _getAssetPieceSizeWarningState(
         assetId: string
     ): CloudAssetSizeWarningState | null {
@@ -909,13 +821,9 @@ export class CloudPlugin extends FilesystemPlugin {
                 byteLength: stats.largestGlyphBytes
             });
         }
-        if (!shards.some((shard) => shard.byteLength > 0)) {
-            return null;
-        }
+        if (!shards.some((shard) => shard.byteLength > 0)) return null;
         const worst = worstCloudPieceSizeReport(evaluateShardSizes(shards));
-        if (!worst) {
-            return null;
-        }
+        if (!worst) return null;
         const { canSave: _canSave, ...state } = cloudPieceSizeWarningState(
             worst,
             {
@@ -927,7 +835,6 @@ export class CloudPlugin extends FilesystemPlugin {
         );
         return state;
     }
-
     getAssetLiveShardStats(assetId: string): CloudLiveShardStats {
         const matchesActiveAsset =
             !!assetId &&
@@ -962,18 +869,15 @@ export class CloudPlugin extends FilesystemPlugin {
             activeWebSocketCount
         };
     }
-
     getCloudStatusTooltipHtml(assetId: string, statusTitle: string): string {
         return formatCloudStatusTooltipHtml(
             statusTitle,
             this.getAssetLiveShardStats(assetId)
         );
     }
-
     async waitForSaveReady(): Promise<PatchSyncEngine> {
         return await waitForCloudSaveReady();
     }
-
     async getCurrentSaveAsWarningState(): Promise<CloudSaveSizeWarningState | null> {
         const seed = await captureCloudSaveSeedState();
         const estimated = seed.bridge.getEstimatedLiveEncodedBytes?.() ?? 0;
@@ -1016,7 +920,6 @@ export class CloudPlugin extends FilesystemPlugin {
             : null;
         return preferSizeWarningState(piece, total);
     }
-
     private _getAssetSizeWarningStateForByteLength(
         byteLength: number,
         policy: CloudAssetSizePolicy,
@@ -1061,7 +964,6 @@ export class CloudPlugin extends FilesystemPlugin {
         }
         return null;
     }
-
     private _resolveAssetMetric<T>(
         assetId: string,
         relayed: T,
@@ -1072,18 +974,14 @@ export class CloudPlugin extends FilesystemPlugin {
             window.windowRole?.isLinkedWindow() &&
             this._relayedState.kind === 'active' &&
             assetId === this._relayedState.assetId
-        ) {
+        )
             return relayed;
-        }
         if (this._activeAssetId === assetId) {
             const source = this._liveSession ?? this._cloudAdapter;
-            if (source) {
-                return fromLive(source);
-            }
+            if (source) return fromLive(source);
         }
         return fromState(this._assetConnectionState.get(assetId));
     }
-
     getAssetPendingSyncCount(assetId: string): number {
         return this._resolveAssetMetric(
             assetId,
@@ -1094,7 +992,6 @@ export class CloudPlugin extends FilesystemPlugin {
             (record) => record?.pendingSyncCount ?? 0
         );
     }
-
     getAssetWalHealth(assetId: string): 'ready' | 'unavailable' | null {
         return this._resolveAssetMetric(
             assetId,
@@ -1109,7 +1006,6 @@ export class CloudPlugin extends FilesystemPlugin {
             (record) => record?.walHealth ?? null
         );
     }
-
     getAssetTransferActivity(assetId: string): CloudTransferActivity {
         return this._resolveAssetMetric(
             assetId,
@@ -1120,15 +1016,12 @@ export class CloudPlugin extends FilesystemPlugin {
             (record) => record?.transferActivity ?? 'idle'
         );
     }
-
     getConnectionTrace(assetId: string): CloudAssetConnectionTraceEntry[] {
         return [...(this._assetConnectionState.get(assetId)?.trace ?? [])];
     }
-
     getCloudDebugSnapshot(): string {
         return this._buildCloudDebugSnapshot();
     }
-
     async copyCloudDebugSnapshot(): Promise<void> {
         try {
             await navigator.clipboard.writeText(this.getCloudDebugSnapshot());
@@ -1140,7 +1033,6 @@ export class CloudPlugin extends FilesystemPlugin {
             throw error;
         }
     }
-
     /**
      * One-time repair: rewrite the live font-deps shard with the same
      * `buildFontDepsIndex` + `writeFontDepsYMap` path as cloud seed.
@@ -1175,16 +1067,13 @@ export class CloudPlugin extends FilesystemPlugin {
         alert(`Rebuilt font-deps from loaded glyphs (${sourceCount} sources).`);
         return true;
     }
-
     getCachedAssetRole(assetId: string): CloudAssetRole | null {
         return this._getCloudAdapter().getCachedAssetRole(assetId);
     }
-
     private _isCurrentFontOpenForAsset(assetId: string): boolean {
         const currentPath = String(window.fontManager?.currentFont?.path || '');
         return currentPath === assetId || currentPath === `cloud://${assetId}`;
     }
-
     private _handleBackgroundBridgeBootstrapFailure(
         assetId: string,
         error: unknown
@@ -1195,7 +1084,6 @@ export class CloudPlugin extends FilesystemPlugin {
             'Background cloud bridge bootstrap failed:',
             error
         );
-
         if (
             this._isCurrentFontOpenForAsset(assetId) &&
             (message === 'cloud sync timed out' ||
@@ -1205,23 +1093,16 @@ export class CloudPlugin extends FilesystemPlugin {
             void this.connectToRoom(assetId);
             return;
         }
-
         this._updateConnectionStatus(assetId, 'error', message);
     }
-
     getCurrentAssetRole(): CloudAssetRole | null {
         const assetId = this.getCurrentAssetIdForSharing();
-        if (!assetId) {
-            return null;
-        }
+        if (!assetId) return null;
         return this.getCachedAssetRole(assetId);
     }
-
     canMutateCurrentAsset(): boolean {
         const currentFont = window.fontManager?.currentFont;
-        if (!currentFont?.isCloudBacked?.()) {
-            return true;
-        }
+        if (!currentFont?.isCloudBacked?.()) return true;
         const linked = window.windowRole?.isLinkedWindow?.() === true;
         const relayedCanMutate =
             this._relayedState.kind === 'active'
@@ -1234,9 +1115,8 @@ export class CloudPlugin extends FilesystemPlugin {
             if (
                 relayedCanMutate === false ||
                 window.windowSync?.linkedReadOnly === true
-            ) {
+            )
                 return false;
-            }
         }
         // A linked window has no session of its own: its connection status is
         // main's, relayed, and main keeps editing through a reconnect (a room
@@ -1245,9 +1125,7 @@ export class CloudPlugin extends FilesystemPlugin {
             linked && relayedCanMutate !== null
                 ? relayedCanMutate
                 : this._sessionAllowsMutation();
-        if (!sessionAllows) {
-            return false;
-        }
+        if (!sessionAllows) return false;
         const outlineEditor = window.glyphCanvas?.outlineEditor as
             { active?: boolean; currentGlyphName?: string | null } | undefined;
         const outlineGlyphName =
@@ -1270,20 +1148,16 @@ export class CloudPlugin extends FilesystemPlugin {
             window.patchSyncEngine?.hasSparseWorkingSet?.() &&
             window.patchSyncEngine.isSparseWorkingGlyphName?.(glyphName) ===
                 false;
-        if (editingSparseHiddenGlyph) {
-            return false;
-        }
+        if (editingSparseHiddenGlyph) return false;
         if (
             outlineEditor?.active &&
             glyphName &&
             glyphName !== 'undefined' &&
             this._sparseWriteBlocked(glyphName)
-        ) {
+        )
             return false;
-        }
         return true;
     }
-
     /** The offline strip’s level in this window. */
     getOfflineLevel(): OfflineLevel {
         return window.windowRole?.isLinkedWindow?.()
@@ -1292,7 +1166,6 @@ export class CloudPlugin extends FilesystemPlugin {
                 : 'none'
             : this._offlineEditLimit.level;
     }
-
     private _onOfflineLevelChange(level: OfflineLevel): void {
         const assetId = this._activeAssetId;
         window.dispatchEvent(
@@ -1303,17 +1176,13 @@ export class CloudPlugin extends FilesystemPlugin {
         // Editing may have paused or resumed: let the UI check again.
         this._emitConnectionStatus(assetId);
     }
-
     private _reloadAfterOfflinePause(): void {
         console.log('Back online after editing paused: reloading');
         this._reloadWindow();
     }
-
     /** Role, access, connection and outbox health; nothing glyph-specific. */
     private _sessionAllowsMutation(): boolean {
-        if (this._offlineEditLimit.paused) {
-            return false;
-        }
+        if (this._offlineEditLimit.paused) return false;
         const session = this._liveSession;
         if (session) {
             const accessRevoked =
@@ -1325,50 +1194,31 @@ export class CloudPlugin extends FilesystemPlugin {
                     ? session.reconnectForbidden
                     : session.getAccessSnapshot?.()?.reconnectForbidden ===
                       true;
-            if (accessRevoked || reconnectForbidden) {
-                return false;
-            }
+            if (accessRevoked || reconnectForbidden) return false;
         }
         const connectionDetail = this._activeAssetId
             ? this.getAssetConnectionDetail(this._activeAssetId)
             : undefined;
-        if (connectionDetail === 'tail_full') {
-            return false;
-        }
+        if (connectionDetail === 'tail_full') return false;
         const role = this.getCurrentAssetRole();
-        if (role === 'viewer') {
-            return false;
-        }
+        if (role === 'viewer') return false;
         const walHealth = this._liveSession?.walHealth;
         if (this._liveSession) {
-            if (walHealth !== 'ready') {
-                return false;
-            }
-        } else if (this.connectionStatus !== 'connected') {
-            return false;
-        }
+            if (walHealth !== 'ready') return false;
+        } else if (this.connectionStatus !== 'connected') return false;
         if (
             this._eligibility &&
             missingRequiredCloudCapabilities(this._eligibility.capabilities)
                 .length
-        ) {
+        )
             return false;
-        }
         return true;
     }
-
-    /**
-     * A working glyph whose composites or metrics-key inheritors are not
-     * resident (a nested part such as `dieresiscomb`) stays read-only while
-     * those are hydrated: promote it to a seed so its full family loads.
-     */
     private _sparseWriteBlocked(glyphName: string): boolean {
         const blockers =
             window.patchSyncEngine?.listSparseWriteBlockers?.([glyphName]) ??
             [];
-        if (!blockers.length) {
-            return false;
-        }
+        if (!blockers.length) return false;
         const now = Date.now();
         if (
             !this._writeClosureHydrations.has(glyphName) &&
@@ -1395,19 +1245,11 @@ export class CloudPlugin extends FilesystemPlugin {
         }
         return true;
     }
-
-    /**
-     * Before a metrics key such as `=Z` is applied in a sparse session, load
-     * every glyph it names. Returns false (and says why) when one stays on
-     * the server, so the key is never stored without its value.
-     */
     async prepareMetricsKeyInput(rawKey: string): Promise<boolean> {
         const bridge = window.patchSyncEngine;
         const missing =
             bridge?.listNonResidentMetricsKeyReferences?.(rawKey) ?? [];
-        if (!missing.length) {
-            return true;
-        }
+        if (!missing.length) return true;
         try {
             await this.ensureSparseHydration({
                 glyphNames: missing,
@@ -1428,7 +1270,6 @@ export class CloudPlugin extends FilesystemPlugin {
         }
         return true;
     }
-
     /**
      * Where an outbox row goes, decided synchronously when the engine
      * hands it over, so rows reach the session's per-document write chain
@@ -1444,15 +1285,11 @@ export class CloudPlugin extends FilesystemPlugin {
         | { kind: 'direct' | 'behind-kept'; session: CloudLiveSession }
         | { kind: 'no-session' } {
         const session = this._liveSession ?? this._attachingSession;
-        if (!session) {
-            return { kind: 'no-session' };
-        }
-        if (keptSessionRowCount(this, this._outboxAssetId()) > 0) {
+        if (!session) return { kind: 'no-session' };
+        if (keptSessionRowCount(this, this._outboxAssetId()) > 0)
             return { kind: 'behind-kept', session };
-        }
         return { kind: 'direct', session };
     }
-
     /**
      * Keep an outbox row behind the rows kept before it. With a session
      * there, the flush writing those rows writes it too, and the result is
@@ -1470,19 +1307,14 @@ export class CloudPlugin extends FilesystemPlugin {
             documentId,
             write
         }) as Promise<T>;
-        if (route.kind === 'no-session') {
+        if (route.kind === 'no-session')
             return Promise.reject(new CloudSessionMissingError(documentId));
-        }
-        if (assetId) {
-            this._writeKeptRows(route.session, assetId);
-        }
+        if (assetId) this._writeKeptRows(route.session, assetId);
         return written;
     }
-
     private _outboxAssetId(): string | null {
         return this._activeAssetId ?? this._lastSessionAssetId ?? null;
     }
-
     /** Write the rows kept while there was no session into `session`. */
     private _writeKeptRows(session: CloudLiveSession, assetId: string): void {
         void writeKeptRowsIntoSession<CloudLiveSession>(
@@ -1507,7 +1339,6 @@ export class CloudPlugin extends FilesystemPlugin {
             }
         );
     }
-
     private _routeOutboxWrite<T>(
         documentId: string,
         write: (session: CloudLiveSession) => Promise<T>
@@ -1517,7 +1348,6 @@ export class CloudPlugin extends FilesystemPlugin {
             ? this._keepOutboxRow(route, documentId, write)
             : write(route.session);
     }
-
     /**
      * Write a cloud packet's device outbox row. The engine calls this only
      * for a cloud-backed font. While a reconnect leaves no session (live or
@@ -1540,7 +1370,6 @@ export class CloudPlugin extends FilesystemPlugin {
             )
         );
     }
-
     /** Keep a held (not yet sent) burst in the device outbox. */
     async stageHeldCloudUpdate(
         update: Uint8Array,
@@ -1557,7 +1386,6 @@ export class CloudPlugin extends FilesystemPlugin {
             )
         );
     }
-
     /** Drop a held burst's outbox row once its merged row is written. */
     async dropStagedCloudUpdate(
         documentId: string,
@@ -1581,29 +1409,24 @@ export class CloudPlugin extends FilesystemPlugin {
                 .dropStagedUpdate(documentId, clientTransactionId)
                 .then(() => true)
         );
-        if (route.kind === 'behind-kept') {
-            await dropped;
-        } else {
+        if (route.kind === 'behind-kept') await dropped;
+        else {
             // Not durable yet is not an error for a drop.
             dropped.catch(() => undefined);
         }
     }
-
     async replayPendingOfflinePublishes(): Promise<void> {
         await this._liveSession?.replayPendingOfflinePublishes();
     }
-
     async waitForCloudGlyphDurability(): Promise<{
         durable: boolean;
         reason?: string;
         pendingCount?: number;
     }> {
-        if (!this._liveSession) {
+        if (!this._liveSession)
             return { durable: false, reason: 'no-live-session' };
-        }
         return this._liveSession.waitForGlyphAndDepsDurability();
     }
-
     getLiveAccessSnapshot(): {
         role: CloudAssetRole | null;
         canMutate: boolean;
@@ -1647,17 +1470,12 @@ export class CloudPlugin extends FilesystemPlugin {
             }))
         };
     }
-
     probeUnauthorizedLiveWrite(): boolean {
         return this._liveSession?.probeUnauthorizedLiveWrite() === true;
     }
-
     hasConnectionProblem(assetId: string): boolean {
         const status = this.getAssetConnectionStatus(assetId);
-        if (status === 'error') {
-            return true;
-        }
-
+        if (status === 'error') return true;
         if (
             status === 'connecting' ||
             status === 'authenticating' ||
@@ -1671,10 +1489,8 @@ export class CloudPlugin extends FilesystemPlugin {
                 this._isCurrentFontOpenForAsset(assetId)
             );
         }
-
         return false;
     }
-
     private _updateConnectionStatus(
         assetId: string,
         status: CloudConnectionStatus,
@@ -1682,23 +1498,16 @@ export class CloudPlugin extends FilesystemPlugin {
     ): void {
         const record = this._getOrCreateAssetConnectionRecord(assetId);
         record.status = status;
-        if (detail) {
-            record.detail = detail;
-        } else {
-            delete record.detail;
-        }
+        if (detail) record.detail = detail;
+        else delete record.detail;
         record.trace.push({
             timestamp: Date.now(),
             status,
             ...(detail ? { detail } : {})
         });
-        if (record.trace.length > 50) {
+        if (record.trace.length > 50)
             record.trace.splice(0, record.trace.length - 50);
-        }
-
-        if (status === 'connected') {
-            record.everConnected = true;
-        }
+        if (status === 'connected') record.everConnected = true;
         if (
             assetId === this._activeAssetId &&
             this._liveSession &&
@@ -1707,20 +1516,15 @@ export class CloudPlugin extends FilesystemPlugin {
                 (status === 'connected' &&
                     (!this._liveSession.coreAdapter ||
                         this._liveSession.coreAdapter.status === 'connected')))
-        ) {
+        )
             this._offlineEditLimit.noteStatus(status);
-        }
-        if (status !== 'error') {
-            delete record.lastAlertedError;
-        } else if (detail === CLOUD_ASSET_DELETED_MESSAGE) {
+        if (status !== 'error') delete record.lastAlertedError;
+        else if (detail === CLOUD_ASSET_DELETED_MESSAGE)
             this.handleDeletedAsset(assetId, detail);
-        }
-
         this._emitConnectionStatus(assetId, {
             notifyBootstrapReady: status === 'connected'
         });
     }
-
     private _updatePendingSyncCount(assetId: string, count: number): void {
         const normalized = Math.max(0, count);
         const walHealth = this.getAssetWalHealth(assetId);
@@ -1729,15 +1533,13 @@ export class CloudPlugin extends FilesystemPlugin {
             existing &&
             existing.pendingSyncCount === normalized &&
             existing.walHealth === walHealth
-        ) {
+        )
             return;
-        }
         const record = this._getOrCreateAssetConnectionRecord(assetId);
         record.pendingSyncCount = normalized;
         record.walHealth = walHealth;
         this._emitConnectionStatus(assetId);
     }
-
     private _emitConnectionStatus(
         assetId: string,
         options?: { notifyBootstrapReady?: boolean }
@@ -1747,16 +1549,13 @@ export class CloudPlugin extends FilesystemPlugin {
         const pendingSyncCount = this.getAssetPendingSyncCount(assetId);
         const transferActivity = this.getAssetTransferActivity(assetId);
         const walHealth = this.getAssetWalHealth(assetId);
-
         if (window.windowRole?.isMainWindow()) {
             window.windowSync?.broadcastCloudConnectionStatus?.(
                 this._buildRelayConnectionState(assetId)
             );
-            if (options?.notifyBootstrapReady) {
+            if (options?.notifyBootstrapReady)
                 window.windowSync?.notifyCloudBootstrapReady?.();
-            }
         }
-
         window.dispatchEvent(
             new CustomEvent('cloudConnectionStatusChanged', {
                 detail: {
@@ -1770,20 +1569,16 @@ export class CloudPlugin extends FilesystemPlugin {
             })
         );
     }
-
     private _updateTransferActivity(
         assetId: string,
         activity: CloudTransferActivity
     ): void {
         const existing = this._assetConnectionState.get(assetId);
-        if (existing && existing.transferActivity === activity) {
-            return;
-        }
+        if (existing && existing.transferActivity === activity) return;
         this._getOrCreateAssetConnectionRecord(assetId).transferActivity =
             activity;
         this._emitConnectionStatus(assetId);
     }
-
     private _getCloudAssetSizePolicy(): CloudAssetSizePolicy | null {
         const maxCloudAssetBytes = Number(
             this._eligibility?.maxCloudAssetBytes ?? 0
@@ -1796,9 +1591,8 @@ export class CloudPlugin extends FilesystemPlugin {
             maxCloudAssetBytes <= 0 ||
             !Number.isFinite(warningCloudAssetBytes) ||
             warningCloudAssetBytes <= 0
-        ) {
+        )
             return null;
-        }
         return {
             maxCloudAssetBytes,
             warningCloudAssetBytes: Math.min(
@@ -1807,19 +1601,13 @@ export class CloudPlugin extends FilesystemPlugin {
             )
         };
     }
-
     private _setAssetEstimatedBytes(assetId: string, byteLength: number): void {
-        if (!Number.isFinite(byteLength) || byteLength <= 0) {
+        if (!Number.isFinite(byteLength) || byteLength <= 0)
             this._assetEstimatedBytesByAssetId.delete(assetId);
-        } else {
-            this._assetEstimatedBytesByAssetId.set(assetId, byteLength);
-        }
-
-        if (this._activeAssetId === assetId) {
+        else this._assetEstimatedBytesByAssetId.set(assetId, byteLength);
+        if (this._activeAssetId === assetId)
             void window.fontManager?.updateFontDisplay?.();
-        }
     }
-
     private _stopTrackingActiveAssetSize(): void {
         if (this._activeAssetSizeRecomputeTimer !== null) {
             window.clearTimeout(this._activeAssetSizeRecomputeTimer);
@@ -1827,9 +1615,7 @@ export class CloudPlugin extends FilesystemPlugin {
         }
         const previousBridge = this._activeAssetSizeBridge;
         const disposers = this._activeAssetDisposers.splice(0);
-        for (const dispose of disposers) {
-            dispose();
-        }
+        for (const dispose of disposers) dispose();
         this._seenGlyphRevisions.clear();
         this._glyphRevisionSnapshotReady = false;
         this._activeAssetSizeBridge = null;
@@ -1846,13 +1632,9 @@ export class CloudPlugin extends FilesystemPlugin {
         }
         this._catalogProjection = { kind: 'idle' };
     }
-
     private _recomputeActiveAssetSize(): void {
         this._activeAssetSizeRecomputeTimer = null;
-        if (!this._activeAssetId || !this._activeAssetSizeBridge) {
-            return;
-        }
-
+        if (!this._activeAssetId || !this._activeAssetSizeBridge) return;
         const bridge = this._activeAssetSizeBridge as PatchSyncEngine & {
             encodeBridgeState?: () => Uint8Array;
             getEstimatedLiveEncodedBytes?: () => number;
@@ -1875,29 +1657,21 @@ export class CloudPlugin extends FilesystemPlugin {
                 return;
             }
         }
-        if (estimated > 0) {
+        if (estimated > 0)
             this._setAssetEstimatedBytes(this._activeAssetId, estimated);
-        }
     }
-
     private _scheduleActiveAssetSizeRecompute(): void {
-        if (this._activeAssetSizeRecomputeTimer !== null) {
-            return;
-        }
-
+        if (this._activeAssetSizeRecomputeTimer !== null) return;
         this._activeAssetSizeRecomputeTimer = window.setTimeout(() => {
             this._recomputeActiveAssetSize();
         }, 100);
     }
-
     private _startTrackingActiveAssetSize(
         assetId: string,
         bridge: PatchSyncEngine
     ): void {
         this._stopTrackingActiveAssetSize();
-        if (this._activeAssetId !== assetId) {
-            this._offlineEditLimit.reset();
-        }
+        if (this._activeAssetId !== assetId) this._offlineEditLimit.reset();
         this._activeAssetId = assetId;
         this._activeAssetSizeBridge = bridge;
         const committedBridge = bridge as PatchSyncEngine & {
@@ -1930,14 +1704,12 @@ export class CloudPlugin extends FilesystemPlugin {
                     entries,
                     context.documentId
                 )
-            ) {
+            )
                 this._scheduleResidentClosureHydration(0);
-            }
         });
         const onCoreHydrated = (): void => {
-            if (!bridge.hasSparseWorkingSet?.()) {
+            if (!bridge.hasSparseWorkingSet?.())
                 this._catchUpFromCoreRevisionMap();
-            }
         };
         bridge.onCoreHydrated?.(onCoreHydrated);
         this._activeAssetDisposers.push(() => {
@@ -1972,9 +1744,7 @@ export class CloudPlugin extends FilesystemPlugin {
                     const changed: string[] = [];
                     const seenChanged = new Set<string>();
                     for (const glyphId of glyphIds) {
-                        if (!glyphId || seenChanged.has(glyphId)) {
-                            continue;
-                        }
+                        if (!glyphId || seenChanged.has(glyphId)) continue;
                         const revision = lookupRevision(glyphId);
                         if (revision) {
                             tokenMap.set(glyphId, revision);
@@ -2012,9 +1782,8 @@ export class CloudPlugin extends FilesystemPlugin {
                 this._catchUpFromCoreRevisionMap();
             }
         );
-        if (unsubRevisionFeed) {
+        if (unsubRevisionFeed)
             this._activeAssetDisposers.push(unsubRevisionFeed);
-        }
         onWindow('cloud-catalog-resident-closure', () => {
             this._scheduleResidentClosureHydration(0);
         });
@@ -2024,14 +1793,10 @@ export class CloudPlugin extends FilesystemPlugin {
         this._recomputeActiveAssetSize();
         this._catchUpMissingCatalogGlyphs();
     }
-
     private async _ensureCloudSizePolicy(): Promise<CloudAssetSizePolicy | null> {
-        if (!this._getCloudAssetSizePolicy()) {
-            await this.checkEligibility();
-        }
+        if (!this._getCloudAssetSizePolicy()) await this.checkEligibility();
         return this._getCloudAssetSizePolicy();
     }
-
     private _warnBeforeNearLimitCloudSave(seed: {
         byteLength: number;
         shards?: EncodedShard[];
@@ -2062,23 +1827,15 @@ export class CloudPlugin extends FilesystemPlugin {
             }
             return;
         }
-
         const policy = this._getCloudAssetSizePolicy();
-        if (!policy || seed.byteLength < policy.warningCloudAssetBytes) {
-            return;
-        }
-        if (seed.byteLength > policy.maxCloudAssetBytes) {
-            return;
-        }
-
+        if (!policy || seed.byteLength < policy.warningCloudAssetBytes) return;
+        if (seed.byteLength > policy.maxCloudAssetBytes) return;
         const proceed = window.confirm(
             `This font is near the current cloud size limit (${formatCloudByteCount(seed.byteLength)} of ${formatCloudByteCount(policy.maxCloudAssetBytes)}). Cloud editing may stop working if it grows further. Continue saving to cloud?`
         );
-        if (!proceed) {
+        if (!proceed)
             throw new Error('Cloud save cancelled near the current size limit');
-        }
     }
-
     private _buildRelayConnectionState(
         assetId: string | null
     ): CloudRelayConnectionState {
@@ -2117,25 +1874,19 @@ export class CloudPlugin extends FilesystemPlugin {
             ...(detail ? { detail } : {})
         };
     }
-
     getRelayConnectionState(): CloudRelayConnectionState {
         return this._buildRelayConnectionState(this._activeAssetId);
     }
-
     applyRelayedConnectionState(
         state: Omit<CloudRelayConnectionState, 'status'> & { status: string }
     ): void {
-        if (window.windowRole?.isMainWindow()) {
-            return;
-        }
+        if (window.windowRole?.isMainWindow()) return;
         // Main decides whether this user may write; this window's engine
         // refuses local edits exactly while main's does. A message without
         // the field carries no verdict (a status for another font).
-        if (!state.assetId) {
-            window.patchSyncEngine?.setReadOnly?.(null);
-        } else if (state.readOnlyReason !== undefined) {
+        if (!state.assetId) window.patchSyncEngine?.setReadOnly?.(null);
+        else if (state.readOnlyReason !== undefined)
             window.patchSyncEngine?.setReadOnly?.(state.readOnlyReason);
-        }
         const prev = this._relayedState;
         const prevOfflineLevel: OfflineLevel =
             prev.kind === 'active' ? prev.offlineLevel : 'none';
@@ -2168,10 +1919,8 @@ export class CloudPlugin extends FilesystemPlugin {
               : sameAsset
                 ? prev.walHealth
                 : null;
-
-        if (!state.assetId) {
-            this._relayedState = { kind: 'none' };
-        } else {
+        if (!state.assetId) this._relayedState = { kind: 'none' };
+        else {
             this.setAssetNotice(state.assetId, state.notice ?? null);
             this._relayedState = {
                 kind: 'active',
@@ -2191,24 +1940,17 @@ export class CloudPlugin extends FilesystemPlugin {
                 state.assetId
             );
             record.status = nextStatus;
-            if (state.detail) {
-                record.detail = state.detail;
-            } else {
-                delete record.detail;
-            }
+            if (state.detail) record.detail = state.detail;
+            else delete record.detail;
             record.pendingSyncCount = nextPendingSyncCount;
             record.transferActivity = nextTransferActivity;
-            if (state.walHealth !== undefined) {
-                record.walHealth = nextWalHealth;
-            }
+            if (state.walHealth !== undefined) record.walHealth = nextWalHealth;
             if (
                 nextStatus === 'error' &&
                 state.detail === CLOUD_ASSET_DELETED_MESSAGE
-            ) {
+            )
                 this.handleDeletedAsset(state.assetId, state.detail);
-            }
         }
-
         if (nextOfflineLevel !== prevOfflineLevel) {
             window.dispatchEvent(
                 new CustomEvent(OFFLINE_LEVEL_EVENT, {
@@ -2219,7 +1961,6 @@ export class CloudPlugin extends FilesystemPlugin {
                 })
             );
         }
-
         window.dispatchEvent(
             new CustomEvent('cloudConnectionStatusChanged', {
                 detail: {
@@ -2232,7 +1973,6 @@ export class CloudPlugin extends FilesystemPlugin {
             })
         );
     }
-
     /**
      * Relay a linked window's edit to the room from main. Its queue place
      * is taken now; its outbox row is written in its document's write
@@ -2254,9 +1994,7 @@ export class CloudPlugin extends FilesystemPlugin {
         documentId?: string,
         dependsOn?: string[]
     ): Promise<boolean> {
-        if (!window.windowRole?.isMainWindow()) {
-            return Promise.resolve(false);
-        }
+        if (!window.windowRole?.isMainWindow()) return Promise.resolve(false);
         const resolvedDocumentId = documentId || FONT_CORE_DOCUMENT_ID;
         const report = (error: Error, refused: boolean) => {
             console.error(
@@ -2321,9 +2059,7 @@ export class CloudPlugin extends FilesystemPlugin {
             if (session) {
                 // The connection is back: it waits only behind the rows
                 // kept before it, written by the same flush. Not a failure.
-                if (assetId) {
-                    this._writeKeptRows(session, assetId);
-                }
+                if (assetId) this._writeKeptRows(session, assetId);
                 return written;
             }
             report(
@@ -2367,31 +2103,24 @@ export class CloudPlugin extends FilesystemPlugin {
                 }
             );
     }
-
     getId(): string {
         return 'cloud';
     }
-
     getName(): string {
         return 'Cloud';
     }
-
     getIcon(): string {
         return '<span class="material-symbols-outlined">cloud</span>';
     }
-
     isVisibleInUI(): boolean {
         return CLOUD_PLUGIN_UI_ENABLED;
     }
-
     canSave(): boolean {
         return true;
     }
-
     async prepareToSave(): Promise<void> {
         await this._refreshOwnedCatalogAndSizes();
     }
-
     /**
      * What stops the current font from being saved to the cloud as a new
      * font, known before any upload starts. Save As shows it on the Cloud
@@ -2434,23 +2163,17 @@ export class CloudPlugin extends FilesystemPlugin {
         }
         return null;
     }
-
     private _consumePreparedSeed(): CloudPreparedSeedShards | null {
         const prepared = this._lastPreparedSeed;
         this._lastPreparedSeed = null;
         return prepared;
     }
-
     private _applyDeferredSeedNormalizationAfterDisconnect(
         seed: CloudSaveSeedCapture
     ): void {
-        if (!seed.deferredNormalization) {
-            return;
-        }
+        if (!seed.deferredNormalization) return;
         const liveBridge = window.patchSyncEngine ?? seed.bridge;
-        if (typeof liveBridge?.adoptPreparedSeedShards !== 'function') {
-            return;
-        }
+        if (typeof liveBridge?.adoptPreparedSeedShards !== 'function') return;
         const fontJson = this._currentFontJson() ?? seed.fontJson;
         const owned = applyCloudOwnedData(fontJson);
         liveBridge.adoptPreparedSeedShards({
@@ -2459,18 +2182,13 @@ export class CloudPlugin extends FilesystemPlugin {
             fontJson
         });
     }
-
     async prepareToSeed(): Promise<void> {
         this._lastPreparedSeed = null;
         await flushPendingCloudSaveMutations();
         const rawFontJson = this._currentFontJson();
-        if (!rawFontJson) {
-            return;
-        }
+        if (!rawFontJson) return;
         const blocker = await this.getSaveAsBlocker();
-        if (blocker) {
-            throw new Error(blocker.title);
-        }
+        if (blocker) throw new Error(blocker.title);
         const hasLiveCloudSession = Boolean(
             this._liveSession || this._attachingSession
         );
@@ -2481,13 +2199,10 @@ export class CloudPlugin extends FilesystemPlugin {
               >)
             : rawFontJson;
         const owned = applyCloudOwnedData(fontJson);
-        if (!hasLiveCloudSession) {
+        if (!hasLiveCloudSession)
             window.patchSyncEngine?.syncCloudOwnedProjection?.(owned);
-        }
         const incomplete = incompleteCloudSeedReason(fontJson);
-        if (incomplete) {
-            throw new Error(incomplete);
-        }
+        if (incomplete) throw new Error(incomplete);
         if (!hasLiveCloudSession) {
             const wroteDeps =
                 window.patchSyncEngine?.syncCompleteFontDepsFromLoadedGlyphs?.(
@@ -2542,9 +2257,7 @@ export class CloudPlugin extends FilesystemPlugin {
             glyphName: (documentId) =>
                 glyphNameForCloudDocument(fontJson, documentId)
         });
-        if (problems.length) {
-            throw new Error(roomFitRefusalMessage(problems));
-        }
+        if (problems.length) throw new Error(roomFitRefusalMessage(problems));
         if (bridge && shards.length) {
             this._lastPreparedSeed = {
                 bridge,
@@ -2554,7 +2267,6 @@ export class CloudPlugin extends FilesystemPlugin {
             };
         }
     }
-
     async canAddGlyphs(
         additionalGlyphCount: number
     ): Promise<CanAddGlyphsResult> {
@@ -2562,22 +2274,19 @@ export class CloudPlugin extends FilesystemPlugin {
         const assetId = this.getCurrentAssetIdForSharing();
         if (assetId) {
             const limits = await this._fetchAssetLimits(assetId);
-            if (!limits) {
+            if (!limits)
                 return { allowed: false, reason: 'Cloud limits unavailable' };
-            }
             return this._glyphAddGate(additional, limits);
         }
         await this.checkEligibility();
         return this._glyphAddGate(additional, this._assetLimits);
     }
-
     getCachedCanAddGlyphs(additionalGlyphCount: number): CanAddGlyphsResult {
         return this._glyphAddGate(
             Math.max(0, Math.floor(additionalGlyphCount) || 0),
             this._assetLimits
         );
     }
-
     canSubmitCollabUpdate(
         requests: CollabSubmitRequest[]
     ): CollabSubmitDecision {
@@ -2594,79 +2303,63 @@ export class CloudPlugin extends FilesystemPlugin {
             maxPacketBytes: maxPacket
         });
     }
-
     notifyCollabSubmitRejected(decision: CollabSubmitDecision): void {
         const message = formatCollabSubmitRejection(decision);
-        if (!message) {
-            return;
-        }
+        if (!message) return;
         window.dispatchEvent(
             new CustomEvent('collab-capacity-rejected', { detail: decision })
         );
         alert(message);
     }
-
     private _liveGlyphCount(): number {
         const bridge = window.patchSyncEngine;
         if (bridge?.hasSparseWorkingSet?.()) {
             bridge.refreshOwnedCatalogFromYDoc?.();
-            if (typeof bridge.listLiveCatalogGlyphIds === 'function') {
+            if (typeof bridge.listLiveCatalogGlyphIds === 'function')
                 return bridge.listLiveCatalogGlyphIds().length;
-            }
             const owned = catalogFromCoreJson(
                 this._currentFontJson() ||
                     getCloudFontJsonFromBridge(bridge) ||
                     {}
             );
-            if (owned) {
-                return liveCatalogGlyphIds(owned.glyphCatalog).length;
-            }
+            if (owned) return liveCatalogGlyphIds(owned.glyphCatalog).length;
         }
         const model = window.currentFontModel;
-        if (model && Array.isArray(model.glyphs)) {
-            return model.glyphs.length;
-        }
+        if (model && Array.isArray(model.glyphs)) return model.glyphs.length;
         return listGlyphRecords(this._currentFontJson() || {}).length;
     }
-
     private _resolveMaxGlyphsPerFont(
         limits?: CloudAssetLimits | null
     ): number | null {
         if (
             limits &&
             Object.prototype.hasOwnProperty.call(limits, 'maxGlyphsPerFont')
-        ) {
+        )
             return limits.maxGlyphsPerFont;
-        }
         if (
             this._assetLimits &&
             Object.prototype.hasOwnProperty.call(
                 this._assetLimits,
                 'maxGlyphsPerFont'
             )
-        ) {
+        )
             return this._assetLimits.maxGlyphsPerFont;
-        }
         if (
             this._eligibility &&
             Object.prototype.hasOwnProperty.call(
                 this._eligibility,
                 'maxGlyphsPerFont'
             )
-        ) {
+        )
             return this._eligibility.maxGlyphsPerFont ?? null;
-        }
         return null;
     }
-
     private _glyphAddGate(
         additionalGlyphCount: number,
         limits?: CloudAssetLimits | null
     ): CanAddGlyphsResult {
         const max = this._resolveMaxGlyphsPerFont(limits);
-        if (max === null) {
-            return { allowed: true, remaining: null };
-        }
+        if (max === null) return { allowed: true, remaining: null };
         const liveCount = this._liveGlyphCount();
         const liveRemaining = Math.max(0, max - liveCount);
         const serverRemaining = limits?.remainingGlyphs;
@@ -2683,11 +2376,9 @@ export class CloudPlugin extends FilesystemPlugin {
                 : `Glyph limit reached (${liveCount}/${max})`
         };
     }
-
     stripOwnedFontData<T>(fontJson: T): T {
         return stripOwnedFontData(fontJson);
     }
-
     private async _runCancellableCloudIo(
         op: 'save' | 'open',
         work: () => Promise<unknown>
@@ -2696,36 +2387,24 @@ export class CloudPlugin extends FilesystemPlugin {
             await this._runExclusiveCloudIo(op, work);
             return true;
         } catch (error) {
-            if (isTransferCancelled(error)) {
-                return false;
-            }
+            if (isTransferCancelled(error)) return false;
             throw error;
         }
     }
-
     async handleSaveAs(name: string): Promise<boolean> {
         return this._runCancellableCloudIo('save', () => this.saveAs(name));
     }
-
     async handleOpenPath(path: string): Promise<boolean> {
-        if (!path.startsWith('cloud://')) {
-            return false;
-        }
-
+        if (!path.startsWith('cloud://')) return false;
         const assetId = path.slice('cloud://'.length).replace(/^\/+/, '');
-        if (!assetId) {
-            throw new Error('Missing cloud asset id');
-        }
-
+        if (!assetId) throw new Error('Missing cloud asset id');
         return this._runCancellableCloudIo('open', () =>
             this.openAsset(assetId)
         );
     }
-
     setPendingSparseHydration(sparse: boolean): void {
         this._pendingSparseHydration = sparse;
     }
-
     getStationTopologyGate(): StationTopologyGate {
         const bridge = window.patchSyncEngine;
         if (!bridge?.hasSparseWorkingSet?.()) {
@@ -2748,9 +2427,7 @@ export class CloudPlugin extends FilesystemPlugin {
         let catalogIds: string[] | null = null;
         if (typeof bridge.listLiveCatalogGlyphIds === 'function') {
             const liveIds = bridge.listLiveCatalogGlyphIds();
-            if (liveIds.length > 0) {
-                catalogIds = liveIds;
-            }
+            if (liveIds.length > 0) catalogIds = liveIds;
         }
         if (catalogIds === null) {
             const owned = catalogFromCoreJson(
@@ -2771,9 +2448,7 @@ export class CloudPlugin extends FilesystemPlugin {
                 : 'This font is only partly downloaded. Stations cannot be added, removed, or reinterpolated while some glyphs stay on the server.',
             canReopenWithAllGlyphs
         };
-        if (!catalogIds || this.isHydratingOverviewGlyphs()) {
-            return blocked;
-        }
+        if (!catalogIds || this.isHydratingOverviewGlyphs()) return blocked;
         const resident = new Set(
             (bridge.listLiveGlyphDocumentIds?.() ?? []).map((documentId) =>
                 documentId.startsWith('glyph:')
@@ -2785,13 +2460,10 @@ export class CloudPlugin extends FilesystemPlugin {
             ? { allowed: true }
             : blocked;
     }
-
     /** Reopen the current asset with every glyph resident (sparse off). */
     async reopenWithAllGlyphs(): Promise<boolean> {
         const assetId = this.getCurrentAssetIdForSharing();
-        if (!assetId || window.windowRole?.isLinkedWindow?.()) {
-            return false;
-        }
+        if (!assetId || window.windowRole?.isLinkedWindow?.()) return false;
         const durability = await this.waitForCloudGlyphDurability();
         if (!durability.durable) {
             throw new Error(
@@ -2802,21 +2474,10 @@ export class CloudPlugin extends FilesystemPlugin {
         updateUrlState({ sparse: false });
         return this.handleOpenPath(`cloud://${assetId}`);
     }
-
-    /**
-     * After a remote edge, feature, or catalog change, close the glyphs this
-     * window already has. Seeds are the resident working set, so a new
-     * composite, a new base, or a new GSUB alternate of those seeds is fetched.
-     * Linked windows leave fetching to the main window.
-     */
     private _scheduleResidentClosureHydration(attemptOverride?: number): void {
-        if (window.windowRole?.isLinkedWindow?.()) {
-            return;
-        }
+        if (window.windowRole?.isLinkedWindow?.()) return;
         const bridge = window.patchSyncEngine;
-        if (!bridge?.hasSparseWorkingSet?.()) {
-            return;
-        }
+        if (!bridge?.hasSparseWorkingSet?.()) return;
         const attempt =
             attemptOverride ??
             (this._residentClosureState.kind === 'scheduled' ||
@@ -2828,9 +2489,7 @@ export class CloudPlugin extends FilesystemPlugin {
         const delay = Math.min(2000, 250 * 2 ** attempt);
         let scheduled: Extract<ResidentClosureState, { kind: 'scheduled' }>;
         const timer = window.setTimeout(() => {
-            if (this._residentClosureState !== scheduled) {
-                return;
-            }
+            if (this._residentClosureState !== scheduled) return;
             void this._hydrateResidentClosure(attempt);
         }, delay);
         scheduled = {
@@ -2840,7 +2499,6 @@ export class CloudPlugin extends FilesystemPlugin {
         };
         this._transitionResidentClosure(scheduled);
     }
-
     private _resumeResidentClosureIfRecoverable(): void {
         const state = this._residentClosureState;
         if (
@@ -2851,7 +2509,6 @@ export class CloudPlugin extends FilesystemPlugin {
             this._scheduleResidentClosureHydration(0);
         }
     }
-
     private _residentWorkingGlyphNames(bridge: PatchSyncEngine): string[] {
         bridge.refreshOwnedCatalogFromYDoc?.();
         const workingIds = bridge.listSparseWorkingGlyphIds?.() ?? [];
@@ -2860,15 +2517,10 @@ export class CloudPlugin extends FilesystemPlugin {
         if (typeof bridge.glyphNameForId === 'function') {
             for (const glyphId of workingIds) {
                 const name = bridge.glyphNameForId(glyphId);
-                if (name) {
-                    names.add(name);
-                } else {
-                    unresolvedIds.push(glyphId);
-                }
+                if (name) names.add(name);
+                else unresolvedIds.push(glyphId);
             }
-        } else {
-            unresolvedIds.push(...workingIds);
-        }
+        } else unresolvedIds.push(...workingIds);
         if (unresolvedIds.length) {
             const fontJson = this._currentFontJson() || {};
             const catalog = Object.values(
@@ -2879,19 +2531,14 @@ export class CloudPlugin extends FilesystemPlugin {
             );
             for (const glyphId of unresolvedIds) {
                 const name = nameById.get(glyphId);
-                if (name) {
-                    names.add(name);
-                }
+                if (name) names.add(name);
             }
         }
         for (const name of activeEditorGlyphNames()) {
-            if (name) {
-                names.add(name);
-            }
+            if (name) names.add(name);
         }
         return [...names];
     }
-
     private async _hydrateResidentClosure(attempt = 0): Promise<void> {
         if (window.windowRole?.isLinkedWindow?.()) {
             this._transitionResidentClosure({ kind: 'idle' });
@@ -2921,17 +2568,15 @@ export class CloudPlugin extends FilesystemPlugin {
                 this._activeAssetId &&
                 window.patchSyncEngine === bridge &&
                 this._residentClosureState === running
-            ) {
+            )
                 this._transitionResidentClosure({ kind: 'idle' });
-            }
         } catch (error) {
             if (
                 !this._activeAssetId ||
                 window.patchSyncEngine !== bridge ||
                 this._residentClosureState !== running
-            ) {
+            )
                 return;
-            }
             console.warn(
                 'CloudPlugin: resident closure hydration failed',
                 error
@@ -2946,20 +2591,13 @@ export class CloudPlugin extends FilesystemPlugin {
             this._scheduleResidentClosureHydration(attempt + 1);
         }
     }
-
-    /**
-     * Hydrate selected catalog glyphs plus their layout/graph closure.
-     * Linked windows receive the shard bytes over WindowSync.
-     */
     isHydratingOverviewGlyphs(): boolean {
         return this._overviewHydrationState.kind === 'hydrating';
     }
-
     /** True when sparse closure exceeded the residency budget and remaining glyphs stay on the server. */
     isSparsePreviewOnly(): boolean {
         return this._sparsePreviewOnly;
     }
-
     /** Linked windows mirror the main window's preview-only flag. */
     applyRelayedSparseResidency(residency: { previewOnly: boolean }): void {
         this._sparsePreviewOnly = residency.previewOnly === true;
@@ -2967,11 +2605,9 @@ export class CloudPlugin extends FilesystemPlugin {
             new CustomEvent(CLOUD_SPARSE_RESIDENCY_CHANGED_EVENT)
         );
     }
-
     async hydrateOverviewGlyphs(seedNames: string[]): Promise<string[]> {
         return this.ensureSparseHydration({ glyphNames: seedNames });
     }
-
     async ensureSparseHydration(input: {
         text?: string;
         glyphNames?: string[];
@@ -3024,9 +2660,8 @@ export class CloudPlugin extends FilesystemPlugin {
                     while (
                         queued.length &&
                         (queued[0].purpose || 'ui') === purpose
-                    ) {
+                    )
                         batch.push(queued.shift()!);
-                    }
                     const glyphNames = [
                         ...new Set(
                             batch.flatMap((entry) => entry.glyphNames || [])
@@ -3062,15 +2697,13 @@ export class CloudPlugin extends FilesystemPlugin {
         try {
             return await hydrate;
         } finally {
-            if (generation === this._hydrationGeneration) {
+            if (generation === this._hydrationGeneration)
                 window.dispatchEvent(new CustomEvent('fontModelSync'));
-            }
             window.dispatchEvent(
                 new CustomEvent(CLOUD_SPARSE_RESIDENCY_CHANGED_EVENT)
             );
         }
     }
-
     private async _hydrateOverviewGlyphs(input: {
         text?: string;
         glyphNames?: string[];
@@ -3079,9 +2712,7 @@ export class CloudPlugin extends FilesystemPlugin {
         const assetId = this.activeAssetId;
         const bridge = window.patchSyncEngine;
         const hydrationGeneration = this._hydrationGeneration;
-        if (!assetId || !bridge) {
-            return [];
-        }
+        if (!assetId || !bridge) return [];
         const isCurrent = () =>
             hydrationGeneration === this._hydrationGeneration &&
             this.activeAssetId === assetId &&
@@ -3099,9 +2730,7 @@ export class CloudPlugin extends FilesystemPlugin {
             getCloudFontJsonFromBridge(bridge) ||
             {};
         const owned = catalogFromCoreJson(fontJson);
-        if (!owned) {
-            return [];
-        }
+        if (!owned) return [];
         // The glyph open in the outline editor stays a seed, so a new
         // working family that keys its sidebearings to it cannot demote it
         // to hidden (read-only) mid-edit.
@@ -3129,9 +2758,7 @@ export class CloudPlugin extends FilesystemPlugin {
         const layoutIds = rawLayoutIds.filter(
             (glyphId) => !isDeletedOrEmptied(glyphDocumentId(glyphId))
         );
-        if (!seedIds.length) {
-            return [];
-        }
+        if (!seedIds.length) return [];
         const catalogEntries: Array<{
             glyphId: string;
             name: string;
@@ -3141,16 +2768,10 @@ export class CloudPlugin extends FilesystemPlugin {
         const idToName = new Map<string, string>();
         const nameToId = new Map<string, string>();
         for (const entry of Object.values(owned.glyphCatalog)) {
-            if (!entry.glyphId || entry.deleted === true) {
-                continue;
-            }
-            if (isDeletedOrEmptied(glyphDocumentId(entry.glyphId))) {
-                continue;
-            }
+            if (!entry.glyphId || entry.deleted === true) continue;
+            if (isDeletedOrEmptied(glyphDocumentId(entry.glyphId))) continue;
             catalogIds.push(entry.glyphId);
-            if (!entry.name) {
-                continue;
-            }
+            if (!entry.name) continue;
             catalogEntries.push({
                 glyphId: entry.glyphId,
                 name: entry.name,
@@ -3180,9 +2801,8 @@ export class CloudPlugin extends FilesystemPlugin {
             if (
                 input.purpose !== 'compile' ||
                 !window.glyphCanvas?.outlineEditor?.active
-            ) {
+            )
                 return [];
-            }
             const candidates = [
                 (
                     window.glyphCanvas.outlineEditor as {
@@ -3193,25 +2813,21 @@ export class CloudPlugin extends FilesystemPlugin {
             ];
             const preserved: string[] = [];
             for (const name of candidates) {
-                if (typeof name !== 'string' || !name || name === 'undefined') {
+                if (typeof name !== 'string' || !name || name === 'undefined')
                     continue;
-                }
                 const id = nameToId.get(name);
                 if (
                     id &&
                     workingSource.includes(id) &&
                     !isDeletedOrEmptied(glyphDocumentId(id)) &&
                     !preserved.includes(id)
-                ) {
+                )
                     preserved.push(id);
-                }
             }
             return preserved;
         };
         const rememberWorkingIds = (workingIds: string[]): boolean => {
-            if (!isCurrent() || !isSparseSession) {
-                return false;
-            }
+            if (!isCurrent() || !isSparseSession) return false;
             const previousList = bridge.listSparseWorkingGlyphIds?.() ?? [];
             // The plan only decided about glyphs in `plannedIds`. Keep any
             // working glyph outside `plannedIds` (such as a newly added
@@ -3234,9 +2850,8 @@ export class CloudPlugin extends FilesystemPlugin {
             if (
                 mergedWorkingIds.length === previous.size &&
                 mergedWorkingIds.every((id) => previous.has(id))
-            ) {
+            )
                 return false;
-            }
             bridge.replaceSparseWorkingGlyphIds?.(mergedWorkingIds);
             window.dispatchEvent(new CustomEvent('fontModelSync'));
             return true;
@@ -3283,9 +2898,8 @@ export class CloudPlugin extends FilesystemPlugin {
                                   const glyphJson = fromYType(
                                       glyphDoc.getMap('glyph')
                                   ) as Record<string, unknown>;
-                                  if (typeof glyphJson.id !== 'string') {
+                                  if (typeof glyphJson.id !== 'string')
                                       glyphJson.id = glyphId;
-                                  }
                                   glyphRecordCache.set(glyphId, glyphJson);
                                   return glyphJson;
                               }
@@ -3327,9 +2941,8 @@ export class CloudPlugin extends FilesystemPlugin {
                         // log id its hydrate named; its next catch-up asks
                         // only for rows after it.
                         const logId = hydrator.hydratedLogId(documentId);
-                        if (logId === null) {
-                            loadedWithoutLogId.push(documentId);
-                        } else {
+                        if (logId === null) loadedWithoutLogId.push(documentId);
+                        else {
                             rememberLoadedDocumentLogCursor(
                                 bridge,
                                 documentId,
@@ -3347,9 +2960,7 @@ export class CloudPlugin extends FilesystemPlugin {
                         resolveHydrateGlyphRevision(glyphId),
                     persistWorkingIds: rememberWorkingIds,
                     afterFetchedGlyphs: (glyphIds) => {
-                        if (!isCurrent()) {
-                            return;
-                        }
+                        if (!isCurrent()) return;
                         const skipLinkedRelay =
                             typeof window.windowSync?.hasLinkedPeers ===
                                 'function' &&
@@ -3367,9 +2978,8 @@ export class CloudPlugin extends FilesystemPlugin {
                                 bridge.isDeletedEmptyGlyphShard?.(
                                     documentId
                                 ) === true
-                            ) {
+                            )
                                 return true;
-                            }
                             if (!refreshedCatalog) {
                                 refreshedCatalog = true;
                                 bridge.refreshOwnedCatalogFromYDoc?.();
@@ -3422,22 +3032,19 @@ export class CloudPlugin extends FilesystemPlugin {
                                     `Hydrated shard is empty: ${documentId}`
                                 );
                             }
-                            if (bytes) {
+                            if (bytes)
                                 relayBatch.push({ documentId, update: bytes });
-                            }
                             const name = idToName.get(glyphId);
-                            if (name) {
-                                loadedNames.push(name);
-                            }
+                            if (name) loadedNames.push(name);
                         }
                         if (relayBatch.length) {
                             const sync = window.windowSync;
                             if (
                                 typeof sync?.broadcastDocumentCatchUpBatch ===
                                 'function'
-                            ) {
+                            )
                                 sync.broadcastDocumentCatchUpBatch(relayBatch);
-                            } else {
+                            else {
                                 for (const {
                                     documentId,
                                     update
@@ -3481,9 +3088,8 @@ export class CloudPlugin extends FilesystemPlugin {
                         }
                     }
                     const { token, roomUrl } = await credentials;
-                    if (!isCurrent()) {
+                    if (!isCurrent())
                         throw new Error('Sparse hydration session changed');
-                    }
                     try {
                         return await hydrator.hydrateDocumentSet(
                             token,
@@ -3492,9 +3098,7 @@ export class CloudPlugin extends FilesystemPlugin {
                             { signal: hydrationSignal }
                         );
                     } catch (error) {
-                        if (hydrationSignal.aborted) {
-                            throw error;
-                        }
+                        if (hydrationSignal.aborted) throw error;
                         const status = (error as { status?: number } | null)
                             ?.status;
                         const message =
@@ -3505,9 +3109,8 @@ export class CloudPlugin extends FilesystemPlugin {
                             status === 401 ||
                             status === 403 ||
                             /:\s*40[13]\b/.test(message);
-                        if (!reusedSessionCredentials || !isAuthFailure) {
+                        if (!reusedSessionCredentials || !isAuthFailure)
                             throw error;
-                        }
                         reusedSessionCredentials = false;
                         const session = this._liveSession;
                         if (
@@ -3516,17 +3119,12 @@ export class CloudPlugin extends FilesystemPlugin {
                         ) {
                             const refreshed =
                                 await session.refreshReusableCredentials(token);
-                            if (!refreshed) {
-                                throw error;
-                            }
+                            if (!refreshed) throw error;
                             credentials = Promise.resolve(refreshed);
-                        } else {
-                            credentials = this._fetchRoomToken(assetId);
-                        }
+                        } else credentials = this._fetchRoomToken(assetId);
                         const fresh = await credentials;
-                        if (!isCurrent()) {
+                        if (!isCurrent())
                             throw new Error('Sparse hydration session changed');
-                        }
                         return hydrator.hydrateDocumentSet(
                             fresh.token,
                             fresh.roomUrl,
@@ -3552,9 +3150,7 @@ export class CloudPlugin extends FilesystemPlugin {
                 );
                 const arrivedIds: string[] = [];
                 for (const glyphId of liveGlyphIds) {
-                    if (!plannedIds.has(glyphId)) {
-                        arrivedIds.push(glyphId);
-                    }
+                    if (!plannedIds.has(glyphId)) arrivedIds.push(glyphId);
                 }
                 // A glyph with a catch-up in flight or queued for retry, or
                 // retained by the live session (pending WAL, HTTP outbox,
@@ -3581,9 +3177,8 @@ export class CloudPlugin extends FilesystemPlugin {
                 if (typeof bridge.glyphHasCatchUpRevision === 'function') {
                     const evictableIds: string[] = [];
                     for (const glyphId of liveGlyphIds) {
-                        if (!alreadyKept.has(glyphId)) {
+                        if (!alreadyKept.has(glyphId))
                             evictableIds.push(glyphId);
-                        }
                     }
                     if (evictableIds.length > 0) {
                         for (const glyphId of evictableIds) {
@@ -3595,9 +3190,8 @@ export class CloudPlugin extends FilesystemPlugin {
                                     `glyph:${glyphId}`,
                                     revision
                                 )
-                            ) {
+                            )
                                 unfetchedRevisionIds.push(glyphId);
-                            }
                         }
                     }
                 }
@@ -3642,9 +3236,7 @@ export class CloudPlugin extends FilesystemPlugin {
             hydrator.disconnect();
         }
     }
-
     // ── Eligibility ──────────────────────────────────────────────
-
     /**
      * Fetch (and cache) cloud eligibility for the current user.
      * Returns null if the user is not authenticated or an error occurs.
@@ -3657,9 +3249,7 @@ export class CloudPlugin extends FilesystemPlugin {
         const user = await this._ensureCloudUser({
             allowSignInPrompt: true
         });
-        if (!user) {
-            return null;
-        }
+        if (!user) return null;
         try {
             const resp = await fetchCloudWebsite(
                 this._websiteBaseUrl,
@@ -3673,7 +3263,6 @@ export class CloudPlugin extends FilesystemPlugin {
             return null;
         }
     }
-
     private _shallowFontJsonForGlyphs(
         glyphNames: Iterable<string>
     ): Record<string, unknown> | null {
@@ -3699,20 +3288,15 @@ export class CloudPlugin extends FilesystemPlugin {
             typeof currentFont.babelfontData === 'object'
                 ? currentFont.babelfontData
                 : null;
-        if (!model || typeof model.resolveGlyphView !== 'function' || !base) {
+        if (!model || typeof model.resolveGlyphView !== 'function' || !base)
             return null;
-        }
         const names = [...new Set(glyphNames)].filter(Boolean);
         const glyphs: Array<Record<string, unknown>> = [];
         for (const name of names) {
             const view = model.resolveGlyphView(name);
-            if (!view || typeof view.toJSON !== 'function') {
-                return null;
-            }
+            if (!view || typeof view.toJSON !== 'function') return null;
             const raw = view.toJSON();
-            if (!raw || typeof raw !== 'object') {
-                return null;
-            }
+            if (!raw || typeof raw !== 'object') return null;
             glyphs.push(raw as Record<string, unknown>);
         }
         const formatSpecific =
@@ -3730,7 +3314,6 @@ export class CloudPlugin extends FilesystemPlugin {
             glyphs
         };
     }
-
     private _currentFontJson(): Record<string, unknown> | null {
         const currentFont = (window as any).fontManager?.currentFont;
         const model = currentFont?.fontModel;
@@ -3747,12 +3330,10 @@ export class CloudPlugin extends FilesystemPlugin {
         if (
             currentFont?.babelfontData &&
             typeof currentFont.babelfontData === 'object'
-        ) {
+        )
             return currentFont.babelfontData as Record<string, unknown>;
-        }
         return null;
     }
-
     private async _fetchAssetLimits(
         assetId: string
     ): Promise<CloudAssetLimits | null> {
@@ -3762,24 +3343,17 @@ export class CloudPlugin extends FilesystemPlugin {
                 this._websiteBaseUrl,
                 `/api/cloud/assets/${encodeURIComponent(assetId)}/limits`
             );
-            if (!resp.ok) {
-                return null;
-            }
+            if (!resp.ok) return null;
             const data = (await resp.json()) as CloudAssetLimits;
-            if (epoch === this._assetLimitsEpoch) {
-                this._assetLimits = data;
-            }
+            if (epoch === this._assetLimitsEpoch) this._assetLimits = data;
             return data;
         } catch {
             return null;
         }
     }
-
     private async _refreshOwnedCatalogAndSizes(): Promise<ShardSizeGate | null> {
         const encoded = window.patchSyncEngine?.encodeDocumentSet?.();
-        if (!encoded?.length) {
-            return null;
-        }
+        if (!encoded?.length) return null;
         const gate = evaluateShardSizes(
             encoded.map((shard) => ({
                 documentId: shard.documentId,
@@ -3808,7 +3382,6 @@ export class CloudPlugin extends FilesystemPlugin {
         }
         return gate;
     }
-
     private _syncCatalogFromCommittedChange: CommittedChangeListener = (
         committedEntries,
         context
@@ -3816,9 +3389,7 @@ export class CloudPlugin extends FilesystemPlugin {
         // A linked window has no cloud session: its deletes, adds and
         // renames reach the catalog through the main window, here. So do
         // its undos and redos.
-        if (context.origin === 'remote' && !context.fromLinkedWindow) {
-            return;
-        }
+        if (context.origin === 'remote' && !context.fromLinkedWindow) return;
         // An undo of a glyph add removes the glyph, an undo of a delete
         // brings it back: the catalog follows what the replay did, exactly
         // as it follows a delete or an add.
@@ -3842,9 +3413,9 @@ export class CloudPlugin extends FilesystemPlugin {
                 path[0] === 'glyphs' &&
                 path.length === 2 &&
                 Boolean(path[1])
-            ) {
+            )
                 hasGlyphRemove = true;
-            } else if (
+            else if (
                 entry.op === 'add' &&
                 path[0] === 'glyphs' &&
                 path.length === 2
@@ -3856,16 +3427,11 @@ export class CloudPlugin extends FilesystemPlugin {
                     addedGlyphRecords[id] = value;
                 }
             }
-            if (!catalogNeedsUpdate(path)) {
-                continue;
-            }
+            if (!catalogNeedsUpdate(path)) continue;
             catalogDirty = true;
             const glyphName = catalogGlyphNameFromCommittedEntry(entry, path);
-            if (glyphName) {
-                catalogGlyphSet.add(glyphName);
-            } else if (path[0] === 'glyphs') {
-                catalogFullRebuild = true;
-            }
+            if (glyphName) catalogGlyphSet.add(glyphName);
+            else if (path[0] === 'glyphs') catalogFullRebuild = true;
         }
         const depsGlyphs = new Set(
             depsGlyphNamesFromCommittedEntries(entries, parsedPaths)
@@ -3880,9 +3446,7 @@ export class CloudPlugin extends FilesystemPlugin {
             // An earlier packet in this batch may have queued a catalog/deps
             // projection with `holdForBatch: true`; flush it on the final
             // packet even when the final packet itself needs no catalog update.
-            if (isFinalBatchPacket) {
-                this.flushDeferredCatalogProjection();
-            }
+            if (isFinalBatchPacket) this.flushDeferredCatalogProjection();
             return;
         }
         let deletedGlyphIds: string[] = [];
@@ -3890,9 +3454,7 @@ export class CloudPlugin extends FilesystemPlugin {
         if (hasGlyphRemove) {
             const fontJson = this._currentFontJson();
             if (!fontJson) {
-                if (isFinalBatchPacket) {
-                    this.flushDeferredCatalogProjection();
-                }
+                if (isFinalBatchPacket) this.flushDeferredCatalogProjection();
                 return;
             }
             initialFontJson = fontJson;
@@ -3920,7 +3482,6 @@ export class CloudPlugin extends FilesystemPlugin {
             }
         );
     };
-
     private _enqueueCatalogProjection(
         update: {
             catalogDirty: boolean;
@@ -3961,21 +3522,17 @@ export class CloudPlugin extends FilesystemPlugin {
                 }
             }
             if (newlyAddedIds.size) {
-                for (const id of newlyAddedIds) {
+                for (const id of newlyAddedIds)
                     pending.deletedGlyphIds.delete(id);
-                }
             }
-            for (const id of update.deletedGlyphIds) {
+            for (const id of update.deletedGlyphIds)
                 pending.deletedGlyphIds.add(id);
-            }
-            for (const name of update.catalogGlyphs) {
+            for (const name of update.catalogGlyphs)
                 pending.catalogGlyphs.add(name);
-            }
             Object.assign(pending.addedGlyphIds, update.addedGlyphIds);
             Object.assign(pending.addedGlyphRecords, update.addedGlyphRecords);
-            for (const glyph of update.depsGlyphs) {
+            for (const glyph of update.depsGlyphs)
                 pending.depsGlyphs.add(glyph);
-            }
         } else {
             const pending: PendingCatalogProjection = {
                 catalogDirty: update.catalogDirty,
@@ -3991,36 +3548,27 @@ export class CloudPlugin extends FilesystemPlugin {
                     ? { kind: 'flushing', pending }
                     : { kind: 'queued', pending };
         }
-        if (this._catalogProjection.kind === 'flushing') {
-            return;
-        }
+        if (this._catalogProjection.kind === 'flushing') return;
         if (window.patchSyncEngine?.deferCatalogProjection) {
             window.patchSyncEngine.noteDeferredCatalogOwner?.(this);
             return;
         }
-        if (options?.holdForBatch) {
-            return;
-        }
+        if (options?.holdForBatch) return;
         this._flushCatalogProjection(options?.initialFontJson);
     }
-
     /** Writes the catalog queued while a multi-glyph commit was emitting. */
     flushDeferredCatalogProjection(): void {
         if (
             this._catalogProjection.kind === 'flushing' ||
             window.patchSyncEngine?.deferCatalogProjection
-        ) {
+        )
             return;
-        }
         this._flushCatalogProjection();
     }
-
     private _flushCatalogProjection(
         initialFontJson?: Record<string, unknown>
     ): void {
-        if (this._catalogProjection.kind !== 'queued') {
-            return;
-        }
+        if (this._catalogProjection.kind !== 'queued') return;
         let cachedFontJson = initialFontJson;
         let nextPending: PendingCatalogProjection | null =
             this._catalogProjection.pending;
@@ -4045,9 +3593,7 @@ export class CloudPlugin extends FilesystemPlugin {
                         : null) ??
                     this._currentFontJson();
                 cachedFontJson = undefined;
-                if (!fontJson) {
-                    break;
-                }
+                if (!fontJson) break;
                 if (pending.catalogDirty) {
                     const deletedGlyphIds = [...pending.deletedGlyphIds];
                     const catalogGlyphs = [...pending.catalogGlyphs];
@@ -4114,9 +3660,7 @@ export class CloudPlugin extends FilesystemPlugin {
                         );
                         const toPatch = new Set<string>(added);
                         for (const name of catalogGlyphs) {
-                            if (liveGlyphNames.has(name)) {
-                                toPatch.add(name);
-                            }
+                            if (liveGlyphNames.has(name)) toPatch.add(name);
                         }
                         if (toPatch.size) {
                             owned = patchCloudOwnedGlyphs(
@@ -4138,9 +3682,7 @@ export class CloudPlugin extends FilesystemPlugin {
                         );
                         for (const name of added) {
                             const addedId = pending.addedGlyphIds[name];
-                            if (!addedId || bodyIds.has(addedId)) {
-                                continue;
-                            }
+                            if (!addedId || bodyIds.has(addedId)) continue;
                             const docId = glyphDocumentId(addedId);
                             if (
                                 window.patchSyncEngine?.hasResidentGlyphDocument?.(
@@ -4192,26 +3734,19 @@ export class CloudPlugin extends FilesystemPlugin {
             }
         }
     }
-
     private _refreshAssetLimitsAfterCatalogChange(): void {
         const assetId = this.getCurrentAssetIdForSharing();
-        if (!assetId) {
-            return;
-        }
-        if (this._assetLimitsRefreshTimer !== null) {
+        if (!assetId) return;
+        if (this._assetLimitsRefreshTimer !== null)
             window.clearTimeout(this._assetLimitsRefreshTimer);
-        }
         this._assetLimitsRefreshTimer = window.setTimeout(() => {
             this._assetLimitsRefreshTimer = null;
             const currentAssetId = this.getCurrentAssetIdForSharing();
-            if (currentAssetId === assetId) {
+            if (currentAssetId === assetId)
                 void this._fetchAssetLimits(assetId);
-            }
         }, 500);
     }
-
     // ── Asset listing ────────────────────────────────────────────
-
     /**
      * List all cloud assets accessible to the current user.
      */
@@ -4219,96 +3754,74 @@ export class CloudPlugin extends FilesystemPlugin {
         const user = await this._ensureCloudUser({
             allowSignInPrompt: true
         });
-        if (!user) {
-            return [];
-        }
+        if (!user) return [];
         const resp = await fetchCloudWebsite(
             this._websiteBaseUrl,
             '/api/cloud/assets'
         );
-        if (!resp.ok) {
+        if (!resp.ok)
             throw new Error(`Failed to list cloud assets: ${resp.status}`);
-        }
         const data = (await resp.json()) as { assets: CloudAsset[] };
-        for (const asset of data.assets ?? []) {
+        for (const asset of data.assets ?? [])
             this._cacheAssetRole(asset.id, asset.role);
-        }
         return data.assets;
     }
-
     getCurrentAssetIdForSharing(): string | null {
         const currentFont = (window as any).fontManager?.currentFont;
         const currentPlugin = currentFont?.sourcePlugin;
         const currentPluginId = currentPlugin?.getId?.();
-        if (currentPlugin !== this && currentPluginId !== this.getId()) {
+        if (currentPlugin !== this && currentPluginId !== this.getId())
             return null;
-        }
-
         const rawPath = String(currentFont?.path || '').trim();
-        if (!rawPath) {
-            return this.activeAssetId;
-        }
-
+        if (!rawPath) return this.activeAssetId;
         if (rawPath.startsWith('cloud://')) {
             return rawPath.slice('cloud://'.length).replace(/^\/+/, '') || null;
         }
-
         return rawPath.replace(/^\/+/, '') || this.activeAssetId;
     }
-
     syncCatalogGlyphCount(): void {
         const assetId = this.getCurrentAssetIdForSharing();
         if (
             !assetId ||
             this.getCachedAssetRole(assetId) === 'viewer' ||
             this._liveSession?.readOnly === true
-        ) {
+        )
             return;
-        }
         this._postCatalogGlyphCount(assetId);
     }
-
     /** A collaborator removes a shared font from their own list. */
     async leaveAsset(assetId: string): Promise<void> {
         const user = await this._ensureCloudUser({
             allowSignInPrompt: true
         });
         const userId = typeof user?.id === 'string' ? user.id : '';
-        if (!userId) {
-            throw new Error('Authentication required');
-        }
+        if (!userId) throw new Error('Authentication required');
         if (
             this.getCurrentAssetIdForSharing() === assetId ||
             this._activeAssetId === assetId
-        ) {
+        )
             this.disconnectFromRoom();
-        }
         await this.removeMember(userId, assetId);
         this._cacheAssetRole(assetId, null);
     }
-
     async deleteAsset(assetId?: string): Promise<void> {
         const user = await this._ensureCloudUser({
             allowSignInPrompt: true
         });
-        if (!user) {
-            throw new Error('Authentication required');
-        }
+        if (!user) throw new Error('Authentication required');
         const resolvedAssetId = this._resolveShareAssetId(assetId);
         // A live session would keep reconnecting to rooms that are being
         // purged, and each reconnect can recreate an empty room.
         if (
             this.getCurrentAssetIdForSharing() === resolvedAssetId ||
             this._activeAssetId === resolvedAssetId
-        ) {
+        )
             this.disconnectFromRoom();
-        }
         await deleteCloudAssetUntilComplete({
             websiteBaseUrl: this._websiteBaseUrl,
             assetId: resolvedAssetId
         });
     }
-
     private _postCatalogGlyphCount(assetId: string): void {
         if (this._catalogSyncState.kind === 'draining') {
             this._catalogSyncState.queuedTarget = { assetId };
@@ -4330,9 +3843,7 @@ export class CloudPlugin extends FilesystemPlugin {
         };
         this._transitionCatalogSync(drainingState);
         const promise = this._drainCatalogGlyphCount().finally(() => {
-            if (this._catalogSyncState !== drainingState) {
-                return;
-            }
+            if (this._catalogSyncState !== drainingState) return;
             const nextTarget = drainingState.queuedTarget;
             this._transitionCatalogSync({
                 kind: 'idle',
@@ -4341,13 +3852,10 @@ export class CloudPlugin extends FilesystemPlugin {
                 queuedTarget: nextTarget,
                 orphanState: drainingState.orphanState
             });
-            if (nextTarget) {
-                this._postCatalogGlyphCount(nextTarget.assetId);
-            }
+            if (nextTarget) this._postCatalogGlyphCount(nextTarget.assetId);
         });
         drainingState.promise = promise;
     }
-
     /**
      * Posts go out strictly one at a time and are never aborted: an aborted
      * fetch can still commit on the server, so a stale post must never be
@@ -4364,27 +3872,18 @@ export class CloudPlugin extends FilesystemPlugin {
      */
     /** First retry delay of a failed glyph orphan post; doubles after. */
     _glyphOrphanRetryDelayMs = 500;
-
     private _isAssetStillActiveForCatalogSync(assetId: string): boolean {
         const currentAssetId = this.getCurrentAssetIdForSharing();
-        if (currentAssetId !== null) {
-            return currentAssetId === assetId;
-        }
-        if (this._activeAssetId !== null) {
+        if (currentAssetId !== null) return currentAssetId === assetId;
+        if (this._activeAssetId !== null)
             return this._activeAssetId === assetId;
-        }
         // Switched to a non-cloud font (Memory/Disk): never report its glyphs
         // against a previously open cloud asset.
-        if (window.fontManager?.currentFont) {
-            return false;
-        }
+        if (window.fontManager?.currentFont) return false;
         return true;
     }
-
     private async _syncGlyphOrphans(assetId: string): Promise<void> {
-        if (!this._isAssetStillActiveForCatalogSync(assetId)) {
-            return;
-        }
+        if (!this._isAssetStillActiveForCatalogSync(assetId)) return;
         const syncEpoch = this._catalogSyncState.epoch;
         let state = this._catalogSyncState.orphanState;
         if (!state || state.assetId !== assetId) {
@@ -4396,13 +3895,9 @@ export class CloudPlugin extends FilesystemPlugin {
             };
             this._catalogSyncState.orphanState = state;
         }
-        if (state.forbidden) {
-            return;
-        }
+        if (state.forbidden) return;
         const live = this._liveCatalogGlyphIds();
-        if (!live) {
-            return;
-        }
+        if (!live) return;
         const body: { mark?: string[]; clear?: string[]; live?: string[] } = {};
         if (!state.reconciled) {
             if (live.size > GLYPH_ORPHAN_LIVE_LIST_LIMIT) {
@@ -4410,9 +3905,7 @@ export class CloudPlugin extends FilesystemPlugin {
                     'Font too large to reconcile deleted glyphs; skipping'
                 );
                 state.reconciled = true;
-            } else if (live.size > 0) {
-                body.live = [...live];
-            }
+            } else if (live.size > 0) body.live = [...live];
         } else {
             const removed = [...state.known].filter((id) => !live.has(id));
             const added = [...live].filter((id) => !state.known.has(id));
@@ -4437,9 +3930,7 @@ export class CloudPlugin extends FilesystemPlugin {
                     this._catalogSyncState.epoch === syncEpoch &&
                     this._isAssetStillActiveForCatalogSync(assetId),
                 onResponse: (resp) => {
-                    if (resp.status === 401) {
-                        return 'done';
-                    }
+                    if (resp.status === 401) return 'done';
                     if (resp.status === 403 || resp.status === 404) {
                         state.forbidden = true;
                         return 'done';
@@ -4460,13 +3951,10 @@ export class CloudPlugin extends FilesystemPlugin {
             this._catalogSyncState.epoch === syncEpoch &&
             this._catalogSyncState.orphanState === state
         ) {
-            if (body.live) {
-                state.reconciled = true;
-            }
+            if (body.live) state.reconciled = true;
             state.known = live;
         }
     }
-
     /**
      * Every glyph id in the catalog, or null when this window cannot see the
      * whole catalog. Anything missing from the result is scheduled for purge,
@@ -4474,16 +3962,12 @@ export class CloudPlugin extends FilesystemPlugin {
      * resident glyphs in the model and read the catalog instead.
      */
     private _liveCatalogGlyphIds(): Set<string> | null {
-        if (window.windowRole?.isLinkedWindow?.()) {
-            return null;
-        }
+        if (window.windowRole?.isLinkedWindow?.()) return null;
         const bridge = window.patchSyncEngine;
         bridge?.refreshOwnedCatalogFromYDoc?.();
         if (typeof bridge?.listLiveCatalogGlyphIds === 'function') {
             const liveIds = bridge.listLiveCatalogGlyphIds();
-            if (liveIds.length > 0) {
-                return new Set(liveIds);
-            }
+            if (liveIds.length > 0) return new Set(liveIds);
         }
         const fontJson = this._currentFontJson();
         const owned = catalogFromCoreJson(
@@ -4491,35 +3975,26 @@ export class CloudPlugin extends FilesystemPlugin {
                 (bridge ? getCloudFontJsonFromBridge(bridge) : null) ||
                 {}
         );
-        if (owned) {
-            return new Set(liveCatalogGlyphIds(owned.glyphCatalog));
-        }
-        if (bridge?.hasSparseWorkingSet?.()) {
-            return null;
-        }
+        if (owned) return new Set(liveCatalogGlyphIds(owned.glyphCatalog));
+        if (bridge?.hasSparseWorkingSet?.()) return null;
         const ids = listGlyphRecords(fontJson || {}).map((glyph) =>
             typeof glyph.id === 'string' ? glyph.id : ''
         );
         return ids.every(Boolean) ? new Set(ids) : null;
     }
-
     private _getCatalogSyncAbortSignal(): AbortSignal {
         if (
             !this._catalogSyncState.controller ||
             this._catalogSyncState.controller.signal.aborted
-        ) {
+        )
             this._catalogSyncState.controller = new AbortController();
-        }
         return this._catalogSyncState.controller.signal;
     }
-
     private _getHydrationAbortSignal(): AbortSignal {
-        if (this._overviewHydrationState.kind === 'hydrating') {
+        if (this._overviewHydrationState.kind === 'hydrating')
             return this._overviewHydrationState.abortController.signal;
-        }
         return new AbortController().signal;
     }
-
     private async _drainCatalogGlyphCount(): Promise<void> {
         while (this._catalogSyncState.queuedTarget) {
             const { assetId } = this._catalogSyncState.queuedTarget;
@@ -4535,9 +4010,7 @@ export class CloudPlugin extends FilesystemPlugin {
             let offline = false;
             for (let wait = 0; isStillActive() && wait < 120; wait += 1) {
                 const durability = await this.waitForCloudGlyphDurability();
-                if (!isStillActive() || durability.durable) {
-                    break;
-                }
+                if (!isStillActive() || durability.durable) break;
                 if (durability.reason === 'offline') {
                     offline = true;
                     break;
@@ -4549,9 +4022,7 @@ export class CloudPlugin extends FilesystemPlugin {
                     break;
                 }
             }
-            if (aborted || !isStillActive() || offline) {
-                continue;
-            }
+            if (aborted || !isStillActive() || offline) continue;
             await this._syncGlyphOrphans(assetId);
             let glyphCount = 0;
             await this._postAssetJsonWithRetry(
@@ -4597,9 +4068,7 @@ export class CloudPlugin extends FilesystemPlugin {
             );
         }
     }
-
     // ── Opening a cloud font ─────────────────────────────────────
-
     /**
      * Open an existing cloud font by asset ID.
      *
@@ -4622,9 +4091,8 @@ export class CloudPlugin extends FilesystemPlugin {
             !preserveOpeningState &&
             (this._openAssetState.kind === 'retry-scheduled' ||
                 this._openAssetState.kind === 'retrying')
-        ) {
+        )
             this._cancelOpenRetry();
-        }
         this._lastPreparedSeed = null;
         this._assetLimitsEpoch += 1;
         this._transitionCatalogSync(
@@ -4689,26 +4157,21 @@ export class CloudPlugin extends FilesystemPlugin {
                 kind: 'idle',
                 generation: nextGeneration
             };
-        } else {
-            this._openAssetState.generation = nextGeneration;
-        }
+        } else this._openAssetState.generation = nextGeneration;
         this._hydrationGeneration += 1;
         if (this._overviewHydrationState.kind === 'hydrating') {
             this._overviewHydrationState.abortController.abort('disconnect');
             this._overviewHydrationState.queued.length = 0;
         }
         this._overviewHydrationState = { kind: 'idle' };
-        if (preserveOpeningState) {
+        if (preserveOpeningState)
             window.windowSync?.notifyCloudBootstrapPending?.();
-        } else {
-            window.windowSync?.notifyCloudBootstrapReady?.();
-        }
+        else window.windowSync?.notifyCloudBootstrapReady?.();
         // A linked window keeps the state main relayed: main owns the cloud
         // session and relays every change. A reloaded linked window opens
         // its font after main's relay arrived, and wiping it here left the
         // window read-only until main's state happened to change.
     }
-
     private async _attachLiveSession(options: {
         assetId: string;
         token: string;
@@ -4756,9 +4219,8 @@ export class CloudPlugin extends FilesystemPlugin {
                     !window.windowRole?.isLinkedWindow?.()
                 ) {
                     this._offlineEditLimit.noteStatus(status);
-                    if (status === 'connected') {
+                    if (status === 'connected')
                         this._resumeResidentClosureIfRecoverable();
-                    }
                 }
             },
             onPendingSyncCountChange: (count) => {
@@ -4794,9 +4256,7 @@ export class CloudPlugin extends FilesystemPlugin {
                 });
             },
             onSocketsReady: () => {
-                if (this._attachingSession !== session) {
-                    return;
-                }
+                if (this._attachingSession !== session) return;
                 // Publish before the ready barrier. A slow font-core catch-up
                 // must not hide a glyph socket that is already open.
                 this._liveSession = session;
@@ -4817,12 +4277,10 @@ export class CloudPlugin extends FilesystemPlugin {
                 this._liveSession = null;
                 this._cloudAdapter = null;
             }
-            if (this._attachingSession === session) {
+            if (this._attachingSession === session)
                 this._attachingSession = null;
-            }
-            if (!this._attachingSession && !this._liveSession) {
+            if (!this._attachingSession && !this._liveSession)
                 window.windowSync?.notifyCloudBootstrapReady?.();
-            }
         };
         try {
             await this._syncLiveEditorDocuments(options.bridge, session);
@@ -4844,17 +4302,14 @@ export class CloudPlugin extends FilesystemPlugin {
             !window.windowRole?.isLinkedWindow?.() &&
             (session.coreAdapter?.status === 'connected' ||
                 session.status === 'connected')
-        ) {
+        )
             this._offlineEditLimit.noteStatus('connected');
-        }
         this._startEditingSubsetSync(options.bridge);
         if (options.bridge.hasSparseWorkingSet?.()) {
             const text = readUrlState().text || '';
             if (text && text !== options.hydratedUrlText) {
                 await this.ensureSparseHydration({ text });
-                if (this._liveSession !== session) {
-                    return;
-                }
+                if (this._liveSession !== session) return;
             }
         }
         await this._upgradeRoomLayoutOnOpen(
@@ -4862,16 +4317,12 @@ export class CloudPlugin extends FilesystemPlugin {
             session,
             options.assetId
         );
-        if (this._liveSession !== session) {
-            return;
-        }
+        if (this._liveSession !== session) return;
         // A peer that upgrades the font to room layout 2 points core at the
         // new rooms; join them.
         this._roomLayoutUnsubscribe?.();
         const handleRoomLayoutChange = (): void => {
-            if (this._liveSession !== session) {
-                return;
-            }
+            if (this._liveSession !== session) return;
             const warn = (error: unknown) => {
                 console.warn(
                     'Cloud: joining the room layout 2 rooms failed:',
@@ -4889,13 +4340,9 @@ export class CloudPlugin extends FilesystemPlugin {
             // window's own included).
             void (async () => {
                 await joined;
-                if (this._liveSession !== session) {
-                    return;
-                }
+                if (this._liveSession !== session) return;
                 await session.waitForLiveRoomsSynced(60_000);
-                if (this._liveSession !== session) {
-                    return;
-                }
+                if (this._liveSession !== session) return;
                 await this._forwardRetiredLayoutAndScheduleRelease(
                     options.bridge,
                     session,
@@ -4916,23 +4363,14 @@ export class CloudPlugin extends FilesystemPlugin {
             layoutDocIds.some(
                 (documentId) => !session.hasLiveDocument(documentId)
             )
-        ) {
+        )
             handleRoomLayoutChange();
-        }
         // Do not HTTP-catch-up the core revision map on attach. After save or
         // R2 hydrate the in-memory glyph docs are already the published
         // snapshots; a dirty revision map would fan GET /live across the
         // catalog. Later remote core commits still enqueue via
         // `_coreHydratedListener`.
     }
-
-    /**
-     * A font saved before room layout 2 keeps features, the catalog and
-     * kerning in font-core. Its owner moves them to their own rooms when the
-     * font opens: adopt the layout here, open the new rooms' sockets (each
-     * empty room is seeded from this window's document), and once they are
-     * synced send the core change that points peers at them.
-     */
     private async _upgradeRoomLayoutOnOpen(
         bridge: PatchSyncEngine,
         session: CloudLiveSession,
@@ -4941,9 +4379,8 @@ export class CloudPlugin extends FilesystemPlugin {
         if (
             this.getCurrentAssetRole() !== 'owner' ||
             !this._sessionAllowsMutation()
-        ) {
+        )
             return;
-        }
         const expectedSession = this._liveSession;
         const isStale = () => this._liveSession !== expectedSession;
         let previousLayoutIds = new Set<string>();
@@ -4959,24 +4396,19 @@ export class CloudPlugin extends FilesystemPlugin {
                 bridge.retireMovedLayoutRooms?.();
                 await this._syncLiveEditorDocuments(bridge, session);
                 await session.waitForLiveRoomsSynced(60_000);
-                if (isStale()) {
-                    return;
-                }
+                if (isStale()) return;
                 await this._forwardRetiredLayoutAndScheduleRelease(
                     bridge,
                     session,
                     { catchUp: true }
                 );
-                if (isStale()) {
-                    return;
-                }
+                if (isStale()) return;
             } catch {
                 return;
             }
             // A day after a move its old rooms are let go (and purged).
-            if (bridge.pruneLayoutMoves?.(Date.now() - LAYOUT_MOVE_KEEP_MS)) {
+            if (bridge.pruneLayoutMoves?.(Date.now() - LAYOUT_MOVE_KEEP_MS))
                 bridge.publishAdoptedRoomLayout();
-            }
             const fill = bridge.roomLayoutFill?.();
             const next = fill
                 ? rebasedRoomLayout(bridge.roomLayout, fill)
@@ -4988,18 +4420,14 @@ export class CloudPlugin extends FilesystemPlugin {
             }
         } else {
             const fontJson = this._currentFontJson();
-            if (!fontJson) {
-                return;
-            }
+            if (!fontJson) return;
             const catalog = catalogFromCoreJson(fontJson)?.glyphCatalog;
             const counts = roomLayoutCounts(fontJson);
             const layout = chooseRoomLayout({
                 glyphs: catalog ? Object.keys(catalog).length : counts.glyphs,
                 kerningPairs: counts.kerningPairs
             });
-            if (!bridge.adoptRoomLayout(layout)) {
-                return;
-            }
+            if (!bridge.adoptRoomLayout(layout)) return;
         }
         const newLayoutIds = (bridge.layoutDocumentIds?.() ?? []).filter(
             (documentId) => !previousLayoutIds.has(documentId)
@@ -5007,9 +4435,7 @@ export class CloudPlugin extends FilesystemPlugin {
         await this._syncLiveEditorDocuments(bridge, session);
         await session.waitForLiveRoomsSynced(60_000);
         await session.waitForLayoutRoomsStored(60_000, newLayoutIds);
-        if (isStale()) {
-            return;
-        }
+        if (isStale()) return;
         if (bridge.publishAdoptedRoomLayout() && bridge.roomLayout) {
             const layoutBatch: Array<{
                 documentId: string;
@@ -5017,20 +4443,17 @@ export class CloudPlugin extends FilesystemPlugin {
             }> = [];
             for (const documentId of layoutDocumentIds(bridge.roomLayout)) {
                 const update = bridge.encodeDocumentState?.(documentId);
-                if (update?.byteLength) {
+                if (update?.byteLength)
                     layoutBatch.push({ documentId, update });
-                }
             }
-            if (layoutBatch.length > 0) {
+            if (layoutBatch.length > 0)
                 window.windowSync?.broadcastDocumentCatchUpBatch?.(layoutBatch);
-            }
             void this._reportLayoutRooms(assetId, bridge);
             // Edits that reached the old rooms while the copy was stored,
             // and any that still arrive, go to the new rooms.
             void this._forwardRetiredLayoutAndScheduleRelease(bridge, session);
         }
     }
-
     private _syncLiveEditorDocuments(
         bridge: PatchSyncEngine,
         session: CloudLiveSession
@@ -5039,49 +4462,33 @@ export class CloudPlugin extends FilesystemPlugin {
             liveGlyphDocumentIdsFromSubset(bridge, activeEditorGlyphNames())
         );
     }
-
     private async _forwardRetiredLayoutAndScheduleRelease(
         bridge: PatchSyncEngine,
         session: CloudLiveSession,
         options?: { catchUp?: boolean }
     ): Promise<void> {
-        if (!bridge.retiredLayoutDocumentIds?.().length) {
-            return;
-        }
+        if (!bridge.retiredLayoutDocumentIds?.().length) return;
         const expectedSession = this._liveSession;
         if (options?.catchUp) {
             await session.catchUpRetiredLayoutRooms();
-            if (this._liveSession !== expectedSession) {
-                return;
-            }
+            if (this._liveSession !== expectedSession) return;
         }
         bridge.forwardRetiredLayoutEdits?.();
         this._scheduleRetiredRoomsRelease(bridge, session);
     }
-
-    /**
-     * Keep a rebase's old rooms live for a while (late edits keep being
-     * carried over), then let go of them. The owner's next open picks up
-     * whatever reached them after that.
-     */
     private _scheduleRetiredRoomsRelease(
         bridge: PatchSyncEngine,
         session: CloudLiveSession
     ): void {
-        if (this._retiredRoomsTimer) {
-            clearTimeout(this._retiredRoomsTimer);
-        }
+        if (this._retiredRoomsTimer) clearTimeout(this._retiredRoomsTimer);
         this._retiredRoomsTimer = setTimeout(() => {
             this._retiredRoomsTimer = null;
-            if (this._liveSession !== session) {
-                return;
-            }
+            if (this._liveSession !== session) return;
             bridge.forwardRetiredLayoutEdits?.();
             bridge.dropRetiredLayoutDocs?.();
             void this._syncLiveEditorDocuments(bridge, session).catch(() => {});
         }, this._retiredRoomsGraceMs);
     }
-
     private async _postAssetJsonWithRetry(
         assetId: string,
         pathSuffix: string,
@@ -5102,9 +4509,8 @@ export class CloudPlugin extends FilesystemPlugin {
         const syncSignal = this._getCatalogSyncAbortSignal();
         let transportFailures = 0;
         for (let attempt = 0; attempt < options.attempts; attempt += 1) {
-            if (options.shouldContinue && !options.shouldContinue()) {
+            if (options.shouldContinue && !options.shouldContinue())
                 return false;
-            }
             if (attempt > 0) {
                 const delayMs = options.retryDelayForAttempt
                     ? options.retryDelayForAttempt(attempt)
@@ -5114,9 +4520,8 @@ export class CloudPlugin extends FilesystemPlugin {
                 } catch {
                     return false;
                 }
-                if (options.shouldContinue && !options.shouldContinue()) {
+                if (options.shouldContinue && !options.shouldContinue())
                     return false;
-                }
             }
             try {
                 const payload =
@@ -5136,14 +4541,11 @@ export class CloudPlugin extends FilesystemPlugin {
                 );
                 if (options.onResponse) {
                     const decision = await options.onResponse(resp);
-                    if (decision === 'done') {
-                        return resp.ok;
-                    }
+                    if (decision === 'done') return resp.ok;
                     continue;
                 }
-                if (resp.ok || (resp.status >= 400 && resp.status < 500)) {
+                if (resp.ok || (resp.status >= 400 && resp.status < 500))
                     return resp.ok;
-                }
                 console.warn(`${options.logLabel} failed (${resp.status})`);
             } catch (error) {
                 transportFailures += 1;
@@ -5154,17 +4556,14 @@ export class CloudPlugin extends FilesystemPlugin {
                     console.warn(`${options.logLabel} failed:`, error);
                     return false;
                 }
-                if (options.maxTransportFailures === undefined) {
+                if (options.maxTransportFailures === undefined)
                     console.warn(`${options.logLabel} failed:`, error);
-                }
             }
         }
         return false;
     }
-
     /** First retry delay of a failed layout room report; doubles after. */
     _layoutRoomsRetryDelayMs = 1000;
-
     /**
      * Tell the website which catalog and kerning rooms the font's layout
      * uses, plus the old rooms a recent rebase still reads for late edits.
@@ -5178,9 +4577,7 @@ export class CloudPlugin extends FilesystemPlugin {
             Partial<Pick<PatchSyncEngine, 'layoutMovedFromRoomIds'>>
     ): Promise<void> {
         const layout = bridge.roomLayout;
-        if (!layout) {
-            return;
-        }
+        if (!layout) return;
         const live = [
             ...new Set([
                 ...catalogRoomIds(layout),
@@ -5203,7 +4600,6 @@ export class CloudPlugin extends FilesystemPlugin {
             }
         );
     }
-
     private _liveGlyphNamesForSync(): string[] {
         // Viewers and editors both follow the shaped text run plus the current
         // glyph. getLiveVisibleGlyphNames also includes the compile subset
@@ -5221,13 +4617,10 @@ export class CloudPlugin extends FilesystemPlugin {
         );
         return names.filter((name, index) => names.lastIndexOf(name) === index);
     }
-
     private _startEditingSubsetSync(bridge: PatchSyncEngine): void {
         this._stopEditingSubsetSync();
         this._editingSubsetListener = () => {
-            if (!this._liveSession) {
-                return;
-            }
+            if (!this._liveSession) return;
             const glyphDocumentIds = liveGlyphDocumentIdsFromSubset(
                 bridge,
                 this._liveGlyphNamesForSync()
@@ -5251,7 +4644,6 @@ export class CloudPlugin extends FilesystemPlugin {
         );
         this._editingSubsetListener();
     }
-
     private _stopEditingSubsetSync(): void {
         if (this._editingSubsetListener) {
             window.removeEventListener(
@@ -5265,7 +4657,6 @@ export class CloudPlugin extends FilesystemPlugin {
             this._editingSubsetListener = null;
         }
     }
-
     private _buildCloudDebugSnapshot(): string {
         const fontManager = window.fontManager as
             | (typeof window.fontManager & {
@@ -5301,7 +4692,6 @@ export class CloudPlugin extends FilesystemPlugin {
             activeAssetId && this._cloudAdapter?.assetId === activeAssetId
                 ? this._cloudAdapter.getConnectionHealth()
                 : null;
-
         return [
             `capturedAt: ${formatCloudDebugTimestamp(Date.now())}`,
             `windowRole: ${roleLabel}`,
@@ -5335,34 +4725,22 @@ export class CloudPlugin extends FilesystemPlugin {
                 : ['- none'])
         ].join('\n');
     }
-
     private async _ensureCloudUser(options?: {
         allowSignInPrompt?: boolean;
     }): Promise<Record<string, unknown> | null> {
         const authMgr = window.authManager;
-        if (!authMgr) {
-            return null;
-        }
-
+        if (!authMgr) return null;
         if (typeof authMgr.ensureCloudSession === 'function') {
             return await authMgr.ensureCloudSession({
                 localEmail: this._cloudSessionBootstrapEmail,
                 allowSignInPrompt: options?.allowSignInPrompt
             });
         }
-
         const user = await authMgr.checkAuthStatus().catch(() => null);
-        if (user) {
-            return user;
-        }
-
-        if (options?.allowSignInPrompt !== false) {
-            return await authMgr.signIn();
-        }
-
+        if (user) return user;
+        if (options?.allowSignInPrompt !== false) return await authMgr.signIn();
         return null;
     }
-
     private _normalizeRoomTokenErrorMessage(
         assetId: string,
         message: string
@@ -5370,13 +4748,10 @@ export class CloudPlugin extends FilesystemPlugin {
         if (
             this._isCurrentFontOpenForAsset(assetId) &&
             /room-token request failed: 404/i.test(message)
-        ) {
+        )
             return CLOUD_ASSET_DELETED_MESSAGE;
-        }
-
         return message;
     }
-
     private async _hydrateCoreDepsConsistent(
         hydrator: CloudAdapter,
         token: string,
@@ -5392,7 +4767,6 @@ export class CloudPlugin extends FilesystemPlugin {
             ioOptions
         );
     }
-
     private async _fetchRoomToken(assetId: string): Promise<{
         token: string;
         roomUrl: string;
@@ -5421,9 +4795,7 @@ export class CloudPlugin extends FilesystemPlugin {
                     assetId,
                     error.message
                 );
-                if (normalized === error.message) {
-                    throw error;
-                }
+                if (normalized === error.message) throw error;
                 throw new CloudRoomTokenError(normalized, {
                     status: error.status,
                     body: error.body,
@@ -5444,16 +4816,13 @@ export class CloudPlugin extends FilesystemPlugin {
                 tone: 'warning',
                 title: data.subscriptionLapse.message
             });
-        } else {
-            this.clearAssetNotice(assetId, SUBSCRIPTION_LAPSE_NOTICE);
-        }
+        } else this.clearAssetNotice(assetId, SUBSCRIPTION_LAPSE_NOTICE);
         this._cacheAssetRole(assetId, extractRoleFromRoomToken(data.token));
         return {
             token: data.token,
             roomUrl: data.roomUrl
         };
     }
-
     private async _finalizePendingAsset(
         assetId: string,
         seed?: {
@@ -5502,7 +4871,6 @@ export class CloudPlugin extends FilesystemPlugin {
             );
         }
     }
-
     private async _abortPendingAsset(assetId: string): Promise<void> {
         const resp = await fetchCloudWebsite(
             this._websiteBaseUrl,
@@ -5520,19 +4888,16 @@ export class CloudPlugin extends FilesystemPlugin {
         const body = await resp.text().catch(() => '');
         throw new Error(`abort request failed: ${resp.status} ${body}`);
     }
-
     get connectionStatus(): CloudConnectionStatus {
         if (window.windowRole?.isLinkedWindow()) {
             return this._relayedState.kind === 'active'
                 ? this._relayedState.status
                 : 'disconnected';
         }
-        if (this._activeAssetId) {
+        if (this._activeAssetId)
             return this.getAssetConnectionStatus(this._activeAssetId);
-        }
         return this._liveSession?.status ?? 'disconnected';
     }
-
     get activeAssetId(): string | null {
         if (window.windowRole?.isLinkedWindow()) {
             return this._relayedState.kind === 'active'
@@ -5541,9 +4906,7 @@ export class CloudPlugin extends FilesystemPlugin {
         }
         return this._activeAssetId;
     }
-
     // ── Private helpers ──────────────────────────────────────────
-
     private async _runExclusiveCloudIo<T>(
         op: 'save' | 'open',
         work: () => Promise<T>
@@ -5558,9 +4921,7 @@ export class CloudPlugin extends FilesystemPlugin {
         try {
             return await run;
         } finally {
-            if (this._cloudIoInFlight === run) {
-                this._cloudIoInFlight = null;
-            }
+            if (this._cloudIoInFlight === run) this._cloudIoInFlight = null;
         }
     }
 }

@@ -31,9 +31,7 @@ function isNodeRuntime(): boolean {
  * - In Browser: uses the shared-memory `webapp/wasm-dist/babelfont_fontc_web` module.
  */
 export function isRustDocReady(): boolean {
-    if (isNodeRuntime()) {
-        return true;
-    }
+    if (isNodeRuntime()) return true;
     try {
         const backend = getRustDocBackend();
         return (
@@ -46,9 +44,7 @@ export function isRustDocReady(): boolean {
 }
 
 export function getRustDocBackend(): RustDocBackend {
-    if (cachedBackend) {
-        return cachedBackend;
-    }
+    if (cachedBackend) return cachedBackend;
     if (
         isNodeRuntime() &&
         typeof module !== 'undefined' &&
@@ -111,9 +107,8 @@ const proxyCleanupRegistry: FinalizationRegistry<{
                   const cache = docProxyCaches.get(handle);
                   if (!cache) return;
                   const entry = cache.get(key);
-                  if (entry && entry.ref.deref() === undefined) {
+                  if (entry && entry.ref.deref() === undefined)
                       cache.delete(key);
-                  }
               }
           )
         : null;
@@ -122,9 +117,8 @@ function getOrCreateLifetimeToken(handle: number): object {
     let token = docLifetimeTokens.get(handle)?.deref();
     if (!token) {
         token = {};
-        if (typeof WeakRef !== 'undefined') {
+        if (typeof WeakRef !== 'undefined')
             docLifetimeTokens.set(handle, new WeakRef(token));
-        }
         docCleanupRegistry?.register(token, handle, token);
     }
     return token;
@@ -170,14 +164,11 @@ function invalidateProxySubtree(
     const cache = docProxyCaches.get(handle);
     if (!cache || cache.size === 0) return;
     const exact = proxyCacheKey(basePath);
-    if (includeSelf) {
-        cache.delete(exact);
-    }
+    if (includeSelf) cache.delete(exact);
     const prefix = basePath.length === 0 ? '' : exact + '\0';
     for (const key of cache.keys()) {
-        if ((prefix === '' || key.startsWith(prefix)) && key !== exact) {
+        if ((prefix === '' || key.startsWith(prefix)) && key !== exact)
             cache.delete(key);
-        }
     }
 }
 
@@ -208,23 +199,19 @@ export function openRustDoc(input: string | Record<string, unknown>): number {
         const existingPath = (input as Record<symbol, (string | number)[]>)[
             RUST_DOC_PATH
         ];
-        if (!existingPath || existingPath.length === 0) {
-            return existingHandle;
-        }
+        if (!existingPath || existingPath.length === 0) return existingHandle;
     }
     if (input && typeof input === 'object') {
         const mapped = plainObjectToHandle.get(input);
-        if (mapped !== undefined && backend.doc_revision(mapped) > 0) {
+        if (mapped !== undefined && backend.doc_revision(mapped) > 0)
             return mapped;
-        }
     }
     const json =
         typeof input === 'string' ? input : JSON.stringify(input ?? {});
     const handle = backend.doc_open_json(json);
     getOrCreateLifetimeToken(handle);
-    if (input && typeof input === 'object') {
+    if (input && typeof input === 'object')
         plainObjectToHandle.set(input, handle);
-    }
     return handle;
 }
 
@@ -239,9 +226,7 @@ export function closeRustDoc(handle: number): boolean {
     dirtyCodepointGlyphs.delete(handle);
     docProxyCaches.delete(handle);
     const token = docLifetimeTokens.get(handle)?.deref();
-    if (token) {
-        docCleanupRegistry?.unregister(token);
-    }
+    if (token) docCleanupRegistry?.unregister(token);
     docLifetimeTokens.delete(handle);
     return getRustDocBackend().doc_close(handle);
 }
@@ -288,9 +273,7 @@ export function publishRustDocToSharedActiveFont(
             mergeIntoExisting
         );
     }
-    if (typeof backend.doc_publish_shared_active_font !== 'function') {
-        return 0;
-    }
+    if (typeof backend.doc_publish_shared_active_font !== 'function') return 0;
     return backend.doc_publish_shared_active_font(handle, mergeIntoExisting);
 }
 
@@ -299,20 +282,14 @@ export function publishSharedPreviewGlyphs(
     glyphNames: string[]
 ): number {
     const backend = getRustDocBackend();
-    if (typeof backend.doc_publish_shared_preview_glyphs !== 'function') {
+    if (typeof backend.doc_publish_shared_preview_glyphs !== 'function')
         return 0;
-    }
     return backend.doc_publish_shared_preview_glyphs(
         handle,
         JSON.stringify(glyphNames)
     );
 }
 
-/**
- * Evict only the mutated glyph indices from `glyphReadWindows` and advance
- * `win.rev` to match Rust's new `doc_revision(handle)` so unaffected cached
- * glyphs stay hot across Rust-side cascades.
- */
 function syncReadWindowAfterRustMutation(
     handle: number,
     mutatedGlyphNames: readonly string[]
@@ -322,9 +299,7 @@ function syncReadWindowAfterRustMutation(
     const backend = getRustDocBackend();
     for (const name of mutatedGlyphNames) {
         const idx = backend.doc_glyph_index_by_name(handle, name);
-        if (idx >= 0) {
-            win.glyphs.delete(idx);
-        }
+        if (idx >= 0) win.glyphs.delete(idx);
     }
     win.rev = backend.doc_revision(handle);
 }
@@ -350,9 +325,8 @@ export function runRustRecomposeCascade(
     try {
         let raw: string;
         if (hasFilter) {
-            if (typeof backend.doc_recompose_cascade_ex !== 'function') {
+            if (typeof backend.doc_recompose_cascade_ex !== 'function')
                 return null;
-            }
             raw = backend.doc_recompose_cascade_ex(
                 handle,
                 JSON.stringify(seedGlyphNames),
@@ -370,9 +344,8 @@ export function runRustRecomposeCascade(
                 publishMode
             );
         } else {
-            if (typeof backend.doc_recompose_cascade !== 'function') {
+            if (typeof backend.doc_recompose_cascade !== 'function')
                 return null;
-            }
             raw = backend.doc_recompose_cascade(
                 handle,
                 JSON.stringify(seedGlyphNames),
@@ -381,9 +354,8 @@ export function runRustRecomposeCascade(
             );
         }
         const mutated = raw ? (JSON.parse(raw) as string[]) : [];
-        if (mutated.length > 0) {
+        if (mutated.length > 0)
             syncReadWindowAfterRustMutation(handle, mutated);
-        }
         return mutated;
     } catch {
         return null;
@@ -417,9 +389,8 @@ export function runRustRecomposeCascadeWithDiff(
     }
 ): { mutated: string[]; diffs: RustCascadeLayerDiff[] } | null {
     const backend = getRustDocBackend();
-    if (typeof backend.doc_recompose_cascade_with_diff !== 'function') {
+    if (typeof backend.doc_recompose_cascade_with_diff !== 'function')
         return null;
-    }
     try {
         const raw = backend.doc_recompose_cascade_with_diff(
             handle,
@@ -441,9 +412,8 @@ export function runRustRecomposeCascadeWithDiff(
             mutated: string[];
             diffs: RustCascadeLayerDiff[];
         };
-        if (parsed.mutated.length > 0) {
+        if (parsed.mutated.length > 0)
             syncReadWindowAfterRustMutation(handle, parsed.mutated);
-        }
         return parsed;
     } catch {
         return null;
@@ -458,11 +428,8 @@ export function runRustRecomposeForKerningPairWithDiff(
     publishMode = 0
 ): { mutated: string[]; diffs: RustCascadeLayerDiff[] } | null {
     const backend = getRustDocBackend();
-    if (
-        typeof backend.doc_recompose_for_kerning_pair_with_diff !== 'function'
-    ) {
+    if (typeof backend.doc_recompose_for_kerning_pair_with_diff !== 'function')
         return null;
-    }
     try {
         const raw = backend.doc_recompose_for_kerning_pair_with_diff(
             handle,
@@ -475,9 +442,8 @@ export function runRustRecomposeForKerningPairWithDiff(
             mutated: string[];
             diffs: RustCascadeLayerDiff[];
         };
-        if (parsed.mutated.length > 0) {
+        if (parsed.mutated.length > 0)
             syncReadWindowAfterRustMutation(handle, parsed.mutated);
-        }
         return parsed;
     } catch {
         return null;
@@ -493,9 +459,8 @@ export function runRustRecomposeForKerningGroupMembershipWithDiff(
     if (
         typeof backend.doc_recompose_for_kerning_group_membership_with_diff !==
         'function'
-    ) {
+    )
         return null;
-    }
     try {
         const raw =
             backend.doc_recompose_for_kerning_group_membership_with_diff(
@@ -507,9 +472,8 @@ export function runRustRecomposeForKerningGroupMembershipWithDiff(
             mutated: string[];
             diffs: RustCascadeLayerDiff[];
         };
-        if (parsed.mutated.length > 0) {
+        if (parsed.mutated.length > 0)
             syncReadWindowAfterRustMutation(handle, parsed.mutated);
-        }
         return parsed;
     } catch {
         return null;
@@ -542,9 +506,8 @@ export function runRustGetAutomaticCompositionLayout(
     allowManual = false
 ): RustAutomaticCompositionLayout | null {
     const backend = getRustDocBackend();
-    if (typeof backend.doc_get_automatic_composition_layout !== 'function') {
+    if (typeof backend.doc_get_automatic_composition_layout !== 'function')
         return null;
-    }
     try {
         const raw = backend.doc_get_automatic_composition_layout(
             handle,
@@ -569,9 +532,8 @@ export function runRustGetAutomaticComponentTargetAnchorOptions(
     if (
         typeof backend.doc_get_automatic_component_target_anchor_options !==
         'function'
-    ) {
+    )
         return null;
-    }
     try {
         const raw = backend.doc_get_automatic_component_target_anchor_options(
             handle,
@@ -591,11 +553,8 @@ export function runRustPreflightManualComponentConversion(handle: number): {
     compositeGlyphCount: number;
 } | null {
     const backend = getRustDocBackend();
-    if (
-        typeof backend.doc_preflight_manual_component_conversion !== 'function'
-    ) {
+    if (typeof backend.doc_preflight_manual_component_conversion !== 'function')
         return null;
-    }
     try {
         const raw = backend.doc_preflight_manual_component_conversion(handle);
         if (!raw || raw === 'null') return null;
@@ -623,9 +582,8 @@ export function runRustOutlineCompatibility(
     incompatibleDrawingIds: string[];
 } | null {
     const backend = getRustDocBackend();
-    if (typeof backend.doc_calculate_outline_compatibility !== 'function') {
+    if (typeof backend.doc_calculate_outline_compatibility !== 'function')
         return null;
-    }
     try {
         const raw = backend.doc_calculate_outline_compatibility(
             handle,
@@ -657,9 +615,8 @@ export function runRustRecomposeForKerningPair(
     publishMode = 0
 ): string[] | null {
     const backend = getRustDocBackend();
-    if (typeof backend.doc_recompose_for_kerning_pair !== 'function') {
+    if (typeof backend.doc_recompose_for_kerning_pair !== 'function')
         return null;
-    }
     const raw = backend.doc_recompose_for_kerning_pair(
         handle,
         firstKey,
@@ -668,9 +625,7 @@ export function runRustRecomposeForKerningPair(
         publishMode
     );
     const mutated = raw ? (JSON.parse(raw) as string[]) : [];
-    if (mutated.length > 0) {
-        syncReadWindowAfterRustMutation(handle, mutated);
-    }
+    if (mutated.length > 0) syncReadWindowAfterRustMutation(handle, mutated);
     return mutated;
 }
 
@@ -682,18 +637,15 @@ export function runRustRecomposeForKerningGroupMembership(
     const backend = getRustDocBackend();
     if (
         typeof backend.doc_recompose_for_kerning_group_membership !== 'function'
-    ) {
+    )
         return null;
-    }
     const raw = backend.doc_recompose_for_kerning_group_membership(
         handle,
         JSON.stringify(glyphNames),
         publishMode
     );
     const mutated = raw ? (JSON.parse(raw) as string[]) : [];
-    if (mutated.length > 0) {
-        syncReadWindowAfterRustMutation(handle, mutated);
-    }
+    if (mutated.length > 0) syncReadWindowAfterRustMutation(handle, mutated);
     return mutated;
 }
 
@@ -707,9 +659,7 @@ export function runRustMoveAnchorAndCascade(
     publishMode = 0
 ): string[] | null {
     const backend = getRustDocBackend();
-    if (typeof backend.doc_move_anchor_and_cascade !== 'function') {
-        return null;
-    }
+    if (typeof backend.doc_move_anchor_and_cascade !== 'function') return null;
     try {
         const raw = backend.doc_move_anchor_and_cascade(
             handle,
@@ -721,9 +671,8 @@ export function runRustMoveAnchorAndCascade(
             publishMode
         );
         const mutated = raw ? (JSON.parse(raw) as string[]) : [];
-        if (mutated.length > 0) {
+        if (mutated.length > 0)
             syncReadWindowAfterRustMutation(handle, mutated);
-        }
         return mutated;
     } catch {
         return null;
@@ -738,9 +687,7 @@ export function runRustSetLsbAndCascade(
     publishMode = 0
 ): string[] | null {
     const backend = getRustDocBackend();
-    if (typeof backend.doc_set_lsb_and_cascade !== 'function') {
-        return null;
-    }
+    if (typeof backend.doc_set_lsb_and_cascade !== 'function') return null;
     try {
         const raw = backend.doc_set_lsb_and_cascade(
             handle,
@@ -750,9 +697,8 @@ export function runRustSetLsbAndCascade(
             publishMode
         );
         const mutated = raw ? (JSON.parse(raw) as string[]) : [];
-        if (mutated.length > 0) {
+        if (mutated.length > 0)
             syncReadWindowAfterRustMutation(handle, mutated);
-        }
         return mutated;
     } catch {
         return null;
@@ -767,9 +713,7 @@ export function runRustSetRsbAndCascade(
     publishMode = 0
 ): string[] | null {
     const backend = getRustDocBackend();
-    if (typeof backend.doc_set_rsb_and_cascade !== 'function') {
-        return null;
-    }
+    if (typeof backend.doc_set_rsb_and_cascade !== 'function') return null;
     try {
         const raw = backend.doc_set_rsb_and_cascade(
             handle,
@@ -779,9 +723,8 @@ export function runRustSetRsbAndCascade(
             publishMode
         );
         const mutated = raw ? (JSON.parse(raw) as string[]) : [];
-        if (mutated.length > 0) {
+        if (mutated.length > 0)
             syncReadWindowAfterRustMutation(handle, mutated);
-        }
         return mutated;
     } catch {
         return null;
@@ -796,9 +739,7 @@ export function runRustSetWidthAndCascade(
     publishMode = 0
 ): string[] | null {
     const backend = getRustDocBackend();
-    if (typeof backend.doc_set_width_and_cascade !== 'function') {
-        return null;
-    }
+    if (typeof backend.doc_set_width_and_cascade !== 'function') return null;
     try {
         const raw = backend.doc_set_width_and_cascade(
             handle,
@@ -808,9 +749,8 @@ export function runRustSetWidthAndCascade(
             publishMode
         );
         const mutated = raw ? (JSON.parse(raw) as string[]) : [];
-        if (mutated.length > 0) {
+        if (mutated.length > 0)
             syncReadWindowAfterRustMutation(handle, mutated);
-        }
         return mutated;
     } catch {
         return null;
@@ -828,9 +768,7 @@ export function runRustMoveNodeAndCascade(
     publishMode = 0
 ): string[] | null {
     const backend = getRustDocBackend();
-    if (typeof backend.doc_move_node_and_cascade !== 'function') {
-        return null;
-    }
+    if (typeof backend.doc_move_node_and_cascade !== 'function') return null;
     try {
         const raw = backend.doc_move_node_and_cascade(
             handle,
@@ -843,9 +781,8 @@ export function runRustMoveNodeAndCascade(
             publishMode
         );
         const mutated = raw ? (JSON.parse(raw) as string[]) : [];
-        if (mutated.length > 0) {
+        if (mutated.length > 0)
             syncReadWindowAfterRustMutation(handle, mutated);
-        }
         return mutated;
     } catch {
         return null;
@@ -859,9 +796,7 @@ export function runRustResolveLtrKerning(
     rightGlyph: string
 ): number | null {
     const backend = getRustDocBackend();
-    if (typeof backend.doc_resolve_ltr_kerning !== 'function') {
-        return null;
-    }
+    if (typeof backend.doc_resolve_ltr_kerning !== 'function') return null;
     return backend.doc_resolve_ltr_kerning(
         handle,
         stationId,
@@ -893,9 +828,7 @@ function isArrayIndexKey(prop: string | symbol): number | null {
     if (typeof prop !== 'string') return null;
     if (prop.length === 0) return null;
     const n = Number(prop);
-    if (Number.isInteger(n) && n >= 0 && String(n) === prop) {
-        return n;
-    }
+    if (Number.isInteger(n) && n >= 0 && String(n) === prop) return n;
     return null;
 }
 
@@ -1001,9 +934,7 @@ function readCachedGlyphObject(
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     if (win.glyphs.size >= MAX_GLYPH_READ_WINDOW) {
         const oldestKey = win.glyphs.keys().next().value;
-        if (oldestKey !== undefined) {
-            win.glyphs.delete(oldestKey);
-        }
+        if (oldestKey !== undefined) win.glyphs.delete(oldestKey);
     }
     win.glyphs.set(glyphIdx, parsed);
     return parsed;
@@ -1034,9 +965,8 @@ function readCachedMetaField(
 ): { hit: true; value: unknown } | { hit: false } {
     if (!CACHED_SMALL_META_KEYS.has(key)) return { hit: false };
     const win = getDocReadWindow(backend, handle);
-    if (win.metaFields.has(key)) {
+    if (win.metaFields.has(key))
         return { hit: true, value: win.metaFields.get(key) };
-    }
     const raw = backend.doc_get_path_json(handle, JSON.stringify([key]));
     const parsed = raw ? JSON.parse(raw) : undefined;
     win.metaFields.set(key, parsed);
@@ -1050,9 +980,8 @@ function stepPlainValue(
 ): unknown {
     let cur: unknown = root;
     for (let i = startIdx; i < path.length; i++) {
-        if (cur === null || cur === undefined || typeof cur !== 'object') {
+        if (cur === null || cur === undefined || typeof cur !== 'object')
             return undefined;
-        }
         cur = (cur as Record<string | number, unknown>)[path[i]];
     }
     return cur;
@@ -1065,12 +994,10 @@ function readCachedGlyphCodepoints(
 ): number[] | undefined {
     const win = getDocReadWindow(backend, handle);
     const cachedGlyph = win.glyphs.get(glyphIdx);
-    if (cachedGlyph !== undefined) {
+    if (cachedGlyph !== undefined)
         return cachedGlyph.codepoints as number[] | undefined;
-    }
-    if (win.glyphCodepoints.has(glyphIdx)) {
+    if (win.glyphCodepoints.has(glyphIdx))
         return win.glyphCodepoints.get(glyphIdx);
-    }
     const name = readCachedGlyphName(backend, handle, glyphIdx);
     const isDirtyCodepoints =
         Boolean(name) &&
@@ -1098,15 +1025,12 @@ function readCachedGlyphCodepoints(
                         typeof rec.name !== 'string' ||
                         !rec.name ||
                         !Array.isArray(rec.codepoints)
-                    ) {
+                    )
                         continue;
-                    }
                     byName.set(rec.name, rec.codepoints as number[]);
                 }
                 win.catalogCodepointsByName = byName.size > 0 ? byName : null;
-            } else {
-                win.catalogCodepointsByName = null;
-            }
+            } else win.catalogCodepointsByName = null;
         }
         if (
             win.catalogCodepointsByName !== null &&
@@ -1177,34 +1101,28 @@ function readValueOrProxy(
     // Fast zero-serialization paths for glyph array entries and scalar headers.
     if (path[0] === 'glyphs' && typeof path[1] === 'number') {
         if (path.length === 2) {
-            if (path[1] < 0 || path[1] >= backend.doc_glyph_count(handle)) {
+            if (path[1] < 0 || path[1] >= backend.doc_glyph_count(handle))
                 return undefined;
-            }
             return createRustDocObjectProxy(backend, handle, path);
         }
-        if (path.length === 3 && path[2] === 'name') {
+        if (path.length === 3 && path[2] === 'name')
             return readCachedGlyphName(backend, handle, path[1]);
-        }
         if (path.length === 3 && (path[2] === 'id' || path[2] === 'category')) {
             const win = getDocReadWindow(backend, handle);
             const cachedGlyph = win.glyphs.get(path[1]);
-            if (cachedGlyph !== undefined) {
-                return cachedGlyph[path[2]];
-            }
+            if (cachedGlyph !== undefined) return cachedGlyph[path[2]];
             return backend.doc_get_str(handle, encodePath(path));
         }
     }
     const cached = readCachedPlainAtPath(backend, handle, path);
     if (cached.hit) {
         const val = cached.value;
-        if (val === null || val === undefined || typeof val !== 'object') {
+        if (val === null || val === undefined || typeof val !== 'object')
             return val;
-        }
         return Array.isArray(val)
             ? createRustDocArrayProxy(backend, handle, path)
             : createRustDocObjectProxy(backend, handle, path);
     }
-
     const pJson = encodePath(path);
     const kind = backend.doc_value_kind(handle, pJson);
     switch (kind) {
@@ -1235,13 +1153,10 @@ function safeJsonStringify(value: unknown): string | undefined {
     } catch {
         const seen = new WeakSet<object>();
         return JSON.stringify(value, (_k, v) => {
-            if (typeof v === 'function' || typeof v === 'symbol') {
+            if (typeof v === 'function' || typeof v === 'symbol')
                 return undefined;
-            }
             if (v && typeof v === 'object') {
-                if (seen.has(v)) {
-                    return undefined;
-                }
+                if (seen.has(v)) return undefined;
                 seen.add(v);
             }
             return v;
@@ -1270,7 +1185,6 @@ function patchReadWindowAfterGlyphWrite(
                   ? (win!.glyphs.get(path[1])!.name as string)
                   : undefined))
             : undefined;
-
     if (isWarmWin && win) {
         const nextRev = backend.doc_revision(handle);
         if (
@@ -1326,29 +1240,21 @@ function patchReadWindowAfterGlyphWrite(
                         // Evict only this one glyph so metaFields & glyphNames stay warm
                         win.glyphs.delete(gIdx);
                     }
-                } else {
-                    win.glyphs.delete(gIdx);
-                }
+                } else win.glyphs.delete(gIdx);
             }
             if (path.length === 3 && path[2] === 'name') {
                 win.glyphCodepoints.delete(gIdx);
                 if (win.glyphNames) {
-                    if (typeof value === 'string') {
-                        win.glyphNames[gIdx] = value;
-                    } else {
-                        win.glyphNames = null;
-                    }
+                    if (typeof value === 'string') win.glyphNames[gIdx] = value;
+                    else win.glyphNames = null;
                 }
             }
             if (path[2] === 'codepoints') {
                 win.glyphCodepoints.delete(gIdx);
                 if (win.catalogCodepointsByName) {
                     const gName = win.glyphNames?.[gIdx];
-                    if (gName) {
-                        win.catalogCodepointsByName.delete(gName);
-                    } else {
-                        win.catalogCodepointsByName = undefined;
-                    }
+                    if (gName) win.catalogCodepointsByName.delete(gName);
+                    else win.catalogCodepointsByName = undefined;
                 }
             }
             win.rev = nextRev;
@@ -1360,9 +1266,8 @@ function patchReadWindowAfterGlyphWrite(
             const gIdx = path[1];
             win.glyphs.delete(gIdx);
             win.glyphCodepoints.delete(gIdx);
-            if (win.catalogCodepointsByName) {
+            if (win.catalogCodepointsByName)
                 win.catalogCodepointsByName = undefined;
-            }
             if (win.glyphNames) {
                 const newName =
                     !isDelete &&
@@ -1371,11 +1276,9 @@ function patchReadWindowAfterGlyphWrite(
                     typeof (value as Record<string, unknown>).name === 'string'
                         ? ((value as Record<string, unknown>).name as string)
                         : null;
-                if (newName !== null && gIdx < win.glyphNames.length) {
+                if (newName !== null && gIdx < win.glyphNames.length)
                     win.glyphNames[gIdx] = newName;
-                } else {
-                    win.glyphNames = null;
-                }
+                else win.glyphNames = null;
             }
             win.rev = nextRev;
         } else if (
@@ -1398,22 +1301,18 @@ function patchReadWindowAfterGlyphWrite(
                     let kernObj = master[kernField] as
                         Record<string | number, unknown> | undefined;
                     if (isDelete) {
-                        if (kernObj && typeof kernObj === 'object') {
+                        if (kernObj && typeof kernObj === 'object')
                             delete kernObj[pairKey];
-                        }
                     } else if (value === null || typeof value !== 'object') {
                         if (!kernObj || typeof kernObj !== 'object') {
                             kernObj = {};
                             master[kernField] = kernObj;
                         }
                         kernObj[pairKey] = value;
-                    } else {
-                        win.metaFields.delete('masters');
-                    }
+                    } else win.metaFields.delete('masters');
                 } else if (master && path.length === 3) {
-                    if (isDelete) {
-                        delete master[path[2]];
-                    } else if (
+                    if (isDelete) delete master[path[2]];
+                    else if (
                         value &&
                         typeof value === 'object' &&
                         getRustDocHandle(value) === null
@@ -1427,12 +1326,8 @@ function patchReadWindowAfterGlyphWrite(
                         } catch {
                             win.metaFields.delete('masters');
                         }
-                    } else {
-                        win.metaFields.delete('masters');
-                    }
-                } else {
-                    win.metaFields.delete('masters');
-                }
+                    } else win.metaFields.delete('masters');
+                } else win.metaFields.delete('masters');
             }
             win.rev = nextRev;
         } else if (
@@ -1448,15 +1343,14 @@ function patchReadWindowAfterGlyphWrite(
             win.rev = nextRev;
         }
     }
-
     // Update dirtyCodepointGlyphs after warm-window patching so any fallback
     // readCachedGlyphName() sees the updated revision and never wipes `win`.
     if (
         (path.length === 1 && path[0] === 'glyphs') ||
         (path.length >= 1 && path[0] === 'glyphCatalog')
-    ) {
+    )
         dirtyCodepointGlyphs.delete(handle);
-    } else if (
+    else if (
         path.length >= 3 &&
         path[0] === 'glyphs' &&
         typeof path[1] === 'number' &&
@@ -1472,17 +1366,14 @@ function patchReadWindowAfterGlyphWrite(
         typeof path[1] === 'number' &&
         path[2] === 'name'
     ) {
-        if (!isDelete && typeof value === 'string' && value) {
+        if (!isDelete && typeof value === 'string' && value)
             markGlyphCodepointsDirty(handle, value);
-        }
     } else if (
         path.length === 2 &&
         path[0] === 'glyphs' &&
         typeof path[1] === 'number'
     ) {
-        if (oldGlyphName) {
-            markGlyphCodepointsDirty(handle, oldGlyphName);
-        }
+        if (oldGlyphName) markGlyphCodepointsDirty(handle, oldGlyphName);
         if (
             !isDelete &&
             value &&
@@ -1517,11 +1408,8 @@ function patchReadWindowAfterSubArrayMutation(
                 win.glyphCodepoints.delete(gIdx);
                 if (win.catalogCodepointsByName) {
                     const gName = win.glyphNames?.[gIdx];
-                    if (gName) {
-                        win.catalogCodepointsByName.delete(gName);
-                    } else {
-                        win.catalogCodepointsByName = undefined;
-                    }
+                    if (gName) win.catalogCodepointsByName.delete(gName);
+                    else win.catalogCodepointsByName = undefined;
                 }
             }
             win.rev = nextRev;
@@ -1543,10 +1431,9 @@ function patchReadWindowAfterSubArrayMutation(
             win.rev = nextRev;
         }
     }
-
-    if (basePath.length >= 1 && basePath[0] === 'glyphCatalog') {
+    if (basePath.length >= 1 && basePath[0] === 'glyphCatalog')
         dirtyCodepointGlyphs.delete(handle);
-    } else if (
+    else if (
         basePath.length >= 3 &&
         basePath[0] === 'glyphs' &&
         typeof basePath[1] === 'number' &&
@@ -1591,9 +1478,9 @@ function writeValueAtPath(
             path[4] === 'width' &&
             typeof path[1] === 'number' &&
             typeof path[3] === 'number'
-        ) {
+        )
             ok = backend.doc_drawing_set_width(handle, path[1], path[3], value);
-        } else if (
+        else if (
             path.length === 9 &&
             path[0] === 'glyphs' &&
             path[2] === 'layers' &&
@@ -1673,9 +1560,7 @@ function writeValueAtPath(
                 Number.isNaN(curX) ? 0 : curX,
                 Number.isNaN(curY) ? 0 : curY
             );
-        } else {
-            ok = backend.doc_set_f64(handle, encodePath(path), value);
-        }
+        } else ok = backend.doc_set_f64(handle, encodePath(path), value);
         if (ok) {
             patchReadWindowAfterGlyphWrite(
                 backend,
@@ -1742,9 +1627,8 @@ function writeValueAtPath(
         }
         return ok;
     }
-    if (value !== null && typeof value === 'object') {
+    if (value !== null && typeof value === 'object')
         invalidateProxySubtree(handle, path, true);
-    }
     const ok = backend.doc_set_path_json(handle, encodePath(path), jsonVal);
     if (ok) {
         patchReadWindowAfterGlyphWrite(
@@ -1765,13 +1649,11 @@ function getArrayLengthFast(
     handle: number,
     path: (string | number)[]
 ): number {
-    if (path.length === 1 && path[0] === 'glyphs') {
+    if (path.length === 1 && path[0] === 'glyphs')
         return backend.doc_glyph_count(handle);
-    }
     const cached = readCachedPlainAtPath(backend, handle, path);
-    if (cached.hit) {
+    if (cached.hit)
         return Array.isArray(cached.value) ? cached.value.length : 0;
-    }
     return Math.max(0, backend.doc_array_len(handle, encodePath(path)));
 }
 
@@ -1782,21 +1664,17 @@ function createRustDocArrayProxy(
 ): unknown[] {
     const cacheKey = proxyCacheKey(basePath);
     const cached = getInternedProxy(handle, cacheKey, true);
-    if (cached) {
-        return cached as unknown[];
-    }
+    if (cached) return cached as unknown[];
     let pJsonCache: string | null = null;
     const getPJson = (): string => (pJsonCache ??= encodePath(basePath));
     const lifetimeToken = getOrCreateLifetimeToken(handle);
     const target: unknown[] = [];
-
     const proxy: unknown[] = new Proxy(target, {
         get(_t, prop, receiver) {
             if (prop === RUST_DOC_HANDLE) return handle;
             if (prop === RUST_DOC_PATH) return basePath;
-            if (prop === 'length') {
+            if (prop === 'length')
                 return getArrayLengthFast(backend, handle, basePath);
-            }
             if (prop === 'toJSON') {
                 return () => {
                     const cached = readCachedPlainAtPath(
@@ -1804,9 +1682,7 @@ function createRustDocArrayProxy(
                         handle,
                         basePath
                     );
-                    if (cached.hit) {
-                        return cached.value ?? [];
-                    }
+                    if (cached.hit) return cached.value ?? [];
                     return (
                         parseJsonOrUndefined(
                             backend.doc_get_path_json(handle, getPJson())
@@ -1836,9 +1712,8 @@ function createRustDocArrayProxy(
                             safeJsonStringify(item) ?? 'null'
                         );
                     }
-                    if (basePath.length === 1 && basePath[0] === 'glyphs') {
+                    if (basePath.length === 1 && basePath[0] === 'glyphs')
                         markInsertedGlyphItemsDirty(handle, items);
-                    }
                     const win = glyphReadWindows.get(handle);
                     if (
                         win &&
@@ -1934,9 +1809,8 @@ function createRustDocArrayProxy(
                         0,
                         JSON.stringify(items)
                     );
-                    if (basePath.length === 1 && basePath[0] === 'glyphs') {
+                    if (basePath.length === 1 && basePath[0] === 'glyphs')
                         markInsertedGlyphItemsDirty(handle, items);
-                    }
                     patchReadWindowAfterSubArrayMutation(
                         backend,
                         handle,
@@ -1970,9 +1844,8 @@ function createRustDocArrayProxy(
                         dc,
                         JSON.stringify(items)
                     );
-                    if (basePath.length === 1 && basePath[0] === 'glyphs') {
+                    if (basePath.length === 1 && basePath[0] === 'glyphs')
                         markInsertedGlyphItemsDirty(handle, items);
-                    }
                     const win = glyphReadWindows.get(handle);
                     if (
                         win &&
@@ -2012,11 +1885,8 @@ function createRustDocArrayProxy(
                     const materialized = (parseJsonOrUndefined(
                         backend.doc_get_path_json(handle, getPJson())
                     ) ?? []) as unknown[];
-                    if (prop === 'reverse') {
-                        materialized.reverse();
-                    } else {
-                        materialized.sort(compareFn);
-                    }
+                    if (prop === 'reverse') materialized.reverse();
+                    else materialized.sort(compareFn);
                     invalidateProxySubtree(handle, basePath, false);
                     backend.doc_set_path_json(
                         handle,
@@ -2032,18 +1902,14 @@ function createRustDocArrayProxy(
                     return receiver;
                 };
             }
-
             const idx = isArrayIndexKey(prop);
             if (idx !== null) {
                 const len = getArrayLengthFast(backend, handle, basePath);
                 if (idx >= len) return undefined;
                 return readValueOrProxy(backend, handle, [...basePath, idx]);
             }
-
             const protoVal = Reflect.get(Array.prototype, prop, receiver);
-            if (typeof protoVal === 'function') {
-                return protoVal.bind(receiver);
-            }
+            if (typeof protoVal === 'function') return protoVal.bind(receiver);
             return protoVal;
         },
         set(_t, prop, value) {
@@ -2081,21 +1947,17 @@ function createRustDocArrayProxy(
                 prop === 'length' ||
                 prop === RUST_DOC_HANDLE ||
                 prop === RUST_DOC_PATH
-            ) {
+            )
                 return true;
-            }
             const idx = isArrayIndexKey(prop);
-            if (idx !== null) {
+            if (idx !== null)
                 return idx < getArrayLengthFast(backend, handle, basePath);
-            }
             return prop in Array.prototype;
         },
         ownKeys() {
             const len = getArrayLengthFast(backend, handle, basePath);
             const keys: string[] = new Array(len + 1);
-            for (let i = 0; i < len; i++) {
-                keys[i] = String(i);
-            }
+            for (let i = 0; i < len; i++) keys[i] = String(i);
             keys[len] = 'length';
             return keys;
         },
@@ -2126,7 +1988,6 @@ function createRustDocArrayProxy(
             return undefined;
         }
     });
-
     proxyLifetimeRetainer.set(proxy, lifetimeToken);
     internProxy(handle, cacheKey, true, proxy);
     return proxy;
@@ -2139,14 +2000,11 @@ function createRustDocObjectProxy(
 ): Record<string, unknown> {
     const cacheKey = proxyCacheKey(basePath);
     const cached = getInternedProxy(handle, cacheKey, false);
-    if (cached) {
-        return cached as Record<string, unknown>;
-    }
+    if (cached) return cached as Record<string, unknown>;
     let pJsonCache: string | null = null;
     const getPJson = (): string => (pJsonCache ??= encodePath(basePath));
     const lifetimeToken = getOrCreateLifetimeToken(handle);
     const target: Record<string, unknown> = {};
-
     const proxy = new Proxy(target, {
         get(_t, prop) {
             if (prop === RUST_DOC_HANDLE) return handle;
@@ -2158,9 +2016,7 @@ function createRustDocObjectProxy(
                         handle,
                         basePath
                     );
-                    if (cached.hit) {
-                        return cached.value ?? {};
-                    }
+                    if (cached.hit) return cached.value ?? {};
                     return (
                         parseJsonOrUndefined(
                             basePath.length === 0
@@ -2170,17 +2026,15 @@ function createRustDocObjectProxy(
                     );
                 };
             }
-            if (typeof prop === 'symbol') {
+            if (typeof prop === 'symbol')
                 return Reflect.get(Object.prototype, prop);
-            }
             if (
                 prop === 'valueOf' ||
                 prop === 'toString' ||
                 prop === 'hasOwnProperty' ||
                 prop === 'constructor'
-            ) {
+            )
                 return Reflect.get(Object.prototype, prop);
-            }
             return readValueOrProxy(backend, handle, [...basePath, prop]);
         },
         set(_t, prop, value) {
@@ -2242,9 +2096,8 @@ function createRustDocObjectProxy(
                     !cached.value ||
                     typeof cached.value !== 'object' ||
                     !Object.prototype.hasOwnProperty.call(cached.value, prop)
-                ) {
+                )
                     return undefined;
-                }
                 return {
                     value: readValueOrProxy(backend, handle, [
                         ...basePath,
@@ -2255,11 +2108,8 @@ function createRustDocObjectProxy(
                     configurable: true
                 };
             }
-            if (
-                !backend.doc_has_path(handle, encodePath([...basePath, prop]))
-            ) {
+            if (!backend.doc_has_path(handle, encodePath([...basePath, prop])))
                 return undefined;
-            }
             return {
                 value: readValueOrProxy(backend, handle, [...basePath, prop]),
                 writable: true,
@@ -2268,7 +2118,6 @@ function createRustDocObjectProxy(
             };
         }
     });
-
     proxyLifetimeRetainer.set(proxy, lifetimeToken);
     internProxy(handle, cacheKey, false, proxy);
     return proxy;
@@ -2364,17 +2213,14 @@ export function hydrateLocalGlyphsFromSharedWorkerInRust(
     if (
         typeof backend.ydoc_hydrate_local_glyphs_from_shared_worker !==
         'function'
-    ) {
+    )
         return null;
-    }
     const packed = backend.ydoc_hydrate_local_glyphs_from_shared_worker(
         handle,
         JSON.stringify(pairs),
         clientIdBase
     );
-    if (!packed || packed.byteLength < 4) {
-        return null;
-    }
+    if (!packed || packed.byteLength < 4) return null;
     return decodeHydratedGlyphShardBatch(handle, packed);
 }
 
@@ -2385,12 +2231,10 @@ export function hydrateLocalGlyphsFromSharedWorkerInRust(
  * proxies are present).
  */
 export function unwrapRustDocProxiesForStructuredClone<T>(value: T): T {
-    if (value === null || value === undefined || typeof value !== 'object') {
+    if (value === null || value === undefined || typeof value !== 'object')
         return value;
-    }
-    if (getRustDocHandle(value) !== null) {
+    if (getRustDocHandle(value) !== null)
         return JSON.parse(JSON.stringify(value)) as T;
-    }
     if (
         ArrayBuffer.isView(value) ||
         value instanceof ArrayBuffer ||
@@ -2402,9 +2246,8 @@ export function unwrapRustDocProxiesForStructuredClone<T>(value: T): T {
         value instanceof RegExp ||
         value instanceof Map ||
         value instanceof Set
-    ) {
+    )
         return value;
-    }
     if (Array.isArray(value)) {
         let changed = false;
         const out = new Array<unknown>(value.length);
@@ -2417,9 +2260,7 @@ export function unwrapRustDocProxiesForStructuredClone<T>(value: T): T {
         return (changed ? out : value) as T;
     }
     const proto = Object.getPrototypeOf(value);
-    if (proto !== Object.prototype && proto !== null) {
-        return value;
-    }
+    if (proto !== Object.prototype && proto !== null) return value;
     const obj = value as Record<string, unknown>;
     let changed = false;
     const keys = Object.keys(obj);

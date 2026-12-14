@@ -1,7 +1,3 @@
-/**
- * CloudAdapter shard seed/hydrate (HTTP pack + per-shard).
- * Installed onto CloudAdapter.prototype from cloud-adapter.ts.
- */
 import type { EncodedShard } from './filesystem-plugins/cloud-document-set';
 import { FONT_CORE_DOCUMENT_ID } from './filesystem-plugins/cloud-document-set';
 import {
@@ -63,9 +59,6 @@ const console = new Logger('CloudAdapterShardIo');
 
 type PackChannel = 'pack seed failed' | 'pack hydrate failed';
 
-/** Browser console, not the in-app logger. Seed and hydrate failures land here
- * with the room's phase, status, and debug payload so the next failure is
- * visible without a worker tail. */
 function logCloudPackFailure(
     channel: PackChannel,
     detail: Record<string, unknown>
@@ -131,9 +124,7 @@ function errorFromPackErrorFrame(
         packError.receipt,
         undefined
     );
-    if (refusal) {
-        return refusal;
-    }
+    if (refusal) return refusal;
     if (
         typeof packError.receipt.status === 'number' ||
         typeof packError.receipt.code === 'string' ||
@@ -181,9 +172,8 @@ function parseSeedAttestation(
         typeof receipt.checkpointObjectKey !== 'string' ||
         typeof sha256 !== 'string' ||
         typeof byteLength !== 'number'
-    ) {
+    )
         return null;
-    }
     return {
         shardId,
         checkpointObjectKey: receipt.checkpointObjectKey,
@@ -217,13 +207,9 @@ async function readPackResponseStream(
             throwIfAborted(signal);
             const { done, value } = await reader.read();
             if (value) {
-                for (const frame of parser.push(value)) {
-                    await onFrame(frame);
-                }
+                for (const frame of parser.push(value)) await onFrame(frame);
             }
-            if (done) {
-                break;
-            }
+            if (done) break;
         }
         parser.finish();
     } catch (streamError) {
@@ -251,9 +237,7 @@ async function recordPackShardProgress(
         ...cursor,
         shardId
     });
-    if (cursor.completed % 64 === 0) {
-        await yieldToUi();
-    }
+    if (cursor.completed % 64 === 0) await yieldToUi();
     throwIfAborted(options?.signal);
 }
 
@@ -336,12 +320,9 @@ async function fetchPackResponseStream(
         }
         throw new Error('pack unsupported');
     }
-    if (!response.ok) {
-        await throwPackHttpError(response, channel, prefix);
-    }
-    if (!response.body) {
+    if (!response.ok) await throwPackHttpError(response, channel, prefix);
+    if (!response.body)
         throw new Error(`${prefix}: ${response.status} empty body`);
-    }
     return { response, body: response.body };
 }
 
@@ -369,9 +350,7 @@ async function runPackAttempts<R>(options: {
                 retryable,
                 message
             });
-            if (!retryable) {
-                throw error;
-            }
+            if (!retryable) throw error;
             await waitForRetry(
                 retryDelayWithRetryAfterMs(
                     options.baseDelayMs * 2 ** attempt,
@@ -424,9 +403,7 @@ function collectPackSeedFrame(
         );
         return;
     }
-    if (frame.type !== PACK_FRAME_TYPE.RECEIPT || !frame.receipt) {
-        return;
-    }
+    if (frame.type !== PACK_FRAME_TYPE.RECEIPT || !frame.receipt) return;
     const receipt = frame.receipt;
     const shardId = String(receipt.shardId || frame.shardId || '');
     const attestation = parseSeedAttestation(shardId, receipt);
@@ -508,9 +485,7 @@ export const cloudAdapterShardIoMethods = {
         glyphCount: number,
         signal?: AbortSignal
     ): Promise<void> {
-        if (this._saveGrant || !this._assetId || !this._websiteBaseUrl) {
-            return;
-        }
+        if (this._saveGrant || !this._assetId || !this._websiteBaseUrl) return;
         throwIfAborted(signal);
         try {
             const response = await fetch(
@@ -526,17 +501,11 @@ export const cloudAdapterShardIoMethods = {
                     signal: abortSignalWithTimeout(signal, 15_000)
                 }
             );
-            if (!response.ok) {
-                return;
-            }
+            if (!response.ok) return;
             const data = (await response.json()) as { grant?: unknown } | null;
-            if (data?.grant) {
-                this._saveGrant = data.grant;
-            }
+            if (data?.grant) this._saveGrant = data.grant;
         } catch (error) {
-            if (signal?.aborted) {
-                throw error;
-            }
+            if (signal?.aborted) throw error;
             /* The room still accepts a per-pack authorize grant. */
         }
     },
@@ -563,17 +532,13 @@ export const cloudAdapterShardIoMethods = {
                 signal?.removeEventListener('abort', onAbort);
             };
             const finishResolve = () => {
-                if (settled) {
-                    return;
-                }
+                if (settled) return;
                 settled = true;
                 cleanup();
                 resolve();
             };
             const finishReject = (error: unknown) => {
-                if (settled) {
-                    return;
-                }
+                if (settled) return;
                 settled = true;
                 cleanup();
                 reject(error);
@@ -587,9 +552,7 @@ export const cloudAdapterShardIoMethods = {
             }
             signal?.addEventListener('abort', onAbort, { once: true });
             const launch = () => {
-                if (settled) {
-                    return;
-                }
+                if (settled) return;
                 if (signal?.aborted) {
                     onAbort();
                     return;
@@ -599,11 +562,8 @@ export const cloudAdapterShardIoMethods = {
                         firstFatalError) &&
                     inFlight === 0
                 ) {
-                    if (firstFatalError) {
-                        finishReject(firstFatalError);
-                    } else {
-                        finishResolve();
-                    }
+                    if (firstFatalError) finishReject(firstFatalError);
+                    else finishResolve();
                     return;
                 }
                 while (
@@ -618,21 +578,15 @@ export const cloudAdapterShardIoMethods = {
                     const index = fromRetry ? retryQueue[0].index : cursor;
                     const bytes = byteLengthOf(batch);
                     const alone = exclusive(batch);
-                    if (alone && inFlight > 0) {
-                        break;
-                    }
+                    if (alone && inFlight > 0) break;
                     if (
                         !alone &&
                         inFlight > 0 &&
                         inFlightBytes + bytes > CLIENT_PACK_INFLIGHT_BYTES
-                    ) {
+                    )
                         break;
-                    }
-                    if (fromRetry) {
-                        retryQueue.shift();
-                    } else {
-                        cursor += 1;
-                    }
+                    if (fromRetry) retryQueue.shift();
+                    else cursor += 1;
                     inFlight += 1;
                     inFlightBytes += bytes;
                     console.log('pack in flight', {
@@ -678,26 +632,20 @@ export const cloudAdapterShardIoMethods = {
                                     ? error
                                     : new Error(message);
                             results[index] = err;
-                            if (!firstFatalError) {
-                                firstFatalError = err;
-                            }
+                            if (!firstFatalError) firstFatalError = err;
                         })
                         .finally(() => {
                             inFlight -= 1;
                             inFlightBytes -= bytes;
                             launch();
                         });
-                    if (alone) {
-                        break;
-                    }
+                    if (alone) break;
                 }
             };
             launch();
         });
         const failure = results.find((result) => result instanceof Error);
-        if (failure) {
-            throw failure;
-        }
+        if (failure) throw failure;
         return results as R[];
     },
     async seedDocumentSet(
@@ -778,12 +726,9 @@ export const cloudAdapterShardIoMethods = {
         let coreCheckpointLogId: number | null = null;
         const attestations: CloudSeededShardAttestation[] = [];
         for (const row of rows) {
-            if (row.coreCheckpointLogId !== null) {
+            if (row.coreCheckpointLogId !== null)
                 coreCheckpointLogId = row.coreCheckpointLogId;
-            }
-            if (row.attestation) {
-                attestations.push(row.attestation);
-            }
+            if (row.attestation) attestations.push(row.attestation);
         }
         console.log('seed done', {
             packs: batches.length,
@@ -873,9 +818,8 @@ export const cloudAdapterShardIoMethods = {
                     );
                     throwIfAborted(options?.signal);
                     remainingFrames.push(...chunkFrames);
-                    if (chunkStart + HASH_CHUNK_SIZE < state.remaining.length) {
+                    if (chunkStart + HASH_CHUNK_SIZE < state.remaining.length)
                         await yieldToUi();
-                    }
                 }
                 const remainingBody = encodePackBody(remainingFrames);
                 const assemblyMs = Math.round(
@@ -920,9 +864,7 @@ export const cloudAdapterShardIoMethods = {
                 });
                 const rows: SeedRowResult[] = [];
                 const commitLandedSeedRows = () => {
-                    if (!rows.length) {
-                        return;
-                    }
+                    if (!rows.length) return;
                     const existingIds = new Set(
                         allRows
                             .map((row) => row.attestation?.shardId)
@@ -930,9 +872,7 @@ export const cloudAdapterShardIoMethods = {
                     );
                     for (const row of rows) {
                         const shardId = row.attestation?.shardId;
-                        if (shardId && existingIds.has(shardId)) {
-                            continue;
-                        }
+                        if (shardId && existingIds.has(shardId)) continue;
                         if (shardId) {
                             existingIds.add(shardId);
                             encodedFramesById.delete(shardId);
@@ -1059,9 +999,8 @@ export const cloudAdapterShardIoMethods = {
                     error instanceof CloudRefusalError ||
                     (error instanceof CloudRoomHttpError &&
                         (!isTransientRoomHttpAnswer(error) || attempt >= 2))
-                ) {
+                )
                     throw error;
-                }
                 if (attempt < 2) {
                     await waitForRetry(
                         retryDelayWithRetryAfterMs(100 * (attempt + 1), error),
@@ -1172,9 +1111,8 @@ export const cloudAdapterShardIoMethods = {
         );
         const result = new Map<string, Uint8Array>();
         for (const batchResult of batchResults) {
-            for (const [documentId, bytes] of batchResult) {
+            for (const [documentId, bytes] of batchResult)
                 result.set(documentId, bytes);
-            }
         }
         return result;
     },
@@ -1223,9 +1161,8 @@ export const cloudAdapterShardIoMethods = {
                     missingShards
                 );
                 if (batchResult && batchResult !== accumulated) {
-                    for (const [documentId, bytes] of batchResult) {
+                    for (const [documentId, bytes] of batchResult)
                         accumulated.set(documentId, bytes);
-                    }
                 }
                 return accumulated;
             }
@@ -1285,9 +1222,7 @@ export const cloudAdapterShardIoMethods = {
                         const ids = frame.receipt?.shardIds;
                         if (Array.isArray(ids)) {
                             for (const id of ids) {
-                                if (typeof id === 'string') {
-                                    deferred.push(id);
-                                }
+                                if (typeof id === 'string') deferred.push(id);
                             }
                         }
                     } else if (frame.type === PACK_FRAME_TYPE.RECEIPT) {
@@ -1311,11 +1246,9 @@ export const cloudAdapterShardIoMethods = {
                         const byteLength = frame.missing
                             ? 0
                             : frame.payload.byteLength;
-                        if (byteLength > 0) {
+                        if (byteLength > 0)
                             result.set(frame.shardId, frame.payload.slice());
-                        } else {
-                            missingShards?.add(frame.shardId);
-                        }
+                        else missingShards?.add(frame.shardId);
                         await recordPackShardProgress(
                             frame.shardId,
                             byteLength,
@@ -1337,13 +1270,10 @@ export const cloudAdapterShardIoMethods = {
                 accumulated?.set(documentId, bytes);
             }
         }
-        if (packError) {
-            throw errorFromPackErrorFrame(packError);
-        }
+        if (packError) throw errorFromPackErrorFrame(packError);
         if (deferred.length) {
-            if (deferred.length >= documentIds.length) {
+            if (deferred.length >= documentIds.length)
                 throw new Error('shard pack hydrate made no progress');
-            }
             const rest = await this._hydratePack(
                 token,
                 roomUrl,
@@ -1356,9 +1286,8 @@ export const cloudAdapterShardIoMethods = {
                 missingShards
             );
             if (!accumulated) {
-                for (const [documentId, bytes] of rest) {
+                for (const [documentId, bytes] of rest)
                     result.set(documentId, bytes);
-                }
             }
         }
         return accumulated ?? result;
@@ -1413,9 +1342,7 @@ export const cloudAdapterShardIoMethods = {
             }
         );
         for (const row of rows) {
-            if (row.bytes) {
-                result.set(row.documentId, row.bytes);
-            }
+            if (row.bytes) result.set(row.documentId, row.bytes);
         }
         return result;
     }

@@ -1,8 +1,3 @@
-/**
- * CloudAdapter free helpers (catch-up, HTTP publish, shard IO progress, encoding).
- * The WebSocket transport + outbox class lives in cloud-adapter.ts.
- */
-
 import { mergeYjsUpdates } from './rust-yrs';
 import { isCollabTraceOn, recordCollabTrace } from './collab-trace';
 import { BrokenDocumentError, ClockGapError } from './yjs-update-integrity';
@@ -76,9 +71,7 @@ function walkContiguousTailFrames(
     const assembler = createTailChunkAssembler({ assemble });
     const updates: Uint8Array[] = [];
     for (const frame of frames) {
-        if (frame.type !== 2) {
-            continue;
-        }
+        if (frame.type !== 2) continue;
         if (!Number.isInteger(frame.logId) || frame.logId <= 0) {
             throw new CloudProtocolError(
                 documentId,
@@ -93,17 +86,13 @@ function walkContiguousTailFrames(
         }
         previous = frame.logId;
         const payload = frame.payload;
-        if (!payload && !assemble) {
-            continue;
-        }
+        if (!payload && !assemble) continue;
         try {
             const update = assembler.push({
                 logId: frame.logId,
                 payload: payload ?? new Uint8Array(0)
             });
-            if (update) {
-                updates.push(update);
-            }
+            if (update) updates.push(update);
         } catch (error) {
             throw new CloudProtocolError(
                 documentId,
@@ -204,20 +193,14 @@ export function parseRetryAfterMs(
     now = Date.now()
 ): number | null {
     const raw = headers?.get?.('Retry-After')?.trim();
-    if (!raw) {
-        return null;
-    }
+    if (!raw) return null;
     if (/^\d+(?:\.\d+)?$/.test(raw)) {
         const seconds = Number(raw);
-        if (!Number.isFinite(seconds) || seconds < 0) {
-            return null;
-        }
+        if (!Number.isFinite(seconds) || seconds < 0) return null;
         return Math.min(maxMs, Math.round(seconds * 1_000));
     }
     const parsedDate = Date.parse(raw);
-    if (!Number.isFinite(parsedDate)) {
-        return null;
-    }
+    if (!Number.isFinite(parsedDate)) return null;
     return Math.min(maxMs, Math.max(0, parsedDate - now));
 }
 
@@ -237,7 +220,6 @@ export class CloudRoomHttpError extends Error {
     readonly refusedSeq: number | null;
     /** Parsed `Retry-After` delay from the response, when present. */
     readonly retryAfterMs: number | null;
-
     constructor(
         message: string,
         details: {
@@ -282,18 +264,10 @@ export function isTransientRoomHttpAnswer(answer: {
     code?: string | null;
     retryable?: boolean | null;
 }): boolean {
-    if (answer.code && TERMINAL_REFUSAL_CODES.has(answer.code)) {
-        return false;
-    }
-    if (answer.retryable === true) {
-        return true;
-    }
-    if (answer.retryable === false) {
-        return false;
-    }
-    if (answer.code && TRANSIENT_ROOM_HTTP_CODES.has(answer.code)) {
-        return true;
-    }
+    if (answer.code && TERMINAL_REFUSAL_CODES.has(answer.code)) return false;
+    if (answer.retryable === true) return true;
+    if (answer.retryable === false) return false;
+    if (answer.code && TRANSIENT_ROOM_HTTP_CODES.has(answer.code)) return true;
     return (
         answer.status === 408 ||
         answer.status === 409 ||
@@ -335,7 +309,6 @@ export class CloudRefusalError extends Error {
     readonly need: number | null;
     readonly have: number | null;
     readonly refusedSeq: number | null;
-
     constructor(
         documentId: string,
         refusal: {
@@ -380,9 +353,8 @@ export function cloudRefusalFromBody(
     seq: number | undefined
 ): CloudRefusalError | null {
     const code = body?.code;
-    if (typeof code !== 'string' || !TERMINAL_REFUSAL_CODES.has(code)) {
+    if (typeof code !== 'string' || !TERMINAL_REFUSAL_CODES.has(code))
         return null;
-    }
     return new CloudRefusalError(documentId, {
         code,
         message: typeof body?.message === 'string' ? body.message : undefined,
@@ -434,9 +406,7 @@ export async function parseRoomHttpErrorResponse(
         return refusalError;
     };
     const refusal = cloudRefusalFromBody(options.documentId, body, options.seq);
-    if (refusal) {
-        return attachStatus(refusal);
-    }
+    if (refusal) return attachStatus(refusal);
     const message =
         typeof options.message === 'function'
             ? options.message(response.status, body, rawText)
@@ -570,15 +540,12 @@ export function subscriptionLapsedCredentialDetail(
         error instanceof Error &&
         (error as Error & { code?: string }).code ===
             CLOUD_SUBSCRIPTION_LAPSED_CODE
-    ) {
+    )
         return error.message || CLOUD_SUBSCRIPTION_LAPSED_MESSAGE;
-    }
     const match = /room-token request failed: 402\b\s*([\s\S]*)$/.exec(
         errorMessage(error)
     );
-    if (!match) {
-        return null;
-    }
+    if (!match) return null;
     try {
         return lapsedSubscriptionMessage(
             JSON.parse(match[1]) as {
@@ -596,9 +563,8 @@ export function isSignedOutCloudCredentialError(error: unknown): boolean {
 }
 /** The asset was deleted on the website (HTTP 404 from `/room-token`). */
 export function isDeletedCloudCredentialError(error: unknown): boolean {
-    if (error instanceof CloudRoomTokenError && error.status === 404) {
+    if (error instanceof CloudRoomTokenError && error.status === 404)
         return true;
-    }
     const message = errorMessage(error);
     return (
         message === CLOUD_ASSET_DELETED_MESSAGE ||
@@ -621,7 +587,6 @@ export class CloudRoomTokenError extends Error {
     readonly code?: string;
     readonly subscriptionLapse?: CloudRoomTokenSubscriptionLapse;
     readonly parsedError?: string;
-
     constructor(
         message: string,
         options: {
@@ -636,15 +601,11 @@ export class CloudRoomTokenError extends Error {
         this.name = 'CloudRoomTokenError';
         this.status = options.status;
         this.body = options.body;
-        if (options.code !== undefined) {
-            this.code = options.code;
-        }
-        if (options.subscriptionLapse !== undefined) {
+        if (options.code !== undefined) this.code = options.code;
+        if (options.subscriptionLapse !== undefined)
             this.subscriptionLapse = options.subscriptionLapse;
-        }
-        if (options.parsedError !== undefined) {
+        if (options.parsedError !== undefined)
             this.parsedError = options.parsedError;
-        }
     }
 }
 /**
@@ -725,9 +686,8 @@ export async function fetchCloudRoomToken(options: {
             'room-token request failed: empty or invalid JSON response'
         );
     }
-    if (!data.token || !data.roomUrl) {
+    if (!data.token || !data.roomUrl)
         throw new Error('room-token response missing token or roomUrl');
-    }
     return {
         token: data.token,
         roomUrl: data.roomUrl,
@@ -766,19 +726,14 @@ export function decodeBase64UrlJson<T>(value: string): T | null {
 
 export function extractRoleFromRoomToken(token: string): CloudAssetRole | null {
     const parts = String(token || '').split('.');
-    if (parts.length !== 3) {
-        return null;
-    }
-
+    if (parts.length !== 3) return null;
     const payload = decodeBase64UrlJson<{ role?: string }>(parts[1]);
     if (
         payload?.role === 'owner' ||
         payload?.role === 'editor' ||
         payload?.role === 'viewer'
-    ) {
+    )
         return payload.role;
-    }
-
     return null;
 }
 
@@ -788,13 +743,9 @@ export const ROOM_TOKEN_REUSE_MIN_TTL_MS = 120_000;
 /** A room token's expiry (ms), or 0 when it cannot be read. */
 export function roomTokenExpiresAt(token: string | null | undefined): number {
     const payload = String(token || '').split('.')[1];
-    if (!payload) {
-        return 0;
-    }
+    if (!payload) return 0;
     const json = decodeBase64UrlJson<{ exp?: unknown }>(payload);
-    if (!json) {
-        return 0;
-    }
+    if (!json) return 0;
     const exp = Number(json.exp);
     // Room tokens carry milliseconds; a JWT-style seconds value is
     // read as such.
@@ -813,9 +764,7 @@ export function canReuseRoomToken(
     options?: { reuseNonJwt?: boolean }
 ): boolean {
     const exp = roomTokenExpiresAt(token);
-    if (exp <= 0) {
-        return options?.reuseNonJwt === true;
-    }
+    if (exp <= 0) return options?.reuseNonJwt === true;
     return exp > Date.now() + minTtlMs;
 }
 
@@ -919,16 +868,13 @@ export function isRetryablePackTransportError(
         slotReductionOnly?: boolean;
     }
 ): boolean {
-    if (options.callerAborted) {
-        return false;
-    }
+    if (options.callerAborted) return false;
     if (
         options.attempt !== undefined &&
         options.maxAttempts !== undefined &&
         options.attempt >= options.maxAttempts
-    ) {
+    )
         return false;
-    }
     const name = error instanceof Error ? error.name : '';
     const message = error instanceof Error ? error.message : String(error);
     const ownTimeout =
@@ -939,25 +885,19 @@ export function isRetryablePackTransportError(
             options.attempt < (options.maxTimeoutAttempts ?? 1)
         );
     }
-    if (name === 'AbortError') {
-        return false;
-    }
+    if (name === 'AbortError') return false;
     // The room can't read its own journal: every try fails the same way.
-    if (error instanceof CloudRefusalError || /broken_journal/.test(message)) {
+    if (error instanceof CloudRefusalError || /broken_journal/.test(message))
         return false;
-    }
     // The state moved on or is being rebuilt: asking again gets it.
-    if (error instanceof CloudRoomHttpError) {
+    if (error instanceof CloudRoomHttpError)
         return isTransientRoomHttpAnswer(error);
-    }
     if (options.slotReductionOnly) {
         return /503|1102|10001|exceededMemory|internal error|do_timeout/i.test(
             message
         );
     }
-    if (/state_superseded|state_unavailable/.test(message)) {
-        return true;
-    }
+    if (/state_superseded|state_unavailable/.test(message)) return true;
     return /503|1102|10001|exceededMemory|Failed to fetch|ERR_ABORTED|ERR_FAILED|NETWORK_CHANGED|unavailable|do_timeout|timed out|timeout|incomplete|internal error|network error|aborted|shard pack hydrate failed: 5\d\d/i.test(
         message
     );
@@ -986,12 +926,9 @@ export function abortSignalWithTimeout(
     timeoutMs: number
 ): AbortSignal {
     const timeout = AbortSignal.timeout(timeoutMs);
-    if (!signal) {
-        return timeout;
-    }
-    if (typeof AbortSignal.any === 'function') {
+    if (!signal) return timeout;
+    if (typeof AbortSignal.any === 'function')
         return AbortSignal.any([signal, timeout]);
-    }
     const controller = new AbortController();
     if (signal.aborted) {
         controller.abort(signal.reason);
@@ -1026,7 +963,6 @@ export async function parseRequiredJsonResponse<T>(
             `${errorPrefix}: expected JSON response but received ${contentType || 'unknown content type'}${bodyPreview ? ` (${bodyPreview})` : ''}`
         );
     }
-
     return (await response.json()) as T;
 }
 
@@ -1038,9 +974,8 @@ export type CloudLiveDocumentState = {
 
 export async function sha256Digest(bytes: Uint8Array): Promise<Uint8Array> {
     const subtle = globalThis.crypto?.subtle;
-    if (!subtle?.digest) {
+    if (!subtle?.digest)
         throw new Error('SHA-256 is unavailable in this environment');
-    }
     const input: ArrayBuffer | Uint8Array<ArrayBuffer> =
         bytes.buffer instanceof ArrayBuffer
             ? (bytes as Uint8Array<ArrayBuffer>)
@@ -1064,12 +999,8 @@ export function ackIsDurable(
     pendingIds: string[],
     seq: number
 ): boolean {
-    if (msg.durable !== true) {
-        return false;
-    }
-    if (!pendingIds.length) {
-        return true;
-    }
+    if (msg.durable !== true) return false;
+    if (!pendingIds.length) return true;
     return pendingIds.some((clientTransactionId) =>
         isExactDurableAck(msg, {
             clientTransactionId,
@@ -1089,18 +1020,12 @@ export function buildGlyphRevisionTokenMap(
     const tokens =
         prefetchedTokens ?? bridge?.listGlyphRevisionTokens?.() ?? [];
     for (const entry of tokens) {
-        if (entry?.glyphId && entry.revision) {
+        if (entry?.glyphId && entry.revision)
             map.set(entry.glyphId, entry.revision);
-        }
     }
     return map;
 }
 
-/**
- * Glyph ids (not document ids) whose document lags its revision token in
- * `bridge`. When restricted to resident glyphs (plus optional `eligibleSubsetIds`),
- * scans the smaller of `listLiveGlyphDocumentIds()` and `listGlyphRevisionTokens()`.
- */
 export function collectStaleResidentGlyphIds(
     bridge: Pick<
         PatchSyncEngine,
@@ -1117,9 +1042,7 @@ export function collectStaleResidentGlyphIds(
         residentOnly?: boolean;
     }
 ): string[] {
-    if (typeof bridge.glyphHasCatchUpRevision !== 'function') {
-        return [];
-    }
+    if (typeof bridge.glyphHasCatchUpRevision !== 'function') return [];
     const prefetchedTokenMap = options?.prefetchedTokenMap;
     const tokens =
         options?.prefetchedTokens ??
@@ -1147,27 +1070,20 @@ export function collectStaleResidentGlyphIds(
             buildGlyphRevisionTokenMap(bridge, tokens ?? undefined);
         const candidateIds = new Set<string>(eligibleSubsetIds);
         for (const documentId of liveDocIds) {
-            if (excludeDocumentIds?.has(documentId)) {
-                continue;
-            }
+            if (excludeDocumentIds?.has(documentId)) continue;
             const glyphId = glyphIdFromDocumentId(documentId);
-            if (glyphId) {
-                candidateIds.add(glyphId);
-            }
+            if (glyphId) candidateIds.add(glyphId);
         }
         const stale: string[] = [];
         for (const glyphId of candidateIds) {
             const documentId = glyphDocumentId(glyphId);
-            if (excludeDocumentIds?.has(documentId)) {
-                continue;
-            }
+            if (excludeDocumentIds?.has(documentId)) continue;
             const revision = revisionByGlyphId.get(glyphId);
             if (
                 revision &&
                 bridge.glyphHasCatchUpRevision(documentId, revision) !== true
-            ) {
+            )
                 stale.push(glyphId);
-            }
         }
         return stale;
     }
@@ -1176,41 +1092,28 @@ export function collectStaleResidentGlyphIds(
         glyphId: string | undefined,
         revision: string | undefined
     ): void => {
-        if (!glyphId || !revision) {
-            return;
-        }
+        if (!glyphId || !revision) return;
         const documentId = glyphDocumentId(glyphId);
-        if (excludeDocumentIds?.has(documentId)) {
-            return;
-        }
+        if (excludeDocumentIds?.has(documentId)) return;
         if (
             restrictToResident &&
             !eligibleSubsetIds?.has(glyphId) &&
             bridge.hasResidentGlyphDocument?.(documentId) !== true
-        ) {
+        )
             return;
-        }
-        if (bridge.glyphHasCatchUpRevision(documentId, revision) !== true) {
+        if (bridge.glyphHasCatchUpRevision(documentId, revision) !== true)
             stale.push(glyphId);
-        }
     };
     if (prefetchedTokenMap) {
-        for (const [glyphId, revision] of prefetchedTokenMap) {
+        for (const [glyphId, revision] of prefetchedTokenMap)
             checkEntry(glyphId, revision);
-        }
     } else {
-        for (const token of tokens ?? []) {
+        for (const token of tokens ?? [])
             checkEntry(token?.glyphId, token?.revision);
-        }
     }
     return stale;
 }
 
-/**
- * Build a glyphId -> revision lookup backed by `bridge.listGlyphRevisionTokens`
- * and cached for the current microtask turn so batch loops do not rebuild it
- * per glyph.
- */
 export function createMicrotaskRevisionLookup(
     bridge: Pick<PatchSyncEngine, 'listGlyphRevisionTokens'> &
         Partial<Pick<PatchSyncEngine, 'getGlyphRevisionToken'>>
@@ -1244,27 +1147,20 @@ function resolvedCatchUpRevision(options: {
     resolveExpectedRevision?: () => string | undefined;
 }): string | undefined {
     const live = options.resolveExpectedRevision?.();
-    if (typeof live === 'string' && live) {
-        return live;
-    }
+    if (typeof live === 'string' && live) return live;
     if (
         typeof options.expectedRevision === 'string' &&
         options.expectedRevision
-    ) {
+    )
         return options.expectedRevision;
-    }
     return undefined;
 }
 
 function editorGlyphNamesShowingCloudDocument(documentId: string): string[] {
     const glyphId = glyphIdFromDocumentId(documentId);
-    if (!glyphId) {
-        return [];
-    }
+    if (!glyphId) return [];
     const outlineEditor = window.glyphCanvas?.outlineEditor;
-    if (!outlineEditor?.active) {
-        return [];
-    }
+    if (!outlineEditor?.active) return [];
     const parsed = outlineEditor.parseGlyphStack?.() ?? [];
     const names = [
         ...parsed.map((item: { glyphName?: string }) => item.glyphName),
@@ -1278,38 +1174,23 @@ function editorGlyphNamesShowingCloudDocument(documentId: string): string[] {
             continue;
         }
         const glyph = window.currentFontModel?.resolveGlyphView?.(name);
-        if (glyph && 'id' in glyph && glyph.id === glyphId) {
-            matching.push(name);
-        }
+        if (glyph && 'id' in glyph && glyph.id === glyphId) matching.push(name);
     }
     return matching;
 }
 
-/**
- * After a main window applies cloud state for a glyph, its linked windows get
- * the glyph document as main now holds it. A catch-up or socket bootstrap may
- * bring only a tail of transactions, and a linked window that lacks what the
- * tail builds on would keep it pending and never show it, or compile a drawing
- * without its width. The full state merges into whatever the linked window
- * has.
- */
 export function relayGlyphStateToLinkedWindows(
     bridge: Pick<PatchSyncEngine, 'encodeDocumentState'>,
     documentId: string
 ): void {
-    if (!window.windowRole?.isMainWindow?.()) {
-        return;
-    }
+    if (!window.windowRole?.isMainWindow?.()) return;
     if (
         typeof window.windowSync?.hasLinkedPeers === 'function' &&
         !window.windowSync.hasLinkedPeers()
-    ) {
+    )
         return;
-    }
     const bytes = bridge.encodeDocumentState?.(documentId);
-    if (!bytes?.byteLength) {
-        return;
-    }
+    if (!bytes?.byteLength) return;
     // Linked windows get only what this window integrated, never changes
     // it holds pending or a document it marked broken.
     assertEncodableDocumentState(bytes, documentId);
@@ -1323,18 +1204,11 @@ export function relayGlyphStateToLinkedWindows(
     );
 }
 
-/**
- * Glyph catch-up patches the Y.Doc and overview tiles, but the outline
- * editor keeps the drawing snapshot loaded at restore. Reload that snapshot
- * the same way a drawing switch does.
- */
 export function refreshEditorAfterGlyphDocumentCatchUp(
     documentId: string
 ): void {
     const showing = editorGlyphNamesShowingCloudDocument(documentId);
-    if (!showing.length) {
-        return;
-    }
+    if (!showing.length) return;
     const refresh = window.syncRustCacheAndRefreshCanvas;
     if (typeof refresh === 'function') {
         void refresh(showing[0], showing[0], {
@@ -1350,13 +1224,6 @@ export function refreshEditorAfterGlyphDocumentCatchUp(
     void outlineEditor?.interpolateCurrentGlyph?.(true);
 }
 
-/**
- * The room log id each loaded glyph document already holds. A catch-up asks
- * only for log entries after it; without one, `/live` from log zero is
- * answered with the folded shard state. The cursor lives on the document
- * object itself: a document that is unloaded or replaced starts without
- * one, so a cursor never outlives the rows it stands for.
- */
 let glyphLogCursors = new WeakMap<object, number>();
 
 type GlyphDocumentInstanceSource = {
@@ -1371,9 +1238,8 @@ function glyphDocumentInstance(
     documentId: string
 ): object | null {
     const source = bridge as GlyphDocumentInstanceSource | null;
-    if (typeof source?.getDocumentResidencyToken === 'function') {
+    if (typeof source?.getDocumentResidencyToken === 'function')
         return source.getDocumentResidencyToken(documentId) ?? null;
-    }
     return source?.getDocumentInstance?.(documentId) ?? null;
 }
 
@@ -1388,24 +1254,12 @@ export function rememberGlyphLogCursor(
     documentId: string,
     logId: number
 ): void {
-    if (!Number.isFinite(logId) || logId <= 0) {
-        return;
-    }
+    if (!Number.isFinite(logId) || logId <= 0) return;
     const doc = glyphDocumentInstance(bridge, documentId);
-    if (!doc || (glyphLogCursors.get(doc) ?? 0) >= logId) {
-        return;
-    }
+    if (!doc || (glyphLogCursors.get(doc) ?? 0) >= logId) return;
     glyphLogCursors.set(doc, logId);
 }
 
-/**
- * Record the log id a room state carried once that state is in the loaded
- * document, so the next catch-up asks only for rows after it. `logId` is
- * what the room said the state holds (`X-Checkpoint-Log-Id`, a pack
- * receipt’s `throughLogId`); a load path that got none leaves the cursor
- * where it is (0 for a fresh document, so the next catch-up gets the whole
- * state) and says so in the trace. Call only after the state applied.
- */
 export function rememberLoadedDocumentLogCursor(
     bridge: unknown,
     documentId: string,
@@ -1415,10 +1269,6 @@ export function rememberLoadedDocumentLogCursor(
     rememberLoadedDocumentLogCursors(bridge, [[documentId, logId]], path);
 }
 
-/**
- * `rememberLoadedDocumentLogCursor` for every document one load applied.
- * Documents without a log id share one trace naming the path.
- */
 export function rememberLoadedDocumentLogCursors(
     bridge: unknown,
     loads: Iterable<readonly [string, number | null | undefined]>,
@@ -1426,11 +1276,9 @@ export function rememberLoadedDocumentLogCursors(
 ): void {
     const withoutLogId: string[] = [];
     for (const [documentId, logId] of loads) {
-        if (typeof logId === 'number' && Number.isInteger(logId) && logId > 0) {
+        if (typeof logId === 'number' && Number.isInteger(logId) && logId > 0)
             rememberGlyphLogCursor(bridge, documentId, logId);
-        } else {
-            withoutLogId.push(documentId);
-        }
+        else withoutLogId.push(documentId);
     }
     if (withoutLogId.length) {
         recordCollabTrace('log-cursor-unknown', [], {
@@ -1487,9 +1335,7 @@ export function mergeContiguousTailUpdates(
     updates: readonly Uint8Array[]
 ): Uint8Array[] {
     const nonEmpty = updates.filter((part) => part.byteLength > 0);
-    if (nonEmpty.length <= 1) {
-        return nonEmpty;
-    }
+    if (nonEmpty.length <= 1) return nonEmpty;
     try {
         return [mergeYjsUpdates(nonEmpty)];
     } catch {
@@ -1622,13 +1468,9 @@ export async function catchUpCloudDocument(options: {
         );
     };
     const advanceLogCursor = (logId: number, noteInstance = true): void => {
-        if (noteInstance) {
-            noteCursorInstance();
-        }
+        if (noteInstance) noteCursorInstance();
         rememberGlyphLogCursor(options.bridge, options.documentId, logId);
-        if (Number.isInteger(logId) && logId > afterLogId) {
-            setAfterLogId(logId);
-        }
+        if (Number.isInteger(logId) && logId > afterLogId) setAfterLogId(logId);
     };
     const formatCatchUpError = formatRoomHttpErrorMessage(
         'Live glyph catch-up',
@@ -1643,30 +1485,23 @@ export async function catchUpCloudDocument(options: {
         options.wait ??
         ((attempt: number) => defaultGlyphCatchUpWait(attempt, options.signal));
     let lastError: Error | null = null;
-
     const revisionSatisfied = (
         expectedRevision = resolvedCatchUpRevision(options),
         requireChecker = false
     ): boolean => {
-        if (!expectedRevision) {
+        if (!expectedRevision) return !requireChecker;
+        if (typeof options.bridge.glyphHasCatchUpRevision !== 'function')
             return !requireChecker;
-        }
-        if (typeof options.bridge.glyphHasCatchUpRevision !== 'function') {
-            return !requireChecker;
-        }
         return options.bridge.glyphHasCatchUpRevision(
             options.documentId,
             expectedRevision
         );
     };
-
     const applyCatchUpBytes = (
         bytes: Uint8Array,
         certifiedThrough = false
     ): boolean => {
-        if (!bytes.byteLength) {
-            return false;
-        }
+        if (!bytes.byteLength) return false;
         const appliedResult = applyCatchUpWithDeferredGeometryPoison(
             options.bridge,
             options.documentId,
@@ -1680,12 +1515,10 @@ export async function catchUpCloudDocument(options: {
         relayGlyphStateToLinkedWindows(options.bridge, options.documentId);
         // Through a certified room log id, the folded state already holds the
         // expected write even when a concurrent writer's stamp won LWW.
-        if (applied && !certifiedThrough && !revisionSatisfied()) {
+        if (applied && !certifiedThrough && !revisionSatisfied())
             applied = false;
-        }
         return applied;
     };
-
     const applyCertifiedCheckpoint = async (
         stateResponse?: Response,
         checkpointOptions?: { throwOnNon404?: boolean }
@@ -1721,9 +1554,8 @@ export async function catchUpCloudDocument(options: {
                     roomError instanceof CloudRefusalError ||
                     (checkpointOptions?.throwOnNon404 &&
                         response.status !== 404)
-                ) {
+                )
                     throw roomError;
-                }
             }
             return response.status === 404 ? 'not-found' : 'stale';
         }
@@ -1742,30 +1574,23 @@ export async function catchUpCloudDocument(options: {
         }
         return 'stale';
     };
-
     const isDeletedAndUnneeded = (): boolean =>
         options.bridge.isDeletedGlyphDocument?.(options.documentId) === true &&
         (options.bridge.hasResidentGlyphDocument?.(options.documentId) !==
             true ||
             options.bridge.isEmptyGlyphDocument?.(options.documentId) === true);
-
     let stateNotFound = false;
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
         throwIfAborted(options.signal);
-        if (isDeletedAndUnneeded()) {
-            return false;
-        }
+        if (isDeletedAndUnneeded()) return false;
         if (attempt > 0) {
             await wait(attempt - 1);
             throwIfAborted(options.signal);
-            if (isDeletedAndUnneeded()) {
-                return false;
-            }
+            if (isDeletedAndUnneeded()) return false;
         }
         const expectedRevision = resolvedCatchUpRevision(options);
-        if (!options.forceBody && revisionSatisfied(expectedRevision, true)) {
+        if (!options.forceBody && revisionSatisfied(expectedRevision, true))
             return true;
-        }
         try {
             if (!resident && !stateNotFound) {
                 // An unloaded document holds neither the room's R2 seed
@@ -1778,12 +1603,9 @@ export async function catchUpCloudDocument(options: {
                     undefined,
                     { throwOnNon404: true }
                 );
-                if (checkpointOutcome === 'applied') {
-                    return true;
-                }
-                if (checkpointOutcome === 'not-found') {
-                    stateNotFound = true;
-                } else {
+                if (checkpointOutcome === 'applied') return true;
+                if (checkpointOutcome === 'not-found') stateNotFound = true;
+                else {
                     lastError = new Error(
                         `Live glyph catch-up revision mismatch for ${options.documentId}`
                     );
@@ -1807,9 +1629,7 @@ export async function catchUpCloudDocument(options: {
                 lastError = new Error(
                     `Live glyph catch-up not found for ${options.documentId}`
                 );
-                if (!expectedRevision) {
-                    return false;
-                }
+                if (!expectedRevision) return false;
                 continue;
             }
             if (!response.ok) {
@@ -1836,16 +1656,14 @@ export async function catchUpCloudDocument(options: {
                 if (
                     roomError instanceof CloudRefusalError ||
                     !isTransientRoomHttpAnswer(roomError)
-                ) {
+                )
                     throw roomError;
-                }
                 lastError = roomError;
                 continue;
             }
             if (response.headers.get('X-Catch-Up') === 'state') {
-                if ((await applyCertifiedCheckpoint(response)) === 'applied') {
+                if ((await applyCertifiedCheckpoint(response)) === 'applied')
                     return true;
-                }
                 lastError = new Error(
                     `Live glyph catch-up revision mismatch for ${options.documentId}`
                 );
@@ -1927,17 +1745,14 @@ export async function catchUpCloudDocument(options: {
                 // concurrent writer's stamp the document kept. Waiting for
                 // that stamp would hold back every later catch-up.
                 if (resident && Number.isInteger(tailHighWater)) {
-                    if (tailHighWater > afterLogId) {
+                    if (tailHighWater > afterLogId)
                         advanceLogCursor(tailHighWater, false);
-                    }
                     return true;
                 }
                 lastError = new Error(
                     `Live glyph catch-up returned empty state for ${options.documentId}`
                 );
-                if (!expectedRevision) {
-                    return false;
-                }
+                if (!expectedRevision) return false;
                 continue;
             }
             let applied = false;
@@ -1972,9 +1787,8 @@ export async function catchUpCloudDocument(options: {
                 applied &&
                 !Number.isInteger(tailHighWater) &&
                 !revisionSatisfied(expectedRevision)
-            ) {
+            )
                 applied = false;
-            }
             if (!applied) {
                 lastError = new Error(
                     `Live glyph catch-up revision mismatch for ${options.documentId}`
@@ -1984,9 +1798,7 @@ export async function catchUpCloudDocument(options: {
             refreshEditorAfterGlyphDocumentCatchUp(options.documentId);
             return true;
         } catch (error) {
-            if (options.signal?.aborted) {
-                throw error;
-            }
+            if (options.signal?.aborted) throw error;
             // A gap, a broken document or a drawing that breaks its
             // invariants comes back the same on every attempt.
             if (
@@ -1995,9 +1807,8 @@ export async function catchUpCloudDocument(options: {
                     !isTransientRoomHttpAnswer(error)) ||
                 (error instanceof Error &&
                     /Live glyph catch-up failed \(40[13]\)/.test(error.message))
-            ) {
+            )
                 throw error;
-            }
             lastError =
                 error instanceof Error
                     ? error
@@ -2006,13 +1817,8 @@ export async function catchUpCloudDocument(options: {
                       );
         }
     }
-
-    if (isDeletedAndUnneeded()) {
-        return false;
-    }
-    if (lastError) {
-        throw lastError;
-    }
+    if (isDeletedAndUnneeded()) return false;
+    if (lastError) throw lastError;
     return false;
 }
 
@@ -2155,9 +1961,7 @@ export function planOutboundPartsOrThrow(
         // here for both WS and HTTP paths; preserve CT-79 by skipping the final
         // part when the base envelope was already fitted.
         for (const part of parts) {
-            if (!part.collaborationMessage) {
-                continue;
-            }
+            if (!part.collaborationMessage) continue;
             const isLast = part.index === part.total - 1;
             if (isLast && packet.envelopeFitted) {
                 part.envelopeFitted = true;
@@ -2169,9 +1973,8 @@ export function planOutboundPartsOrThrow(
             );
             part.envelopeFitted = true;
         }
-    } else if (parts.length === 1 && packet.envelopeFitted) {
+    } else if (parts.length === 1 && packet.envelopeFitted)
         parts[0].envelopeFitted = true;
-    }
     return parts;
 }
 
@@ -2183,9 +1986,8 @@ export async function publishCloudDocumentUpdate(
         options.documentId === FONT_CORE_DOCUMENT_ID ||
         options.documentId === FONT_DEPS_DOCUMENT_ID ||
         !options.update?.length
-    ) {
+    )
         return false;
-    }
     requireHttpClientId(options);
     const clientTransactionId =
         options.clientTransactionId || allocateClientTransactionId('http');
@@ -2197,9 +1999,8 @@ export async function publishCloudDocumentUpdate(
               envelopeFitted: options.envelopeFitted
           })
         : null;
-    if (!parts || parts.length <= 1) {
+    if (!parts || parts.length <= 1)
         return publishCloudDocumentPart({ ...options, clientTransactionId });
-    }
     // One increasing seq per part, the same on every resend: the room
     // orders the parts against each other and holds a later part behind an
     // earlier one it has not committed.
@@ -2207,9 +2008,7 @@ export async function publishCloudDocumentUpdate(
     const noteProgress = (nextIndex: number): void => {
         if (httpPartProgress.size >= MAX_HTTP_PART_PROGRESS_ENTRIES) {
             const oldest = httpPartProgress.keys().next().value;
-            if (oldest !== undefined) {
-                httpPartProgress.delete(oldest);
-            }
+            if (oldest !== undefined) httpPartProgress.delete(oldest);
         }
         httpPartProgress.set(clientTransactionId, nextIndex);
     };
@@ -2237,9 +2036,7 @@ export async function publishCloudDocumentUpdate(
                           })
                     : undefined
             });
-            if (!durable) {
-                return false;
-            }
+            if (!durable) return false;
         } catch (error) {
             const status = (error as { status?: number }).status;
             // A full tail clears once the room has compacted the parts
@@ -2251,9 +2048,7 @@ export async function publishCloudDocumentUpdate(
                 (error instanceof CloudRoomHttpError
                     ? isTransientRoomHttpAnswer(error)
                     : status === 409 || status === 503);
-            if (!retryable) {
-                throw error;
-            }
+            if (!retryable) throw error;
             // A held part names the earlier part the room waits for: send
             // again from that one, with the same seqs.
             const refusedIndex =
@@ -2264,9 +2059,7 @@ export async function publishCloudDocumentUpdate(
                 index = refusedIndex;
                 noteProgress(index);
             }
-            if (attempt >= HTTP_PART_RETRY_DELAYS_MS.length) {
-                throw error;
-            }
+            if (attempt >= HTTP_PART_RETRY_DELAYS_MS.length) throw error;
             await waitForRetry(
                 retryDelayWithRetryAfterMs(
                     HTTP_PART_RETRY_DELAYS_MS[attempt],
@@ -2279,9 +2072,7 @@ export async function publishCloudDocumentUpdate(
         }
         attempt = 0;
         index += 1;
-        if (index < parts.length) {
-            noteProgress(index);
-        }
+        if (index < parts.length) noteProgress(index);
     }
     httpPartProgress.delete(clientTransactionId);
     return true;
@@ -2304,9 +2095,8 @@ async function publishCloudDocumentPart(
         clientId: requireHttpClientId(options),
         clientTransactionId
     };
-    if (options.collaborationMessage) {
+    if (options.collaborationMessage)
         body.collaborationMessages = [options.collaborationMessage];
-    }
     const response = await fetch(liveUrl, {
         method: 'POST',
         headers: {
@@ -2346,9 +2136,7 @@ async function publishCloudDocumentPart(
         payload,
         options.seq
     );
-    if (acceptedRefusal) {
-        throw acceptedRefusal;
-    }
+    if (acceptedRefusal) throw acceptedRefusal;
     const durable = isExactDurableAck(
         payload
             ? {
@@ -2391,9 +2179,7 @@ export const TRANSFER_ACTIVITY_HOLD_MS = 450;
 export function isWebSocketOpen(
     ws: WebSocket | null | undefined
 ): ws is WebSocket {
-    if (!ws) {
-        return false;
-    }
+    if (!ws) return false;
     const openReadyState =
         typeof WebSocket !== 'undefined' && typeof WebSocket.OPEN === 'number'
             ? WebSocket.OPEN
@@ -2505,19 +2291,16 @@ export async function runCloudVisibleReconnectRebaseline(): Promise<CloudVisible
         overviewRefreshed: false,
         fontInfoRefreshed: false
     };
-
     if (typeof window.syncRustCacheAndRefreshCanvas === 'function') {
         await window.syncRustCacheAndRefreshCanvas(undefined, undefined, {
             allowSelectedDrawingFallback: true
         });
         refreshed.canvasRefreshed = true;
     }
-
     if (typeof window.fontManager?.recompileEditingFont === 'function') {
         await window.fontManager.recompileEditingFont();
         refreshed.editingFontRecompiled = true;
     }
-
     const textRunEditor = window.glyphCanvas?.textRunEditor as
         | {
               shapeText?: (skipRender?: boolean) => void;
@@ -2527,7 +2310,6 @@ export async function runCloudVisibleReconnectRebaseline(): Promise<CloudVisible
         textRunEditor.shapeText();
         refreshed.textPreviewReshaped = true;
     }
-
     const glyphOverview = window.glyphOverviewInstance as
         | {
               renderGlyphOutlines?: (
@@ -2550,7 +2332,6 @@ export async function runCloudVisibleReconnectRebaseline(): Promise<CloudVisible
         glyphOverview.syncActiveGlyphFocus?.();
         refreshed.overviewRefreshed = true;
     }
-
     if (
         typeof window.fontInfoManager?.refreshVisibleContentForExternalSync ===
         'function'
@@ -2558,7 +2339,6 @@ export async function runCloudVisibleReconnectRebaseline(): Promise<CloudVisible
         window.fontInfoManager.refreshVisibleContentForExternalSync();
         refreshed.fontInfoRefreshed = true;
     }
-
     return refreshed;
 }
 
@@ -2567,16 +2347,12 @@ function dedupeCollaborationMessages(
 ): CollaborationMessageEnvelope[] {
     const seenEnvelopeKeys = new Set<string>();
     const deduped: CollaborationMessageEnvelope[] = [];
-
     for (const envelope of envelopes) {
         const envelopeKey = collaborationMessageKey(envelope);
-        if (seenEnvelopeKeys.has(envelopeKey)) {
-            continue;
-        }
+        if (seenEnvelopeKeys.has(envelopeKey)) continue;
         seenEnvelopeKeys.add(envelopeKey);
         deduped.push(envelope);
     }
-
     return deduped;
 }
 
@@ -2589,11 +2365,7 @@ export function importCollaborationMessageHistory(
         ...(collaborationMessageHistory ?? []),
         ...pendingCollaborationMessages
     ]);
-
-    if (!envelopes.length) {
-        return;
-    }
-
+    if (!envelopes.length) return;
     // The room’s history lists every author’s edits. It goes to the History
     // view as collaborator items only: undo is author-only, and this
     // window’s own edits are already in its change log.

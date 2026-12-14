@@ -1,20 +1,3 @@
-/**
- * CloudAdapter — WebSocket transport + WAL outbox for one shard Durable Object.
- *
- * Client → Server:
- *   { type: 'auth', token }
- *   { type: 'sync-request', checkpointLogId, appliedLogId }  // integers
- *   binary LIVE_UPDATE payload (update keyed by clientTransactionId)
- *
- * Server → Client:
- *   { type: 'auth-ok' | 'auth-error' | 'ack' | 'error' | 'rebaseline-required' | ... }
- *   binary framed checkpoint / tail / live fan-out
- *
- * Reconnect: sync-request with checkpointLogId+appliedLogId → tail replay or
- * rebaseline → resend unacked WAL rows in dependsOn order. No sync-complete,
- * sync-chunk, update-chunk, or state-vector exchange.
- */
-
 import { recordCollabTrace } from './collab-trace';
 import { isLayoutDocumentId } from './filesystem-plugins/cloud-room-layout';
 import {
@@ -185,10 +168,6 @@ import {
 
 const console = new Logger('CloudAdapter');
 
-/**
- * What a refused remote update touched, so a protocol error names its
- * sender and the keys it wrote. Never throws.
- */
 export function describeRefusedRemoteUpdate(
     update: Uint8Array,
     origin: { documentId: string; logId?: number; senderClientId?: string }
@@ -214,12 +193,6 @@ export function describeRefusedRemoteUpdate(
 
 // ── CloudAdapter ─────────────────────────────────────────────────────────────
 
-/**
- * CloudAdapter connects a local PatchSyncEngine to a remote FontRoomDO.
- *
- * Implements the FileSystemAdapter interface so it can be wrapped in a
- * FilesystemPlugin. File I/O methods are stubs for Phase 0.
- */
 /** Refusals of a packet for its content: the room refuses it every time. */
 const PERMANENT_UPDATE_REJECTIONS = new Set([
     'packet_too_large',
@@ -283,9 +256,7 @@ function isHeldTransientRefusal(
     detail: string,
     retryable: unknown
 ): boolean {
-    if (code !== undefined && RECONNECT_TRANSIENT_CODES.has(code)) {
-        return false;
-    }
+    if (code !== undefined && RECONNECT_TRANSIENT_CODES.has(code)) return false;
     if (code !== undefined && TERMINAL_REFUSAL_CODES.has(code)) {
         // A row held behind a passing refusal carries its code and
         // `retryable`; `prior_refused` itself is never retryable.
@@ -494,7 +465,6 @@ export class CloudAdapter {
     private _transferActivityState: TransferActivityState = { kind: 'idle' };
     private _lastEmittedTransferActivity: CloudTransferActivity = 'idle';
     private _deferVisibleRebaseline: boolean;
-
     private _bridge: PatchSyncEngine | null = null;
     private _ws: WebSocket | null = null;
     private _clientId: string | null = null;
@@ -543,19 +513,15 @@ export class CloudAdapter {
     private _pendingOutboundPackets: CloudOutboundUpdatePacket[] = [];
     private _outboundFlushScheduled = false;
     private _pendingOutboundTxIds: Set<string> | null = null;
-
     private _setOutboundPackets(packets: CloudOutboundUpdatePacket[]): void {
         this._pendingOutboundPackets = packets;
         this._pendingOutboundTxIds = null;
     }
-
     private _prependOutboundPacket(packet: CloudOutboundUpdatePacket): void {
         this._pendingOutboundPackets.unshift(packet);
-        if (packet.clientTransactionId) {
+        if (packet.clientTransactionId)
             this._pendingOutboundTxIds?.add(packet.clientTransactionId);
-        }
     }
-
     private _isOutboundQueued(clientTransactionId: string): boolean {
         if (!this._pendingOutboundTxIds) {
             this._pendingOutboundTxIds = new Set(
@@ -608,7 +574,6 @@ export class CloudAdapter {
      */
     private _heldUntilLoaded: CloudLiveUpdateMessage[] = [];
     private _heldFullLoadRequested = false;
-
     /** Count of outbound wire frames currently awaiting a durable ack. */
     get outboundInFlightAckCount(): number {
         return this._outboundInFlightAcks.size;
@@ -635,7 +600,6 @@ export class CloudAdapter {
     private _documentId: string;
     private _lastSyncCollaborationMessages:
         CollaborationMessageEnvelope[] | undefined;
-
     constructor(options: CloudAdapterOptions) {
         this._assetId = options.assetId;
         this._websiteBaseUrl =
@@ -655,36 +619,28 @@ export class CloudAdapter {
         this._routesOutboundElsewhere = options.routesOutboundElsewhere ?? null;
         this._onUnsentEditsKept = options.onUnsentEditsKept ?? null;
     }
-
     // ── Explicit state machines ──────────────────────────────────
-
     get outboundQueueState(): OutboundQueueState {
         return this._outboundQueueState;
     }
-
     get connectionLifecycleState(): ConnectionLifecycleState {
         return this._lifecycleState;
     }
-
     get isStaleAccessPending(): boolean {
         return (
             this._lifecycleState.kind !== 'stopped' &&
             this._lifecycleState.staleAccessPending === true
         );
     }
-
     private _setStaleAccessPending(pending: boolean): void {
-        if (this._lifecycleState.kind !== 'stopped') {
+        if (this._lifecycleState.kind !== 'stopped')
             this._lifecycleState.staleAccessPending = pending;
-        }
     }
-
     private _connectAbortSignal(): AbortSignal | undefined {
         return this._lifecycleState.kind !== 'stopped'
             ? this._lifecycleState.abortController?.signal
             : undefined;
     }
-
     /**
      * True when this adapter received a recoverable auth error (`stale-access` /
      * `token-expired`) and is scheduled to reconnect with a forced token refresh.
@@ -695,19 +651,15 @@ export class CloudAdapter {
             this._pendingTerminalCloseDetail === null
         );
     }
-
     get initialSyncState(): InitialSyncState {
         return this._initialSyncState;
     }
-
     get transferActivityState(): TransferActivityState {
         return this._transferActivityState;
     }
-
     get workerRebaselineState(): WorkerRebaselineState {
         return this._workerRebaselineState;
     }
-
     private _setNeedsVisibleRebaseline(needed: boolean): void {
         const state = this._workerRebaselineState;
         if (state.kind === 'rebaselining-visible') {
@@ -722,33 +674,25 @@ export class CloudAdapter {
         }
         state.needsVisibleRebaseline = needed;
     }
-
     private _transitionTransferActivity(next: TransferActivityState): void {
         const prev = this._transferActivityState;
-        if (prev === next) {
-            return;
-        }
+        if (prev === next) return;
         if (
             prev.kind === 'active' &&
             clearTimerUnlessKept(
                 prev.timer,
                 next.kind === 'active' ? next.timer : null
             )
-        ) {
+        )
             prev.timer = null;
-        }
         this._transferActivityState = next;
     }
-
     get glyphRevisionFeedState(): GlyphRevisionFeedState {
         return this._glyphRevisionFeedState;
     }
-
     private _transitionInitialSync(next: InitialSyncState): void {
         const prev = this._initialSyncState;
-        if (prev === next) {
-            return;
-        }
+        if (prev === next) return;
         if (
             (prev.kind === 'awaiting-pages' ||
                 prev.kind === 'receiving-page') &&
@@ -758,12 +702,10 @@ export class CloudAdapter {
                     ? next.timer
                     : null
             )
-        ) {
+        )
             prev.timer = null;
-        }
         this._initialSyncState = next;
     }
-
     private _resetInitialSyncToAwaitingPages(): void {
         this._transitionInitialSync({
             kind: 'awaiting-pages',
@@ -771,7 +713,6 @@ export class CloudAdapter {
             serverStateApplied: false
         });
     }
-
     private _currentInitialSyncTimer(): ReturnType<typeof setTimeout> | null {
         const state = this._initialSyncState;
         return state.kind === 'awaiting-pages' ||
@@ -779,11 +720,9 @@ export class CloudAdapter {
             ? state.timer
             : null;
     }
-
     private _isInboundHalted(): boolean {
         return this._initialSyncState.kind === 'halted';
     }
-
     private _isInitialServerStateApplied(): boolean {
         const state = this._initialSyncState;
         return (
@@ -793,16 +732,15 @@ export class CloudAdapter {
             state.serverStateApplied
         );
     }
-
     private _markInitialServerStateApplied(): void {
         const state = this._initialSyncState;
         if (
             state.kind === 'awaiting-pages' ||
             state.kind === 'receiving-page' ||
             state.kind === 'synced'
-        ) {
+        )
             state.serverStateApplied = true;
-        } else if (state.kind === 'idle') {
+        else if (state.kind === 'idle') {
             this._transitionInitialSync({
                 kind: 'awaiting-pages',
                 timer: null,
@@ -810,27 +748,18 @@ export class CloudAdapter {
             });
         }
     }
-
     private _transitionOutboundQueue(next: OutboundQueueState): void {
         const prev = this._outboundQueueState;
-        if (prev === next) {
-            return;
-        }
-        if (
-            prev.kind === 'transient-hold' &&
-            clearTimerUnlessKept(prev.timer)
-        ) {
+        if (prev === next) return;
+        if (prev.kind === 'transient-hold' && clearTimerUnlessKept(prev.timer))
             prev.timer = null;
-        }
         if (
             prev.kind === 'sending-parted' &&
             clearTimerUnlessKept(prev.parted.retryTimer)
-        ) {
+        )
             prev.parted.retryTimer = null;
-        }
         this._outboundQueueState = next;
     }
-
     private _transitionOutboundToRemaining(
         inFlight: CloudOutboundUpdatePacket[] | undefined
     ): void {
@@ -841,79 +770,60 @@ export class CloudAdapter {
                 : { kind: 'idle' }
         );
     }
-
     private get _wal(): CloudDurableWal {
-        if (!this._walInstance) {
-            this._walInstance = new CloudDurableWal();
-        }
+        if (!this._walInstance) this._walInstance = new CloudDurableWal();
         return this._walInstance;
     }
-
     private set _wal(wal: CloudDurableWal) {
         this._walInstance = wal;
     }
-
     private _transitionLifecycle(next: ConnectionLifecycleState): void {
         const prev = this._lifecycleState;
-        if (prev === next) {
-            return;
-        }
+        if (prev === next) return;
         if (
             prev.kind === 'reconnecting' &&
             clearTimerUnlessKept(
                 prev.timer,
                 next.kind === 'reconnecting' ? next.timer : null
             )
-        ) {
+        )
             prev.timer = null;
-        }
         if (
             prev.kind === 'authenticating' &&
             clearTimerUnlessKept(
                 prev.authTimer,
                 next.kind === 'authenticating' ? next.authTimer : null
             )
-        ) {
+        )
             prev.authTimer = null;
-        }
         if (prev.kind !== 'stopped') {
-            if (next.kind === 'stopped') {
+            if (next.kind === 'stopped')
                 prev.abortController?.abort(next.reason);
-            } else {
-                if (
-                    next.abortController === undefined &&
-                    prev.abortController
-                ) {
+            else {
+                if (next.abortController === undefined && prev.abortController)
                     next.abortController = prev.abortController;
-                }
                 if (
                     next.staleAccessPending === undefined &&
                     prev.staleAccessPending
-                ) {
+                )
                     next.staleAccessPending = true;
-                }
             }
         }
         this._lifecycleState = next;
         if (next.kind === 'stopped') {
             this._transitionTransferActivity({ kind: 'idle' });
-            if (next.reason !== 'destroyed') {
-                this._emitTransferActivity();
-            }
+            if (next.reason !== 'destroyed') this._emitTransferActivity();
         }
     }
-
     private _isStopped(): boolean {
         return this._lifecycleState.kind === 'stopped';
     }
-
     private _isDestroyed(): boolean {
         return (
             this._lifecycleState.kind === 'stopped' &&
             this._lifecycleState.reason === 'destroyed'
         );
     }
-
     private _currentInFlightPackets(): CloudOutboundUpdatePacket[] {
         const state = this._outboundQueueState;
         switch (state.kind) {
@@ -933,44 +843,35 @@ export class CloudAdapter {
                 return [];
         }
     }
-
     private _pushInFlightPacket(packet: CloudOutboundUpdatePacket): void {
         const state = this._outboundQueueState;
-        if (state.kind === 'sending') {
-            state.inFlight.push(packet);
-        } else if (state.kind === 'idle') {
+        if (state.kind === 'sending') state.inFlight.push(packet);
+        else if (state.kind === 'idle') {
             this._transitionOutboundQueue({
                 kind: 'sending',
                 inFlight: [packet]
             });
         }
     }
-
     private _pruneInFlightPackets(
         predicate: (packet: CloudOutboundUpdatePacket) => boolean
     ): void {
         const state = this._outboundQueueState;
         if (state.kind === 'sending') {
             const remaining = state.inFlight.filter(predicate);
-            if (remaining.length === 0) {
+            if (remaining.length === 0)
                 this._transitionOutboundQueue({ kind: 'idle' });
-            } else {
-                state.inFlight = remaining;
-            }
+            else state.inFlight = remaining;
         } else if (state.kind === 'sending-parted') {
             if (state.parted.precedingInFlight) {
                 state.parted.precedingInFlight =
                     state.parted.precedingInFlight.filter(predicate);
             }
-        } else if (state.kind === 'transient-hold' && state.inFlight) {
+        } else if (state.kind === 'transient-hold' && state.inFlight)
             state.inFlight = state.inFlight.filter(predicate);
-        }
     }
-
     private _applyStatusToLifecycle(status: CloudConnectionStatus): void {
-        if (this._lifecycleState.kind === 'stopped') {
-            return;
-        }
+        if (this._lifecycleState.kind === 'stopped') return;
         const generation = this._connectGenerationCounter;
         switch (status) {
             case 'disconnected':
@@ -985,9 +886,9 @@ export class CloudAdapter {
                 }
                 break;
             case 'authenticating':
-                if (this._lifecycleState.kind === 'authenticating') {
+                if (this._lifecycleState.kind === 'authenticating')
                     this._lifecycleState.generation = generation;
-                } else {
+                else {
                     this._transitionLifecycle({
                         kind: 'authenticating',
                         generation,
@@ -1013,7 +914,6 @@ export class CloudAdapter {
                 break;
         }
     }
-
     /**
      * True while this window may not send edits: write access was removed,
      * or the session knows this user is a viewer.
@@ -1025,31 +925,24 @@ export class CloudAdapter {
             this._isReadOnlyOption?.() === true
         );
     }
-
     /** Seq for one transaction: the one it was first sent with, if any. */
     private _seqFor(clientTransactionId: string | null | undefined): number {
         if (clientTransactionId) {
             const earlier = this._seqByTransactionId.get(clientTransactionId);
-            if (earlier !== undefined) {
-                return earlier;
-            }
+            if (earlier !== undefined) return earlier;
         }
         const seq = ++this._seq;
-        if (clientTransactionId) {
+        if (clientTransactionId)
             this._seqByTransactionId.set(clientTransactionId, seq);
-        }
         return seq;
     }
-
     get walHealth(): CloudWalHealth {
         return this._wal.health;
     }
-
     get status(): CloudConnectionStatus {
         const lifecycle = this._lifecycleState;
-        if (lifecycle.kind === 'stopped') {
+        if (lifecycle.kind === 'stopped')
             return lifecycle.reason === 'destroyed' ? 'disconnected' : 'error';
-        }
         switch (lifecycle.kind) {
             case 'disconnected':
                 return 'disconnected';
@@ -1066,27 +959,21 @@ export class CloudAdapter {
                 return 'error';
         }
     }
-
     get assetId(): string {
         return this._assetId;
     }
-
     get checkpointLogId(): number | null {
         return this._checkpointLogId;
     }
-
     get compactStatus(): string {
         return this._compactStatus;
     }
-
     get tailFull(): boolean {
         return this._tailFull;
     }
-
     get pendingSyncCount(): number {
         return this._wal.pendingCount;
     }
-
     /**
      * Every edit this socket holds and the room has not acknowledged, in
      * send order: what is in flight first, then what is queued. A copy;
@@ -1098,7 +985,6 @@ export class CloudAdapter {
             ...this._pendingOutboundPackets
         ];
     }
-
     /**
      * Resolves when this room's own rows are acked, or when the socket is
      * torn down. The session WAL is shared, so waiting on the global count
@@ -1121,20 +1007,15 @@ export class CloudAdapter {
                 this._isStopped() ||
                 this._documentPendingCount() === 0 ||
                 this._outboundQueueState.kind === 'read-only-kept'
-            ) {
+            )
                 this._flushDurableWaiters();
-            }
         });
     }
-
     private _documentPendingCount(): number {
         return this._wal.pendingCountFor(this._documentId);
     }
-
     private _ensureDurabilitySubscription(): void {
-        if (this._walUnsubscribe) {
-            return;
-        }
+        if (this._walUnsubscribe) return;
         this._lastWalHealth = this._wal.health;
         this._walUnsubscribe = this._wal.onChange(() => {
             this._retireWalAcknowledgedTransactions();
@@ -1144,55 +1025,42 @@ export class CloudAdapter {
             const nextHealth = this._wal.health;
             if (nextHealth !== this._lastWalHealth) {
                 this._lastWalHealth = nextHealth;
-                if (!this._isDestroyed()) {
-                    this._emitPendingSyncCountChange();
-                }
+                if (!this._isDestroyed()) this._emitPendingSyncCountChange();
             }
         });
     }
-
     /**
      * A glyph-revision packet is queued before its WAL row exists. The first
      * flush leaves it queued; this runs again once the row is durable so the
      * core socket actually sends it.
      */
     noteOutboundWalReady(): void {
-        if (this._isStopped() || !this._pendingOutboundPackets.length) {
-            return;
-        }
+        if (this._isStopped() || !this._pendingOutboundPackets.length) return;
         this._scheduleOutboundFlush();
     }
-
     private _flushDurableWaiters(): void {
         if (
             !this._isStopped() &&
             this._outboundQueueState.kind !== 'read-only-kept' &&
             this._documentPendingCount() > 0
-        ) {
+        )
             return;
-        }
         const waiters = this._durableWaiters;
         this._durableWaiters = [];
-        for (const waiter of waiters) {
-            waiter();
-        }
+        for (const waiter of waiters) waiter();
     }
-
     get transferActivity(): CloudTransferActivity {
         return this._computeTransferActivity(Date.now());
     }
-
     get documentId(): string {
         return this._documentId;
     }
-
     get needsVisibleRebaseline(): boolean {
         return (
             this._workerRebaselineState.kind === 'rebaselining-visible' ||
             this._workerRebaselineState.needsVisibleRebaseline
         );
     }
-
     isTransportSynced(): boolean {
         return (
             !this._isDestroyed() &&
@@ -1201,16 +1069,13 @@ export class CloudAdapter {
             this.status === 'connected'
         );
     }
-
     /** True once `_connectWithCredentials` ran HTTP `/state` bootstrap (or confirmed 404). */
     didBootstrapRoomState(): boolean {
         return this._bootstrappedRoomState;
     }
-
     clearVisibleRebaselineNeeded(): void {
         this._setNeedsVisibleRebaseline(false);
     }
-
     getConnectionHealth(): CloudConnectionHealth {
         const now = Date.now();
         return {
@@ -1223,7 +1088,6 @@ export class CloudAdapter {
             lastReconnectReason: this._lastReconnectReason
         };
     }
-
     captureIntegritySnapshot(): Record<string, unknown> {
         return {
             documentId: this._documentId,
@@ -1240,7 +1104,6 @@ export class CloudAdapter {
             walHealth: this._wal.health
         };
     }
-
     /**
      * Playwright probes the room with the live token. Expose it on localhost
      * and on pages opened with ?test=true (the staging cloud-collab suite).
@@ -1248,13 +1111,9 @@ export class CloudAdapter {
      */
     private _roomTokenForTestProbe(): string | null {
         const token = this._directConnection?.token ?? null;
-        if (!token || typeof location === 'undefined') {
-            return null;
-        }
+        if (!token || typeof location === 'undefined') return null;
         const host = location.hostname;
-        if (host === 'localhost' || host === '127.0.0.1') {
-            return token;
-        }
+        if (host === 'localhost' || host === '127.0.0.1') return token;
         try {
             return new URLSearchParams(location.search).get('test') === 'true'
                 ? token
@@ -1263,21 +1122,18 @@ export class CloudAdapter {
             return null;
         }
     }
-
     get accessRevoked(): boolean {
         return (
             this._lifecycleState.kind === 'stopped' &&
             this._lifecycleState.reason === 'access-revoked'
         );
     }
-
     get reconnectForbidden(): boolean {
         return (
             this._lifecycleState.kind === 'stopped' &&
             this._lifecycleState.reason !== 'destroyed'
         );
     }
-
     getAccessSnapshot(): CloudAdapterAccessSnapshot {
         return {
             documentId: this._documentId,
@@ -1293,7 +1149,6 @@ export class CloudAdapter {
             role: this.getCachedAssetRole(this._assetId)
         };
     }
-
     private _stopForAccessLoss(
         reason: 'access-revoked' | 'signed-out',
         detail: string,
@@ -1306,25 +1161,18 @@ export class CloudAdapter {
         this._clearInitialSyncTimeout();
         this._clearOutboundAckTimeout();
         const ws = this._ws;
-        if (ws) {
-            this._markVisibleRebaselineNeeded();
-        }
+        if (ws) this._markVisibleRebaselineNeeded();
         this._resetBootstrapStateForReconnect(true);
         if (ws) {
             this._abandonSocketState();
             this._ws = null;
             this._clientId = null;
             this._requestSocketClose(ws, CLIENT_RECONNECT_CLOSE_CODE, reason);
-        } else {
-            this._requeueUnackedOutboxPackets();
-        }
-        if (clearRole) {
-            this.cacheAssetRole(this._assetId, null);
-        }
+        } else this._requeueUnackedOutboxPackets();
+        if (clearRole) this.cacheAssetRole(this._assetId, null);
         this._setStatus('error', detail);
         this._flushDurableWaiters();
     }
-
     /** Keep `_directConnection.token` aligned when the session refreshes its shared token. */
     updateDirectToken(token: string): void {
         if (this._directConnection && token) {
@@ -1334,30 +1182,25 @@ export class CloudAdapter {
             };
         }
     }
-
     markAccessRevoked(detail = 'Access revoked'): void {
         this._stopForAccessLoss('access-revoked', detail, true);
     }
-
     /** The website session ended. Stop reconnecting until sign-in. */
     markSignedOut(): void {
         if (
             this._lifecycleState.kind === 'stopped' &&
             this._lifecycleState.reason === 'access-revoked'
-        ) {
+        )
             return;
-        }
         this._stopForAccessLoss('signed-out', CLOUD_SIGNED_OUT_MESSAGE, false);
     }
-
     /** Reconnect after the user signed in again. */
     resumeAfterSignIn(): void {
         if (
             this._lifecycleState.kind !== 'stopped' ||
             this._lifecycleState.reason !== 'signed-out'
-        ) {
+        )
             return;
-        }
         this._reconnectAttemptCount = 0;
         this._transitionLifecycle({
             kind: 'disconnected',
@@ -1377,9 +1220,8 @@ export class CloudAdapter {
             });
             this._setStatus('connected');
             this._startLiveness();
-            if (this._outboundInFlightAcks.size > 0) {
+            if (this._outboundInFlightAcks.size > 0)
                 this._armOutboundAckTimeout();
-            }
         } else {
             this._teardownSocketForReconnect({
                 reason: 'resume-after-sign-in',
@@ -1392,13 +1234,10 @@ export class CloudAdapter {
             this._scheduleReconnect();
         }
     }
-
     probeUnauthorizedLiveWrite(): boolean {
         const ws = this._ws;
         const clientId = this._clientId;
-        if (!ws || ws.readyState !== WebSocket.OPEN || !clientId) {
-            return false;
-        }
+        if (!ws || ws.readyState !== WebSocket.OPEN || !clientId) return false;
         this._seq += 1;
         ws.send(
             encodeLiveUpdateFrame({
@@ -1410,9 +1249,7 @@ export class CloudAdapter {
         );
         return true;
     }
-
     // ── Public API ───────────────────────────────────────────────
-
     private async _prepareBridgeForConnect(
         bridge: PatchSyncEngine,
         directConnection: { token: string; roomUrl: string } | null,
@@ -1433,9 +1270,8 @@ export class CloudAdapter {
         if (
             generation !== undefined &&
             this._isStaleConnectGeneration(generation)
-        ) {
+        )
             return false;
-        }
         this._subscribeFontModelReady();
         this._subscribeBrowserNetworkEvents();
         if (this._isBrowserOffline()) {
@@ -1445,7 +1281,6 @@ export class CloudAdapter {
         this._setStatus('connecting');
         return true;
     }
-
     /**
      * Connect using a room token and URL.
      */
@@ -1467,7 +1302,6 @@ export class CloudAdapter {
             generation
         );
     }
-
     private _bumpConnectGeneration(abortReason?: string): number {
         this._connectGenerationCounter += 1;
         if (this._lifecycleState.kind !== 'stopped') {
@@ -1477,34 +1311,28 @@ export class CloudAdapter {
         }
         return this._connectGenerationCounter;
     }
-
     private _isStaleConnectGeneration(generation: number): boolean {
         return (
             this._isStopped() || generation !== this._connectGenerationCounter
         );
     }
-
     private async _bootstrapFromR2IfNeeded(
         token: string,
         roomUrl: string,
         mode: 'required' | 'if-present' | 'skip',
         generation: number
     ): Promise<void> {
-        if (mode === 'skip') {
-            return;
-        }
+        if (mode === 'skip') return;
         try {
             await this._bootstrapFromR2(token, roomUrl, generation);
         } catch (error) {
             const msg = toError(error).message;
-            if (mode !== 'if-present' || !/no checkpoint available/.test(msg)) {
+            if (mode !== 'if-present' || !/no checkpoint available/.test(msg))
                 throw error;
-            }
             this._checkpointLogId = null;
             this._appliedLogId = null;
         }
     }
-
     private _handleConnectFailure(
         error: unknown,
         generation: number,
@@ -1515,9 +1343,7 @@ export class CloudAdapter {
             markStaleOnAuthHttp?: boolean;
         }
     ): void {
-        if (this._isStaleConnectGeneration(generation)) {
-            return;
-        }
+        if (this._isStaleConnectGeneration(generation)) return;
         if (isTerminalDocumentError(error)) {
             this._failDocument(toError(error), 'reconnect-bootstrap-failed');
             return;
@@ -1526,16 +1352,14 @@ export class CloudAdapter {
             options.markStaleOnAuthHttp &&
             error instanceof CloudRoomHttpError &&
             (error.status === 401 || error.status === 403)
-        ) {
+        )
             this._setStaleAccessPending(true);
-        }
         const msg = toError(error).message;
         console.warn(`${options.logPrefix}: ${msg}`);
         this._lastReconnectReason = options.reason;
         this._setStatus(options.status, msg);
         this._scheduleReconnect();
     }
-
     private async _connectWithCredentials(
         bridge: PatchSyncEngine,
         token: string,
@@ -1549,9 +1373,8 @@ export class CloudAdapter {
         generation: number
     ): Promise<void> {
         if (this._isStaleConnectGeneration(generation)) {
-            if (this._isStopped()) {
+            if (this._isStopped())
                 console.warn('CloudAdapter: already stopped');
-            }
             return;
         }
         if (
@@ -1560,10 +1383,8 @@ export class CloudAdapter {
                 { token, roomUrl },
                 generation
             ))
-        ) {
+        )
             return;
-        }
-
         this._checkpointLogId = Number.isInteger(options?.checkpointLogId)
             ? (options?.checkpointLogId as number)
             : null;
@@ -1577,17 +1398,13 @@ export class CloudAdapter {
             );
             this._bootstrappedRoomState = true;
         }
-        if (this._isStaleConnectGeneration(generation)) {
-            return;
-        }
+        if (this._isStaleConnectGeneration(generation)) return;
         if (this._isBrowserOffline()) {
             this._setStatus('disconnected', 'Browser is offline');
             return;
         }
-
         await this._openWebSocket(token, roomUrl);
     }
-
     disconnect(): void {
         this._transitionLifecycle({
             kind: 'stopped',
@@ -1620,9 +1437,8 @@ export class CloudAdapter {
         this._hydratedLogIds.clear();
         this._lastSyncCollaborationMessages = undefined;
         this._lastAppliedServerUpdate = null;
-        if (this._glyphRevisionFeedState.kind === 'collecting-snapshot') {
+        if (this._glyphRevisionFeedState.kind === 'collecting-snapshot')
             this._glyphRevisionFeedState.pages = [];
-        }
         this._seqByTransactionId.clear();
         // They stay in the write-ahead log for the next connect.
         this._unsentRowsAwaitingRoomState = [];
@@ -1645,12 +1461,9 @@ export class CloudAdapter {
         this._setStatus('disconnected');
         this._walUnsubscribe?.();
         this._walUnsubscribe = null;
-        if (this._ownsWal && this._walInstance) {
-            this._walInstance.close?.();
-        }
+        if (this._ownsWal && this._walInstance) this._walInstance.close?.();
         this._flushDurableWaiters();
     }
-
     /**
      * Write access was removed: stop sending. Unsent edits stay in the
      * write-ahead log untouched and are neither restored nor sent while this
@@ -1667,16 +1480,13 @@ export class CloudAdapter {
         this._flushDurableWaiters();
         return this._wal.transactionIdsFor(this._documentId).size;
     }
-
     sendForwardedUpdate(
         update: Uint8Array,
         collaborationMessage?: CollaborationMessageEnvelope | null
     ): void {
         this._enqueueOutboundPacket(update, collaborationMessage);
     }
-
     // ── Bridge tracking ──────────────────────────────────────────
-
     /**
      * Subscribe to `fontModelReady` so the adapter stays bound to the current
      * bridge even if `initializeBridge()` replaces `window.patchSyncEngine` (e.g.
@@ -1689,7 +1499,6 @@ export class CloudAdapter {
         };
         window.addEventListener('fontModelReady', this._fontModelReadyHandler);
     }
-
     /**
      * Rebind the adapter to the current global PatchSyncEngine after font load.
      * Returns true when a new bridge was adopted.
@@ -1703,18 +1512,13 @@ export class CloudAdapter {
             adapterAssetId &&
             currentAssetId &&
             adapterAssetId !== currentAssetId
-        ) {
+        )
             return false;
-        }
         const newBridge = window.patchSyncEngine ?? null;
-        if (!newBridge || newBridge === this._bridge) {
-            return false;
-        }
-
+        if (!newBridge || newBridge === this._bridge) return false;
         const currentFontJson = window.fontManager?.currentFont
             ?.babelfontData as
             Record<string, ReturnType<typeof JSON.parse>> | undefined;
-
         const win = window as Window & {
             __skipCloudBridgeRebindMerge?: boolean;
         };
@@ -1728,7 +1532,6 @@ export class CloudAdapter {
             });
         }
         const skipMerge = skipRebindMergeBridges.has(newBridge);
-
         // Bridge was replaced by initializeBridge() — re-seed the new bridge's
         // Y.Doc with the accumulated CRDT state from the old bridge so future
         // incremental updates from remote peers can resolve correctly.
@@ -1741,19 +1544,15 @@ export class CloudAdapter {
                 newBridge.applyYDocUpdateSilent(oldState, this._documentId);
             }
         }
-
         this._localUpdateUnsubscribe?.();
         this._localUpdateUnsubscribe = null;
         this._bridge = newBridge;
-        if (currentFontJson && typeof newBridge.setFontJson === 'function') {
+        if (currentFontJson && typeof newBridge.setFontJson === 'function')
             newBridge.setFontJson(currentFontJson);
-        }
-        if (this._initialSyncState.kind === 'synced') {
+        if (this._initialSyncState.kind === 'synced')
             this._registerOutboundHook();
-        }
         return true;
     }
-
     private _unsubscribeFontModelReady(): void {
         if (this._fontModelReadyHandler) {
             window.removeEventListener(
@@ -1763,11 +1562,9 @@ export class CloudAdapter {
             this._fontModelReadyHandler = null;
         }
     }
-
     private _subscribeBrowserNetworkEvents(): void {
-        if (this._browserOfflineHandler || typeof window === 'undefined') {
+        if (this._browserOfflineHandler || typeof window === 'undefined')
             return;
-        }
         this._browserOfflineHandler = () => this._handleBrowserOffline();
         this._browserOnlineHandler = () => this._handleBrowserOnline();
         window.addEventListener('offline', this._browserOfflineHandler);
@@ -1792,7 +1589,6 @@ export class CloudAdapter {
             );
         }
     }
-
     private _unsubscribeBrowserNetworkEvents(): void {
         if (this._browserOfflineHandler) {
             window.removeEventListener('offline', this._browserOfflineHandler);
@@ -1810,21 +1606,16 @@ export class CloudAdapter {
             this._visibilityHandler = null;
         }
     }
-
     private _isBrowserOffline(): boolean {
         return typeof navigator !== 'undefined' && navigator.onLine === false;
     }
-
     private _resetBootstrapStateForReconnect(clearTransientHold = true): void {
         this._bootstrappedRoomState = false;
         this._lastInboundMessageAt = 0;
         this._transitionInitialSync({ kind: 'idle' });
-        if (clearTransientHold) {
-            this._clearTransientHold();
-        }
+        if (clearTransientHold) this._clearTransientHold();
         this._resetWorkerBridgeSyncState();
     }
-
     private _clearVisibleRebaselineInFlight(): void {
         if (this._workerRebaselineState.kind === 'rebaselining-visible') {
             this._workerRebaselineState = {
@@ -1834,7 +1625,6 @@ export class CloudAdapter {
             };
         }
     }
-
     private _resetWorkerBridgeSyncState(): void {
         this._workerRebaselineState = {
             kind: 'idle',
@@ -1842,12 +1632,8 @@ export class CloudAdapter {
             needsVisibleRebaseline: this.needsVisibleRebaseline
         };
     }
-
     private _handleBrowserOffline(): void {
-        if (this._isStopped()) {
-            return;
-        }
-
+        if (this._isStopped()) return;
         const detail = 'Browser is offline';
         this._bumpConnectGeneration('browser-offline');
         this._teardownSocketForReconnect({
@@ -1855,12 +1641,8 @@ export class CloudAdapter {
         });
         this._setStatus('disconnected', detail);
     }
-
     private _handleBrowserOnline(): void {
-        if (this._isStopped() || !this._bridge) {
-            return;
-        }
-
+        if (this._isStopped() || !this._bridge) return;
         const detail = 'Browser is online; reconnecting';
         this._reconnectAttemptCount = 0;
         this._lastReconnectReason = 'browser-online';
@@ -1872,10 +1654,8 @@ export class CloudAdapter {
             reason: 'browser-online',
             status: { status: 'connecting', detail }
         });
-
         void this._reconnectDirectConnection();
     }
-
     private _enqueueOutboundPacket(
         update: Uint8Array,
         collaborationMessage?: CollaborationMessageEnvelope | null
@@ -1887,9 +1667,9 @@ export class CloudAdapter {
                 assetId: this._assetId,
                 getPendingPackets: () => this._pendingOutboundPackets,
                 setPendingPackets: (packets) => {
-                    if (packets !== this._pendingOutboundPackets) {
+                    if (packets !== this._pendingOutboundPackets)
                         this._setOutboundPackets(packets);
-                    } else if (this._pendingOutboundTxIds) {
+                    else if (this._pendingOutboundTxIds) {
                         const last = packets[packets.length - 1];
                         if (last?.clientTransactionId) {
                             this._pendingOutboundTxIds.add(
@@ -1920,20 +1700,16 @@ export class CloudAdapter {
             update,
             collaborationMessage
         );
-        if (this._pendingOutboundPackets.length === pendingBefore) {
-            return;
-        }
+        if (this._pendingOutboundPackets.length === pendingBefore) return;
         this._scheduleOutboundFlush();
     }
-
     private async _restorePersistentOutboxIntoBridge(options?: {
         preserveLiveInFlight?: boolean;
     }): Promise<void> {
         let records: CloudWalRecord[] = [];
         try {
-            if (this._wal.health === 'initializing') {
+            if (this._wal.health === 'initializing')
                 await this._wal.load(this._assetId);
-            }
             records = walRecordsReadyToRestore(
                 this._wal,
                 this._assetId,
@@ -1945,12 +1721,10 @@ export class CloudAdapter {
                 `CloudAdapter: failed to load the unsent edits of ${this._documentId}: ${toError(error).message}`
             );
         }
-
         if (!records.length) {
             this._emitPendingSyncCountChange();
             return;
         }
-
         if (this._isReadOnly()) {
             // Write access was removed with these edits unsent. They stay
             // in the write-ahead log untouched: not restored into the font,
@@ -1960,7 +1734,6 @@ export class CloudAdapter {
             this._onUnsentEditsKept?.(records.length);
             return;
         }
-
         this._enqueuePendingDurabilityMessages(
             records
                 .map((record) => record.collaborationMessage)
@@ -1976,25 +1749,19 @@ export class CloudAdapter {
         if (hasLiveOutbound) {
             const inFlightIds = new Set<string>();
             for (const packet of this._currentInFlightPackets()) {
-                if (packet.clientTransactionId) {
+                if (packet.clientTransactionId)
                     inFlightIds.add(packet.clientTransactionId);
-                }
             }
             this._mergeReplayableWalIntoPending(
                 this._pendingOutboundPackets,
                 inFlightIds
             );
-        } else {
-            this._requeueUnackedOutboxPackets();
-        }
-
+        } else this._requeueUnackedOutboxPackets();
         // The document may not hold the room's state yet (it loads after
         // this): a row that builds on an acknowledged edit of this window
         // waits for it instead of meeting a gap. Rows apply in WAL order;
         // none is dropped.
-        if (!hasLiveOutbound) {
-            this._unsentRowsAwaitingRoomState = [];
-        }
+        if (!hasLiveOutbound) this._unsentRowsAwaitingRoomState = [];
         this._applyUnsentRows(
             records.map((record) => ({
                 update: walUpdateBytes(record),
@@ -2007,18 +1774,14 @@ export class CloudAdapter {
                 apply: (row) => this._applyUnsentRowToBridge(row)
             }
         );
-
         this._emitPendingSyncCountChange();
     }
-
     /**
      * Restore and queue any unsent WAL rows for this document after a late
      * IndexedDB WAL load completes on an already-connected adapter.
      */
     async restoreLoadedWalOutbox(): Promise<void> {
-        if (this._isStopped() || !this._bridge) {
-            return;
-        }
+        if (this._isStopped() || !this._bridge) return;
         await this._restorePersistentOutboxIntoBridge({
             preserveLiveInFlight: true
         });
@@ -2027,17 +1790,14 @@ export class CloudAdapter {
             this._isReadOnly() ||
             this._initialSyncState.kind !== 'synced' ||
             !this._pendingOutboundPackets.length
-        ) {
+        )
             return;
-        }
         this.noteOutboundWalReady();
     }
-
     /** Unsent rows of this document waiting for the room's state. */
     get unsentRowsAwaitingRoomState(): number {
         return this._unsentRowsAwaitingRoomState.length;
     }
-
     /**
      * The document's state was loaded another way: apply the rows that
      * waited for it, in order. After an HTTP catch-up (the default) it is
@@ -2048,9 +1808,7 @@ export class CloudAdapter {
     applyUnsentRowsAwaitingRoomState(
         options: { final?: boolean; stage?: string } = {}
     ): void {
-        if (!this._unsentRowsAwaitingRoomState.length || !this._bridge) {
-            return;
-        }
+        if (!this._unsentRowsAwaitingRoomState.length || !this._bridge) return;
         try {
             this._applyUnsentRows([], {
                 final: options.final ?? true,
@@ -2061,12 +1819,9 @@ export class CloudAdapter {
             this._failDocument(toError(err), 'unsent-row-gap');
         }
     }
-
     private _applyUnsentRowToBridge(row: CloudOutboundUpdatePacket): void {
         const bridge = this._bridge;
-        if (!bridge) {
-            return;
-        }
+        if (!bridge) return;
         // Always pass the row's collaboration envelope so `applyRemoteUpdate`
         // has the semantic metadata it requires for non-noop updates;
         // `PatchSyncEngine._appendCollaborationLogItems` deduplicates by id.
@@ -2078,7 +1833,6 @@ export class CloudAdapter {
             { captureInUndo: false }
         );
     }
-
     /**
      * Apply unsent rows on top of what the document holds: first those that
      * waited, then `rows`, in order, each once, skipping rows the document
@@ -2141,7 +1895,6 @@ export class CloudAdapter {
             }
         });
     }
-
     /**
      * Put every unacknowledged packet back into the queue in order: what was
      * in flight on the old socket first, in send order, then what was still
@@ -2158,15 +1911,13 @@ export class CloudAdapter {
             this._outboundQueueState.kind === 'sending' ||
             this._outboundQueueState.kind === 'sending-parted' ||
             this._outboundQueueState.kind === 'transient-hold'
-        ) {
+        )
             this._transitionOutboundQueue({ kind: 'idle' });
-        }
         this._mergeReplayableWalIntoPending([
             ...inFlight,
             ...this._pendingOutboundPackets
         ]);
     }
-
     private _mergeReplayableWalIntoPending(
         existingPackets: readonly CloudOutboundUpdatePacket[],
         skipIds?: ReadonlySet<string>
@@ -2175,15 +1926,10 @@ export class CloudAdapter {
         const queuedIds = new Set<string>(skipIds);
         for (const packet of existingPackets) {
             const id = packet.clientTransactionId;
-            if (id && queuedIds.has(id)) {
-                continue;
-            }
-            if (id) {
-                queuedIds.add(id);
-            }
+            if (id && queuedIds.has(id)) continue;
+            if (id) queuedIds.add(id);
             ordered.push(packet);
         }
-
         const records = this._wal.replayableRecords({
             documentId: this._documentId
         });
@@ -2196,9 +1942,7 @@ export class CloudAdapter {
             const record = records[i];
             const clientTransactionId = record.clientTransactionId;
             walIndexById.set(clientTransactionId, i);
-            if (queuedIds.has(clientTransactionId)) {
-                continue;
-            }
+            if (queuedIds.has(clientTransactionId)) continue;
             if (!record.collaborationMessage) {
                 throw new Error(
                     `CloudAdapter: unsent edit ${clientTransactionId} of ${this._documentId} has no envelope`
@@ -2244,7 +1988,6 @@ export class CloudAdapter {
         }
         this._setOutboundPackets(merged);
     }
-
     /**
      * The socket is gone (timeout, offline, close): forget what it was
      * delivering. Buffered peer frames and a half-received sync page are
@@ -2295,7 +2038,6 @@ export class CloudAdapter {
         this._requeueUnackedOutboxPackets();
         this._emitTransferActivity();
     }
-
     /**
      * Apply every held leading part as room state, in log order, before a
      * row that does not continue that edit. Returns false when the document
@@ -2310,12 +2052,10 @@ export class CloudAdapter {
             return false;
         }
     }
-
     private _flushHeldParts(): boolean {
         const held = this._partedInbound.takeAll();
         return held ? this._applyHeldPartOrFail(held) : true;
     }
-
     /**
      * Stop this document for good: surface `error`, mark the document broken
      * (edits are refused until reload) and close without reconnecting. The
@@ -2349,25 +2089,20 @@ export class CloudAdapter {
         this._flushDurableWaiters();
         this._closeForReconnect(closeReason);
     }
-
     private _failProtocol(message: string): void {
         this._failDocument(
             new CloudProtocolError(this._documentId, message),
             'protocol-error'
         );
     }
-
     private _closeForReconnect(
         reason: string,
         status?: CloudConnectionStatus,
         detail?: string
     ): void {
-        if (status !== undefined) {
-            this._setStatus(status, detail);
-        }
+        if (status !== undefined) this._setStatus(status, detail);
         this._requestSocketClose(this._ws, CLIENT_RECONNECT_CLOSE_CODE, reason);
     }
-
     /**
      * Close `ws` for a reason of this client's own. The room answers a
      * client close by echoing its code with the reason “closed”, so the
@@ -2382,9 +2117,7 @@ export class CloudAdapter {
         code: number,
         reason: string
     ): void {
-        if (!ws) {
-            return;
-        }
+        if (!ws) return;
         recordCollabTrace('socket-close-requested', [], {
             document: this._documentId,
             reason,
@@ -2395,19 +2128,15 @@ export class CloudAdapter {
         });
         ws.close(code, reason);
     }
-
     /** The room refused a packet: stop the queue, keep the rows. */
     private _haltOutbound(error: Error): void {
-        if (this._outboundQueueState.kind !== 'halted') {
+        if (this._outboundQueueState.kind !== 'halted')
             this._transitionOutboundQueue({ kind: 'halted', error });
-        }
         this._failDocument(error, 'update-rejected');
     }
-
     private _emitPendingSyncCountChange(): void {
         this._onPendingSyncCountChange?.(this.pendingSyncCount);
     }
-
     private _computeTransferActivity(now: number): CloudTransferActivity {
         const active =
             this._transferActivityState.kind === 'active'
@@ -2422,18 +2151,11 @@ export class CloudAdapter {
             this._pendingInboundUpdates.length > 0 ||
             this._inboundFlushScheduled ||
             (active !== null && active.receivingUntil > now);
-        if (sending && receiving) {
-            return active?.lastNoted ?? 'receiving';
-        }
-        if (receiving) {
-            return 'receiving';
-        }
-        if (sending) {
-            return 'sending';
-        }
+        if (sending && receiving) return active?.lastNoted ?? 'receiving';
+        if (receiving) return 'receiving';
+        if (sending) return 'sending';
         return 'idle';
     }
-
     private _noteTransferActivity(activity: 'sending' | 'receiving'): void {
         const now = Date.now();
         const prev =
@@ -2463,7 +2185,6 @@ export class CloudAdapter {
         }
         this._emitTransferActivity();
     }
-
     private _emitTransferActivity(): void {
         const next = this._computeTransferActivity(Date.now());
         if (next !== this._lastEmittedTransferActivity) {
@@ -2472,15 +2193,12 @@ export class CloudAdapter {
         }
         this._armTransferIdleTimer();
     }
-
     private _armTransferIdleTimer(): void {
         if (this._isStopped()) {
             this._transitionTransferActivity({ kind: 'idle' });
             return;
         }
-        if (this._transferActivityState.kind !== 'active') {
-            return;
-        }
+        if (this._transferActivityState.kind !== 'active') return;
         const state = this._transferActivityState;
         if (state.timer !== null) {
             clearTimeout(state.timer);
@@ -2493,20 +2211,14 @@ export class CloudAdapter {
             return;
         }
         state.timer = setTimeout(() => {
-            if (this._transferActivityState === state) {
-                state.timer = null;
-            }
+            if (this._transferActivityState === state) state.timer = null;
             this._emitTransferActivity();
         }, until - now);
     }
-
     private _dropDurableTransactions(clientTransactionIds: string[]): void {
-        if (!clientTransactionIds.length) {
-            return;
-        }
+        if (!clientTransactionIds.length) return;
         void this._commitDurableTransactionDrop(clientTransactionIds);
     }
-
     /**
      * Retire transactions that another transport (such as the session's HTTP
      * outbox) has already durably acknowledged and removed from the WAL.
@@ -2517,9 +2229,7 @@ export class CloudAdapter {
     retireExternallyAcknowledgedTransactions(
         clientTransactionIds: string[]
     ): void {
-        if (!clientTransactionIds.length || this._isDestroyed()) {
-            return;
-        }
+        if (!clientTransactionIds.length || this._isDestroyed()) return;
         const retired = new Set(clientTransactionIds);
         let changed = this._retireInMemoryTransactions(retired);
         for (const [seq, ack] of [...this._outboundInFlightAcks]) {
@@ -2531,9 +2241,7 @@ export class CloudAdapter {
                 if (remaining.length === 0) {
                     this._outboundInFlightAcks.delete(seq);
                     this._transientRefusedSeqs.delete(seq);
-                } else {
-                    ack.transactionIds = remaining;
-                }
+                } else ack.transactionIds = remaining;
             }
         }
         if (
@@ -2545,9 +2253,8 @@ export class CloudAdapter {
             if (partedSeq !== null) {
                 const partedAck = this._outboundInFlightAcks.get(partedSeq);
                 if (partedAck) {
-                    for (const id of partedAck.transactionIds) {
+                    for (const id of partedAck.transactionIds)
                         this._seqByTransactionId.delete(id);
-                    }
                     this._outboundInFlightAcks.delete(partedSeq);
                 }
                 this._transientRefusedSeqs.delete(partedSeq);
@@ -2563,9 +2270,7 @@ export class CloudAdapter {
             this._clearTransientHold();
             changed = true;
         }
-        if (!changed) {
-            return;
-        }
+        if (!changed) return;
         this._armOutboundAckTimeout();
         this._flushDurableWaiters();
         this._emitPendingSyncCountChange();
@@ -2575,18 +2280,15 @@ export class CloudAdapter {
             this._initialSyncState.kind === 'synced' &&
             !this._isStopped() &&
             !this._isReadOnly()
-        ) {
+        )
             this.noteOutboundWalReady();
-        }
     }
-
     private _retireWalAcknowledgedTransactions(): void {
         if (
             this._isDestroyed() ||
             typeof this._wal.isAcknowledged !== 'function'
-        ) {
+        )
             return;
-        }
         const acked = new Set<string>();
         const collect = (
             packets: readonly CloudOutboundUpdatePacket[]
@@ -2601,19 +2303,16 @@ export class CloudAdapter {
                         documentId: this._documentId,
                         clientTransactionId: id
                     })
-                ) {
+                )
                     acked.add(id);
-                }
             }
         };
         collect(this._pendingOutboundPackets);
         collect(this._currentInFlightPackets());
         collect(this._unsentRowsAwaitingRoomState);
-        if (acked.size > 0) {
+        if (acked.size > 0)
             this.retireExternallyAcknowledgedTransactions([...acked]);
-        }
     }
-
     private _retireInMemoryTransactions(
         durableTransactionIds: Set<string>
     ): boolean {
@@ -2622,21 +2321,14 @@ export class CloudAdapter {
             !durableTransactionIds.has(packet.clientTransactionId);
         let changed = false;
         for (const id of durableTransactionIds) {
-            if (this._seqByTransactionId.delete(id)) {
-                changed = true;
-            }
-            if (this._pendingDurabilityMessageKeys.delete(id)) {
-                changed = true;
-            }
-            if (this._partedOutboundProgress.delete(id)) {
-                changed = true;
-            }
+            if (this._seqByTransactionId.delete(id)) changed = true;
+            if (this._pendingDurabilityMessageKeys.delete(id)) changed = true;
+            if (this._partedOutboundProgress.delete(id)) changed = true;
         }
         const inFlightBefore = this._currentInFlightPackets().length;
         this._pruneInFlightPackets(keepPacket);
-        if (this._currentInFlightPackets().length !== inFlightBefore) {
+        if (this._currentInFlightPackets().length !== inFlightBefore)
             changed = true;
-        }
         const nextPending = this._pendingOutboundPackets.filter(keepPacket);
         if (nextPending.length !== this._pendingOutboundPackets.length) {
             this._setOutboundPackets(nextPending);
@@ -2658,7 +2350,6 @@ export class CloudAdapter {
         }
         return changed;
     }
-
     private async _commitDurableTransactionDrop(
         clientTransactionIds: string[]
     ): Promise<void> {
@@ -2679,13 +2370,9 @@ export class CloudAdapter {
             );
         }
         this._flushDurableWaiters();
-        if (!this._isDestroyed()) {
-            this._emitPendingSyncCountChange();
-        }
+        if (!this._isDestroyed()) this._emitPendingSyncCountChange();
     }
-
     // ── WebSocket lifecycle ───────────────────────────────────────
-
     private _trySendJson(
         ws: WebSocket,
         payload: Record<string, unknown>,
@@ -2699,7 +2386,6 @@ export class CloudAdapter {
             return false;
         }
     }
-
     /**
      * Send the initial sync-request with state vector and optional
      * checkpointLogId from R2 bootstrap.
@@ -2707,11 +2393,7 @@ export class CloudAdapter {
     private _sendInitialSyncRequest(ws: WebSocket | null = this._ws): void {
         if (this._initialSyncState.kind === 'synced' || !ws || ws !== this._ws)
             return;
-
-        if (!isWebSocketOpen(ws)) {
-            return;
-        }
-
+        if (!isWebSocketOpen(ws)) return;
         const loaded = documentIsLoaded(this._bridge, this._documentId);
         if (!loaded) {
             // This window does not hold the document (any more): rows after
@@ -2730,35 +2412,23 @@ export class CloudAdapter {
         const checkpointSha256 = loaded
             ? this._bridge?.documentCheckpointSha256?.(this._documentId)
             : undefined;
-        if (checkpointSha256) {
-            syncRequest.checkpointSha256 = checkpointSha256;
-        }
-        if (this._trySendJson(ws, syncRequest, 'initial sync-request')) {
+        if (checkpointSha256) syncRequest.checkpointSha256 = checkpointSha256;
+        if (this._trySendJson(ws, syncRequest, 'initial sync-request'))
             this._noteTransferActivity('sending');
-        }
     }
-
     private _sendFollowupSyncRequest(): void {
-        if (!this._ws || !isWebSocketOpen(this._ws)) {
-            return;
-        }
-
+        if (!this._ws || !isWebSocketOpen(this._ws)) return;
         const syncRequest: Record<string, unknown> = {
             type: 'sync-request',
             checkpointLogId: this._checkpointLogId ?? 0,
             appliedLogId: this._appliedLogId ?? this._checkpointLogId ?? 0
         };
-        if (
-            this._trySendJson(this._ws, syncRequest, 'follow-up sync-request')
-        ) {
+        if (this._trySendJson(this._ws, syncRequest, 'follow-up sync-request'))
             this._noteTransferActivity('sending');
-        }
     }
-
     private _syncPageHasMore(msg: Record<string, unknown>): boolean {
         return msg.hasMore === true;
     }
-
     private _advanceAppliedLogId(logId: number): void {
         this._appliedLogId = Math.max(this._appliedLogId ?? 0, logId);
         if (this._documentId.startsWith('glyph:')) {
@@ -2776,22 +2446,18 @@ export class CloudAdapter {
             }
         }
     }
-
     private _advanceAppliedLogIdFromPage(msg: Record<string, unknown>): void {
         if (
             typeof msg.throughLogId === 'number' &&
             Number.isInteger(msg.throughLogId)
-        ) {
+        )
             this._advanceAppliedLogId(msg.throughLogId as number);
-        }
     }
-
     private _finishInitialSyncAfterPages(
         _serverStateVector?: Uint8Array
     ): void {
-        if (!this._isInitialServerStateApplied()) {
+        if (!this._isInitialServerStateApplied())
             this._markInitialServerStateApplied();
-        }
         const deferredWorkerReseed =
             (this._initialSyncState.kind === 'awaiting-pages' ||
                 this._initialSyncState.kind === 'receiving-page') &&
@@ -2800,9 +2466,7 @@ export class CloudAdapter {
             deferredWorkerReseed &&
             this._shouldReseedWorkerAfterServerState()
         ) {
-            if (!this._scheduleWorkerBridgeSyncAfterServerState()) {
-                return;
-            }
+            if (!this._scheduleWorkerBridgeSyncAfterServerState()) return;
         }
         // The room's complete state is in: rows that waited for it apply
         // now, before any live frame. One that still does not fit is a gap.
@@ -2822,32 +2486,21 @@ export class CloudAdapter {
             kind: 'synced',
             serverStateApplied: true
         });
-        if (this._ws) {
-            this._syncedSockets.add(this._ws);
-        }
+        if (this._ws) this._syncedSockets.add(this._ws);
         if (this._documentId.startsWith('glyph:')) {
             const glyphId = this._documentId.slice('glyph:'.length);
-            if (glyphId) {
-                this._bridge?.noteGlyphRevisionFetched?.(glyphId);
-            }
+            if (glyphId) this._bridge?.noteGlyphRevisionFetched?.(glyphId);
         }
         this._registerOutboundHook();
         this._requeueUnackedOutboxPackets();
         // Tail replay already applied; resend unacked WAL rows in order.
         // Live frames that arrived while paging wait until now: those the
         // pages already covered are skipped, the rest apply in log order.
-        if (
-            this._pendingInboundUpdates.length ||
-            this._heldUntilLoaded.length
-        ) {
+        if (this._pendingInboundUpdates.length || this._heldUntilLoaded.length)
             this._scheduleInboundFlush();
-        }
-        if (this._pendingOutboundPackets.length) {
-            this._scheduleOutboundFlush();
-        }
+        if (this._pendingOutboundPackets.length) this._scheduleOutboundFlush();
         void this._maybeMarkInitialSyncConnected().catch(() => {});
     }
-
     /**
      * Download the latest checkpoint from R2 via HTTP and apply it to
      * the bridge. Sets _checkpointLogId for the subsequent sync-request.
@@ -2874,45 +2527,30 @@ export class CloudAdapter {
                 ...(signal ? { signal } : {})
             });
         } catch (error) {
-            if (isStale()) {
-                return;
-            }
+            if (isStale()) return;
             throw error;
         }
-        if (isStale()) {
-            return;
-        }
-
-        if (!fetched.found) {
+        if (isStale()) return;
+        if (!fetched.found)
             throw new Error('no checkpoint available (room may be new)');
-        }
-
         const parsedCheckpointLogId = fetched.logId;
         const stateBytes = fetched.bytes;
         const responseHeaders = fetched.headers;
-
-        if (stateBytes.length === 0) {
+        if (stateBytes.length === 0)
             throw new Error('empty checkpoint response');
-        }
-
         const expectedBytes = responseHeaders.get('X-Snapshot-Bytes');
         if (
             expectedBytes !== null &&
             Number.parseInt(expectedBytes, 10) !== stateBytes.length
-        ) {
+        )
             throw new Error('checkpoint size mismatch');
-        }
         const expectedSha = responseHeaders.get('X-Snapshot-Sha256');
         if (expectedSha) {
             const actualSha = await sha256Hex(stateBytes);
-            if (isStale()) {
-                return;
-            }
-            if (actualSha !== expectedSha.toLowerCase()) {
+            if (isStale()) return;
+            if (actualSha !== expectedSha.toLowerCase())
                 throw new Error('checkpoint digest mismatch');
-            }
         }
-
         // Apply the checkpoint as full remote state so the live JSON/model
         // and undo managers rehydrate from the same CRDT baseline. When the
         // editing worker is already initialized, reseed it immediately so
@@ -2926,16 +2564,12 @@ export class CloudAdapter {
                 await this._reseedEditingWorkerFromBridgeAfterCheckpoint(
                     'R2 checkpoint bootstrap'
                 );
-                if (isStale()) {
-                    return;
-                }
+                if (isStale()) return;
             }
         }
-
         this._checkpointLogId = parsedCheckpointLogId;
-        if (parsedCheckpointLogId !== null) {
+        if (parsedCheckpointLogId !== null)
             this._appliedLogId = parsedCheckpointLogId;
-        }
         if (this._bridge && stateApplied) {
             // The document holds the state through this log id; an HTTP
             // catch-up of it asks only for rows after it. A state the
@@ -2947,12 +2581,10 @@ export class CloudAdapter {
                 'socket-state-bootstrap'
             );
         }
-
         console.log(
             `CloudAdapter: R2 bootstrap applied ${stateBytes.length} bytes (checkpointLogId=${this._checkpointLogId})`
         );
     }
-
     /**
      * Upload the bridge state to R2 via HTTP to seed an empty room.
      * Returns the checkpointLogId from the server response.
@@ -2962,14 +2594,11 @@ export class CloudAdapter {
         roomUrl: string
     ): Promise<number | null> {
         const httpUrl = this._shardHttpUrl(roomUrl);
-
         const bridgeState = this._encodeLocalState();
-        if (!bridgeState || bridgeState.length === 0) {
+        if (!bridgeState || bridgeState.length === 0)
             throw new Error('no bridge state to seed');
-        }
         // The seed becomes the room's whole state: never one with a hole.
         assertEncodableDocumentState(bridgeState, this._documentId);
-
         this._noteTransferActivity('sending');
         const response = await fetch(httpUrl, {
             method: 'POST',
@@ -2983,10 +2612,7 @@ export class CloudAdapter {
                 HYDRATE_PACK_FETCH_TIMEOUT_MS
             )
         });
-        if (this._isStopped()) {
-            return null;
-        }
-
+        if (this._isStopped()) return null;
         if (response.status === 409) {
             console.log(
                 'CloudAdapter: HTTP seed raced with existing room state; bootstrapping from server checkpoint'
@@ -2994,7 +2620,6 @@ export class CloudAdapter {
             await this._bootstrapFromR2(token, roomUrl);
             return this._checkpointLogId;
         }
-
         if (!response.ok) {
             throw await parseRoomHttpErrorResponse(response, {
                 documentId: this._documentId,
@@ -3009,35 +2634,28 @@ export class CloudAdapter {
                 }
             });
         }
-
         const expectedBytes = response.headers.get('X-Snapshot-Bytes');
         if (
             expectedBytes !== null &&
             Number.parseInt(expectedBytes, 10) !== bridgeState.length
-        ) {
+        )
             throw new Error('seed size mismatch');
-        }
         const expectedSha = response.headers.get('X-Snapshot-Sha256');
         if (expectedSha) {
             const actualSha = await sha256Hex(bridgeState);
-            if (actualSha !== expectedSha.toLowerCase()) {
+            if (actualSha !== expectedSha.toLowerCase())
                 throw new Error('seed digest mismatch');
-            }
         }
-
         const result = await response.json();
         const checkpointLogId =
             typeof result.checkpointLogId === 'number'
                 ? result.checkpointLogId
                 : null;
-
         console.log(
             `CloudAdapter: seeded ${bridgeState.length} bytes via HTTP (checkpointLogId=${checkpointLogId})`
         );
-
         return checkpointLogId;
     }
-
     /**
      * Log id the room said the state `hydrateDocumentSet` returned for
      * `documentId` holds every row through, or null when the load path
@@ -3047,17 +2665,15 @@ export class CloudAdapter {
     hydratedLogId(documentId: string): number | null {
         return this._hydratedLogIds.get(documentId) ?? null;
     }
-
     /** Called by the hydrate paths in cloud-adapter-shard-io.ts. */
     _noteHydratedLogId(documentId: string, logId: number | null): void {
-        if (typeof logId === 'number' && Number.isInteger(logId) && logId > 0) {
+        if (typeof logId === 'number' && Number.isInteger(logId) && logId > 0)
             this._hydratedLogIds.set(documentId, logId);
-        } else {
+        else {
             // A later load without a log id must not keep an older one.
             this._hydratedLogIds.delete(documentId);
         }
     }
-
     private async _openWebSocket(token: string, wsUrl: string): Promise<void> {
         if (this._isStopped()) return;
         try {
@@ -3088,7 +2704,6 @@ export class CloudAdapter {
                 );
             }
             ws.binaryType = 'arraybuffer';
-
             ws.onopen = () => {
                 if (this._ws !== ws || this._isStopped()) return;
                 this._setStatus('authenticating');
@@ -3112,7 +2727,6 @@ export class CloudAdapter {
                 }
                 this._armAuthenticationTimeout(ws);
             };
-
             let blobQueue: Promise<void> | null = null;
             const enqueueSocketBlobStep = (
                 step: () => void | Promise<void>,
@@ -3126,15 +2740,12 @@ export class CloudAdapter {
                         if (
                             this._ws !== ws ||
                             (checkStopped && this._isStopped())
-                        ) {
+                        )
                             return;
-                        }
                         this._failDocument(toError(err), 'protocol-error');
                     })
                     .finally(() => {
-                        if (blobQueue === next) {
-                            blobQueue = null;
-                        }
+                        if (blobQueue === next) blobQueue = null;
                     });
                 blobQueue = next;
             };
@@ -3171,7 +2782,6 @@ export class CloudAdapter {
                 }
                 dispatchSocketMessage(event.data);
             };
-
             ws.onerror = () => {
                 if (this._ws !== ws || this._isStopped()) return;
                 console.warn('CloudAdapter: WebSocket error');
@@ -3180,7 +2790,6 @@ export class CloudAdapter {
                     `WebSocket error (${normalizedWsUrl})`
                 );
             };
-
             ws.onclose = (event: CloseEvent) => {
                 if (this._ws !== ws) return;
                 this._lastClose = {
@@ -3203,9 +2812,8 @@ export class CloudAdapter {
                     event.reason === 'missing-access-epoch' ||
                     event.reason === 'server-access-change' ||
                     this.isStaleAccessPending
-                ) {
+                )
                     this._reconnectAttemptCount = 0;
-                }
                 this._clearAuthenticationTimeout();
                 this._clearOutboundAckTimeout();
                 this._stopLiveness();
@@ -3235,9 +2843,7 @@ export class CloudAdapter {
                 }
                 if (this._isStopped()) {
                     this._ws = null;
-                    if (this._isDestroyed()) {
-                        this._setStatus('disconnected');
-                    }
+                    if (this._isDestroyed()) this._setStatus('disconnected');
                     return;
                 }
                 this._ws = null;
@@ -3255,7 +2861,6 @@ export class CloudAdapter {
             }
         }
     }
-
     private _handleBinaryFanout(bytes: Uint8Array): void {
         try {
             this._handleBinaryFrames(bytes);
@@ -3265,7 +2870,6 @@ export class CloudAdapter {
             this._failDocument(toError(err), 'protocol-error');
         }
     }
-
     private _applySyncCollaborationHistory(
         collaborationMessageHistory: CollaborationMessageEnvelope[] | undefined
     ): void {
@@ -3281,7 +2885,6 @@ export class CloudAdapter {
             );
         }
     }
-
     private _beginReceivingSyncPage(
         meta: {
             hasMore: boolean;
@@ -3304,7 +2907,6 @@ export class CloudAdapter {
             ...(priorNeedsWorkerReseed ? { needsWorkerReseed: true } : {})
         });
     }
-
     private _handleBinaryFrames(bytes: Uint8Array): void {
         const frames = decodeCollabLiveFrames(bytes);
         for (const frame of frames) {
@@ -3347,9 +2949,9 @@ export class CloudAdapter {
                 continue;
             }
             if (frame.type === 2) {
-                if (this._initialSyncState.kind === 'receiving-page') {
+                if (this._initialSyncState.kind === 'receiving-page')
                     this._initialSyncState.tailFrames.push(frame);
-                } else {
+                else {
                     this._transitionInitialSync({
                         kind: 'receiving-page',
                         timer: this._currentInitialSyncTimer(),
@@ -3361,12 +2963,9 @@ export class CloudAdapter {
                 }
                 continue;
             }
-            if (frame.type === 3) {
-                this._finishFramedSyncPage(frame.logId);
-            }
+            if (frame.type === 3) this._finishFramedSyncPage(frame.logId);
         }
     }
-
     private _completeSyncPageUpdates(
         updates: Uint8Array[],
         options: {
@@ -3411,47 +3010,35 @@ export class CloudAdapter {
                 // until the final page (`!hasMore`).
                 window.fullFontCompilation?.resetWorkerDocumentTracking?.();
                 if (options.hasMore) {
-                    if (this._initialSyncState.kind === 'awaiting-pages') {
+                    if (this._initialSyncState.kind === 'awaiting-pages')
                         this._initialSyncState.needsWorkerReseed = true;
-                    }
                 } else {
-                    if (this._initialSyncState.kind === 'awaiting-pages') {
+                    if (this._initialSyncState.kind === 'awaiting-pages')
                         this._initialSyncState.needsWorkerReseed = false;
-                    }
-                    if (!this._scheduleWorkerBridgeSyncAfterServerState()) {
+                    if (!this._scheduleWorkerBridgeSyncAfterServerState())
                         return;
-                    }
                 }
             }
             if (
                 options.throughLogId !== null &&
                 Number.isInteger(options.throughLogId) &&
                 options.throughLogId > 0
-            ) {
+            )
                 this._advanceAppliedLogId(options.throughLogId);
-            }
         } else {
             let updatesToApply = mergedUpdates;
             if (held && mergedUpdates[0] === held) {
-                if (!this._applyHeldPartOrFail(held)) {
-                    return;
-                }
+                if (!this._applyHeldPartOrFail(held)) return;
                 updatesToApply = mergedUpdates.slice(1);
             }
-            if (!this._applySyncUpdateBatch(updatesToApply, options.hasMore)) {
+            if (!this._applySyncUpdateBatch(updatesToApply, options.hasMore))
                 return;
-            }
-            if (options.pageMsg) {
+            if (options.pageMsg)
                 this._advanceAppliedLogIdFromPage(options.pageMsg);
-            }
         }
-        if (options.hasMore) {
-            this._sendFollowupSyncRequest();
-        } else {
-            this._finishInitialSyncAfterPages(options.serverStateVector);
-        }
+        if (options.hasMore) this._sendFollowupSyncRequest();
+        else this._finishInitialSyncAfterPages(options.serverStateVector);
     }
-
     private _finishFramedSyncPage(throughLogId: number): void {
         const pageState =
             this._initialSyncState.kind === 'receiving-page'
@@ -3490,7 +3077,6 @@ export class CloudAdapter {
             serverStateVector: pageMeta?.serverStateVector
         });
     }
-
     /**
      * A sync page must continue exactly where this document stands: its rows
      * start right after the cursor and follow each other without a hole.
@@ -3504,9 +3090,8 @@ export class CloudAdapter {
             this._documentId !== FONT_CORE_DOCUMENT_ID ||
             this._glyphRevisionFeedState.requestInFlight ||
             !isWebSocketOpen(this._ws)
-        ) {
+        )
             return;
-        }
         const ws = this._ws!;
         this._glyphRevisionFeedState.requestInFlight = true;
         try {
@@ -3521,19 +3106,13 @@ export class CloudAdapter {
             console.warn('CloudAdapter: glyph-revisions request failed', error);
         }
     }
-
     private _handleGlyphRevisions(msg: Record<string, unknown>): void {
-        if (this._documentId !== FONT_CORE_DOCUMENT_ID) {
-            return;
-        }
+        if (this._documentId !== FONT_CORE_DOCUMENT_ID) return;
         const afterSeq = Number(msg.afterSeq ?? 0);
         const seq = Number(msg.seq ?? 0);
-        if (!Number.isFinite(afterSeq) || !Number.isFinite(seq)) {
-            return;
-        }
-        if (msg.reply === true) {
+        if (!Number.isFinite(afterSeq) || !Number.isFinite(seq)) return;
+        if (msg.reply === true)
             this._glyphRevisionFeedState.requestInFlight = false;
-        }
         if (afterSeq > this._glyphRevisionFeedState.seq) {
             // Revisions were pushed that this window has not seen the ones
             // before. The answer to a request in flight covers them.
@@ -3554,11 +3133,9 @@ export class CloudAdapter {
             seq
         );
         if (msg.hasMore === true) {
-            if (this._glyphRevisionFeedState.kind === 'collecting-snapshot') {
+            if (this._glyphRevisionFeedState.kind === 'collecting-snapshot')
                 this._glyphRevisionFeedState.pages.push(...revisions);
-            } else {
-                this._bridge?.applyGlyphRevisionFeed(revisions);
-            }
+            else this._bridge?.applyGlyphRevisionFeed(revisions);
             this._requestGlyphRevisions();
             return;
         }
@@ -3577,24 +3154,17 @@ export class CloudAdapter {
         }
         this._bridge?.applyGlyphRevisionFeed(revisions);
     }
-
     private _closeTerminalAuthError(detail: string, reason: string): void {
         this._pendingTerminalCloseDetail = detail;
         this._closeForReconnect(reason, 'error', detail);
     }
-
     private _recordTransientRefusedSeqs(
         frameSeq: number | null,
         refusedSeq: number | null
     ): void {
-        if (frameSeq !== null) {
-            this._transientRefusedSeqs.add(frameSeq);
-        }
-        if (refusedSeq !== null) {
-            this._transientRefusedSeqs.add(refusedSeq);
-        }
+        if (frameSeq !== null) this._transientRefusedSeqs.add(frameSeq);
+        if (refusedSeq !== null) this._transientRefusedSeqs.add(refusedSeq);
     }
-
     private _applySyncUpdateBatch(
         updates: Uint8Array[],
         pageHasMore: boolean
@@ -3609,13 +3179,11 @@ export class CloudAdapter {
                 !this._applyServerState(updates[i], {
                     deferWorkerReseed: pageHasMore || i < updates.length - 1
                 })
-            ) {
+            )
                 return false;
-            }
         }
         return true;
     }
-
     private async _reseedRoomOnAuthOk(
         authenticatedSocket: WebSocket | null
     ): Promise<void> {
@@ -3625,22 +3193,17 @@ export class CloudAdapter {
             startedAt: Date.now()
         });
         try {
-            if (!this._directConnection) {
+            if (!this._directConnection)
                 throw new Error('missing room credentials');
-            }
             const { token, roomUrl } = this._directConnection;
             const seedLogId = await this._seedRoomViaHttp(token, roomUrl);
-            if (this._isDestroyed() || this._ws !== authenticatedSocket) {
-                return;
-            }
+            if (this._isDestroyed() || this._ws !== authenticatedSocket) return;
             this._checkpointLogId = seedLogId;
             this._resetInitialSyncToAwaitingPages();
             this._armInitialSyncTimeout();
             this._sendInitialSyncRequest(authenticatedSocket);
         } catch (err) {
-            if (this._isDestroyed() || this._ws !== authenticatedSocket) {
-                return;
-            }
+            if (this._isDestroyed() || this._ws !== authenticatedSocket) return;
             const seedErr = toError(err).message;
             const isSeedAuthExpired =
                 (err instanceof CloudRoomHttpError && err.status === 401) ||
@@ -3676,7 +3239,6 @@ export class CloudAdapter {
             }
         }
     }
-
     private _handleMessage(raw: string): void {
         let msg: Record<string, unknown>;
         try {
@@ -3689,15 +3251,12 @@ export class CloudAdapter {
             );
             return;
         }
-
         switch (msg.type) {
             case 'pong':
                 break;
-
             case 'glyph-revisions':
                 this._handleGlyphRevisions(msg);
                 break;
-
             case 'rebaseline-required': {
                 // This window does not hold the newer checkpoint yet: clear
                 // both cursors until `_bootstrapFromR2` downloads and applies
@@ -3711,7 +3270,6 @@ export class CloudAdapter {
                 this._closeForReconnect('rebaseline-required');
                 break;
             }
-
             case 'auth-ok': {
                 this._setStaleAccessPending(false);
                 this._clearAuthenticationTimeout();
@@ -3766,7 +3324,6 @@ export class CloudAdapter {
                 }
                 break;
             }
-
             case 'auth-error':
                 this._clearAuthenticationTimeout();
                 {
@@ -3776,9 +3333,9 @@ export class CloudAdapter {
                     if (
                         code === 'upgrade-required' ||
                         code === 'server-upgrade-required'
-                    ) {
+                    )
                         this._closeTerminalAuthError(detail, code);
-                    } else {
+                    else {
                         // Force a fresh room token on reconnect instead of
                         // reusing the rejected cached token for CREDENTIAL_REUSE_MS.
                         this._setStaleAccessPending(true);
@@ -3790,7 +3347,6 @@ export class CloudAdapter {
                     }
                 }
                 break;
-
             case 'room-closing': {
                 const detail = String(
                     msg.message ?? CLOUD_COLLAB_FORMAT_CHANGED_MESSAGE
@@ -3803,7 +3359,6 @@ export class CloudAdapter {
                 );
                 break;
             }
-
             case 'sync-response': {
                 this._noteTransferActivity('receiving');
                 const serverSV =
@@ -3818,7 +3373,6 @@ export class CloudAdapter {
                 this._applySyncCollaborationHistory(
                     collaborationMessageHistory
                 );
-
                 if (msg.framed === true) {
                     this._armInitialSyncTimeout();
                     this._beginReceivingSyncPage(
@@ -3834,7 +3388,6 @@ export class CloudAdapter {
                     );
                     break;
                 }
-
                 this._armInitialSyncTimeout();
                 const encodedUpdates = Array.isArray(msg.updates)
                     ? (msg.updates as string[])
@@ -3854,7 +3407,6 @@ export class CloudAdapter {
                 );
                 break;
             }
-
             case 'update':
                 if (typeof msg.update === 'string') {
                     this._queueInboundUpdate({
@@ -3880,7 +3432,6 @@ export class CloudAdapter {
                     });
                 }
                 break;
-
             case 'ack':
                 this._serverBusyCount = 0;
                 if (typeof msg.clientTransactionId === 'string') {
@@ -3915,13 +3466,10 @@ export class CloudAdapter {
                             }
                         }
                     }
-                    if (!matchedSeq) {
-                        this._dropDurableTransactions([txId]);
-                    }
+                    if (!matchedSeq) this._dropDurableTransactions([txId]);
                     void this._maybeMarkInitialSyncConnected().catch(() => {});
                     break;
                 }
-
                 if (typeof msg.seq === 'number') {
                     const pendingIds =
                         this._outboundInFlightAcks.get(msg.seq)
@@ -3936,7 +3484,6 @@ export class CloudAdapter {
                     this._recordDurableAck(msg.seq);
                 }
                 break;
-
             case 'error': {
                 const detail = String(msg.message ?? 'server error');
                 const code =
@@ -3963,9 +3510,8 @@ export class CloudAdapter {
                     // access or halted the queue: it stays untouched.
                     break;
                 } else if (heldTransient) {
-                    if (code === 'tail_full' || detail === 'tail_full') {
+                    if (code === 'tail_full' || detail === 'tail_full')
                         this._compactStatus = 'tail_full';
-                    }
                     // Nothing is missing: the room took nothing from this
                     // seq on. Hold the queue there and resend in order.
                     this._holdOutboundTransient(
@@ -4022,9 +3568,8 @@ export class CloudAdapter {
                     // peer rows keep applying (they never build on the kept
                     // clocks), so the document is not marked broken.
                     this.cacheAssetRole(this._assetId, 'viewer');
-                    if (this._onWriteAccessLost) {
-                        this._onWriteAccessLost();
-                    } else {
+                    if (this._onWriteAccessLost) this._onWriteAccessLost();
+                    else {
                         const kept = this.keepUnsentEditsWhileReadOnly();
                         if (kept) {
                             this._setStatus(
@@ -4034,9 +3579,9 @@ export class CloudAdapter {
                         }
                     }
                     break;
-                } else if (detail === CLOUD_ASSET_DELETED_MESSAGE) {
+                } else if (detail === CLOUD_ASSET_DELETED_MESSAGE)
                     this._setStatus('error', detail);
-                } else if (
+                else if (
                     this._followsTransientRefusal(code, frameSeq, refusedSeq)
                 ) {
                     // A later row the room turned away only because an
@@ -4090,16 +3635,13 @@ export class CloudAdapter {
                 }
                 break;
             }
-
             default:
                 console.warn(
                     `CloudAdapter: unknown message type: ${String(msg.type ?? '')}`
                 );
         }
     }
-
     // ── Yjs integration ───────────────────────────────────────────
-
     private _shardHttpUrl(roomUrl: string): string {
         return normalizeCloudShardHttpUrl(
             roomUrl,
@@ -4108,23 +3650,19 @@ export class CloudAdapter {
             this._documentId
         );
     }
-
     private _encodeLocalState(): Uint8Array | undefined {
         return (
             this._bridge?.encodeDocumentState?.(this._documentId) ??
             this._bridge?.encodeBridgeState?.()
         );
     }
-
     /**
      * Apply a room state to the bridge. False when the bridge refused it
      * (`applyDocumentCatchUp` returned false: a released layout room, a
      * deleted glyph), so the caller must not count it as loaded.
      */
     private _applyServerStateToBridge(update: Uint8Array): boolean {
-        if (!this._bridge) {
-            return false;
-        }
+        if (!this._bridge) return false;
         const unsent = this._pendingOutboundPackets.map(
             (packet) => packet.update
         );
@@ -4188,62 +3726,47 @@ export class CloudAdapter {
         relayGlyphStateToLinkedWindows(this._bridge, this._documentId);
         return true;
     }
-
     private _shouldReseedWorkerAfterServerState(): boolean {
         // Framed sync pages apply tails via `_finishFramedSyncPage` and reseed
         // at most once per page. Empty JSON sync-response still reseeds so the
         // Rust worker matches the bridge before we mark connected.
-        if (this._documentId !== FONT_CORE_DOCUMENT_ID) {
-            return false;
-        }
+        if (this._documentId !== FONT_CORE_DOCUMENT_ID) return false;
         return true;
     }
-
     /** Apply a full-state snapshot received from the server. */
     private _applyServerState(
         update: Uint8Array,
         options?: { deferWorkerReseed?: boolean }
     ): boolean {
         const triggerWorkerReseed = (): boolean => {
-            if (!this._shouldReseedWorkerAfterServerState()) {
-                return true;
-            }
+            if (!this._shouldReseedWorkerAfterServerState()) return true;
             if (options?.deferWorkerReseed) {
-                if (this._documentId === FONT_CORE_DOCUMENT_ID) {
+                if (this._documentId === FONT_CORE_DOCUMENT_ID)
                     window.fullFontCompilation?.resetWorkerDocumentTracking?.();
-                }
                 if (
                     this._initialSyncState.kind === 'awaiting-pages' ||
                     this._initialSyncState.kind === 'receiving-page'
-                ) {
+                )
                     this._initialSyncState.needsWorkerReseed = true;
-                }
                 return true;
             }
             if (
                 this._initialSyncState.kind === 'awaiting-pages' ||
                 this._initialSyncState.kind === 'receiving-page'
-            ) {
+            )
                 this._initialSyncState.needsWorkerReseed = false;
-            }
             return this._scheduleWorkerBridgeSyncAfterServerState();
         };
         if (update.length === 0) {
-            if (!triggerWorkerReseed()) {
-                return false;
-            }
+            if (!triggerWorkerReseed()) return false;
             this._markInitialServerStateApplied();
             return true;
         }
-        if (!this._bridge) {
-            return false;
-        }
+        if (!this._bridge) return false;
         try {
             this._applyServerStateToBridge(update);
             this._lastAppliedServerUpdate = update;
-            if (!triggerWorkerReseed()) {
-                return false;
-            }
+            if (!triggerWorkerReseed()) return false;
             this._markInitialServerStateApplied();
             console.log(
                 `CloudAdapter: applied server state (${update.length} bytes)`
@@ -4262,7 +3785,6 @@ export class CloudAdapter {
             return false;
         }
     }
-
     private _scheduleWorkerBridgeSyncAfterServerState(): boolean {
         const syncGeneration = this._workerRebaselineState.syncGeneration + 1;
         const needsVisibleRebaseline = this.needsVisibleRebaseline;
@@ -4281,7 +3803,6 @@ export class CloudAdapter {
             };
             return true;
         }
-
         let seedWork: Promise<void>;
         if (fontCompilation.isInitialized) {
             const seed = this._encodeWorkerBridgeSeed();
@@ -4303,11 +3824,10 @@ export class CloudAdapter {
             seedWork =
                 this._seedWorkerFromBridgeOnceInitialized(syncGeneration);
         }
-
         const syncPromise = seedWork.catch((error) => {
-            if (this._workerRebaselineState.syncGeneration !== syncGeneration) {
+            if (this._workerRebaselineState.syncGeneration !== syncGeneration)
                 this._scheduleCurrentWorkerBridgeSyncRecovery();
-            } else {
+            else {
                 fontCompilation.setWorkerCacheDocumentReady?.(false);
                 this._setStatus('error', 'Cloud worker rebaseline failed');
             }
@@ -4317,7 +3837,6 @@ export class CloudAdapter {
             );
             throw error;
         });
-
         this._trackWorkerSeedPromise(
             syncGeneration,
             needsVisibleRebaseline,
@@ -4325,7 +3844,6 @@ export class CloudAdapter {
         );
         return true;
     }
-
     private _trackWorkerSeedPromise(
         syncGeneration: number,
         needsVisibleRebaseline: boolean,
@@ -4355,7 +3873,6 @@ export class CloudAdapter {
                 }
             });
     }
-
     /**
      * The worker is still starting, and the bridge-init seed it will get
      * holds the bridge as it was before this server state. Seed it again
@@ -4389,7 +3906,6 @@ export class CloudAdapter {
         }
         await this._sendWorkerBridgeSeed(seed);
     }
-
     private _encodeWorkerBridgeSeed(): {
         documentSet: Array<{ documentId: string; bytes: Uint8Array }>;
         seedState: Uint8Array | null;
@@ -4406,20 +3922,15 @@ export class CloudAdapter {
             : (bridge?.encodeBridgeState?.() ??
               fontManager?.buildWorkerSeedYjsState?.() ??
               null);
-        if (!documentSet.length && !seedState?.length) {
-            return null;
-        }
+        if (!documentSet.length && !seedState?.length) return null;
         return { documentSet, seedState };
     }
-
     private async _sendWorkerBridgeSeed(seed: {
         documentSet: Array<{ documentId: string; bytes: Uint8Array }>;
         seedState: Uint8Array | null;
     }): Promise<void> {
         const fontCompilation = window.fontCompilation;
-        if (!fontCompilation) {
-            return;
-        }
+        if (!fontCompilation) return;
         const fontManager = window.fontManager as
             | (typeof window.fontManager & {
                   recordFullFontCrossing?: () => void;
@@ -4431,13 +3942,11 @@ export class CloudAdapter {
         if (
             documentSet.length &&
             typeof fontCompilation.seedWorkerDocumentSet === 'function'
-        ) {
+        )
             await fontCompilation.seedWorkerDocumentSet(documentSet);
-        } else if (
-            typeof fontCompilation.seedWorkerYDocFromState === 'function'
-        ) {
+        else if (typeof fontCompilation.seedWorkerYDocFromState === 'function')
             await fontCompilation.seedWorkerYDocFromState(seedState);
-        } else {
+        else {
             await fontCompilation.sendMessage({
                 type: 'seedYdoc',
                 state: seedState
@@ -4445,13 +3954,10 @@ export class CloudAdapter {
         }
         // Clear quarantine + ready so later incremental packets are not
         // forced through a redundant recover after a successful rebaseline.
-        if (typeof fontManager?.acknowledgeWorkerBridgeReseed === 'function') {
+        if (typeof fontManager?.acknowledgeWorkerBridgeReseed === 'function')
             fontManager.acknowledgeWorkerBridgeReseed();
-        } else {
-            fontCompilation.setWorkerCacheDocumentReady?.(true);
-        }
+        else fontCompilation.setWorkerCacheDocumentReady?.(true);
     }
-
     /**
      * Reseed the editing Rust worker from the current bridge after an R2
      * checkpoint apply. Tracks the same worker-bridge sync promise used by
@@ -4460,14 +3966,10 @@ export class CloudAdapter {
     private async _reseedEditingWorkerFromBridgeAfterCheckpoint(
         reason: string
     ): Promise<void> {
-        if (this._documentId === FONT_CORE_DOCUMENT_ID) {
+        if (this._documentId === FONT_CORE_DOCUMENT_ID)
             window.fullFontCompilation?.resetWorkerDocumentTracking?.();
-        }
         const fontCompilation = window.fontCompilation;
-        if (!fontCompilation?.isInitialized || !this._bridge) {
-            return;
-        }
-
+        if (!fontCompilation?.isInitialized || !this._bridge) return;
         const seed = this._encodeWorkerBridgeSeed();
         if (!seed) {
             console.warn(
@@ -4475,7 +3977,6 @@ export class CloudAdapter {
             );
             return;
         }
-
         const syncGeneration = this._workerRebaselineState.syncGeneration;
         const needsVisibleRebaseline = this.needsVisibleRebaseline;
         const syncPromise = this._sendWorkerBridgeSeed(seed).catch((error) => {
@@ -4486,7 +3987,6 @@ export class CloudAdapter {
             );
             throw error;
         });
-
         this._trackWorkerSeedPromise(
             syncGeneration,
             needsVisibleRebaseline,
@@ -4494,7 +3994,6 @@ export class CloudAdapter {
         );
         await syncPromise;
     }
-
     private _scheduleCurrentWorkerBridgeSyncRecovery(): void {
         if (
             this._isStopped() ||
@@ -4502,10 +4001,8 @@ export class CloudAdapter {
             this._initialSyncState.kind !== 'synced' ||
             !this._isInitialServerStateApplied() ||
             !window.fontCompilation?.isInitialized
-        ) {
+        )
             return;
-        }
-
         const currentWorkerBridgeSyncPromise =
             this._workerRebaselineState.kind === 'seeding-worker'
                 ? this._workerRebaselineState.promise
@@ -4518,25 +4015,18 @@ export class CloudAdapter {
                         this._workerRebaselineState.kind === 'seeding-worker'
                             ? this._workerRebaselineState.promise
                             : null;
-                    if (active !== currentWorkerBridgeSyncPromise) {
+                    if (active !== currentWorkerBridgeSyncPromise)
                         this._scheduleCurrentWorkerBridgeSyncRecovery();
-                    }
                 });
             return;
         }
-
-        if (window.fontCompilation.hasWorkerCacheDocument?.()) {
-            return;
-        }
-
+        if (window.fontCompilation.hasWorkerCacheDocument?.()) return;
         console.warn(
             'Retrying current Rust worker state after stale cloud worker rebaseline failure'
         );
-        if (this._scheduleWorkerBridgeSyncAfterServerState()) {
+        if (this._scheduleWorkerBridgeSyncAfterServerState())
             void this._maybeMarkInitialSyncConnected().catch(() => {});
-        }
     }
-
     private _canMarkInitialSyncConnected(syncGeneration: number): boolean {
         return (
             !this._isStopped() &&
@@ -4545,28 +4035,22 @@ export class CloudAdapter {
             this._isInitialServerStateApplied()
         );
     }
-
     private async _maybeMarkInitialSyncConnected(): Promise<void> {
         // Every ack of a later edit lands here. Once connected there is
         // nothing to mark; reporting `connected` again made the session rerun
         // its whole ready barrier (HTTP catch-up of every live glyph) per edit.
-        if (this.status === 'connected' || this._isStopped()) {
-            return;
-        }
+        if (this.status === 'connected' || this._isStopped()) return;
         const syncGeneration = this._workerRebaselineState.syncGeneration;
         if (this._canMarkInitialSyncConnected(syncGeneration)) {
             this._clearInitialSyncTimeout();
-            if (this._workerRebaselineState.kind === 'seeding-worker') {
+            if (this._workerRebaselineState.kind === 'seeding-worker')
                 await this._workerRebaselineState.promise;
-            }
             if (!this._canMarkInitialSyncConnected(syncGeneration)) return;
             if (this.needsVisibleRebaseline && !this._deferVisibleRebaseline) {
                 let rebaselinePromise: Promise<void>;
-                if (
-                    this._workerRebaselineState.kind === 'rebaselining-visible'
-                ) {
+                if (this._workerRebaselineState.kind === 'rebaselining-visible')
                     rebaselinePromise = this._workerRebaselineState.promise;
-                } else {
+                else {
                     this._setStatus(
                         'syncing',
                         'Rebuilding visible state after reconnect'
@@ -4604,26 +4088,20 @@ export class CloudAdapter {
             this._canSkipBootstrapOnReconnect = true;
             this._reconnectAttemptCount = 0;
             this._setStatus('connected');
-            if (this._documentId === FONT_CORE_DOCUMENT_ID) {
+            if (this._documentId === FONT_CORE_DOCUMENT_ID)
                 void this._refreshCompactStatus();
-            }
         }
     }
-
     private _markVisibleRebaselineNeeded(): void {
         if (
             this._initialSyncState.kind === 'synced' ||
             this.status === 'connected' ||
             this.status === 'syncing'
-        ) {
+        )
             this._setNeedsVisibleRebaseline(true);
-        }
     }
-
     private async _runVisibleReconnectRebaseline(): Promise<void> {
-        if (!this.needsVisibleRebaseline) {
-            return;
-        }
+        if (!this.needsVisibleRebaseline) return;
         try {
             await runCloudVisibleReconnectRebaseline();
             this._setNeedsVisibleRebaseline(false);
@@ -4637,7 +4115,6 @@ export class CloudAdapter {
             throw error;
         }
     }
-
     /**
      * Apply an incremental update broadcast from a peer. True once the bytes
      * are integrated (or were already there); any refusal stops the document.
@@ -4666,13 +4143,9 @@ export class CloudAdapter {
                     err instanceof ClockGapError &&
                     this._partedInbound.size > 0
                 ) {
-                    if (!this._flushHeldParts()) {
-                        return false;
-                    }
+                    if (!this._flushHeldParts()) return false;
                     runApply();
-                } else {
-                    throw err;
-                }
+                } else throw err;
             }
             // The integrity gate threw had anything stayed pending, so these
             // are applied bytes. Relay them even when this document did not
@@ -4714,7 +4187,6 @@ export class CloudAdapter {
             return false;
         }
     }
-
     private _ackIsDurable(
         msg: Record<string, unknown>,
         pendingIds: string[],
@@ -4722,7 +4194,6 @@ export class CloudAdapter {
     ): boolean {
         return ackIsDurable(msg, pendingIds, seq);
     }
-
     /**
      * Register a listener that forwards each local Yjs update to the room
      * server. Safe to call multiple times — the guard on
@@ -4733,28 +4204,21 @@ export class CloudAdapter {
             !this._bridge ||
             typeof this._bridge.onLocalUpdate !== 'function' ||
             this._localUpdateUnsubscribe
-        ) {
+        )
             return;
-        }
-
         const sendUpdate = (
             update: Uint8Array,
             collaborationMessage?: CollaborationMessageEnvelope | null,
             _changeLogEntries?: unknown,
             documentId?: string
         ): void => {
-            if (documentId && documentId !== this._documentId) {
-                return;
-            }
+            if (documentId && documentId !== this._documentId) return;
             // The session's HTTP outbox still sends this document's earlier
             // rows: this edit queues there, behind them (the session's own
             // hook takes it), so it never reaches the room first.
-            if (this._routesOutboundElsewhere?.() === true) {
-                return;
-            }
+            if (this._routesOutboundElsewhere?.() === true) return;
             this._enqueueOutboundPacket(update, collaborationMessage);
         };
-
         // Flagged as cloud-bound: the engine hands a burst over once, merged.
         const bridge = this._bridge;
         bridge.onLocalUpdate(sendUpdate, { cloud: true });
@@ -4778,7 +4242,6 @@ export class CloudAdapter {
             unsubscribeLoaded();
         };
     }
-
     private _sendWireUpdateFrame(
         ws: WebSocket,
         item: {
@@ -4798,11 +4261,10 @@ export class CloudAdapter {
     ): boolean {
         let collaborationMessage: CollaborationMessageEnvelope | null;
         try {
-            if (!item.collaborationMessage) {
-                collaborationMessage = null;
-            } else if (item.envelopeFitted) {
+            if (!item.collaborationMessage) collaborationMessage = null;
+            else if (item.envelopeFitted)
                 collaborationMessage = item.collaborationMessage;
-            } else {
+            else {
                 collaborationMessage = fitEnvelopeForWire(
                     item.collaborationMessage,
                     { documentId: this._documentId }
@@ -4811,9 +4273,7 @@ export class CloudAdapter {
                 item.envelopeFitted = true;
             }
         } catch (error) {
-            if (!(error instanceof EnvelopeTooLargeError)) {
-                throw error;
-            }
+            if (!(error instanceof EnvelopeTooLargeError)) throw error;
             options.onEnvelopeTooLarge();
             this._haltOutbound(error);
             return false;
@@ -4856,25 +4316,15 @@ export class CloudAdapter {
             return false;
         }
     }
-
     private _scheduleOutboundFlush(): void {
-        if (this._outboundFlushScheduled) {
-            return;
-        }
+        if (this._outboundFlushScheduled) return;
         this._outboundFlushScheduled = true;
         queueMicrotask(() => this._flushPendingOutboundUpdates());
     }
-
     private _flushPendingOutboundUpdates(): void {
-        if (!this._outboundFlushScheduled) {
-            return;
-        }
+        if (!this._outboundFlushScheduled) return;
         this._outboundFlushScheduled = false;
-
-        if (this._isStopped()) {
-            return;
-        }
-
+        if (this._isStopped()) return;
         if (this._isBrowserOffline()) {
             pushCollabIntegrityEvent('flush-skip-offline', {
                 documentId: this._documentId,
@@ -4882,7 +4332,6 @@ export class CloudAdapter {
             });
             return;
         }
-
         if (!isWebSocketOpen(this._ws) || !this._bridge) {
             pushCollabIntegrityEvent('flush-skip-ws', {
                 documentId: this._documentId,
@@ -4891,17 +4340,14 @@ export class CloudAdapter {
             });
             return;
         }
-
         if (this._outboundQueueState.kind === 'halted') {
             // The room refused a packet; nothing after it may go out.
             return;
         }
-
         if (this._outboundQueueState.kind === 'read-only-kept') {
             // Write access was removed: kept rows are not sent.
             return;
         }
-
         if (this._initialSyncState.kind !== 'synced') {
             // Sending before the first sync finished would put this window's
             // rows ahead of what it has not applied yet; the end of the sync
@@ -4912,23 +4358,19 @@ export class CloudAdapter {
             });
             return;
         }
-
         if (this._activePartedOutbound()) {
             // A large edit is going out part by part; the rest wait for it.
             return;
         }
-
         if (this._outboundQueueState.kind === 'transient-hold') {
             // The room refused a row for a passing reason; the queue resends
             // from it when the backoff ends.
             return;
         }
-
         // Retire any transactions already acknowledged externally on the WAL
         // (e.g. peer-tab BroadcastChannel drop or direct WAL ack) so they
         // never wedge `sendableOutboxPrefix` on `inWal === false` (CT-267).
         this._retireWalAcknowledgedTransactions();
-
         // Only a prefix of the queue goes out: the first packet whose WAL row
         // is not written yet (or that a burst still holds) stops the send.
         const ready = sendableOutboxPrefix(
@@ -4952,26 +4394,20 @@ export class CloudAdapter {
                 )
             );
         });
-        if (firstBlocked >= 0) {
-            this._ensureDurabilitySubscription();
-        }
+        if (firstBlocked >= 0) this._ensureDurabilitySubscription();
         const packets =
             firstBlocked >= 0 ? ready.slice(0, firstBlocked) : ready;
         // `packets` is a prefix: the rest of the queue stays as it is.
         this._setOutboundPackets(
             this._pendingOutboundPackets.slice(packets.length)
         );
-        if (!packets.length) {
-            return;
-        }
-
+        if (!packets.length) return;
         const restoreUnsent = (fromIndex: number): void => {
             this._setOutboundPackets([
                 ...packets.slice(fromIndex),
                 ...this._pendingOutboundPackets
             ]);
         };
-
         for (let packetIndex = 0; packetIndex < packets.length; packetIndex++) {
             const packet = packets[packetIndex];
             if (needsOutboundParts(packet.update)) {
@@ -4982,9 +4418,8 @@ export class CloudAdapter {
                     if (
                         !(error instanceof CloudRefusalError) &&
                         !(error instanceof EnvelopeTooLargeError)
-                    ) {
+                    )
                         throw error;
-                    }
                     restoreUnsent(packetIndex);
                     this._haltOutbound(error);
                     return;
@@ -5006,15 +4441,13 @@ export class CloudAdapter {
                         if (
                             packet.clientTransactionId &&
                             this._outboundAckTimer === null
-                        ) {
+                        )
                             this._armOutboundAckTimeout();
-                        }
                     },
                     onSendError: () => restoreUnsent(packetIndex)
                 })
-            ) {
+            )
                 return;
-            }
         }
         pushCollabIntegrityEvent('flush-sent', {
             documentId: this._documentId,
@@ -5023,19 +4456,16 @@ export class CloudAdapter {
         });
         this._noteTransferActivity('sending');
     }
-
     private _recordDurableAck(seq: number): void {
         this._consecutiveTransientFailures = 0;
-        if (this._outboundQueueState.kind === 'transient-hold') {
+        if (this._outboundQueueState.kind === 'transient-hold')
             this._outboundQueueState.retries = 0;
-        }
         this._transientRefusedSeqs.delete(seq);
         const pendingTransactionIds =
             this._outboundInFlightAcks.get(seq)?.transactionIds ?? [];
         this._outboundInFlightAcks.delete(seq);
-        for (const id of pendingTransactionIds) {
+        for (const id of pendingTransactionIds)
             this._seqByTransactionId.delete(id);
-        }
         const parted =
             this._outboundQueueState.kind === 'sending-parted'
                 ? this._outboundQueueState.parted
@@ -5057,28 +4487,19 @@ export class CloudAdapter {
         }
         this._armOutboundAckTimeout();
         this._emitTransferActivity();
-
         this._onOutboundPartAcked(seq);
     }
-
     private _clearPartedOutbound(): void {
-        if (this._outboundQueueState.kind !== 'sending-parted') {
-            return;
-        }
+        if (this._outboundQueueState.kind !== 'sending-parted') return;
         this._transitionOutboundToRemaining(
             this._outboundQueueState.parted.precedingInFlight
         );
     }
-
     /** The large edit in flight on the current socket, or null. */
     private _activePartedOutbound(): PartedOutboundState | null {
-        if (this._outboundQueueState.kind !== 'sending-parted') {
-            return null;
-        }
+        if (this._outboundQueueState.kind !== 'sending-parted') return null;
         const state = this._outboundQueueState.parted;
-        if (state.ws === this._ws && isWebSocketOpen(state.ws)) {
-            return state;
-        }
+        if (state.ws === this._ws && isWebSocketOpen(state.ws)) return state;
         // Its socket is gone. Restore the packet to the head of the outbound
         // queue so queued follower edits cannot overtake it on the new socket
         // and cause a clock gap.
@@ -5086,7 +4507,6 @@ export class CloudAdapter {
         this._prependOutboundPacket(state.packet);
         return null;
     }
-
     private _startPartedOutbound(
         packet: CloudOutboundUpdatePacket,
         parts: CloudOutboundWirePart[]
@@ -5122,20 +4542,16 @@ export class CloudAdapter {
         });
         this._sendNextOutboundPart();
     }
-
     private _sendNextOutboundPart(): void {
         if (
             this._isStopped() ||
             this._pendingTerminalCloseDetail !== null ||
             this._outboundQueueState.kind === 'read-only-kept' ||
             this._outboundQueueState.kind === 'halted'
-        ) {
+        )
             return;
-        }
         const state = this._activePartedOutbound();
-        if (!state || state.inFlightSeq !== null) {
-            return;
-        }
+        if (!state || state.inFlightSeq !== null) return;
         state.retryTimer = null;
         const part = state.parts[state.next];
         const restoreParted = () => {
@@ -5153,21 +4569,15 @@ export class CloudAdapter {
                 },
                 onSendError: restoreParted
             })
-        ) {
+        )
             return;
-        }
         this._armOutboundAckTimeout();
         this._noteTransferActivity('sending');
     }
-
     private _onOutboundPartAcked(seq: number): void {
-        if (this._outboundQueueState.kind !== 'sending-parted') {
-            return;
-        }
+        if (this._outboundQueueState.kind !== 'sending-parted') return;
         const state = this._outboundQueueState.parted;
-        if (state.inFlightSeq !== seq) {
-            return;
-        }
+        if (state.inFlightSeq !== seq) return;
         state.inFlightSeq = null;
         state.tailFullRetries = 0;
         state.next += 1;
@@ -5181,19 +4591,15 @@ export class CloudAdapter {
             queueMicrotask(() => this._sendNextOutboundPart());
             return;
         }
-        if (state.baseTransactionId) {
+        if (state.baseTransactionId)
             this._partedOutboundProgress.delete(state.baseTransactionId);
-        }
         this._clearPartedOutbound();
         pushCollabIntegrityEvent('parted-outbound-done', {
             documentId: this._documentId,
             parts: state.parts.length
         });
-        if (this._pendingOutboundPackets.length) {
-            this._scheduleOutboundFlush();
-        }
+        if (this._pendingOutboundPackets.length) this._scheduleOutboundFlush();
     }
-
     /**
      * The room’s uncompacted journal holds about one packet, so the parts of a
      * large edit regularly meet a full tail while the room compacts. Send the
@@ -5202,9 +4608,7 @@ export class CloudAdapter {
      */
     private _retryOutboundPartAfterTailFull(): void {
         const state = this._activePartedOutbound();
-        if (!state || state.inFlightSeq === null || state.retryTimer) {
-            return;
-        }
+        if (!state || state.inFlightSeq === null || state.retryTimer) return;
         const seq = state.inFlightSeq;
         this._outboundInFlightAcks.delete(seq);
         this._armOutboundAckTimeout();
@@ -5216,13 +4620,10 @@ export class CloudAdapter {
             delayMs
         );
     }
-
     private _enqueuePendingDurabilityMessages(
         envelopes: CollaborationMessageEnvelope[]
     ): void {
-        if (!envelopes.length) {
-            return;
-        }
+        if (!envelopes.length) return;
         // Keep the companion key set aligned if tests or callers replaced
         // `_pendingDurabilityMessages` directly.
         if (
@@ -5238,53 +4639,36 @@ export class CloudAdapter {
         }
         for (const envelope of envelopes) {
             const key = collaborationMessageKey(envelope);
-            if (this._pendingDurabilityMessageKeys.has(key)) {
-                continue;
-            }
+            if (this._pendingDurabilityMessageKeys.has(key)) continue;
             this._pendingDurabilityMessageKeys.add(key);
             this._pendingDurabilityMessages.push(envelope);
         }
     }
-
     private _reconcileDurableCollaborationMessageHistory(
         collaborationMessageHistory: CollaborationMessageEnvelope[]
     ): void {
-        if (!collaborationMessageHistory.length) {
-            return;
-        }
+        if (!collaborationMessageHistory.length) return;
         const walTransactionIds = this._wal.transactionIdsFor(this._documentId);
-        if (
-            !this._pendingDurabilityMessages.length &&
-            !walTransactionIds.size
-        ) {
+        if (!this._pendingDurabilityMessages.length && !walTransactionIds.size)
             return;
-        }
-
         const localPendingKeys = new Set<string>(walTransactionIds);
-        for (const message of this._pendingDurabilityMessages) {
+        for (const message of this._pendingDurabilityMessages)
             localPendingKeys.add(collaborationMessageKey(message));
-        }
         const matchedTransactions = new Set<string>();
         for (const message of collaborationMessageHistory) {
             const key = collaborationMessageKey(message);
-            if (localPendingKeys.has(key)) {
-                matchedTransactions.add(key);
-            }
+            if (localPendingKeys.has(key)) matchedTransactions.add(key);
         }
-        if (matchedTransactions.size) {
+        if (matchedTransactions.size)
             this._dropDurableTransactions(Array.from(matchedTransactions));
-        }
     }
-
     /**
      * Keep rows for a document this window does not hold, in order, and
      * load the document in full: the next sync starts from nothing (see
      * `_sendInitialSyncRequest`), and the held rows apply after it.
      */
     private _holdUntilLoaded(messages: CloudLiveUpdateMessage[]): void {
-        if (!messages.length) {
-            return;
-        }
+        if (!messages.length) return;
         this._heldUntilLoaded.push(...messages);
         pushCollabIntegrityEvent('delta-held-until-loaded', {
             documentId: this._documentId,
@@ -5295,7 +4679,6 @@ export class CloudAdapter {
             this._closeForReconnect('document-not-loaded');
         }
     }
-
     /**
      * The document was loaded by another path (an HTTP catch-up, a hydrate):
      * apply the rows that waited for it, in order.
@@ -5304,35 +4687,26 @@ export class CloudAdapter {
         if (
             !this._heldUntilLoaded.length ||
             !documentIsLoaded(this._bridge, this._documentId)
-        ) {
+        )
             return;
-        }
         this._scheduleInboundFlush();
     }
-
     /** How many live rows wait for this document’s full load. */
     get heldUntilLoadedCount(): number {
         return this._heldUntilLoaded.length;
     }
-
     private _queueInboundUpdate(msg: CloudLiveUpdateMessage): void {
         this._pendingInboundUpdates.push(msg);
         this._noteTransferActivity('receiving');
         this._scheduleInboundFlush();
     }
-
     private _scheduleInboundFlush(): void {
-        if (this._inboundFlushScheduled) {
-            return;
-        }
+        if (this._inboundFlushScheduled) return;
         this._inboundFlushScheduled = true;
         queueMicrotask(() => this._flushPendingInboundUpdates());
     }
-
     private _flushPendingInboundUpdates(): void {
-        if (!this._inboundFlushScheduled) {
-            return;
-        }
+        if (!this._inboundFlushScheduled) return;
         this._inboundFlushScheduled = false;
         if (
             this._isStopped() ||
@@ -5344,9 +4718,7 @@ export class CloudAdapter {
         }
         // During the first sync live frames wait: the pages have not reached
         // them yet, and applying one would skip the rows before it.
-        if (this._initialSyncState.kind !== 'synced') {
-            return;
-        }
+        if (this._initialSyncState.kind !== 'synced') return;
         let messages = this._pendingInboundUpdates;
         this._pendingInboundUpdates = [];
         if (!documentIsLoaded(this._bridge, this._documentId)) {
@@ -5359,18 +4731,12 @@ export class CloudAdapter {
             this._heldUntilLoaded = [];
             this._heldFullLoadRequested = false;
         }
-        if (!messages.length) {
-            return;
-        }
-
+        if (!messages.length) return;
         // Parts of a peer’s large edit whose last part never came are room
         // state like any tail row: apply them without their envelope.
         for (const expired of this._partedInbound.takeExpired()) {
-            if (!this._applyHeldPartOrFail(expired)) {
-                return;
-            }
+            if (!this._applyHeldPartOrFail(expired)) return;
         }
-
         for (let index = 0; index < messages.length; index += 1) {
             const message = messages[index];
             const logId = message.logId;
@@ -5412,21 +4778,17 @@ export class CloudAdapter {
                     accepted.envelopes,
                     { logId, senderClientId: message.clientId }
                 );
-                if (!integrated) {
-                    return;
-                }
+                if (!integrated) return;
             }
             this._advanceAppliedLogId(logId);
             if (
                 this._isStopped() ||
                 this._pendingTerminalCloseDetail !== null ||
                 this._isInboundHalted()
-            ) {
+            )
                 return;
-            }
         }
     }
-
     /**
      * The room does not send this window its own rows; the ack names the
      * last log id they took. Every peer row committed before ours reached
@@ -5440,25 +4802,19 @@ export class CloudAdapter {
             typeof lastLogId !== 'number' ||
             !Number.isInteger(lastLogId) ||
             lastLogId <= 0
-        ) {
+        )
             return;
-        }
-        if (this._inboundFlushScheduled) {
-            this._flushPendingInboundUpdates();
-        }
+        if (this._inboundFlushScheduled) this._flushPendingInboundUpdates();
         if (
             this._isInboundHalted() ||
             this._isStopped() ||
             this._pendingTerminalCloseDetail !== null ||
             this._heldUntilLoaded.length > 0 ||
             !documentIsLoaded(this._bridge, this._documentId)
-        ) {
+        )
             return;
-        }
         const applied = this._appliedLogId ?? 0;
-        if (lastLogId <= applied) {
-            return;
-        }
+        if (lastLogId <= applied) return;
         // When the ack names where our rows start, a peer row between the
         // cursor and them that never reached this socket is a hole.
         const firstLogId = msg.firstLogId;
@@ -5474,26 +4830,21 @@ export class CloudAdapter {
         }
         this._advanceAppliedLogId(lastLogId);
     }
-
     // ── Helpers ───────────────────────────────────────────────────
-
     private _setStatus(status: CloudConnectionStatus, detail?: string): void {
         if (
             this._isStopped() &&
             status !== 'error' &&
             status !== 'disconnected'
-        ) {
+        )
             return;
-        }
         this._lastStatusDetail = detail;
         this._applyStatusToLifecycle(status);
         this._onConnectionStatus?.(status, detail);
     }
-
     private _noteServerError(error: CloudAccessServerError): void {
         this._lastServerError = error;
     }
-
     /**
      * The room refused `seq` for a passing reason. Every packet sent from
      * that seq on goes back to the head of the queue in order (they keep
@@ -5504,12 +4855,9 @@ export class CloudAdapter {
         if (
             this._outboundQueueState.kind === 'halted' ||
             this._outboundQueueState.kind === 'read-only-kept'
-        ) {
+        )
             return;
-        }
-        if (seq !== null) {
-            this._transientRefusedSeqs.add(seq);
-        }
+        if (seq !== null) this._transientRefusedSeqs.add(seq);
         const hold =
             this._outboundQueueState.kind === 'transient-hold'
                 ? this._outboundQueueState
@@ -5543,20 +4891,17 @@ export class CloudAdapter {
                     : packet.clientTransactionId
                       ? this._seqByTransactionId.get(packet.clientTransactionId)
                       : undefined;
-            if (seq === null || packetSeq === undefined || packetSeq >= seq) {
+            if (seq === null || packetSeq === undefined || packetSeq >= seq)
                 requeued.push(packet);
-            } else {
-                kept.push(packet);
-            }
+            else kept.push(packet);
         }
         if (parted && requeued.includes(parted.packet)) {
             // Its acknowledged parts are remembered; it resumes after them.
             this._clearPartedOutbound();
         }
         for (const trackedSeq of [...this._outboundInFlightAcks.keys()]) {
-            if (seq === null || trackedSeq >= seq) {
+            if (seq === null || trackedSeq >= seq)
                 this._outboundInFlightAcks.delete(trackedSeq);
-            }
         }
         this._armOutboundAckTimeout();
         const queuedIds = new Set(
@@ -5586,24 +4931,18 @@ export class CloudAdapter {
             ...(kept.length > 0 ? { inFlight: kept } : {})
         };
         next.timer = setTimeout(() => {
-            if (this._outboundQueueState !== next) {
-                return;
-            }
+            if (this._outboundQueueState !== next) return;
             this._transitionOutboundToRemaining(next.inFlight);
             this._outboundFlushScheduled = true;
             this._flushPendingOutboundUpdates();
         }, delayMs);
         this._transitionOutboundQueue(next);
     }
-
     /** Drop a transient hold; the caller decides what is resent. */
     private _clearTransientHold(): void {
-        if (this._outboundQueueState.kind !== 'transient-hold') {
-            return;
-        }
+        if (this._outboundQueueState.kind !== 'transient-hold') return;
         this._transitionOutboundToRemaining(this._outboundQueueState.inFlight);
     }
-
     /**
      * Whether a terminal-looking refusal only follows an earlier passing
      * one: `prior_refused` naming a seq refused for a passing reason, or a
@@ -5615,25 +4954,19 @@ export class CloudAdapter {
         refusedSeq: number | null
     ): boolean {
         if (code === 'prior_refused') {
-            if (refusedSeq !== null) {
+            if (refusedSeq !== null)
                 return this._transientRefusedSeqs.has(refusedSeq);
-            }
         }
-        if (code !== 'prior_refused' && code !== 'clock_gap') {
-            return false;
-        }
+        if (code !== 'prior_refused' && code !== 'clock_gap') return false;
         const hold =
             this._outboundQueueState.kind === 'transient-hold'
                 ? this._outboundQueueState
                 : null;
         return !!hold && seq !== null && (hold.seq === null || seq > hold.seq);
     }
-
     private async _refreshCompactStatus(): Promise<void> {
         const connection = this._directConnection;
-        if (!connection) {
-            return;
-        }
+        if (!connection) return;
         try {
             const statusUrl = normalizeCloudShardStatusHttpUrl(
                 connection.roomUrl,
@@ -5653,9 +4986,8 @@ export class CloudAdapter {
                 this.status !== 'connected' ||
                 this._directConnection !== connection ||
                 !response.ok
-            ) {
+            )
                 return;
-            }
             const body = (await response.json()) as {
                 compactStatus?: string;
                 tailFull?: boolean;
@@ -5664,68 +4996,51 @@ export class CloudAdapter {
                 this._isStopped() ||
                 this.status !== 'connected' ||
                 this._directConnection !== connection
-            ) {
+            )
                 return;
-            }
-            if (typeof body.compactStatus === 'string') {
+            if (typeof body.compactStatus === 'string')
                 this._compactStatus = body.compactStatus;
-            }
             this._tailFull = body.tailFull === true;
-            if (this._tailFull || this._compactStatus === 'tail_full') {
+            if (this._tailFull || this._compactStatus === 'tail_full')
                 this._setStatus('connected', 'tail_full');
-            } else if (this._compactStatus === 'needs-fat-compactor') {
+            else if (this._compactStatus === 'needs-fat-compactor')
                 this._setStatus('connected', 'needs-fat-compactor');
-            }
         } catch {
             /* status is advisory */
         }
     }
-
     private _recordInboundMessage(): void {
         this._lastInboundMessageAt = Date.now();
     }
-
     private _resetLiveAckTracking(): void {
         this._clearOutboundAckTimeout();
         this._outboundInFlightAcks.clear();
         this._transientRefusedSeqs.clear();
     }
-
     private _closeUndurableAck(detail: string): void {
         console.warn(`CloudAdapter: ${detail}`);
         this._closeForReconnect('undurable-update', 'error', detail);
     }
-
     private _getTerminalCloseDetail(
         code: number | undefined,
         reason: string | undefined
     ): string | null {
-        if (this._pendingTerminalCloseDetail) {
+        if (this._pendingTerminalCloseDetail)
             return this._pendingTerminalCloseDetail;
-        }
-        if (reason === 'asset-deleted') {
-            return CLOUD_ASSET_DELETED_MESSAGE;
-        }
-        if (code === 4001) {
-            return 'Authentication failed';
-        }
+        if (reason === 'asset-deleted') return CLOUD_ASSET_DELETED_MESSAGE;
+        if (code === 4001) return 'Authentication failed';
         if (
             code === 4009 ||
             reason === 'upgrade-required' ||
             reason === 'schema-upgrade-required'
-        ) {
+        )
             return CLOUD_COLLAB_RELOAD_MESSAGE;
-        }
-        if (code === 4010 || reason === 'server-upgrade-required') {
+        if (code === 4010 || reason === 'server-upgrade-required')
             return CLOUD_COLLAB_SERVICE_UPDATING_MESSAGE;
-        }
         return null;
     }
-
     private async _reconnectDirectConnection(): Promise<void> {
-        if (this._isStopped()) {
-            return;
-        }
+        if (this._isStopped()) return;
         if (this._isBrowserOffline()) {
             this._setStatus('disconnected', 'Browser is offline');
             return;
@@ -5742,29 +5057,22 @@ export class CloudAdapter {
                     this._lastClose?.reason === 'missing-access-epoch' ||
                     this._lastClose?.reason === 'server-access-change' ||
                     this.isStaleAccessPending;
-                if (forceRefresh) {
-                    this._setStaleAccessPending(true);
-                }
+                if (forceRefresh) this._setStaleAccessPending(true);
                 const next = await this._refreshCredentials({
                     force: forceRefresh,
                     ...(forceRefresh && token ? { staleToken: token } : {})
                 });
-                if (this._isStaleConnectGeneration(generation)) {
-                    return;
-                }
+                if (this._isStaleConnectGeneration(generation)) return;
                 if (next?.token && next?.roomUrl) {
                     const prevToken = token;
                     token = next.token;
                     roomUrl = next.roomUrl;
                     this._directConnection = { token, roomUrl };
-                    if (!forceRefresh || next.token !== prevToken) {
+                    if (!forceRefresh || next.token !== prevToken)
                         this._setStaleAccessPending(false);
-                    }
                 }
             } catch (error) {
-                if (this._isStaleConnectGeneration(generation)) {
-                    return;
-                }
+                if (this._isStaleConnectGeneration(generation)) return;
                 if (isSignedOutCloudCredentialError(error)) {
                     this.markSignedOut();
                     return;
@@ -5795,20 +5103,14 @@ export class CloudAdapter {
                 );
             }
         }
-        if (this._isStaleConnectGeneration(generation)) {
-            return;
-        }
+        if (this._isStaleConnectGeneration(generation)) return;
         if (this._isBrowserOffline()) {
             this._setStatus('disconnected', 'Browser is offline');
             return;
         }
-        if (!token || !roomUrl) {
-            return;
-        }
+        if (!token || !roomUrl) return;
         const bridge = this._bridge;
-        if (!bridge) {
-            return;
-        }
+        if (!bridge) return;
         const skipBootstrap = this._canSkipBootstrapOnReconnect;
         try {
             await this._connectWithCredentials(
@@ -5833,11 +5135,8 @@ export class CloudAdapter {
             });
         }
     }
-
     private _scheduleReconnect(): void {
-        if (this._isStopped()) {
-            return;
-        }
+        if (this._isStopped()) return;
         if (this._isBrowserOffline()) {
             this._setStatus('disconnected', 'Browser is offline');
             return;
@@ -5861,9 +5160,7 @@ export class CloudAdapter {
             timer: null
         };
         nextState.timer = setTimeout(() => {
-            if (this._lifecycleState !== nextState) {
-                return;
-            }
+            if (this._lifecycleState !== nextState) return;
             this._transitionLifecycle({
                 kind: 'connecting',
                 generation: this._connectGenerationCounter
@@ -5873,15 +5170,11 @@ export class CloudAdapter {
         }, delayMs);
         this._transitionLifecycle(nextState);
     }
-
     getCachedAssetRole(assetId: string): CloudAssetRole | null {
         return this._assetRoles.get(assetId) ?? null;
     }
-
     cacheAssetRole(assetId: string, role: CloudAssetRole | null | undefined) {
-        if (!assetId) {
-            return;
-        }
+        if (!assetId) return;
         if (!role) {
             this._assetRoles.delete(assetId);
             return;

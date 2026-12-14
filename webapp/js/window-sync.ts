@@ -1,11 +1,3 @@
-/**
- * WindowSync — BroadcastChannel management for cross-window font syncing.
- *
- * Each editor window creates a WindowSync, which bridges the local
- * PatchSyncEngine ↔ BroadcastChannel. When a new window opens it requests
- * the full Y.Doc state; existing windows respond.
- */
-
 import type { PatchSyncEngine } from './patch-sync-engine';
 import type { ChangeLogEntry } from './change-log';
 import { assertEncodableDocumentState } from './cloud-document-encode-gate';
@@ -53,11 +45,6 @@ import {
     listGlyphRecords
 } from './filesystem-plugins/cloud-glyph-catalog';
 
-/**
- * True when this URL should take the main window's resident font, not reopen
- * the source. A linked window (`?linked=N`) always does, also after a reload:
- * reopening the source would give it a second, diverging document.
- */
 export function isLinkedPeerSnapshotSearch(search: string): boolean {
     try {
         const params = new URLSearchParams(search);
@@ -70,11 +57,6 @@ export function isLinkedPeerSnapshotSearch(search: string): boolean {
 /** URL parameter that carries the main window's channel to its linked windows. */
 export const SYNC_CHANNEL_QUERY_PARAM = 'syncChannel';
 
-/**
- * A fresh BroadcastChannel name for a main window's document. It does not
- * depend on the font path, so Save As keeps linked windows connected and
- * another window that opens the old path never joins this document.
- */
 export function createWindowSyncChannelName(): string {
     const id =
         typeof crypto !== 'undefined' && crypto.randomUUID
@@ -97,9 +79,7 @@ function mainWindowLockName(sessionId: string, channelName: string): string {
 }
 
 function lockManager(): LockManager | null {
-    if (typeof navigator === 'undefined') {
-        return null;
-    }
+    if (typeof navigator === 'undefined') return null;
     const locks = (navigator as Navigator & { locks?: LockManager }).locks;
     return locks && typeof locks.request === 'function' ? locks : null;
 }
@@ -124,9 +104,8 @@ export function linkedWindowChangeLogSlice(
     while (
         start > 0 &&
         changeLog[start].historyItemId === changeLog[start - 1].historyItemId
-    ) {
+    )
         start -= 1;
-    }
     return changeLog.slice(start);
 }
 
@@ -462,9 +441,8 @@ type SyncMessageBody<M extends SyncMessage = SyncMessage> =
  * Message events are not throttled.
  */
 function yieldToEventLoop(): Promise<void> {
-    if (typeof MessageChannel === 'undefined') {
+    if (typeof MessageChannel === 'undefined')
         return new Promise((resolve) => setTimeout(resolve, 0));
-    }
     return new Promise((resolve) => {
         const channel = new MessageChannel();
         channel.port1.onmessage = () => {
@@ -506,19 +484,15 @@ const WINDOW_SYNC_MESSAGE_TYPES = new Set([
 ]);
 
 export function parseWindowSyncMessage(raw: unknown): SyncMessage | null {
-    if (!raw || typeof raw !== 'object') {
-        return null;
-    }
+    if (!raw || typeof raw !== 'object') return null;
     const msg = raw as Record<string, unknown>;
     if (
         typeof msg.type !== 'string' ||
         !WINDOW_SYNC_MESSAGE_TYPES.has(msg.type)
-    ) {
+    )
         return null;
-    }
-    if (typeof msg.sessionId !== 'string' || typeof msg.windowId !== 'string') {
+    if (typeof msg.sessionId !== 'string' || typeof msg.windowId !== 'string')
         return null;
-    }
     return msg as unknown as SyncMessage;
 }
 
@@ -568,9 +542,8 @@ export class WindowSync {
             if (
                 this._livePreviewSender.kind !== 'active' ||
                 this._livePreviewSender.committed
-            ) {
+            )
                 return;
-            }
             this._send({
                 type: 'live-preview',
                 previewId: this._livePreviewSender.previewId,
@@ -619,20 +592,16 @@ export class WindowSync {
     private _glyphRevisionFeedUnsubscribe: () => void = () => {};
     private _documentLoadedUnsubscribe: () => void = () => {};
     private _readOnlyChangedUnsubscribe: () => void = () => {};
-
     static disableTimingLogging(): void {
         WindowSync._timingLoggingEnabled = false;
         console.log('Timing logging disabled');
     }
-
     constructor(bridge: PatchSyncEngine, channelName: string) {
         this._bridge = bridge;
         this._sessionId = window.windowRole?.sessionId ?? 'main';
         this._channelName = channelName;
-
         if (typeof BroadcastChannel !== 'undefined') {
             this._bindChannel(channelName);
-
             // Wire bridge's local updates to broadcast. The broadcast itself is
             // microtask-batched so a single user transaction that emits several
             // Yjs updates produces one channel message and one receiver refresh.
@@ -691,10 +660,8 @@ export class WindowSync {
             );
             window.addEventListener?.('online', this._onOnline);
         }
-
         this._startMainLiveness();
     }
-
     /**
      * This window's undo or redo failed and its entry was taken back. Tell
      * the other windows, after every packet queued before it (the replay's
@@ -740,12 +707,9 @@ export class WindowSync {
             sent
         });
     };
-
     /** Take back relayed history entries once the packets before them applied. */
     private _applyHistoryTakeBacks(): void {
-        if (this._destroyed || !this._pendingHistoryTakeBacks.length) {
-            return;
-        }
+        if (this._destroyed || !this._pendingHistoryTakeBacks.length) return;
         const takeBacks = this._pendingHistoryTakeBacks;
         this._pendingHistoryTakeBacks = [];
         const engine = this._bridge as PatchSyncEngine & HistoryTakeBackEngine;
@@ -789,7 +753,6 @@ export class WindowSync {
             }
         }
     }
-
     private _receiveHistoryTakeBack(takeBack: HistoryEntryTakeBack): void {
         if (
             !takeBack ||
@@ -815,35 +778,27 @@ export class WindowSync {
         }
         this._applyHistoryTakeBacks();
     }
-
     private _onCloudPersistFailed = (event: Event): void => {
-        if (window.windowRole?.isMainWindow?.() !== true) {
-            return;
-        }
+        if (window.windowRole?.isMainWindow?.() !== true) return;
         this.broadcastCloudPersistFailure(
             (event as CustomEvent<CloudPersistFailedMsg['detail']>).detail ?? {}
         );
     };
-
     /** Current full-state bootstrap lifecycle state. */
     get fullStateBootstrapState(): FullStateBootstrapState {
         return this._fullStateBootstrap;
     }
-
     /** Current main-window liveness lifecycle state. */
     get mainLivenessState(): MainLivenessState {
         return this._mainLiveness;
     }
-
     /** Current missing-glyph sparse hydration retry state. */
     get missingGlyphHydrationState(): MissingGlyphHydrationState {
         return this._missingGlyphHydration;
     }
-
     private _onOnline = (): void => {
         this._wakeMissingGlyphHydrationRetry();
     };
-
     /**
      * True when a linked window has latched read-only because main went away,
      * detached from this document, or is currently claiming main.
@@ -855,7 +810,6 @@ export class WindowSync {
             this._mainLiveness.kind === 'claiming-main'
         );
     }
-
     private _hasBootstrapPromise(): boolean {
         const state = this._fullStateBootstrap;
         return (
@@ -864,21 +818,18 @@ export class WindowSync {
             state.kind === 'seeding'
         );
     }
-
     private _isAwaitingFullState(): boolean {
         return (
             this._fullStateBootstrap.kind === 'requested' ||
             this._fullStateBootstrap.kind === 'receiving'
         );
     }
-
     private _hasAppliedFullStateSnapshot(): boolean {
         return (
             this._fullStateBootstrap.kind === 'seeding' ||
             this._fullStateBootstrap.kind === 'applied'
         );
     }
-
     /**
      * Reload this window as main and replay the local WAL — only once main
      * is really gone. With Web Locks this window takes main's lock and keeps
@@ -890,9 +841,8 @@ export class WindowSync {
             window.windowRole?.isMainWindow?.() === true ||
             this._mainLiveness.kind === 'linked-detached' ||
             this._mainLiveness.kind === 'claiming-main'
-        ) {
+        )
             return;
-        }
         const locks = lockManager();
         if (locks) {
             this._releaseMainLivenessTimersAndWatch();
@@ -908,9 +858,8 @@ export class WindowSync {
                         if (
                             this._destroyed ||
                             this._mainLiveness.kind !== 'claiming-main'
-                        ) {
+                        )
                             return undefined;
-                        }
                         if (!lock) {
                             this._noteMainAlive();
                             return undefined;
@@ -924,21 +873,16 @@ export class WindowSync {
                     if (
                         !this._destroyed &&
                         this._mainLiveness.kind === 'claiming-main'
-                    ) {
+                    )
                         this._latchMainMissing();
-                    }
                 });
             return;
         }
         this._releaseMainLivenessTimersAndWatch();
         this._sendMainPing();
         const probeTimer = setTimeout(() => {
-            if (
-                this._destroyed ||
-                this._mainLiveness.kind !== 'claiming-main'
-            ) {
+            if (this._destroyed || this._mainLiveness.kind !== 'claiming-main')
                 return;
-            }
             this._mainLiveness.probeTimer = null;
             this._becomeMainWindow();
         }, MAIN_CLAIM_PROBE_MS);
@@ -947,7 +891,6 @@ export class WindowSync {
             probeTimer
         };
     }
-
     private _becomeMainWindow(): void {
         this._send({ type: 'claim-main' });
         const url = new URL(window.location.href);
@@ -956,7 +899,6 @@ export class WindowSync {
         url.searchParams.delete(SYNC_CHANNEL_QUERY_PARAM);
         window.location.assign(url.toString());
     }
-
     /**
      * Call this when a new window opens with `sync=true`.
      *
@@ -977,21 +919,16 @@ export class WindowSync {
             this._send({ type: 'full-state-request' });
             return;
         }
-        if (this._fullStateBootstrap.kind === 'seeding') {
-            return;
-        }
-
+        if (this._fullStateBootstrap.kind === 'seeding') return;
         const fontCompilation = window.fontCompilation;
         let resolve: (() => void) | null = null;
         let reject: ((error: unknown) => void) | null = null;
         if (fontCompilation) {
             fontCompilation.setWorkerCacheDocumentReady?.(false);
-
             const bootstrapPromise = new Promise<void>((res, rej) => {
                 resolve = res;
                 reject = rej;
             });
-
             // Track this as a pending worker-document sync so
             // awaitWorkerDocumentSync() in compileEditingFromJsonCached
             // blocks until the linked-window seedYdoc completes.
@@ -999,7 +936,6 @@ export class WindowSync {
             // early compiles always wait for this pending bootstrap.
             fontCompilation.trackWorkerDocumentSync(bootstrapPromise);
         }
-
         this._fullStateBootstrap = {
             kind: 'requested',
             resolve,
@@ -1014,22 +950,18 @@ export class WindowSync {
             // awaitWorkerDocumentSync rejects.
             this._armFullStateTimeout();
         }
-
         this._send({ type: 'full-state-request' });
     }
-
     /** Called once the resident snapshot has been materialized into font JSON. */
     setResidentSnapshotConsumer(
         consumer: (fontData: Record<string, unknown>) => void
     ): void {
         this._residentSnapshotConsumer = consumer;
     }
-
     /** Announce that this window is closing. */
     announceClose(): void {
         this._send({ type: 'window-closing' });
     }
-
     /**
      * Resolve or reject the pending full-state bootstrap promise.
      * Pass null to resolve (bootstrap succeeded), or an Error to reject.
@@ -1042,28 +974,21 @@ export class WindowSync {
         let resolve: (() => void) | null = null;
         let reject: ((error: unknown) => void) | null = null;
         if (prev.kind === 'requested' || prev.kind === 'receiving') {
-            if (prev.timer !== null) {
-                clearTimeout(prev.timer);
-            }
+            if (prev.timer !== null) clearTimeout(prev.timer);
             resolve = prev.resolve;
             reject = prev.reject;
         } else if (prev.kind === 'seeding') {
             resolve = prev.resolve;
             reject = prev.reject;
         }
-
         if (error) {
             this._fullStateBootstrap = { kind: 'failed', error };
             reject?.(error);
             return;
         }
-
         this._fullStateBootstrap = { kind: 'applied' };
         resolve?.();
-        if (this._destroyed) {
-            return;
-        }
-
+        if (this._destroyed) return;
         if (
             (this._inboundQueue.length > 0 ||
                 this._pendingResidency ||
@@ -1082,21 +1007,17 @@ export class WindowSync {
                 if (
                     !this._inboundFlushScheduled &&
                     !this._hasBootstrapPromise()
-                ) {
+                )
                     this._applyHistoryTakeBacks();
-                }
             });
         }
     }
-
     private _failFullStateTransfer(error: unknown): void {
         this._resolveFullStateBootstrap(error);
     }
-
     announceMainWindowClosing(): void {
         this._send({ type: 'main-window-closing' });
     }
-
     broadcastDocumentCatchUp(documentId: string, update: Uint8Array): void {
         this.broadcastCloudRelayUpdate(
             update,
@@ -1107,7 +1028,6 @@ export class WindowSync {
             documentId
         );
     }
-
     /**
      * Relay multiple document catch-ups in chunked `yjs-update` batches so
      * linked windows apply each batch inside one `runWithBatchedRemoteAfterSync`
@@ -1116,9 +1036,7 @@ export class WindowSync {
     broadcastDocumentCatchUpBatch(
         items: ReadonlyArray<{ documentId: string; update: Uint8Array }>
     ): void {
-        if (!items.length) {
-            return;
-        }
+        if (!items.length) return;
         this._flushOutboundBroadcast();
         if (items.length === 1) {
             this.broadcastDocumentCatchUp(items[0].documentId, items[0].update);
@@ -1143,7 +1061,6 @@ export class WindowSync {
             );
         }
     }
-
     broadcastCloudRelayUpdate(
         update: Uint8Array,
         collaborationMessage: CollaborationMessageEnvelope,
@@ -1159,14 +1076,12 @@ export class WindowSync {
             }
         ]);
     }
-
     broadcastCloudConnectionStatus(state: CloudConnectionRelayState): void {
         this._send({
             type: 'cloud-connection-status',
             state
         });
     }
-
     broadcastCloudPersistFailure(
         detail: CloudPersistFailedMsg['detail']
     ): void {
@@ -1175,7 +1090,6 @@ export class WindowSync {
             detail
         });
     }
-
     /** True while this linked window has no main to carry its edits. */
     get linkedReadOnly(): boolean {
         return (
@@ -1185,40 +1099,33 @@ export class WindowSync {
                 this._mainLiveness.kind === 'claiming-main')
         );
     }
-
     onMainWindowClosing(callback: () => void): () => void {
         this._mainWindowClosingListeners.add(callback);
         return () => {
             this._mainWindowClosingListeners.delete(callback);
         };
     }
-
     /** Get the set of known peer window IDs. */
     get peers(): ReadonlySet<string> {
         return this._peers;
     }
-
     get channelName(): string {
         return this._channelName;
     }
-
     /**
      * Ask the main window to hydrate glyphs. Linked windows do not open
      * their own cloud sockets; the result arrives after the relayed shards.
      */
     requestHydration(input: LinkedWindowHydrationRequest): Promise<string[]> {
-        if (this._destroyed) {
+        if (this._destroyed)
             return Promise.reject(new Error('WindowSync destroyed'));
-        }
         const key = `${input.purpose ?? ''}\0${input.text ?? ''}\0${[
             ...new Set((input.glyphNames ?? []).filter(Boolean))
         ]
             .sort()
             .join(',')}`;
         const existing = this._inFlightHydrationByKey.get(key);
-        if (existing) {
-            return existing;
-        }
+        if (existing) return existing;
         const requestId = `${this._bridge.windowId}:${Date.now()}:${Math.random().toString(36).slice(2)}`;
         const promise = new Promise<string[]>((resolve, reject) => {
             const timer = setTimeout(() => {
@@ -1238,14 +1145,12 @@ export class WindowSync {
                 purpose: input.purpose
             });
         }).finally(() => {
-            if (this._inFlightHydrationByKey.get(key) === promise) {
+            if (this._inFlightHydrationByKey.get(key) === promise)
                 this._inFlightHydrationByKey.delete(key);
-            }
         });
         this._inFlightHydrationByKey.set(key, promise);
         return promise;
     }
-
     /** Relay glyph revision tokens to linked windows (all when no ids given). */
     private _sendGlyphRevisions(glyphIds?: string[]): void {
         const tokens = this._bridge.listGlyphRevisionTokens?.() ?? [];
@@ -1253,22 +1158,18 @@ export class WindowSync {
         const revisions = wanted
             ? tokens.filter((token) => wanted.has(token.glyphId))
             : tokens;
-        if (!revisions.length) {
-            return;
-        }
+        if (!revisions.length) return;
         this._send({
             type: 'glyph-revisions',
             revisions
         });
     }
-
     broadcastSparseResidency(residency: SparseResidencyRelay): void {
         this._send({
             type: 'sparse-residency',
             residency
         });
     }
-
     /**
      * Send core, deps, and every glyph shard currently resident on this
      * window. Glyph shards are batched so encoding them does not freeze
@@ -1285,23 +1186,19 @@ export class WindowSync {
         );
         this._snapshotSendTail = settled;
         void settled.then(() => {
-            if (this._snapshotSendTail === settled) {
+            if (this._snapshotSendTail === settled)
                 this._snapshotSendTail = null;
-            }
         });
         return emit;
     }
-
     private _armFullStateTimeout(): void {
         if (
             this._fullStateBootstrap.kind !== 'requested' &&
             this._fullStateBootstrap.kind !== 'receiving'
-        ) {
+        )
             return;
-        }
-        if (this._fullStateBootstrap.timer !== null) {
+        if (this._fullStateBootstrap.timer !== null)
             clearTimeout(this._fullStateBootstrap.timer);
-        }
         this._fullStateBootstrap.timer = setTimeout(() => {
             this._failFullStateTransfer(
                 new Error(
@@ -1310,7 +1207,6 @@ export class WindowSync {
             );
         }, FULL_STATE_TRANSFER_TIMEOUT_MS);
     }
-
     private _readSparseResidency(): SparseResidencyRelay {
         const liveIds = this._bridge.listLiveGlyphDocumentIds?.() ?? [];
         return {
@@ -1324,7 +1220,6 @@ export class WindowSync {
             previewOnly: window.cloudPlugin?.isSparsePreviewOnly?.() === true
         };
     }
-
     /**
      * The whole state of one document for a linked window. Throws while the
      * document is broken or holds changes it could not place: a linked
@@ -1337,23 +1232,17 @@ export class WindowSync {
             });
         }
         const bytes = this._bridge.encodeDocumentState?.(documentId);
-        if (bytes?.byteLength) {
-            assertEncodableDocumentState(bytes, documentId);
-        }
+        if (bytes?.byteLength) assertEncodableDocumentState(bytes, documentId);
         return bytes;
     }
-
     private _encodeDocuments(documentIds: string[]): SnapshotDocument[] {
         const documents: SnapshotDocument[] = [];
         for (const documentId of documentIds) {
             const bytes = this._encodeWholeDocument(documentId);
-            if (bytes?.byteLength) {
-                documents.push({ documentId, state: bytes });
-            }
+            if (bytes?.byteLength) documents.push({ documentId, state: bytes });
         }
         return documents;
     }
-
     private async _emitFullStateSnapshot(): Promise<void> {
         const transferId = `${this._bridge.windowId}:${Date.now()}:${Math.random().toString(36).slice(2)}`;
         try {
@@ -1408,16 +1297,12 @@ export class WindowSync {
             ) {
                 if (index > 0) {
                     await yieldToEventLoop();
-                    if (this._destroyed) {
-                        return;
-                    }
+                    if (this._destroyed) return;
                 }
                 const documents = this._encodeDocuments(
                     liveIds.slice(index, index + LINKED_WINDOW_GLYPH_BATCH)
                 );
-                if (!documents.length) {
-                    continue;
-                }
+                if (!documents.length) continue;
                 const posted = this._send({
                     type: 'full-state-glyphs',
                     documents,
@@ -1449,7 +1334,6 @@ export class WindowSync {
             throw error;
         }
     }
-
     private _abortFullStateSnapshot(transferId: string, error: string): void {
         this._send({
             type: 'full-state-abort',
@@ -1457,11 +1341,8 @@ export class WindowSync {
             error
         });
     }
-
     private _rememberSnapshotDocuments(documents: SnapshotDocument[]): void {
-        if (this._fullStateBootstrap.kind !== 'receiving') {
-            return;
-        }
+        if (this._fullStateBootstrap.kind !== 'receiving') return;
         const receiving = this._fullStateBootstrap;
         for (const document of documents) {
             const bytes = toUint8Array(document.state);
@@ -1469,16 +1350,12 @@ export class WindowSync {
                 documentId: document.documentId,
                 bytes
             });
-            if (document.documentId.startsWith('glyph:')) {
+            if (document.documentId.startsWith('glyph:'))
                 receiving.glyphCount += 1;
-            }
         }
     }
-
     private _applySnapshotDocuments(documents: SnapshotDocument[]): void {
-        if (!documents.length) {
-            return;
-        }
+        if (!documents.length) return;
         this._glyphCatalogIndexCache = null;
         const shards = documents.map((document) => ({
             documentId: document.documentId,
@@ -1490,7 +1367,6 @@ export class WindowSync {
         }
         this._bridge.applyDocumentSetState(shards);
     }
-
     private _applySparseResidency(
         residency: SparseResidencyRelay,
         options: { unload: boolean }
@@ -1500,9 +1376,7 @@ export class WindowSync {
             residency.workingGlyphIds
         );
         window.cloudPlugin?.applyRelayedSparseResidency?.(residency);
-        if (!options.unload) {
-            return;
-        }
+        if (!options.unload) return;
         if (residency.sparse) {
             this._bridge.unloadCleanGlyphDocuments?.(
                 residency.residentGlyphIds,
@@ -1521,21 +1395,15 @@ export class WindowSync {
               ];
         this._scheduleMissingWorkingGlyphHydration(hydrateIds);
     }
-
     private _isGlyphStillMissingForHydration(glyphId: string): boolean {
-        if (!glyphId) {
-            return false;
-        }
+        if (!glyphId) return false;
         const documentId = glyphDocumentId(glyphId);
-        if (this._bridge.isDeletedGlyphDocument?.(documentId) === true) {
+        if (this._bridge.isDeletedGlyphDocument?.(documentId) === true)
             return false;
-        }
-        if (typeof this._bridge.hasResidentGlyphDocument === 'function') {
+        if (typeof this._bridge.hasResidentGlyphDocument === 'function')
             return !this._bridge.hasResidentGlyphDocument(documentId);
-        }
         return !documentIsLoaded(this._bridge, documentId);
     }
-
     private _armMissingGlyphHydrationTimer(
         kind: 'scheduled' | 'retry-waiting',
         delayMs: number,
@@ -1550,9 +1418,8 @@ export class WindowSync {
                     state.kind !== 'retry-waiting') ||
                 state.kind !== kind ||
                 state.timer !== timer
-            ) {
+            )
                 return;
-            }
             const nextIds = new Set(state.pendingGlyphIds);
             const nextAttempt =
                 state.kind === 'retry-waiting' ? state.attempt : 0;
@@ -1564,7 +1431,6 @@ export class WindowSync {
                 ? { kind, timer, pendingGlyphIds, attempt, delayMs }
                 : { kind, timer, pendingGlyphIds };
     }
-
     private _getReceivingFullStateBootstrap(
         transferId: string
     ): Extract<FullStateBootstrapState, { kind: 'receiving' }> | null {
@@ -1573,54 +1439,42 @@ export class WindowSync {
             ? state
             : null;
     }
-
     private _resetMissingGlyphHydration(): void {
         const current = this._missingGlyphHydration;
-        if (current.kind === 'scheduled' || current.kind === 'retry-waiting') {
+        if (current.kind === 'scheduled' || current.kind === 'retry-waiting')
             clearTimeout(current.timer);
-        }
         this._missingGlyphHydration = { kind: 'idle' };
     }
-
     private _pruneMissingGlyphHydrationIfResolved(): void {
         const current = this._missingGlyphHydration;
-        if (current.kind !== 'scheduled' && current.kind !== 'retry-waiting') {
+        if (current.kind !== 'scheduled' && current.kind !== 'retry-waiting')
             return;
-        }
         for (const glyphId of [...current.pendingGlyphIds]) {
-            if (!this._isGlyphStillMissingForHydration(glyphId)) {
+            if (!this._isGlyphStillMissingForHydration(glyphId))
                 current.pendingGlyphIds.delete(glyphId);
-            }
         }
         if (current.pendingGlyphIds.size === 0) {
             clearTimeout(current.timer);
             this._missingGlyphHydration = { kind: 'idle' };
         }
     }
-
     private _enqueueMissingGlyphIds(
         glyphIds: Iterable<string>,
         options?: { immediate?: boolean }
     ): void {
-        if (this._destroyed) {
-            return;
-        }
+        if (this._destroyed) return;
         const missingIds: string[] = [];
         for (const glyphId of glyphIds) {
-            if (this._isGlyphStillMissingForHydration(glyphId)) {
+            if (this._isGlyphStillMissingForHydration(glyphId))
                 missingIds.push(glyphId);
-            }
         }
-        if (!missingIds.length) {
-            return;
-        }
+        if (!missingIds.length) return;
         const immediate = options?.immediate === true;
         const current = this._missingGlyphHydration;
         if (current.kind === 'in-flight') {
             for (const glyphId of missingIds) {
-                if (!current.inFlightGlyphIds.has(glyphId)) {
+                if (!current.inFlightGlyphIds.has(glyphId))
                     current.pendingGlyphIds.add(glyphId);
-                }
             }
             return;
         }
@@ -1640,25 +1494,20 @@ export class WindowSync {
             if (
                 current.kind === 'scheduled' ||
                 current.kind === 'retry-waiting'
-            ) {
+            )
                 clearTimeout(current.timer);
-            }
             this._flushMissingGlyphHydration(merged, 0);
             return;
         }
-        if (current.kind === 'retry-waiting' && !addedNew) {
-            return;
-        }
-        if (current.kind === 'scheduled' || current.kind === 'retry-waiting') {
+        if (current.kind === 'retry-waiting' && !addedNew) return;
+        if (current.kind === 'scheduled' || current.kind === 'retry-waiting')
             clearTimeout(current.timer);
-        }
         this._armMissingGlyphHydrationTimer(
             'scheduled',
             MISSING_GLYPH_HYDRATION_DELAY_MS,
             merged
         );
     }
-
     private _flushMissingGlyphHydration(
         candidateGlyphIds: Set<string>,
         attempt: number
@@ -1671,13 +1520,9 @@ export class WindowSync {
         const requestedNames: string[] = [];
         const seenNames = new Set<string>();
         for (const glyphId of candidateGlyphIds) {
-            if (!this._isGlyphStillMissingForHydration(glyphId)) {
-                continue;
-            }
+            if (!this._isGlyphStillMissingForHydration(glyphId)) continue;
             const glyphName = this._glyphNameForId(glyphId);
-            if (!glyphName) {
-                continue;
-            }
+            if (!glyphName) continue;
             inFlightGlyphIds.add(glyphId);
             if (!seenNames.has(glyphName)) {
                 seenNames.add(glyphName);
@@ -1708,31 +1553,24 @@ export class WindowSync {
                     return;
                 }
                 const state = this._missingGlyphHydration;
-                if (state.kind !== 'in-flight') {
-                    return;
-                }
+                if (state.kind !== 'in-flight') return;
                 const retryIds = new Set<string>();
                 for (const glyphId of state.inFlightGlyphIds) {
-                    if (this._isGlyphStillMissingForHydration(glyphId)) {
+                    if (this._isGlyphStillMissingForHydration(glyphId))
                         retryIds.add(glyphId);
-                    }
                 }
                 const newlyQueued = new Set<string>();
                 for (const glyphId of state.pendingGlyphIds) {
-                    if (this._isGlyphStillMissingForHydration(glyphId)) {
+                    if (this._isGlyphStillMissingForHydration(glyphId))
                         newlyQueued.add(glyphId);
-                    }
                 }
                 if (retryIds.size === 0) {
                     this._missingGlyphHydration = { kind: 'idle' };
-                    if (newlyQueued.size > 0) {
+                    if (newlyQueued.size > 0)
                         this._flushMissingGlyphHydration(newlyQueued, 0);
-                    }
                     return;
                 }
-                for (const glyphId of newlyQueued) {
-                    retryIds.add(glyphId);
-                }
+                for (const glyphId of newlyQueued) retryIds.add(glyphId);
                 const nextAttempt = state.attempt + 1;
                 const delayMs = Math.min(
                     MISSING_GLYPH_HYDRATION_RETRY_BASE_MS *
@@ -1747,42 +1585,33 @@ export class WindowSync {
                 );
             });
     }
-
     private _wakeMissingGlyphHydrationRetry(): void {
-        if (this._destroyed) {
-            return;
-        }
+        if (this._destroyed) return;
         const wakeIds = new Set<string>();
         for (const documentId of this._heldUntilLoaded.documentIds()) {
             if (documentId.startsWith('glyph:')) {
                 const glyphId = documentId.slice('glyph:'.length);
-                if (this._isGlyphStillMissingForHydration(glyphId)) {
+                if (this._isGlyphStillMissingForHydration(glyphId))
                     wakeIds.add(glyphId);
-                }
             }
         }
         const current = this._missingGlyphHydration;
         if (current.kind === 'retry-waiting' || current.kind === 'scheduled') {
             for (const glyphId of current.pendingGlyphIds) {
-                if (this._isGlyphStillMissingForHydration(glyphId)) {
+                if (this._isGlyphStillMissingForHydration(glyphId))
                     wakeIds.add(glyphId);
-                }
             }
             clearTimeout(current.timer);
             this._missingGlyphHydration = { kind: 'idle' };
         } else if (current.kind === 'in-flight') {
             for (const glyphId of wakeIds) {
-                if (!current.inFlightGlyphIds.has(glyphId)) {
+                if (!current.inFlightGlyphIds.has(glyphId))
                     current.pendingGlyphIds.add(glyphId);
-                }
             }
             return;
         }
-        if (wakeIds.size > 0) {
-            this._flushMissingGlyphHydration(wakeIds, 0);
-        }
+        if (wakeIds.size > 0) this._flushMissingGlyphHydration(wakeIds, 0);
     }
-
     /**
      * A residency relay can arrive before the glyph bytes, or after an unload.
      * Ask the main window for working glyphs this window still has no shard for.
@@ -1794,32 +1623,26 @@ export class WindowSync {
             this._destroyed ||
             window.windowRole?.isLinkedWindow?.() !== true ||
             !workingGlyphIds.length
-        ) {
+        )
             return;
-        }
         this._enqueueMissingGlyphIds(workingGlyphIds);
     }
-
     private _ensureSparseHydration(
         input: LinkedWindowHydrationRequest
     ): Promise<string[]> {
-        if (typeof window.fontManager?.ensureSparseHydration === 'function') {
+        if (typeof window.fontManager?.ensureSparseHydration === 'function')
             return window.fontManager.ensureSparseHydration(input);
-        }
         return (
             window.cloudPlugin?.ensureSparseHydration?.(input) ??
             Promise.resolve([])
         );
     }
-
     private _getGlyphCatalogIndex(): {
         idByName: Map<string, string>;
         nameById: Map<string, string>;
     } {
         const fontJson = this._bridge.getFontJsonSnapshot?.();
-        if (!fontJson) {
-            return { idByName: new Map(), nameById: new Map() };
-        }
+        if (!fontJson) return { idByName: new Map(), nameById: new Map() };
         const formatSpecific = fontJson.format_specific as
             Record<string, unknown> | undefined;
         const nestedCloud = formatSpecific?.['space.counterpunch.cloud'] as
@@ -1835,24 +1658,19 @@ export class WindowSync {
             cached.catalogRef === rawCatalog &&
             cached.glyphsRef === glyphs &&
             cached.glyphsLength === glyphsLength
-        ) {
+        )
             return cached;
-        }
         const catalog = catalogFromCoreJson(fontJson)?.glyphCatalog;
         const idByName = new Map<string, string>();
         const nameById = new Map<string, string>();
         if (catalog) {
             for (const entry of Object.values(catalog)) {
-                if (entry.deleted === true) {
-                    continue;
-                }
+                if (entry.deleted === true) continue;
                 if (entry.name && entry.glyphId) {
-                    if (!idByName.has(entry.name)) {
+                    if (!idByName.has(entry.name))
                         idByName.set(entry.name, entry.glyphId);
-                    }
-                    if (!nameById.has(entry.glyphId)) {
+                    if (!nameById.has(entry.glyphId))
                         nameById.set(entry.glyphId, entry.name);
-                    }
                 }
             }
         }
@@ -1863,12 +1681,9 @@ export class WindowSync {
                 typeof glyph.id === 'string' &&
                 glyph.id
             ) {
-                if (!idByName.has(glyph.name)) {
+                if (!idByName.has(glyph.name))
                     idByName.set(glyph.name, glyph.id);
-                }
-                if (!nameById.has(glyph.id)) {
-                    nameById.set(glyph.id, glyph.name);
-                }
+                if (!nameById.has(glyph.id)) nameById.set(glyph.id, glyph.name);
             }
         }
         this._glyphCatalogIndexCache = {
@@ -1881,55 +1696,38 @@ export class WindowSync {
         };
         return this._glyphCatalogIndexCache;
     }
-
     private _glyphNameForId(glyphId: string): string | null {
         const bridgeName = this._bridge.glyphNameForId?.(glyphId);
-        if (bridgeName) {
-            return bridgeName;
-        }
+        if (bridgeName) return bridgeName;
         return this._getGlyphCatalogIndex().nameById.get(glyphId) ?? null;
     }
-
     private _glyphIdForName(glyphName: string): string | null {
         const bridgeDocId = this._bridge.glyphDocumentIdForName?.(glyphName);
-        if (bridgeDocId?.startsWith('glyph:')) {
+        if (bridgeDocId?.startsWith('glyph:'))
             return bridgeDocId.slice('glyph:'.length);
-        }
         return this._getGlyphCatalogIndex().idByName.get(glyphName) ?? null;
     }
-
     private _buildGlyphIdByNameMap(): Map<string, string> {
         return this._getGlyphCatalogIndex().idByName;
     }
-
     private _relayResidentGlyphs(glyphNames: string[]): void {
-        if (window.windowRole?.isMainWindow?.() !== true) {
-            return;
-        }
+        if (window.windowRole?.isMainWindow?.() !== true) return;
         const batch: Array<{ documentId: string; update: Uint8Array }> = [];
         for (const glyphName of glyphNames) {
             const glyphId = this._glyphIdForName(glyphName);
-            if (!glyphId) {
-                continue;
-            }
+            if (!glyphId) continue;
             const documentId = glyphDocumentId(glyphId);
             if (
                 this._bridge.hasResidentGlyphDocument &&
                 !this._bridge.hasResidentGlyphDocument(documentId)
-            ) {
+            )
                 continue;
-            }
             const bytes = this._encodeWholeDocument(documentId);
-            if (!bytes?.byteLength) {
-                continue;
-            }
+            if (!bytes?.byteLength) continue;
             batch.push({ documentId, update: bytes });
         }
-        if (batch.length) {
-            this.broadcastDocumentCatchUpBatch(batch);
-        }
+        if (batch.length) this.broadcastDocumentCatchUpBatch(batch);
     }
-
     private _acceptInboundTransfer(transferId: string): boolean {
         const state = this._fullStateBootstrap;
         if (state.kind === 'requested') {
@@ -1947,16 +1745,14 @@ export class WindowSync {
             return true;
         }
         if (state.kind === 'receiving') {
-            if (state.transferId && state.transferId !== transferId) {
+            if (state.transferId && state.transferId !== transferId)
                 return false;
-            }
             state.transferId = transferId;
             this._armFullStateTimeout();
             return true;
         }
         return false;
     }
-
     private _serveHydrationRequest(msg: HydrationRequestMsg): void {
         const serve = this._hydrationServeChain.then(async () => {
             try {
@@ -1980,9 +1776,8 @@ export class WindowSync {
                             ) === true
                         );
                     });
-                    if (residentNames.length > 0) {
+                    if (residentNames.length > 0)
                         this._relayResidentGlyphs(residentNames);
-                    }
                     this._send({
                         type: 'hydration-result',
                         requestId: msg.requestId,
@@ -1993,9 +1788,7 @@ export class WindowSync {
                 let names: string[] = [];
                 let lastError: unknown = null;
                 for (let attempt = 0; attempt < 8; attempt += 1) {
-                    if (this._destroyed) {
-                        return;
-                    }
+                    if (this._destroyed) return;
                     this._bridge.refreshOwnedCatalogFromYDoc?.();
                     try {
                         lastError = null;
@@ -2042,9 +1835,7 @@ export class WindowSync {
                                 }
                             }
                         }
-                        if (!hasFontInventory) {
-                            return true;
-                        }
+                        if (!hasFontInventory) return true;
                         return (
                             catalogIndex!.idByName.has(name) ||
                             existingOrder?.has(name) === true
@@ -2052,9 +1843,7 @@ export class WindowSync {
                     };
                     const hydratedNameSet = new Set(names);
                     const unresolved = requested.filter((name) => {
-                        if (hydratedNameSet.has(name)) {
-                            return false;
-                        }
+                        if (hydratedNameSet.has(name)) return false;
                         const documentId =
                             this._bridge.glyphDocumentIdForName?.(name);
                         if (
@@ -2062,28 +1851,22 @@ export class WindowSync {
                             this._bridge.hasResidentGlyphDocument?.(
                                 documentId
                             ) === true
-                        ) {
+                        )
                             return false;
-                        }
                         // A glyph that no longer exists in main's font (e.g.
                         // just deleted by a collaborator) will never materialize
                         // on retry; do not stall linked-window compiles for 11.5s.
-                        if (!lastError && !glyphExistsInFont(name)) {
+                        if (!lastError && !glyphExistsInFont(name))
                             return false;
-                        }
                         return true;
                     });
                     if (!unresolved.length || attempt === 7) {
-                        if (unresolved.length && lastError) {
-                            throw lastError;
-                        }
+                        if (unresolved.length && lastError) throw lastError;
                         break;
                     }
                     const delay = Math.min(2000, 500 * 2 ** attempt);
                     await new Promise((resolve) => setTimeout(resolve, delay));
-                    if (this._destroyed) {
-                        return;
-                    }
+                    if (this._destroyed) return;
                 }
                 const toRelay = [...new Set([...requested, ...names])];
                 // Only relay font-core when main actually resolved/hydrated at
@@ -2096,16 +1879,13 @@ export class WindowSync {
                     hasResolvedGlyph = toRelay.some((name) => {
                         const bridgeDocId =
                             this._bridge.glyphDocumentIdForName?.(name);
-                        if (bridgeDocId?.startsWith('glyph:')) {
-                            return true;
-                        }
+                        if (bridgeDocId?.startsWith('glyph:')) return true;
                         fallbackIdByName ??= this._buildGlyphIdByNameMap();
                         return fallbackIdByName.has(name);
                     });
                 }
-                if (requested.length && hasResolvedGlyph) {
+                if (requested.length && hasResolvedGlyph)
                     this._relayFontCoreCatalog();
-                }
                 this._relayResidentGlyphs(toRelay);
                 this._send({
                     type: 'hydration-result',
@@ -2126,22 +1906,15 @@ export class WindowSync {
             () => undefined
         );
     }
-
     private _relayFontCoreCatalog(): void {
-        if (window.windowRole?.isMainWindow?.() !== true) {
-            return;
-        }
+        if (window.windowRole?.isMainWindow?.() !== true) return;
         const bytes = this._encodeWholeDocument(FONT_CORE_DOCUMENT_ID);
-        if (bytes?.byteLength) {
+        if (bytes?.byteLength)
             this.broadcastDocumentCatchUp(FONT_CORE_DOCUMENT_ID, bytes);
-        }
     }
-
     private _settleHydrationRequest(msg: HydrationResultMsg): void {
         const pending = this._hydrationRequests.get(msg.requestId);
-        if (!pending) {
-            return;
-        }
+        if (!pending) return;
         clearTimeout(pending.timer);
         this._hydrationRequests.delete(msg.requestId);
         if (msg.error) {
@@ -2150,7 +1923,6 @@ export class WindowSync {
         }
         pending.resolve(msg.glyphNames);
     }
-
     /**
      * Seed the linked Rust worker from the bridge after every resident
      * shard in this transfer has been applied. The bootstrap promise stays
@@ -2171,20 +1943,16 @@ export class WindowSync {
                   }> | null;
               })
             | undefined;
-
         void (async () => {
             const initialized = fontCompilation.isInitialized
                 ? true
                 : await fontCompilation.initialize();
-            if (this._destroyed) {
-                return;
-            }
+            if (this._destroyed) return;
             if (!initialized) {
                 throw new Error(
                     'Font compilation worker not initialized for linked-window bootstrap'
                 );
             }
-
             const transferred =
                 this._fullStateBootstrap.kind === 'seeding' ||
                 this._fullStateBootstrap.kind === 'receiving'
@@ -2193,15 +1961,13 @@ export class WindowSync {
             if (
                 this._fullStateBootstrap.kind === 'seeding' ||
                 this._fullStateBootstrap.kind === 'receiving'
-            ) {
+            )
                 this._fullStateBootstrap.seedDocuments = [];
-            }
             if (!transferred.length && !fontManager?.currentFont) {
                 throw new Error(
                     'No font loaded for linked-window worker bootstrap'
                 );
             }
-
             const documentSet = transferred.length
                 ? transferred
                 : fontManager?.buildWorkerSeedDocumentSet?.();
@@ -2213,17 +1979,12 @@ export class WindowSync {
                     'Failed to build worker seed Yjs state for linked-window bootstrap'
                 );
             }
-            if (this._destroyed) {
-                return;
-            }
-
+            if (this._destroyed) return;
             fontManager?.recordFullFontCrossing?.();
             if (documentSet?.length) {
-                if (
-                    typeof fontCompilation.seedWorkerDocumentSet === 'function'
-                ) {
+                if (typeof fontCompilation.seedWorkerDocumentSet === 'function')
                     await fontCompilation.seedWorkerDocumentSet(documentSet);
-                } else {
+                else {
                     await fontCompilation.sendMessage({
                         type: 'seedYdoc',
                         documents: documentSet.map(
@@ -2245,15 +2006,11 @@ export class WindowSync {
             }
         })()
             .then(() => {
-                if (this._destroyed) {
-                    return;
-                }
+                if (this._destroyed) return;
                 this._resolveFullStateBootstrap(null);
             })
             .catch((error: unknown) => {
-                if (this._destroyed) {
-                    return;
-                }
+                if (this._destroyed) return;
                 console.warn(
                     'Failed to bootstrap worker state from linked-window snapshot',
                     error
@@ -2262,7 +2019,6 @@ export class WindowSync {
                 this._resolveFullStateBootstrap(error);
             });
     }
-
     /**
      * Main window: hold the one initial linked-window snapshot until the
      * cloud session has passed its ready barrier, then answer queued requests.
@@ -2271,29 +2027,21 @@ export class WindowSync {
     notifyCloudBootstrapReady(): void {
         const pendingRequests = this._cloudBootstrapPendingRequests;
         this._cloudBootstrapPendingRequests = null;
-        if (pendingRequests === null || pendingRequests <= 0) {
-            return;
-        }
+        if (pendingRequests === null || pendingRequests <= 0) return;
         void this.sendFullStateSnapshot().catch((error) => {
             console.warn('WindowSync: full-state snapshot failed', error);
         });
     }
-
     notifyCloudBootstrapPending(): void {
-        if (this._cloudBootstrapPendingRequests !== null) {
-            return;
-        }
+        if (this._cloudBootstrapPendingRequests !== null) return;
         this._cloudBootstrapPendingRequests = 0;
     }
-
     /**
      * Clean up. On main this also tells linked windows the document is gone
      * from here, so they stop editing until they are reloaded or closed.
      */
     destroy(): void {
-        if (this._destroyed) {
-            return;
-        }
+        if (this._destroyed) return;
         this._destroyed = true;
         this._localUpdateUnsubscribe();
         this._glyphRevisionFeedUnsubscribe();
@@ -2331,17 +2079,15 @@ export class WindowSync {
             this._fullStateBootstrap.kind === 'requested' ||
             this._fullStateBootstrap.kind === 'receiving' ||
             this._fullStateBootstrap.kind === 'seeding'
-        ) {
+        )
             this._failFullStateTransfer(destroyed);
-        }
         this._livePreviewThrottle.cancel();
         this._livePreviewSender = { kind: 'idle' };
         this._livePreviewReceiver?.destroy();
         this._livePreviewReceiver = null;
         this._flushOutboundBroadcast();
-        if (window.windowRole?.isMainWindow?.() === true) {
+        if (window.windowRole?.isMainWindow?.() === true)
             this._send({ type: 'main-detached' });
-        }
         this.announceClose();
         if (
             this._mainLiveness.kind === 'main' &&
@@ -2354,7 +2100,6 @@ export class WindowSync {
         this._channel?.close();
         this._channel = null;
     }
-
     private _bindChannel(channelName: string): void {
         this._channelName = channelName;
         if (typeof BroadcastChannel === 'undefined') {
@@ -2373,13 +2118,9 @@ export class WindowSync {
             this._handleMessage(parsed);
         };
     }
-
     // ── Internal ─────────────────────────────────────────────────
-
     private _send(msg: SyncMessageBody): boolean {
-        if (!this._channel) {
-            return false;
-        }
+        if (!this._channel) return false;
         try {
             const wire: SyncMessage = {
                 ...msg,
@@ -2395,22 +2136,18 @@ export class WindowSync {
             return false;
         }
     }
-
     /** Another window is open on this font, so previews have an audience. */
     hasLinkedPeers(): boolean {
         return this._peers.size > 0;
     }
-
     setLivePreviewReceiver(receiver: LinkedLivePreviewReceiver | null): void {
         this._livePreviewReceiver?.destroy();
         this._livePreviewReceiver = receiver;
     }
-
     /** Current outbound live-preview sender lifecycle state. */
     get livePreviewSenderState(): LivePreviewSenderState {
         return this._livePreviewSender;
     }
-
     /** Post the newest state of a drag or key burst to the other windows. */
     queueLivePreview(payload: LivePreviewPayload): void {
         const now = performance.now?.() ?? Date.now();
@@ -2433,12 +2170,9 @@ export class WindowSync {
                 lastAt: now,
                 committed: false
             };
-        } else {
-            prev.lastAt = now;
-        }
+        } else prev.lastAt = now;
         this._livePreviewThrottle.push(payload);
     }
-
     /** The gesture is over; peers drop what the commit has not replaced. */
     endLivePreview(options?: { discardPending?: boolean }): void {
         const sender = this._livePreviewSender;
@@ -2447,11 +2181,9 @@ export class WindowSync {
             sender.kind === 'active' &&
             !sender.committed &&
             !options?.discardPending
-        ) {
+        )
             this._livePreviewThrottle.flush();
-        } else {
-            this._livePreviewThrottle.cancel();
-        }
+        else this._livePreviewThrottle.cancel();
         this._livePreviewSender = { kind: 'idle' };
         // The commit goes first, or peers would show the old state in between.
         this._flushOutboundBroadcast();
@@ -2462,7 +2194,6 @@ export class WindowSync {
             });
         }
     }
-
     /**
      * A commit supersedes previews still waiting to go out, while retaining
      * `previewId` so `endLivePreview()` still sends `live-preview-end` for any
@@ -2470,11 +2201,9 @@ export class WindowSync {
      */
     private _dropPendingLivePreview(): void {
         this._livePreviewThrottle.cancel();
-        if (this._livePreviewSender.kind === 'active') {
+        if (this._livePreviewSender.kind === 'active')
             this._livePreviewSender.committed = true;
-        }
     }
-
     private _queueOutboundBroadcast(
         update: Uint8Array,
         collaborationMessage?: CollaborationMessageEnvelope | null,
@@ -2491,31 +2220,20 @@ export class WindowSync {
             // Main holds the burst back from the room until it ends.
             packet.burstKey = burstKey;
         }
-        if (dependsOn?.length) {
-            packet.dependsOn = dependsOn;
-        }
-        if (isCollaborationMessageEnvelope(collaborationMessage)) {
+        if (dependsOn?.length) packet.dependsOn = dependsOn;
+        if (isCollaborationMessageEnvelope(collaborationMessage))
             packet.collaborationMessage = collaborationMessage;
-        }
         this._outboundQueue.push(packet);
-        if (this._outboundFlushScheduled) {
-            return;
-        }
+        if (this._outboundFlushScheduled) return;
         this._outboundFlushScheduled = true;
         queueMicrotask(() => this._flushOutboundBroadcast());
     }
-
     private _flushOutboundBroadcast(): void {
-        if (!this._outboundFlushScheduled) {
-            return;
-        }
+        if (!this._outboundFlushScheduled) return;
         const packets = this._outboundQueue;
         this._outboundQueue = [];
         this._outboundFlushScheduled = false;
-        if (!packets.length) {
-            return;
-        }
-
+        if (!packets.length) return;
         const logTiming = WindowSync._timingLoggingEnabled;
         const startTime = logTiming ? (performance.now?.() ?? Date.now()) : 0;
         this._sendYjsUpdate(packets);
@@ -2535,30 +2253,21 @@ export class WindowSync {
             });
         }
     }
-
     private _sendYjsUpdate(packets: YjsUpdatePacket[]): void {
         this._send({
             type: 'yjs-update',
             updates: packets
         });
     }
-
     private _queueYjsUpdate(msg: YjsUpdateMsg): void {
         this._inboundQueue.push(msg);
-        if (this._hasBootstrapPromise()) {
-            return;
-        }
-        if (this._inboundFlushScheduled) {
-            return;
-        }
+        if (this._hasBootstrapPromise()) return;
+        if (this._inboundFlushScheduled) return;
         this._inboundFlushScheduled = true;
         queueMicrotask(() => this._flushPendingYjsUpdates());
     }
-
     private _flushPendingYjsUpdates(): void {
-        if (this._destroyed || !this._inboundFlushScheduled) {
-            return;
-        }
+        if (this._destroyed || !this._inboundFlushScheduled) return;
         if (this._hasBootstrapPromise()) {
             this._inboundFlushScheduled = false;
             return;
@@ -2575,16 +2284,13 @@ export class WindowSync {
             this._applyHistoryTakeBacks();
             return;
         }
-
         const startTime = performance.now?.() ?? Date.now();
         const stats = { updateBytes: 0, collaborationMessageCount: 0 };
         // One model rebuild for the whole batch, not one per packet.
         const applyAll = () => this._applyInboundYjsMessages(messages, stats);
-        if (typeof this._bridge.runWithBatchedRemoteAfterSync === 'function') {
+        if (typeof this._bridge.runWithBatchedRemoteAfterSync === 'function')
             this._bridge.runWithBatchedRemoteAfterSync(applyAll);
-        } else {
-            applyAll();
-        }
+        else applyAll();
         this._logTiming('inbound-yjs-update', {
             messageCount: messages.length,
             collaborationMessageCount: stats.collaborationMessageCount,
@@ -2593,7 +2299,6 @@ export class WindowSync {
         });
         this._applyHistoryTakeBacks();
     }
-
     /**
      * The packets to apply now for one that arrived: none while its
      * document is not loaded here (it is held), the held ones first once
@@ -2602,9 +2307,7 @@ export class WindowSync {
      */
     private _packetsReadyToApply(packet: YjsUpdatePacket): YjsUpdatePacket[] {
         const documentId = packet.documentId || FONT_CORE_DOCUMENT_ID;
-        if (this._stoppedDocuments.has(documentId)) {
-            return [];
-        }
+        if (this._stoppedDocuments.has(documentId)) return [];
         if (documentIsLoaded(this._bridge, documentId)) {
             return this._heldUntilLoaded.has(documentId)
                 ? [...this._heldUntilLoaded.take(documentId), packet]
@@ -2642,7 +2345,6 @@ export class WindowSync {
         }
         return [];
     }
-
     /** Ask to hydrate an unloaded glyph shard that has held deltas waiting. */
     private _requestHydrationForHeldGlyph(documentId: string): void {
         if (
@@ -2651,38 +2353,31 @@ export class WindowSync {
             !this._heldUntilLoaded.has(documentId) ||
             documentIsLoaded(this._bridge, documentId) ||
             this._bridge.isDeletedGlyphDocument?.(documentId) === true
-        ) {
+        )
             return;
-        }
         this._enqueueMissingGlyphIds([documentId.slice('glyph:'.length)], {
             immediate: true
         });
     }
-
     private _hasLoadedHeldDeltas(): boolean {
         return this._heldUntilLoaded
             .documentIds()
             .some((documentId) => documentIsLoaded(this._bridge, documentId));
     }
-
     /**
      * A document was loaded by another path (a hydrate, a cloud catch-up):
      * apply the packets that waited for it, in order.
      */
     drainDeltasHeldUntilLoaded(): void {
         this._pruneMissingGlyphHydrationIfResolved();
-        if (!this._hasLoadedHeldDeltas() || this._inboundFlushScheduled) {
-            return;
-        }
+        if (!this._hasLoadedHeldDeltas() || this._inboundFlushScheduled) return;
         this._inboundFlushScheduled = true;
         queueMicrotask(() => this._flushPendingYjsUpdates());
     }
-
     /** How many packets wait for `documentId` to load (tests, diagnostics). */
     heldUntilLoadedCount(documentId: string): number {
         return this._heldUntilLoaded.count(documentId);
     }
-
     private _applyInboundYjsMessages(
         messages: YjsUpdateMsg[],
         stats: { updateBytes: number; collaborationMessageCount: number }
@@ -2690,9 +2385,8 @@ export class WindowSync {
         // Documents loaded since their packets were held go first.
         const ready: YjsUpdatePacket[] = [];
         for (const documentId of this._heldUntilLoaded.documentIds()) {
-            if (documentIsLoaded(this._bridge, documentId)) {
+            if (documentIsLoaded(this._bridge, documentId))
                 ready.push(...this._heldUntilLoaded.take(documentId));
-            }
         }
         const incoming = [...ready, ...messages.flatMap((msg) => msg.updates)];
         let sawCatalogOrCoreUpdate = false;
@@ -2708,9 +2402,8 @@ export class WindowSync {
                 }
                 const update = toUint8Array(packet.update);
                 stats.updateBytes += update.byteLength;
-                if (packet.collaborationMessage) {
+                if (packet.collaborationMessage)
                     stats.collaborationMessageCount += 1;
-                }
                 const collaborationMessages = isCollaborationMessageEnvelope(
                     packet.collaborationMessage
                 )
@@ -2723,17 +2416,15 @@ export class WindowSync {
                     !isCatchUp &&
                     (packetDocumentId === FONT_CORE_DOCUMENT_ID ||
                         packetDocumentId.startsWith('catalog:'))
-                ) {
+                )
                     sawCatalogOrCoreUpdate = true;
-                }
                 const fromLinkedWindow =
                     !isCatchUp &&
                     packet.fromCollaborator !== true &&
                     window.windowRole?.isMainWindow?.() === true;
                 try {
-                    if (fromLinkedWindow) {
+                    if (fromLinkedWindow)
                         this._replayRefusedLinkedPackets(packetDocumentId);
-                    }
                     if (isCatchUp) {
                         this._bridge.applyDocumentCatchUp(
                             packet.documentId || FONT_CORE_DOCUMENT_ID,
@@ -2759,9 +2450,8 @@ export class WindowSync {
                                     { fromLinkedWindow: true }
                                   : undefined
                         );
-                        if (fromLinkedWindow) {
+                        if (fromLinkedWindow)
                             this._relayLinkedPacketToCloud(packet, update);
-                        }
                     }
                 } catch (error) {
                     if (fromLinkedWindow && isReadOnlyFontError(error)) {
@@ -2791,18 +2481,15 @@ export class WindowSync {
         // it now (on both main and linked windows). Never re-trigger on
         // `window-sync.catch-up` (which main sends while serving a hydration
         // request) or deleted/missing glyphs loop.
-        if (sawCatalogOrCoreUpdate) {
-            this._glyphCatalogIndexCache = null;
-        }
+        if (sawCatalogOrCoreUpdate) this._glyphCatalogIndexCache = null;
         if (
             sawCatalogOrCoreUpdate &&
             (window.windowRole?.isLinkedWindow?.() === true ||
                 window.windowRole?.isMainWindow?.() === true)
         ) {
             for (const documentId of this._heldUntilLoaded.documentIds()) {
-                if (documentId.startsWith('glyph:')) {
+                if (documentId.startsWith('glyph:'))
                     this._requestHydrationForHeldGlyph(documentId);
-                }
             }
             if (
                 window.windowRole?.isLinkedWindow?.() === true &&
@@ -2810,13 +2497,11 @@ export class WindowSync {
             ) {
                 const liveCatalogIds =
                     this._bridge.listLiveCatalogGlyphIds?.() ?? [];
-                if (liveCatalogIds.length > 0) {
+                if (liveCatalogIds.length > 0)
                     this._enqueueMissingGlyphIds(liveCatalogIds);
-                }
             }
         }
     }
-
     /**
      * The edit is in no copy but its author’s: the document is incomplete
      * from here on, so stop it loudly.
@@ -2844,15 +2529,12 @@ export class WindowSync {
         }
         this._applyHistoryTakeBacks();
     }
-
     /** Main hands a linked window's packet to the room relay. */
     private _relayLinkedPacketToCloud(
         packet: YjsUpdatePacket,
         update: Uint8Array
     ): void {
-        if (this._relayedToCloud.has(packet)) {
-            return;
-        }
+        if (this._relayedToCloud.has(packet)) return;
         this._relayedToCloud.add(packet);
         // The room gets the wire form, not the full replay values meant for
         // linked windows.
@@ -2877,7 +2559,6 @@ export class WindowSync {
             );
         }
     }
-
     /**
      * Main refused a linked window's packet because the font is read-only.
      * The packet still goes to the cloud relay, which keeps it in main's
@@ -2901,7 +2582,6 @@ export class WindowSync {
         });
         noticeReadOnlyRefusal(error);
     }
-
     /**
      * Before a linked packet of `documentId` applies in main, put the
      * packets main refused earlier while read-only into the document, in
@@ -2912,9 +2592,7 @@ export class WindowSync {
      */
     private _replayRefusedLinkedPackets(documentId: string): void {
         const kept = this._refusedWhileReadOnly.get(documentId);
-        if (!kept?.length || this._bridge.isReadOnly?.() === true) {
-            return;
-        }
+        if (!kept?.length || this._bridge.isReadOnly?.() === true) return;
         let applied = 0;
         let skipped = 0;
         let index = 0;
@@ -2941,9 +2619,8 @@ export class WindowSync {
                     }
                     return;
                 }
-                if (unsentRowIsIntegrated(doc, update)) {
-                    skipped += 1;
-                } else {
+                if (unsentRowIsIntegrated(doc, update)) skipped += 1;
+                else {
                     this._bridge.applyRemoteUpdate(
                         update,
                         undefined,
@@ -2960,9 +2637,7 @@ export class WindowSync {
                 index += 1;
             }
         } finally {
-            if (index > 0 && kept.length) {
-                kept.splice(0, index);
-            }
+            if (index > 0 && kept.length) kept.splice(0, index);
         }
         this._refusedWhileReadOnly.delete(documentId);
         recordCollabTrace('linked-edit-kept-replayed', [], {
@@ -2971,7 +2646,6 @@ export class WindowSync {
             skipped
         });
     }
-
     /**
      * Main became writable again: put every document's refused linked
      * packets into main now, in order. A document that fails to take them
@@ -2979,9 +2653,7 @@ export class WindowSync {
      * read-only again keeps them for later.
      */
     private _replayAllRefusedLinkedPackets(): void {
-        if (this._destroyed) {
-            return;
-        }
+        if (this._destroyed) return;
         const replayAll = () => {
             for (const documentId of [...this._refusedWhileReadOnly.keys()]) {
                 if (this._stoppedDocuments.has(documentId)) {
@@ -2991,76 +2663,56 @@ export class WindowSync {
                 try {
                     this._replayRefusedLinkedPackets(documentId);
                 } catch (error) {
-                    if (isReadOnlyFontError(error)) {
-                        return;
-                    }
+                    if (isReadOnlyFontError(error)) return;
                     this._stopDocument(documentId, error);
                 }
             }
         };
-        if (typeof this._bridge.runWithBatchedRemoteAfterSync === 'function') {
+        if (typeof this._bridge.runWithBatchedRemoteAfterSync === 'function')
             this._bridge.runWithBatchedRemoteAfterSync(replayAll);
-        } else {
-            replayAll();
-        }
+        else replayAll();
         this._applyHistoryTakeBacks();
     }
-
     /** Linked packets main refused while read-only and still holds, per document (tests, diagnostics). */
     refusedWhileReadOnlyCount(documentId: string): number {
         return this._refusedWhileReadOnly.get(documentId)?.length ?? 0;
     }
-
     private _elapsed(startTime: number): number {
         const now = performance.now?.() ?? Date.now();
         return Math.round((now - startTime) * 10) / 10;
     }
-
     private _logTiming(label: string, detail: Record<string, unknown>): void {
-        if (!WindowSync._timingLoggingEnabled) {
-            return;
-        }
+        if (!WindowSync._timingLoggingEnabled) return;
         console.log(label, detail);
     }
-
     private _notifyMainWindowClosing(): void {
-        for (const callback of this._mainWindowClosingListeners) {
-            callback();
-        }
+        for (const callback of this._mainWindowClosingListeners) callback();
     }
-
     private _handleMessage(msg: SyncMessage): void {
         if (
             msg.sessionId !== this._sessionId ||
             (msg.type !== 'window-closing' &&
                 msg.windowId === this._bridge.windowId)
-        ) {
+        )
             return;
-        }
-
         switch (msg.type) {
             case 'live-preview':
                 this._peers.add(msg.windowId);
                 if (this._hasBootstrapPromise()) return;
                 this._livePreviewReceiver?.receive(msg.previewId, msg.payload);
                 break;
-
             case 'live-preview-end':
                 this._livePreviewReceiver?.end(msg.previewId);
                 break;
-
             case 'yjs-update':
                 this._peers.add(msg.windowId);
                 this._queueYjsUpdate(msg);
                 break;
-
             case 'full-state-request':
                 this._peers.add(msg.windowId);
                 // Only main answers. Another linked window may still be
                 // bootstrapping itself, or hold a copy main no longer backs.
-                if (window.windowRole?.isMainWindow?.() !== true) {
-                    break;
-                }
+                if (window.windowRole?.isMainWindow?.() !== true) break;
                 if (this._cloudBootstrapPendingRequests !== null) {
                     this._cloudBootstrapPendingRequests += 1;
                     break;
@@ -3072,7 +2724,6 @@ export class WindowSync {
                     );
                 });
                 break;
-
             case 'full-state-begin':
                 this._peers.add(msg.windowId);
                 if (this._hasAppliedFullStateSnapshot()) {
@@ -3083,9 +2734,7 @@ export class WindowSync {
                     }
                     return;
                 }
-                if (!this._acceptInboundTransfer(msg.transferId)) {
-                    return;
-                }
+                if (!this._acceptInboundTransfer(msg.transferId)) return;
                 this._bridge.importChangeLog(msg.changeLog);
                 if (msg.collaboratorTouchState) {
                     this._bridge.importCollaboratorTouchState?.(
@@ -3100,9 +2749,7 @@ export class WindowSync {
                     this._fullStateBootstrap.glyphCount = 0;
                     this._fullStateBootstrap.seedDocuments = [];
                 }
-                if (!this._applyInboundSnapshotBatch(msg.documents)) {
-                    return;
-                }
+                if (!this._applyInboundSnapshotBatch(msg.documents)) return;
                 this._applySparseResidency(msg.residency, { unload: false });
                 if (msg.cloudRelayState) {
                     window.cloudPlugin?.applyRelayedConnectionState?.(
@@ -3110,24 +2757,19 @@ export class WindowSync {
                     );
                 }
                 break;
-
             case 'full-state-glyphs':
                 // Only `full-state-begin` may transition `requested -> receiving`.
                 // Ignore mid-stream glyph batches for another peer's transfer.
-                if (!this._getReceivingFullStateBootstrap(msg.transferId)) {
+                if (!this._getReceivingFullStateBootstrap(msg.transferId))
                     return;
-                }
                 this._armFullStateTimeout();
                 this._applyInboundSnapshotBatch(msg.documents);
                 break;
-
             case 'full-state-end': {
                 const receiving = this._getReceivingFullStateBootstrap(
                     msg.transferId
                 );
-                if (!receiving) {
-                    return;
-                }
+                if (!receiving) return;
                 if (msg.glyphCount !== receiving.glyphCount) {
                     this._failFullStateTransfer(
                         new Error(
@@ -3138,9 +2780,7 @@ export class WindowSync {
                 }
                 const { residency, seedDocuments, resolve, reject, timer } =
                     receiving;
-                if (timer !== null) {
-                    clearTimeout(timer);
-                }
+                if (timer !== null) clearTimeout(timer);
                 this._fullStateBootstrap = {
                     kind: 'seeding',
                     seedDocuments,
@@ -3156,9 +2796,7 @@ export class WindowSync {
                 this.drainDeltasHeldUntilLoaded();
                 try {
                     const fontData = this._bridge.materializeSnapshotFont?.();
-                    if (fontData) {
-                        this._residentSnapshotConsumer?.(fontData);
-                    }
+                    if (fontData) this._residentSnapshotConsumer?.(fontData);
                 } catch (error) {
                     this._failFullStateTransfer(toError(error));
                     return;
@@ -3166,30 +2804,21 @@ export class WindowSync {
                 this._seedLinkedWorker();
                 break;
             }
-
             case 'full-state-abort':
-                if (!this._getReceivingFullStateBootstrap(msg.transferId)) {
+                if (!this._getReceivingFullStateBootstrap(msg.transferId))
                     return;
-                }
                 this._failFullStateTransfer(new Error(msg.error));
                 break;
-
             case 'hydration-request':
                 this._peers.add(msg.windowId);
-                if (!window.windowRole?.isMainWindow()) {
-                    return;
-                }
+                if (!window.windowRole?.isMainWindow()) return;
                 this._serveHydrationRequest(msg);
                 break;
-
             case 'hydration-result':
                 this._settleHydrationRequest(msg);
                 break;
-
             case 'glyph-revisions':
-                if (window.windowRole?.isMainWindow()) {
-                    return;
-                }
+                if (window.windowRole?.isMainWindow()) return;
                 // Main held each commit's revisions until all had come; linked
                 // windows never run cloud catch-up fetches themselves.
                 this._bridge.applyGlyphRevisionFeed?.(
@@ -3197,7 +2826,6 @@ export class WindowSync {
                     { hold: false, trackAwaitingFetch: false }
                 );
                 break;
-
             case 'sparse-residency':
                 this._peers.add(msg.windowId);
                 if (
@@ -3209,23 +2837,18 @@ export class WindowSync {
                 }
                 this._applySparseResidency(msg.residency, { unload: true });
                 break;
-
             case 'window-closing':
                 this._peers.delete(msg.windowId);
                 this._livePreviewReceiver?.endFromWindow(msg.windowId);
                 break;
-
             case 'main-heartbeat':
                 if (window.windowRole?.isMainWindow()) return;
                 this._noteMainAlive();
                 break;
-
             case 'main-ping':
-                if (window.windowRole?.isMainWindow?.() === true) {
+                if (window.windowRole?.isMainWindow?.() === true)
                     this._sendMainHeartbeat();
-                }
                 break;
-
             case 'main-detached':
                 if (window.windowRole?.isLinkedWindow?.() !== true) return;
                 this._releaseMainLivenessTimersAndWatch();
@@ -3234,7 +2857,6 @@ export class WindowSync {
                 // Replaces a take-over offer if the freed lock came first.
                 this._showMainMissingOverlay();
                 break;
-
             case 'claim-main':
                 if (window.windowRole?.isMainWindow?.() === true) {
                     // Main is alive: the claimer's probe sees this and backs off.
@@ -3245,19 +2867,15 @@ export class WindowSync {
                 // window's document has no main any more, like main closing.
                 this._notifyMainWindowClosing();
                 break;
-
             case 'main-window-closing':
                 this._notifyMainWindowClosing();
                 break;
-
             case 'cloud-connection-status':
                 window.cloudPlugin?.applyRelayedConnectionState?.(msg.state);
                 break;
-
             case 'history-entry-taken-back':
                 this._receiveHistoryTakeBack(msg.takeBack);
                 break;
-
             case 'cloud-persist-failed':
                 if (window.windowRole?.isLinkedWindow?.() !== true) return;
                 window.dispatchEvent(
@@ -3268,7 +2886,6 @@ export class WindowSync {
                 break;
         }
     }
-
     private _applyInboundSnapshotBatch(documents: SnapshotDocument[]): boolean {
         this._rememberSnapshotDocuments(documents);
         try {
@@ -3279,11 +2896,9 @@ export class WindowSync {
             return false;
         }
     }
-
     private _mainLockName(): string {
         return mainWindowLockName(this._sessionId, this._channelName);
     }
-
     /**
      * Main liveness. Main holds a Web Lock for as long as it lives; a linked
      * window queues for the same lock and is granted it only once main is
@@ -3304,13 +2919,10 @@ export class WindowSync {
             lockWatch: existing?.lockWatch ?? null,
             pingTimer: existing?.pingTimer ?? null
         };
-        if (lockManager()) {
-            this._watchMainLock();
-        } else if (existing?.startPingsIfNoLocks !== false) {
+        if (lockManager()) this._watchMainLock();
+        else if (existing?.startPingsIfNoLocks !== false)
             this._startMainPings();
-        }
     }
-
     private _startMainLiveness(): void {
         if (window.windowRole?.isMainWindow?.() === true) {
             this._mainLiveness = { kind: 'main', lockRelease: null };
@@ -3323,7 +2935,6 @@ export class WindowSync {
         }
         this._enterLinkedAlive();
     }
-
     private _releaseMainLivenessTimersAndWatch(): void {
         const state = this._mainLiveness;
         if (state.kind === 'linked-alive' || state.kind === 'linked-missing') {
@@ -3343,20 +2954,17 @@ export class WindowSync {
             }
         }
     }
-
     private _holdMainLock(): void {
         const locks = lockManager();
         if (
             !locks ||
             this._mainLiveness.kind !== 'main' ||
             this._mainLiveness.lockRelease
-        ) {
+        )
             return;
-        }
         const held = new Promise<void>((resolve) => {
-            if (this._mainLiveness.kind === 'main') {
+            if (this._mainLiveness.kind === 'main')
                 this._mainLiveness.lockRelease = resolve;
-            }
         });
         void locks
             .request(this._mainLockName(), () => held)
@@ -3364,7 +2972,6 @@ export class WindowSync {
                 console.warn('WindowSync: main-window lock failed', error);
             });
     }
-
     private _watchMainLock(): void {
         const locks = lockManager();
         if (
@@ -3372,9 +2979,8 @@ export class WindowSync {
             this._destroyed ||
             this._mainLiveness.kind !== 'linked-alive' ||
             this._mainLiveness.lockWatch !== null
-        ) {
+        )
             return;
-        }
         const watch = new AbortController();
         this._mainLiveness.lockWatch = watch;
         void locks
@@ -3382,9 +2988,8 @@ export class WindowSync {
                 if (
                     this._mainLiveness.kind !== 'linked-alive' ||
                     this._mainLiveness.lockWatch !== watch
-                ) {
+                )
                     return;
-                }
                 this._mainLiveness.lockWatch = null;
                 this._latchMainMissing();
             })
@@ -3397,61 +3002,47 @@ export class WindowSync {
                 }
             });
     }
-
     private _startMainPings(): void {
         if (
             this._mainLiveness.kind !== 'linked-alive' ||
             this._mainLiveness.pingTimer !== null
-        ) {
+        )
             return;
-        }
         // Jest (and other fake-timer hosts) must not arm intervals from construct.
         if (
             typeof process !== 'undefined' &&
             process.env &&
             process.env.NODE_ENV === 'test'
-        ) {
+        )
             return;
-        }
         this._mainLiveness.pingTimer = setInterval(() => {
-            if (this._destroyed) {
-                return;
-            }
+            if (this._destroyed) return;
             const state = this._mainLiveness;
             if (state.kind === 'linked-alive') {
                 // A throttled tick here only stretches the interval: a miss
                 // counts only for a ping main did not answer.
                 if (state.awaitingReply) {
                     state.misses += 1;
-                    if (state.misses >= MAIN_PING_MISSES_BEFORE_LATCH) {
+                    if (state.misses >= MAIN_PING_MISSES_BEFORE_LATCH)
                         this._latchMainMissing();
-                    }
                 }
-                if (this._mainLiveness.kind === 'linked-alive') {
+                if (this._mainLiveness.kind === 'linked-alive')
                     this._mainLiveness.awaitingReply = true;
-                }
                 this._sendMainPing();
-            } else if (state.kind === 'linked-missing') {
-                this._sendMainPing();
-            }
+            } else if (state.kind === 'linked-missing') this._sendMainPing();
         }, MAIN_PING_INTERVAL_MS);
     }
-
     private _sendMainPing(): void {
         this._send({ type: 'main-ping' });
     }
-
     private _sendMainHeartbeat(): void {
         this._send({
             type: 'main-heartbeat',
             at: Date.now()
         });
     }
-
     private _noteMainAlive(): void {
-        if (this._destroyed) {
-            return;
-        }
+        if (this._destroyed) return;
         const prev = this._mainLiveness;
         if (prev.kind === 'main' || prev.kind === 'linked-detached') {
             // Once detached (main opened another font), a late heartbeat must
@@ -3476,32 +3067,27 @@ export class WindowSync {
             return;
         }
         // prev.kind === 'claiming-main'
-        if (prev.probeTimer !== null) {
-            clearTimeout(prev.probeTimer);
-        }
+        if (prev.probeTimer !== null) clearTimeout(prev.probeTimer);
         this._setLinkedReadOnly(false);
         this._enterLinkedAlive();
         this._wakeMissingGlyphHydrationRetry();
     }
-
     private _latchMainMissing(): void {
         if (
             this._destroyed ||
             window.windowRole?.isMainWindow?.() === true ||
             this._mainLiveness.kind === 'linked-missing' ||
             this._mainLiveness.kind === 'linked-detached'
-        ) {
+        )
             return;
-        }
         const prev = this._mainLiveness;
         let lockWatch: AbortController | null = null;
         let pingTimer: ReturnType<typeof setInterval> | null = null;
         if (prev.kind === 'linked-alive') {
             lockWatch = prev.lockWatch;
             pingTimer = prev.pingTimer;
-        } else if (prev.kind === 'claiming-main' && prev.probeTimer !== null) {
+        } else if (prev.kind === 'claiming-main' && prev.probeTimer !== null)
             clearTimeout(prev.probeTimer);
-        }
         this._mainLiveness = {
             kind: 'linked-missing',
             lockWatch,
@@ -3510,7 +3096,6 @@ export class WindowSync {
         this._setLinkedReadOnly(true);
         this._showMainMissingOverlay();
     }
-
     private _setLinkedReadOnly(readOnly: boolean): void {
         document.documentElement.classList.toggle(
             'linked-window-read-only',
@@ -3525,7 +3110,6 @@ export class WindowSync {
             document.getElementById('linked-make-main-banner')?.remove();
         }
     }
-
     /**
      * Block a linked window that has no main. The overlay is what keeps it
      * from editing a document nobody else receives. When main dropped the
@@ -3536,9 +3120,7 @@ export class WindowSync {
         const detached = this._mainLiveness.kind === 'linked-detached';
         const existing = document.getElementById('linked-make-main-banner');
         if (existing) {
-            if (existing.dataset.detached === String(detached)) {
-                return;
-            }
+            if (existing.dataset.detached === String(detached)) return;
             existing.remove();
         }
         const banner = document.createElement('div');
@@ -3556,11 +3138,7 @@ export class WindowSync {
 }
 
 function toUint8Array(payload: BinaryPayload): Uint8Array {
-    if (payload instanceof Uint8Array) {
-        return payload;
-    }
-    if (Array.isArray(payload)) {
-        return new Uint8Array(payload);
-    }
+    if (payload instanceof Uint8Array) return payload;
+    if (Array.isArray(payload)) return new Uint8Array(payload);
     return new Uint8Array(payload);
 }

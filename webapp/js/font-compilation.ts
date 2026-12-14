@@ -60,25 +60,16 @@ export function adoptTransferredUint8Array(bytes: Uint8Array): Uint8Array {
         bytes.buffer instanceof ArrayBuffer &&
         bytes.byteOffset === 0 &&
         bytes.byteLength === bytes.buffer.byteLength
-    ) {
+    )
         return bytes;
-    }
     return bytes.slice();
 }
 
 function normalizeCompiledResult(value: unknown): Uint8Array | undefined {
-    if (value === undefined || value === null) {
-        return undefined;
-    }
-    if (value instanceof Uint8Array) {
-        return adoptTransferredUint8Array(value);
-    }
-    if (value instanceof ArrayBuffer) {
-        return new Uint8Array(value);
-    }
-    if (Array.isArray(value)) {
-        return new Uint8Array(value);
-    }
+    if (value === undefined || value === null) return undefined;
+    if (value instanceof Uint8Array) return adoptTransferredUint8Array(value);
+    if (value instanceof ArrayBuffer) return new Uint8Array(value);
+    if (Array.isArray(value)) return new Uint8Array(value);
     return undefined;
 }
 
@@ -148,7 +139,6 @@ export async function awaitStableWorkerState(
     for (let attempt = 0; attempt < 8; attempt++) {
         const revisionBeforeSync = dependencies.getFontRevisionKey();
         await dependencies.awaitWorkerDocumentSync();
-
         const pendingCacheUpdate =
             dependencies.getWorkerCacheUpdatePromise() ?? null;
         if (
@@ -159,24 +149,18 @@ export async function awaitStableWorkerState(
             await pendingCacheUpdate;
             continue;
         }
-
         await dependencies.awaitWorkerDocumentSync();
         const cacheUpdateChanged =
             dependencies.getWorkerCacheUpdatePromise() !== pendingCacheUpdate;
         if (
             cacheUpdateChanged ||
             revisionBeforeSync !== dependencies.getFontRevisionKey()
-        ) {
+        )
             continue;
-        }
-
-        if (!dependencies.hasWorkerCacheDocument()) {
+        if (!dependencies.hasWorkerCacheDocument())
             throw new Error(messages.notReady);
-        }
-
         return;
     }
-
     throw new Error(messages.unstable);
 }
 
@@ -270,7 +254,6 @@ const COMPILATION_TARGETS: Record<string, CompilationOptions> = {
         skip_outlines: false,
         dont_use_production_names: false
     },
-
     // Subset font for canvas display with layout closure.
     // GSUB features included (via layout closure), GPOS retained for mark positioning.
     editing: { ...CANVAS_SUBSET_COMPILATION_OPTIONS },
@@ -302,41 +285,27 @@ function normalizeHarfBuzzFeatures(
         const trimmed = features.trim();
         return trimmed.length > 0 ? trimmed : undefined;
     }
-
     if (!Array.isArray(features)) {
-        if (!features || typeof features !== 'object') {
-            return undefined;
-        }
-
+        if (!features || typeof features !== 'object') return undefined;
         const normalized = Object.entries(features)
             .map(([tag, value]) => {
                 const normalizedTag = tag.trim();
-                if (!normalizedTag) {
-                    return '';
-                }
-
-                if (typeof value === 'boolean') {
+                if (!normalizedTag) return '';
+                if (typeof value === 'boolean')
                     return `${normalizedTag}=${value ? 1 : 0}`;
-                }
-
-                if (typeof value === 'number' && Number.isFinite(value)) {
+                if (typeof value === 'number' && Number.isFinite(value))
                     return `${normalizedTag}=${value}`;
-                }
-
                 if (typeof value === 'string') {
                     const trimmedValue = value.trim();
                     return trimmedValue
                         ? `${normalizedTag}=${trimmedValue}`
                         : '';
                 }
-
                 return '';
             })
             .filter((feature) => feature.length > 0);
-
         return normalized.length > 0 ? normalized.join(',') : undefined;
     }
-
     const normalized = Array.from(
         new Set(
             features
@@ -346,7 +315,6 @@ function normalizeHarfBuzzFeatures(
                 .filter((feature) => feature.length > 0)
         )
     );
-
     return normalized.length > 0
         ? normalized.map((feature) => `${feature}=1`).join(',')
         : undefined;
@@ -355,10 +323,7 @@ function normalizeHarfBuzzFeatures(
 function hasHarfBuzzShapingApi(
     candidate: unknown
 ): candidate is HarfBuzzShapingApi {
-    if (!candidate || typeof candidate !== 'object') {
-        return false;
-    }
-
+    if (!candidate || typeof candidate !== 'object') return false;
     const api = candidate as Partial<HarfBuzzShapingApi>;
     return (
         typeof api.createBlob === 'function' &&
@@ -411,19 +376,15 @@ async function createHarfBuzzShapingApi(): Promise<{
             kernel.createHarfrustHbCompat() as unknown as HarfBuzzShapingApi;
         return { api: compat, rawModule: kernel };
     }
-
     let rawModule: unknown;
-    if (typeof window.createHarfBuzz === 'function') {
+    if (typeof window.createHarfBuzz === 'function')
         rawModule = await window.createHarfBuzz();
-    } else if (typeof window.hbInit !== 'undefined') {
+    else if (typeof window.hbInit !== 'undefined') {
         rawModule =
             typeof window.hbInit === 'function'
                 ? await window.hbInit()
                 : await window.hbInit;
-    } else {
-        throw new Error('HarfRust/HarfBuzz shaping is unavailable.');
-    }
-
+    } else throw new Error('HarfRust/HarfBuzz shaping is unavailable.');
     let wrappedApi: unknown;
     if (typeof window.hbjs === 'function') {
         try {
@@ -435,15 +396,9 @@ async function createHarfBuzzShapingApi(): Promise<{
             );
         }
     }
-
-    if (hasHarfBuzzShapingApi(wrappedApi)) {
+    if (hasHarfBuzzShapingApi(wrappedApi))
         return { api: wrappedApi, rawModule };
-    }
-
-    if (hasHarfBuzzShapingApi(rawModule)) {
-        return { api: rawModule, rawModule };
-    }
-
+    if (hasHarfBuzzShapingApi(rawModule)) return { api: rawModule, rawModule };
     throw new Error(
         'HarfBuzz shaping API is unavailable (missing createBlob/createFace/createFont/createBuffer/shape).'
     );
@@ -459,15 +414,13 @@ async function getHarfBuzzShapingApi(): Promise<HarfBuzzShapingApi> {
     if (
         harfBuzzLoaderState.kind === 'ready' &&
         harfBuzzLoaderState.provider === provider
-    ) {
+    )
         return harfBuzzLoaderState.api;
-    }
     if (
         harfBuzzLoaderState.kind === 'loading' &&
         harfBuzzLoaderState.provider === provider
-    ) {
+    )
         return harfBuzzLoaderState.promise;
-    }
     let loadingState!: Extract<HarfBuzzLoaderState, { kind: 'loading' }>;
     const promise = createHarfBuzzShapingApi().then(
         ({ api, rawModule }) => {
@@ -482,9 +435,8 @@ async function getHarfBuzzShapingApi(): Promise<HarfBuzzShapingApi> {
             return api;
         },
         (error) => {
-            if (harfBuzzLoaderState === loadingState) {
+            if (harfBuzzLoaderState === loadingState)
                 harfBuzzLoaderState = { kind: 'idle' };
-            }
             throw error;
         }
     );
@@ -499,7 +451,6 @@ function getDebugFontCacheBudgetBytes(): number {
             jsHeapSizeLimit?: number;
         };
     };
-
     const heapLimit = perfWithMemory.memory?.jsHeapSizeLimit;
     if (typeof heapLimit === 'number' && Number.isFinite(heapLimit)) {
         return Math.min(
@@ -507,7 +458,6 @@ function getDebugFontCacheBudgetBytes(): number {
             Math.max(1, Math.floor(heapLimit / 8))
         );
     }
-
     const navWithMemory = navigator as Navigator & {
         deviceMemory?: number;
     };
@@ -526,7 +476,6 @@ function getDebugFontCacheBudgetBytes(): number {
             )
         );
     }
-
     return DEFAULT_DEBUG_FONT_CACHE_BYTES;
 }
 
@@ -538,7 +487,6 @@ async function shapeTextWithFontDetailed(
     options: ShapeTextWithFontOptions = {}
 ): Promise<DetailedShapingResult> {
     const hb = await getHarfBuzzShapingApi();
-
     const blob = hb.createBlob(fontBytes);
     let face: DestroyableHarfBuzzObject | null = null;
     let hbFont: HarfBuzzFont | null = null;
@@ -550,21 +498,14 @@ async function shapeTextWithFontDetailed(
             options.variationLocation &&
             Object.keys(options.variationLocation).length > 0 &&
             typeof hbFont.setVariations === 'function'
-        ) {
+        )
             hbFont.setVariations(options.variationLocation);
-        }
-
         buffer = hb.createBuffer();
         buffer.addText(inputString);
         buffer.guessSegmentProperties();
-
         const features = normalizeHarfBuzzFeatures(options.features);
-        if (features) {
-            hb.shape(hbFont, buffer, features);
-        } else {
-            hb.shape(hbFont, buffer);
-        }
-
+        if (features) hb.shape(hbFont, buffer, features);
+        else hb.shape(hbFont, buffer);
         const shapedGlyphs = buffer.json();
         const glyphs: string[] = [];
         const gids: number[] = [];
@@ -573,14 +514,12 @@ async function shapeTextWithFontDetailed(
         const offsetsX: number[] = [];
         const offsetsY: number[] = [];
         const clusters: number[] = [];
-
         let glyphOrder: string[] | null = null;
         try {
             glyphOrder = get_glyph_order(fontBytes);
         } catch {
             glyphOrder = null;
         }
-
         for (const shapedGlyph of shapedGlyphs) {
             const glyphId = Number(shapedGlyph.g || 0);
             let glyphName = '.notdef';
@@ -589,9 +528,9 @@ async function shapeTextWithFontDetailed(
                 glyphId >= 0 &&
                 glyphId < glyphOrder.length &&
                 glyphOrder[glyphId]
-            ) {
+            )
                 glyphName = glyphOrder[glyphId];
-            } else {
+            else {
                 try {
                     glyphName = get_glyph_name(fontBytes, glyphId) || '.notdef';
                 } catch (error) {
@@ -602,7 +541,6 @@ async function shapeTextWithFontDetailed(
                     );
                 }
             }
-
             glyphs.push(glyphName);
             gids.push(glyphId);
             advances.push(Number(shapedGlyph.ax || 0));
@@ -611,7 +549,6 @@ async function shapeTextWithFontDetailed(
             offsetsY.push(Number(shapedGlyph.dy || 0));
             clusters.push(Number(shapedGlyph.cl || 0));
         }
-
         return {
             glyphs,
             gids,
@@ -694,11 +631,8 @@ async function shapeTextWithFont(
     const shaped = await shapeTextWithFontDetailed(fontBytes, inputString);
     const glyphNames: Set<string> = new Set();
     for (const glyphName of shaped.glyphs) {
-        if (glyphName && glyphName !== '.notdef') {
-            glyphNames.add(glyphName);
-        }
+        if (glyphName && glyphName !== '.notdef') glyphNames.add(glyphName);
     }
-
     return Array.from(glyphNames);
 }
 
@@ -798,7 +732,6 @@ export class FontCompilation {
         promise: Promise<unknown>;
     } | null;
     compileFeatureOverlay: string;
-
     constructor(options?: {
         connectInterpolation?: boolean;
         ownsLocalSparseFontCache?: boolean;
@@ -825,7 +758,6 @@ export class FontCompilation {
         this._replaceFlush = null;
         this.compileFeatureOverlay = '';
     }
-
     /** Enqueue or overwrite a pending shard replace with an optional live reader. */
     enqueueWorkerDocumentReplace(
         documentId: string,
@@ -837,37 +769,30 @@ export class FontCompilation {
             reader ? { bytes, reader } : { bytes }
         );
     }
-
     /** Merge a live Yjs delta into any queued shard replace for `documentId`. */
     private mergeUpdateIntoQueuedReplace(
         documentId: string,
         update: Uint8Array
     ): void {
         const queued = this._queuedWorkerDocumentReplaces.get(documentId);
-        if (!queued) {
-            return;
-        }
+        if (!queued) return;
         this._queuedWorkerDocumentReplaces.set(documentId, {
             ...queued,
             bytes: mergeYjsUpdates([queued.bytes, update])
         });
     }
-
     /** Drop a single queued shard replace entry. */
     dropQueuedWorkerDocumentReplace(documentId: string): void {
         this._queuedWorkerDocumentReplaces.delete(documentId);
     }
-
     /** Clear all queued shard replaces and readers atomically. */
     clearQueuedWorkerDocumentReplaces(): void {
         this._queuedWorkerDocumentReplaces.clear();
     }
-
     /** Whether a shard replace is currently queued for `documentId`. */
     hasQueuedWorkerDocumentReplace(documentId: string): boolean {
         return this._queuedWorkerDocumentReplaces.has(documentId);
     }
-
     /** Take and clear the current queued shard replace batch atomically. */
     private takeQueuedWorkerDocumentReplaceBatch(): Array<{
         documentId: string;
@@ -884,60 +809,49 @@ export class FontCompilation {
         this._queuedWorkerDocumentReplaces.clear();
         return batch;
     }
-
     /** Current explicit state of the worker runtime lifecycle. */
     get workerRuntimeState(): WorkerRuntimeState {
         return this._workerRuntimeState;
     }
-
     /** Whether a queued shard-replace flush is currently in flight. */
     get isReplaceFlushing(): boolean {
         return this._replaceFlush !== null;
     }
-
     /** Thin projection of the active Web Worker instance. */
     get worker(): Worker | null {
         const state = this._workerRuntimeState;
-        if (state.kind === 'ready' || state.kind === 'initializing') {
+        if (state.kind === 'ready' || state.kind === 'initializing')
             return state.worker;
-        }
-        if (state.kind === 'uninitialized') {
-            return state.worker ?? null;
-        }
+        if (state.kind === 'uninitialized') return state.worker ?? null;
         return null;
     }
-
     set worker(nextWorker: Worker | null) {
         const state = this._workerRuntimeState;
         if (nextWorker === null) {
-            if (state.kind === 'initializing') {
+            if (state.kind === 'initializing')
                 this._workerRuntimeState = { ...state, worker: null };
-            } else {
-                this._workerRuntimeState = { kind: 'uninitialized' };
-            }
+            else this._workerRuntimeState = { kind: 'uninitialized' };
             return;
         }
-        if (state.kind === 'ready') {
+        if (state.kind === 'ready')
             this._workerRuntimeState = { kind: 'ready', worker: nextWorker };
-        } else if (state.kind === 'initializing') {
+        else if (state.kind === 'initializing')
             this._workerRuntimeState = { ...state, worker: nextWorker };
-        } else {
+        else {
             this._workerRuntimeState = {
                 kind: 'uninitialized',
                 worker: nextWorker
             };
         }
     }
-
     /** Thin projection for whether the worker is initialized and ready. */
     get isInitialized(): boolean {
         return this._workerRuntimeState.kind === 'ready';
     }
-
     set isInitialized(ready: boolean) {
-        if (ready) {
+        if (ready)
             this._workerRuntimeState = { kind: 'ready', worker: this.worker };
-        } else if (this._workerRuntimeState.kind === 'ready') {
+        else if (this._workerRuntimeState.kind === 'ready') {
             this._workerRuntimeState = this._workerRuntimeState.worker
                 ? {
                       kind: 'uninitialized',
@@ -946,12 +860,10 @@ export class FontCompilation {
                 : { kind: 'uninitialized' };
         }
     }
-
     /** Current explicit state of the worker document cache and sync gate. */
     get workerDocCacheState(): WorkerDocCacheState {
         return this._workerDocCacheState;
     }
-
     private getInFlightMutationCount(): number {
         const state = this._workerDocCacheState;
         return state.kind === 'seeding' ||
@@ -960,7 +872,6 @@ export class FontCompilation {
             ? state.inFlight
             : 0;
     }
-
     private poisonWorkerDocCache(
         reason?: unknown,
         inFlight = this.getInFlightMutationCount()
@@ -974,22 +885,16 @@ export class FontCompilation {
             reason
         };
     }
-
     private terminateWorker(worker: Worker | null): void {
-        if (!worker) {
-            return;
-        }
+        if (!worker) return;
         try {
             worker.onmessage = null;
             worker.onerror = null;
-            if (typeof worker.terminate === 'function') {
-                worker.terminate();
-            }
+            if (typeof worker.terminate === 'function') worker.terminate();
         } catch {
             // Best-effort worker cleanup
         }
     }
-
     private incrementQueuedMirrorCount(): void {
         const state = this._workerDocCacheState;
         if (state.kind === 'ready') {
@@ -1011,7 +916,6 @@ export class FontCompilation {
             };
         }
     }
-
     private isWorkerDocCacheEpochCurrent(
         epoch: number,
         replaceEpoch: number
@@ -1021,15 +925,13 @@ export class FontCompilation {
             this._workerDocCacheState.replaceEpoch === replaceEpoch
         );
     }
-
     private decrementQueuedMirrorCount(
         startEpoch: number,
         startReplaceEpoch: number
     ): void {
         const state = this._workerDocCacheState;
-        if (!this.isWorkerDocCacheEpochCurrent(startEpoch, startReplaceEpoch)) {
+        if (!this.isWorkerDocCacheEpochCurrent(startEpoch, startReplaceEpoch))
             return;
-        }
         if (state.kind === 'seeding') {
             this._workerDocCacheState = {
                 ...state,
@@ -1055,18 +957,15 @@ export class FontCompilation {
             }
         }
     }
-
     private deleteWorkerLoadedDocumentId(documentId: string): void {
         const state = this._workerDocCacheState;
         if (
             state.kind === 'seeding' ||
             state.kind === 'ready' ||
             state.kind === 'mutating'
-        ) {
+        )
             state.loadedIds.delete(documentId);
-        }
     }
-
     private beginWorkerDocumentMutation(
         messageType: WorkerDocumentMutationType
     ): void {
@@ -1108,7 +1007,6 @@ export class FontCompilation {
             inFlight: state.inFlight + 1
         };
     }
-
     private completeWorkerDocumentMutation(
         messageType: WorkerDocumentMutationType,
         epoch: number,
@@ -1117,28 +1015,20 @@ export class FontCompilation {
         value: Record<string, unknown> | undefined
     ): void {
         const state = this._workerDocCacheState;
-        if (!this.isWorkerDocCacheEpochCurrent(epoch, replaceEpoch)) {
-            return;
-        }
-
+        if (!this.isWorkerDocCacheEpochCurrent(epoch, replaceEpoch)) return;
         const nextInFlight = Math.max(0, this.getInFlightMutationCount() - 1);
-
         if (messageType === 'applyYjsUpdate') {
             if (value?.skipped === 'ydoc_not_initialized') {
                 this.poisonWorkerDocCache('ydoc_not_initialized', nextInFlight);
                 return;
             }
-            if (!value?.skipped) {
-                this.clearLastStoredFontJsonFingerprint();
-            }
+            if (!value?.skipped) this.clearLastStoredFontJsonFingerprint();
         } else if (
             messageType === 'seedYdoc' ||
             messageType === 'syncSharedFont' ||
             messageType === 'replaceYdocDocuments'
-        ) {
+        )
             this.clearLastStoredFontJsonFingerprint();
-        }
-
         if (state.kind === 'poisoned') {
             this._workerDocCacheState = {
                 ...state,
@@ -1146,7 +1036,6 @@ export class FontCompilation {
             };
             return;
         }
-
         if (state.kind === 'seeding' || state.kind === 'mutating') {
             const updatesLoadedIds =
                 messageType === 'replaceYdocDocuments' ||
@@ -1186,30 +1075,24 @@ export class FontCompilation {
             }
         }
     }
-
     private failWorkerDocumentMutation(
         epoch: number,
         replaceEpoch: number,
         reason: unknown
     ): void {
-        if (!this.isWorkerDocCacheEpochCurrent(epoch, replaceEpoch)) {
-            return;
-        }
+        if (!this.isWorkerDocCacheEpochCurrent(epoch, replaceEpoch)) return;
         const nextInFlight = Math.max(0, this.getInFlightMutationCount() - 1);
         this.poisonWorkerDocCache(reason, nextInFlight);
     }
-
     /** Whether a `storeFontJson` request is currently in flight. */
     get isStoreFontJsonInFlight(): boolean {
         return this._storeFontJsonInFlight !== null;
     }
-
     /** Explicitly reset `storeFontJson` dedup and in-flight state. */
     resetStoreFontJsonState(): void {
         this._lastStoredFontFingerprint = null;
         this._storeFontJsonInFlight = null;
     }
-
     /** Whether the tracked worker-document sync chain is latched in failure. */
     hasFailedWorkerDocumentSync(): boolean {
         return (
@@ -1218,11 +1101,9 @@ export class FontCompilation {
             this._docSyncFailedReason !== undefined
         );
     }
-
     private clearLastStoredFontJsonFingerprint(): void {
         this._lastStoredFontFingerprint = null;
     }
-
     /** Mark whether editing compiles may rely on the worker's current document cache. */
     setWorkerCacheDocumentReady(isReady: boolean): void {
         const state = this._workerDocCacheState;
@@ -1247,7 +1128,6 @@ export class FontCompilation {
             this.poisonWorkerDocCache();
         }
     }
-
     /** Whether the bridge's Yjs updates may be applied on this worker's documents. */
     hasSeededWorkerDocuments(): boolean {
         const state = this._workerDocCacheState;
@@ -1257,7 +1137,6 @@ export class FontCompilation {
                 state.seeded)
         );
     }
-
     /**
      * Run a worker-document mutation strictly after any prior tracked document
      * syncs, with shared epoch fencing, `queuedMirrors` accounting, one-shot
@@ -1286,18 +1165,16 @@ export class FontCompilation {
                 if (
                     !this.isWorkerDocCacheEpochCurrent(epoch, rep) ||
                     !this.hasSeededWorkerDocuments()
-                ) {
+                )
                     return;
-                }
                 await run({
                     startEpoch: epoch,
                     startReplaceEpoch: rep,
                     releaseQueuedMirror
                 });
             } catch (error) {
-                if (this.isWorkerDocCacheEpochCurrent(epoch, rep)) {
+                if (this.isWorkerDocCacheEpochCurrent(epoch, rep))
                     this.poisonWorkerDocCache(error);
-                }
                 throw error;
             } finally {
                 releaseQueuedMirror();
@@ -1306,7 +1183,6 @@ export class FontCompilation {
         this.trackWorkerDocumentSync(work);
         return work;
     }
-
     /**
      * Apply an update the bridge sent, in order behind any seed or sync in
      * flight. Nothing is sent while this worker holds no bridge documents:
@@ -1315,9 +1191,7 @@ export class FontCompilation {
      * without its insert leaves records with fields missing.
      */
     mirrorYjsUpdate(message: Record<string, unknown>): Promise<void> {
-        if (!this.hasSeededWorkerDocuments()) {
-            return Promise.resolve();
-        }
+        if (!this.hasSeededWorkerDocuments()) return Promise.resolve();
         const documentId =
             typeof message.documentId === 'string'
                 ? message.documentId
@@ -1388,9 +1262,8 @@ export class FontCompilation {
                 if (
                     !this.isWorkerDocCacheEpochCurrent(epoch, rep) ||
                     !this.hasSeededWorkerDocuments()
-                ) {
+                )
                     return;
-                }
                 let result;
                 try {
                     const sendPromise = this.sendMessage(
@@ -1405,9 +1278,7 @@ export class FontCompilation {
                     releaseQueuedMirror();
                     result = await sendPromise;
                 } catch (error) {
-                    if (!this.isWorkerDocCacheEpochCurrent(epoch, rep)) {
-                        return;
-                    }
+                    if (!this.isWorkerDocCacheEpochCurrent(epoch, rep)) return;
                     if (isTerminalWorkerDocumentError(error)) {
                         throw markTerminalWorkerDocumentError(
                             error,
@@ -1416,9 +1287,7 @@ export class FontCompilation {
                     }
                     throw error;
                 }
-                if (!this.isWorkerDocCacheEpochCurrent(epoch, rep)) {
-                    return;
-                }
+                if (!this.isWorkerDocCacheEpochCurrent(epoch, rep)) return;
                 if (result?.skipped === 'ydoc_not_initialized') {
                     this.setWorkerCacheDocumentReady(false);
                     throw new Error(
@@ -1428,7 +1297,6 @@ export class FontCompilation {
             }
         );
     }
-
     /** Whether the worker holds `documentId` whole (seeded or replaced). */
     workerHoldsDocument(documentId: string): boolean {
         const state = this._workerDocCacheState;
@@ -1439,7 +1307,6 @@ export class FontCompilation {
             state.loadedIds.has(documentId)
         );
     }
-
     /**
      * Flush a single queued catch-up replace for `documentId` ahead of an
      * imminent `applyYjsUpdate`, so deltas whose clocks depend on the catch-up
@@ -1453,9 +1320,7 @@ export class FontCompilation {
         }
     ): Promise<boolean> {
         const queued = this._queuedWorkerDocumentReplaces.get(documentId);
-        if (!queued) {
-            return false;
-        }
+        if (!queued) return false;
         this._queuedWorkerDocumentReplaces.delete(documentId);
         const current = queued.reader?.();
         const replaceBytes = current?.length
@@ -1469,7 +1334,6 @@ export class FontCompilation {
         );
         return true;
     }
-
     /**
      * Send a glyph document's whole state before the first Yjs update for
      * it. The worker refuses an update for a glyph document it does not
@@ -1499,9 +1363,8 @@ export class FontCompilation {
             !documentId ||
             !documentId.startsWith('glyph:') ||
             this.workerHoldsDocument(documentId)
-        ) {
+        )
             return;
-        }
         const bytes = readWholeState(documentId);
         if (!bytes?.length) {
             throw new Error(
@@ -1510,7 +1373,6 @@ export class FontCompilation {
         }
         await this.replaceWorkerDocuments([{ documentId, bytes }], options);
     }
-
     /** Return whether the worker already holds a document suitable for editing compiles. */
     hasWorkerCacheDocument(): boolean {
         return (
@@ -1518,16 +1380,13 @@ export class FontCompilation {
             this._queuedWorkerDocumentReplaces.size === 0
         );
     }
-
     /** Return whether a live Web Worker is attached for fused preview+compile RPCs. */
     supportsFusedPreviewCompile(): boolean {
         return !!this.worker;
     }
-
     hasPendingWorkerDocumentSync(): boolean {
         return this._docSyncPendingCount > 0;
     }
-
     trackWorkerDocumentSync(syncPromise: Promise<unknown>): Promise<unknown> {
         const { epoch, replaceEpoch: rep } = this._workerDocCacheState;
         const sameEpoch = this._docSyncEpoch === epoch;
@@ -1536,36 +1395,27 @@ export class FontCompilation {
                 ? this._docSyncTail.catch(() => undefined)
                 : Promise.resolve();
         const nextCount = sameEpoch ? this._docSyncPendingCount + 1 : 1;
-
         let failureReason: unknown;
         const settledNext = Promise.resolve(syncPromise)
             .then(() => undefined)
             .catch((error) => {
                 failureReason = error;
-                if (this.isWorkerDocCacheEpochCurrent(epoch, rep)) {
+                if (this.isWorkerDocCacheEpochCurrent(epoch, rep))
                     this.poisonWorkerDocCache(error);
-                }
                 throw error;
             });
-
         const nextTail = sameEpochPrev.then(() => settledNext);
         // Callers that await the sync still see a failure; the stored chain
         // itself must not surface as an unhandled rejection while nobody
         // waits on it (the failed sender recovers by reseeding).
         nextTail.catch(() => undefined);
-
         this._docSyncEpoch = epoch;
         this._docSyncPendingCount = nextCount;
         this._docSyncTail = nextTail;
         this._docSyncFailedReason = undefined;
-
         const finishSync = (failed: boolean) => {
-            if (
-                this._docSyncEpoch !== epoch ||
-                this._docSyncPendingCount === 0
-            ) {
+            if (this._docSyncEpoch !== epoch || this._docSyncPendingCount === 0)
                 return;
-            }
             this._docSyncPendingCount = Math.max(
                 0,
                 this._docSyncPendingCount - 1
@@ -1588,20 +1438,16 @@ export class FontCompilation {
             () => finishSync(false),
             () => finishSync(true)
         );
-
         return syncPromise;
     }
-
     async awaitWorkerDocumentSync(): Promise<void> {
         while (this._docSyncTail !== null) {
             const tail = this._docSyncTail;
             await tail;
-            if (this._docSyncTail === null || this._docSyncTail === tail) {
+            if (this._docSyncTail === null || this._docSyncTail === tail)
                 return;
-            }
         }
     }
-
     /**
      * Wait until queued catch-up replaces have landed in the worker.
      * `scheduleReplaceWorkerDocument` only posts after a microtask, so a
@@ -1614,12 +1460,10 @@ export class FontCompilation {
         if (
             !flush ||
             !this.isWorkerDocCacheEpochCurrent(flush.epoch, flush.replaceEpoch)
-        ) {
+        )
             return null;
-        }
         return flush.promise;
     }
-
     async awaitWorkerDocumentReadyForCompile(): Promise<void> {
         while (true) {
             await this.awaitWorkerDocumentSync();
@@ -1634,13 +1478,10 @@ export class FontCompilation {
                 await Promise.resolve();
                 continue;
             }
-            if (this._docSyncPendingCount > 0) {
-                continue;
-            }
+            if (this._docSyncPendingCount > 0) continue;
             return;
         }
     }
-
     async requireWorkerDocumentReadyForCompile(
         errorMessage: string
     ): Promise<void> {
@@ -1649,26 +1490,18 @@ export class FontCompilation {
             this._docSyncPendingCount > 0 ||
             this._queuedWorkerDocumentReplaces.size > 0 ||
             this.getCurrentEpochReplaceFlush() !== null
-        ) {
+        )
             await this.awaitWorkerDocumentReadyForCompile();
-        }
-        if (this._workerDocCacheState.kind !== 'ready') {
+        if (this._workerDocCacheState.kind !== 'ready')
             throw new Error(errorMessage);
-        }
     }
-
     private async ensureInitialized(
         errorMessage = 'babelfont-fontc WASM not available. Run ./build-fontc-wasm.sh and serve with CORS headers.'
     ): Promise<void> {
-        if (this.isInitialized) {
-            return;
-        }
+        if (this.isInitialized) return;
         const initialized = await this.initialize();
-        if (!initialized) {
-            throw new Error(errorMessage);
-        }
+        if (!initialized) throw new Error(errorMessage);
     }
-
     private async runSeedWorkerMutation(
         buildPayload: () => Record<string, unknown>
     ): Promise<void> {
@@ -1683,15 +1516,9 @@ export class FontCompilation {
         const seedWork = (async () => {
             let sendStarted = false;
             try {
-                if (!this.isInitialized) {
-                    await this.ensureInitialized();
-                }
-                if (!this.isWorkerDocCacheEpochCurrent(epoch, rep)) {
-                    return;
-                }
-                if (!this.worker) {
-                    throw new Error('Worker not initialized');
-                }
+                if (!this.isInitialized) await this.ensureInitialized();
+                if (!this.isWorkerDocCacheEpochCurrent(epoch, rep)) return;
+                if (!this.worker) throw new Error('Worker not initialized');
                 sendStarted = true;
                 const seedResult = await this.sendMessage(
                     buildPayload(),
@@ -1699,29 +1526,25 @@ export class FontCompilation {
                     { skipSyncTracking: true, mutationStarted: true }
                 );
                 if (seedResult?.error) {
-                    if (this.isWorkerDocCacheEpochCurrent(epoch, rep)) {
+                    if (this.isWorkerDocCacheEpochCurrent(epoch, rep))
                         this.setWorkerCacheDocumentReady(false);
-                    }
                     throw new Error(
                         `Failed to seed worker Yjs document: ${seedResult.error}`
                     );
                 }
             } catch (error) {
-                if (!sendStarted) {
+                if (!sendStarted)
                     this.failWorkerDocumentMutation(epoch, rep, error);
-                }
                 throw error;
             }
         })();
         this.trackWorkerDocumentSync(seedWork);
         await seedWork;
     }
-
     /** Return whether main thread and compile worker share 1 unified Rust font in SharedArrayBuffer memory. */
     isSharedMemoryUnifiedMode(): boolean {
         return Boolean(this.worker) && isWasmSharedMemoryUnifiedMode();
     }
-
     private getActiveRustDocHandle(): number | null {
         if (typeof window === 'undefined') return null;
         const snapshot =
@@ -1730,7 +1553,6 @@ export class FontCompilation {
             window.fontManager?.currentFont?.fontModel?.getRustDocView?.();
         return getRustDocHandle(snapshot);
     }
-
     /**
      * Publish the main thread's `DOC_STORE` `Arc<babelfont::Glyph>` pointers into
      * `SHARED_ACTIVE_FONT` (~2 µs for glyph edits) and notify `fontc-worker` to
@@ -1745,9 +1567,7 @@ export class FontCompilation {
         skipPublish?: boolean;
     }): Promise<boolean> {
         const handle = this.getActiveRustDocHandle();
-        if (handle === null || !this.isSharedMemoryUnifiedMode()) {
-            return false;
-        }
+        if (handle === null || !this.isSharedMemoryUnifiedMode()) return false;
         if (!options?.skipPublish) {
             const mergeIntoExisting =
                 options?.mergeIntoExisting ??
@@ -1762,9 +1582,7 @@ export class FontCompilation {
         const { epoch, replaceEpoch: rep } = this._workerDocCacheState;
         const syncWork = (async () => {
             await this.ensureInitialized();
-            if (!this.isWorkerDocCacheEpochCurrent(epoch, rep)) {
-                return;
-            }
+            if (!this.isWorkerDocCacheEpochCurrent(epoch, rep)) return;
             const result = await this.sendMessage(
                 {
                     type: 'syncSharedFont',
@@ -1780,13 +1598,10 @@ export class FontCompilation {
                 );
             }
         })();
-        if (!options?.skipSyncTracking) {
-            this.trackWorkerDocumentSync(syncWork);
-        }
+        if (!options?.skipSyncTracking) this.trackWorkerDocumentSync(syncWork);
         await syncWork;
         return true;
     }
-
     async seedWorkerYDocFromState(
         state: Uint8Array | ArrayBufferLike | null | undefined,
         _options?: { skipInitAwait?: boolean }
@@ -1797,7 +1612,6 @@ export class FontCompilation {
             );
             throw new Error('Cannot seed worker Yjs document without state');
         }
-
         await this.runSeedWorkerMutation(() => {
             const handle = this.getActiveRustDocHandle();
             if (handle !== null && this.isSharedMemoryUnifiedMode()) {
@@ -1815,7 +1629,6 @@ export class FontCompilation {
             };
         });
     }
-
     private shouldPreserveLocalFont(options?: {
         preserveLocalFont?: boolean;
     }): boolean {
@@ -1825,7 +1638,6 @@ export class FontCompilation {
                 window.fontManager?.isLocalSparseFont?.() === true)
         );
     }
-
     private publishSharedFontForSeed(
         handle: number,
         options?: { preserveLocalFont?: boolean }
@@ -1840,7 +1652,6 @@ export class FontCompilation {
             metaChanged: true
         };
     }
-
     private buildWorkerDocumentPayload(
         type: 'seedYdoc' | 'replaceYdocDocuments',
         documents: Array<{ documentId: string; bytes: Uint8Array }>,
@@ -1856,7 +1667,6 @@ export class FontCompilation {
             }))
         };
     }
-
     async seedWorkerFromSharedMemory(options?: {
         preserveLocalFont?: boolean;
     }): Promise<void> {
@@ -1870,7 +1680,6 @@ export class FontCompilation {
             return this.publishSharedFontForSeed(handle, options);
         });
     }
-
     async seedWorkerDocumentSet(
         documents: Array<{ documentId: string; bytes: Uint8Array }>,
         options?: { preserveLocalFont?: boolean; skipInitAwait?: boolean }
@@ -1881,12 +1690,10 @@ export class FontCompilation {
             );
             throw new Error('Cannot seed worker document set without shards');
         }
-
         await this.runSeedWorkerMutation(() => {
             const handle = this.getActiveRustDocHandle();
-            if (handle !== null && this.isSharedMemoryUnifiedMode()) {
+            if (handle !== null && this.isSharedMemoryUnifiedMode())
                 return this.publishSharedFontForSeed(handle, options);
-            }
             return this.buildWorkerDocumentPayload(
                 'seedYdoc',
                 documents,
@@ -1894,7 +1701,6 @@ export class FontCompilation {
             );
         });
     }
-
     /**
      * Replace one or more worker shards from encoded Yjs snapshots.
      * Used for cloud catch-up and on-demand local sparse glyph hydration.
@@ -1903,9 +1709,7 @@ export class FontCompilation {
         documents: Array<{ documentId: string; bytes: Uint8Array }>,
         options?: { preserveLocalFont?: boolean; skipSyncTracking?: boolean }
     ): Promise<void> {
-        if (!documents.length) {
-            return;
-        }
+        if (!documents.length) return;
         const handle = this.getActiveRustDocHandle();
         if (handle !== null && this.isSharedMemoryUnifiedMode()) {
             const preserveLocalFont = this.shouldPreserveLocalFont(options);
@@ -1927,10 +1731,7 @@ export class FontCompilation {
         const { epoch, replaceEpoch: rep } = this._workerDocCacheState;
         const replaceWork = (async () => {
             await this.ensureInitialized();
-            if (!this.isWorkerDocCacheEpochCurrent(epoch, rep)) {
-                return;
-            }
-
+            if (!this.isWorkerDocCacheEpochCurrent(epoch, rep)) return;
             const result = await this.sendMessage(
                 this.buildWorkerDocumentPayload(
                     'replaceYdocDocuments',
@@ -1941,20 +1742,17 @@ export class FontCompilation {
                 { skipSyncTracking: true }
             );
             if (result?.error) {
-                if (this.isWorkerDocCacheEpochCurrent(epoch, rep)) {
+                if (this.isWorkerDocCacheEpochCurrent(epoch, rep))
                     this.poisonWorkerDocCache(result.error);
-                }
                 throw new Error(
                     `Failed to replace worker Yjs documents: ${result.error}`
                 );
             }
         })();
-        if (!options?.skipSyncTracking) {
+        if (!options?.skipSyncTracking)
             this.trackWorkerDocumentSync(replaceWork);
-        }
         await replaceWork;
     }
-
     /**
      * Drop unloaded `glyph:<id>` shards from the worker so sparse residency
      * unloads and deleted glyphs cannot be resurrected during compilation.
@@ -1968,9 +1766,7 @@ export class FontCompilation {
                 )
             )
         );
-        if (!ids.length) {
-            return;
-        }
+        if (!ids.length) return;
         if (this.isSharedMemoryUnifiedMode()) {
             for (const id of ids) {
                 this.deleteWorkerLoadedDocumentId(id);
@@ -1985,24 +1781,17 @@ export class FontCompilation {
             }
             return;
         }
-        for (const id of ids) {
-            this.dropQueuedWorkerDocumentReplace(id);
-        }
+        for (const id of ids) this.dropQueuedWorkerDocumentReplace(id);
         await this.enqueueSerializedWorkerDocumentMutation(
             async ({ releaseQueuedMirror }) => {
-                if (!this.worker) {
-                    return;
-                }
+                if (!this.worker) return;
                 // Skip any document re-scheduled for replace while waiting on `previous`.
                 const idsToUnload = ids.filter(
                     (id) => !this.hasQueuedWorkerDocumentReplace(id)
                 );
-                if (!idsToUnload.length) {
-                    return;
-                }
-                for (const id of idsToUnload) {
+                if (!idsToUnload.length) return;
+                for (const id of idsToUnload)
                     this.deleteWorkerLoadedDocumentId(id);
-                }
                 const sendPromise = this.sendMessage(
                     {
                         type: 'unloadYdocDocuments',
@@ -2017,7 +1806,6 @@ export class FontCompilation {
             }
         );
     }
-
     /**
      * Fetch serialized Babelfont glyph JSON objects directly from the worker's
      * complete resident `FONT_CACHE` for on-demand local sparse hydration.
@@ -2025,9 +1813,7 @@ export class FontCompilation {
     async requestGlyphsJsonBatch(
         glyphNames: string[]
     ): Promise<Array<Record<string, unknown>>> {
-        if (!glyphNames.length) {
-            return [];
-        }
+        if (!glyphNames.length) return [];
         await this.ensureInitialized(
             'Font compilation worker is not initialized'
         );
@@ -2035,18 +1821,13 @@ export class FontCompilation {
             type: 'getGlyphsJsonBatch',
             glyphNames
         });
-        if (result?.error) {
-            throw new Error(String(result.error));
-        }
-        if (typeof result?.glyphsJson !== 'string') {
-            return [];
-        }
+        if (result?.error) throw new Error(String(result.error));
+        if (typeof result?.glyphsJson !== 'string') return [];
         const parsed = JSON.parse(result.glyphsJson) as unknown;
         return Array.isArray(parsed)
             ? (parsed as Array<Record<string, unknown>>)
             : [];
     }
-
     /** Compute the worker's loaded document id set after a seed or replace. */
     private computeLoadedDocumentIds(
         messageType: 'seedYdoc' | 'replaceYdocDocuments',
@@ -2067,12 +1848,9 @@ export class FontCompilation {
             return new Set(documents ? ids : ['font-core']);
         }
         const nextIds = new Set(currentIds);
-        for (const id of ids) {
-            nextIds.add(id);
-        }
+        for (const id of ids) nextIds.add(id);
         return nextIds;
     }
-
     /**
      * Replace one worker document after the syncs already queued. Pass
      * `readCurrent` to read the document when the replace runs: updates
@@ -2085,9 +1863,8 @@ export class FontCompilation {
         state: Uint8Array | ArrayBufferLike | null | undefined,
         readCurrent?: () => Uint8Array | null | undefined
     ): void {
-        if (!documentId) {
+        if (!documentId)
             throw new Error('Cannot replace a worker document without its id.');
-        }
         const bytes =
             state instanceof Uint8Array
                 ? state
@@ -2102,11 +1879,8 @@ export class FontCompilation {
         this.enqueueWorkerDocumentReplace(documentId, bytes, readCurrent);
         this._ensureWorkerDocumentReplaceFlush();
     }
-
     private _ensureWorkerDocumentReplaceFlush(): void {
-        if (this.getCurrentEpochReplaceFlush()) {
-            return;
-        }
+        if (this.getCurrentEpochReplaceFlush()) return;
         const { epoch, replaceEpoch: rep } = this._workerDocCacheState;
         let flush!: Promise<unknown>;
         flush = (async () => {
@@ -2117,13 +1891,9 @@ export class FontCompilation {
                 // so it still goes: waiting on a failed sync would hold every
                 // later replace back, and rerunning on it would never end.
                 await this.awaitWorkerDocumentSync().catch(() => undefined);
-                if (!this.isWorkerDocCacheEpochCurrent(epoch, rep)) {
-                    return;
-                }
+                if (!this.isWorkerDocCacheEpochCurrent(epoch, rep)) return;
                 while (this._queuedWorkerDocumentReplaces.size > 0) {
-                    if (!this.isWorkerDocCacheEpochCurrent(epoch, rep)) {
-                        return;
-                    }
+                    if (!this.isWorkerDocCacheEpochCurrent(epoch, rep)) return;
                     // Take the batch before reading it: an entry left queued
                     // after a failure would make the `finally` below rerun
                     // this flush on it forever.
@@ -2162,26 +1932,19 @@ export class FontCompilation {
                             bytes: current?.length ? current : bytes
                         });
                     }
-                    if (!this.isWorkerDocCacheEpochCurrent(epoch, rep)) {
-                        return;
-                    }
-                    if (documents.length) {
+                    if (!this.isWorkerDocCacheEpochCurrent(epoch, rep)) return;
+                    if (documents.length)
                         await this.replaceWorkerDocuments(documents);
-                    }
-                    if (readFailure) {
-                        throw readFailure;
-                    }
+                    if (readFailure) throw readFailure;
                 }
             } finally {
-                if (this._replaceFlush?.promise === flush) {
+                if (this._replaceFlush?.promise === flush)
                     this._replaceFlush = null;
-                }
                 if (
                     this.isWorkerDocCacheEpochCurrent(epoch, rep) &&
                     this._queuedWorkerDocumentReplaces.size > 0
-                ) {
+                )
                     this._ensureWorkerDocumentReplaceFlush();
-                }
             }
         })();
         this._replaceFlush = {
@@ -2195,9 +1958,8 @@ export class FontCompilation {
                 // (awaitWorkerDocumentReadyForCompile rethrows this failure, and
                 // readiness stays off). Nothing reseeds behind the failure.
                 this.setWorkerCacheDocumentReady(false);
-                if (isTerminalWorkerDocumentError(error)) {
+                if (isTerminalWorkerDocumentError(error))
                     markTerminalWorkerDocumentError(error, 'font-core');
-                }
             }
             console.error(
                 'Failed to replace worker Yjs documents after catch-up',
@@ -2205,25 +1967,21 @@ export class FontCompilation {
             );
         });
     }
-
     async bootstrapWorkerCacheFromFontState(
         state: Uint8Array | ArrayBufferLike | null | undefined,
         options?: { skipInitAwait?: boolean }
     ): Promise<void> {
         await this.seedWorkerYDocFromState(state, options);
     }
-
     async initialize() {
         if (this._workerRuntimeState.kind === 'ready') {
             timelineMark('fontCompilation.initialize.alreadyInitialized');
             return true;
         }
-
         if (this._workerRuntimeState.kind === 'initializing') {
             timelineMark('fontCompilation.initialize.joinInFlight');
             return await this._workerRuntimeState.promise;
         }
-
         let resolveInit!: (value: boolean) => void;
         const initPromise = new Promise<boolean>((resolve) => {
             resolveInit = resolve;
@@ -2233,17 +1991,14 @@ export class FontCompilation {
             worker: null,
             promise: initPromise
         };
-
         const result = await this.performInitialize();
         resolveInit(result);
         return result;
     }
-
     private async performInitialize(): Promise<boolean> {
         const initializeSpanId = timelineSpanStart(
             'fontCompilation.initialize'
         );
-
         console.log(
             '[FontCompilation]',
             '🔧 Initializing babelfont-fontc WASM worker...'
@@ -2252,7 +2007,6 @@ export class FontCompilation {
             '[FontCompilation]',
             '🚀 Using direct .babelfont JSON → TTF pipeline (no file system)'
         );
-
         // Wait for service worker to be active only when SharedArrayBuffer is
         // not yet available (needed for GitHub Pages coi-serviceworker; skip
         // on hosts that already serve COOP/COEP headers).
@@ -2279,7 +2033,6 @@ export class FontCompilation {
                 }
             }
         }
-
         // Check if SharedArrayBuffer is available
         if (typeof SharedArrayBuffer === 'undefined') {
             console.error(
@@ -2308,7 +2061,6 @@ export class FontCompilation {
             };
             return false;
         }
-
         let activeWorkerRef: Worker | null = null;
         try {
             timelineMark('fontCompilation.initialize.createWorker');
@@ -2320,16 +2072,13 @@ export class FontCompilation {
                 prestartedWorker && window.__fontcWorkerReadyPromise
                     ? window.__fontcWorkerReadyPromise
                     : null;
-
             if (prestartedWorker) {
                 activeWorkerRef = prestartedWorker;
                 window.__fontcWorker = undefined;
                 timelineMark(
                     'fontCompilation.initialize.adoptedPrestartedWorker'
                 );
-            } else {
-                activeWorkerRef = new Worker('js/fontc-worker.js');
-            }
+            } else activeWorkerRef = new Worker('js/fontc-worker.js');
             if (this._workerRuntimeState.kind === 'initializing') {
                 this._workerRuntimeState = {
                     ...this._workerRuntimeState,
@@ -2337,10 +2086,8 @@ export class FontCompilation {
                 };
             }
             this.lastEditingSubsetKey = null;
-
             activeWorkerRef.onmessage = (e) => this.handleWorkerMessage(e);
             activeWorkerRef.onerror = (e) => this.handleWorkerError(e);
-
             timelineMark('fontCompilation.initialize.waitWorkerReady');
             const activeWorker = activeWorkerRef;
             const ready = await new Promise<boolean>((resolve, reject) => {
@@ -2365,7 +2112,6 @@ export class FontCompilation {
                         )
                     );
                 }, 30000);
-
                 checkError = (e: ErrorEvent) => {
                     cleanup();
                     reject(
@@ -2375,7 +2121,6 @@ export class FontCompilation {
                     );
                 };
                 activeWorker.addEventListener('error', checkError);
-
                 if (prestartedReadyPromise) {
                     prestartedReadyPromise.then(
                         (value) => {
@@ -2389,7 +2134,6 @@ export class FontCompilation {
                     );
                     return;
                 }
-
                 checkReady = (e: MessageEvent) => {
                     console.log('[FontCompilation]', 'Worker message:', e.data);
                     if (e.data.ready) {
@@ -2400,9 +2144,7 @@ export class FontCompilation {
                         reject(new Error(e.data.error));
                     }
                 };
-
                 activeWorker.addEventListener('message', checkReady);
-
                 console.log(
                     '[FontCompilation]',
                     'Sending shared-memory initialization trigger to worker...'
@@ -2422,7 +2164,6 @@ export class FontCompilation {
                         activeWorker.postMessage({});
                     });
             });
-
             if (
                 ready &&
                 this._workerRuntimeState.kind === 'initializing' &&
@@ -2456,7 +2197,6 @@ export class FontCompilation {
                 '[FontCompilation]',
                 '✅ Ready for direct Python → Rust compilation'
             );
-
             // Connect interpolation manager to this worker (main pipeline only)
             if (this.connectInterpolation && fontInterpolation) {
                 fontInterpolation.setWorker(activeWorkerRef);
@@ -2465,7 +2205,6 @@ export class FontCompilation {
                     '✅ Interpolation manager connected to worker'
                 );
             }
-
             return ready;
         } catch (error: any) {
             this.terminateWorker(activeWorkerRef);
@@ -2509,7 +2248,6 @@ export class FontCompilation {
             timelineSpanEnd(initializeSpanId);
         }
     }
-
     handleWorkerMessage(e: MessageEvent) {
         editorHealth.noteWorkerMessage();
         // Forward interpolation messages to the interpolation manager
@@ -2517,13 +2255,11 @@ export class FontCompilation {
             window.fontInterpolation.handleWorkerMessage(e);
             return;
         }
-
         // Handle debug messages
         if (e.data.type === 'debug') {
             console.log('[FontCompilation Worker Debug]', e.data.message);
             return;
         }
-
         // Handle compilation messages
         const {
             id,
@@ -2533,7 +2269,6 @@ export class FontCompilation {
             time_taken,
             workerPostedAtMs
         } = e.data;
-
         if (id !== undefined && this.pendingCompilations.has(id)) {
             const {
                 resolve,
@@ -2544,15 +2279,11 @@ export class FontCompilation {
                 traceContext
             } = this.pendingCompilations.get(id)!;
             this.pendingCompilations.delete(id);
-            if (spanId) {
-                timelineSpanEnd(spanId);
-            }
-
+            if (spanId) timelineSpanEnd(spanId);
             timelineMark('fontCompilation.workerResponse.received', {
                 ...traceContext,
                 process: 'main'
             });
-
             if (typeof workerPostedAtMs === 'number') {
                 const deliveryLatencyMs =
                     performance.timeOrigin +
@@ -2571,16 +2302,13 @@ export class FontCompilation {
                     }
                 );
             }
-
             if (error !== undefined || errorPayload !== undefined) {
                 timelineMark('fontCompilation.workerResponse.error', {
                     ...traceContext,
                     process: 'main'
                 });
                 const payloadText = (() => {
-                    if (errorPayload === undefined) {
-                        return '';
-                    }
+                    if (errorPayload === undefined) return '';
                     try {
                         return JSON.stringify(errorPayload);
                     } catch {
@@ -2606,7 +2334,6 @@ export class FontCompilation {
                     process: 'main'
                 });
                 const isCompiledResponse = e.data?.type === 'compiled';
-
                 // Only compiled font responses carry binary result payloads.
                 // Other worker messages may legitimately include a string/JSON
                 // `result` field (for example applyYjsUpdate diagnostics).
@@ -2659,7 +2386,6 @@ export class FontCompilation {
             }
         }
     }
-
     /** Clear JS-side tracking of worker documents and any queued shard replaces. */
     resetWorkerDocumentTracking(): void {
         const nextEpoch = this._workerDocCacheState.epoch + 1;
@@ -2678,32 +2404,25 @@ export class FontCompilation {
         this.clearQueuedWorkerDocumentReplaces();
         this._replaceFlush = null;
     }
-
     handleWorkerError(e: ErrorEvent) {
         console.error('[FontCompilation]', 'Worker error:', e);
-        if (window.term) {
-            window.term.error(`Worker error: ${e.message}`);
-        }
+        if (window.term) window.term.error(`Worker error: ${e.message}`);
         const workerError = new Error(
             `Font compilation worker error: ${e.message || 'unknown error'}`
         );
         this.terminateWorker(this.worker);
         this._workerRuntimeState = { kind: 'failed', reason: workerError };
-        if (this.connectInterpolation && fontInterpolation) {
+        if (this.connectInterpolation && fontInterpolation)
             fontInterpolation.handleWorkerError(workerError);
-        }
         this.resetWorkerDocumentTracking();
         this.poisonWorkerDocCache(workerError);
         const pending = Array.from(this.pendingCompilations.values());
         this.pendingCompilations.clear();
         for (const entry of pending) {
-            if (entry.spanId) {
-                timelineSpanEnd(entry.spanId);
-            }
+            if (entry.spanId) timelineSpanEnd(entry.spanId);
             entry.reject(workerError);
         }
     }
-
     /**
      * Transfer a message Uint8Array instead of structured-cloning it.
      * Skip 2-byte no-op updates so a shared constant buffer is never detached.
@@ -2714,25 +2433,19 @@ export class FontCompilation {
         enabled: boolean,
         transferList: Transferable[]
     ): void {
-        if (!enabled) {
-            return;
-        }
+        if (!enabled) return;
         const bytes = message[field];
-        if (!(bytes instanceof Uint8Array) || bytes.byteLength <= 2) {
-            return;
-        }
+        if (!(bytes instanceof Uint8Array) || bytes.byteLength <= 2) return;
         const buffer = toTransferableArrayBuffer(bytes);
         message[field] = new Uint8Array(buffer);
         transferList.push(buffer);
     }
-
     /**
      * Send a generic message to the worker and wait for response
      */
     setCompileFeatureOverlay(text: string): void {
         this.compileFeatureOverlay = text || '';
     }
-
     async sendMessage(
         data: any,
         transfer?: Transferable[],
@@ -2743,10 +2456,7 @@ export class FontCompilation {
             timeoutMessage?: string;
         }
     ): Promise<any> {
-        if (!this.worker) {
-            throw new Error('Worker not initialized');
-        }
-
+        if (!this.worker) throw new Error('Worker not initialized');
         const messageType = data.type || 'unknown';
         // Rare batch station/axis/reinterpolation Yjs ops read worker Y_DOC.
         // In unified 1-copy mode, worker Y_DOC is kept empty (0 bytes) at rest,
@@ -2815,7 +2525,6 @@ export class FontCompilation {
                     ? data.fontRevisionKey
                     : undefined
         };
-
         let storeFontJsonFingerprint: string | null = null;
         if (messageType === 'storeFontJson') {
             const forceStore = data?.forceStore === true;
@@ -2823,7 +2532,6 @@ export class FontCompilation {
                 typeof data.babelfontJson === 'string'
                     ? data.babelfontJson
                     : '';
-
             // GUARDRAIL: storeFontJson should only be used for bootstrap (font open).
             // After the worker has a cached document (seedYdoc completed), this
             // indicates a regression — steady-state edits should use applyYjsUpdate
@@ -2833,7 +2541,6 @@ export class FontCompilation {
                     '[FontCompilation] GUARDRAIL: storeFontJson called when worker cache is already ready. This should not happen during steady-state editing — use incremental Yjs update paths instead.'
                 );
             }
-
             storeFontJsonFingerprint = payload
                 ? fingerprintFontJson(payload)
                 : null;
@@ -2852,7 +2559,6 @@ export class FontCompilation {
                     cachedSize: payload.length
                 };
             }
-
             if (
                 !forceStore &&
                 storeFontJsonFingerprint &&
@@ -2865,7 +2571,6 @@ export class FontCompilation {
                 return this._storeFontJsonInFlight.promise;
             }
         }
-
         const documentMutationType: WorkerDocumentMutationType | null =
             messageType === 'storeFontJson' ||
             messageType === 'seedYdoc' ||
@@ -2881,9 +2586,8 @@ export class FontCompilation {
             // may clear the primed layout closure. Close the ready gate before
             // posting so any compile requested in the same turn waits for the
             // tracked document sync instead of racing stale JS readiness.
-            if (!options?.mutationStarted) {
+            if (!options?.mutationStarted)
                 this.beginWorkerDocumentMutation(documentMutationType);
-            }
         } else if (messageType === 'clearCache') {
             // Reset worker document tracking synchronously before posting so
             // same-turn compiles wait for the cache wipe and any seedYdoc
@@ -2891,13 +2595,11 @@ export class FontCompilation {
             // epoch rather than being invalidated when clearCache resolves.
             this.resetWorkerDocumentTracking();
         }
-
         const spanId = timelineSpanStart(
             `fontCompilation.workerMessage.${messageType}`,
             undefined,
             traceContext
         );
-
         const { epoch: mutationEpoch, replaceEpoch: mutationRep } =
             this._workerDocCacheState;
         let resolveRequest!: (value: any) => void;
@@ -2906,7 +2608,6 @@ export class FontCompilation {
             resolveRequest = resolve;
             rejectRequest = reject;
         });
-
         const id = requestId;
         let timeoutId: ReturnType<typeof setTimeout> | null = null;
         const clearRequestTimeout = () => {
@@ -2915,20 +2616,17 @@ export class FontCompilation {
                 timeoutId = null;
             }
         };
-
         const settleStoreFontJsonState = (succeeded: boolean) => {
             if (
                 this.isWorkerDocCacheEpochCurrent(mutationEpoch, mutationRep) &&
                 messageType === 'storeFontJson' &&
                 this._storeFontJsonInFlight?.requestId === requestId
             ) {
-                if (succeeded && storeFontJsonFingerprint) {
+                if (succeeded && storeFontJsonFingerprint)
                     this._lastStoredFontFingerprint = storeFontJsonFingerprint;
-                }
                 this._storeFontJsonInFlight = null;
             }
         };
-
         const wrappedResolve = (value: any) => {
             clearRequestTimeout();
             settleStoreFontJsonState(true);
@@ -2953,7 +2651,6 @@ export class FontCompilation {
             }
             resolveRequest(value);
         };
-
         const wrappedReject = (reason?: any) => {
             clearRequestTimeout();
             settleStoreFontJsonState(false);
@@ -2966,7 +2663,6 @@ export class FontCompilation {
             }
             rejectRequest(reason);
         };
-
         this.pendingCompilations.set(id, {
             resolve: wrappedResolve,
             reject: wrappedReject,
@@ -2975,7 +2671,6 @@ export class FontCompilation {
             spanId,
             traceContext
         });
-
         if (typeof options?.timeoutMs === 'number' && options.timeoutMs > 0) {
             timeoutId = setTimeout(() => {
                 if (this.pendingCompilations.delete(id)) {
@@ -2989,7 +2684,6 @@ export class FontCompilation {
                 }
             }, options.timeoutMs);
         }
-
         if (messageType === 'storeFontJson' && storeFontJsonFingerprint) {
             this._storeFontJsonInFlight = {
                 requestId,
@@ -2997,7 +2691,6 @@ export class FontCompilation {
                 promise: requestPromise
             };
         }
-
         timelineMark(`fontCompilation.workerMessage.${messageType}.sent`, {
             ...traceContext,
             process: 'main',
@@ -3041,9 +2734,8 @@ export class FontCompilation {
                         if (
                             !(doc.state instanceof Uint8Array) ||
                             doc.state.byteLength <= 2
-                        ) {
+                        )
                             return doc;
-                        }
                         return {
                             ...doc,
                             state: adoptUniqueTransferableBytes(
@@ -3059,11 +2751,9 @@ export class FontCompilation {
             // buffers are often reused; detaching them drops later
             // incremental packets (worker Y.Doc then lags the bridge).
             const wireMessage = unwrapRustDocProxiesForStructuredClone(message);
-            if (transferList.length > 0) {
+            if (transferList.length > 0)
                 this.worker!.postMessage(wireMessage, transferList);
-            } else {
-                this.worker!.postMessage(wireMessage);
-            }
+            else this.worker!.postMessage(wireMessage);
         } catch (error) {
             this.pendingCompilations.delete(id);
             timelineMark(
@@ -3077,17 +2767,13 @@ export class FontCompilation {
             timelineSpanEnd(spanId);
             wrappedReject(error);
         }
-
         if (
             (isDocumentMutation || messageType === 'clearCache') &&
             !options?.skipSyncTracking
-        ) {
+        )
             this.trackWorkerDocumentSync(requestPromise);
-        }
-
         return requestPromise;
     }
-
     /**
      * Run FIP001 boolean subtraction on the worker font (no DropIncompatiblePaths)
      * and return per-drawing outline fingerprints for `glyphName`.
@@ -3107,12 +2793,10 @@ export class FontCompilation {
             const parsed = JSON.parse(raw) as Record<string, string>;
             return parsed && typeof parsed === 'object' ? parsed : {};
         }
-        if (raw && typeof raw === 'object') {
+        if (raw && typeof raw === 'object')
             return raw as Record<string, string>;
-        }
         return {};
     }
-
     /**
      * Destructive linesweeper boolean on closed path JSON.
      * One worker turn evaluates every drawing. Throws when any set fails.
@@ -3129,9 +2813,7 @@ export class FontCompilation {
             op,
             pathSets
         });
-        if (result?.error) {
-            throw new Error(String(result.error));
-        }
+        if (result?.error) throw new Error(String(result.error));
         const raw = result?.paths;
         const parsed = (
             Array.isArray(raw)
@@ -3140,19 +2822,15 @@ export class FontCompilation {
                   ? JSON.parse(raw)
                   : null
         ) as Array<BooleanOpPathSet> | null;
-        if (!parsed) {
-            throw new Error('Boolean operation returned no paths');
-        }
+        if (!parsed) throw new Error('Boolean operation returned no paths');
         if (
             !Array.isArray(parsed) ||
             parsed.length !== pathSets.length ||
             parsed.some((paths) => !Array.isArray(paths))
-        ) {
+        )
             throw new Error('Boolean operation returned invalid paths');
-        }
         return parsed;
     }
-
     async compileCached(
         target: string | CompilationOptions = 'user',
         filename: string = 'font.ttf',
@@ -3161,7 +2839,6 @@ export class FontCompilation {
         const compileSpanId = timelineSpanStart(
             'fontCompilation.compileCached'
         );
-
         try {
             try {
                 await this.ensureInitialized();
@@ -3169,23 +2846,18 @@ export class FontCompilation {
                 timelineMark('fontCompilation.compileCached.notInitialized');
                 throw error;
             }
-
             await this.requireWorkerDocumentReadyForCompile(
                 'Cached compile requires a ready worker Yjs document; full babelfont JSON fallback is disabled'
             );
-
             const options: CompilationOptions =
                 resolveCompilationOptions(target);
-            if (extraOptions?.applyPreviewOverlay) {
+            if (extraOptions?.applyPreviewOverlay)
                 options.apply_preview_overlay = true;
-            }
-
             const result = await this.sendMessage({
                 type: 'compileCached',
                 options,
                 filename
             });
-
             return {
                 result: result.result,
                 filename: result.filename || filename,
@@ -3195,7 +2867,6 @@ export class FontCompilation {
             timelineSpanEnd(compileSpanId);
         }
     }
-
     async compileBinaryFont(
         target: string | CompilationOptions = 'full',
         filename: string = 'analysis-font.ttf',
@@ -3206,13 +2877,11 @@ export class FontCompilation {
         time_taken: number;
     }> {
         await this.ensureInitialized();
-
         if (!workerState) {
             throw new Error(
                 'Binary-font analysis requires committed worker-state synchronization.'
             );
         }
-
         await awaitStableWorkerState(
             {
                 ...workerState,
@@ -3229,36 +2898,27 @@ export class FontCompilation {
                     'Binary-font analysis could not stabilize the current font revision. Retry after editing settles.'
             }
         );
-
         const options: CompilationOptions = resolveCompilationOptions(target);
-
         const result = await this.sendMessage({
             type: 'compileBinaryFont',
             options,
             filename,
             memoryBudgetBytes: getDebugFontCacheBudgetBytes()
         });
-
         return {
             fontHash: String(result.fontHash || ''),
             filename: result.filename || filename,
             time_taken: result.time_taken || 0
         };
     }
-
     private requireNormalizedFontHash(fontHash: string): string {
         const normalizedHash = String(fontHash || '').trim();
-        if (!normalizedHash) {
-            throw new Error('fontHash is required.');
-        }
+        if (!normalizedHash) throw new Error('fontHash is required.');
         return normalizedHash;
     }
-
     async getDebugCachedFontBytes(fontHash: string): Promise<Uint8Array> {
         const normalizedHash = this.requireNormalizedFontHash(fontHash);
-
         await this.ensureInitialized();
-
         const result = await this.sendMessage({
             type: 'getDebugCachedFont',
             fontHash: normalizedHash
@@ -3270,18 +2930,14 @@ export class FontCompilation {
         }
         return result.result;
     }
-
     async inspectDebugCachedFont(
         fontHash: string,
         request: { fontIndex?: number; paths: string[] }
     ): Promise<BinaryFontInspectionResult> {
         const normalizedHash = this.requireNormalizedFontHash(fontHash);
-        if (!request || !Array.isArray(request.paths)) {
+        if (!request || !Array.isArray(request.paths))
             throw new Error('Binary-font inspection requires a paths array.');
-        }
-
         await this.ensureInitialized();
-
         const result = await this.sendMessage({
             type: 'inspectDebugCachedFont',
             fontHash: normalizedHash,
@@ -3295,7 +2951,6 @@ export class FontCompilation {
                 `Worker returned no inspection result for font hash ${normalizedHash}`
             );
         }
-
         try {
             return JSON.parse(result.result) as BinaryFontInspectionResult;
         } catch (error) {
@@ -3304,7 +2959,6 @@ export class FontCompilation {
             );
         }
     }
-
     /**
      * Return a read-only diagnostic dump of the compilation worker's caches.
      */
@@ -3312,12 +2966,10 @@ export class FontCompilation {
         const result = await this.sendMessage({
             type: 'dumpWorkerCacheState'
         });
-        if (typeof result?.dumpJson !== 'string') {
+        if (typeof result?.dumpJson !== 'string')
             throw new Error('Worker returned no cache diagnostic payload.');
-        }
         return result.dumpJson;
     }
-
     /**
      * Read-only worker JS + Rust cache sizes for the Preferences memory panel.
      */
@@ -3353,7 +3005,6 @@ export class FontCompilation {
             error: typeof result?.error === 'string' ? result.error : undefined
         };
     }
-
     /**
      * Return read-only cross-replica snapshots for the requested glyph drawings.
      */
@@ -3364,12 +3015,10 @@ export class FontCompilation {
             type: 'dumpDrawingState',
             layerTargets: drawingTargets
         });
-        if (typeof result?.dumpJson !== 'string') {
+        if (typeof result?.dumpJson !== 'string')
             throw new Error('Worker returned no drawing diagnostic payload.');
-        }
         return result.dumpJson;
     }
-
     async compileEditingFromJsonCached(
         fontRevisionKey: string,
         subsetGlyphs: Array<string>,
@@ -3423,29 +3072,23 @@ export class FontCompilation {
                     throw error;
                 }
             }
-
             const options: CompilationOptions = {
                 ...COMPILATION_TARGETS.editing
             };
-
             // Apply option overrides for incremental compilation
             // (e.g., skip_features/skip_kerning during interactive editing)
-            if (requestMeta?.optionOverrides) {
+            if (requestMeta?.optionOverrides)
                 Object.assign(options, requestMeta.optionOverrides);
-            }
-
             // Cached editing compiles consume the worker's ready Y.Doc and send
             // only the incremental sentinel below. Feature-code commits still
             // validate against the worker's cached full font, but the displayed
             // editing font remains the subsetted incremental compile.
-
             const normalizedSubsetGlyphs = normalizeSubsetGlyphs(subsetGlyphs);
             const subsetKey = normalizedSubsetGlyphs.join('\u001f');
             // Rust GSUB layout closure closes over all GSUB rules independent of
             // UI-toggled `selectedFeatures`; keep the trailing separator format
             // without poisoning the closure key on feature toggles.
             const layoutClosureKey = `${subsetKey}\u001e`;
-
             const workerDocReadySynchronously =
                 this._workerDocCacheState.kind === 'ready' &&
                 this._docSyncTail === null &&
@@ -3457,7 +3100,6 @@ export class FontCompilation {
                     'Editing compile requires a ready worker Yjs document; full babelfont JSON fallback is disabled'
                 );
             }
-
             const compilePayload = {
                 babelfontJson: '__incremental_drawing__',
                 options,
@@ -3487,9 +3129,7 @@ export class FontCompilation {
                           type: 'compileEditingCached',
                           ...compilePayload
                       });
-
             this.lastEditingSubsetKey = subsetKey;
-
             return {
                 result: compileResult.result,
                 filename: compileResult.filename || 'editing-font.ttf',
@@ -3502,7 +3142,6 @@ export class FontCompilation {
             timelineSpanEnd(spanId);
         }
     }
-
     async compileCommittedDebugFont(
         subsetGlyphs: Array<string>,
         filename: string = 'debug-font.ttf',
@@ -3517,18 +3156,14 @@ export class FontCompilation {
         const spanId = timelineSpanStart(
             'fontCompilation.compileCommittedDebugFont'
         );
-
         try {
             await this.ensureInitialized();
-
             await this.requireWorkerDocumentReadyForCompile(
                 'Debug cached compile requires a ready worker Yjs document.'
             );
-
             const options: CompilationOptions =
                 resolveCompilationOptions(target);
             const normalizedSubsetGlyphs = normalizeSubsetGlyphs(subsetGlyphs);
-
             const result = await this.sendMessage({
                 type: 'compileDebugCached',
                 options,
@@ -3536,7 +3171,6 @@ export class FontCompilation {
                 filename,
                 memoryBudgetBytes: getDebugFontCacheBudgetBytes()
             });
-
             return {
                 result: result.result,
                 filename: result.filename || filename,
@@ -3576,11 +3210,8 @@ type OpenFontWorkerRequest = {
 
 async function getReadyFontCompilationWorker(): Promise<Worker> {
     const initialized = await fontCompilation.initialize();
-
-    if (!initialized || !fontCompilation.worker) {
+    if (!initialized || !fontCompilation.worker)
         throw new Error('Font compilation worker not initialized');
-    }
-
     return fontCompilation.worker;
 }
 
@@ -3600,7 +3231,6 @@ async function requestWorkerFontOpen<T>(
     const worker = await getReadyFontCompilationWorker();
     const shouldPreserveWorkerCache =
         messageType === 'openFont' && preserveWorkerCache === true;
-
     const transferList: Transferable[] = [];
     const seenBuffers = new Set<Transferable>();
     const adoptBytes = (
@@ -3620,7 +3250,6 @@ async function requestWorkerFontOpen<T>(
                   ])
               )
             : entries;
-
     const useDirectListeners =
         !worker.onmessage && typeof worker.addEventListener === 'function';
     let onDirectMessage: ((e: MessageEvent) => void) | null = null;
@@ -3642,7 +3271,6 @@ async function requestWorkerFontOpen<T>(
             worker.addEventListener('error', onDirectError);
         });
     }
-
     const sendPromise = fontCompilation.sendMessage(
         {
             type: messageType,
@@ -3673,12 +3301,10 @@ async function requestWorkerFontOpen<T>(
             return parseResponse(data as Record<string, unknown>);
         })
         .finally(() => {
-            if (onDirectMessage) {
+            if (onDirectMessage)
                 worker.removeEventListener('message', onDirectMessage);
-            }
-            if (onDirectError) {
+            if (onDirectError)
                 worker.removeEventListener('error', onDirectError);
-            }
         });
     // Suppress unhandled rejection on the losing branch of Promise.race.
     sendPromise.catch(() => undefined);
