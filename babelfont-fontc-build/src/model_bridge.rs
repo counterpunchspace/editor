@@ -4058,11 +4058,25 @@ pub fn yrs_map_apply_indexed_array(
             .get(&map_id)
             .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
         let mut txn = entry.doc.transact_mut();
+        let (deleted, repeated) = counterpunch_core::ydoc_path::indexed_pair_keys(array_key)
+            .and_then(|(bk, ok)| {
+                use yrs::{Map, Value as YVal};
+                match (m.get(&txn, bk), m.get(&txn, ok)) {
+                    (Some(YVal::YMap(by_id)), Some(YVal::YArray(order))) => {
+                        counterpunch_core::ydoc_read::read_keyed_pair_ids(&txn, &by_id, &order, array_key)
+                            .ok()
+                            .map(|(_, skipped, dup)| (skipped, dup))
+                    }
+                    _ => None,
+                }
+            })
+            .unwrap_or_default();
         let late = counterpunch_core::ydoc_path::apply_indexed_map_array(
             &mut txn, m, array_key, &items,
         )
         .map_err(err_to_js)?;
-        serde_json::to_string(&late).map_err(err_to_js)
+        serde_json::to_string(&serde_json::json!({ "late": late, "deleted": deleted, "repeated": repeated }))
+            .map_err(err_to_js)
     })
 }
 
@@ -4178,6 +4192,116 @@ pub fn yrs_map_set_path(
                 .map_err(err_to_js)?;
         serde_json::to_string(&late).map_err(err_to_js)
     })
+}
+
+#[wasm_bindgen]
+pub fn ydoc_drawing_to_prelim_json(drawing_json: &str) -> Result<String, JsValue> {
+    let val: serde_json::Value = serde_json::from_str(drawing_json).map_err(err_to_js)?;
+    let out = counterpunch_core::ydoc_path::drawing_json_to_prelim_json(&val).map_err(err_to_js)?;
+    serde_json::to_string(&out).map_err(err_to_js)
+}
+
+#[wasm_bindgen]
+pub fn ydoc_value_to_prelim_json(value_json: &str) -> Result<String, JsValue> {
+    let val: serde_json::Value = serde_json::from_str(value_json).map_err(err_to_js)?;
+    let out = counterpunch_core::ydoc_path::value_to_prelim_json(&val).map_err(err_to_js)?;
+    serde_json::to_string(&out).map_err(err_to_js)
+}
+
+#[wasm_bindgen]
+pub fn ydoc_build_drawing_diff_delta(
+    drawing_json: &str,
+    base_json: Option<String>,
+    drawing_id: &str,
+    preserve_omitted: bool,
+    include_old: bool,
+) -> Result<Option<String>, JsValue> {
+    let drawing: serde_json::Value = serde_json::from_str(drawing_json).map_err(err_to_js)?;
+    let base: Option<serde_json::Value> = match base_json {
+        Some(s) if !s.is_empty() => Some(serde_json::from_str(&s).map_err(err_to_js)?),
+        _ => None,
+    };
+    match counterpunch_core::ydoc_path::build_drawing_diff_delta(
+        &drawing,
+        base.as_ref(),
+        drawing_id,
+        preserve_omitted,
+        include_old,
+    ) {
+        Some(out) => Ok(Some(serde_json::to_string(&out).map_err(err_to_js)?)),
+        None => Ok(None),
+    }
+}
+
+#[wasm_bindgen]
+pub fn yrs_map_apply_drawing_delta(
+    handle: u32,
+    map_id: u32,
+    glyph_name: &str,
+    drawing_id: &str,
+    data_json: &str,
+) -> Result<String, JsValue> {
+    use yrs::Transact;
+    let data: serde_json::Value = serde_json::from_str(data_json).map_err(err_to_js)?;
+    with_yrs_entry(handle, |entry| {
+        let m = entry
+            .maps
+            .get(&map_id)
+            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
+        let mut txn = entry.doc.transact_mut();
+        let (late, _created) = counterpunch_core::ydoc_path::apply_drawing_delta(
+            &mut txn, m, glyph_name, drawing_id, &data,
+        )
+        .map_err(err_to_js)?;
+        serde_json::to_string(&late).map_err(err_to_js)
+    })
+}
+
+#[wasm_bindgen]
+pub fn yrs_read_indexed_pair_ids(
+    handle: u32,
+    by_id_ref: u32,
+    order_ref: u32,
+    array_key: &str,
+) -> Result<String, JsValue> {
+    use yrs::Transact;
+    with_yrs_entry(handle, |entry| {
+        let by_id = entry
+            .maps
+            .get(&by_id_ref)
+            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {by_id_ref}")))?;
+        let order = entry
+            .arrays
+            .get(&order_ref)
+            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs ArrayRef id: {order_ref}")))?;
+        let txn = entry.doc.transact();
+        let r = counterpunch_core::ydoc_read::read_keyed_pair_ids(&txn, by_id, order, array_key)
+            .map_err(|e| err_to_js(e.prefixed()))?;
+        serde_json::to_string(&r.0).map_err(err_to_js)
+    })
+}
+
+#[wasm_bindgen]
+pub fn yrs_map_to_prelim_json(handle: u32, map_id: u32) -> Result<String, JsValue> {
+    use yrs::Transact;
+    with_yrs_entry(handle, |entry| {
+        let m = entry
+            .maps
+            .get(&map_id)
+            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
+        let txn = entry.doc.transact();
+        let val = counterpunch_core::ydoc_path::yval_to_prelim_json(
+            &txn,
+            yrs::types::Value::YMap(m.clone()),
+        );
+        serde_json::to_string(&val).map_err(err_to_js)
+    })
+}
+
+#[wasm_bindgen]
+pub fn core_compute_drawing_fingerprint(drawing_json: &str) -> Result<Option<String>, JsValue> {
+    let val: serde_json::Value = serde_json::from_str(drawing_json).map_err(err_to_js)?;
+    Ok(counterpunch_core::preflight::compute_drawing_fingerprint_from_json(&val))
 }
 
 

@@ -502,6 +502,87 @@ pub fn preflight_delete_glyphs_detailed(
     out
 }
 
+pub fn compute_drawing_fingerprint_from_json(drawing: &serde_json::Value) -> Option<String> {
+    let rec = drawing.as_object()?;
+    let shapes = rec.get("shapes").and_then(|v| v.as_array());
+    let anchors = rec.get("anchors").and_then(|v| v.as_array());
+    let mut comp_sigs = Vec::new();
+    let mut path_sigs = Vec::new();
+    if let Some(shapes) = shapes {
+        for shape in shapes {
+            let Some(sr) = shape.as_object() else { continue };
+            let wrapped_comp = sr.get("Component").and_then(|v| v.as_object());
+            if wrapped_comp.is_some() || sr.contains_key("reference") {
+                let r = wrapped_comp
+                    .and_then(|c| c.get("reference"))
+                    .or_else(|| sr.get("reference"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                comp_sigs.push(format!("C:{r}"));
+                continue;
+            }
+            let path_obj = sr
+                .get("Path")
+                .and_then(|v| v.as_object())
+                .or_else(|| sr.get("nodes").and_then(|v| v.as_array()).map(|_| sr));
+            if let Some(p) = path_obj {
+                let nodes = p.get("nodes").and_then(|v| v.as_array());
+                let ntypes: Vec<String> = nodes
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|n| match n.get("nodetype").and_then(|v| v.as_str()) {
+                                Some("Move") | Some("Line") => "Line".to_string(),
+                                Some("OffCurve") => "OffCurve".to_string(),
+                                Some("Curve") => "Curve".to_string(),
+                                Some("QCurve") => "QCurve".to_string(),
+                                Some(other) if !other.is_empty() => other.to_string(),
+                                _ => "Unknown".to_string(),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let closed = if p.get("closed").and_then(|v| v.as_bool()) == Some(false) {
+                    "0"
+                } else {
+                    "1"
+                };
+                let is_sub = p.get("format_specific").and_then(|v| v.as_object()).is_some_and(|fs| {
+                    fs.get("fip001-boolean").and_then(|v| v.as_str()) == Some("subtraction")
+                        || fs
+                            .get("com.schriftgestalt.Glyphs.attr")
+                            .and_then(|v| v.as_object())
+                            .and_then(|a| a.get("fip001-boolean"))
+                            .and_then(|v| v.as_str())
+                            == Some("subtraction")
+                });
+                let sub_suffix = if is_sub { ":subtraction" } else { "" };
+                path_sigs.push(format!(
+                    "P:{closed}:{}:{}{sub_suffix}",
+                    ntypes.len(),
+                    ntypes.join(",")
+                ));
+            }
+        }
+    }
+    let mut anchor_sigs: Vec<String> = anchors
+        .map(|arr| {
+            arr.iter()
+                .map(|a| {
+                    let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    format!("A:{name}")
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    anchor_sigs.sort();
+    Some(format!(
+        "components[{}];paths[{}];anchors[{}]",
+        comp_sigs.join("|"),
+        path_sigs.join("|"),
+        anchor_sigs.join("|")
+    ))
+}
+
 /// Rename glyphs across the font layer, updating `glyph_order`, component references,
 /// kerning pairs, and kerning groups.
 pub fn rename_glyphs_in_layer(

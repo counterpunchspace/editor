@@ -1,14 +1,9 @@
-/**
- * Thin TS wrapper over `counterpunch-core::ydoc` (canonical Y.Doc ↔ JSON codec).
- */
+/** Thin TS wrapper over `counterpunch-core::ydoc` (canonical Y.Doc ↔ JSON codec). */
 import * as Y from './rust-yrs';
 import { ensureCoreHasGlyphsMapV1 } from './rust-yrs';
 import { getRustDocBackend } from './rust-doc-store';
-import { isDeepEqual } from './babelfont-model';
 import {
     omitRestingDrawingRuntimeKeys,
-    RESTING_DRAWING_IDENTITY_KEYS,
-    RESTING_DRAWING_RUNTIME_KEYS,
     RestingDrawingWriteError,
     toRestingComponentTransform,
     toRestingDrawingJson
@@ -16,7 +11,6 @@ import {
 import { recordCollabTrace } from './collab-trace';
 import {
     isPlainObject,
-    isYArray,
     isYMap,
     yArrayToArray,
     yMapForEach,
@@ -47,8 +41,6 @@ export const YMAP_INFRASTRUCTURE_KEYS = new Set([
     DRAWING_NODE_POSITIONS_KEY,
     DRAWING_SHAPE_DATA_KEY
 ]);
-const ID_KEYS = new Set<string>(RESTING_DRAWING_IDENTITY_KEYS);
-const RT_KEYS = new Set<string>(RESTING_DRAWING_RUNTIME_KEYS);
 
 export class DrawingGeometryIntegrityError extends TypeError {
     constructor(m: string) {
@@ -62,9 +54,16 @@ export class MissingDrawingError extends Error {
         this.name = 'MissingDrawingError';
     }
 }
-export const isYTypeNewInCurrentTransaction = (
-    t: Y.Map<unknown> | Y.Array<unknown>
-): boolean =>
+
+type YMapU = Y.Map<unknown>;
+type YArrU = Y.Array<unknown>;
+type Rec = Record<string, unknown>;
+const J = JSON.stringify;
+const P = JSON.parse;
+const b = () => getRustDocBackend();
+const hasDoc = (t: YMapU | YArrU): boolean => Boolean(t.doc && t.rustRefId > 0);
+
+export const isYTypeNewInCurrentTransaction = (t: YMapU | YArrU): boolean =>
     !t.doc ||
     (t.doc._currentTxnId > 0 && t._createdInTxnId === t.doc._currentTxnId);
 
@@ -73,19 +72,38 @@ export const generateStableId = (): string =>
         ? crypto.randomUUID()
         : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 
-function rethrowRust(err: unknown, ctx = 'Y.Doc write'): never {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (msg.startsWith('RESTING_WRITE:'))
-        throw new RestingDrawingWriteError(msg.slice(14), ctx);
-    if (msg.startsWith('MISSING_DRAWING:'))
-        throw new MissingDrawingError(msg.slice(16));
-    if (msg.startsWith('INTEGRITY:'))
-        throw new DrawingGeometryIntegrityError(msg.slice(10));
-    if (msg.startsWith('TYPE:')) throw new TypeError(msg.slice(5));
-    throw err instanceof Error ? err : new Error(msg);
+function rethrow(err: unknown, ctx = 'Y.Doc write'): never {
+    const m = err instanceof Error ? err.message : String(err);
+    if (m.startsWith('RESTING_WRITE:'))
+        throw new RestingDrawingWriteError(m.slice(14), ctx);
+    if (m.startsWith('MISSING_DRAWING:'))
+        throw new MissingDrawingError(m.slice(16));
+    if (m.startsWith('INTEGRITY:'))
+        throw new DrawingGeometryIntegrityError(m.slice(10));
+    if (m.startsWith('TYPE:')) throw new TypeError(m.slice(5));
+    throw err instanceof Error ? err : new Error(m);
 }
-const b = () => getRustDocBackend();
-const isDrawingMap = (m: Y.Map<unknown>): boolean =>
+const call = <T>(fn: () => T, ctx = 'Y.Doc write'): T => {
+    try {
+        return fn();
+    } catch (e) {
+        rethrow(e, ctx);
+    }
+};
+const mTxn = <T>(
+    t: YMapU | YArrU,
+    fn: (h: number, r: number) => T,
+    ctx = 'Y.Doc write'
+): T => {
+    let out!: T;
+    return call(() => {
+        t.doc!.transact(() => {
+            out = fn(t.doc!.handle, t.rustRefId);
+        });
+        return out;
+    }, ctx);
+};
+const isDrawingMap = (m: YMapU): boolean =>
     (Boolean(m._item?.parentSub) &&
         m.parent instanceof Y.Map &&
         m.parent._item?.parentSub === 'layers') ||
@@ -93,12 +111,12 @@ const isDrawingMap = (m: Y.Map<unknown>): boolean =>
     yMapHas(m, 'anchorsById') ||
     yMapHas(m, 'guidesById');
 
-const drawingGlyph = (m: Y.Map<unknown>): string | undefined => {
+const drawingGlyph = (m: YMapU): string | undefined => {
     const gm = m.parent?.parent;
     const n = gm instanceof Y.Map ? yMapGet(gm, 'name') : null;
     return typeof n === 'string' ? n : undefined;
 };
-function lateChild(dm: Y.Map<unknown>, key: string): void {
+function lateChild(dm: YMapU, key: string): void {
     if (isYTypeNewInCurrentTransaction(dm)) return;
     const g = drawingGlyph(dm);
     recordCollabTrace('drawing-child-map-created-late', g ? [g] : [], {
@@ -107,31 +125,19 @@ function lateChild(dm: Y.Map<unknown>, key: string): void {
         key
     });
 }
-function runTxn<T>(doc: Y.Doc, fn: () => T, ctx = 'Y.Doc write'): T {
-    let out!: T;
-    try {
-        doc.transact(() => {
-            out = fn();
-        });
-        return out;
-    } catch (e) {
-        rethrowRust(e, ctx);
-    }
-}
 function parseRead(raw: string): unknown {
-    const p = JSON.parse(raw) as Record<string, unknown> | null;
+    const p = P(raw) as Rec | null;
     if (p && typeof p === 'object' && p.__ydocReadEnvelope === true) {
-        for (const tr of p.t as Array<{
-            glyphs: string[];
-            order: string;
-            deleted: string[];
-            repeated: string[];
-        }>)
-            recordCollabTrace('keyed-pair-order-skipped', tr.glyphs, {
-                order: tr.order,
-                deleted: tr.deleted,
-                repeated: tr.repeated
-            });
+        for (const tr of p.t as Array<Rec>)
+            recordCollabTrace(
+                'keyed-pair-order-skipped',
+                tr.glyphs as string[],
+                {
+                    order: tr.order,
+                    deleted: tr.deleted,
+                    repeated: tr.repeated
+                }
+            );
         return p.v;
     }
     return p;
@@ -149,13 +155,48 @@ function clonePrelim(v: unknown): unknown {
     }
     return v;
 }
-function withDocMap<T>(m: Y.Map<unknown>, fn: (a: Y.Map<unknown>) => T): T {
-    if (m.doc && m.rustRefId > 0) return fn(m);
-    const d = new Y.Doc();
-    const r = d.getMap('r');
-    r.set('m', clonePrelim(m));
+function prelimFromJson(v: unknown): unknown {
+    if (!isPlainObject(v)) return v;
+    if ('__ym' in v && isPlainObject(v.__ym)) {
+        const m = new Y.Map<unknown>();
+        for (const [k, val] of Object.entries(v.__ym))
+            m.set(k, prelimFromJson(val));
+        return m;
+    }
+    if ('__ya' in v && Array.isArray(v.__ya)) {
+        const a = new Y.Array<unknown>();
+        a.push(v.__ya.map(prelimFromJson));
+        return a;
+    }
+    return v;
+}
+function withDocMap<T>(
+    m: YMapU,
+    fn: (h: number, r: number) => T,
+    syncBack = false,
+    ctx = 'Y.Doc write'
+): T {
+    if (hasDoc(m))
+        return syncBack
+            ? mTxn(m, fn, ctx)
+            : call(() => fn(m.doc!.handle, m.rustRefId), ctx);
+    const d = new Y.Doc(),
+        root = d.getMap('r');
+    root.set('m', clonePrelim(m));
     try {
-        return fn(r.get('m') as Y.Map<unknown>);
+        const a = root.get('m') as YMapU;
+        const out = syncBack
+            ? mTxn(a, fn, ctx)
+            : call(() => fn(a.doc!.handle, a.rustRefId), ctx);
+        if (syncBack) {
+            const next = P(
+                b().yrs_map_to_prelim_json(d.handle, a.rustRefId)
+            ) as { __ym: Rec };
+            for (const k of yMapKeys(m)) if (!(k in next.__ym)) m.delete(k);
+            for (const [k, v] of Object.entries(next.__ym))
+                m.set(k, prelimFromJson(v));
+        }
+        return out;
     } finally {
         d.destroy();
     }
@@ -187,142 +228,87 @@ export function decodePackedXY(packed: unknown): { x: number; y: number } {
         throw new TypeError('Packed node position must be "x y".');
     return { x, y };
 }
-export function encodeGeometryTopology(t: unknown): string {
+export const encodeGeometryTopology = (t: unknown): string => {
     try {
-        return b().ydoc_encode_geometry_topology(JSON.stringify(t));
+        return b().ydoc_encode_geometry_topology(J(t));
     } catch (e) {
         throw new TypeError(e instanceof Error ? e.message : String(e));
     }
-}
-export function decodeGeometryTopology(raw: unknown): Record<string, unknown> {
+};
+export function decodeGeometryTopology(raw: unknown): Rec {
     if (typeof raw !== 'string')
         throw new TypeError('geometryTopology must be a JSON string.');
     try {
-        return JSON.parse(b().ydoc_decode_geometry_topology(raw));
+        return P(b().ydoc_decode_geometry_topology(raw));
     } catch (e) {
         throw new TypeError(e instanceof Error ? e.message : String(e));
     }
 }
-export function splitShapesForYDoc(shapes: unknown[]): {
-    topology: { v: number; g: number; shapes: unknown[] };
-    positions: Record<string, string>;
-    shapeData: Record<string, Record<string, unknown>>;
-} {
+export const splitShapesForYDoc = (shapes: unknown[]) => {
     ensureShapeIds(shapes);
-    try {
-        return JSON.parse(
-            b().ydoc_split_shapes_for_ydoc(JSON.stringify(shapes))
-        );
-    } catch (e) {
-        rethrowRust(e);
-    }
-}
-export function reconstructShapesFromGeometry(
-    topology: unknown,
-    positions: Record<string, unknown>,
-    shapeData: Record<string, unknown>
-): Record<string, unknown>[] {
-    try {
-        return JSON.parse(
+    return call(() => P(b().ydoc_split_shapes_for_ydoc(J(shapes)))) as {
+        topology: { v: number; g: number; shapes: unknown[] };
+        positions: Record<string, string>;
+        shapeData: Record<string, Rec>;
+    };
+};
+export const reconstructShapesFromGeometry = (
+    topo: unknown,
+    pos: Rec,
+    sd: Rec
+): Rec[] =>
+    call(() =>
+        P(
             b().ydoc_reconstruct_shapes_from_geometry(
-                JSON.stringify(topology),
-                JSON.stringify(positions ?? {}),
-                JSON.stringify(shapeData ?? {})
+                J(topo),
+                J(pos ?? {}),
+                J(sd ?? {})
             )
-        );
-    } catch (e) {
-        rethrowRust(e);
-    }
-}
-function reqChildMap(m: Y.Map<unknown>, k: string): Y.Map<unknown> {
-    const c = yMapGet(m, k);
-    if (!isYMap(c))
-        throw new DrawingGeometryIntegrityError(
-            c === undefined
-                ? `The drawing’s geometry has no ${k} map.`
-                : `The drawing’s ${k} is not a map.`
-        );
-    return c;
-}
+        )
+    );
+
 export function writeDrawingGeometry(
-    dm: Y.Map<unknown>,
+    dm: YMapU,
     shapes: unknown[],
-    toY: (v: unknown) => unknown = (v) => v,
+    _toY?: (v: unknown) => unknown,
     _rm?: unknown
 ): void {
     ensureShapeIds(shapes);
-    if (dm.doc && dm.rustRefId > 0) {
-        runTxn(dm.doc, () => {
-            if (!yMapHas(dm, DRAWING_GEOMETRY_TOPOLOGY_KEY))
+    withDocMap(
+        dm,
+        (h, r) => {
+            if (hasDoc(dm) && !yMapHas(dm, DRAWING_GEOMETRY_TOPOLOGY_KEY))
                 for (const k of [
                     DRAWING_NODE_POSITIONS_KEY,
                     DRAWING_SHAPE_DATA_KEY
                 ])
                     if (!isYMap(yMapGet(dm, k))) lateChild(dm, k);
-            b().yrs_map_write_drawing_geometry(
-                dm.doc!.handle,
-                dm.rustRefId,
-                JSON.stringify(shapes)
-            );
-        });
-        return;
-    }
-    const { topology, positions, shapeData } = splitShapesForYDoc(shapes);
-    const prevRaw = yMapGet(dm, DRAWING_GEOMETRY_TOPOLOGY_KEY);
-    const prev = prevRaw !== undefined ? decodeGeometryTopology(prevRaw) : null;
-    topology.g = (Number(prev?.g) || 0) + 1;
-    dm.set(DRAWING_GEOMETRY_TOPOLOGY_KEY, encodeGeometryTopology(topology));
-    const ensure = (k: string) => {
-        const c = yMapGet(dm, k);
-        if (isYMap(c)) return c;
-        if (prev)
-            throw new DrawingGeometryIntegrityError(
-                `The drawing’s geometry has no ${k} map.`
-            );
-        const child = new Y.Map<unknown>();
-        dm.set(k, child);
-        return child;
-    };
-    const pos = ensure(DRAWING_NODE_POSITIONS_KEY),
-        sd = ensure(DRAWING_SHAPE_DATA_KEY);
-    for (const [k, v] of Object.entries(positions)) pos.set(k, v);
-    for (const [k, v] of Object.entries(shapeData)) sd.set(k, toY(v));
+            b().yrs_map_write_drawing_geometry(h, r, J(shapes));
+        },
+        true
+    );
 }
-export function assertDrawingGeometryComplete(m: Y.Map<unknown>): void {
-    withDocMap(m, (a) => {
-        try {
-            b().yrs_map_assert_drawing_geometry_complete(
-                a.doc!.handle,
-                a.rustRefId
-            );
-        } catch (e) {
-            rethrowRust(e);
-        }
+export const assertDrawingGeometryComplete = (m: YMapU): void =>
+    withDocMap(m, (h, r) => b().yrs_map_assert_drawing_geometry_complete(h, r));
+export const readDrawingGeometry = (m: YMapU): Rec[] | null =>
+    withDocMap(m, (h, r) => {
+        const raw = b().yrs_map_read_drawing_geometry(h, r);
+        return raw == null ? null : P(raw);
     });
-}
-export function readDrawingGeometry(
-    m: Y.Map<unknown>
-): Record<string, unknown>[] | null {
-    return withDocMap(m, (a) => {
-        try {
-            const raw = b().yrs_map_read_drawing_geometry(
-                a.doc!.handle,
-                a.rustRefId
-            );
-            return raw == null ? null : JSON.parse(raw);
-        } catch (e) {
-            rethrowRust(e);
-        }
-    });
-}
 export function writeNodePosition(
-    m: Y.Map<unknown>,
+    m: YMapU,
     nodeId: string,
     x: number,
     y: number
 ): void {
-    const pos = reqChildMap(m, DRAWING_NODE_POSITIONS_KEY),
-        packed = encodePackedXY(x, y);
+    const pos = yMapGet(m, DRAWING_NODE_POSITIONS_KEY);
+    if (!isYMap(pos))
+        throw new DrawingGeometryIntegrityError(
+            pos === undefined
+                ? `The drawing’s geometry has no ${DRAWING_NODE_POSITIONS_KEY} map.`
+                : `The drawing’s ${DRAWING_NODE_POSITIONS_KEY} is not a map.`
+        );
+    const packed = encodePackedXY(x, y);
     if (yMapGet(pos, nodeId) !== packed) pos.set(nodeId, packed);
 }
 export const topologyEqualsForNodes = (
@@ -344,7 +330,7 @@ export const topologyEqualsForNodes = (
     });
 export function normalizeValueForYDocWrite(value: unknown): unknown {
     if (!isPlainObject(value)) return value;
-    const rec = omitRestingDrawingRuntimeKeys(value as Record<string, unknown>);
+    const rec = omitRestingDrawingRuntimeKeys(value as Rec);
     if ('Path' in rec || 'Component' in rec)
         throw new TypeError(
             'Wrapped shapes are not allowed before writing to Y.Doc.'
@@ -365,78 +351,34 @@ export function normalizeValueForYDocWrite(value: unknown): unknown {
     }
     return rec;
 }
-export function drawingToYMap(data: Record<string, unknown>): Y.Map<unknown> {
-    const map = new Y.Map<unknown>();
+export function drawingToYMap(data: Rec): YMapU {
     const clean = toRestingDrawingJson(data, { context: 'Y.Doc write' });
-    for (const [k, v] of Object.entries(clean))
-        if (
-            k !== 'shapes' &&
-            k !== 'anchors' &&
-            k !== 'guides' &&
-            k !== DRAWING_FORMAT_SPECIFIC_KEY
-        )
-            map.set(k, toYType(v));
-    writeDrawingFormatSpecific(map, clean[DRAWING_FORMAT_SPECIFIC_KEY]);
-    writeDrawingGeometry(
-        map,
-        Array.isArray(clean.shapes) ? clean.shapes : [],
-        toYType
-    );
-    for (const key of ['anchors', 'guides'] as const) {
-        const items = Array.isArray(clean[key])
-            ? (clean[key] as unknown[])
-            : [];
-        const seen = new Set<string>();
-        for (const item of items) {
-            if (!isPlainObject(item))
-                throw new RestingDrawingWriteError(
-                    `an entry of ${key} is not a plain object`,
-                    'Y.Doc write'
-                );
-            const id =
-                typeof item.id === 'string' && item.id
-                    ? item.id
-                    : generateStableId();
-            if (seen.has(id))
-                throw new RestingDrawingWriteError(
-                    `${key} entry “${id}” appears twice`,
-                    'Y.Doc write'
-                );
-            seen.add(id);
-            item.id = id;
-        }
-        applyIndexedMapArray(map, key, items);
-    }
-    return map;
+    if (Array.isArray(clean.shapes)) ensureShapeIds(clean.shapes);
+    return prelimFromJson(
+        call(() => P(b().ydoc_drawing_to_prelim_json(J(clean))))
+    ) as YMapU;
 }
-export function writeDrawingFormatSpecific(
-    m: Y.Map<unknown>,
-    val: unknown
-): void {
+export function writeDrawingFormatSpecific(m: YMapU, val: unknown): void {
     if (val !== undefined && val !== null && !isPlainObject(val))
         throw new RestingDrawingWriteError(
             'drawing format_specific is not a plain object',
             'Y.Doc write'
         );
-    if (m.doc && m.rustRefId > 0) {
-        if (
-            runTxn(m.doc, () =>
+    if (
+        withDocMap(
+            m,
+            (h, r) =>
                 b().yrs_map_write_drawing_format_specific(
-                    m.doc!.handle,
-                    m.rustRefId,
-                    val == null ? '' : JSON.stringify(val)
-                )
-            )
+                    h,
+                    r,
+                    val == null ? '' : J(val)
+                ),
+            true
         )
-            lateChild(m, DRAWING_FORMAT_SPECIFIC_KEY);
-        return;
-    }
-    const fs = new Y.Map<unknown>();
-    if (isPlainObject(val))
-        for (const [k, v] of Object.entries(val)) fs.set(k, toYType(v));
-    m.set(DRAWING_FORMAT_SPECIFIC_KEY, fs);
+    )
+        if (hasDoc(m)) lateChild(m, DRAWING_FORMAT_SPECIFIC_KEY);
 }
-export function ensureGlyphDrawingsMap(gm: Y.Map<unknown>): Y.Map<unknown> {
+export function ensureGlyphDrawingsMap(gm: YMapU): YMapU {
     const ex = gm.get('layers');
     if (isYMap(ex)) return ex;
     const g = yMapGet(gm, 'name'),
@@ -447,7 +389,7 @@ export function ensureGlyphDrawingsMap(gm: Y.Map<unknown>): Y.Map<unknown> {
             : `The drawings${lbl} are not stored as a map keyed by drawing id.`
     );
 }
-export function createGlyphDrawingsMap(gm: Y.Map<unknown>): Y.Map<unknown> {
+export function createGlyphDrawingsMap(gm: YMapU): YMapU {
     if (gm.get('layers') !== undefined)
         throw new MissingDrawingError(
             'This glyph already has drawings; they are created only once, with the glyph.'
@@ -459,14 +401,14 @@ export function createGlyphDrawingsMap(gm: Y.Map<unknown>): Y.Map<unknown> {
     return d;
 }
 export function applyDrawingDelta(
-    fontMap: Y.Map<unknown>,
+    fontMap: YMapU,
     glyphName: string,
     drawingId: string,
-    data: Record<string, unknown>
+    data: Rec
 ): void {
-    const glyphs = fontMap.get('glyphs');
-    const gm = isYMap(glyphs)
-        ? glyphs.get(glyphName)
+    const gs = fontMap.get('glyphs');
+    const gm = isYMap(gs)
+        ? gs.get(glyphName)
         : fontMap.get('layers') !== undefined ||
             fontMap.get('name') === glyphName
           ? fontMap
@@ -477,105 +419,65 @@ export function applyDrawingDelta(
         );
     const drawings = ensureGlyphDrawingsMap(gm),
         dm = drawings.get(drawingId);
-    const checkId = (id: unknown) => {
-        if (id !== undefined && id !== drawingId)
-            throw new RestingDrawingWriteError(
-                `drawing id “${String(id)}” does not match its key “${drawingId}”`,
-                'Y.Doc write'
-            );
-    };
-    if (!isYMap(dm)) {
-        checkId(data.id);
-        drawings.set(drawingId, drawingToYMap(data));
-        return;
-    }
     const clean = toRestingDrawingJson(data, {
-        existing: { is_background: dm.get('is_background') },
-        mode: 'delta',
+        existing: isYMap(dm)
+            ? { is_background: dm.get('is_background') }
+            : undefined,
+        mode: isYMap(dm) ? 'delta' : 'replace',
         context: 'Y.Doc write'
     });
-    checkId(clean.id);
-    mergeDrawingDeltaIntoYMap(
-        dm,
-        normalizeValueForYDocWrite(clean) as Record<string, unknown>
+    if (Array.isArray(clean.shapes)) ensureShapeIds(clean.shapes);
+    const late = withDocMap(
+        fontMap,
+        (h, r) =>
+            P(
+                b().yrs_map_apply_drawing_delta(
+                    h,
+                    r,
+                    glyphName,
+                    drawingId,
+                    J(normalizeValueForYDocWrite(clean))
+                )
+            ) as string[],
+        true
     );
+    if (isYMap(dm)) for (const k of late) lateChild(dm, k);
 }
 export function mergeDrawingDeltaIntoYMap(
-    dm: Y.Map<unknown>,
-    delta: Record<string, unknown>,
-    _w?: (m: Y.Map<unknown>, k: string, v: unknown) => void
+    dm: YMapU,
+    delta: Rec,
+    _w?: (m: YMapU, k: string, v: unknown) => void
 ): void {
-    if (!dm.doc || dm.rustRefId <= 0) return;
-    const late = runTxn(
-        dm.doc,
-        () =>
-            JSON.parse(
-                b().yrs_map_merge_drawing_delta(
-                    dm.doc!.handle,
-                    dm.rustRefId,
-                    JSON.stringify(delta)
-                )
-            ) as string[]
-    );
-    for (const k of late) lateChild(dm, k);
+    if (!hasDoc(dm)) return;
+    for (const k of mTxn(
+        dm,
+        (h, r) => P(b().yrs_map_merge_drawing_delta(h, r, J(delta))) as string[]
+    ))
+        lateChild(dm, k);
 }
 export function buildDrawingDiffDeltaWithOldValues(
-    drawing: Record<string, unknown>,
-    base: Record<string, unknown> | null | undefined,
+    drawing: Rec,
+    base: Rec | null | undefined,
     drawingId: string,
-    clone: <T>(v: T) => T,
+    _clone: <T>(v: T) => T,
     opts?: {
         preserveOmittedFields?: boolean;
         includeOldValues?: boolean;
         isEqual?: (a: unknown, b: unknown) => boolean;
     }
-): {
-    delta: Record<string, unknown>;
-    oldValues: Record<string, unknown>;
-} | null {
-    const delta: Record<string, unknown> = { id: drawingId },
-        oldValues: Record<string, unknown> = {};
-    const incOld = opts?.includeOldValues !== false,
-        eq = opts?.isEqual ?? isDeepEqual;
-    const skip = (k: string) =>
-        RT_KEYS.has(k) || YMAP_INFRASTRUCTURE_KEYS.has(k);
-    const col = (k: string) =>
-        k === 'shapes' || k === 'anchors' || k === 'guides';
-    let changed = false;
-    const ents = Object.entries(drawing);
-    for (const [k, v] of [
-        ...ents.filter(([k]) => !col(k)),
-        ...ents.filter(([k]) => col(k))
-    ]) {
-        if (skip(k) || eq(v, base?.[k])) continue;
-        delta[k] = clone(v);
-        if (incOld)
-            oldValues[k] =
-                base?.[k] !== undefined
-                    ? clone(base[k])
-                    : ID_KEYS.has(k)
-                      ? undefined
-                      : col(k)
-                        ? []
-                        : null;
-        changed = true;
-    }
-    if (!opts?.preserveOmittedFields) {
-        for (const k of Object.keys(base || {})) {
-            if (k === 'id' || skip(k) || ID_KEYS.has(k) || k in drawing)
-                continue;
-            const bv = base?.[k];
-            if (col(k) && Array.isArray(bv) && !bv.length) continue;
-            delta[k] = col(k) ? [] : null;
-            if (incOld) oldValues[k] = clone(bv);
-            changed = true;
-        }
-    }
-    return changed ? { delta, oldValues } : null;
+): { delta: Rec; oldValues: Rec } | null {
+    const raw = b().ydoc_build_drawing_diff_delta(
+        J(drawing),
+        base ? J(base) : undefined,
+        drawingId,
+        Boolean(opts?.preserveOmittedFields),
+        opts?.includeOldValues !== false
+    );
+    return raw ? P(raw) : null;
 }
 export const buildDrawingDiffDelta = (
-    d: Record<string, unknown>,
-    base: Record<string, unknown> | null | undefined,
+    d: Rec,
+    base: Rec | null | undefined,
     id: string,
     clone: <T>(v: T) => T
 ) =>
@@ -584,172 +486,66 @@ export const buildDrawingDiffDelta = (
     })?.delta ?? null;
 
 export function applyIndexedMapArray(
-    m: Y.Map<unknown>,
+    m: YMapU,
     arrayKey: string,
     next: unknown[]
 ): void {
     const mp = INDEXED_MAP_KEYS[arrayKey];
     if (!mp) return;
-    if (m.doc && m.rustRefId > 0) {
-        const byId = m.get(mp.byId),
-            order = m.get(mp.order);
-        if (isYMap(byId) && isYArray(order)) {
-            const seen = new Set<string>(),
-                del: string[] = [],
-                rep: string[] = [];
-            let ok = true;
-            for (const raw of yArrayToArray(order)) {
-                if (typeof raw !== 'string') {
-                    ok = false;
-                    break;
-                }
-                if (seen.has(raw)) rep.push(raw);
-                else {
-                    seen.add(raw);
-                    if (yMapGet(byId, raw) === undefined) del.push(raw);
-                }
-            }
-            if (ok && (del.length || rep.length)) {
-                const g = drawingGlyph(m);
-                recordCollabTrace('keyed-pair-order-tidied', g ? [g] : [], {
-                    order: mp.order,
-                    deleted: del,
-                    repeated: rep
-                });
-            }
-        }
-        const late = runTxn(
-            m.doc,
-            () =>
-                JSON.parse(
-                    b().yrs_map_apply_indexed_array(
-                        m.doc!.handle,
-                        m.rustRefId,
-                        arrayKey,
-                        JSON.stringify(next)
-                    )
-                ) as string[]
-        );
-        for (const k of late) lateChild(m, k);
-        return;
+    const res = withDocMap(
+        m,
+        (h, r) =>
+            P(b().yrs_map_apply_indexed_array(h, r, arrayKey, J(next))) as {
+                late: string[];
+                deleted: string[];
+                repeated: string[];
+            },
+        true
+    );
+    if (hasDoc(m) && (res.deleted.length || res.repeated.length)) {
+        const g = drawingGlyph(m);
+        recordCollabTrace('keyed-pair-order-tidied', g ? [g] : [], {
+            order: mp.order,
+            deleted: res.deleted,
+            repeated: res.repeated
+        });
     }
-    const byId = new Y.Map<unknown>(),
-        order = new Y.Array<unknown>();
-    for (const item of next) {
-        const rec =
-            arrayKey === 'features' && Array.isArray(item)
-                ? { id: generateStableId(), tag: item[0], code: item[1] }
-                : isPlainObject(item)
-                  ? {
-                        ...item,
-                        id:
-                            typeof item.id === 'string' && item.id
-                                ? item.id
-                                : generateStableId()
-                    }
-                  : item;
-        const id = isPlainObject(rec) ? String(rec.id) : generateStableId();
-        byId.set(id, toYType(rec));
-        order.push([id]);
-    }
-    m.set(mp.byId, byId);
-    m.set(mp.order, order);
+    if (hasDoc(m)) for (const k of res.late) lateChild(m, k);
 }
-export function replaceYMapContents(
-    m: Y.Map<unknown>,
-    next: Record<string, unknown>
-): void {
-    const norm = normalizeValueForYDocWrite(next) as Record<string, unknown>;
-    if (m.doc && m.rustRefId > 0) {
-        runTxn(m.doc, () =>
-            b().yrs_map_replace_contents(
-                m.doc!.handle,
-                m.rustRefId,
-                JSON.stringify(norm)
-            )
-        );
-        return;
-    }
-    for (const k of yMapKeys(m))
-        if (!(k in norm) && !YMAP_INFRASTRUCTURE_KEYS.has(k)) m.delete(k);
-    for (const [k, v] of Object.entries(norm))
-        if (v !== undefined) m.set(k, toYType(v));
-}
+export const replaceYMapContents = (m: YMapU, next: Rec): void => {
+    const norm = normalizeValueForYDocWrite(next) as Rec;
+    withDocMap(m, (h, r) => b().yrs_map_replace_contents(h, r, J(norm)), true);
+};
 export function toYType(v: unknown): unknown {
     if (v instanceof Y.Map || v instanceof Y.Array)
         return toYType(fromYType(v));
-    if (Array.isArray(v)) {
-        const a = new Y.Array();
-        a.push(v.map(toYType));
-        return a;
-    }
-    if (isPlainObject(v)) {
-        const norm = normalizeValueForYDocWrite(v) as Record<string, unknown>;
-        if ('shapes' in norm && Array.isArray(norm.shapes))
-            return drawingToYMap(norm);
-        const map = new Y.Map(),
-            isFeats =
-                Array.isArray(norm.features) &&
-                (norm.classes !== undefined || norm.prefixes !== undefined);
-        for (const [k, item] of Object.entries(norm)) {
-            if (item === undefined || ('nodetype' in norm && k === 'id'))
-                continue;
-            if (isFeats && k === 'features' && Array.isArray(item))
-                applyIndexedMapArray(map, 'features', item);
-            else map.set(k, toYType(item));
-        }
-        return map;
-    }
-    return v;
+    if (v === undefined || v === null || typeof v !== 'object') return v;
+    if (isPlainObject(v) && 'shapes' in v && Array.isArray(v.shapes))
+        return drawingToYMap(v);
+    return prelimFromJson(
+        call(() =>
+            P(b().ydoc_value_to_prelim_json(J(normalizeValueForYDocWrite(v))))
+        )
+    );
 }
-export const fillGlyphYMap = (
-    g: Record<string, unknown>,
-    m: Y.Map<unknown>
-): void => {
-    if (m.doc && m.rustRefId > 0)
-        runTxn(
-            m.doc,
-            () =>
-                b().yrs_map_fill_glyph(
-                    m.doc!.handle,
-                    m.rustRefId,
-                    JSON.stringify(g)
-                ),
-            'glyph creation'
-        );
+export const fillGlyphYMap = (g: Rec, m: YMapU): void => {
+    if (hasDoc(m))
+        mTxn(m, (h, r) => b().yrs_map_fill_glyph(h, r, J(g)), 'glyph creation');
 };
-export const jsonToCoreFontMap = (
-    j: Record<string, unknown>,
-    m: Y.Map<unknown>
-): void => {
-    if (m.doc && m.rustRefId > 0)
-        runTxn(m.doc, () =>
-            b().yrs_map_json_to_core_font(
-                m.doc!.handle,
-                m.rustRefId,
-                JSON.stringify(j)
-            )
-        );
+export const jsonToCoreFontMap = (j: Rec, m: YMapU): void => {
+    if (hasDoc(m)) mTxn(m, (h, r) => b().yrs_map_json_to_core_font(h, r, J(j)));
 };
-export const jsonToYDoc = (
-    j: Record<string, unknown>,
-    m: Y.Map<unknown>
-): void => {
+export const jsonToYDoc = (j: Rec, m: YMapU): void => {
     if (Array.isArray(j.glyphs))
         for (const g of j.glyphs)
             if (isPlainObject(g) && Array.isArray(g.layers))
                 for (const l of g.layers)
                     if (isPlainObject(l) && Array.isArray(l.shapes))
                         ensureShapeIds(l.shapes);
-    if (m.doc && m.rustRefId > 0)
-        runTxn(
-            m.doc,
-            () =>
-                b().yrs_map_json_to_ydoc(
-                    m.doc!.handle,
-                    m.rustRefId,
-                    JSON.stringify(j)
-                ),
+    if (hasDoc(m))
+        mTxn(
+            m,
+            (h, r) => b().yrs_map_json_to_ydoc(h, r, J(j)),
             'glyph creation'
         );
 };
@@ -763,162 +559,134 @@ export function fromYType(v: unknown): unknown {
             typeof v._item?.parentSub === 'string'
                 ? v._item.parentSub
                 : undefined;
-        const drw = isDrawingMap(v),
-            g = drawingGlyph(v);
-        return withDocMap(v, (a) => {
-            try {
-                return parseRead(
-                    b().yrs_map_from_ytype(
-                        a.doc!.handle,
-                        a.rustRefId,
-                        sub,
-                        drw,
-                        g
-                    )
-                );
-            } catch (e) {
-                rethrowRust(e);
-            }
-        });
+        return withDocMap(v, (h, r) =>
+            parseRead(
+                b().yrs_map_from_ytype(
+                    h,
+                    r,
+                    sub,
+                    isDrawingMap(v),
+                    drawingGlyph(v)
+                )
+            )
+        );
     }
-    if (v instanceof Y.Array) {
-        if (v.doc && v.rustRefId > 0) {
-            try {
-                return parseRead(
-                    b().yrs_array_from_ytype(v.doc.handle, v.rustRefId)
-                );
-            } catch (e) {
-                rethrowRust(e);
-            }
-        }
-        return yArrayToArray(v).map(fromYType);
-    }
+    if (v instanceof Y.Array)
+        return hasDoc(v)
+            ? call(() =>
+                  parseRead(
+                      b().yrs_array_from_ytype(v.doc!.handle, v.rustRefId)
+                  )
+              )
+            : yArrayToArray(v).map(fromYType);
     return v;
 }
-export function fromYDrawing(v: unknown): unknown {
-    if (!(v instanceof Y.Map)) return fromYType(v);
-    const g = drawingGlyph(v);
-    return withDocMap(v, (a) => {
-        try {
-            return parseRead(
-                b().yrs_map_from_ydrawing(a.doc!.handle, a.rustRefId, g)
-            );
-        } catch (e) {
-            rethrowRust(e);
-        }
-    });
-}
+export const fromYDrawing = (v: unknown): unknown =>
+    v instanceof Y.Map
+        ? withDocMap(v, (h, r) =>
+              parseRead(b().yrs_map_from_ydrawing(h, r, drawingGlyph(v)))
+          )
+        : fromYType(v);
+
 export function readLiveIndexedPairIds(
-    byId: Y.Map<unknown>,
-    order: Y.Array<unknown>,
+    byId: YMapU,
+    order: YArrU,
     arrayKey: string
 ): string[] {
-    const mp = INDEXED_MAP_KEYS[arrayKey]!,
-        ids: string[] = [],
-        listed = new Set<string>();
-    for (const id of yArrayToArray(order)) {
-        if (typeof id !== 'string')
-            throw new MissingDrawingError(
-                `The ${arrayKey} are damaged in the document: ${mp.order} holds a value that is not an id.`
-            );
-        if (!listed.has(id)) {
-            listed.add(id);
-            if (yMapGet(byId, id) !== undefined) ids.push(id);
-        }
+    if (hasDoc(byId) && hasDoc(order))
+        return call(() =>
+            P(
+                b().yrs_read_indexed_pair_ids(
+                    byId.doc!.handle,
+                    byId.rustRefId,
+                    order.rustRefId,
+                    arrayKey
+                )
+            )
+        );
+    const d = new Y.Doc(),
+        r = d.getMap('r');
+    r.set('m', clonePrelim(byId));
+    r.set('a', clonePrelim(order));
+    try {
+        const m = r.get('m') as YMapU,
+            a = r.get('a') as YArrU;
+        return call(() =>
+            P(
+                b().yrs_read_indexed_pair_ids(
+                    d.handle,
+                    m.rustRefId,
+                    a.rustRefId,
+                    arrayKey
+                )
+            )
+        );
+    } finally {
+        d.destroy();
     }
-    for (const id of yMapKeys(byId))
-        if (!listed.has(id))
-            throw new MissingDrawingError(
-                `Indexed-map integrity error: ${mp.byId} holds ${arrayKey.replace(/s$/, '')} id ${id}, which ${mp.order} does not list.`
-            );
-    return ids;
 }
-export const yDocToJson = (m: Y.Map<unknown>): Record<string, unknown> =>
-    withDocMap(m, (a) => {
-        try {
-            return parseRead(
-                b().yrs_font_map_to_json(a.doc!.handle, a.rustRefId)
-            ) as Record<string, unknown>;
-        } catch (e) {
-            rethrowRust(e);
-        }
-    });
-
+export const yDocToJson = (m: YMapU): Rec =>
+    withDocMap(m, (h, r) => parseRead(b().yrs_font_map_to_json(h, r)) as Rec);
 export const ensureCoreUpdateHasGlyphsMap = (u: Uint8Array): Uint8Array =>
     ensureCoreHasGlyphsMapV1(u);
-
-export function getYPath(
-    root: Y.Map<unknown>,
-    path: (string | number)[]
-): unknown {
-    if (!root.doc || root.rustRefId <= 0) return undefined;
-    try {
-        const env = JSON.parse(
-            b().yrs_map_get_path(
-                root.doc.handle,
-                root.rustRefId,
-                JSON.stringify(path)
-            )
-        ) as {
-            kind: 'undefined' | 'ymap' | 'yarray' | 'value';
-            id?: number;
-            value?: unknown;
-            traces?: Array<{
-                arrayKey: string;
-                skippedIds: string[];
-                duplicateIds: string[];
-            }>;
-        };
-        for (const t of env.traces ?? [])
-            if (t.skippedIds.length || t.duplicateIds.length)
-                recordCollabTrace('keyed-pair-order-skipped', [], {
-                    order: INDEXED_MAP_KEYS[t.arrayKey]?.order,
-                    deleted: t.skippedIds,
-                    repeated: t.duplicateIds
-                });
-        if (env.kind === 'undefined') return undefined;
-        if (env.kind === 'ymap') return root.doc._wrapMap(env.id!);
-        if (env.kind === 'yarray') return root.doc._wrapArray(env.id!);
-        return env.value;
-    } catch (e) {
-        rethrowRust(e);
-    }
+export function getYPath(root: YMapU, path: (string | number)[]): unknown {
+    if (!hasDoc(root)) return undefined;
+    const env = call(() =>
+        P(b().yrs_map_get_path(root.doc!.handle, root.rustRefId, J(path)))
+    ) as {
+        kind: 'undefined' | 'ymap' | 'yarray' | 'value';
+        id?: number;
+        value?: unknown;
+        traces?: Array<{
+            arrayKey: string;
+            skippedIds: string[];
+            duplicateIds: string[];
+        }>;
+    };
+    for (const t of env.traces ?? [])
+        if (t.skippedIds.length || t.duplicateIds.length)
+            recordCollabTrace('keyed-pair-order-skipped', [], {
+                order: INDEXED_MAP_KEYS[t.arrayKey]?.order,
+                deleted: t.skippedIds,
+                repeated: t.duplicateIds
+            });
+    return env.kind === 'undefined'
+        ? undefined
+        : env.kind === 'ymap'
+          ? root.doc!._wrapMap(env.id!)
+          : env.kind === 'yarray'
+            ? root.doc!._wrapArray(env.id!)
+            : env.value;
 }
 export const stabilizeIndexedMapPath = (
-    root: Y.Map<unknown>,
+    root: YMapU,
     path: (string | number)[]
 ): (string | number)[] =>
-    root.doc && root.rustRefId > 0
-        ? JSON.parse(
+    hasDoc(root)
+        ? P(
               b().yrs_map_stabilize_indexed_path(
-                  root.doc.handle,
+                  root.doc!.handle,
                   root.rustRefId,
-                  JSON.stringify(path)
+                  J(path)
               )
           )
         : [...path];
 
-export function diffYArray(arr: Y.Array<unknown>, next: unknown[]): void {
-    if (arr.doc && arr.rustRefId > 0) {
-        runTxn(arr.doc, () =>
-            b().yrs_array_diff_json(
-                arr.doc!.handle,
-                arr.rustRefId,
-                JSON.stringify(next)
-            )
-        );
+export function diffYArray(arr: YArrU, next: unknown[]): void {
+    if (hasDoc(arr)) {
+        mTxn(arr, (h, r) => b().yrs_array_diff_json(h, r, J(next)));
         return;
     }
     if (arr.length > 0) arr.delete(0, arr.length);
     if (next.length > 0) arr.insert(0, next.map(toYType));
 }
 export function setYPath(
-    root: Y.Map<unknown>,
+    root: YMapU,
     path: (string | number)[],
     value: unknown,
     options?: { insert?: boolean }
 ): void {
-    if (!path.length || !root.doc || root.rustRefId <= 0) return;
+    if (!path.length || !hasDoc(root)) return;
     if (Array.isArray(value)) {
         const last = path[path.length - 1];
         if (last === 'shapes') ensureShapeIds(value);
@@ -929,50 +697,33 @@ export function setYPath(
     }
     const has = value !== undefined,
         norm = has ? normalizeValueForYDocWrite(value) : null;
-    const late = runTxn(
-        root.doc,
-        () =>
-            JSON.parse(
+    const late = mTxn(
+        root,
+        (h, r) =>
+            P(
                 b().yrs_map_set_path(
-                    root.doc!.handle,
-                    root.rustRefId,
-                    JSON.stringify(path),
-                    has ? JSON.stringify(norm) : '',
+                    h,
+                    r,
+                    J(path),
+                    has ? J(norm) : '',
                     has,
                     Boolean(options?.insert)
                 )
             ) as string[]
     );
     if (late.length) {
-        const layers =
-            path[0] === 'glyphs' && path[2] === 'layers'
-                ? (() => {
-                      const gs = root.get('glyphs'),
-                          g = isYMap(gs) ? gs.get(String(path[1])) : null;
-                      return isYMap(g) ? g.get('layers') : null;
-                  })()
-                : path[0] === 'layers'
-                  ? root.get('layers')
-                  : null;
-        const d = isYMap(layers)
-            ? layers.get(String(path[path[0] === 'glyphs' ? 3 : 1]))
-            : null;
+        const d = getYPath(
+            root,
+            path[0] === 'glyphs' ? path.slice(0, 4) : path.slice(0, 2)
+        );
         if (isYMap(d)) for (const k of late) lateChild(d, k);
     }
 }
-export function deleteYPath(
-    root: Y.Map<unknown>,
-    path: (string | number)[]
-): void {
-    if (!path.length || !root.doc || root.rustRefId <= 0) return;
-    runTxn(
-        root.doc,
-        () =>
-            b().yrs_map_delete_path(
-                root.doc!.handle,
-                root.rustRefId,
-                JSON.stringify(path)
-            ),
-        'Y.Doc delete'
-    );
-}
+export const deleteYPath = (root: YMapU, path: (string | number)[]): void => {
+    if (path.length && hasDoc(root))
+        mTxn(
+            root,
+            (h, r) => b().yrs_map_delete_path(h, r, J(path)),
+            'Y.Doc delete'
+        );
+};
