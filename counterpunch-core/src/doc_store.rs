@@ -1003,6 +1003,7 @@ impl RustDoc {
     ) -> Vec<SmolStr> {
         let mut modified: Vec<SmolStr> = Vec::with_capacity(delta.glyphs.len());
         let mut had_delete = false;
+        let mut had_insert = false;
         let mut updated_arcs: Vec<Arc<babelfont::Glyph>> = Vec::with_capacity(delta.glyphs.len());
 
         for (name, entry) in delta.glyphs {
@@ -1025,6 +1026,7 @@ impl RustDoc {
                             }
                         }
                     } else {
+                        had_insert = true;
                         let idx = self.glyphs.len();
                         self.glyph_index.insert(name, idx);
                         self.glyphs.push(GlyphSlot::Typed(TypedGlyph {
@@ -1118,7 +1120,7 @@ impl RustDoc {
         }
 
         self.revision += 1;
-        if meta_changed || had_delete {
+        if meta_changed || had_delete || had_insert {
             self.bump_topology_revision();
         }
         if meta_changed {
@@ -1561,6 +1563,14 @@ impl RustDoc {
     }
 
     pub fn set_path(&mut self, path: &[PathSeg], value: Value) -> bool {
+        let ok = self.set_path_inner(path, value);
+        if ok && path_may_affect_topology(path) {
+            self.bump_topology_revision();
+        }
+        ok
+    }
+
+    fn set_path_inner(&mut self, path: &[PathSeg], value: Value) -> bool {
         if path.is_empty() {
             if let Ok(next) = Self::from_value(value) {
                 self.meta = next.meta;
@@ -1569,6 +1579,7 @@ impl RustDoc {
                 self.revision += 1;
                 self.meta_revision += 1;
                 self.cached_header = None;
+                self.cached_shared = None;
                 return true;
             }
             return false;
@@ -1659,6 +1670,14 @@ impl RustDoc {
     }
 
     pub fn delete_path(&mut self, path: &[PathSeg]) -> bool {
+        let ok = self.delete_path_inner(path);
+        if ok && path_may_affect_topology(path) {
+            self.bump_topology_revision();
+        }
+        ok
+    }
+
+    fn delete_path_inner(&mut self, path: &[PathSeg]) -> bool {
         if path.is_empty() {
             return false;
         }
@@ -1733,6 +1752,14 @@ impl RustDoc {
     }
 
     pub fn array_push(&mut self, path: &[PathSeg], value: Value) -> i32 {
+        let len = self.array_push_inner(path, value);
+        if len >= 0 && path_may_affect_topology(path) {
+            self.bump_topology_revision();
+        }
+        len
+    }
+
+    fn array_push_inner(&mut self, path: &[PathSeg], value: Value) -> i32 {
         if let Some(PathSeg::Key(k)) = path.first() {
             if k == "glyphs" {
                 if path.len() == 1 {
@@ -1766,6 +1793,20 @@ impl RustDoc {
     }
 
     pub fn array_splice(
+        &mut self,
+        path: &[PathSeg],
+        start: usize,
+        delete_count: usize,
+        items: Vec<Value>,
+    ) -> Option<Vec<Value>> {
+        let removed = self.array_splice_inner(path, start, delete_count, items)?;
+        if path_may_affect_topology(path) {
+            self.bump_topology_revision();
+        }
+        Some(removed)
+    }
+
+    fn array_splice_inner(
         &mut self,
         path: &[PathSeg],
         start: usize,
@@ -3076,6 +3117,46 @@ fn typed_glyph_path_f64(t: &TypedGlyph, sub: &[PathSeg]) -> Option<f64> {
         }
         _ => None,
     }
+}
+
+/// CW-12: Return `true` if a path write/delete/push/splice may alter the reverse
+/// component or metrics-key dependency graph (`cached_dep_maps`).
+fn path_may_affect_topology(path: &[PathSeg]) -> bool {
+    let Some(PathSeg::Key(root)) = path.first() else {
+        return true;
+    };
+    if root == "glyphs" {
+        if path.len() <= 2 {
+            return true;
+        }
+        let PathSeg::Key(field) = &path[2] else {
+            return true;
+        };
+        return match field.as_str() {
+            "name" | "format_specific" => true,
+            "layers" => {
+                if path.len() <= 4 {
+                    return true;
+                }
+                let PathSeg::Key(layer_field) = &path[4] else {
+                    return true;
+                };
+                match layer_field.as_str() {
+                    "width" | "height" | "anchors" | "guides" => false,
+                    "shapes" => {
+                        // Editing a path's `nodes` does not alter component references or metrics keys.
+                        !matches!(path.get(6), Some(PathSeg::Key(k)) if k == "nodes")
+                    }
+                    _ => true,
+                }
+            }
+            _ => false,
+        };
+    }
+    matches!(
+        root.as_str(),
+        "masters" | "first_kern_groups" | "second_kern_groups" | "glyphOrder"
+    )
 }
 
 fn set_glyph_slot_path(slot: &mut GlyphSlot, sub: &[PathSeg], value: Value) -> bool {
@@ -4541,5 +4622,95 @@ mod tests {
         } else {
             panic!("expected component");
         }
+    }
+
+    #[test]
+    fn cw12_dependency_maps_invalidated_on_glyph_add_and_metrics_key_write() {
+        let font_json = serde_json::json!({
+            "upm": 1000,
+            "version": [1, 0],
+            "axes": [],
+            "masters": [
+                { "id": "m1", "name": { "dflt": "Regular" }, "location": {}, "metrics": {}, "kerning": {}, "guides": [] }
+            ],
+            "instances": [],
+            "glyphs": [
+                {
+                    "name": "q",
+                    "exported": true,
+                    "category": "Base",
+                    "codepoints": [113],
+                    "layers": [
+                        { "id": "m1", "width": 500, "master": { "type": "DefaultForMaster", "master": "m1" }, "shapes": [], "anchors": [], "guides": [] }
+                    ]
+                },
+                {
+                    "name": "existing",
+                    "exported": true,
+                    "category": "Base",
+                    "codepoints": [],
+                    "layers": [
+                        { "id": "m1", "width": 500, "master": { "type": "DefaultForMaster", "master": "m1" }, "shapes": [], "anchors": [], "guides": [] }
+                    ]
+                }
+            ]
+        });
+
+        let mut doc = RustDoc::from_value(font_json).expect("open doc");
+
+        // 1. Warm cached_dep_maps before `dep` exists.
+        let maps0 = doc.dependency_maps().expect("initial dependency_maps");
+        assert!(maps0.metrics_rev.get("q").is_none());
+
+        // 2. Hydrate a new glyph `dep` referencing `=q` via `array_push`.
+        let dep_json = serde_json::json!({
+            "name": "dep",
+            "exported": true,
+            "category": "Base",
+            "codepoints": [],
+            "format_specific": {
+                "metric_left": "=q",
+                "metric_right": "=q"
+            },
+            "layers": [
+                { "id": "m1", "width": 500, "master": { "type": "DefaultForMaster", "master": "m1" }, "shapes": [], "anchors": [], "guides": [] }
+            ]
+        });
+        assert!(doc.array_push(&[PathSeg::Key("glyphs".into())], dep_json) > 0);
+
+        let maps1 = doc.dependency_maps().expect("post-push dependency_maps");
+        let q_deps = maps1
+            .metrics_rev
+            .get("q")
+            .expect("CW-12: q must have metrics-key dependents after hydrating dep");
+        assert!(
+            q_deps.iter().any(|g| g == "dep"),
+            "CW-12: dep must be in q's metrics_rev, got {:?}",
+            q_deps
+        );
+
+        // 3. Updating `format_specific.metric_left` on an existing glyph via `set_path`
+        //    must also invalidate cached_dep_maps.
+        assert!(doc.set_path(
+            &[
+                PathSeg::Key("glyphs".into()),
+                PathSeg::Key("existing".into()),
+                PathSeg::Key("format_specific".into()),
+                PathSeg::Key("metric_left".into()),
+            ],
+            serde_json::json!("=q"),
+        ));
+        let maps2 = doc
+            .dependency_maps()
+            .expect("post-metrics-key dependency_maps");
+        let q_deps2 = maps2
+            .metrics_rev
+            .get("q")
+            .expect("CW-12: q must still have dependents");
+        assert!(
+            q_deps2.iter().any(|g| g == "existing"),
+            "CW-12: existing must be in q's metrics_rev after set_path, got {:?}",
+            q_deps2
+        );
     }
 }
