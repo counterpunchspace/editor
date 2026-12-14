@@ -15613,25 +15613,29 @@ export class PatchSyncEngine {
         }> = [];
         const reconstructedNames = new Set<string>();
         const reconstructedIds = new Set<string>();
+        const findExistingGlyph = (
+            glyphName: string,
+            glyphId?: string
+        ): Unsafe => {
+            const maps = ensureExistingGlyphMaps();
+            const existingById = glyphId
+                ? maps.byId.get(String(glyphId))
+                : undefined;
+            const existingByName = maps.byName.get(glyphName);
+            return (
+                existingById ??
+                (existingByName &&
+                (!glyphId ||
+                    !existingByName.id ||
+                    String(existingByName.id) === String(glyphId))
+                    ? existingByName
+                    : undefined)
+            );
+        };
         for (const glyphName of orderedGlyphNames) {
             const glyphId = this._glyphIdByName.get(glyphName);
             const existingGlyph = needsExistingScan
-                ? (() => {
-                      const maps = ensureExistingGlyphMaps();
-                      const existingById = glyphId
-                          ? maps.byId.get(String(glyphId))
-                          : undefined;
-                      const existingByName = maps.byName.get(glyphName);
-                      return (
-                          existingById ??
-                          (existingByName &&
-                          (!glyphId ||
-                              !existingByName.id ||
-                              String(existingByName.id) === String(glyphId))
-                              ? existingByName
-                              : undefined)
-                      );
-                  })()
+                ? findExistingGlyph(glyphName, glyphId)
                 : undefined;
             const shard = glyphId ? this._glyphShards.get(glyphId) : undefined;
             const liveDoc = shard?.kind === 'live' ? shard.doc : undefined;
@@ -15739,22 +15743,7 @@ export class PatchSyncEngine {
         } of reconstructed) {
             const existingGlyph =
                 needsExistingScan || preserveExisting
-                    ? (() => {
-                          const maps = ensureExistingGlyphMaps();
-                          const existingById = glyphId
-                              ? maps.byId.get(glyphId)
-                              : undefined;
-                          const existingByName = maps.byName.get(glyphName);
-                          return (
-                              existingById ??
-                              (existingByName &&
-                              (!glyphId ||
-                                  !existingByName.id ||
-                                  String(existingByName.id) === String(glyphId))
-                                  ? existingByName
-                                  : undefined)
-                          );
-                      })()
+                    ? findExistingGlyph(glyphName, glyphId)
                     : undefined;
             if (preserveExisting && existingGlyph) {
                 this._stampOrderedGlyphName(existingGlyph, glyphName);

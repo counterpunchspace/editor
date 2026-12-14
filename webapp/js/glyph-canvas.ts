@@ -5651,13 +5651,9 @@ class GlyphCanvas {
                     return;
                 }
             }
-            const flushPromise =
-                GlyphCanvas.prototype.flushPendingKeyboardPreviewIfNeeded.call(
-                    this
-                );
-            if (flushPromise) {
-                await flushPromise;
-            }
+            await GlyphCanvas.prototype.awaitPendingKeyboardPreviewFlush.call(
+                this
+            );
             if (action === 'delete-drawing' && target.layerId) {
                 await this.outlineEditor.deleteDrawingById(target.layerId, {
                     glyphName: target.glyphName,
@@ -6853,6 +6849,16 @@ class GlyphCanvas {
         return this.outlineEditor.flushPendingKeyboardPreviewCommit?.() ?? null;
     }
 
+    private async awaitPendingKeyboardPreviewFlush(): Promise<void> {
+        const flushPromise =
+            GlyphCanvas.prototype.flushPendingKeyboardPreviewIfNeeded.call(
+                this
+            );
+        if (flushPromise) {
+            await flushPromise;
+        }
+    }
+
     private preparePropertyPanelDrawing(options?: {
         skipIfDragging?: boolean;
     }): Drawing | null | Promise<Drawing | null> {
@@ -6878,13 +6884,7 @@ class GlyphCanvas {
         component: Component,
         reference: string
     ): Promise<void> {
-        const flushPromise =
-            GlyphCanvas.prototype.flushPendingKeyboardPreviewIfNeeded.call(
-                this
-            );
-        if (flushPromise) {
-            await flushPromise;
-        }
+        await GlyphCanvas.prototype.awaitPendingKeyboardPreviewFlush.call(this);
         if (!reference || component.reference === reference) {
             this.updatePropertyPanel();
             return;
@@ -7395,13 +7395,7 @@ class GlyphCanvas {
         label: string,
         mutate: () => void
     ): Promise<void> {
-        const flushPromise =
-            GlyphCanvas.prototype.flushPendingKeyboardPreviewIfNeeded.call(
-                this
-            );
-        if (flushPromise) {
-            await flushPromise;
-        }
+        await GlyphCanvas.prototype.awaitPendingKeyboardPreviewFlush.call(this);
         if (this.outlineEditor.draggingSomething) {
             return;
         }
@@ -9118,18 +9112,12 @@ class GlyphCanvas {
             return;
         }
 
-        if (window.fontManager?.isLocalSparseFont?.()) {
-            const blockers =
-                window.patchSyncEngine?.listSparseKerningWriteBlockers?.(
-                    context.station.id || '',
-                    context.selectedFirstKey,
-                    context.selectedSecondKey,
-                    context.isRTL
-                ) ?? [];
-            if (blockers.length > 0) {
-                await window.fontManager.ensureLocalGlyphsHydrated(blockers);
-            }
-        }
+        await this.ensureSparseKerningBlockersHydrated(
+            context.station.id || '',
+            context.selectedFirstKey,
+            context.selectedSecondKey,
+            context.isRTL
+        );
 
         // Write now when no kerning compile is pending; otherwise the pacer
         // writes the latest value once it lands. The compile that follows
@@ -9173,6 +9161,47 @@ class GlyphCanvas {
         }
     }
 
+    private isReadyTextModeKerningContext(
+        context: TextModeKerningContext
+    ): context is TextModeKerningContext & {
+        status: 'ready';
+        station: NonNullable<TextModeKerningContext['station']>;
+        selectedFirstKey: string;
+        selectedSecondKey: string;
+    } {
+        return (
+            context.status === 'ready' &&
+            Boolean(
+                context.station &&
+                context.selectedFirstKey &&
+                context.selectedSecondKey
+            )
+        );
+    }
+
+    private async ensureSparseKerningBlockersHydrated(
+        stationId: string,
+        firstKey: string,
+        secondKey: string,
+        isRTL: boolean
+    ): Promise<boolean> {
+        if (!window.fontManager?.isLocalSparseFont?.()) {
+            return false;
+        }
+        const blockers =
+            window.patchSyncEngine?.listSparseKerningWriteBlockers?.(
+                stationId,
+                firstKey,
+                secondKey,
+                isRTL
+            ) ?? [];
+        if (blockers.length === 0) {
+            return false;
+        }
+        await window.fontManager.ensureLocalGlyphsHydrated(blockers);
+        return true;
+    }
+
     private async nudgeTextModeKerningValue(delta: number): Promise<void> {
         let context = this.getCurrentTextModeKerningContext();
         if (
@@ -9188,33 +9217,20 @@ class GlyphCanvas {
             ]);
             context = this.getCurrentTextModeKerningContext();
         }
-        if (
-            context.status !== 'ready' ||
-            !context.station ||
-            !context.selectedFirstKey ||
-            !context.selectedSecondKey
-        ) {
+        if (!this.isReadyTextModeKerningContext(context)) {
             return;
         }
-        if (window.fontManager?.isLocalSparseFont?.()) {
-            const blockers =
-                window.patchSyncEngine?.listSparseKerningWriteBlockers?.(
-                    context.station.id || '',
-                    context.selectedFirstKey,
-                    context.selectedSecondKey,
-                    context.isRTL
-                ) ?? [];
-            if (blockers.length > 0) {
-                await window.fontManager.ensureLocalGlyphsHydrated(blockers);
-                context = this.getCurrentTextModeKerningContext();
-                if (
-                    context.status !== 'ready' ||
-                    !context.station ||
-                    !context.selectedFirstKey ||
-                    !context.selectedSecondKey
-                ) {
-                    return;
-                }
+        if (
+            await this.ensureSparseKerningBlockersHydrated(
+                context.station.id || '',
+                context.selectedFirstKey,
+                context.selectedSecondKey,
+                context.isRTL
+            )
+        ) {
+            context = this.getCurrentTextModeKerningContext();
+            if (!this.isReadyTextModeKerningContext(context)) {
+                return;
             }
         }
 
@@ -9887,26 +9903,15 @@ class GlyphCanvas {
             return false;
         }
         const context = this.getCurrentTextModeKerningContext();
-        if (
-            context.status !== 'ready' ||
-            !context.station ||
-            !context.selectedFirstKey ||
-            !context.selectedSecondKey
-        ) {
+        if (!this.isReadyTextModeKerningContext(context)) {
             return false;
         }
-        if (window.fontManager?.isLocalSparseFont?.()) {
-            const blockers =
-                window.patchSyncEngine?.listSparseKerningWriteBlockers?.(
-                    context.station.id || '',
-                    context.selectedFirstKey,
-                    context.selectedSecondKey,
-                    context.isRTL
-                ) ?? [];
-            if (blockers.length > 0) {
-                void window.fontManager.ensureLocalGlyphsHydrated(blockers);
-            }
-        }
+        void this.ensureSparseKerningBlockersHydrated(
+            context.station.id || '',
+            context.selectedFirstKey,
+            context.selectedSecondKey,
+            context.isRTL
+        );
         const startValue = context.selectedValue ?? 0;
         this.textModeKerningHandleDrag = {
             startClientX: e.clientX,
@@ -12766,6 +12771,37 @@ let editingFontCompiledHandler: ((e: Event) => void) | null = null;
 let fontCompiledHandler: ((e: Event) => void) | null = null;
 let editingFontApplyQueue: Promise<void> = Promise.resolve();
 let latestAppliedEditingRevision: number = -1;
+let pendingDeferredFeaturesUiRaf = false;
+let pendingDeferredPropertiesUiRaf = false;
+
+function scheduleDeferredFeaturesUiUpdate(): void {
+    if (pendingDeferredFeaturesUiRaf) return;
+    pendingDeferredFeaturesUiRaf = true;
+    requestAnimationFrame(() => {
+        pendingDeferredFeaturesUiRaf = false;
+        void window.glyphCanvas?.featuresManager?.updateFeaturesUI?.();
+    });
+}
+
+function scheduleDeferredPropertiesUiUpdate(): void {
+    if (pendingDeferredPropertiesUiRaf) return;
+    pendingDeferredPropertiesUiRaf = true;
+    requestAnimationFrame(() => {
+        pendingDeferredPropertiesUiRaf = false;
+        const currentGc = window.glyphCanvas;
+        if (!currentGc) return;
+        const oe = currentGc.outlineEditor;
+        const skipAutoSelectMatchingDrawing = Boolean(
+            oe?.active &&
+            oe.selectedDrawingId &&
+            oe.drawingData &&
+            oe.findMatchingDrawingForActiveEdit?.()?.id === oe.selectedDrawingId
+        );
+        void currentGc.updatePropertiesUI({
+            skipAutoSelectMatchingDrawing
+        });
+    });
+}
 
 function adoptOwnedFontBytes(bytes: Uint8Array): Uint8Array {
     if (
@@ -12792,6 +12828,8 @@ function clearStuckIdleViewLock(): void {
 // Set up listener for compiled fonts
 function setupFontLoadingListener() {
     console.log('🔧 Setting up font loading listeners...');
+    pendingDeferredFeaturesUiRaf = false;
+    pendingDeferredPropertiesUiRaf = false;
 
     // Remove any existing listeners to prevent duplicates
     if (editingFontCompiledHandler) {
@@ -13075,9 +13113,7 @@ function setupFontLoadingListener() {
                         if (gc.featuresManager) {
                             gc.featuresManager.editingFontBytes =
                                 detail.fontBytes;
-                            requestAnimationFrame(() => {
-                                void gc.featuresManager?.updateFeaturesUI?.();
-                            });
+                            scheduleDeferredFeaturesUiUpdate();
                         }
                         return;
                     }
@@ -13087,7 +13123,8 @@ function setupFontLoadingListener() {
                     const deferFeaturesUiUpdate =
                         !isDragActive &&
                         gc.initialFontLoaded &&
-                        detail?.editType !== 'feature';
+                        detail?.editType !== 'feature' &&
+                        detail?.changeSource !== 'feature-code';
                     if (gc.featuresManager) {
                         gc.featuresManager.editingFontBytes = detail.fontBytes;
                         if (!isDragActive && !deferFeaturesUiUpdate) {
@@ -13109,6 +13146,12 @@ function setupFontLoadingListener() {
                         );
                     }
 
+                    const deferPropertiesUiUpdate =
+                        !isDragActive &&
+                        gc.initialFontLoaded &&
+                        !deferredCommittedSidebearingRender &&
+                        !deferredIdleViewLock;
+
                     const setFontSpanId = timelineSpanStart(
                         'canvas.editingFontCompiled.setFont'
                     );
@@ -13116,13 +13159,14 @@ function setupFontLoadingListener() {
                         skipInitialShape: true,
                         skipInitialShapeRender: true,
                         // The deferred sidebearing path owns the one final
-                        // anchored render after recomposition. Updating the
-                        // properties UI here would render after setFont's
-                        // first shape and before that final render.
+                        // anchored render after recomposition, and post-load
+                        // full compiles defer properties UI until post-paint
+                        // rAF so shaping and painting land first.
                         skipPropertiesUIUpdate:
                             isDragActive ||
                             deferredCommittedSidebearingRender ||
-                            deferredIdleViewLock
+                            deferredIdleViewLock ||
+                            deferPropertiesUiUpdate
                     });
                     timelineSpanEnd(setFontSpanId);
                     timelineMark('canvas.editingFontCompiled.fontApplied');
@@ -13163,9 +13207,10 @@ function setupFontLoadingListener() {
                     }
                     gc.renderSuppressed = false;
                     if (deferFeaturesUiUpdate && gc.featuresManager) {
-                        requestAnimationFrame(() => {
-                            void gc.featuresManager?.updateFeaturesUI?.();
-                        });
+                        scheduleDeferredFeaturesUiUpdate();
+                    }
+                    if (deferPropertiesUiUpdate) {
+                        scheduleDeferredPropertiesUiUpdate();
                     }
                 } else {
                     console.warn(

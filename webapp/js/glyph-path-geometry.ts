@@ -112,7 +112,7 @@ export type BoundsRect = {
     maxY: number;
 };
 
-type GlyphBounds = BoundsRect & { width: number; height: number };
+export type GlyphBounds = BoundsRect & { width: number; height: number };
 
 /**
  * Full inverse, including translation. Null when the linear part is singular.

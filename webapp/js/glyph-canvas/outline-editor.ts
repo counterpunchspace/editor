@@ -1927,21 +1927,63 @@ export class OutlineEditor {
         return glyphNames;
     }
 
+    private isDragLifecycleBusy(): boolean {
+        return Boolean(
+            this.isDragCommitInFlight ||
+            this.draggingSomething ||
+            this._hasOpenDragTransaction
+        );
+    }
+
+    private async settleActiveDragBeforeAction(
+        stillValid: () => boolean = () => this.active
+    ): Promise<boolean> {
+        if (!this.isDragLifecycleBusy()) {
+            return true;
+        }
+        await this.prepareForHistoryUndoRedo();
+        return stillValid();
+    }
+
+    private settlePendingKeyboardPreviewBeforeAction(reason: string): void {
+        if (this._keyboardPreviewCommitState?.kind === 'pending') {
+            this.commitPendingKeyboardPreviewNow(reason);
+        } else if (this.hasPendingKeyboardPreviewCommit()) {
+            void this.flushPendingKeyboardPreviewCommit();
+        }
+    }
+
+    private async flushKeyboardPreviewIfBusy(options?: {
+        includeDragCommitInFlight?: boolean;
+    }): Promise<boolean> {
+        const busy =
+            (options?.includeDragCommitInFlight && this.isDragCommitInFlight) ||
+            this.hasPendingKeyboardPreviewCommit() ||
+            (this._keyboardPreviewCommitState?.kind ?? 'idle') !== 'idle';
+        if (!busy) {
+            return false;
+        }
+        await this.flushPendingKeyboardPreviewCommit();
+        return true;
+    }
+
     private finishSyncTransactionIfNeeded(
         bridge: any,
         shouldStart: boolean,
-        failed: boolean
+        failed: boolean,
+        extraGlyphNames?: Iterable<string | null | undefined>
     ): void {
         if (!shouldStart) {
             return;
         }
-        if (failed && typeof bridge.abortTransaction === 'function') {
+        if (failed && typeof bridge?.abortTransaction === 'function') {
             bridge.abortTransaction({
                 restoreModel: true,
-                glyphNames: this.getActiveTransactionAbortGlyphNames()
+                glyphNames:
+                    this.getActiveTransactionAbortGlyphNames(extraGlyphNames)
             });
         } else {
-            bridge.endTransaction();
+            bridge?.endTransaction?.();
         }
     }
 
@@ -2575,15 +2617,8 @@ export class OutlineEditor {
     }
 
     async toggleBackgroundDrawingEditing(): Promise<boolean> {
-        if (
-            this.isDragCommitInFlight ||
-            this.draggingSomething ||
-            this._hasOpenDragTransaction
-        ) {
-            await this.prepareForHistoryUndoRedo();
-            if (!this.active) {
-                return false;
-            }
+        if (!(await this.settleActiveDragBeforeAction())) {
+            return false;
         }
         const currentDrawing = this.getCurrentDrawingModel();
         if (!currentDrawing) {
@@ -2631,15 +2666,8 @@ export class OutlineEditor {
     }
 
     private async copySelectedShapesToPairedDrawing(): Promise<boolean> {
-        if (
-            this.isDragCommitInFlight ||
-            this.draggingSomething ||
-            this._hasOpenDragTransaction
-        ) {
-            await this.prepareForHistoryUndoRedo();
-            if (!this.active) {
-                return false;
-            }
+        if (!(await this.settleActiveDragBeforeAction())) {
+            return false;
         }
         const sourceDrawing = this.getCurrentDrawingModel();
         if (!sourceDrawing) {
@@ -2741,20 +2769,11 @@ export class OutlineEditor {
                 failed = true;
                 throw error;
             } finally {
-                if (hasTransaction) {
-                    if (
-                        failed &&
-                        typeof bridge?.abortTransaction === 'function'
-                    ) {
-                        bridge.abortTransaction({
-                            restoreModel: true,
-                            glyphNames:
-                                this.getActiveTransactionAbortGlyphNames()
-                        });
-                    } else {
-                        bridge?.endTransaction?.();
-                    }
-                }
+                this.finishSyncTransactionIfNeeded(
+                    bridge,
+                    hasTransaction,
+                    failed
+                );
             }
             return true;
         } catch (error) {
@@ -3007,13 +3026,9 @@ export class OutlineEditor {
         if (this.pathBooleanInFlight || !this.active) {
             return false;
         }
-        if (
-            this.isDragCommitInFlight ||
-            this.hasPendingKeyboardPreviewCommit() ||
-            (this._keyboardPreviewCommitState?.kind ?? 'idle') !== 'idle'
-        ) {
-            await this.flushPendingKeyboardPreviewCommit();
-        }
+        await this.flushKeyboardPreviewIfBusy({
+            includeDragCommitInFlight: true
+        });
         if (!this.active) {
             return false;
         }
@@ -3741,13 +3756,9 @@ export class OutlineEditor {
             return false;
         }
 
-        if (
-            this.isDragCommitInFlight ||
-            this.hasPendingKeyboardPreviewCommit() ||
-            (this._keyboardPreviewCommitState?.kind ?? 'idle') !== 'idle'
-        ) {
-            await this.flushPendingKeyboardPreviewCommit();
-        }
+        await this.flushKeyboardPreviewIfBusy({
+            includeDragCommitInFlight: true
+        });
         if (!this.active) {
             return false;
         }
@@ -7790,20 +7801,12 @@ export class OutlineEditor {
             failed = true;
             throw error;
         } finally {
-            if (startedTransaction) {
-                if (failed && typeof bridge.abortTransaction === 'function') {
-                    bridge.abortTransaction({
-                        restoreModel: true,
-                        glyphNames: this.getActiveTransactionAbortGlyphNames(
-                            finalChangedDrawingTargets.map(
-                                (target) => target.glyphName
-                            )
-                        )
-                    });
-                } else {
-                    bridge.endTransaction();
-                }
-            }
+            this.finishSyncTransactionIfNeeded(
+                bridge,
+                startedTransaction,
+                failed,
+                finalChangedDrawingTargets.map((target) => target.glyphName)
+            );
         }
 
         this.syncEditToolAvailability();
@@ -11912,10 +11915,7 @@ export class OutlineEditor {
     }
 
     private flushPendingEditsBeforeModeChange(): Promise<boolean> | null {
-        const needsDragFlush =
-            this.isDragCommitInFlight ||
-            this.draggingSomething ||
-            this._hasOpenDragTransaction;
+        const needsDragFlush = this.isDragLifecycleBusy();
         const needsKeyboardFlush = this.hasPendingKeyboardPreviewCommit();
         if (!needsDragFlush && !needsKeyboardFlush) {
             return null;
@@ -12039,18 +12039,10 @@ export class OutlineEditor {
 
     onSliderMouseDown() {
         if (!this.active) return;
-        if (
-            this.isDragCommitInFlight ||
-            this.draggingSomething ||
-            this._hasOpenDragTransaction
-        ) {
+        if (this.isDragLifecycleBusy()) {
             return;
         }
-        if (this._keyboardPreviewCommitState?.kind === 'pending') {
-            this.commitPendingKeyboardPreviewNow('axis-slider');
-        } else if (this.hasPendingKeyboardPreviewCommit()) {
-            void this.flushPendingKeyboardPreviewCommit();
-        }
+        this.settlePendingKeyboardPreviewBeforeAction('axis-slider');
         this.captureInterpolationBboxCenterAnchor();
         // Remember if preview was already on (from keyboard toggle)
         this.previewModeBeforeSlider = this.isPreviewMode;
@@ -12078,12 +12070,10 @@ export class OutlineEditor {
             selectedDrawingId: this.selectedDrawingId
         });
         this._deferredSliderChangeAfterDragCommit = null;
-        if (
-            this.active &&
-            (this.isDragCommitInFlight ||
-                this.hasPendingKeyboardPreviewCommit())
-        ) {
-            await this.flushPendingKeyboardPreviewCommit();
+        if (this.active) {
+            await this.flushKeyboardPreviewIfBusy({
+                includeDragCommitInFlight: true
+            });
         }
         if (this.active && this.isPreviewMode) {
             // Only exit preview mode if we entered it via slider
@@ -12162,11 +12152,7 @@ export class OutlineEditor {
     // Real-time interpolation during slider movement
     // Skip interpolation if in preview mode (HarfBuzz handles interpolation)
     onSliderChange(axisTag: string, value: number) {
-        if (
-            this.isDragCommitInFlight ||
-            this.draggingSomething ||
-            this._hasOpenDragTransaction
-        ) {
+        if (this.isDragLifecycleBusy()) {
             const pendingCommit = this._activeDragCommitPromise;
             if (pendingCommit) {
                 const alreadyScheduled = Boolean(
@@ -12184,9 +12170,7 @@ export class OutlineEditor {
                         if (
                             deferred &&
                             this.active &&
-                            !this.isDragCommitInFlight &&
-                            !this.draggingSomething &&
-                            !this._hasOpenDragTransaction
+                            !this.isDragLifecycleBusy()
                         ) {
                             this.onSliderChange(
                                 deferred.axisTag,
@@ -12212,11 +12196,7 @@ export class OutlineEditor {
 
         // Save current state before leaving a selected drawing (once per session).
         // Stay selected when the slider is still on that stored location.
-        if (this._keyboardPreviewCommitState?.kind === 'pending') {
-            this.commitPendingKeyboardPreviewNow('axis-slider');
-        } else if (this.hasPendingKeyboardPreviewCommit()) {
-            void this.flushPendingKeyboardPreviewCommit();
-        }
+        this.settlePendingKeyboardPreviewBeforeAction('axis-slider');
         if (this.selectedDrawingId !== null) {
             if (
                 this.escapeState.save(
@@ -18739,11 +18719,10 @@ export class OutlineEditor {
         const savedTarget = this.canvasContextMenuTarget;
         let restoredTarget = false;
         if (
-            this.isDragCommitInFlight ||
-            this.hasPendingKeyboardPreviewCommit() ||
-            (this._keyboardPreviewCommitState?.kind ?? 'idle') !== 'idle'
+            await this.flushKeyboardPreviewIfBusy({
+                includeDragCommitInFlight: true
+            })
         ) {
-            await this.flushPendingKeyboardPreviewCommit();
             if (this.canvasContextMenuTarget === null && savedTarget !== null) {
                 this.canvasContextMenuTarget = savedTarget;
                 restoredTarget = true;
@@ -19651,16 +19630,9 @@ export class OutlineEditor {
             failed = true;
             throw error;
         } finally {
-            if (failed && typeof bridge.abortTransaction === 'function') {
-                bridge.abortTransaction({
-                    restoreModel: true,
-                    glyphNames: this.getActiveTransactionAbortGlyphNames([
-                        glyph.name
-                    ])
-                });
-            } else {
-                bridge.endTransaction();
-            }
+            this.finishSyncTransactionIfNeeded(bridge, true, failed, [
+                glyph.name
+            ]);
         }
     }
 
@@ -21228,16 +21200,7 @@ export class OutlineEditor {
             failed = true;
             throw error;
         } finally {
-            if (hasTransaction) {
-                if (failed && typeof bridge.abortTransaction === 'function') {
-                    bridge.abortTransaction({
-                        restoreModel: true,
-                        glyphNames: this.getActiveTransactionAbortGlyphNames()
-                    });
-                } else {
-                    bridge.endTransaction();
-                }
-            }
+            this.finishSyncTransactionIfNeeded(bridge, hasTransaction, failed);
             if (failed) {
                 this.revertLiveSidebearingSessionAdvances();
                 if (
@@ -21627,22 +21590,10 @@ export class OutlineEditor {
      * neighbor configurations (line-line, line-curve, curve-curve).
      */
     async deleteSelectedNodes(): Promise<void> {
-        if (
-            this.isDragCommitInFlight ||
-            this.draggingSomething ||
-            this._hasOpenDragTransaction
-        ) {
-            await this.prepareForHistoryUndoRedo();
-            if (!this.active) {
-                return;
-            }
+        if (!(await this.settleActiveDragBeforeAction())) {
+            return;
         }
-        if (
-            this.hasPendingKeyboardPreviewCommit() ||
-            (this._keyboardPreviewCommitState?.kind ?? 'idle') !== 'idle'
-        ) {
-            await this.flushPendingKeyboardPreviewCommit();
-        }
+        await this.flushKeyboardPreviewIfBusy();
         const ctx = this.getActiveDrawingContext();
         const currentDrawingData = this.getCurrentDrawingDataFromStack();
         const hasPointSelection = this.selectedPoints.length > 0;
@@ -21966,25 +21917,20 @@ export class OutlineEditor {
             }
         } catch (error) {
             failed = true;
-            if (hasTransaction) {
-                if (typeof bridge?.abortTransaction === 'function') {
-                    bridge.abortTransaction({
-                        restoreModel: true,
-                        glyphNames:
-                            this.getActiveTransactionAbortGlyphNames(
-                                affectedGlyphNames
-                            )
-                    });
-                } else {
-                    bridge?.endTransaction?.();
-                }
-            }
+            this.finishSyncTransactionIfNeeded(
+                bridge,
+                hasTransaction,
+                true,
+                affectedGlyphNames
+            );
             recoverRefusedEdit(this, error);
             return;
         } finally {
-            if (hasTransaction && !failed) {
-                bridge?.endTransaction?.();
-            }
+            this.finishSyncTransactionIfNeeded(
+                bridge,
+                hasTransaction && !failed,
+                false
+            );
         }
 
         this.syncCurrentExactDrawingDataFromModel();
@@ -22694,15 +22640,8 @@ export class OutlineEditor {
     }
 
     private async cycleRootFeatureVariations(moveUp: boolean): Promise<void> {
-        if (
-            this.isDragCommitInFlight ||
-            this.draggingSomething ||
-            this._hasOpenDragTransaction
-        ) {
-            await this.prepareForHistoryUndoRedo();
-            if (!this.active) {
-                return;
-            }
+        if (!(await this.settleActiveDragBeforeAction())) {
+            return;
         }
         const featureVariations =
             this.getRootGlyphModel()?.featureVariations || [];
@@ -22786,11 +22725,7 @@ export class OutlineEditor {
 
     async selectDrawing(drawing: Babelfont.Layer | Drawing): Promise<void> {
         const wasActive = this.active;
-        if (
-            this.isDragCommitInFlight ||
-            this.draggingSomething ||
-            this._hasOpenDragTransaction
-        ) {
+        if (this.isDragLifecycleBusy()) {
             await this.prepareForHistoryUndoRedo();
         }
         await this.flushPendingKeyboardPreviewCommit();
@@ -23055,7 +22990,7 @@ export class OutlineEditor {
     /**
      * Stored drawing at the current slider location for the glyph being edited.
      */
-    private findMatchingDrawingForActiveEdit(): Babelfont.Layer | null {
+    findMatchingDrawingForActiveEdit(): Babelfont.Layer | null {
         const parsedStack = this.parseGlyphStack();
         const rootGlyphName = this.getAuthoringRootGlyphName();
         const activeGlyphName = this.isEditingComponent()
@@ -24560,14 +24495,11 @@ export class OutlineEditor {
         }
 
         if (
-            this.isDragCommitInFlight ||
-            this.draggingSomething ||
-            this._hasOpenDragTransaction
+            !(await this.settleActiveDragBeforeAction(() =>
+                this.isEditingComponent()
+            ))
         ) {
-            await this.prepareForHistoryUndoRedo();
-            if (!this.isEditingComponent()) {
-                return false;
-            }
+            return false;
         }
 
         if ((this._keyboardPreviewCommitState?.kind ?? 'idle') !== 'idle') {

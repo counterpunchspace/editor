@@ -203,7 +203,8 @@ import {
     lerpPoint,
     normalizeAffineTransform,
     transformPointWithAffine,
-    type ComponentShapeResolver
+    type ComponentShapeResolver,
+    type GlyphBounds
 } from './glyph-path-geometry';
 import {
     designspaceLocationsMatch,
@@ -555,14 +556,7 @@ type AutomaticCompositionAttachment = {
 
 type AutomaticCompositionLayout = {
     placements: AutomaticCompositionPlacement[];
-    baseBounds: {
-        minX: number;
-        minY: number;
-        maxX: number;
-        maxY: number;
-        width: number;
-        height: number;
-    } | null;
+    baseBounds: GlyphBounds | null;
     baseAdvanceWidth: number;
 };
 
@@ -11549,14 +11543,7 @@ export class Drawing extends ArrayElementBase {
             points: Array<{ x: number; y: number }>;
             type: 'line' | 'quadratic' | 'cubic';
         }>
-    ): {
-        minX: number;
-        minY: number;
-        maxX: number;
-        maxY: number;
-        width: number;
-        height: number;
-    } | null {
+    ): GlyphBounds | null {
         let minX = Infinity;
         let minY = Infinity;
         let maxX = -Infinity;
@@ -11602,39 +11589,18 @@ export class Drawing extends ArrayElementBase {
     static calculatePathBounds(pathData: {
         nodes?: Unsafe[];
         closed?: boolean;
-    }): {
-        minX: number;
-        minY: number;
-        maxX: number;
-        maxY: number;
-        width: number;
-        height: number;
-    } | null {
+    }): GlyphBounds | null {
         return calculateGlyphPathBounds(pathData);
     }
 
     static calculateShapeBounds(
         shapes: Unsafe[] | undefined,
         parentTransform: number[] = [1, 0, 0, 1, 0, 0]
-    ): {
-        minX: number;
-        minY: number;
-        maxX: number;
-        maxY: number;
-        width: number;
-        height: number;
-    } | null {
+    ): GlyphBounds | null {
         return calculateGlyphShapeBounds(shapes, parentTransform);
     }
 
-    static calculateSvgPathBounds(pathData: string): {
-        minX: number;
-        minY: number;
-        maxX: number;
-        maxY: number;
-        width: number;
-        height: number;
-    } | null {
+    static calculateSvgPathBounds(pathData: string): GlyphBounds | null {
         if (!pathData) {
             return null;
         }
@@ -11825,14 +11791,7 @@ export class Drawing extends ArrayElementBase {
         font?: Font,
         stationId?: string,
         matchingSource?: Drawing
-    ): {
-        minX: number;
-        minY: number;
-        maxX: number;
-        maxY: number;
-        width: number;
-        height: number;
-    } | null {
+    ): GlyphBounds | null {
         let bounds = null;
 
         // Get all paths (we need to use the static flattenComponents for compatibility)
@@ -11945,14 +11904,7 @@ export class Drawing extends ArrayElementBase {
      * @param includeAnchors - If true, include anchors in the bounding box calculation (default: false)
      * @returns Bounding box {minX, minY, maxX, maxY, width, height} or null if no geometry
      */
-    getBoundingBox(includeAnchors: boolean = false): {
-        minX: number;
-        minY: number;
-        maxX: number;
-        maxY: number;
-        width: number;
-        height: number;
-    } | null {
+    getBoundingBox(includeAnchors: boolean = false): GlyphBounds | null {
         const addr = this._getRustDocAddress();
         if (addr && !this._virtualBackgroundOwner) {
             const raw = getRustDocBackend().doc_drawing_bounds(

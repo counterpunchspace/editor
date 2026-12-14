@@ -117,11 +117,6 @@ export interface RustDocBackend {
         tx: number,
         ty: number
     ): boolean;
-    doc_get_drawing_render_buffer(
-        handle: number,
-        glyphIdx: number,
-        layerIdx: number
-    ): Float64Array;
     doc_glyph_drawing_indices(handle: number, glyphIdx: number): Int32Array;
     doc_drawing_path_indices(
         handle: number,

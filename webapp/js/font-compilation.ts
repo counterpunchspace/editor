@@ -1816,15 +1816,37 @@ export class FontCompilation {
         });
     }
 
+    private shouldPreserveLocalFont(options?: {
+        preserveLocalFont?: boolean;
+    }): boolean {
+        return (
+            options?.preserveLocalFont ??
+            (this._ownsLocalSparseFontCache &&
+                window.fontManager?.isLocalSparseFont?.() === true)
+        );
+    }
+
+    private publishSharedFontForSeed(
+        handle: number,
+        options?: { preserveLocalFont?: boolean }
+    ): Record<string, unknown> {
+        publishRustDocToSharedActiveFont(
+            handle,
+            this.shouldPreserveLocalFont(options)
+        );
+        return {
+            type: 'syncSharedFont',
+            changedGlyphs: [],
+            metaChanged: true
+        };
+    }
+
     private buildWorkerDocumentPayload(
         type: 'seedYdoc' | 'replaceYdocDocuments',
         documents: Array<{ documentId: string; bytes: Uint8Array }>,
         options?: { preserveLocalFont?: boolean }
     ): Record<string, unknown> {
-        const preserveLocalFont =
-            options?.preserveLocalFont ??
-            (this._ownsLocalSparseFontCache &&
-                window.fontManager?.isLocalSparseFont?.() === true);
+        const preserveLocalFont = this.shouldPreserveLocalFont(options);
         return {
             type,
             ...(preserveLocalFont ? { preserveLocalFont: true } : undefined),
@@ -1845,16 +1867,7 @@ export class FontCompilation {
                     'seedWorkerFromSharedMemory requires active shared-memory unified mode'
                 );
             }
-            const preserveLocalFont =
-                options?.preserveLocalFont ??
-                (this._ownsLocalSparseFontCache &&
-                    window.fontManager?.isLocalSparseFont?.() === true);
-            publishRustDocToSharedActiveFont(handle, preserveLocalFont);
-            return {
-                type: 'syncSharedFont',
-                changedGlyphs: [],
-                metaChanged: true
-            };
+            return this.publishSharedFontForSeed(handle, options);
         });
     }
 
@@ -1872,16 +1885,7 @@ export class FontCompilation {
         await this.runSeedWorkerMutation(() => {
             const handle = this.getActiveRustDocHandle();
             if (handle !== null && this.isSharedMemoryUnifiedMode()) {
-                const preserveLocalFont =
-                    options?.preserveLocalFont ??
-                    (this._ownsLocalSparseFontCache &&
-                        window.fontManager?.isLocalSparseFont?.() === true);
-                publishRustDocToSharedActiveFont(handle, preserveLocalFont);
-                return {
-                    type: 'syncSharedFont',
-                    changedGlyphs: [],
-                    metaChanged: true
-                };
+                return this.publishSharedFontForSeed(handle, options);
             }
             return this.buildWorkerDocumentPayload(
                 'seedYdoc',
@@ -1904,10 +1908,7 @@ export class FontCompilation {
         }
         const handle = this.getActiveRustDocHandle();
         if (handle !== null && this.isSharedMemoryUnifiedMode()) {
-            const preserveLocalFont =
-                options?.preserveLocalFont ??
-                (this._ownsLocalSparseFontCache &&
-                    window.fontManager?.isLocalSparseFont?.() === true);
+            const preserveLocalFont = this.shouldPreserveLocalFont(options);
             await this.syncSharedFont({
                 changedGlyphs: [],
                 metaChanged: !preserveLocalFont,

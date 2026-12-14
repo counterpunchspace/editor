@@ -5895,6 +5895,21 @@ describe('GlyphCanvas property panel metrics edits', () => {
             ).not.toHaveBeenCalled();
             expect(pendingFrames.length).toBeGreaterThan(0);
 
+            // Multiple deferred compiles before rAF fires coalesce to one updateFeaturesUI call (PM-49)
+            const bytes1b = new Uint8Array([1, 2, 4]);
+            window.dispatchEvent(
+                new CustomEvent('editingFontCompiled', {
+                    detail: {
+                        fontBytes: bytes1b,
+                        compilationMode: 'full',
+                        dragActive: false,
+                        editType: 'outline'
+                    }
+                })
+            );
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            await new Promise((resolve) => setTimeout(resolve, 0));
+
             while (pendingFrames.length) {
                 pendingFrames.shift()();
             }
@@ -5924,9 +5939,137 @@ describe('GlyphCanvas property panel metrics edits', () => {
                 'shapeText',
                 'repaint'
             ]);
+
+            // PM-49: changeSource === 'feature-code' with editType: null also runs updateFeaturesUI synchronously before setFont
+            order.length = 0;
+            const bytes3 = new Uint8Array([7, 8, 9]);
+            window.dispatchEvent(
+                new CustomEvent('editingFontCompiled', {
+                    detail: {
+                        fontBytes: bytes3,
+                        compilationMode: 'full',
+                        dragActive: false,
+                        editType: null,
+                        changeSource: 'feature-code'
+                    }
+                })
+            );
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            await new Promise((resolve) => setTimeout(resolve, 0));
+
+            expect(order).toEqual([
+                'updateFeaturesUI',
+                'setFont',
+                'shapeText',
+                'repaint'
+            ]);
         } finally {
             global.requestAnimationFrame = originalRequestAnimationFrame;
             setFontSpy.mockRestore();
+        }
+    });
+
+    test('PM-50: editingFontCompiled defers updatePropertiesUI to coalesced post-paint rAF after initial load', async () => {
+        const { setupFontLoadingListener } = require('../js/glyph-canvas');
+        setupFontLoadingListener();
+
+        const originalRequestAnimationFrame = global.requestAnimationFrame;
+        const pendingFrames = [];
+        global.requestAnimationFrame = jest.fn((callback) => {
+            pendingFrames.push(callback);
+            return pendingFrames.length;
+        });
+
+        const order = [];
+        const setFontSpy = jest
+            .spyOn(canvas, 'setFont')
+            .mockImplementation(async (_bytes, options) => {
+                order.push({ step: 'setFont', options });
+            });
+        const updatePropsSpy = jest
+            .spyOn(canvas, 'updatePropertiesUI')
+            .mockImplementation(async (options) => {
+                order.push({ step: 'updatePropertiesUI', options });
+            });
+        canvas.initialFontLoaded = true;
+        canvas.textRunEditor.shapeText = jest.fn(() => {
+            order.push({ step: 'shapeText' });
+        });
+        canvas.requestRepaintAfterCompile = jest.fn(() => {
+            order.push({ step: 'repaint' });
+        });
+        canvas.featuresManager.updateFeaturesUI = jest.fn(async () => {});
+
+        canvas.outlineEditor.active = true;
+        canvas.outlineEditor.selectedDrawingId = 'drawing-1';
+        canvas.outlineEditor.drawingData = { shapes: [] };
+        canvas.outlineEditor.findMatchingDrawingForActiveEdit = jest.fn(() => ({
+            id: 'drawing-1'
+        }));
+
+        try {
+            // Two full compiles in the same frame coalesce to one post-paint updatePropertiesUI
+            for (const bytes of [
+                new Uint8Array([1, 2, 3]),
+                new Uint8Array([4, 5, 6])
+            ]) {
+                window.dispatchEvent(
+                    new CustomEvent('editingFontCompiled', {
+                        detail: {
+                            fontBytes: bytes,
+                            compilationMode: 'full',
+                            dragActive: false,
+                            editType: 'outline'
+                        }
+                    })
+                );
+            }
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            await new Promise((resolve) => setTimeout(resolve, 0));
+
+            expect(setFontSpy).toHaveBeenCalledTimes(2);
+            expect(setFontSpy.mock.calls[0][1]).toEqual(
+                expect.objectContaining({ skipPropertiesUIUpdate: true })
+            );
+            expect(updatePropsSpy).not.toHaveBeenCalled();
+
+            while (pendingFrames.length) {
+                pendingFrames.shift()();
+            }
+            expect(updatePropsSpy).toHaveBeenCalledTimes(1);
+            expect(updatePropsSpy).toHaveBeenCalledWith({
+                skipAutoSelectMatchingDrawing: true
+            });
+
+            // When selectedDrawingId no longer matches active edit, fall back to false
+            updatePropsSpy.mockClear();
+            canvas.outlineEditor.findMatchingDrawingForActiveEdit = jest.fn(
+                () => ({ id: 'drawing-2' })
+            );
+            window.dispatchEvent(
+                new CustomEvent('editingFontCompiled', {
+                    detail: {
+                        fontBytes: new Uint8Array([7, 8, 9]),
+                        compilationMode: 'full',
+                        dragActive: false,
+                        editType: 'outline'
+                    }
+                })
+            );
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            await new Promise((resolve) => setTimeout(resolve, 0));
+
+            while (pendingFrames.length) {
+                pendingFrames.shift()();
+            }
+            expect(updatePropsSpy).toHaveBeenCalledTimes(1);
+            expect(updatePropsSpy).toHaveBeenCalledWith({
+                skipAutoSelectMatchingDrawing: false
+            });
+        } finally {
+            global.requestAnimationFrame = originalRequestAnimationFrame;
+            setFontSpy.mockRestore();
+            updatePropsSpy.mockRestore();
         }
     });
 
