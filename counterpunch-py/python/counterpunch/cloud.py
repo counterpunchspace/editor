@@ -45,65 +45,8 @@ TRANSIENT_RETRY_DELAYS = (0.15, 0.35, 0.75, 1.5)
 
 
 def decode_collab_live_frames(data: bytes) -> list[bytes]:
-    """Decode binary framed response from `GET /room/:id/shards/:path/live`.
-
-    Each outer frame is a 16-byte big-endian header `(u32 type, u64 logId, u32 len)`
-    followed by `len` bytes of payload:
-      - type 1: checkpoint metadata JSON (ignored here)
-      - type 2: tail chunk frame with 12-byte header `(u32 chunkIndex, u32 totalChunks, u32 txnLen)`
-        + `txnLen`-byte UTF-8 transaction ID + raw Yjs v1 update chunk bytes
-      - type 3: terminal frame
-    """
-    updates: list[bytes] = []
-    pending_chunks: dict[str, tuple[list[bytes | None], int]] = {}
-    pos = 0
-    n = len(data)
-    while pos + 16 <= n:
-        frame_type, log_id, payload_len = struct.unpack_from(">IQI", data, pos)
-        pos += 16
-        end = pos + payload_len
-        if end > n:
-            raise RuntimeError(
-                f"Truncated collab live frame at byte {pos - 16} (claimed {payload_len} bytes)"
-            )
-        payload = data[pos:end]
-        pos = end
-        if frame_type == 2 and payload:
-            if len(payload) < 12:
-                raise RuntimeError(
-                    f"Collab live tail row {log_id} shorter than 12-byte chunk header ({len(payload)} bytes)"
-                )
-            chunk_index, total_chunks_raw, txn_len = struct.unpack_from(">III", payload, 0)
-            total_chunks = max(1, total_chunks_raw)
-            if 12 + txn_len > len(payload):
-                raise RuntimeError(
-                    f"Collab live tail row {log_id} txnLen {txn_len} exceeds payload length {len(payload)}"
-                )
-            if chunk_index >= total_chunks:
-                raise RuntimeError(
-                    f"Collab live tail row {log_id} has chunkIndex {chunk_index} >= totalChunks {total_chunks}"
-                )
-            txn_id = payload[12 : 12 + txn_len].decode("utf-8", errors="replace")
-            blob = payload[12 + txn_len :]
-            if total_chunks <= 1:
-                if blob:
-                    updates.append(blob)
-            else:
-                key = txn_id or str(log_id)
-                chunks, received = pending_chunks.get(key, ([None] * total_chunks, 0))
-                if chunks[chunk_index] is None:
-                    chunks[chunk_index] = blob
-                    received += 1
-                if received == total_chunks:
-                    pending_chunks.pop(key, None)
-                    assembled = b"".join(c for c in chunks if c is not None)
-                    if assembled:
-                        updates.append(assembled)
-                else:
-                    pending_chunks[key] = (chunks, received)
-        elif frame_type == 3:
-            break
-    return updates
+    """Decode binary framed response from `GET /room/:id/shards/:path/live` via Rust core."""
+    return [bytes(b) for b in _core.decode_collab_live_frames_py(bytes(data))]
 
 
 def resolve_api_token(token: str | None = None) -> str:
@@ -129,53 +72,13 @@ def _make_ssl_context(url: str) -> ssl.SSLContext | None:
 def parse_cpk1_pack_with_receipts(
     data: bytes,
 ) -> tuple[dict[str, bytes], dict[str, int], list[str]]:
-    """Parse a Counterpunch `CPK1` binary shard-pack response.
-
-    Returns `(shards_by_id, through_log_id_by_shard, deferred_shard_ids)`.
-    """
-    if len(data) < 4 or data[:4] != PACK_MAGIC:
-        raise RuntimeError(f"Invalid CPK1 pack response (header={data[:4]!r})")
-    pos = 4
-    n = len(data)
-    shards: dict[str, bytes] = {}
-    receipts: dict[str, int] = {}
-    deferred: list[str] = []
-
-    while pos + 8 <= n:
-        frame_type, flags, id_len, payload_len = struct.unpack_from(">BBHI", data, pos)
-        pos += 8
-        if pos + id_len + PACK_DIGEST_BYTES + payload_len > n:
-            raise RuntimeError("Truncated CPK1 pack frame")
-        shard_id = data[pos : pos + id_len].decode("utf-8")
-        pos += id_len
-        pos += PACK_DIGEST_BYTES  # 32-byte SHA-256 digest
-        payload = data[pos : pos + payload_len]
-        pos += payload_len
-
-        if frame_type == PACK_FRAME_SHARD:
-            missing = bool(flags & 1)
-            if not missing:
-                shards[shard_id] = payload
-        elif frame_type == PACK_FRAME_RECEIPT:
-            try:
-                info = json.loads(payload.decode("utf-8"))
-                through = info.get("throughLogId")
-                sid = str(info.get("shardId") or shard_id)
-                if sid and isinstance(through, int) and through >= 0:
-                    receipts[sid] = through
-            except Exception:
-                pass
-        elif frame_type == PACK_FRAME_DEFERRED:
-            info = json.loads(payload.decode("utf-8"))
-            for sid in info.get("shardIds", []):
-                deferred.append(str(sid))
-        elif frame_type == PACK_FRAME_ERROR:
-            err = json.loads(payload.decode("utf-8"))
-            raise RuntimeError(f"Collab pack error on shard {shard_id!r}: {err}")
-        elif frame_type == PACK_FRAME_END:
-            break
-
-    return shards, receipts, deferred
+    """Parse a Counterpunch `CPK1` binary shard-pack response via Rust core."""
+    shards, receipts, deferred = _core.parse_cpk1_pack_with_receipts_py(bytes(data))
+    return (
+        {str(k): bytes(v) for k, v in shards.items()},
+        {str(k): int(v) for k, v in receipts.items()},
+        [str(s) for s in deferred],
+    )
 
 
 def parse_cpk1_pack(data: bytes) -> tuple[dict[str, bytes], list[str]]:

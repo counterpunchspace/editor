@@ -329,6 +329,33 @@ export interface RustDocBackend {
         mapId: number,
         glyphName?: string
     ): string;
+    yrs_map_get_path?(handle: number, mapId: number, pathJson: string): string;
+    yrs_map_stabilize_indexed_path?(
+        handle: number,
+        mapId: number,
+        pathJson: string
+    ): string;
+    yrs_map_apply_indexed_array?(
+        handle: number,
+        mapId: number,
+        arrayKey: string,
+        itemsJson: string
+    ): string;
+    yrs_map_replace_contents?(
+        handle: number,
+        mapId: number,
+        recordJson: string
+    ): void;
+    yrs_map_write_drawing_format_specific?(
+        handle: number,
+        mapId: number,
+        valueJson: string
+    ): boolean;
+    yrs_map_merge_drawing_delta?(
+        handle: number,
+        mapId: number,
+        deltaJson: string
+    ): string;
     yrs_font_map_to_json?(handle: number, fontMapId: number): string;
     yrs_map_fill_glyph?(handle: number, mapId: number, glyphJson: string): void;
     yrs_map_json_to_core_font?(

@@ -1,7 +1,7 @@
 use counterpunch_core::batch_ops::{
     background_action, build_reinterpolated_layer_with_stub as core_build_reinterpolated_layer_with_stub,
     collect_background_entries, collect_reinterpolation_targets, former_free_drawing,
-    interpolation_stub_font as core_interpolation_stub_font, layer_copy_edits,
+    interpolation_stub_font as core_interpolation_stub_font, layer_copy_edits, layer_id_for_batch,
     layers_for_new_master_with_stub as core_layers_for_new_master_with_stub,
     merge_reinterpolated_layer, parse_add_master_batch_payload, regenerate_reinterpolation_targets,
     require_reinterpolation_target, resolve_background_entry_edit as core_resolve_background_entry_edit,

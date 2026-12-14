@@ -1373,20 +1373,50 @@ const MEMBERSHIP_DICT_KEYS: [&str; 5] = [
     "codepointIndex",
 ];
 
-fn write_membership_map(txn: &mut yrs::TransactionMut, parent: &yrs::MapRef, key: &str, items: &[String]) {
-    let map: yrs::MapRef = parent.insert(txn, key, MapPrelim::<Any>::new());
+pub fn write_membership_map(
+    txn: &mut yrs::TransactionMut,
+    parent: &yrs::MapRef,
+    key: &str,
+    items: &[String],
+) {
+    let map: yrs::MapRef = match parent.get(txn, key) {
+        Some(yrs::types::Value::YMap(existing)) => existing,
+        _ => parent.insert(txn, key, MapPrelim::<Any>::new()),
+    };
+    let want: HashSet<&str> = items.iter().map(String::as_str).collect();
+    let stale: Vec<String> = map
+        .keys(txn)
+        .filter(|k| !want.contains(*k))
+        .map(str::to_string)
+        .collect();
+    for k in stale {
+        map.remove(txn, &k);
+    }
     for item in items {
-        map.insert(txn, item.as_str(), true);
+        if map.get(txn, item.as_str()) != Some(yrs::types::Value::Any(Any::Bool(true))) {
+            map.insert(txn, item.as_str(), true);
+        }
     }
 }
 
-fn write_kern_groups_map(
+pub fn write_kern_groups_map(
     txn: &mut yrs::TransactionMut,
     parent: &yrs::MapRef,
     key: &str,
     groups: &JsonMap<String, JsonValue>,
 ) {
-    let groups_map: yrs::MapRef = parent.insert(txn, key, MapPrelim::<Any>::new());
+    let groups_map: yrs::MapRef = match parent.get(txn, key) {
+        Some(yrs::types::Value::YMap(existing)) => existing,
+        _ => parent.insert(txn, key, MapPrelim::<Any>::new()),
+    };
+    let stale: Vec<String> = groups_map
+        .keys(txn)
+        .filter(|k| !groups.contains_key(*k))
+        .map(str::to_string)
+        .collect();
+    for k in stale {
+        groups_map.remove(txn, &k);
+    }
     for (group_name, members_val) in groups {
         let members: Vec<String> = match members_val {
             JsonValue::Array(arr) => arr

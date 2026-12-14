@@ -1760,6 +1760,183 @@ impl SessionArena {
     }
 }
 
+// ── Binary Cloud Protocol Decoders (CPK1 shard pack & live tail frames) ──────
+
+const CPK1_MAGIC: &[u8; 4] = b"CPK1";
+const CPK1_FRAME_SHARD: u8 = 1;
+const CPK1_FRAME_DEFERRED: u8 = 2;
+const CPK1_FRAME_ERROR: u8 = 3;
+const CPK1_FRAME_END: u8 = 4;
+const CPK1_FRAME_RECEIPT: u8 = 5;
+const CPK1_DIGEST_BYTES: usize = 32;
+
+/// Decode binary framed response from `GET /room/:id/shards/:path/live`.
+pub fn decode_collab_live_frames(data: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+    let mut updates: Vec<Vec<u8>> = Vec::new();
+    let mut pending_chunks: HashMap<String, (Vec<Option<Vec<u8>>>, usize)> = HashMap::new();
+    let mut pos = 0usize;
+    let n = data.len();
+    while pos + 16 <= n {
+        let frame_type = u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap());
+        let log_id = u64::from_be_bytes(data[pos + 4..pos + 12].try_into().unwrap());
+        let payload_len = u32::from_be_bytes(data[pos + 12..pos + 16].try_into().unwrap()) as usize;
+        pos += 16;
+        let end = pos.saturating_add(payload_len);
+        if end > n {
+            return Err(format!(
+                "Truncated collab live frame at byte {} (claimed {} bytes)",
+                pos - 16,
+                payload_len
+            ));
+        }
+        let payload = &data[pos..end];
+        pos = end;
+        if frame_type == 2 && !payload.is_empty() {
+            if payload.len() < 12 {
+                return Err(format!(
+                    "Collab live tail row {} shorter than 12-byte chunk header ({} bytes)",
+                    log_id,
+                    payload.len()
+                ));
+            }
+            let chunk_index = u32::from_be_bytes(payload[0..4].try_into().unwrap()) as usize;
+            let total_chunks_raw = u32::from_be_bytes(payload[4..8].try_into().unwrap()) as usize;
+            let txn_len = u32::from_be_bytes(payload[8..12].try_into().unwrap()) as usize;
+            let total_chunks = total_chunks_raw.max(1);
+            if 12 + txn_len > payload.len() {
+                return Err(format!(
+                    "Collab live tail row {} txnLen {} exceeds payload length {}",
+                    log_id,
+                    txn_len,
+                    payload.len()
+                ));
+            }
+            if chunk_index >= total_chunks {
+                return Err(format!(
+                    "Collab live tail row {} has chunkIndex {} >= totalChunks {}",
+                    log_id, chunk_index, total_chunks
+                ));
+            }
+            let txn_id = String::from_utf8_lossy(&payload[12..12 + txn_len]).into_owned();
+            let blob = &payload[12 + txn_len..];
+            if total_chunks <= 1 {
+                if !blob.is_empty() {
+                    updates.push(blob.to_vec());
+                }
+            } else {
+                let key = if txn_id.is_empty() {
+                    log_id.to_string()
+                } else {
+                    txn_id
+                };
+                let entry = pending_chunks
+                    .entry(key.clone())
+                    .or_insert_with(|| (vec![None; total_chunks], 0));
+                if entry.0[chunk_index].is_none() {
+                    entry.0[chunk_index] = Some(blob.to_vec());
+                    entry.1 += 1;
+                }
+                if entry.1 == total_chunks {
+                    let (chunks, _) = pending_chunks.remove(&key).unwrap();
+                    let mut assembled = Vec::new();
+                    for c in chunks.into_iter().flatten() {
+                        assembled.extend_from_slice(&c);
+                    }
+                    if !assembled.is_empty() {
+                        updates.push(assembled);
+                    }
+                }
+            }
+        } else if frame_type == 3 {
+            break;
+        }
+    }
+    Ok(updates)
+}
+
+#[derive(Debug, Default)]
+pub struct ParsedCpk1Pack {
+    pub shards: HashMap<String, Vec<u8>>,
+    pub receipts: HashMap<String, u64>,
+    pub deferred: Vec<String>,
+}
+
+/// Parse a Counterpunch `CPK1` binary shard-pack response.
+pub fn parse_cpk1_pack_with_receipts(data: &[u8]) -> Result<ParsedCpk1Pack, String> {
+    if data.len() < 4 || &data[0..4] != CPK1_MAGIC {
+        return Err(format!(
+            "Invalid CPK1 pack response (header={:?})",
+            &data[..data.len().min(4)]
+        ));
+    }
+    let mut pos = 4usize;
+    let n = data.len();
+    let mut out = ParsedCpk1Pack::default();
+
+    while pos + 8 <= n {
+        let frame_type = data[pos];
+        let flags = data[pos + 1];
+        let id_len = u16::from_be_bytes([data[pos + 2], data[pos + 3]]) as usize;
+        let payload_len =
+            u32::from_be_bytes(data[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        pos += 8;
+        let needed = id_len
+            .saturating_add(CPK1_DIGEST_BYTES)
+            .saturating_add(payload_len);
+        if pos.saturating_add(needed) > n {
+            return Err("Truncated CPK1 pack frame".to_string());
+        }
+        let shard_id = std::str::from_utf8(&data[pos..pos + id_len])
+            .map_err(|e| format!("Invalid UTF-8 shard id in CPK1 pack: {e}"))?
+            .to_string();
+        pos += id_len + CPK1_DIGEST_BYTES;
+        let payload = &data[pos..pos + payload_len];
+        pos += payload_len;
+
+        match frame_type {
+            CPK1_FRAME_SHARD => {
+                if (flags & 1) == 0 {
+                    out.shards.insert(shard_id, payload.to_vec());
+                }
+            }
+            CPK1_FRAME_RECEIPT => {
+                if let Ok(info) = serde_json::from_slice::<serde_json::Value>(payload) {
+                    if let Some(through) = info.get("throughLogId").and_then(|v| v.as_u64()) {
+                        let sid = info
+                            .get("shardId")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or(shard_id);
+                        if !sid.is_empty() {
+                            out.receipts.insert(sid, through);
+                        }
+                    }
+                }
+            }
+            CPK1_FRAME_DEFERRED => {
+                let info: serde_json::Value = serde_json::from_slice(payload)
+                    .map_err(|e| format!("Invalid CPK1 deferred frame JSON: {e}"))?;
+                if let Some(ids) = info.get("shardIds").and_then(|v| v.as_array()) {
+                    for sid in ids {
+                        if let Some(s) = sid.as_str() {
+                            out.deferred.push(s.to_string());
+                        }
+                    }
+                }
+            }
+            CPK1_FRAME_ERROR => {
+                let err: serde_json::Value = serde_json::from_slice(payload)
+                    .unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(payload).into_owned()));
+                return Err(format!("Collab pack error on shard {:?}: {}", shard_id, err));
+            }
+            CPK1_FRAME_END => break,
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(all(test, feature = "ydoc"))]
 mod cloud_pull_merge_tests {
     use super::*;

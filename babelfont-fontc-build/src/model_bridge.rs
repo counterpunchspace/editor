@@ -4316,3 +4316,154 @@ pub fn core_join_cubics(
         });
     serde_json::to_string(&joined).map_err(err_to_js)
 }
+
+// ── Track 1 Wave 1.3: Y.Doc Path & Delta Operations ─────────────────────────
+
+#[wasm_bindgen]
+pub fn yrs_map_get_path(
+    handle: u32,
+    map_id: u32,
+    path_json: &str,
+) -> Result<String, JsValue> {
+    use yrs::Transact;
+    let path: Vec<serde_json::Value> = serde_json::from_str(path_json).map_err(err_to_js)?;
+    with_yrs_entry_mut(handle, |entry| {
+        let m = entry
+            .maps
+            .get(&map_id)
+            .cloned()
+            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
+        let mut traces = Vec::new();
+        let outcome = {
+            let txn = entry.doc.transact();
+            counterpunch_core::ydoc_path::get_ypath(&txn, &m, &path, &mut traces)
+                .map_err(|e| JsValue::from_str(&e.prefixed()))?
+        };
+        let envelope = match outcome {
+            counterpunch_core::ydoc_path::GetPathOutcome::Undefined => {
+                serde_json::json!({ "kind": "undefined", "traces": traces })
+            }
+            counterpunch_core::ydoc_path::GetPathOutcome::YMap(sub) => {
+                let id = entry.intern_map(sub);
+                serde_json::json!({ "kind": "ymap", "id": id, "traces": traces })
+            }
+            counterpunch_core::ydoc_path::GetPathOutcome::YArray(sub) => {
+                let id = entry.intern_array(sub);
+                serde_json::json!({ "kind": "yarray", "id": id, "traces": traces })
+            }
+            counterpunch_core::ydoc_path::GetPathOutcome::Value(val) => {
+                serde_json::json!({ "kind": "value", "value": val, "traces": traces })
+            }
+        };
+        serde_json::to_string(&envelope).map_err(err_to_js)
+    })
+}
+
+#[wasm_bindgen]
+pub fn yrs_map_stabilize_indexed_path(
+    handle: u32,
+    map_id: u32,
+    path_json: &str,
+) -> Result<String, JsValue> {
+    use yrs::Transact;
+    let path: Vec<serde_json::Value> = serde_json::from_str(path_json).map_err(err_to_js)?;
+    with_yrs_entry(handle, |entry| {
+        let m = entry
+            .maps
+            .get(&map_id)
+            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
+        let txn = entry.doc.transact();
+        let next = counterpunch_core::ydoc_path::stabilize_indexed_map_path(&txn, m, &path);
+        serde_json::to_string(&next).map_err(err_to_js)
+    })
+}
+
+#[wasm_bindgen]
+pub fn yrs_map_apply_indexed_array(
+    handle: u32,
+    map_id: u32,
+    array_key: &str,
+    items_json: &str,
+) -> Result<String, JsValue> {
+    use yrs::Transact;
+    let items: Vec<serde_json::Value> = serde_json::from_str(items_json).map_err(err_to_js)?;
+    with_yrs_entry(handle, |entry| {
+        let m = entry
+            .maps
+            .get(&map_id)
+            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
+        let mut txn = entry.doc.transact_mut();
+        let late = counterpunch_core::ydoc_path::apply_indexed_map_array(
+            &mut txn, m, array_key, &items,
+        )
+        .map_err(err_to_js)?;
+        serde_json::to_string(&late).map_err(err_to_js)
+    })
+}
+
+#[wasm_bindgen]
+pub fn yrs_map_replace_contents(
+    handle: u32,
+    map_id: u32,
+    record_json: &str,
+) -> Result<(), JsValue> {
+    use yrs::Transact;
+    let val: serde_json::Value = serde_json::from_str(record_json).map_err(err_to_js)?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| JsValue::from_str("yrs_map_replace_contents: expected JSON object"))?;
+    with_yrs_entry(handle, |entry| {
+        let m = entry
+            .maps
+            .get(&map_id)
+            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
+        let mut txn = entry.doc.transact_mut();
+        counterpunch_core::ydoc_path::replace_ymap_contents(&mut txn, m, obj).map_err(err_to_js)
+    })
+}
+
+#[wasm_bindgen]
+pub fn yrs_map_write_drawing_format_specific(
+    handle: u32,
+    map_id: u32,
+    value_json: &str,
+) -> Result<bool, JsValue> {
+    use yrs::Transact;
+    let val: Option<serde_json::Value> = if value_json.is_empty() {
+        None
+    } else {
+        Some(serde_json::from_str(value_json).map_err(err_to_js)?)
+    };
+    with_yrs_entry(handle, |entry| {
+        let m = entry
+            .maps
+            .get(&map_id)
+            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
+        let mut txn = entry.doc.transact_mut();
+        counterpunch_core::ydoc_path::write_drawing_format_specific(&mut txn, m, val.as_ref())
+            .map_err(err_to_js)
+    })
+}
+
+#[wasm_bindgen]
+pub fn yrs_map_merge_drawing_delta(
+    handle: u32,
+    map_id: u32,
+    delta_json: &str,
+) -> Result<String, JsValue> {
+    use yrs::Transact;
+    let val: serde_json::Value = serde_json::from_str(delta_json).map_err(err_to_js)?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| JsValue::from_str("yrs_map_merge_drawing_delta: expected JSON object"))?;
+    with_yrs_entry(handle, |entry| {
+        let m = entry
+            .maps
+            .get(&map_id)
+            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
+        let mut txn = entry.doc.transact_mut();
+        let late = counterpunch_core::ydoc_path::merge_drawing_delta_into_ymap(&mut txn, m, obj)
+            .map_err(err_to_js)?;
+        serde_json::to_string(&late).map_err(err_to_js)
+    })
+}

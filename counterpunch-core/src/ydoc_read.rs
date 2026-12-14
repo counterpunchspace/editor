@@ -70,7 +70,7 @@ fn any_to_json(any: &Any) -> JsonValue {
     }
 }
 
-fn membership_map_to_array<T: ReadTxn>(txn: &T, map: &yrs::MapRef, numeric: bool) -> JsonValue {
+pub fn membership_map_to_array<T: ReadTxn>(txn: &T, map: &yrs::MapRef, numeric: bool) -> JsonValue {
     if numeric {
         let mut nums: Vec<f64> = map
             .keys(txn)

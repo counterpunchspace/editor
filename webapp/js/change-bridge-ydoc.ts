@@ -903,6 +903,33 @@ export function writeDrawingFormatSpecific(
     drawingMap: Y.Map<unknown>,
     value: unknown
 ): void {
+    if (drawingMap.doc && drawingMap.rustRefId > 0) {
+        if (value !== undefined && value !== null && !isPlainObject(value)) {
+            throw new RestingDrawingWriteError(
+                'drawing format_specific is not a plain object',
+                'Y.Doc write'
+            );
+        }
+        try {
+            const created = getRustDocBackend()
+                .yrs_map_write_drawing_format_specific!(
+                drawingMap.doc.handle,
+                drawingMap.rustRefId,
+                value === undefined || value === null
+                    ? ''
+                    : JSON.stringify(value)
+            );
+            if (created) {
+                recordLateDrawingChildMap(
+                    drawingMap,
+                    DRAWING_FORMAT_SPECIFIC_KEY
+                );
+            }
+            return;
+        } catch (err) {
+            rethrowRustYDocReadError(err);
+        }
+    }
     const existing = yMapGet(drawingMap, DRAWING_FORMAT_SPECIFIC_KEY);
     if (existing !== undefined && !isYMap(existing)) {
         throw new MissingDrawingError(
@@ -911,9 +938,7 @@ export function writeDrawingFormatSpecific(
     }
     if (value === undefined || value === null) {
         if (isYMap(existing)) {
-            for (const key of yMapKeys(existing)) {
-                existing.delete(key);
-            }
+            for (const key of yMapKeys(existing)) existing.delete(key);
         }
         return;
     }
@@ -1068,6 +1093,23 @@ export function mergeDrawingDeltaIntoYMap(
         value: unknown
     ) => void
 ): void {
+    if (!writeGenericEntry && drawingMap.doc && drawingMap.rustRefId > 0) {
+        try {
+            const late = JSON.parse(
+                getRustDocBackend().yrs_map_merge_drawing_delta!(
+                    drawingMap.doc.handle,
+                    drawingMap.rustRefId,
+                    JSON.stringify(deltaRecord)
+                )
+            ) as string[];
+            for (const key of late) {
+                recordLateDrawingChildMap(drawingMap, key);
+            }
+            return;
+        } catch (err) {
+            rethrowRustRestingWriteError(err, 'Y.Doc write');
+        }
+    }
     for (const runtimeKey of RESTING_DRAWING_RUNTIME_KEYS) {
         drawingMap.delete(runtimeKey);
     }
@@ -1246,6 +1288,24 @@ export function applyIndexedMapArray(
     arrayKey: string,
     nextArray: unknown[]
 ): void {
+    if (drawingMap.doc && drawingMap.rustRefId > 0 && arrayKey !== 'features') {
+        try {
+            const late = JSON.parse(
+                getRustDocBackend().yrs_map_apply_indexed_array!(
+                    drawingMap.doc.handle,
+                    drawingMap.rustRefId,
+                    arrayKey,
+                    JSON.stringify(nextArray)
+                )
+            ) as string[];
+            for (const key of late) {
+                recordLateDrawingChildMap(drawingMap, key);
+            }
+            return;
+        } catch (err) {
+            rethrowRustRestingWriteError(err, 'Y.Doc write');
+        }
+    }
     const byIdMap = ensureIndexedMap(drawingMap, arrayKey, true);
     if (!byIdMap) return;
     const mapping = INDEXED_MAP_KEYS[arrayKey]!;
@@ -1362,6 +1422,21 @@ export function replaceYMapContents(
     targetMap: Y.Map<unknown>,
     nextRecord: Record<string, unknown>
 ): void {
+    if (targetMap.doc && targetMap.rustRefId > 0) {
+        const normalizedRecord = normalizeValueForYDocWrite(
+            nextRecord
+        ) as Record<string, unknown>;
+        try {
+            getRustDocBackend().yrs_map_replace_contents!(
+                targetMap.doc.handle,
+                targetMap.rustRefId,
+                JSON.stringify(normalizedRecord)
+            );
+            return;
+        } catch (err) {
+            rethrowRustRestingWriteError(err, 'Y.Doc write');
+        }
+    }
     replaceYMapContentsInternal(targetMap, nextRecord);
 }
 
@@ -1525,6 +1600,15 @@ function rethrowRustRestingWriteError(err: unknown, context: string): never {
             msg.slice('RESTING_WRITE:'.length),
             context
         );
+    }
+    if (msg.startsWith('MISSING_DRAWING:')) {
+        throw new MissingDrawingError(msg.slice('MISSING_DRAWING:'.length));
+    }
+    if (msg.startsWith('INTEGRITY:')) {
+        throw new DrawingGeometryIntegrityError(msg.slice('INTEGRITY:'.length));
+    }
+    if (msg.startsWith('TYPE:')) {
+        throw new TypeError(msg.slice('TYPE:'.length));
     }
     throw err;
 }
@@ -2195,124 +2279,43 @@ export function getYPath(
     root: Y.Map<unknown>,
     path: (string | number)[]
 ): unknown {
-    path = coerceNumericPath(path);
-    let current: unknown = root;
-    let i = 0;
-
-    while (i < path.length) {
-        const seg = path[i];
-        if (current instanceof Y.Map) {
-            const segStr = String(seg);
-
-            if (segStr === 'shapes' && geometryHasNormalizedStorage(current)) {
-                current = readDrawingGeometry(current) || [];
-                i += 1;
-                continue;
-            }
-
-            // Check for indexed-map structure
-            if (
-                typeof seg === 'string' &&
-                INDEXED_MAP_KEYS[segStr] &&
-                getIndexedByIdMap(current, segStr)
-            ) {
-                const nextSeg = path[i + 1];
-                if (
-                    typeof nextSeg === 'number' ||
-                    typeof nextSeg === 'string'
-                ) {
-                    current =
-                        typeof nextSeg === 'number'
-                            ? navigateIndexedMap(current, segStr, nextSeg)
-                            : getIndexedByIdMap(current, segStr)!.get(nextSeg);
-                    i += 2;
-                    if (current === null || current === undefined)
-                        return undefined;
-                    if (
-                        i >= path.length &&
-                        segStr === 'features' &&
-                        isYMap(current)
-                    ) {
-                        const record = fromYType(current) as Record<
-                            string,
-                            unknown
-                        >;
-                        return [record.tag, record.code];
-                    }
-                    continue;
-                } else {
-                    // Terminal indexed-map key (no next segment):
-                    // reconstruct the array from *ById + *Order
-                    const mapping = INDEXED_MAP_KEYS[segStr]!;
-                    const byId = current.get(mapping.byId);
-                    const order = current.get(mapping.order);
-                    if (isYMap(byId) && isYArray(order)) {
-                        const result: unknown[] = [];
-                        for (const id of readIndexedPairIds(
-                            byId,
-                            order,
-                            segStr
-                        )) {
-                            const record = fromYType(byId.get(id)) as Record<
-                                string,
-                                unknown
-                            >;
-                            if (segStr === 'features') {
-                                result.push([record.tag, record.code]);
-                            } else {
-                                result.push(record);
-                            }
-                        }
-                        return result;
+    if (root.doc && root.rustRefId > 0) {
+        try {
+            const raw = getRustDocBackend().yrs_map_get_path!(
+                root.doc.handle,
+                root.rustRefId,
+                JSON.stringify(path)
+            );
+            const env = JSON.parse(raw) as {
+                kind: 'undefined' | 'ymap' | 'yarray' | 'value';
+                id?: number;
+                value?: unknown;
+                traces?: Array<{
+                    arrayKey: string;
+                    skippedIds: string[];
+                    duplicateIds: string[];
+                }>;
+            };
+            if (Array.isArray(env.traces)) {
+                for (const t of env.traces) {
+                    if (t.skippedIds.length > 0 || t.duplicateIds.length > 0) {
+                        collabTrace('keyed-pair-order-skipped', {
+                            arrayKey: t.arrayKey,
+                            skippedIds: t.skippedIds,
+                            duplicateIds: t.duplicateIds
+                        });
                     }
                 }
             }
-
-            if (
-                current.has('tag') &&
-                current.has('code') &&
-                (seg === 0 || seg === 1 || seg === 'tag' || seg === 'code')
-            ) {
-                const field = seg === 0 || seg === 'tag' ? 'tag' : 'code';
-                current = current.get(field);
-            } else {
-                current = current.get(segStr);
-            }
-        } else if (current instanceof Y.Array) {
-            current = current.get(Number(seg));
-        } else if (Array.isArray(current)) {
-            current = current[Number(seg)];
-        } else if (isPlainObject(current)) {
-            current = current[String(seg)];
-        } else {
-            return undefined;
-        }
-        if (current === undefined) return undefined;
-        i += 1;
-    }
-    if (isYMap(current) && path.length > 0) {
-        const last = path[path.length - 1];
-        if (
-            current.has('featuresById') &&
-            isYMap(current.get('featuresById'))
-        ) {
-            return fromYType(current);
-        }
-        if (last === 'codepoints') {
-            return membershipMapToArray(current, true);
-        }
-        if (MEMBERSHIP_DICT_KEYS.has(String(last))) {
-            return kernGroupsFromY(current);
-        }
-        const parentKey = path[path.length - 2];
-        if (
-            MEMBERSHIP_DICT_KEYS.has(String(parentKey)) &&
-            typeof last === 'string'
-        ) {
-            return membershipMapToArray(current, false);
+            if (env.kind === 'undefined') return undefined;
+            if (env.kind === 'ymap') return root.doc._wrapMap(env.id!);
+            if (env.kind === 'yarray') return root.doc._wrapArray(env.id!);
+            return env.value;
+        } catch (err) {
+            rethrowRustYDocReadError(err);
         }
     }
-    return current;
+    return undefined;
 }
 
 /**
@@ -2335,35 +2338,16 @@ export function stabilizeIndexedMapPath(
     root: Y.Map<unknown>,
     path: (string | number)[]
 ): (string | number)[] {
-    const next = [...path];
-    let current: unknown = root;
-    let i = 0;
-    while (i < next.length && current instanceof Y.Map) {
-        const seg = next[i];
-        const segStr = String(seg);
-        const mapping = INDEXED_MAP_KEYS[segStr];
-        if (mapping && typeof next[i + 1] === 'number') {
-            const order = current.get(mapping.order);
-            const byId = current.get(mapping.byId);
-            if (isYArray(order) && isYMap(byId)) {
-                const id = keyedPairIdAt(
-                    byId,
-                    order,
-                    segStr,
-                    next[i + 1] as number
-                );
-                if (id !== undefined) {
-                    next[i + 1] = id;
-                    current = byId.get(id);
-                    i += 2;
-                    continue;
-                }
-            }
-        }
-        current = current.get(segStr);
-        i += 1;
+    if (root.doc && root.rustRefId > 0) {
+        return JSON.parse(
+            getRustDocBackend().yrs_map_stabilize_indexed_path!(
+                root.doc.handle,
+                root.rustRefId,
+                JSON.stringify(path)
+            )
+        ) as (string | number)[];
     }
-    return next;
+    return [...path];
 }
 
 /**

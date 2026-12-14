@@ -627,6 +627,35 @@ fn split_yjs_update(
     counterpunch_core::update_split::split_yjs_update_v1(update, target_bytes, max_bytes)
 }
 
+#[pyfunction]
+fn decode_collab_live_frames_py<'py>(
+    py: Python<'py>,
+    data: &[u8],
+) -> PyResult<Vec<Bound<'py, PyBytes>>> {
+    let frames = counterpunch_core::session::decode_collab_live_frames(data)
+        .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+    Ok(frames.into_iter().map(|b| PyBytes::new(py, &b)).collect())
+}
+
+#[pyfunction]
+fn parse_cpk1_pack_with_receipts_py<'py>(
+    py: Python<'py>,
+    data: &[u8],
+) -> PyResult<(
+    std::collections::HashMap<String, Bound<'py, PyBytes>>,
+    std::collections::HashMap<String, u64>,
+    Vec<String>,
+)> {
+    let parsed = counterpunch_core::session::parse_cpk1_pack_with_receipts(data)
+        .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+    let shards = parsed
+        .shards
+        .into_iter()
+        .map(|(k, v)| (k, PyBytes::new(py, &v)))
+        .collect();
+    Ok((shards, parsed.receipts, parsed.deferred))
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(open_path, m)?)?;
@@ -706,5 +735,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m
     )?)?;
     m.add_function(wrap_pyfunction!(split_yjs_update, m)?)?;
+    m.add_function(wrap_pyfunction!(decode_collab_live_frames_py, m)?)?;
+    m.add_function(wrap_pyfunction!(parse_cpk1_pack_with_receipts_py, m)?)?;
     Ok(())
 }
