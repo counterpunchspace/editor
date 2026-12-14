@@ -32459,58 +32459,6 @@ test.describe('cloud collaboration fuzz', () => {
 
                     const { contourIndex, nodeIndex, x0, y0 } = draggedRef!;
 
-                    // FH-34 (PM-46): zero-movement click on the hovered node must
-                    // not snap, mutate coordinates, leave a drag/transaction open,
-                    // or create an undo entry.
-                    await mainPage.mouse.down();
-                    mouseDown = true;
-                    await mainPage.mouse.up();
-                    mouseDown = false;
-                    const zeroMoveState = await mainPage.evaluate(
-                        async ({ name, ci, ni }) => {
-                            await new Promise<void>((resolve) =>
-                                requestAnimationFrame(() => resolve())
-                            );
-                            const w = window as any;
-                            const oe = w.glyphCanvas?.outlineEditor;
-                            const bridge = w.patchSyncEngine;
-                            const modelNode = w.currentFontModel
-                                ?.findGlyph?.(name)
-                                ?.findDrawingById?.('M1')
-                                ?.shapes?.[ci]?.asPath?.()?.nodes?.[ni];
-                            const uiNode =
-                                oe?.drawingData?.shapes?.[ci]?.nodes?.[ni];
-                            const changeLog = bridge?.getChangeLog?.() ?? [];
-                            const undoCount = new Set(
-                                changeLog.map(
-                                    (entry: any) => entry?.historyItemId
-                                )
-                            ).size;
-                            return {
-                                inTransaction: bridge?.inTransaction === true,
-                                isDraggingPoint: oe?.isDraggingPoint === true,
-                                x: modelNode ? Number(modelNode.x) : null,
-                                y: modelNode ? Number(modelNode.y) : null,
-                                uiX: uiNode ? Number(uiNode.x) : null,
-                                uiY: uiNode ? Number(uiNode.y) : null,
-                                undoCount
-                            };
-                        },
-                        { name: dragGlyph, ci: contourIndex, ni: nodeIndex }
-                    );
-                    expect(
-                        zeroMoveState,
-                        `committed pointer drag (FH-34/PM-46): zero-movement click on ${dragGlyph}/M1 node (${contourIndex}, ${nodeIndex}) must not snap, commit, or leave transaction/drag open`
-                    ).toEqual({
-                        inTransaction: false,
-                        isDraggingPoint: false,
-                        x: x0,
-                        y: y0,
-                        uiX: x0,
-                        uiY: y0,
-                        undoCount: undoCountBefore
-                    });
-
                     await mainPage.mouse.down();
                     mouseDown = true;
                     // FH-34 (PM-45): single-frame coalesced drag exercises
@@ -32841,6 +32789,68 @@ test.describe('cloud collaboration fuzz', () => {
                         committedCoords,
                         'committed pointer drag (FH-208b): captured committed node coordinates'
                     ).not.toBeNull();
+
+                    // FH-34/FH-36 (PM-46): zero-movement click on the moved
+                    // node after drag commit (38px away and >500ms after the
+                    // earlier mousedown so Blink never treats it as e.detail===2
+                    // double-click) must not snap, mutate coordinates, leave a
+                    // drag/transaction open, or create an undo entry.
+                    const undoCountAfterCommit = await mainPage.evaluate(() => {
+                        const changeLog =
+                            (window as any).patchSyncEngine?.getChangeLog?.() ??
+                            [];
+                        return new Set(
+                            changeLog.map((entry: any) => entry?.historyItemId)
+                        ).size;
+                    });
+                    await mainPage.mouse.down();
+                    mouseDown = true;
+                    await mainPage.mouse.up();
+                    mouseDown = false;
+                    const zeroMoveState = await mainPage.evaluate(
+                        async ({ name, ci, ni }) => {
+                            await new Promise<void>((resolve) =>
+                                requestAnimationFrame(() => resolve())
+                            );
+                            const w = window as any;
+                            const oe = w.glyphCanvas?.outlineEditor;
+                            const bridge = w.patchSyncEngine;
+                            const modelNode = w.currentFontModel
+                                ?.findGlyph?.(name)
+                                ?.findDrawingById?.('M1')
+                                ?.shapes?.[ci]?.asPath?.()?.nodes?.[ni];
+                            const uiNode =
+                                oe?.drawingData?.shapes?.[ci]?.nodes?.[ni];
+                            const changeLog = bridge?.getChangeLog?.() ?? [];
+                            const undoCount = new Set(
+                                changeLog.map(
+                                    (entry: any) => entry?.historyItemId
+                                )
+                            ).size;
+                            return {
+                                inTransaction: bridge?.inTransaction === true,
+                                isDraggingPoint: oe?.isDraggingPoint === true,
+                                x: modelNode ? Number(modelNode.x) : null,
+                                y: modelNode ? Number(modelNode.y) : null,
+                                uiX: uiNode ? Number(uiNode.x) : null,
+                                uiY: uiNode ? Number(uiNode.y) : null,
+                                undoCount
+                            };
+                        },
+                        { name: dragGlyph, ci: contourIndex, ni: nodeIndex }
+                    );
+                    expect(
+                        zeroMoveState,
+                        `committed pointer drag (FH-34/PM-46): zero-movement click on ${dragGlyph}/M1 node (${contourIndex}, ${nodeIndex}) must not snap, commit, or leave transaction/drag open`
+                    ).toEqual({
+                        inTransaction: false,
+                        isDraggingPoint: false,
+                        x: committedCoords!.x,
+                        y: committedCoords!.y,
+                        uiX: committedCoords!.x,
+                        uiY: committedCoords!.y,
+                        undoCount: undoCountAfterCommit
+                    });
                     expect(
                         Math.abs(committedCoords!.x - draggedCoords!.x) <= 1 &&
                             Math.abs(committedCoords!.y - draggedCoords!.y) <=
