@@ -3289,242 +3289,6 @@ pub fn yrs_doc_is_untouched_seed_entry(
 }
 
 #[wasm_bindgen]
-pub fn yrs_doc_get_map_json(handle: u32, root_map_name: &str) -> Result<String, JsValue> {
-    use yrs::{ReadTxn, Transact};
-    with_yrs_doc(handle, |doc| {
-        let txn = doc.transact();
-        let val = match txn.get_map(root_map_name) {
-            Some(map) => counterpunch_core::ydoc::ymap_to_json(&txn, &map),
-            None => serde_json::json!({}),
-        };
-        serde_json::to_string(&val).map_err(err_to_js)
-    })
-}
-
-#[wasm_bindgen]
-pub fn yrs_doc_get_map_entry_json(
-    handle: u32,
-    root_map_name: &str,
-    key: &str,
-) -> Result<JsValue, JsValue> {
-    use yrs::{Map, ReadTxn, Transact};
-    with_yrs_doc(handle, |doc| {
-        let txn = doc.transact();
-        let Some(map) = txn.get_map(root_map_name) else {
-            return Ok(JsValue::UNDEFINED);
-        };
-        let Some(val) = map.get(&txn, key) else {
-            return Ok(JsValue::UNDEFINED);
-        };
-        let json = counterpunch_core::ydoc::yval_to_json(&txn, val);
-        let serialized = serde_json::to_string(&json).map_err(err_to_js)?;
-        Ok(JsValue::from_str(&serialized))
-    })
-}
-
-#[wasm_bindgen]
-pub fn yrs_doc_set_map_entry_json(
-    handle: u32,
-    root_map_name: &str,
-    key: &str,
-    value_json: &str,
-) -> Result<Vec<u8>, JsValue> {
-    use yrs::{Transact, WriteTxn};
-    let val: serde_json::Value = serde_json::from_str(value_json).map_err(err_to_js)?;
-    with_yrs_doc_mut(handle, |doc| {
-        let mut txn = doc.transact_mut();
-        let map = txn.get_or_insert_map(root_map_name);
-        counterpunch_core::ydoc::insert_json_as_ytype(&mut txn, &map, key, &val);
-        Ok(txn.encode_update_v1())
-    })
-}
-
-#[wasm_bindgen]
-pub fn yrs_doc_delete_map_entry(
-    handle: u32,
-    root_map_name: &str,
-    key: &str,
-) -> Result<Vec<u8>, JsValue> {
-    use yrs::{Map, Transact, WriteTxn};
-    with_yrs_doc_mut(handle, |doc| {
-        let mut txn = doc.transact_mut();
-        let map = txn.get_or_insert_map(root_map_name);
-        map.remove(&mut txn, key);
-        Ok(txn.encode_update_v1())
-    })
-}
-
-#[wasm_bindgen]
-pub fn yrs_doc_get_text(handle: u32, root_text_name: &str) -> Result<String, JsValue> {
-    use yrs::{GetString, ReadTxn, Transact};
-    with_yrs_doc(handle, |doc| {
-        let txn = doc.transact();
-        Ok(txn
-            .get_text(root_text_name)
-            .map(|t| t.get_string(&txn))
-            .unwrap_or_default())
-    })
-}
-
-#[wasm_bindgen]
-pub fn yrs_doc_set_text(
-    handle: u32,
-    root_text_name: &str,
-    content: &str,
-) -> Result<Vec<u8>, JsValue> {
-    use yrs::{Text, Transact, WriteTxn};
-    with_yrs_doc_mut(handle, |doc| {
-        let mut txn = doc.transact_mut();
-        let text = txn.get_or_insert_text(root_text_name);
-        let len = text.len(&txn);
-        if len > 0 {
-            text.remove_range(&mut txn, 0, len);
-        }
-        if !content.is_empty() {
-            text.insert(&mut txn, 0, content);
-        }
-        Ok(txn.encode_update_v1())
-    })
-}
-
-#[wasm_bindgen]
-pub fn yjs_ensure_core_has_glyphs_map(update: &[u8]) -> Result<Vec<u8>, JsValue> {
-    counterpunch_core::yjs_utils::ensure_core_update_has_glyphs_map_v1(update).map_err(err_to_js)
-}
-
-#[wasm_bindgen]
-pub fn yjs_assert_complete_glyph_state(update: &[u8], document_id: &str) -> Result<(), JsValue> {
-    counterpunch_core::update_integrity::assert_complete_glyph_state_v1(update, document_id)
-        .map_err(err_to_js)
-}
-
-#[wasm_bindgen]
-pub fn yjs_is_complete_document_state(update: &[u8], document_id: &str) -> bool {
-    counterpunch_core::update_integrity::is_complete_document_state_v1(update, document_id)
-}
-
-#[wasm_bindgen]
-pub fn yrs_doc_get_path_json(
-    handle: u32,
-    root_map_name: &str,
-    path_json: &str,
-) -> Result<JsValue, JsValue> {
-    let path: Vec<counterpunch_core::yjs_utils::PathSeg> =
-        serde_json::from_str(path_json).map_err(err_to_js)?;
-    with_yrs_doc(handle, |doc| {
-        match counterpunch_core::yjs_utils::doc_get_path_json(doc, root_map_name, &path) {
-            None => Ok(JsValue::UNDEFINED),
-            Some(val) => {
-                let s = serde_json::to_string(&val).map_err(err_to_js)?;
-                Ok(JsValue::from_str(&s))
-            }
-        }
-    })
-}
-
-#[wasm_bindgen]
-pub fn yrs_doc_set_path_json(
-    handle: u32,
-    root_map_name: &str,
-    path_json: &str,
-    value_json: &str,
-) -> Result<(), JsValue> {
-    let path: Vec<counterpunch_core::yjs_utils::PathSeg> =
-        serde_json::from_str(path_json).map_err(err_to_js)?;
-    let val: serde_json::Value = serde_json::from_str(value_json).map_err(err_to_js)?;
-    with_yrs_doc(handle, |doc| {
-        counterpunch_core::yjs_utils::doc_set_path_json(doc, root_map_name, &path, &val)
-            .map_err(err_to_js)
-    })
-}
-
-#[wasm_bindgen]
-pub fn yrs_doc_delete_path(
-    handle: u32,
-    root_map_name: &str,
-    path_json: &str,
-) -> Result<bool, JsValue> {
-    let path: Vec<counterpunch_core::yjs_utils::PathSeg> =
-        serde_json::from_str(path_json).map_err(err_to_js)?;
-    with_yrs_doc(handle, |doc| {
-        Ok(counterpunch_core::yjs_utils::doc_delete_path(
-            doc,
-            root_map_name,
-            &path,
-        ))
-    })
-}
-
-#[wasm_bindgen]
-pub fn yrs_doc_path_keys_json(
-    handle: u32,
-    root_map_name: &str,
-    path_json: &str,
-) -> Result<String, JsValue> {
-    let path: Vec<counterpunch_core::yjs_utils::PathSeg> =
-        serde_json::from_str(path_json).map_err(err_to_js)?;
-    with_yrs_doc(handle, |doc| {
-        let keys = counterpunch_core::yjs_utils::doc_path_keys(doc, root_map_name, &path);
-        serde_json::to_string(&keys).map_err(err_to_js)
-    })
-}
-
-#[wasm_bindgen]
-pub fn yrs_doc_path_kind(
-    handle: u32,
-    root_map_name: &str,
-    path_json: &str,
-) -> Result<u8, JsValue> {
-    let path: Vec<counterpunch_core::yjs_utils::PathSeg> =
-        serde_json::from_str(path_json).map_err(err_to_js)?;
-    with_yrs_doc(handle, |doc| {
-        Ok(counterpunch_core::yjs_utils::doc_path_kind(
-            doc,
-            root_map_name,
-            &path,
-        ))
-    })
-}
-
-#[wasm_bindgen]
-pub fn yrs_doc_sync_glyph_json(handle: u32, glyph_json: &str) -> Result<(), JsValue> {
-    use yrs::{Transact, WriteTxn};
-    let val: serde_json::Value = serde_json::from_str(glyph_json).map_err(err_to_js)?;
-    with_yrs_doc_mut(handle, |doc| {
-        let mut txn = doc.transact_mut();
-        let glyph_map = txn.get_or_insert_map("glyph");
-        counterpunch_core::ydoc::sync_glyph_json_into_ymap(&mut txn, &glyph_map, &val)
-            .map_err(err_to_js)
-    })
-}
-
-#[wasm_bindgen]
-pub fn yrs_doc_read_glyph_json(handle: u32) -> Result<String, JsValue> {
-    use yrs::{ReadTxn, Transact};
-    with_yrs_doc(handle, |doc| {
-        let txn = doc.transact();
-        let Some(glyph_map) = txn.get_map("glyph") else {
-            return Ok("null".to_string());
-        };
-        let val = counterpunch_core::ydoc::reconstruct_glyph_json(&txn, &glyph_map)
-            .map_err(err_to_js)?;
-        serde_json::to_string(&val).map_err(err_to_js)
-    })
-}
-
-#[wasm_bindgen]
-pub fn yrs_doc_sync_features_json(handle: u32, features_json: &str) -> Result<(), JsValue> {
-    use yrs::{Transact, WriteTxn};
-    let val: serde_json::Value = serde_json::from_str(features_json).map_err(err_to_js)?;
-    with_yrs_doc_mut(handle, |doc| {
-        let mut txn = doc.transact_mut();
-        let fmap = txn.get_or_insert_map("features");
-        counterpunch_core::ydoc::sync_features_into_ymap(&mut txn, &fmap, &val);
-        Ok(())
-    })
-}
-
-#[wasm_bindgen]
 pub fn yrs_doc_get_state_clock(handle: u32, client_id: f64) -> Result<u32, JsValue> {
     use yrs::{ReadTxn, Transact};
     with_yrs_doc(handle, |doc| {
@@ -4080,98 +3844,6 @@ pub fn yrs_doc_struct_count(handle: u32) -> Result<u32, JsValue> {
     })
 }
 
-#[wasm_bindgen]
-pub fn yrs_map_sync_glyph_json(handle: u32, map_id: u32, glyph_json: &str) -> Result<(), JsValue> {
-    use yrs::Transact;
-    let val: serde_json::Value = serde_json::from_str(glyph_json).map_err(err_to_js)?;
-    with_yrs_entry(handle, |entry| {
-        let m = entry
-            .maps
-            .get(&map_id)
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
-        let mut txn = entry.doc.transact_mut();
-        counterpunch_core::ydoc::sync_glyph_json_into_ymap(&mut txn, m, &val).map_err(err_to_js)
-    })
-}
-
-#[wasm_bindgen]
-pub fn yrs_map_sync_drawing_json(
-    handle: u32,
-    map_id: u32,
-    drawing_id: &str,
-    drawing_json: &str,
-) -> Result<(), JsValue> {
-    use yrs::Transact;
-    let val: serde_json::Value = serde_json::from_str(drawing_json).map_err(err_to_js)?;
-    let obj = val
-        .as_object()
-        .ok_or_else(|| JsValue::from_str("yrs_map_sync_drawing_json: expected JSON object"))?;
-    with_yrs_entry(handle, |entry| {
-        let m = entry
-            .maps
-            .get(&map_id)
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
-        let mut txn = entry.doc.transact_mut();
-        counterpunch_core::ydoc::sync_drawing_json_into_ymap(&mut txn, m, drawing_id, obj)
-            .map_err(err_to_js)
-    })
-}
-
-#[wasm_bindgen]
-pub fn yrs_map_read_glyph_json(handle: u32, map_id: u32) -> Result<String, JsValue> {
-    use yrs::Transact;
-    with_yrs_entry(handle, |entry| {
-        let m = entry
-            .maps
-            .get(&map_id)
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
-        let txn = entry.doc.transact();
-        let val = counterpunch_core::ydoc::reconstruct_glyph_json(&txn, m).map_err(err_to_js)?;
-        serde_json::to_string(&val).map_err(err_to_js)
-    })
-}
-
-#[wasm_bindgen]
-pub fn yrs_map_read_drawing_json(handle: u32, map_id: u32) -> Result<String, JsValue> {
-    use yrs::Transact;
-    with_yrs_entry(handle, |entry| {
-        let m = entry
-            .maps
-            .get(&map_id)
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
-        let txn = entry.doc.transact();
-        let raw = counterpunch_core::ydoc::ymap_to_json(&txn, m);
-        let val = counterpunch_core::ydoc::reconstruct_layer_json(raw).map_err(err_to_js)?;
-        serde_json::to_string(&val).map_err(err_to_js)
-    })
-}
-
-#[wasm_bindgen]
-pub fn yrs_map_replace_from_json(handle: u32, map_id: u32, obj_json: &str) -> Result<(), JsValue> {
-    use yrs::{Map, Transact};
-    let val: serde_json::Value = serde_json::from_str(obj_json).map_err(err_to_js)?;
-    let obj = val
-        .as_object()
-        .ok_or_else(|| JsValue::from_str("yrs_map_replace_from_json: expected JSON object"))?;
-    with_yrs_entry(handle, |entry| {
-        let m = entry
-            .maps
-            .get(&map_id)
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
-        let mut txn = entry.doc.transact_mut();
-        let existing_keys: Vec<String> = m.keys(&txn).map(|k| k.to_string()).collect();
-        for k in existing_keys {
-            if !obj.contains_key(&k) {
-                m.remove(&mut txn, &k);
-            }
-        }
-        for (k, v) in obj {
-            counterpunch_core::ydoc::insert_json_as_ytype(&mut txn, m, k, v);
-        }
-        Ok(())
-    })
-}
-
 // ── Track 3 Pure-Model Rust Helpers (locations, preflight, path geometry) ────
 
 #[wasm_bindgen]
@@ -4513,4 +4185,33 @@ pub fn yrs_map_set_path(
                 .map_err(err_to_js)?;
         serde_json::to_string(&late).map_err(err_to_js)
     })
+}
+
+
+#[wasm_bindgen]
+pub fn get_glyph_name(font_bytes: &[u8], glyph_id: u16) -> Result<String, JsValue> {
+    counterpunch_core::font_reader::get_glyph_name(font_bytes, glyph_id)
+        .map_err(|e| JsValue::from_str(&e))
+}
+
+#[wasm_bindgen]
+pub fn get_glyph_order(font_bytes: &[u8]) -> Result<Vec<String>, JsValue> {
+    counterpunch_core::font_reader::get_glyph_order(font_bytes).map_err(|e| JsValue::from_str(&e))
+}
+
+#[wasm_bindgen]
+pub fn get_stylistic_set_names(font_bytes: &[u8]) -> Result<String, JsValue> {
+    counterpunch_core::font_reader::get_stylistic_set_names(font_bytes)
+        .map_err(|e| JsValue::from_str(&e))
+}
+
+#[wasm_bindgen]
+pub fn get_font_features_with_tables(font_bytes: &[u8]) -> Result<String, JsValue> {
+    counterpunch_core::font_reader::get_font_features_with_tables(font_bytes)
+        .map_err(|e| JsValue::from_str(&e))
+}
+
+#[wasm_bindgen]
+pub fn get_font_axes(font_bytes: &[u8]) -> Result<String, JsValue> {
+    counterpunch_core::font_reader::get_font_axes(font_bytes).map_err(|e| JsValue::from_str(&e))
 }

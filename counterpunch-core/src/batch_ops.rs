@@ -943,3 +943,196 @@ pub fn layer_copy_edits(
     }
     Ok(edits)
 }
+
+#[derive(Clone, Debug)]
+pub struct BatchLayerTarget {
+    pub glyph_name: String,
+    pub layer_id: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct BatchLayerOperation {
+    pub glyph_name: String,
+    pub layer_id: String,
+    pub old_value: Option<JsonValue>,
+    pub new_value: Option<JsonValue>,
+}
+
+#[derive(Clone, Debug)]
+pub struct BatchValueOperation {
+    pub old_value: Option<JsonValue>,
+    pub new_value: JsonValue,
+}
+
+impl BatchValueOperation {
+    pub fn to_json(&self) -> JsonValue {
+        serde_json::json!({
+            "oldValue": self.old_value,
+            "newValue": self.new_value,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct BatchMetadata {
+    pub changed_glyphs: Vec<String>,
+    pub layer_targets: Vec<BatchLayerTarget>,
+    pub layer_operations: Vec<BatchLayerOperation>,
+    pub masters_operation: Option<BatchValueOperation>,
+    pub axes_operation: Option<BatchValueOperation>,
+    pub instances_operation: Option<BatchValueOperation>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayerSnapshotOverride {
+    pub glyph_name: String,
+    pub layer_id: String,
+    pub layer: JsonValue,
+}
+
+/// Records the update of every transaction committed on a batch clone after
+/// it was loaded.
+pub struct EditRecorder {
+    pub updates: std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>>,
+    _subscription: yrs::Subscription,
+}
+
+impl EditRecorder {
+    pub fn attach(doc: &yrs::Doc) -> Result<Self, String> {
+        let updates: std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let sink = updates.clone();
+        let subscription = doc
+            .observe_update_v1(move |_, event| sink.borrow_mut().push(event.update.clone()))
+            .map_err(|error| format!("Batch edit recorder failed to attach: {:?}", error))?;
+        Ok(Self {
+            updates,
+            _subscription: subscription,
+        })
+    }
+
+    pub fn has_edits(&self) -> bool {
+        !self.updates.borrow().is_empty()
+    }
+
+    pub fn packet(&self) -> Result<Vec<u8>, String> {
+        use yrs::updates::encoder::Encode;
+        let updates = self.updates.borrow();
+        match updates.len() {
+            0 => Ok(yrs::Update::new().encode_v1()),
+            1 => Ok(updates[0].clone()),
+            _ => {
+                let parts: Vec<&[u8]> = updates.iter().map(Vec::as_slice).collect();
+                yrs::merge_updates_v1(&parts)
+                    .map_err(|error| format!("Batch edit merge failed: {:?}", error))
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct BatchChangeRecorder {
+    pub changed_glyphs: HashSet<String>,
+    pub layer_targets: Vec<BatchLayerTarget>,
+    pub layer_operations: Vec<BatchLayerOperation>,
+}
+
+impl BatchChangeRecorder {
+    pub fn record(
+        &mut self,
+        glyph_name: String,
+        layer_id: String,
+        old_value: Option<JsonValue>,
+        new_value: Option<JsonValue>,
+    ) {
+        self.changed_glyphs.insert(glyph_name.clone());
+        self.layer_targets.push(BatchLayerTarget {
+            glyph_name: glyph_name.clone(),
+            layer_id: layer_id.clone(),
+        });
+        self.layer_operations.push(BatchLayerOperation {
+            glyph_name,
+            layer_id,
+            old_value,
+            new_value,
+        });
+    }
+
+    pub fn into_metadata(
+        self,
+        masters_operation: Option<BatchValueOperation>,
+        axes_operation: Option<BatchValueOperation>,
+        instances_operation: Option<BatchValueOperation>,
+    ) -> BatchMetadata {
+        BatchMetadata {
+            changed_glyphs: self.changed_glyphs.into_iter().collect(),
+            layer_targets: self.layer_targets,
+            layer_operations: self.layer_operations,
+            masters_operation,
+            axes_operation,
+            instances_operation,
+        }
+    }
+}
+
+pub fn stations_after_adding(
+    stations: &[JsonValue],
+    new_station: JsonValue,
+) -> Result<JsonValue, String> {
+    use crate::ydoc_write::keyed_entry_id;
+    let new_id = keyed_entry_id(&new_station, "id")
+        .ok_or_else(|| "Refusing to add a station without an id".to_string())?;
+    for station in stations {
+        let id = keyed_entry_id(station, "id")
+            .ok_or_else(|| "Refusing to edit stations: a stored station has no id".to_string())?;
+        if id == new_id {
+            return Err(format!(
+                "Refusing to add station {}: it is already stored",
+                new_id
+            ));
+        }
+    }
+    let mut next = stations.to_vec();
+    next.push(new_station);
+    Ok(JsonValue::Array(next))
+}
+
+pub fn stations_after_removing(
+    stations: &[JsonValue],
+    removed_ids: &[String],
+) -> Result<Option<JsonValue>, String> {
+    use crate::ydoc_write::keyed_entry_id;
+    let mut next = Vec::with_capacity(stations.len());
+    for station in stations {
+        let id = keyed_entry_id(station, "id")
+            .ok_or_else(|| "Refusing to edit stations: a stored station has no id".to_string())?;
+        if !removed_ids.iter().any(|removed| removed == id) {
+            next.push(station.clone());
+        }
+    }
+    Ok((next.len() != stations.len()).then_some(JsonValue::Array(next)))
+}
+
+pub fn masters_for_core_storage(masters: &JsonValue, is_layout_2: bool) -> JsonValue {
+    if !is_layout_2 {
+        return masters.clone();
+    }
+    let Some(items) = masters.as_array() else {
+        return masters.clone();
+    };
+    JsonValue::Array(
+        items
+            .iter()
+            .map(|station| {
+                let Some(obj) = station.as_object() else {
+                    return station.clone();
+                };
+                let mut stripped = obj.clone();
+                stripped.remove("kerning");
+                stripped.remove("kerning_rtl");
+                JsonValue::Object(stripped)
+            })
+            .collect(),
+    )
+}

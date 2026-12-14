@@ -34,10 +34,11 @@ use wasm_bindgen::JsCast;
 use yrs::{Array as _, GetString, Map as _, ReadTxn, Transact};
 
 // Font reading module (using read-fonts/skrifa)
-mod font_reader;
-pub use font_reader::{
-    get_font_axes, get_font_features_with_tables, get_glyph_name,
-    get_glyph_order, get_stylistic_set_names,
+#[cfg(test)]
+use counterpunch_core::font_reader;
+pub use model_bridge::{
+    get_font_axes, get_font_features_with_tables, get_glyph_name, get_glyph_order,
+    get_stylistic_set_names,
 };
 
 pub use counterpunch_core::font_introspection;
@@ -511,7 +512,9 @@ fn snapshot_active_preview_kerning_entries(
         .unwrap_or_default()
 }
 
+#[cfg(test)]
 const GLYPHS_COMPONENT_ALIGNMENT_KEY: &str = "com.schriftgestalt.Glyphs.alignment";
+#[cfg(test)]
 const GLYPHS_LAYER_METRIC_LEFT_KEY: &str = "com.schriftgestalt.Glyphs.metricLeft";
 const GLYPHS_GLYPH_METRIC_LEFT_KEY: &str = "metric_left";
 
@@ -1023,8 +1026,7 @@ fn store_subset_font_cache(
 /// malformed is refused. Whether the drawing is a background is read from
 /// its own `is_background`.
 pub(crate) use counterpunch_core::ydoc_write::{
-    drawing_station_link, ids_in_order, items_in_order, validate_drawing_identity,
-    validate_drawing_identity_as, validate_station_link,
+    ids_in_order, items_in_order, validate_drawing_identity, validate_station_link,
 };
 
 fn parse_packed_node_position(packed: &str) -> Option<(f64, f64)> {
@@ -2019,6 +2021,7 @@ fn replace_parsed_layer_in_font_cache_indexed(
     }
 }
 
+#[cfg(test)]
 fn replace_parsed_layer_in_font_cache(
     font: &mut babelfont::Font,
     glyph_name: &str,
@@ -6524,6 +6527,7 @@ fn ydoc_get_top_level_json_with_txn<T: ReadTxn>(
     Ok(Some(json))
 }
 
+#[cfg(test)]
 /// `ydoc_get_top_level_json_with_txn` with its error for the wasm border.
 fn top_level_json_or_js<T: ReadTxn>(
     key: &str,

@@ -3,19 +3,19 @@ use counterpunch_core::batch_ops::{
     collect_background_entries, collect_reinterpolation_targets, former_free_drawing,
     interpolation_stub_font as core_interpolation_stub_font, layer_copy_edits, layer_id_for_batch,
     layers_for_new_master_with_stub as core_layers_for_new_master_with_stub,
-    merge_reinterpolated_layer, parse_add_master_batch_payload, regenerate_reinterpolation_targets,
-    require_reinterpolation_target, resolve_background_entry_edit as core_resolve_background_entry_edit,
-    restore_free_drawing as core_restore_free_drawing,
-    write_moved_background as core_write_moved_background, AxisMasterCopyPlan, BackgroundAction,
-    ReinterpolationTarget,
+    masters_for_core_storage, merge_reinterpolated_layer, parse_add_master_batch_payload,
+    regenerate_reinterpolation_targets, require_reinterpolation_target,
+    resolve_background_entry_edit as core_resolve_background_entry_edit,
+    restore_free_drawing as core_restore_free_drawing, stations_after_adding,
+    stations_after_removing, write_moved_background as core_write_moved_background,
+    AxisMasterCopyPlan, BackgroundAction, BatchChangeRecorder, BatchMetadata,
+    BatchValueOperation, EditRecorder, LayerSnapshotOverride, ReinterpolationTarget,
 };
 #[cfg(test)]
 use counterpunch_core::batch_ops::{
-    clone_font_without_target_layer, find_reinterpolation_target, layer_id_for_batch,
-    layers_for_new_master as core_layers_for_new_master, moved_background, owners_link,
-    relinked_background, single_glyph_interpolation_font, target_location_for_layer,
-    unused_layer_id, variation_families, BackgroundEntry, LayerEdit, MasterCopy,
-    FORMER_FREE_DRAWING_KEY,
+    clone_font_without_target_layer, layers_for_new_master as core_layers_for_new_master,
+    moved_background, owners_link, relinked_background, target_location_for_layer,
+    BackgroundEntry, LayerEdit, FORMER_FREE_DRAWING_KEY,
 };
 #[cfg(test)]
 use counterpunch_core::drawing_geometry::{
@@ -25,7 +25,7 @@ use counterpunch_core::drawing_geometry::{
 use counterpunch_core::ydoc_write::{
     array_edits, invalid_width_write, ArrayEdit, DRAWING_INDEXED_COLLECTIONS,
 };
-use counterpunch_core::ydoc_write::{self as core_ydoc_write, keyed_entry_id, KeptEntries};
+use counterpunch_core::ydoc_write::{self as core_ydoc_write, KeptEntries};
 use crate::update_integrity::apply_update_with_integrity;
 use crate::{
     decode_glyph_doc_from_bytes, get_or_rebuild_font_cache, has_any_glyph_shards,
@@ -34,112 +34,16 @@ use crate::{
 };
 use babelfont::{Layer, LayerType, Master};
 use js_sys::{Array as JsArray, Object, Reflect, Uint8Array};
-use serde::Deserialize;
-use serde_json::{Map as JsonMap, Value as JsonValue};
-use std::cell::RefCell;
+use serde_json::Value as JsonValue;
+#[cfg(test)]
+use serde_json::Map as JsonMap;
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
 use wasm_bindgen::prelude::*;
-use yrs::updates::encoder::Encode;
 #[cfg(test)]
 use crate::interpolation::interpolate_glyph_layer;
 #[cfg(test)]
 use yrs::{Any, Array, ArrayPrelim, MapPrelim};
 use yrs::{Doc, Map, ReadTxn, StateVector, Transact};
-
-#[derive(Clone, Debug)]
-struct BatchLayerTarget {
-    glyph_name: String,
-    layer_id: String,
-}
-
-#[derive(Clone, Debug)]
-struct BatchLayerOperation {
-    glyph_name: String,
-    layer_id: String,
-    old_value: Option<JsonValue>,
-    new_value: Option<JsonValue>,
-}
-
-#[derive(Clone, Debug)]
-struct BatchValueOperation {
-    old_value: Option<JsonValue>,
-    new_value: JsonValue,
-}
-
-impl BatchValueOperation {
-    fn to_json(&self) -> JsonValue {
-        serde_json::json!({
-            "oldValue": self.old_value,
-            "newValue": self.new_value,
-        })
-    }
-}
-
-#[derive(Clone, Debug)]
-struct BatchMetadata {
-    changed_glyphs: Vec<String>,
-    layer_targets: Vec<BatchLayerTarget>,
-    layer_operations: Vec<BatchLayerOperation>,
-    masters_operation: Option<BatchValueOperation>,
-    axes_operation: Option<BatchValueOperation>,
-    instances_operation: Option<BatchValueOperation>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct LayerSnapshotOverride {
-    glyph_name: String,
-    layer_id: String,
-    layer: JsonValue,
-}
-
-/// Records the update of every transaction committed on a batch clone after
-/// it was loaded. A batch packet is the merge of these updates: it carries
-/// only the batch's own edits and the deletions they made, never the clone's
-/// load state and never the whole document's delete set.
-struct EditRecorder {
-    updates: Rc<RefCell<Vec<Vec<u8>>>>,
-    _subscription: yrs::Subscription,
-}
-
-impl EditRecorder {
-    fn attach(doc: &Doc) -> Result<Self, JsValue> {
-        let updates: Rc<RefCell<Vec<Vec<u8>>>> = Rc::new(RefCell::new(Vec::new()));
-        let sink = updates.clone();
-        let subscription = doc
-            .observe_update_v1(move |_, event| sink.borrow_mut().push(event.update.clone()))
-            .map_err(|error| {
-                JsValue::from_str(&format!(
-                    "Batch edit recorder failed to attach: {:?}",
-                    error
-                ))
-            })?;
-        Ok(Self {
-            updates,
-            _subscription: subscription,
-        })
-    }
-
-    fn has_edits(&self) -> bool {
-        !self.updates.borrow().is_empty()
-    }
-
-    /// The merged edit transactions, or an empty Yjs update when there were none.
-    fn packet(&self) -> Result<Vec<u8>, JsValue> {
-        let updates = self.updates.borrow();
-        match updates.len() {
-            0 => Ok(yrs::Update::new().encode_v1()),
-            1 => Ok(updates[0].clone()),
-            _ => {
-                let parts: Vec<&[u8]> = updates.iter().map(Vec::as_slice).collect();
-                yrs::merge_updates_v1(&parts).map_err(|error| {
-                    JsValue::from_str(&format!("Batch edit merge failed: {:?}", error))
-                })
-            }
-        }
-    }
-}
 
 /// Decode `full_state` into a fresh `yrs::Doc` through the update gate, then start recording.
 fn load_batch_clone_from_state(
@@ -156,7 +60,7 @@ fn load_batch_clone_from_state(
             ))
         })?;
     }
-    let recorder = EditRecorder::attach(&clone_doc)?;
+    let recorder = EditRecorder::attach(&clone_doc).map_err(to_js_err)?;
     Ok((clone_doc, recorder))
 }
 
@@ -419,7 +323,7 @@ fn encode_glyph_edits(clones: &[ClonedGlyphDoc]) -> Result<Vec<(String, Vec<u8>)
     clones
         .iter()
         .filter(|clone| clone.edits.has_edits())
-        .map(|clone| Ok((glyph_document_id(&clone.glyph_id), clone.edits.packet()?)))
+        .map(|clone| Ok((glyph_document_id(&clone.glyph_id), clone.edits.packet().map_err(to_js_err)?)))
         .collect()
 }
 
@@ -458,6 +362,7 @@ fn base_glyph_packets(value: &JsValue) -> Result<Vec<(String, Vec<u8>)>, JsValue
         .collect()
 }
 
+#[cfg(test)]
 fn set_json_map_entry(
     txn: &mut yrs::TransactionMut,
     map: &yrs::MapRef,
@@ -626,51 +531,6 @@ fn encode_result_packets(
     Ok(result.into())
 }
 
-#[derive(Default)]
-struct BatchChangeRecorder {
-    changed_glyphs: HashSet<String>,
-    layer_targets: Vec<BatchLayerTarget>,
-    layer_operations: Vec<BatchLayerOperation>,
-}
-
-impl BatchChangeRecorder {
-    fn record(
-        &mut self,
-        glyph_name: String,
-        layer_id: String,
-        old_value: Option<JsonValue>,
-        new_value: Option<JsonValue>,
-    ) {
-        self.changed_glyphs.insert(glyph_name.clone());
-        self.layer_targets.push(BatchLayerTarget {
-            glyph_name: glyph_name.clone(),
-            layer_id: layer_id.clone(),
-        });
-        self.layer_operations.push(BatchLayerOperation {
-            glyph_name,
-            layer_id,
-            old_value,
-            new_value,
-        });
-    }
-
-    fn into_metadata(
-        self,
-        masters_operation: Option<BatchValueOperation>,
-        axes_operation: Option<BatchValueOperation>,
-        instances_operation: Option<BatchValueOperation>,
-    ) -> BatchMetadata {
-        BatchMetadata {
-            changed_glyphs: self.changed_glyphs.into_iter().collect(),
-            layer_targets: self.layer_targets,
-            layer_operations: self.layer_operations,
-            masters_operation,
-            axes_operation,
-            instances_operation,
-        }
-    }
-}
-
 fn encode_empty_batch(update: Vec<u8>) -> Result<JsValue, JsValue> {
     encode_result(
         update,
@@ -683,7 +543,7 @@ fn encode_batch_outcome(
     shard_clones: Option<&[ClonedGlyphDoc]>,
     metadata: &BatchMetadata,
 ) -> Result<JsValue, JsValue> {
-    let core_update = core_edits.packet()?;
+    let core_update = core_edits.packet().map_err(to_js_err)?;
     match shard_clones {
         Some(clones) => {
             let mut packets = vec![(FONT_CORE_DOCUMENT_ID.to_string(), core_update)];
@@ -1001,46 +861,6 @@ fn stored_stations<T: ReadTxn>(txn: &T) -> Result<Vec<JsonValue>, JsValue> {
     }
 }
 
-/// The stored stations with `new_station` appended. A station without an
-/// id, or one whose id is already stored, is refused.
-fn stations_after_adding(
-    stations: &[JsonValue],
-    new_station: JsonValue,
-) -> Result<JsonValue, String> {
-    let new_id = keyed_entry_id(&new_station, "id")
-        .ok_or_else(|| "Refusing to add a station without an id".to_string())?;
-    for station in stations {
-        let id = keyed_entry_id(station, "id")
-            .ok_or_else(|| "Refusing to edit stations: a stored station has no id".to_string())?;
-        if id == new_id {
-            return Err(format!(
-                "Refusing to add station {}: it is already stored",
-                new_id
-            ));
-        }
-    }
-    let mut next = stations.to_vec();
-    next.push(new_station);
-    Ok(JsonValue::Array(next))
-}
-
-/// The stored stations without `removed_ids`, or `None` when none of them is
-/// stored. A stored station without an id is refused.
-fn stations_after_removing(
-    stations: &[JsonValue],
-    removed_ids: &[String],
-) -> Result<Option<JsonValue>, String> {
-    let mut next = Vec::with_capacity(stations.len());
-    for station in stations {
-        let id = keyed_entry_id(station, "id")
-            .ok_or_else(|| "Refusing to edit stations: a stored station has no id".to_string())?;
-        if !removed_ids.iter().any(|removed| removed == id) {
-            next.push(station.clone());
-        }
-    }
-    Ok((next.len() != stations.len()).then_some(JsonValue::Array(next)))
-}
-
 fn open_glyph_write_store<'doc>(
     clone_doc: &'doc Doc,
     operation: &'static str,
@@ -1072,33 +892,6 @@ fn finish_batch_store(
     let shard_clones = store.into_shard_clones();
     let metadata = recorder.into_metadata(masters_operation, axes_operation, instances_operation);
     encode_batch_outcome(edits, shard_clones.as_deref(), &metadata)
-}
-
-/// Under Room Layout 2 (`layout` root map present on `font-core`), kerning lives
-/// strictly in `kerning:<bucket>` shards and must never be written into
-/// `font-core`'s `masters` array. Strip `kerning` and `kerning_rtl` from station
-/// records before writing them to `font-core` (matching JS `_withoutKerning`).
-fn masters_for_core_storage(masters: &JsonValue, is_layout_2: bool) -> JsonValue {
-    if !is_layout_2 {
-        return masters.clone();
-    }
-    let Some(items) = masters.as_array() else {
-        return masters.clone();
-    };
-    JsonValue::Array(
-        items
-            .iter()
-            .map(|station| {
-                let Some(obj) = station.as_object() else {
-                    return station.clone();
-                };
-                let mut stripped = obj.clone();
-                stripped.remove("kerning");
-                stripped.remove("kerning_rtl");
-                JsonValue::Object(stripped)
-            })
-            .collect(),
-    )
 }
 
 fn write_masters_for_axis_copy(

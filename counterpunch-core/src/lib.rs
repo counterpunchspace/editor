@@ -6,21 +6,146 @@
 //! Target-agnostic: contains no `wasm-bindgen` and no `pyo3` bindings.
 
 pub mod doc_store;
-pub mod error;
+pub mod error {
+// Error types for `counterpunch-core`.
+
+use std::fmt;
+
+/// Result alias for `counterpunch-core` operations.
+pub type CoreResult<T> = Result<T, CoreError>;
+
+/// Errors returned by `counterpunch-core` arena and model operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoreError {
+    /// The referenced `FontHandle` does not exist or has been dropped.
+    FontNotFound(u32),
+    /// Attempted to mutate a font opened in read-only mode.
+    ReadOnly(String),
+    /// A requested glyph name was not found in the font.
+    GlyphNotFound(String),
+    /// A requested drawing ID or station drawing was not found.
+    DrawingNotFound(String),
+    /// A requested shape index or ID was not found.
+    ShapeNotFound(String),
+    /// A requested node index or ID was not found.
+    NodeNotFound(String),
+    /// A requested anchor index or name was not found.
+    AnchorNotFound(String),
+    /// A requested station ID was not found.
+    StationNotFound(String),
+    /// A requested axis ID or tag was not found.
+    AxisNotFound(String),
+    /// Invalid argument or invariant violation.
+    InvalidArgument(String),
+    /// Serialization or deserialization failed.
+    Serialization(String),
+    /// Compilation failed.
+    Compile(String),
+    /// Shaping failed.
+    Shaping(String),
+    /// Cloud / Yjs hydration failed.
+    Hydration(String),
+    /// Filesystem I/O failed.
+    Io(String),
+}
+
+impl fmt::Display for CoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CoreError::FontNotFound(id) => write!(f, "Font handle {id} not found"),
+            CoreError::ReadOnly(msg) => write!(f, "Font is read-only: {msg}"),
+            CoreError::GlyphNotFound(name) => write!(f, "Glyph not found: {name}"),
+            CoreError::DrawingNotFound(id) => write!(f, "Drawing not found: {id}"),
+            CoreError::ShapeNotFound(id) => write!(f, "Shape not found: {id}"),
+            CoreError::NodeNotFound(id) => write!(f, "Node not found: {id}"),
+            CoreError::AnchorNotFound(id) => write!(f, "Anchor not found: {id}"),
+            CoreError::StationNotFound(id) => write!(f, "Station not found: {id}"),
+            CoreError::AxisNotFound(id) => write!(f, "Axis not found: {id}"),
+            CoreError::InvalidArgument(msg) => write!(f, "Invalid argument: {msg}"),
+            CoreError::Serialization(msg) => write!(f, "Serialization error: {msg}"),
+            CoreError::Compile(msg) => write!(f, "Compile error: {msg}"),
+            CoreError::Shaping(msg) => write!(f, "Shaping error: {msg}"),
+            CoreError::Hydration(msg) => write!(f, "Hydration error: {msg}"),
+            CoreError::Io(msg) => write!(f, "I/O error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for CoreError {}
+
+}
 pub mod font_introspection;
-pub mod font_reader;
-pub mod handles;
-pub mod interpolation;
-pub mod kerning;
+pub use font_introspection::font_reader;
+pub mod handles {
+// Stable handle types and open options.
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+/// Opaque handle to a font (live or copy-on-write clone) inside a `SessionArena`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FontHandle(pub u32);
+
+/// Options controlling how a font is opened in a `SessionArena`.
+#[derive(Debug, Clone)]
+pub struct FontOpenOptions {
+    /// Whether cascading recomposition (automatic composites & metrics keys) runs
+    /// automatically on edits. Required explicitly by CPython `Font.open()`;
+    /// always `true` for cloud fonts.
+    pub automatics: bool,
+    /// When `true`, direct mutations return `CoreError::ReadOnly`, while
+    /// `copy_font()` still allows local speculative clones.
+    pub read_only: bool,
+    /// Optional source file or package directory on disk (used for sparse saves).
+    pub source_path: Option<PathBuf>,
+}
+
+impl FontOpenOptions {
+    /// Default options for an editable live font with automatics enabled.
+    pub fn live_editable(automatics: bool) -> Self {
+        Self {
+            automatics,
+            read_only: false,
+            source_path: None,
+        }
+    }
+
+    /// Options for a speculative in-memory clone.
+    pub fn speculative_clone(automatics: bool) -> Self {
+        Self {
+            automatics,
+            read_only: false,
+            source_path: None,
+        }
+    }
+
+    /// Options for a cloud-backed font (automatics are mandatory).
+    pub fn cloud(read_only: bool) -> Self {
+        Self {
+            automatics: true,
+            read_only,
+            source_path: None,
+        }
+    }
+}
+
+/// Generates a new stable UUID v4 identifier for drawings, shapes, nodes, anchors, or guides.
+pub fn generate_stable_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+}
+pub use layer::interpolation;
+pub use metrics::kerning;
 pub mod layer;
-pub mod locations;
+pub use metrics::locations;
 pub mod metrics;
-pub mod path_boolean;
+pub use path_ops::path_boolean;
 pub mod path_ops;
 pub mod preflight;
 pub mod recomposition;
 pub mod session;
-pub mod sparse_save;
+pub use session::sparse_save;
 
 #[cfg(feature = "compiler")]
 pub mod compile;
@@ -29,21 +154,21 @@ pub mod shaping;
 #[cfg(feature = "ydoc")]
 pub mod batch_ops;
 #[cfg(feature = "ydoc")]
-pub mod drawing_geometry;
+pub use ydoc::drawing_geometry;
 #[cfg(feature = "ydoc")]
-pub mod room_move;
+pub use yjs_utils::room_move;
 #[cfg(feature = "ydoc")]
-pub mod update_integrity;
+pub use yjs_utils::update_integrity;
 #[cfg(feature = "ydoc")]
-pub mod update_split;
+pub use yjs_utils::update_split;
 #[cfg(feature = "ydoc")]
 pub mod ydoc;
 #[cfg(feature = "ydoc")]
-pub mod ydoc_path;
+pub use ydoc::ydoc_path;
 #[cfg(feature = "ydoc")]
-pub mod ydoc_read;
+pub use ydoc::ydoc_read;
 #[cfg(feature = "ydoc")]
-pub mod ydoc_write;
+pub use ydoc::ydoc_write;
 #[cfg(feature = "ydoc")]
 pub mod yjs_utils;
 

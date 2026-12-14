@@ -1100,26 +1100,12 @@ pub fn reconstruct_layer_json(val: JsonValue) -> CoreResult<JsonValue> {
 }
 
 fn parse_xy_pair(raw: &str) -> Option<(f64, f64)> {
-    let mut parts = raw.split_whitespace();
-    let x = parts.next()?.parse::<f64>().ok()?;
-    let y = parts.next()?.parse::<f64>().ok()?;
-    Some((x, y))
+    crate::drawing_geometry::decode_packed_xy(raw).ok()
 }
 
 fn format_packed_xy(x: f64, y: f64) -> String {
-    fn fmt_num(v: f64) -> String {
-        if v == 0.0 {
-            "0".to_string()
-        } else if v.fract() == 0.0 && v >= (i64::MIN as f64) && v <= (i64::MAX as f64) {
-            format!("{}", v as i64)
-        } else {
-            format!("{v}")
-        }
-    }
-    format!("{} {}", fmt_num(x), fmt_num(y))
+    crate::drawing_geometry::encode_packed_xy(x, y).unwrap_or_else(|_| "0 0".to_string())
 }
-
-// ── JSON → Y.Doc Incremental Writers (100% Counterpunch Schema Compliant) ───
 
 pub fn sync_glyph_json_into_ymap(
     txn: &mut TransactionMut<'_>,
@@ -1844,7 +1830,6 @@ fn sync_core_font_into_ymap(
 
 // ── Low-Level yrs Type Conversion Helpers ───────────────────────────────────
 
-const MAX_LCS_DP_CELLS: usize = 2_000_000;
 
 /// Reconcile a `Y.Array<string>` order container in place using LCS diffing
 /// (matching JS `diffYArrayOrder`) so untouched items preserve their Yjs Item IDs
@@ -1856,158 +1841,14 @@ fn diff_yarray_strings(
     desired: &[String],
 ) {
     let Some(Value::YArray(arr)) = parent.get(txn, key) else {
-        let anys: Vec<Any> = desired
-            .iter()
-            .map(|s| Any::String(s.as_str().into()))
-            .collect();
+        let anys: Vec<Any> = desired.iter().map(|s| Any::String(s.as_str().into())).collect();
         parent.insert(txn, key, ArrayPrelim::from(anys));
         return;
     };
-
-    let current: Vec<Option<String>> = arr
-        .iter(txn)
-        .map(|v| match v {
-            Value::Any(Any::String(s)) => Some(s.to_string()),
-            _ => None,
-        })
-        .collect();
-
-    if current.len() == desired.len()
-        && current
-            .iter()
-            .zip(desired.iter())
-            .all(|(c, d)| c.as_deref() == Some(d.as_str()))
-    {
-        return;
-    }
-
-    // Trim common prefix
-    let mut prefix = 0usize;
-    let min_len = current.len().min(desired.len());
-    while prefix < min_len && current[prefix].as_deref() == Some(desired[prefix].as_str()) {
-        prefix += 1;
-    }
-
-    // Trim common suffix (not overlapping prefix)
-    let mut cur_end = current.len();
-    let mut des_end = desired.len();
-    while cur_end > prefix
-        && des_end > prefix
-        && current[cur_end - 1].as_deref() == Some(desired[des_end - 1].as_str())
-    {
-        cur_end -= 1;
-        des_end -= 1;
-    }
-
-    let m = cur_end - prefix;
-    let n = des_end - prefix;
-
-    if m == 0 {
-        if n > 0 {
-            let batch: Vec<Any> = desired[prefix..des_end]
-                .iter()
-                .map(|s| Any::String(s.as_str().into()))
-                .collect();
-            arr.insert_range(txn, prefix as u32, batch);
-        }
-        return;
-    }
-    if n == 0 {
-        arr.remove_range(txn, prefix as u32, m as u32);
-        return;
-    }
-
-    if m.saturating_mul(n) > MAX_LCS_DP_CELLS {
-        arr.remove_range(txn, prefix as u32, m as u32);
-        let batch: Vec<Any> = desired[prefix..des_end]
-            .iter()
-            .map(|s| Any::String(s.as_str().into()))
-            .collect();
-        arr.insert_range(txn, prefix as u32, batch);
-        return;
-    }
-
-    let cols = n + 1;
-    let mut dp = vec![0u32; (m + 1) * cols];
-    for i in 1..=m {
-        let cur_item = current[prefix + i - 1].as_deref();
-        for j in 1..=n {
-            let idx = i * cols + j;
-            if cur_item == Some(desired[prefix + j - 1].as_str()) {
-                dp[idx] = dp[(i - 1) * cols + (j - 1)] + 1;
-            } else {
-                let up = dp[(i - 1) * cols + j];
-                let left = dp[i * cols + (j - 1)];
-                dp[idx] = up.max(left);
-            }
-        }
-    }
-
-    #[derive(Clone, Copy)]
-    enum EditOp<'a> {
-        Keep,
-        Delete,
-        Insert(&'a str),
-    }
-
-    let mut ops: Vec<EditOp<'_>> = Vec::with_capacity(m + n);
-    let mut i = m;
-    let mut j = n;
-    while i > 0 || j > 0 {
-        if i > 0
-            && j > 0
-            && current[prefix + i - 1].as_deref() == Some(desired[prefix + j - 1].as_str())
-        {
-            ops.push(EditOp::Keep);
-            i -= 1;
-            j -= 1;
-        } else if j > 0 && (i == 0 || dp[i * cols + (j - 1)] >= dp[(i - 1) * cols + j]) {
-            ops.push(EditOp::Insert(desired[prefix + j - 1].as_str()));
-            j -= 1;
-        } else {
-            ops.push(EditOp::Delete);
-            i -= 1;
-        }
-    }
-    ops.reverse();
-
-    let mut cursor = prefix as u32;
-    let mut idx = 0usize;
-    while idx < ops.len() {
-        match ops[idx] {
-            EditOp::Keep => {
-                cursor += 1;
-                idx += 1;
-            }
-            EditOp::Delete => {
-                let mut count = 0u32;
-                while idx < ops.len() && matches!(ops[idx], EditOp::Delete) {
-                    count += 1;
-                    idx += 1;
-                }
-                arr.remove_range(txn, cursor, count);
-            }
-            EditOp::Insert(_) => {
-                let mut batch: Vec<Any> = Vec::new();
-                while idx < ops.len() {
-                    if let EditOp::Insert(s) = ops[idx] {
-                        batch.push(Any::String(s.into()));
-                        idx += 1;
-                    } else {
-                        break;
-                    }
-                }
-                let batch_len = batch.len() as u32;
-                arr.insert_range(txn, cursor, batch);
-                cursor += batch_len;
-            }
-        }
-    }
+    let next_vals: Vec<JsonValue> = desired.iter().map(|s| JsonValue::String(s.clone())).collect();
+    let _ = crate::ydoc_write::diff_json_array(txn, &arr, &next_vals);
 }
 
-/// Reconcile a glyph's catalog `Y.Map` entry in place with all catalog-projected
-/// fields (`glyphId`, `name`, `codepoints`, `exported`, `deleted: false`, and
-/// optional `productionName`), emitting no Yjs writes when nothing changed (CT-26).
 fn sync_catalog_entry_into_ymap(
     txn: &mut TransactionMut<'_>,
     catalog_map: &MapRef,
@@ -2143,64 +1984,11 @@ fn sync_membership_ymap(
 }
 
 fn canonicalize_component_transform(raw: Option<&JsonValue>) -> JsonValue {
-    let obj = raw.and_then(|v| v.as_object());
-    let pair = |key: &str, default: [f64; 2], forbid_zero: bool| -> JsonValue {
-        if let Some(arr) = obj.and_then(|o| o.get(key)).and_then(|v| v.as_array()) {
-            if arr.len() == 2 {
-                if let (Some(a), Some(b)) = (arr[0].as_f64(), arr[1].as_f64()) {
-                    if a.is_finite()
-                        && b.is_finite()
-                        && (!forbid_zero || (a != 0.0 && b != 0.0))
-                    {
-                        return serde_json::json!([a, b]);
-                    }
-                }
-            }
-        }
-        serde_json::json!(default)
-    };
-    let rotation = obj
-        .and_then(|o| o.get("rotation"))
-        .and_then(|v| v.as_f64())
-        .filter(|v| v.is_finite())
-        .unwrap_or(0.0);
-    let order = match obj.and_then(|o| o.get("order")).and_then(|v| v.as_str()) {
-        Some("Glyphs") => "Glyphs",
-        _ => "RestOfTheWorld",
-    };
-    let mut out = JsonMap::new();
-    out.insert("translation".to_string(), pair("translation", [0.0, 0.0], false));
-    out.insert("scale".to_string(), pair("scale", [1.0, 1.0], true));
-    out.insert("rotation".to_string(), serde_json::json!(rotation));
-    out.insert("skew".to_string(), pair("skew", [0.0, 0.0], false));
-    out.insert("order".to_string(), JsonValue::String(order.to_string()));
-    JsonValue::Object(out)
+    crate::ydoc_write::canonical_component_transform(raw)
 }
 
 fn json_values_numerically_equal(a: &JsonValue, b: &JsonValue) -> bool {
-    match (a, b) {
-        (JsonValue::Number(na), JsonValue::Number(nb)) => {
-            na == nb
-                || match (na.as_f64(), nb.as_f64()) {
-                    (Some(fa), Some(fb)) => fa == fb,
-                    _ => false,
-                }
-        }
-        (JsonValue::Array(aa), JsonValue::Array(ab)) => {
-            aa.len() == ab.len()
-                && aa
-                    .iter()
-                    .zip(ab.iter())
-                    .all(|(x, y)| json_values_numerically_equal(x, y))
-        }
-        (JsonValue::Object(oa), JsonValue::Object(ob)) => {
-            oa.len() == ob.len()
-                && oa
-                    .iter()
-                    .all(|(k, va)| ob.get(k).is_some_and(|vb| json_values_numerically_equal(va, vb)))
-        }
-        _ => a == b,
-    }
+    crate::ydoc_write::json_values_equal(a, b)
 }
 
 fn set_if_changed_any(txn: &mut TransactionMut<'_>, map: &MapRef, key: &str, value: Any) {
@@ -2442,50 +2230,7 @@ fn normalize_master_json(v: &JsonValue) -> JsonValue {
 }
 
 fn normalize_component_transform_json(v: Option<&JsonValue>) -> JsonValue {
-    if let Some(JsonValue::Array(arr)) = v {
-        if arr.len() == 6 {
-            let mut c = [0.0f64; 6];
-            for (i, item) in arr.iter().enumerate() {
-                c[i] = item
-                    .as_f64()
-                    .unwrap_or(if i == 0 || i == 3 { 1.0 } else { 0.0 });
-            }
-            let d = babelfont::DecomposedAffine::from(kurbo::Affine::new(c));
-            return serde_json::json!({
-                "translation": [d.translation.0, d.translation.1],
-                "scale": [d.scale.0, d.scale.1],
-                "rotation": d.rotation,
-                "skew": [d.skew.0, d.skew.1],
-                "order": "RestOfTheWorld",
-            });
-        }
-    }
-    if let Some(JsonValue::Object(obj)) = v {
-        let mut out = JsonMap::new();
-        for (k, val) in obj {
-            if k != "tcenter" {
-                out.insert(k.clone(), val.clone());
-            }
-        }
-        out.entry("translation".to_string())
-            .or_insert_with(|| serde_json::json!([0.0, 0.0]));
-        out.entry("scale".to_string())
-            .or_insert_with(|| serde_json::json!([1.0, 1.0]));
-        out.entry("rotation".to_string())
-            .or_insert_with(|| serde_json::json!(0.0));
-        out.entry("skew".to_string())
-            .or_insert_with(|| serde_json::json!([0.0, 0.0]));
-        out.entry("order".to_string())
-            .or_insert_with(|| JsonValue::String("RestOfTheWorld".to_string()));
-        return JsonValue::Object(out);
-    }
-    serde_json::json!({
-        "translation": [0.0, 0.0],
-        "scale": [1.0, 1.0],
-        "rotation": 0.0,
-        "skew": [0.0, 0.0],
-        "order": "RestOfTheWorld",
-    })
+    crate::ydoc_write::canonical_component_transform(v)
 }
 
 fn ensure_unique_json_id(
@@ -4070,4 +3815,5628 @@ mod stage4b_tests {
         assert!(layer0_after.anchors.is_empty());
         assert!(layer0_after.guides.is_empty());
     }
+}
+
+
+pub mod drawing_geometry {
+// A drawing's outline as the Y.Doc stores it: the port of
+// `splitShapesForYDoc` and `writeDrawingGeometry` in
+// `webapp/js/drawing-geometry-ydoc.ts`.
+//
+// - `geometryTopology` is one JSON string: the shapes in order, each path's
+//   closed flag, node ids, node types and smooth flags.
+// - `nodePositionsById` maps each node id to its packed `"x y"` position.
+// - `shapeDataById` maps each shape id to the shape's remaining fields.
+//
+// The worker writes drawings exactly as JS does, so a drawing written by
+// either reads back the same, and readers never find a flat `shapes` key
+// next to the maps. This module holds the pure parts; the Y.Doc write is in
+// `batch_yjs_ops`.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map as JsonMap, Value as JsonValue};
+use std::collections::HashSet;
+
+pub const GEOMETRY_TOPOLOGY_VERSION: u64 = 1;
+pub const DRAWING_GEOMETRY_TOPOLOGY_KEY: &str = "geometryTopology";
+pub const DRAWING_NODE_POSITIONS_KEY: &str = "nodePositionsById";
+pub const DRAWING_SHAPE_DATA_KEY: &str = "shapeDataById";
+
+const PATH_KIND: &str = "P";
+const COMPONENT_KIND: &str = "C";
+const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+
+/// One shape of a topology. Field order is the order `JSON.stringify`
+/// writes them in JS, so both encode a topology to the same string.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum TopologyShape {
+    Path {
+        id: String,
+        k: String,
+        c: bool,
+        n: Vec<String>,
+        t: Vec<String>,
+        s: Vec<bool>,
+    },
+    Component {
+        id: String,
+        k: String,
+    },
+}
+
+impl TopologyShape {
+    fn id(&self) -> &str {
+        match self {
+            TopologyShape::Path { id, .. } | TopologyShape::Component { id, .. } => id,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GeometryTopology {
+    pub v: u64,
+    pub g: u64,
+    pub shapes: Vec<TopologyShape>,
+}
+
+/// A drawing's shapes split for the Y.Doc. `positions` and `shape_data`
+/// keep the order JS writes them in.
+#[derive(Debug)]
+pub struct SplitGeometry {
+    pub topology: GeometryTopology,
+    pub positions: Vec<(String, String)>,
+    pub shape_data: Vec<(String, JsonMap<String, JsonValue>)>,
+}
+
+/// `String(number)` in JS: the shortest digits that read back as `value`,
+/// in plain notation for exponents from -7 to 20 and in `1.5e+21` notation
+/// outside them. `-0` is `"0"`.
+fn js_number_to_string(value: f64) -> Result<String, String> {
+    if !value.is_finite() {
+        return Err("Node coordinates must be finite numbers.".to_string());
+    }
+    if value == 0.0 {
+        return Ok("0".to_string());
+    }
+    let sign = if value < 0.0 { "-" } else { "" };
+    // Rust's `{:e}` writes the same shortest round-trip digits JS uses.
+    let scientific = format!("{:e}", value.abs());
+    let (mantissa, exponent) = scientific
+        .split_once('e')
+        .ok_or_else(|| format!("Unexpected number format {scientific}"))?;
+    let exponent: i32 = exponent
+        .parse()
+        .map_err(|_| format!("Unexpected number format {scientific}"))?;
+    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+    let k = digits.len() as i32;
+    let n = exponent + 1;
+    let body = if k <= n && n <= 21 {
+        format!("{digits}{}", "0".repeat((n - k) as usize))
+    } else if 0 < n && n <= 21 {
+        format!("{}.{}", &digits[..n as usize], &digits[n as usize..])
+    } else if -6 < n && n <= 0 {
+        format!("0.{}{digits}", "0".repeat((-n) as usize))
+    } else {
+        let exponent_sign = if n - 1 >= 0 { "+" } else { "-" };
+        let rest = if k > 1 {
+            format!("{}.{}", &digits[..1], &digits[1..])
+        } else {
+            digits.clone()
+        };
+        format!("{rest}e{exponent_sign}{}", (n - 1).abs())
+    };
+    Ok(format!("{sign}{body}"))
+}
+
+/// `encodePackedXY`: a node position as `"x y"`.
+pub fn encode_packed_xy(x: f64, y: f64) -> Result<String, String> {
+    Ok(format!(
+        "{} {}",
+        js_number_to_string(x)?,
+        js_number_to_string(y)?
+    ))
+}
+
+/// `decodePackedXY`: parse a packed `"x y"` node position.
+pub fn decode_packed_xy(packed: &str) -> Result<(f64, f64), String> {
+    let mut parts = packed.split(' ');
+    let Some(x_raw) = parts.next() else {
+        return Err("Packed node position must be \"x y\".".to_string());
+    };
+    let Some(y_raw) = parts.next() else {
+        return Err("Packed node position must be \"x y\".".to_string());
+    };
+    if parts.next().is_some() {
+        return Err("Packed node position must be \"x y\".".to_string());
+    }
+    let x: f64 = x_raw
+        .parse()
+        .map_err(|_| "Packed node position must be finite.".to_string())?;
+    let y: f64 = y_raw
+        .parse()
+        .map_err(|_| "Packed node position must be finite.".to_string())?;
+    if !x.is_finite() || !y.is_finite() {
+        return Err("Packed node position must be finite.".to_string());
+    }
+    Ok((x, y))
+}
+
+fn is_node_type(value: &str) -> bool {
+    matches!(
+        value.to_ascii_lowercase().as_str(),
+        "move" | "line" | "curve" | "qcurve" | "offcurve"
+    )
+}
+
+/// `assertValidTopology`.
+fn assert_valid_topology(topology: &GeometryTopology) -> Result<(), String> {
+    if topology.g > MAX_SAFE_INTEGER {
+        return Err("geometryTopology generation must be a non-negative integer.".to_string());
+    }
+    let mut shape_ids = HashSet::new();
+    let mut node_ids = HashSet::new();
+    for shape in &topology.shapes {
+        let id = shape.id();
+        if id.is_empty() {
+            return Err("Each geometry shape must have a string id.".to_string());
+        }
+        if !shape_ids.insert(id.to_string()) {
+            return Err(format!("Duplicate shape id {id}."));
+        }
+        match shape {
+            TopologyShape::Path { k, n, t, s, .. } => {
+                if k != PATH_KIND {
+                    return Err(format!("Unknown geometry shape kind {k}."));
+                }
+                if n.len() != t.len() {
+                    return Err(format!("Path {id} node/type length mismatch."));
+                }
+                if s.len() != n.len() {
+                    return Err(format!("Path {id} smooth-flag length mismatch."));
+                }
+                if t.iter().any(|node_type| !is_node_type(node_type)) {
+                    return Err(format!("Path {id} contains an invalid node type."));
+                }
+                for node_id in n {
+                    if node_id.is_empty() {
+                        return Err("Node ids must be non-empty strings.".to_string());
+                    }
+                    if !node_ids.insert(node_id.clone()) {
+                        return Err(format!("Duplicate node id {node_id}."));
+                    }
+                }
+            }
+            TopologyShape::Component { k, .. } => {
+                if k != COMPONENT_KIND {
+                    return Err(format!("Unknown geometry shape kind {k}."));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `encodeGeometryTopology`: the topology as the JSON string JS writes.
+pub fn encode_geometry_topology(topology: &GeometryTopology) -> Result<String, String> {
+    if topology.v != GEOMETRY_TOPOLOGY_VERSION {
+        return Err(format!("Unknown geometry topology version {}.", topology.v));
+    }
+    assert_valid_topology(topology)?;
+    serde_json::to_string(topology).map_err(|error| format!("geometryTopology: {error}"))
+}
+
+/// `decodeGeometryTopology`: a stored topology, refused when it is not one.
+pub fn decode_geometry_topology(raw: &str) -> Result<GeometryTopology, String> {
+    let parsed: JsonValue =
+        serde_json::from_str(raw).map_err(|_| "geometryTopology is not valid JSON.".to_string())?;
+    if parsed.get("v").and_then(JsonValue::as_u64) != Some(GEOMETRY_TOPOLOGY_VERSION) {
+        return Err("Unknown or missing geometry topology version.".to_string());
+    }
+    if !parsed
+        .get("g")
+        .and_then(JsonValue::as_u64)
+        .is_some_and(|g| g <= MAX_SAFE_INTEGER)
+    {
+        return Err("geometryTopology is missing a valid generation.".to_string());
+    }
+    if !parsed.get("shapes").is_some_and(JsonValue::is_array) {
+        return Err("geometryTopology.shapes must be an array.".to_string());
+    }
+    // A path entry must carry every path field: an entry with `k: "P"` that
+    // lacks one would otherwise read as a component.
+    for shape in parsed["shapes"].as_array().into_iter().flatten() {
+        if shape.get("k").and_then(JsonValue::as_str) == Some(PATH_KIND) {
+            for field in ["c", "n", "t", "s"] {
+                if shape.get(field).is_none() {
+                    let id = shape.get("id").and_then(JsonValue::as_str).unwrap_or("?");
+                    return Err(format!("Path {id} is missing its {field} field."));
+                }
+            }
+        }
+    }
+    let topology: GeometryTopology = serde_json::from_value(parsed)
+        .map_err(|error| format!("geometryTopology is malformed: {error}"))?;
+    assert_valid_topology(&topology)?;
+    Ok(topology)
+}
+
+fn non_empty_id(value: Option<&JsonValue>) -> Option<&str> {
+    value
+        .and_then(JsonValue::as_str)
+        .filter(|id| !id.is_empty())
+}
+
+/// The ids a written shape list names itself, which no stored id may be
+/// reused for.
+fn written_ids(shapes: &[JsonValue]) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    for shape in shapes {
+        if let Some(id) = non_empty_id(shape.get("id")) {
+            ids.insert(id.to_string());
+        }
+        for node in shape
+            .get("nodes")
+            .and_then(JsonValue::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(id) = non_empty_id(node.get("id")) {
+                ids.insert(id.to_string());
+            }
+        }
+    }
+    ids
+}
+
+/// `splitShapesForYDoc`. A shape or node without an id takes the id the
+/// stored topology has at the same place, when that shape is of the same
+/// kind (and, for a path, has as many nodes) and no written id claims it, so
+/// the worker rewriting an outline it read without ids moves the stored
+/// nodes instead of creating new ones; otherwise it takes `new_id()`.
+///
+/// Inputs the worker never produces are refused, never filled in: a node
+/// without a string `nodetype`, a path without a boolean `closed`, and a
+/// coordinate that is not a number. A missing `smooth` is `false`, as
+/// Babelfont leaves it out when it is.
+pub fn split_shapes_for_ydoc(
+    shapes: &[JsonValue],
+    stored: Option<&GeometryTopology>,
+    new_id: &mut dyn FnMut() -> String,
+) -> Result<SplitGeometry, String> {
+    let mut claimed = written_ids(shapes);
+    let take_stored = |candidate: Option<&str>, claimed: &mut HashSet<String>| -> Option<String> {
+        let candidate = candidate?;
+        if claimed.contains(candidate) {
+            return None;
+        }
+        claimed.insert(candidate.to_string());
+        Some(candidate.to_string())
+    };
+    let mut topology = GeometryTopology {
+        v: GEOMETRY_TOPOLOGY_VERSION,
+        g: 0,
+        shapes: Vec::with_capacity(shapes.len()),
+    };
+    let mut positions = Vec::new();
+    let mut shape_data = Vec::with_capacity(shapes.len());
+
+    for (index, raw_shape) in shapes.iter().enumerate() {
+        let JsonValue::Object(shape) = raw_shape else {
+            return Err("Drawing shapes must be objects.".to_string());
+        };
+        if shape.contains_key("Path") || shape.contains_key("Component") {
+            return Err("Wrapped shapes are not allowed in drawing geometry.".to_string());
+        }
+        let stored_shape = stored.and_then(|stored| stored.shapes.get(index));
+        if let Some(JsonValue::Array(nodes)) = shape.get("nodes") {
+            let stored_nodes = match stored_shape {
+                Some(TopologyShape::Path { id, n, .. }) if n.len() == nodes.len() => {
+                    Some((id.as_str(), n))
+                }
+                _ => None,
+            };
+            let id = match non_empty_id(shape.get("id")) {
+                Some(id) => id.to_string(),
+                None => take_stored(stored_nodes.map(|(id, _)| id), &mut claimed)
+                    .unwrap_or_else(|| new_id()),
+            };
+            let closed = shape
+                .get("closed")
+                .and_then(JsonValue::as_bool)
+                .ok_or_else(|| format!("Path {id} has no closed flag."))?;
+            let mut node_ids = Vec::with_capacity(nodes.len());
+            let mut types = Vec::with_capacity(nodes.len());
+            let mut smooth = Vec::with_capacity(nodes.len());
+            for (node_index, node) in nodes.iter().enumerate() {
+                let JsonValue::Object(node) = node else {
+                    return Err("Path nodes must be objects.".to_string());
+                };
+                let node_id = match non_empty_id(node.get("id")) {
+                    Some(node_id) => node_id.to_string(),
+                    None => take_stored(
+                        stored_nodes
+                            .and_then(|(_, n)| n.get(node_index))
+                            .map(String::as_str),
+                        &mut claimed,
+                    )
+                    .unwrap_or_else(|| new_id()),
+                };
+                let node_type = match node.get("nodetype") {
+                    Some(JsonValue::String(nt)) if is_node_type(nt) => nt.as_str(),
+                    None => return Err(format!("Node {node_id} has no nodetype.")),
+                    Some(other) => {
+                        return Err(format!("Node {node_id} has an invalid nodetype {other}."));
+                    }
+                };
+                let coordinate = |axis: &str| {
+                    node.get(axis)
+                        .and_then(JsonValue::as_f64)
+                        .ok_or_else(|| "Node coordinates must be finite numbers.".to_string())
+                };
+                positions.push((
+                    node_id.clone(),
+                    encode_packed_xy(coordinate("x")?, coordinate("y")?)?,
+                ));
+                types.push(node_type.to_string());
+                smooth.push(node.get("smooth") == Some(&JsonValue::Bool(true)));
+                node_ids.push(node_id);
+            }
+            topology.shapes.push(TopologyShape::Path {
+                id: id.clone(),
+                k: PATH_KIND.to_string(),
+                c: closed,
+                n: node_ids,
+                t: types,
+                s: smooth,
+            });
+            let mut rest = shape.clone();
+            rest.remove("id");
+            rest.remove("nodes");
+            rest.remove("closed");
+            shape_data.push((id, rest));
+        } else if shape
+            .get("reference")
+            .and_then(JsonValue::as_str)
+            .is_some_and(|r| !r.is_empty())
+        {
+            let stored_id = match stored_shape {
+                Some(TopologyShape::Component { id, .. }) => Some(id.as_str()),
+                _ => None,
+            };
+            let id = match non_empty_id(shape.get("id")) {
+                Some(id) => id.to_string(),
+                None => take_stored(stored_id, &mut claimed).unwrap_or_else(|| new_id()),
+            };
+            topology.shapes.push(TopologyShape::Component {
+                id: id.clone(),
+                k: COMPONENT_KIND.to_string(),
+            });
+            let mut rest = shape.clone();
+            rest.remove("id");
+            shape_data.push((id, rest));
+        } else {
+            return Err(
+                "Shape must be a path with nodes or a component with reference.".to_string(),
+            );
+        }
+    }
+    Ok(SplitGeometry {
+        topology,
+        positions,
+        shape_data,
+    })
+}
+
+/// The generation a newly split topology gets: one more than the stored
+/// one when its shapes changed (or when there is none), else the same.
+pub fn next_generation(stored: Option<&GeometryTopology>, shapes: &[TopologyShape]) -> u64 {
+    match stored {
+        Some(stored) if stored.shapes == shapes => stored.g,
+        Some(stored) => stored.g + 1,
+        None => 1,
+    }
+}
+
+/// Error kind distinguishing geometry integrity failures from type/schema errors.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GeometryReadError {
+    Integrity(String),
+    Type(String),
+}
+
+impl GeometryReadError {
+    pub fn message(&self) -> &str {
+        match self {
+            GeometryReadError::Integrity(msg) | GeometryReadError::Type(msg) => msg,
+        }
+    }
+
+    pub fn is_integrity(&self) -> bool {
+        matches!(self, GeometryReadError::Integrity(_))
+    }
+}
+
+impl std::fmt::Display for GeometryReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+/// `reconstructShapesFromGeometry`: rebuild flat Babelfont `shapes` JSON array
+/// from a validated `GeometryTopology`, `nodePositionsById`, and `shapeDataById`.
+pub fn reconstruct_shapes_from_geometry(
+    topology: &GeometryTopology,
+    positions: &JsonMap<String, JsonValue>,
+    shape_data: &JsonMap<String, JsonValue>,
+    validate_topology: bool,
+) -> Result<Vec<JsonValue>, GeometryReadError> {
+    if validate_topology {
+        if topology.v != GEOMETRY_TOPOLOGY_VERSION {
+            return Err(GeometryReadError::Type(format!(
+                "Unknown geometry topology version {}.",
+                topology.v
+            )));
+        }
+        assert_valid_topology(topology).map_err(GeometryReadError::Type)?;
+    }
+    let mut shapes = Vec::with_capacity(topology.shapes.len());
+    for entry in &topology.shapes {
+        let entry_id = entry.id();
+        let kind_label = match entry {
+            TopologyShape::Path { .. } => "path",
+            TopologyShape::Component { .. } => "component",
+        };
+        let stored_data = match shape_data.get(entry_id) {
+            Some(JsonValue::Object(map)) => map,
+            None => {
+                return Err(GeometryReadError::Integrity(format!(
+                    "Missing data for {kind_label} {entry_id}."
+                )));
+            }
+            Some(_) => {
+                return Err(GeometryReadError::Integrity(format!(
+                    "The data of shape {entry_id} is not a map."
+                )));
+            }
+        };
+        let mut obj = stored_data.clone();
+        match entry {
+            TopologyShape::Path { id, c, n, t, s, .. } => {
+                let mut nodes = Vec::with_capacity(n.len());
+                for (index, node_id) in n.iter().enumerate() {
+                    let Some(packed_val) = positions.get(node_id) else {
+                        return Err(GeometryReadError::Integrity(format!(
+                            "Missing position for node {node_id}."
+                        )));
+                    };
+                    let Some(packed) = packed_val.as_str() else {
+                        return Err(GeometryReadError::Type(
+                            "Packed node position must be a string.".to_string(),
+                        ));
+                    };
+                    let (x, y) = decode_packed_xy(packed).map_err(GeometryReadError::Type)?;
+                    let mut node_obj = JsonMap::new();
+                    node_obj.insert("id".to_string(), JsonValue::String(node_id.clone()));
+                    node_obj.insert("x".to_string(), serde_json::json!(x));
+                    node_obj.insert("y".to_string(), serde_json::json!(y));
+                    node_obj.insert("nodetype".to_string(), JsonValue::String(t[index].clone()));
+                    node_obj.insert("smooth".to_string(), JsonValue::Bool(s[index]));
+                    nodes.push(JsonValue::Object(node_obj));
+                }
+                obj.insert("id".to_string(), JsonValue::String(id.clone()));
+                obj.insert("closed".to_string(), JsonValue::Bool(*c));
+                obj.insert("nodes".to_string(), JsonValue::Array(nodes));
+                shapes.push(JsonValue::Object(obj));
+            }
+            TopologyShape::Component { id, .. } => {
+                let valid_ref = obj
+                    .get("reference")
+                    .and_then(JsonValue::as_str)
+                    .is_some_and(|r| !r.is_empty());
+                if !valid_ref {
+                    return Err(GeometryReadError::Integrity(format!(
+                        "Component {id} is missing a valid reference."
+                    )));
+                }
+                obj.insert("id".to_string(), JsonValue::String(id.clone()));
+                shapes.push(JsonValue::Object(obj));
+            }
+        }
+    }
+    Ok(shapes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn numbers_are_written_the_way_js_writes_them() {
+        for (value, expected) in [
+            (0.0, "0"),
+            (-0.0, "0"),
+            (100.0, "100"),
+            (-12.5, "-12.5"),
+            (0.1, "0.1"),
+            (0.000001, "0.000001"),
+            (0.0000001, "1e-7"),
+            (1.5e-7, "1.5e-7"),
+            (123456789012345680000.0, "123456789012345680000"),
+            (1e21, "1e+21"),
+            (1.25e22, "1.25e+22"),
+            (1.0 / 3.0, "0.3333333333333333"),
+            (434.0, "434"),
+        ] {
+            assert_eq!(js_number_to_string(value).unwrap(), expected, "{value}");
+        }
+        assert!(js_number_to_string(f64::NAN).is_err());
+    }
+
+    fn counter() -> impl FnMut() -> String {
+        let mut next = 0;
+        move || {
+            next += 1;
+            format!("new-{next}")
+        }
+    }
+
+    #[test]
+    fn a_topology_encodes_to_the_string_js_writes() {
+        let shapes = vec![
+            json!({"id": "p", "closed": true, "nodes": [
+                {"id": "a", "x": 1, "y": 2.5, "nodetype": "Line", "smooth": true},
+                {"id": "b", "x": 3, "y": 4, "nodetype": "OffCurve"}
+            ]}),
+            json!({"id": "c", "reference": "A", "transform": {"translation": [0, 0]}}),
+        ];
+        let mut split = split_shapes_for_ydoc(&shapes, None, &mut counter()).unwrap();
+        split.topology.g = next_generation(None, &split.topology.shapes);
+        assert_eq!(
+            encode_geometry_topology(&split.topology).unwrap(),
+            r#"{"v":1,"g":1,"shapes":[{"id":"p","k":"P","c":true,"n":["a","b"],"t":["Line","OffCurve"],"s":[true,false]},{"id":"c","k":"C"}]}"#
+        );
+        assert_eq!(
+            split.positions,
+            vec![
+                ("a".to_string(), "1 2.5".to_string()),
+                ("b".to_string(), "3 4".to_string())
+            ]
+        );
+        assert_eq!(JsonValue::Object(split.shape_data[0].1.clone()), json!({}));
+        assert_eq!(
+            JsonValue::Object(split.shape_data[1].1.clone()),
+            json!({"reference": "A", "transform": {"translation": [0, 0]}})
+        );
+        let decoded =
+            decode_geometry_topology(&encode_geometry_topology(&split.topology).unwrap()).unwrap();
+        assert_eq!(decoded, split.topology);
+    }
+
+    #[test]
+    fn shapes_without_ids_take_the_stored_ids_at_the_same_place() {
+        let stored = split_shapes_for_ydoc(
+            &[json!({"id": "p", "closed": true, "nodes": [
+                {"id": "a", "x": 1, "y": 2, "nodetype": "Line"},
+                {"id": "b", "x": 3, "y": 4, "nodetype": "Line"}
+            ]})],
+            None,
+            &mut counter(),
+        )
+        .unwrap()
+        .topology;
+        let rewritten = split_shapes_for_ydoc(
+            &[
+                json!({"closed": true, "nodes": [
+                    {"x": 10, "y": 2, "nodetype": "Line"},
+                    {"id": "a", "x": 30, "y": 4, "nodetype": "Line"}
+                ]}),
+                json!({"reference": "B"}),
+            ],
+            Some(&stored),
+            &mut counter(),
+        )
+        .unwrap();
+        let TopologyShape::Path { id, n, .. } = &rewritten.topology.shapes[0] else {
+            panic!("path expected");
+        };
+        assert_eq!(id, "p");
+        // `a` is claimed by the written node, so the first node gets a new id.
+        assert_eq!(n, &vec!["new-1".to_string(), "a".to_string()]);
+        assert_eq!(rewritten.topology.shapes[1].id(), "new-2");
+    }
+
+    #[test]
+    fn inputs_the_worker_never_writes_are_refused() {
+        let mut ids = counter();
+        for shape in [
+            json!({"id": "p", "nodes": [{"id": "a", "x": 1, "y": 2, "nodetype": "Line"}]}),
+            json!({"id": "p", "closed": true, "nodes": [{"id": "a", "x": 1, "y": 2}]}),
+            json!({"id": "p", "closed": true, "nodes": [{"id": "a", "x": "1", "y": 2, "nodetype": "Line"}]}),
+            json!({"id": "p", "closed": true, "nodes": [{"id": "a", "x": 1, "y": 2, "nodetype": "Bogus"}]}),
+            json!({"Path": {"nodes": []}}),
+            json!({"id": "x"}),
+        ] {
+            let result = split_shapes_for_ydoc(&[shape.clone()], None, &mut ids)
+                .and_then(|split| encode_geometry_topology(&split.topology));
+            assert!(result.is_err(), "{shape}");
+        }
+        let duplicate = split_shapes_for_ydoc(
+            &[
+                json!({"id": "p", "closed": true, "nodes": [{"id": "a", "x": 1, "y": 2, "nodetype": "Line"}]}),
+                json!({"id": "q", "closed": true, "nodes": [{"id": "a", "x": 1, "y": 2, "nodetype": "Line"}]}),
+            ],
+            None,
+            &mut ids,
+        )
+        .unwrap();
+        assert!(encode_geometry_topology(&duplicate.topology).is_err());
+    }
+
+    #[test]
+    fn a_damaged_stored_topology_is_refused() {
+        for raw in [
+            "not json",
+            r#"{"v":2,"g":1,"shapes":[]}"#,
+            r#"{"v":1,"shapes":[]}"#,
+            r#"{"v":1,"g":1,"shapes":[{"id":"p","k":"P","c":true,"n":["a"],"t":["Line"]}]}"#,
+            r#"{"v":1,"g":1,"shapes":[{"id":"p","k":"Q"}]}"#,
+        ] {
+            assert!(decode_geometry_topology(raw).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn the_generation_moves_only_when_the_shapes_change() {
+        let stored = GeometryTopology {
+            v: 1,
+            g: 4,
+            shapes: vec![TopologyShape::Component {
+                id: "c".into(),
+                k: "C".into(),
+            }],
+        };
+        assert_eq!(next_generation(Some(&stored), &stored.shapes), 4);
+        assert_eq!(next_generation(Some(&stored), &[]), 5);
+        assert_eq!(next_generation(None, &[]), 1);
+    }
+}
+
+}
+
+
+pub mod ydoc_read {
+// Canonical `yrs::Doc` → Babelfont JSON read codec.
+//
+// Replaces the duplicated JS readers (`fromYType`, `fromYDrawing`, `fromYGlyphMap`,
+// `yDocToJson`, `readLiveIndexedPairIds`) in `webapp/js/change-bridge-ydoc.ts`
+// with a single Rust implementation operating directly on `yrs::MapRef` / `yrs::Doc`.
+
+use crate::drawing_geometry::{
+    DRAWING_GEOMETRY_TOPOLOGY_KEY, DRAWING_NODE_POSITIONS_KEY, DRAWING_SHAPE_DATA_KEY,
+};
+use crate::ydoc_write::{read_drawing_geometry, DRAWING_FORMAT_SPECIFIC_KEY};
+use serde_json::{Map as JsonMap, Value as JsonValue};
+use std::collections::HashSet;
+use yrs::types::Value;
+use yrs::{Any, Array, Map, ReadTxn};
+
+const MEMBERSHIP_DICT_KEYS: [&str; 5] = [
+    "first_kern_groups",
+    "second_kern_groups",
+    "first_kern_groups_rtl",
+    "second_kern_groups_rtl",
+    "codepointIndex",
+];
+
+/// Error kind distinguishing `MissingDrawingError`, `DrawingGeometryIntegrityError`, and `TypeError`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum YDocReadError {
+    MissingDrawing(String),
+    GeometryIntegrity(String),
+    Type(String),
+}
+
+impl YDocReadError {
+    pub fn prefixed(&self) -> String {
+        match self {
+            YDocReadError::MissingDrawing(msg) => format!("MISSING_DRAWING:{msg}"),
+            YDocReadError::GeometryIntegrity(msg) => format!("INTEGRITY:{msg}"),
+            YDocReadError::Type(msg) => format!("TYPE:{msg}"),
+        }
+    }
+}
+
+fn any_to_json(any: &Any) -> JsonValue {
+    match any {
+        Any::Null | Any::Undefined => JsonValue::Null,
+        Any::Bool(b) => JsonValue::Bool(*b),
+        Any::Number(n) => {
+            if n.is_finite()
+                && n.fract() == 0.0
+                && *n >= (i64::MIN as f64)
+                && *n <= (i64::MAX as f64)
+            {
+                JsonValue::Number((*n as i64).into())
+            } else {
+                serde_json::Number::from_f64(*n)
+                    .map(JsonValue::Number)
+                    .unwrap_or(JsonValue::Null)
+            }
+        }
+        Any::BigInt(i) => JsonValue::Number((*i).into()),
+        Any::String(s) => JsonValue::String(s.to_string()),
+        Any::Array(arr) => JsonValue::Array(arr.iter().map(any_to_json).collect()),
+        Any::Map(map) => {
+            let mut out = JsonMap::new();
+            for (k, v) in map.iter() {
+                out.insert(k.clone(), any_to_json(v));
+            }
+            JsonValue::Object(out)
+        }
+        Any::Buffer(buf) => JsonValue::Array(buf.iter().map(|&b| JsonValue::from(b)).collect()),
+    }
+}
+
+pub fn membership_map_to_array<T: ReadTxn>(txn: &T, map: &yrs::MapRef, numeric: bool) -> JsonValue {
+    if numeric {
+        let mut nums: Vec<f64> = map
+            .keys(txn)
+            .filter_map(|k| k.parse::<f64>().ok().filter(|v| v.is_finite()))
+            .collect();
+        nums.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        JsonValue::Array(
+            nums.into_iter()
+                .map(|n| {
+                    if n.fract() == 0.0 && n >= (i64::MIN as f64) && n <= (i64::MAX as f64) {
+                        JsonValue::Number((n as i64).into())
+                    } else {
+                        serde_json::Number::from_f64(n)
+                            .map(JsonValue::Number)
+                            .unwrap_or(JsonValue::Null)
+                    }
+                })
+                .collect(),
+        )
+    } else {
+        let mut keys: Vec<String> = map.keys(txn).map(str::to_string).collect();
+        keys.sort();
+        JsonValue::Array(keys.into_iter().map(JsonValue::String).collect())
+    }
+}
+
+fn kern_groups_from_y<T: ReadTxn>(txn: &T, value: Value) -> JsonValue {
+    let mut result = JsonMap::new();
+    let Value::YMap(groups_map) = value else {
+        if let Value::Any(Any::Map(plain)) = value {
+            for (group, names) in plain.iter() {
+                let list = match names {
+                    Any::Array(arr) => arr
+                        .iter()
+                        .map(|v| match v {
+                            Any::String(s) => JsonValue::String(s.to_string()),
+                            other => JsonValue::String(any_to_json(other).to_string()),
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                result.insert(group.clone(), JsonValue::Array(list));
+            }
+        }
+        return JsonValue::Object(result);
+    };
+    for (group, group_val) in groups_map.iter(txn) {
+        match group_val {
+            Value::YMap(m) => {
+                result.insert(group.to_string(), membership_map_to_array(txn, &m, false));
+            }
+            Value::YArray(a) => {
+                let items: Vec<JsonValue> = a
+                    .iter(txn)
+                    .map(|v| match v {
+                        Value::Any(Any::String(s)) => JsonValue::String(s.to_string()),
+                        Value::Any(other) => JsonValue::String(any_to_json(&other).to_string()),
+                        _ => JsonValue::String(String::new()),
+                    })
+                    .collect();
+                result.insert(group.to_string(), JsonValue::Array(items));
+            }
+            _ => {}
+        }
+    }
+    JsonValue::Object(result)
+}
+
+fn indexed_keys(array_key: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    match array_key {
+        "anchors" => Some(("anchorsById", "anchorOrder", "anchor")),
+        "guides" => Some(("guidesById", "guideOrder", "guide")),
+        "features" => Some(("featuresById", "featureOrder", "feature")),
+        "shapes" => Some(("shapesById", "shapeOrder", "shape")),
+        "nodes" => Some(("nodesById", "nodeOrder", "node")),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct SkippedPairTrace {
+    pub glyphs: Vec<String>,
+    pub order: String,
+    pub deleted: Vec<String>,
+    pub repeated: Vec<String>,
+}
+
+/// Read the live, deduplicated IDs of a keyed pair (`*ById` + `*Order`).
+pub fn read_keyed_pair_ids<T: ReadTxn>(
+    txn: &T,
+    by_id: &yrs::MapRef,
+    order: &yrs::ArrayRef,
+    array_key: &str,
+) -> Result<(Vec<String>, Vec<String>, Vec<String>), YDocReadError> {
+    let (by_id_key, order_key, entry_name) = indexed_keys(array_key).ok_or_else(|| {
+        YDocReadError::MissingDrawing(format!("Unknown indexed collection {array_key}"))
+    })?;
+    let mut ids = Vec::new();
+    let mut deleted = Vec::new();
+    let mut repeated = Vec::new();
+    let mut listed = HashSet::new();
+    for val in order.iter(txn) {
+        let Value::Any(Any::String(id)) = val else {
+            return Err(YDocReadError::MissingDrawing(format!(
+                "The {array_key} are damaged in the document: {order_key} holds a value that is not an id."
+            )));
+        };
+        let id_str = id.to_string();
+        if !listed.insert(id_str.clone()) {
+            repeated.push(id_str);
+            continue;
+        }
+        if by_id.get(txn, &id_str).is_none() {
+            deleted.push(id_str);
+            continue;
+        }
+        ids.push(id_str);
+    }
+    for key in by_id.keys(txn) {
+        if !listed.contains(key) {
+            return Err(YDocReadError::MissingDrawing(format!(
+                "Indexed-map integrity error: {by_id_key} holds {entry_name} id {key}, which {order_key} does not list."
+            )));
+        }
+    }
+    Ok((ids, deleted, repeated))
+}
+
+fn get_ordered_map_entries<T: ReadTxn>(
+    txn: &T,
+    map: &yrs::MapRef,
+    order_val: Option<Value>,
+) -> Vec<(String, Value)> {
+    let mut entries = Vec::new();
+    let mut included = HashSet::new();
+    if let Some(Value::YArray(order)) = order_val {
+        for val in order.iter(txn) {
+            let id = match val {
+                Value::Any(Any::String(s)) => s.to_string(),
+                Value::Any(other) => any_to_json(&other).to_string(),
+                _ => continue,
+            };
+            if !included.insert(id.clone()) {
+                continue;
+            }
+            if let Some(entry) = map.get(txn, &id) {
+                entries.push((id, entry));
+            }
+        }
+    }
+    for (id, entry) in map.iter(txn) {
+        if included.insert(id.to_string()) {
+            entries.push((id.to_string(), entry));
+        }
+    }
+    entries
+}
+
+/// Convert a drawing `Y.Map` back into flat Babelfont drawing JSON.
+pub fn from_ydrawing_map<T: ReadTxn>(
+    txn: &T,
+    drawing_map: &yrs::MapRef,
+    glyph_name: Option<&str>,
+    traces: &mut Vec<SkippedPairTrace>,
+) -> Result<JsonValue, YDocReadError> {
+    let mut obj = JsonMap::new();
+    for (k, v) in drawing_map.iter(txn) {
+        if matches!(v, Value::Any(Any::Undefined)) {
+            continue;
+        }
+        if matches!(
+            k,
+            "anchorsById"
+                | "anchorOrder"
+                | "guidesById"
+                | "guideOrder"
+                | "shapes"
+                | "anchors"
+                | "guides"
+                | DRAWING_GEOMETRY_TOPOLOGY_KEY
+                | DRAWING_NODE_POSITIONS_KEY
+                | DRAWING_SHAPE_DATA_KEY
+        ) {
+            continue;
+        }
+        if k == DRAWING_FORMAT_SPECIFIC_KEY {
+            if let Value::YMap(ref fs_map) = v {
+                if fs_map.len(txn) == 0 {
+                    continue;
+                }
+            }
+        }
+        obj.insert(k.to_string(), from_yval(txn, v, Some(k), traces)?);
+    }
+
+    // Shapes: normalized geometry takes precedence; never fall back on integrity error.
+    let shapes = if drawing_map.contains_key(txn, DRAWING_GEOMETRY_TOPOLOGY_KEY) {
+        read_drawing_geometry(txn, drawing_map)
+            .map_err(|err| {
+                if err.is_integrity() {
+                    YDocReadError::GeometryIntegrity(err.message().to_string())
+                } else {
+                    YDocReadError::Type(err.message().to_string())
+                }
+            })?
+            .unwrap_or_default()
+    } else if let Some(Value::YArray(shapes_arr)) = drawing_map.get(txn, "shapes") {
+        let mut out = Vec::new();
+        for item in shapes_arr.iter(txn) {
+            out.push(from_yval(txn, item, None, traces)?);
+        }
+        out
+    } else {
+        Vec::new()
+    };
+    obj.insert("shapes".to_string(), JsonValue::Array(shapes));
+
+    // Anchors: indexed pair or legacy flat list
+    match (
+        drawing_map.get(txn, "anchorsById"),
+        drawing_map.get(txn, "anchorOrder"),
+    ) {
+        (Some(Value::YMap(by_id)), Some(Value::YArray(order))) => {
+            let (ids, deleted, repeated) = read_keyed_pair_ids(txn, &by_id, &order, "anchors")?;
+            if !deleted.is_empty() || !repeated.is_empty() {
+                traces.push(SkippedPairTrace {
+                    glyphs: glyph_name.map(|g| vec![g.to_string()]).unwrap_or_default(),
+                    order: "anchorOrder".to_string(),
+                    deleted,
+                    repeated,
+                });
+            }
+            let mut anchors = Vec::with_capacity(ids.len());
+            for anchor_id in ids {
+                let Some(val) = by_id.get(txn, &anchor_id) else {
+                    return Err(YDocReadError::MissingDrawing(format!(
+                        "Indexed-map integrity error: anchorOrder references missing anchor id {anchor_id}."
+                    )));
+                };
+                let anchor_json = from_yval(txn, val, None, traces)?;
+                let valid_id = anchor_json
+                    .as_object()
+                    .and_then(|m| m.get("id"))
+                    .and_then(JsonValue::as_str);
+                if valid_id != Some(anchor_id.as_str()) {
+                    let actual = match valid_id {
+                        Some(s) if !s.is_empty() => format!("the id “{s}”"),
+                        _ => "no id".to_string(),
+                    };
+                    return Err(YDocReadError::MissingDrawing(format!(
+                        "Anchor “{anchor_id}” has {actual} in the document."
+                    )));
+                }
+                anchors.push(anchor_json);
+            }
+            obj.insert("anchors".to_string(), JsonValue::Array(anchors));
+        }
+        (None, None) => {
+            if let Some(flat) = drawing_map.get(txn, "anchors") {
+                match flat {
+                    Value::YArray(arr) => {
+                        let mut out = Vec::new();
+                        for item in arr.iter(txn) {
+                            out.push(from_yval(txn, item, None, traces)?);
+                        }
+                        obj.insert("anchors".to_string(), JsonValue::Array(out));
+                    }
+                    Value::Any(Any::Array(arr)) => {
+                        obj.insert(
+                            "anchors".to_string(),
+                            JsonValue::Array(arr.iter().map(any_to_json).collect()),
+                        );
+                    }
+                    _ => {
+                        return Err(YDocReadError::MissingDrawing(
+                            "The anchors are damaged in the document: the flat anchors entry is not a list.".to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+        (Some(Value::YMap(_)), _) => {
+            return Err(YDocReadError::MissingDrawing(
+                "The anchors are damaged in the document: anchorOrder is missing or not a list."
+                    .to_string(),
+            ));
+        }
+        _ => {
+            return Err(YDocReadError::MissingDrawing(
+                "The anchors are damaged in the document: anchorsById is missing or not a map."
+                    .to_string(),
+            ));
+        }
+    }
+
+    // Guides: indexed pair or legacy flat list
+    match (
+        drawing_map.get(txn, "guidesById"),
+        drawing_map.get(txn, "guideOrder"),
+    ) {
+        (Some(Value::YMap(by_id)), Some(Value::YArray(order))) => {
+            let (ids, deleted, repeated) = read_keyed_pair_ids(txn, &by_id, &order, "guides")?;
+            if !deleted.is_empty() || !repeated.is_empty() {
+                traces.push(SkippedPairTrace {
+                    glyphs: glyph_name.map(|g| vec![g.to_string()]).unwrap_or_default(),
+                    order: "guideOrder".to_string(),
+                    deleted,
+                    repeated,
+                });
+            }
+            let mut guides = Vec::with_capacity(ids.len());
+            for guide_id in ids {
+                let Some(val) = by_id.get(txn, &guide_id) else {
+                    return Err(YDocReadError::MissingDrawing(format!(
+                        "Indexed-map integrity error: guideOrder references missing guide id {guide_id}."
+                    )));
+                };
+                guides.push(from_yval(txn, val, None, traces)?);
+            }
+            obj.insert("guides".to_string(), JsonValue::Array(guides));
+        }
+        (None, None) => {
+            if let Some(flat) = drawing_map.get(txn, "guides") {
+                match flat {
+                    Value::YArray(arr) => {
+                        let mut out = Vec::new();
+                        for item in arr.iter(txn) {
+                            out.push(from_yval(txn, item, None, traces)?);
+                        }
+                        obj.insert("guides".to_string(), JsonValue::Array(out));
+                    }
+                    Value::Any(Any::Array(arr)) => {
+                        obj.insert(
+                            "guides".to_string(),
+                            JsonValue::Array(arr.iter().map(any_to_json).collect()),
+                        );
+                    }
+                    _ => {
+                        return Err(YDocReadError::MissingDrawing(
+                            "The guides are damaged in the document: the flat guides entry is not a list.".to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+        (Some(Value::YMap(_)), _) => {
+            return Err(YDocReadError::MissingDrawing(
+                "The guides are damaged in the document: guideOrder is missing or not a list."
+                    .to_string(),
+            ));
+        }
+        _ => {
+            return Err(YDocReadError::MissingDrawing(
+                "The guides are damaged in the document: guidesById is missing or not a map."
+                    .to_string(),
+            ));
+        }
+    }
+
+    if !obj.contains_key("master") {
+        obj.insert(
+            "master".to_string(),
+            serde_json::json!({ "type": "FreeFloating" }),
+        );
+    }
+
+    Ok(JsonValue::Object(obj))
+}
+
+/// Convert a glyph `Y.Map` back into flat Babelfont glyph JSON.
+pub fn from_yglyph_map<T: ReadTxn>(
+    txn: &T,
+    glyph_map: &yrs::MapRef,
+    traces: &mut Vec<SkippedPairTrace>,
+) -> Result<JsonValue, YDocReadError> {
+    let mut obj = JsonMap::new();
+    let glyph_name = match glyph_map.get(txn, "name") {
+        Some(Value::Any(Any::String(s))) => Some(s.to_string()),
+        _ => None,
+    };
+    for (k, v) in glyph_map.iter(txn) {
+        if matches!(v, Value::Any(Any::Undefined)) {
+            continue;
+        }
+        if k == "layers" || k == "layerOrder" {
+            continue;
+        }
+        if k == "codepoints" {
+            if let Value::YMap(cp_map) = v {
+                obj.insert(k.to_string(), membership_map_to_array(txn, &cp_map, true));
+                continue;
+            }
+        }
+        obj.insert(k.to_string(), from_yval(txn, v, Some(k), traces)?);
+    }
+    if let Some(Value::YMap(drawings_map)) = glyph_map.get(txn, "layers") {
+        let mut drawings = Vec::new();
+        for (drawing_id, drawing_val) in
+            get_ordered_map_entries(txn, &drawings_map, glyph_map.get(txn, "layerOrder"))
+        {
+            let Value::YMap(drawing_map) = drawing_val else {
+                return Err(YDocReadError::MissingDrawing(format!(
+                    "Drawing “{drawing_id}” is not a map in the document."
+                )));
+            };
+            let drawing_json =
+                from_ydrawing_map(txn, &drawing_map, glyph_name.as_deref(), traces)?;
+            let stored_id = drawing_json
+                .as_object()
+                .and_then(|m| m.get("id"))
+                .and_then(JsonValue::as_str);
+            if stored_id != Some(drawing_id.as_str()) {
+                let actual = match stored_id {
+                    Some(s) if !s.is_empty() => format!("the id “{s}”"),
+                    _ => "no id".to_string(),
+                };
+                return Err(YDocReadError::MissingDrawing(format!(
+                    "Drawing “{drawing_id}” has {actual} in the document."
+                )));
+            }
+            drawings.push(drawing_json);
+        }
+        obj.insert("layers".to_string(), JsonValue::Array(drawings));
+    }
+    Ok(JsonValue::Object(obj))
+}
+
+/// Convert any `yrs::MapRef` to Babelfont JSON (`fromYType` semantics).
+pub fn from_ymap<T: ReadTxn>(
+    txn: &T,
+    map: &yrs::MapRef,
+    parent_sub: Option<&str>,
+    is_drawing: bool,
+    glyph_name: Option<&str>,
+    traces: &mut Vec<SkippedPairTrace>,
+) -> Result<JsonValue, YDocReadError> {
+    if matches!(map.get(txn, "layers"), Some(Value::YMap(_))) {
+        return from_yglyph_map(txn, map, traces);
+    }
+    if let Some(sub) = parent_sub {
+        if MEMBERSHIP_DICT_KEYS.contains(&sub) {
+            return Ok(kern_groups_from_y(txn, Value::YMap(map.clone())));
+        }
+    }
+    if is_drawing
+        || map.contains_key(txn, DRAWING_GEOMETRY_TOPOLOGY_KEY)
+        || matches!(map.get(txn, "anchorsById"), Some(Value::YMap(_)))
+        || matches!(map.get(txn, "guidesById"), Some(Value::YMap(_)))
+    {
+        return from_ydrawing_map(txn, map, glyph_name, traces);
+    }
+    let mut obj = JsonMap::new();
+    for (k, v) in map.iter(txn) {
+        if matches!(v, Value::Any(Any::Undefined)) {
+            continue;
+        }
+        if k == "featuresById" || k == "featureOrder" {
+            continue;
+        }
+        if MEMBERSHIP_DICT_KEYS.contains(&k) {
+            obj.insert(k.to_string(), kern_groups_from_y(txn, v));
+            continue;
+        }
+        obj.insert(k.to_string(), from_yval(txn, v, Some(k), traces)?);
+    }
+    if let Some(Value::YMap(by_id)) = map.get(txn, "featuresById") {
+        let Some(Value::YArray(order)) = map.get(txn, "featureOrder") else {
+            return Err(YDocReadError::MissingDrawing(
+                "The features are damaged in the document: featureOrder is missing or not a list."
+                    .to_string(),
+            ));
+        };
+        let (ids, deleted, repeated) = read_keyed_pair_ids(txn, &by_id, &order, "features")?;
+        if !deleted.is_empty() || !repeated.is_empty() {
+            traces.push(SkippedPairTrace {
+                glyphs: Vec::new(),
+                order: "featureOrder".to_string(),
+                deleted,
+                repeated,
+            });
+        }
+        let mut features = Vec::with_capacity(ids.len());
+        for id in ids {
+            let Some(Value::YMap(entry)) = by_id.get(txn, &id) else {
+                return Err(YDocReadError::MissingDrawing(format!(
+                    "The features are damaged in the document: feature {id} is not a map."
+                )));
+            };
+            let Some(tag_val) = entry.get(txn, "tag") else {
+                return Err(YDocReadError::MissingDrawing(format!(
+                    "The features are damaged in the document: feature {id} has no tag."
+                )));
+            };
+            let Some(code_val) = entry.get(txn, "code") else {
+                return Err(YDocReadError::MissingDrawing(format!(
+                    "The features are damaged in the document: feature {id} has no code."
+                )));
+            };
+            features.push(JsonValue::Array(vec![
+                from_yval(txn, tag_val, Some("tag"), traces)?,
+                from_yval(txn, code_val, Some("code"), traces)?,
+            ]));
+        }
+        obj.insert("features".to_string(), JsonValue::Array(features));
+    }
+    Ok(JsonValue::Object(obj))
+}
+
+/// Convert any `yrs::types::Value` to Babelfont JSON (`fromYType` semantics).
+pub fn from_yval<T: ReadTxn>(
+    txn: &T,
+    value: Value,
+    parent_sub: Option<&str>,
+    traces: &mut Vec<SkippedPairTrace>,
+) -> Result<JsonValue, YDocReadError> {
+    match value {
+        Value::YText(_) => Err(YDocReadError::Type(
+            "Y.Text values are not supported in the font Y.Doc.".to_string(),
+        )),
+        Value::YMap(m) => from_ymap(txn, &m, parent_sub, false, None, traces),
+        Value::YArray(a) => {
+            let mut out = Vec::new();
+            for item in a.iter(txn) {
+                out.push(from_yval(txn, item, None, traces)?);
+            }
+            Ok(JsonValue::Array(out))
+        }
+        Value::Any(any) => Ok(any_to_json(&any)),
+        _ => Ok(JsonValue::Null),
+    }
+}
+
+/// Extract the full Babelfont Font JSON from a `font` root `Y.Map` (`yDocToJson`).
+pub fn ydoc_font_map_to_json<T: ReadTxn>(
+    txn: &T,
+    font_map: &yrs::MapRef,
+    traces: &mut Vec<SkippedPairTrace>,
+) -> Result<JsonValue, YDocReadError> {
+    let mut result = JsonMap::new();
+    for (k, v) in font_map.iter(txn) {
+        if matches!(v, Value::Any(Any::Undefined)) {
+            continue;
+        }
+        if k == "glyphOrder" {
+            continue;
+        }
+        if k == "glyphs" {
+            if let Value::YMap(glyphs_map) = v {
+                let mut glyphs = Vec::new();
+                for (glyph_name, glyph_val) in
+                    get_ordered_map_entries(txn, &glyphs_map, font_map.get(txn, "glyphOrder"))
+                {
+                    let Value::YMap(glyph_map) = glyph_val else {
+                        continue;
+                    };
+                    let mut glyph_json = from_yglyph_map(txn, &glyph_map, traces)?;
+                    if let Some(obj) = glyph_json.as_object_mut() {
+                        let has_name = obj
+                            .get("name")
+                            .and_then(JsonValue::as_str)
+                            .is_some_and(|s| !s.is_empty());
+                        if !has_name {
+                            obj.insert("name".to_string(), JsonValue::String(glyph_name));
+                        }
+                    }
+                    glyphs.push(glyph_json);
+                }
+                result.insert("glyphs".to_string(), JsonValue::Array(glyphs));
+                continue;
+            }
+        }
+        if MEMBERSHIP_DICT_KEYS.contains(&k) {
+            result.insert(k.to_string(), kern_groups_from_y(txn, v));
+            continue;
+        }
+        result.insert(k.to_string(), from_yval(txn, v, Some(k), traces)?);
+    }
+    Ok(JsonValue::Object(result))
+}
+
+}
+
+
+pub mod ydoc_write {
+// Canonical Babelfont ↔ `yrs::Doc` writing, diffing, and validation helpers.
+//
+// Shared between the browser (`babelfont-fontc-build` WASM worker & main-thread
+// `YRS_DOC_ARENA`) and standalone `counterpunch-py`, so all writers emit
+// identical CRDT structures (`geometryTopology` / `nodePositionsById` /
+// `shapeDataById`, `*ById` / `*Order` indexed collections, LCS array diffs,
+// in-place map merges, and atomic tuple-array replacements).
+
+use crate::drawing_geometry::{
+    decode_geometry_topology, encode_geometry_topology, next_generation,
+    reconstruct_shapes_from_geometry, split_shapes_for_ydoc, GeometryReadError,
+    DRAWING_GEOMETRY_TOPOLOGY_KEY, DRAWING_NODE_POSITIONS_KEY, DRAWING_SHAPE_DATA_KEY,
+};
+use crate::ydoc::yval_to_json;
+use serde_json::{Map as JsonMap, Value as JsonValue};
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
+use yrs::{Any, Array, ArrayPrelim, Map, MapPrelim, ReadTxn};
+
+/// The drawing keys that hold its normalized outline (`drawing-geometry-ydoc.ts`).
+pub const DRAWING_GEOMETRY_KEYS: [&str; 3] = [
+    DRAWING_GEOMETRY_TOPOLOGY_KEY,
+    DRAWING_NODE_POSITIONS_KEY,
+    DRAWING_SHAPE_DATA_KEY,
+];
+
+/// The drawing key holding format-specific data, a keyed child map.
+pub const DRAWING_FORMAT_SPECIFIC_KEY: &str = "format_specific";
+
+/// Fixed-arity / positional Babelfont arrays (`(f64, f64)` / `(u16, u16)` /
+/// `[u8; 10]` / `Axis.map` / positional `axisRules`).
+/// Mutating these in place via `diff_json_array` merges concurrent inserts into
+/// over-length `Y.Array`s. Replacing the `Y.Map` key atomically uses LWW so
+/// concurrent updates always converge to a single valid `Y.Array`.
+pub const ATOMIC_TUPLE_ARRAY_KEYS: &[&str] = &[
+    "translation",
+    "scale",
+    "skew",
+    "version",
+    "os2_panose",
+    "map",
+    "axisRules",
+];
+
+/// The flat drawing list and the indexed-map pair the Y.Doc stores it as.
+pub struct IndexedCollection {
+    pub array_key: &'static str,
+    pub by_id_key: &'static str,
+    pub order_key: &'static str,
+}
+
+pub const DRAWING_INDEXED_COLLECTIONS: [IndexedCollection; 2] = [
+    IndexedCollection {
+        array_key: "anchors",
+        by_id_key: "anchorsById",
+        order_key: "anchorOrder",
+    },
+    IndexedCollection {
+        array_key: "guides",
+        by_id_key: "guidesById",
+        order_key: "guideOrder",
+    },
+];
+
+static GENERATED_ITEM_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
+static GENERATED_GEOMETRY_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+// ── Drawing Identity & Indexed Collection Validation ─────────────────────────
+
+pub fn validate_drawing_identity(layer_id: &str, layer_json: &JsonValue) -> Result<(), String> {
+    let is_background = layer_json
+        .get("is_background")
+        .and_then(JsonValue::as_bool)
+        == Some(true);
+    validate_drawing_identity_as(layer_id, layer_json, is_background)
+}
+
+pub fn validate_drawing_identity_as(
+    layer_id: &str,
+    layer_json: &JsonValue,
+    is_background: bool,
+) -> Result<(), String> {
+    let Some(fields) = layer_json.as_object() else {
+        return Err(format!("drawing {layer_id} is not an object"));
+    };
+    match fields.get("id") {
+        Some(JsonValue::String(id)) if id == layer_id => {}
+        Some(JsonValue::String(id)) if !id.is_empty() => {
+            return Err(format!(
+                "drawing {layer_id} carries the id {id:?} of another drawing"
+            ));
+        }
+        Some(_) => return Err(format!("drawing {layer_id} has an invalid id")),
+        None => return Err(format!("drawing {layer_id} is missing its id")),
+    }
+    match fields.get("width") {
+        Some(width) if width.as_f64().is_some_and(f64::is_finite) => {}
+        Some(width) => {
+            return Err(format!(
+                "drawing {layer_id} has a width that is not a finite number: {width}"
+            ));
+        }
+        None => return Err(format!("drawing {layer_id} is missing its width")),
+    }
+    match fields.get("master") {
+        None => Ok(()),
+        Some(master) => validate_station_link(layer_id, master, is_background),
+    }
+}
+
+pub fn drawing_station_link(layer_id: &str, layer_json: &JsonValue) -> Result<JsonValue, String> {
+    match layer_json.get("master") {
+        None => Ok(serde_json::json!({ "type": "FreeFloating" })),
+        Some(master) if master.is_object() => Ok(master.clone()),
+        Some(_) => Err(format!("drawing {layer_id} master is not a station link")),
+    }
+}
+
+pub fn validate_station_link(
+    layer_id: &str,
+    master: &JsonValue,
+    is_background: bool,
+) -> Result<(), String> {
+    let Some(master) = master.as_object() else {
+        return Err(format!("drawing {layer_id} master is not a station link"));
+    };
+    match master.get("type").and_then(JsonValue::as_str) {
+        Some("FreeFloating") => Ok(()),
+        Some("DefaultForMaster") | Some("AssociatedWithMaster") => {
+            match master.get("master").and_then(JsonValue::as_str) {
+                Some(station) if !station.is_empty() || is_background => Ok(()),
+                _ => Err(format!("drawing {layer_id} master names no station")),
+            }
+        }
+        _ => Err(format!("drawing {layer_id} master has no known type")),
+    }
+}
+
+pub fn ids_in_order<'a>(
+    by_id: &JsonMap<String, JsonValue>,
+    order: &'a [JsonValue],
+    by_id_key: &str,
+    order_key: &str,
+) -> Result<Vec<&'a str>, String> {
+    let mut listed: HashSet<&str> = HashSet::with_capacity(order.len());
+    let mut ids: Vec<&str> = Vec::with_capacity(order.len());
+    for id_val in order {
+        let id = id_val
+            .as_str()
+            .ok_or_else(|| format!("{order_key} holds an id that is not a string: {id_val}"))?;
+        if !listed.insert(id) || !by_id.contains_key(id) {
+            continue;
+        }
+        ids.push(id);
+    }
+    if let Some(unlisted) = by_id.keys().find(|id| !listed.contains(id.as_str())) {
+        return Err(format!(
+            "{by_id_key} holds {unlisted}, which {order_key} does not list"
+        ));
+    }
+    Ok(ids)
+}
+
+pub fn items_in_order(
+    by_id: &JsonMap<String, JsonValue>,
+    order: &[JsonValue],
+    by_id_key: &str,
+    order_key: &str,
+) -> Result<Vec<JsonValue>, String> {
+    Ok(ids_in_order(by_id, order, by_id_key, order_key)?
+        .into_iter()
+        .filter_map(|id| by_id.get(id).cloned())
+        .collect())
+}
+
+// ── JSON ↔ Yjs Value Diffing & Writing ───────────────────────────────────────
+
+/// JSON equality that treats `434` and `434.0` as the same number, the way
+/// a Yjs round trip does.
+pub fn json_values_equal(left: &JsonValue, right: &JsonValue) -> bool {
+    match (left, right) {
+        (JsonValue::Number(left), JsonValue::Number(right)) => left.as_f64() == right.as_f64(),
+        (JsonValue::Array(left), JsonValue::Array(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|(left, right)| json_values_equal(left, right))
+        }
+        (JsonValue::Object(left), JsonValue::Object(right)) => {
+            left.len() == right.len()
+                && left.iter().all(|(key, value)| {
+                    right
+                        .get(key)
+                        .is_some_and(|other| json_values_equal(value, other))
+                })
+        }
+        _ => left == right,
+    }
+}
+
+pub fn map_entry_equals<T: ReadTxn>(
+    txn: &T,
+    map: &yrs::MapRef,
+    key: &str,
+    value: &JsonValue,
+) -> bool {
+    match map.get(txn, key) {
+        None => false,
+        Some(existing) => json_values_equal(&yval_to_json(txn, existing), value),
+    }
+}
+
+pub fn invalid_width_write(key: &str, value: &JsonValue) -> Option<String> {
+    (key == "width" && !value.as_f64().is_some_and(f64::is_finite)).then(|| {
+        format!(
+            "Refusing to write a width that is not a finite number: {}",
+            value
+        )
+    })
+}
+
+pub fn json_number_to_any(number: &serde_json::Number) -> Result<Any, String> {
+    number
+        .as_f64()
+        .filter(|value| value.is_finite())
+        .map(Any::Number)
+        .ok_or_else(|| {
+            format!(
+                "Refusing to write a number that is not a finite f64: {}",
+                number
+            )
+        })
+}
+
+fn write_non_object_json_map_entry(
+    txn: &mut yrs::TransactionMut,
+    map: &yrs::MapRef,
+    key: &str,
+    value: &JsonValue,
+) -> Result<(), String> {
+    match value {
+        JsonValue::Array(items) => {
+            write_json_array_entry(txn, map, key, items)?;
+        }
+        JsonValue::String(text) => {
+            map.insert(txn, key, text.clone());
+        }
+        JsonValue::Number(number) => {
+            map.insert(txn, key, json_number_to_any(number)?);
+        }
+        JsonValue::Bool(flag) => {
+            map.insert(txn, key, *flag);
+        }
+        JsonValue::Null => {
+            map.insert(txn, key, Any::Null);
+        }
+        JsonValue::Object(_) => unreachable!("objects handled by caller"),
+    }
+    Ok(())
+}
+
+pub fn merge_json_map(
+    txn: &mut yrs::TransactionMut,
+    map: &yrs::MapRef,
+    object: &JsonMap<String, JsonValue>,
+) -> Result<(), String> {
+    for (key, value) in object {
+        merge_json_map_entry(txn, map, key, value)?;
+    }
+    Ok(())
+}
+
+pub fn merge_json_map_entry(
+    txn: &mut yrs::TransactionMut,
+    map: &yrs::MapRef,
+    key: &str,
+    value: &JsonValue,
+) -> Result<(), String> {
+    if let Some(error) = invalid_width_write(key, value) {
+        return Err(error);
+    }
+    if !value.is_object() && map_entry_equals(txn, map, key, value) {
+        return Ok(());
+    }
+    if let JsonValue::Object(object) = value {
+        if let Some(yrs::types::Value::YMap(existing)) = map.get(txn, key) {
+            merge_json_map(txn, &existing, object)?;
+        } else {
+            set_json_map_entry(txn, map, key, value)?;
+        }
+        return Ok(());
+    }
+    write_non_object_json_map_entry(txn, map, key, value)
+}
+
+pub fn set_json_map_entry(
+    txn: &mut yrs::TransactionMut,
+    map: &yrs::MapRef,
+    key: &str,
+    value: &JsonValue,
+) -> Result<(), String> {
+    if map_entry_equals(txn, map, key, value) {
+        return Ok(());
+    }
+    if let JsonValue::Object(object) = value {
+        map.remove(txn, key);
+        let child: yrs::MapRef = map.insert(txn, key, MapPrelim::<Any>::new());
+        fill_json_map(txn, &child, object)?;
+        return Ok(());
+    }
+    write_non_object_json_map_entry(txn, map, key, value)
+}
+
+pub fn fill_json_map(
+    txn: &mut yrs::TransactionMut,
+    map: &yrs::MapRef,
+    object: &JsonMap<String, JsonValue>,
+) -> Result<(), String> {
+    for (key, value) in object {
+        set_json_map_entry(txn, map, key, value)?;
+    }
+    Ok(())
+}
+
+pub fn replace_json_map_entry(
+    txn: &mut yrs::TransactionMut,
+    map: &yrs::MapRef,
+    key: &str,
+    value: &JsonValue,
+) -> Result<(), String> {
+    let JsonValue::Object(object) = value else {
+        return merge_json_map_entry(txn, map, key, value);
+    };
+    let Some(yrs::types::Value::YMap(existing)) = map.get(txn, key) else {
+        return set_json_map_entry(txn, map, key, value);
+    };
+    for (child_key, child_value) in object {
+        replace_json_map_entry(txn, &existing, child_key, child_value)?;
+    }
+    let stale: Vec<String> = existing
+        .keys(txn)
+        .filter(|child_key| !object.contains_key(*child_key))
+        .map(str::to_string)
+        .collect();
+    for child_key in stale {
+        existing.remove(txn, &child_key);
+    }
+    Ok(())
+}
+
+pub fn write_json_array_entry(
+    txn: &mut yrs::TransactionMut,
+    map: &yrs::MapRef,
+    key: &str,
+    items: &[JsonValue],
+) -> Result<(), String> {
+    if ATOMIC_TUPLE_ARRAY_KEYS.contains(&key) {
+        if map.get(txn, key).is_some()
+            && map_entry_equals(txn, map, key, &JsonValue::Array(items.to_vec()))
+        {
+            return Ok(());
+        }
+        let child: yrs::ArrayRef = map.insert(txn, key, ArrayPrelim::from(Vec::<Any>::new()));
+        return fill_json_array(txn, &child, items);
+    }
+    if let Some(yrs::types::Value::YArray(existing)) = map.get(txn, key) {
+        return diff_json_array(txn, &existing, items);
+    }
+    let child: yrs::ArrayRef = map.insert(txn, key, ArrayPrelim::from(Vec::<Any>::new()));
+    fill_json_array(txn, &child, items)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ArrayEdit {
+    Keep,
+    Delete,
+    Insert(usize),
+}
+
+const MAX_LCS_DP_CELLS: usize = 4_000_000;
+
+pub fn array_edits(current: &[JsonValue], next: &[JsonValue]) -> Vec<ArrayEdit> {
+    let min_len = current.len().min(next.len());
+    let mut prefix = 0;
+    while prefix < min_len && json_values_equal(&current[prefix], &next[prefix]) {
+        prefix += 1;
+    }
+    if prefix == current.len() && prefix == next.len() {
+        return vec![ArrayEdit::Keep; prefix];
+    }
+    let mut suffix = 0;
+    while suffix < min_len - prefix
+        && json_values_equal(
+            &current[current.len() - 1 - suffix],
+            &next[next.len() - 1 - suffix],
+        )
+    {
+        suffix += 1;
+    }
+
+    let m = current.len() - prefix - suffix;
+    let n = next.len() - prefix - suffix;
+    let mut edits = Vec::with_capacity(prefix + m + n + suffix);
+    edits.resize_with(prefix, || ArrayEdit::Keep);
+
+    if m == 0 {
+        for j in 0..n {
+            edits.push(ArrayEdit::Insert(prefix + j));
+        }
+    } else if n == 0 {
+        for _ in 0..m {
+            edits.push(ArrayEdit::Delete);
+        }
+    } else if m.saturating_mul(n) > MAX_LCS_DP_CELLS {
+        for _ in 0..m {
+            edits.push(ArrayEdit::Delete);
+        }
+        for j in 0..n {
+            edits.push(ArrayEdit::Insert(prefix + j));
+        }
+    } else {
+        let mut dp = vec![0u32; (m + 1) * (n + 1)];
+        let stride = n + 1;
+        for i in 1..=m {
+            for j in 1..=n {
+                dp[i * stride + j] =
+                    if json_values_equal(&current[prefix + i - 1], &next[prefix + j - 1]) {
+                        dp[(i - 1) * stride + (j - 1)] + 1
+                    } else {
+                        dp[(i - 1) * stride + j].max(dp[i * stride + (j - 1)])
+                    };
+            }
+        }
+        let mut mid = Vec::with_capacity(m.max(n));
+        let (mut i, mut j) = (m, n);
+        while i > 0 || j > 0 {
+            if i > 0 && j > 0 && json_values_equal(&current[prefix + i - 1], &next[prefix + j - 1])
+            {
+                mid.push(ArrayEdit::Keep);
+                i -= 1;
+                j -= 1;
+            } else if j > 0 && (i == 0 || dp[i * stride + (j - 1)] >= dp[(i - 1) * stride + j]) {
+                mid.push(ArrayEdit::Insert(prefix + j - 1));
+                j -= 1;
+            } else {
+                mid.push(ArrayEdit::Delete);
+                i -= 1;
+            }
+        }
+        mid.reverse();
+        edits.extend(mid);
+    }
+
+    edits.resize_with(edits.len() + suffix, || ArrayEdit::Keep);
+    edits
+}
+
+pub fn diff_json_array(
+    txn: &mut yrs::TransactionMut,
+    array: &yrs::ArrayRef,
+    next: &[JsonValue],
+) -> Result<(), String> {
+    let current: Vec<JsonValue> = array
+        .iter(txn)
+        .map(|value| yval_to_json(txn, value))
+        .collect();
+    let mut cursor: u32 = 0;
+    for edit in array_edits(&current, next) {
+        match edit {
+            ArrayEdit::Keep => cursor += 1,
+            ArrayEdit::Delete => array.remove(txn, cursor),
+            ArrayEdit::Insert(index) => {
+                insert_json_array_value(txn, array, cursor, &next[index])?;
+                cursor += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn push_json_array_value(
+    txn: &mut yrs::TransactionMut,
+    array: &yrs::ArrayRef,
+    value: &JsonValue,
+) -> Result<(), String> {
+    insert_json_array_value(txn, array, array.len(txn), value)
+}
+
+pub fn insert_json_array_value(
+    txn: &mut yrs::TransactionMut,
+    array: &yrs::ArrayRef,
+    index: u32,
+    value: &JsonValue,
+) -> Result<(), String> {
+    match value {
+        JsonValue::Object(object) => {
+            let child: yrs::MapRef = array.insert(txn, index, MapPrelim::<Any>::new());
+            fill_json_map(txn, &child, object)?;
+        }
+        JsonValue::Array(items) => {
+            let child: yrs::ArrayRef =
+                array.insert(txn, index, ArrayPrelim::from(Vec::<Any>::new()));
+            fill_json_array(txn, &child, items)?;
+        }
+        JsonValue::String(text) => {
+            array.insert(txn, index, text.clone());
+        }
+        JsonValue::Number(number) => {
+            array.insert(txn, index, json_number_to_any(number)?);
+        }
+        JsonValue::Bool(flag) => {
+            array.insert(txn, index, *flag);
+        }
+        JsonValue::Null => {
+            array.insert(txn, index, Any::Null);
+        }
+    }
+    Ok(())
+}
+
+pub fn fill_json_array(
+    txn: &mut yrs::TransactionMut,
+    array: &yrs::ArrayRef,
+    items: &[JsonValue],
+) -> Result<(), String> {
+    for item in items {
+        push_json_array_value(txn, array, item)?;
+    }
+    Ok(())
+}
+
+// ── Keyed Array Sync (masters, instances, axes) ──────────────────────────────
+
+pub fn keyed_entry_id<'a>(value: &'a JsonValue, key_field: &str) -> Option<&'a str> {
+    value.get(key_field).and_then(JsonValue::as_str)
+}
+
+#[derive(Clone, Copy)]
+pub enum KeptEntries<'a> {
+    Untouched,
+    Fields(&'a [&'a str]),
+    Merged,
+}
+
+pub fn sync_keyed_array(
+    txn: &mut yrs::TransactionMut,
+    map: &yrs::MapRef,
+    key: &str,
+    next: &[JsonValue],
+    key_field: &str,
+    kept: KeptEntries<'_>,
+) -> Result<(), String> {
+    let array = match map.get(txn, key) {
+        Some(yrs::types::Value::YArray(array)) => array,
+        None => {
+            let child: yrs::ArrayRef = map.insert(txn, key, ArrayPrelim::from(Vec::<Any>::new()));
+            return fill_json_array(txn, &child, next);
+        }
+        Some(_) => {
+            return Err(format!(
+                "Refusing to write {}: the stored entry is not a Y.Array",
+                key
+            ));
+        }
+    };
+    let id_of = |value: &JsonValue, which: &str| {
+        keyed_entry_id(value, key_field)
+            .map(|id| JsonValue::String(id.to_string()))
+            .ok_or_else(|| {
+                format!(
+                    "Refusing to write {}: a {} entry has no {}",
+                    key, which, key_field
+                )
+            })
+    };
+    let current_ids = array
+        .iter(txn)
+        .map(|value| id_of(&yval_to_json(txn, value), "stored"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let next_ids = next
+        .iter()
+        .map(|value| id_of(value, "written"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut cursor: u32 = 0;
+    let mut kept_entries: Vec<(u32, usize)> = Vec::new();
+    let mut next_index = 0usize;
+    for edit in array_edits(&current_ids, &next_ids) {
+        match edit {
+            ArrayEdit::Keep => {
+                kept_entries.push((cursor, next_index));
+                next_index += 1;
+                cursor += 1;
+            }
+            ArrayEdit::Delete => array.remove(txn, cursor),
+            ArrayEdit::Insert(index) => {
+                insert_json_array_value(txn, &array, cursor, &next[index])?;
+                next_index = index + 1;
+                cursor += 1;
+            }
+        }
+    }
+    if matches!(kept, KeptEntries::Untouched) {
+        return Ok(());
+    }
+    for (position, index) in kept_entries {
+        let Some(yrs::types::Value::YMap(entry)) = array.get(txn, position) else {
+            return Err(format!(
+                "Refusing to write {}: the stored entry {} is not a Y.Map",
+                key, next_ids[index]
+            ));
+        };
+        let JsonValue::Object(written) = &next[index] else {
+            return Err(format!(
+                "Refusing to write {}: the written entry {} is not an object",
+                key, next_ids[index]
+            ));
+        };
+        match kept {
+            KeptEntries::Untouched => {}
+            KeptEntries::Merged => merge_json_map(txn, &entry, written)?,
+            KeptEntries::Fields(fields) => {
+                for field in fields {
+                    if let Some(value) = written.get(*field) {
+                        merge_json_map_entry(txn, &entry, field, value)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn sync_keyed_array_membership(
+    txn: &mut yrs::TransactionMut,
+    map: &yrs::MapRef,
+    key: &str,
+    next: &[JsonValue],
+) -> Result<(), String> {
+    sync_keyed_array(txn, map, key, next, "id", KeptEntries::Untouched)
+}
+
+pub fn write_keyed_list_value(
+    txn: &mut yrs::TransactionMut,
+    map: &yrs::MapRef,
+    key: &str,
+    value: &JsonValue,
+    key_field: &str,
+    kept: KeptEntries<'_>,
+) -> Result<(), String> {
+    let JsonValue::Array(items) = value else {
+        return Err(format!("Refusing to write {}: it is not a list", key));
+    };
+    sync_keyed_array(txn, map, key, items, key_field, kept)
+}
+
+// ── Component Transforms & Drawing Indexed Collections ───────────────────────
+
+fn nonzero_number_or(value: Option<&JsonValue>, fallback: i64) -> JsonValue {
+    match value {
+        Some(JsonValue::Number(number)) if number.as_f64().is_some_and(|n| n != 0.0) => {
+            JsonValue::Number(number.clone())
+        }
+        _ => JsonValue::from(fallback),
+    }
+}
+
+fn number_pair_or(value: Option<&JsonValue>, fallback: i64) -> JsonValue {
+    let items = value.and_then(JsonValue::as_array);
+    JsonValue::Array(vec![
+        nonzero_number_or(items.and_then(|items| items.first()), fallback),
+        nonzero_number_or(items.and_then(|items| items.get(1)), fallback),
+    ])
+}
+
+pub fn canonical_component_transform(transform: Option<&JsonValue>) -> JsonValue {
+    if let Some(JsonValue::Array(arr)) = transform {
+        if arr.len() == 6 {
+            let nums: Option<[f64; 6]> = (|| {
+                Some([
+                    arr[0].as_f64()?,
+                    arr[1].as_f64()?,
+                    arr[2].as_f64()?,
+                    arr[3].as_f64()?,
+                    arr[4].as_f64()?,
+                    arr[5].as_f64()?,
+                ])
+            })();
+            if let Some(coeffs) = nums {
+                if coeffs.iter().all(|v| v.is_finite()) {
+                    let Ok(decomposed) =
+                        babelfont::DecomposedAffine::try_from(kurbo::Affine::new(coeffs));
+                    if let Ok(val) = serde_json::to_value(&decomposed) {
+                        return canonical_component_transform(Some(&val));
+                    }
+                }
+            }
+        }
+    }
+    let record = transform.and_then(JsonValue::as_object);
+    let skew = match record.and_then(|record| record.get("skew")) {
+        Some(skew @ JsonValue::Array(_)) => number_pair_or(Some(skew), 0),
+        other => JsonValue::Array(vec![nonzero_number_or(other, 0), JsonValue::from(0)]),
+    };
+    let order = match record.and_then(|record| record.get("order")) {
+        Some(JsonValue::String(order)) if order == "Glyphs" || order == "RestOfTheWorld" => {
+            order.clone()
+        }
+        _ => "RestOfTheWorld".to_string(),
+    };
+    let mut canonical = JsonMap::new();
+    canonical.insert(
+        "translation".into(),
+        number_pair_or(record.and_then(|record| record.get("translation")), 0),
+    );
+    canonical.insert(
+        "rotation".into(),
+        nonzero_number_or(record.and_then(|record| record.get("rotation")), 0),
+    );
+    canonical.insert(
+        "scale".into(),
+        number_pair_or(record.and_then(|record| record.get("scale")), 1),
+    );
+    canonical.insert("skew".into(), skew);
+    canonical.insert("order".into(), JsonValue::String(order));
+    JsonValue::Object(canonical)
+}
+
+pub fn with_canonical_component_transforms(layer_json: &JsonValue) -> JsonValue {
+    let mut layer = layer_json.clone();
+    if let Some(shapes) = layer.get_mut("shapes").and_then(JsonValue::as_array_mut) {
+        for shape in shapes.iter_mut() {
+            let Some(shape) = shape.as_object_mut() else {
+                continue;
+            };
+            if !shape.get("reference").is_some_and(JsonValue::is_string) {
+                continue;
+            }
+            let transform = canonical_component_transform(shape.get("transform"));
+            shape.insert("transform".into(), transform);
+        }
+    }
+    layer
+}
+
+pub fn validate_drawing_for_write(layer_id: &str, layer_json: &JsonValue) -> Result<(), String> {
+    if layer_json.get("geometryError").is_some() {
+        return Err(format!(
+            "Refusing to write drawing {} with a geometry error",
+            layer_id
+        ));
+    }
+    validate_drawing_identity(layer_id, layer_json)
+        .map_err(|error| format!("Refusing to write {}", error))
+}
+
+fn generated_item_id(client_id: u64, layer_id: &str) -> String {
+    let counter = GENERATED_ITEM_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{layer_id}-{client_id}-{counter}")
+}
+
+pub fn stored_collection_items<T: ReadTxn>(
+    txn: &T,
+    layer_map: &yrs::MapRef,
+    collection: &IndexedCollection,
+    layer_id: &str,
+) -> Result<Vec<(String, Option<String>)>, String> {
+    let item_name = |item: &JsonValue| {
+        item.get("name")
+            .and_then(JsonValue::as_str)
+            .map(str::to_string)
+    };
+    let damaged = |detail: String| {
+        format!(
+            "Refusing to write drawing {}: its stored {} are damaged: {}",
+            layer_id, collection.array_key, detail
+        )
+    };
+    let mut items = Vec::new();
+    match (
+        layer_map.get(txn, collection.by_id_key),
+        layer_map.get(txn, collection.order_key),
+    ) {
+        (None, None) => {}
+        (Some(by_id), Some(order)) => {
+            let JsonValue::Object(by_id) = yval_to_json(txn, by_id) else {
+                return Err(damaged(format!("{} is not a map", collection.by_id_key)));
+            };
+            let JsonValue::Array(order) = yval_to_json(txn, order) else {
+                return Err(damaged(format!("{} is not a list", collection.order_key)));
+            };
+            let ids = ids_in_order(&by_id, &order, collection.by_id_key, collection.order_key)
+                .map_err(&damaged)?;
+            for id in ids {
+                let item = &by_id[id];
+                if item.get("id").and_then(JsonValue::as_str) != Some(id) {
+                    return Err(damaged(format!(
+                        "{}.{} does not store its id",
+                        collection.by_id_key, id
+                    )));
+                }
+                items.push((id.to_string(), item_name(item)));
+            }
+        }
+        (Some(_), None) => {
+            return Err(damaged(format!(
+                "{} is stored without {}",
+                collection.by_id_key, collection.order_key
+            )));
+        }
+        (None, Some(_)) => {
+            return Err(damaged(format!(
+                "{} is stored without {}",
+                collection.order_key, collection.by_id_key
+            )));
+        }
+    }
+    if let Some(flat) = layer_map.get(txn, collection.array_key) {
+        let JsonValue::Array(flat) = yval_to_json(txn, flat) else {
+            return Err(damaged(format!(
+                "the flat {} entry is not a list",
+                collection.array_key
+            )));
+        };
+        items.extend(flat.iter().filter_map(|item| {
+            let id = item.get("id").and_then(JsonValue::as_str)?;
+            Some((id.to_string(), item_name(item)))
+        }));
+    }
+    Ok(items)
+}
+
+pub fn tidy_stored_collection_order(
+    txn: &mut yrs::TransactionMut,
+    layer_map: &yrs::MapRef,
+    collection: &IndexedCollection,
+) {
+    let (Some(yrs::types::Value::YMap(by_id)), Some(yrs::types::Value::YArray(order))) = (
+        layer_map.get(txn, collection.by_id_key),
+        layer_map.get(txn, collection.order_key),
+    ) else {
+        return;
+    };
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut drop: Vec<u32> = Vec::new();
+    for (index, value) in order.iter(txn).enumerate() {
+        let yrs::types::Value::Any(Any::String(id)) = value else {
+            continue;
+        };
+        let id = id.to_string();
+        if !by_id.contains_key(txn, &id) || !seen.insert(id) {
+            drop.push(index as u32);
+        }
+    }
+    for index in drop.into_iter().rev() {
+        order.remove(txn, index);
+    }
+}
+
+pub fn write_collection_as_indexed_map(
+    object: &mut JsonMap<String, JsonValue>,
+    collection: &IndexedCollection,
+    stored: &[(String, Option<String>)],
+    client_id: u64,
+    layer_id: &str,
+    always: bool,
+) -> Result<(), String> {
+    let items = match object.remove(collection.array_key) {
+        Some(JsonValue::Array(items)) => items,
+        Some(_) => {
+            return Err(format!(
+                "Refusing to write drawing {}: {} is not a list",
+                layer_id, collection.array_key
+            ));
+        }
+        None if always => Vec::new(),
+        None => return Ok(()),
+    };
+    let mut claimed: HashSet<String> = items
+        .iter()
+        .filter_map(|item| item.get("id").and_then(JsonValue::as_str))
+        .map(str::to_string)
+        .collect();
+    let mut by_id = JsonMap::new();
+    let mut order = Vec::with_capacity(items.len());
+    for item in items {
+        let JsonValue::Object(mut item) = item else {
+            return Err(format!(
+                "Refusing to write drawing {}: an item of {} is not an object",
+                layer_id, collection.array_key
+            ));
+        };
+        let id = match item.get("id") {
+            Some(JsonValue::String(id)) if !id.is_empty() => id.clone(),
+            None => {
+                let name = item.get("name").and_then(JsonValue::as_str);
+                let reused = stored.iter().find(|(id, stored_name)| {
+                    name.is_some() && stored_name.as_deref() == name && !claimed.contains(id)
+                });
+                let id = match reused {
+                    Some((id, _)) => id.clone(),
+                    None => generated_item_id(client_id, layer_id),
+                };
+                claimed.insert(id.clone());
+                id
+            }
+            Some(other) => {
+                return Err(format!(
+                    "Refusing to write drawing {}: an item of {} has an invalid id {}",
+                    layer_id, collection.array_key, other
+                ));
+            }
+        };
+        item.insert("id".into(), JsonValue::String(id.clone()));
+        if by_id.contains_key(&id) {
+            return Err(format!(
+                "Refusing to write drawing {}: {} entry {} appears twice in the written list",
+                layer_id, collection.array_key, id
+            ));
+        }
+        by_id.insert(id.clone(), JsonValue::Object(item));
+        order.push(JsonValue::String(id));
+    }
+    object.insert(collection.by_id_key.into(), JsonValue::Object(by_id));
+    object.insert(collection.order_key.into(), JsonValue::Array(order));
+    Ok(())
+}
+
+// ── Normalized Drawing Geometry Read/Write on Y.Map ──────────────────────────
+
+fn geometry_child_map(
+    txn: &mut yrs::TransactionMut,
+    layer_map: &yrs::MapRef,
+    layer_id: &str,
+    key: &str,
+    may_create: bool,
+) -> Result<yrs::MapRef, String> {
+    match layer_map.get(txn, key) {
+        Some(yrs::types::Value::YMap(existing)) => Ok(existing),
+        Some(_) => Err(format!(
+            "Refusing to write drawing {}: its {} is not a map",
+            layer_id, key
+        )),
+        None if may_create => Ok(layer_map.insert(txn, key, MapPrelim::<Any>::new())),
+        None => Err(format!(
+            "Refusing to write drawing {}: the drawing’s geometry has no {} map",
+            layer_id, key
+        )),
+    }
+}
+
+/// Write a drawing's normalized outline (`geometryTopology`, `nodePositionsById`,
+/// `shapeDataById`) into `layer_map`.
+pub fn write_drawing_geometry(
+    txn: &mut yrs::TransactionMut,
+    layer_map: &yrs::MapRef,
+    layer_id: &str,
+    shapes: &[JsonValue],
+    client_id: u64,
+) -> Result<(), String> {
+    let refuse = |error: String| {
+        if layer_id.is_empty() {
+            error
+        } else {
+            format!("Refusing to write drawing {}: {}", layer_id, error)
+        }
+    };
+    let stored = match layer_map.get(txn, DRAWING_GEOMETRY_TOPOLOGY_KEY) {
+        None => None,
+        Some(yrs::types::Value::Any(Any::String(raw))) => {
+            Some(decode_geometry_topology(&raw).map_err(&refuse)?)
+        }
+        Some(_) => return Err(refuse("geometryTopology must be a JSON string.".to_string())),
+    };
+    let mut new_id = || {
+        let counter = GENERATED_GEOMETRY_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+        format!("{layer_id}-g{client_id}-{counter}")
+    };
+    let mut split = split_shapes_for_ydoc(shapes, stored.as_ref(), &mut new_id).map_err(&refuse)?;
+    split.topology.g = next_generation(stored.as_ref(), &split.topology.shapes);
+    let encoded = encode_geometry_topology(&split.topology).map_err(&refuse)?;
+    if layer_map.get(txn, "shapes").is_some() {
+        layer_map.remove(txn, "shapes");
+    }
+    let stored_encoded = match layer_map.get(txn, DRAWING_GEOMETRY_TOPOLOGY_KEY) {
+        Some(yrs::types::Value::Any(Any::String(raw))) => Some(raw.to_string()),
+        _ => None,
+    };
+    if stored_encoded.as_deref() != Some(encoded.as_str()) {
+        layer_map.insert(txn, DRAWING_GEOMETRY_TOPOLOGY_KEY, encoded);
+    }
+    let may_create = stored.is_none();
+    let positions = geometry_child_map(
+        txn,
+        layer_map,
+        layer_id,
+        DRAWING_NODE_POSITIONS_KEY,
+        may_create,
+    )?;
+    for (node_id, packed) in split.positions {
+        let unchanged = matches!(
+            positions.get(txn, &node_id),
+            Some(yrs::types::Value::Any(Any::String(current))) if current.as_ref() == packed
+        );
+        if !unchanged {
+            positions.insert(txn, node_id, packed);
+        }
+    }
+    let shape_data =
+        geometry_child_map(txn, layer_map, layer_id, DRAWING_SHAPE_DATA_KEY, may_create)?;
+    for (shape_id, data) in split.shape_data {
+        replace_json_map_entry(txn, &shape_data, &shape_id, &JsonValue::Object(data))?;
+    }
+    Ok(())
+}
+
+fn require_geometry_child_map<T: ReadTxn>(
+    txn: &T,
+    layer_map: &yrs::MapRef,
+    key: &str,
+) -> Result<yrs::MapRef, GeometryReadError> {
+    match layer_map.get(txn, key) {
+        Some(yrs::types::Value::YMap(map)) => Ok(map),
+        None => Err(GeometryReadError::Integrity(format!(
+            "The drawing’s geometry has no {key} map."
+        ))),
+        Some(_) => Err(GeometryReadError::Integrity(format!(
+            "The drawing’s {key} is not a map."
+        ))),
+    }
+}
+
+/// Read and reconstruct `shapes` from a drawing Y.Map's normalized geometry.
+/// Returns `Ok(None)` when the drawing has no `geometryTopology`.
+pub fn read_drawing_geometry<T: ReadTxn>(
+    txn: &T,
+    layer_map: &yrs::MapRef,
+) -> Result<Option<Vec<JsonValue>>, GeometryReadError> {
+    let Some(raw_topology) = layer_map.get(txn, DRAWING_GEOMETRY_TOPOLOGY_KEY) else {
+        return Ok(None);
+    };
+    let yrs::types::Value::Any(Any::String(raw_str)) = raw_topology else {
+        return Err(GeometryReadError::Type(
+            "geometryTopology must be a JSON string.".to_string(),
+        ));
+    };
+    let topology = decode_geometry_topology(&raw_str).map_err(GeometryReadError::Type)?;
+    let positions_map = require_geometry_child_map(txn, layer_map, DRAWING_NODE_POSITIONS_KEY)?;
+    let shape_data_map = require_geometry_child_map(txn, layer_map, DRAWING_SHAPE_DATA_KEY)?;
+    let JsonValue::Object(positions) = crate::ydoc::ymap_to_json(txn, &positions_map) else {
+        return Err(GeometryReadError::Integrity(
+            "The drawing’s nodePositionsById is not a map.".to_string(),
+        ));
+    };
+    let JsonValue::Object(shape_data) = crate::ydoc::ymap_to_json(txn, &shape_data_map) else {
+        return Err(GeometryReadError::Integrity(
+            "The drawing’s shapeDataById is not a map.".to_string(),
+        ));
+    };
+    let shapes = reconstruct_shapes_from_geometry(&topology, &positions, &shape_data, false)?;
+    Ok(Some(shapes))
+}
+
+/// Assert that a drawing's normalized geometry is complete without reconstructing JSON.
+pub fn assert_drawing_geometry_complete<T: ReadTxn>(
+    txn: &T,
+    layer_map: &yrs::MapRef,
+) -> Result<(), GeometryReadError> {
+    let Some(raw_topology) = layer_map.get(txn, DRAWING_GEOMETRY_TOPOLOGY_KEY) else {
+        return Ok(());
+    };
+    let yrs::types::Value::Any(Any::String(raw_str)) = raw_topology else {
+        return Err(GeometryReadError::Type(
+            "geometryTopology must be a JSON string.".to_string(),
+        ));
+    };
+    let topology = decode_geometry_topology(&raw_str).map_err(GeometryReadError::Type)?;
+    let positions_map = require_geometry_child_map(txn, layer_map, DRAWING_NODE_POSITIONS_KEY)?;
+    let shape_data_map = require_geometry_child_map(txn, layer_map, DRAWING_SHAPE_DATA_KEY)?;
+    for shape in &topology.shapes {
+        match shape {
+            crate::drawing_geometry::TopologyShape::Path { id, n, .. } => {
+                if shape_data_map.get(txn, id).is_none() {
+                    return Err(GeometryReadError::Integrity(format!(
+                        "Missing data for path {id}."
+                    )));
+                }
+                for node_id in n {
+                    if positions_map.get(txn, node_id).is_none() {
+                        return Err(GeometryReadError::Integrity(format!(
+                            "Missing position for node {node_id}."
+                        )));
+                    }
+                }
+            }
+            crate::drawing_geometry::TopologyShape::Component { id, .. } => {
+                if shape_data_map.get(txn, id).is_none() {
+                    return Err(GeometryReadError::Integrity(format!(
+                        "Missing data for component {id}."
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// ── Whole Drawing & Glyph Layer Writes ───────────────────────────────────────
+
+pub fn replace_drawing_map_contents(
+    txn: &mut yrs::TransactionMut,
+    layer_map: &yrs::MapRef,
+    object: &JsonMap<String, JsonValue>,
+) -> Result<(), String> {
+    for (key, value) in object {
+        replace_json_map_entry(txn, layer_map, key, value)?;
+    }
+    let stale: Vec<String> = layer_map
+        .keys(txn)
+        .filter(|key| {
+            !object.contains_key(*key)
+                && !DRAWING_GEOMETRY_KEYS.contains(key)
+                && !key.ends_with("ById")
+                && !key.ends_with("Order")
+        })
+        .map(str::to_string)
+        .collect();
+    for key in stale {
+        layer_map.remove(txn, &key);
+    }
+    Ok(())
+}
+
+pub fn write_drawing(
+    txn: &mut yrs::TransactionMut,
+    glyph_map: &yrs::MapRef,
+    layers_map: &yrs::MapRef,
+    layer_id: &str,
+    layer_json: &JsonValue,
+) -> Result<(), String> {
+    validate_drawing_for_write(layer_id, layer_json)?;
+    let JsonValue::Object(mut object) = with_canonical_component_transforms(layer_json) else {
+        return Err(format!(
+            "Refusing to write drawing {}: it is not an object",
+            layer_id
+        ));
+    };
+    let shapes = match object.remove("shapes") {
+        Some(JsonValue::Array(shapes)) => shapes,
+        None | Some(JsonValue::Null) => Vec::new(),
+        Some(_) => {
+            return Err(format!(
+                "Refusing to write drawing {}: shapes is not a list",
+                layer_id
+            ));
+        }
+    };
+    for key in DRAWING_GEOMETRY_KEYS {
+        if object.contains_key(key) {
+            return Err(format!(
+                "Refusing to write drawing {}: it carries the stored geometry key {}",
+                layer_id, key
+            ));
+        }
+    }
+    match object.get(DRAWING_FORMAT_SPECIFIC_KEY) {
+        Some(JsonValue::Object(_)) => {}
+        None | Some(JsonValue::Null) => {
+            object.insert(
+                DRAWING_FORMAT_SPECIFIC_KEY.into(),
+                JsonValue::Object(JsonMap::new()),
+            );
+        }
+        Some(_) => {
+            return Err(format!(
+                "Refusing to write drawing {}: format_specific is not an object",
+                layer_id
+            ));
+        }
+    }
+    object
+        .entry("master")
+        .or_insert_with(|| serde_json::json!({ "type": "FreeFloating" }));
+    let client_id = txn.doc().client_id();
+    let layer_map = match layers_map.get(txn, layer_id) {
+        Some(yrs::types::Value::YMap(layer_map)) => {
+            for collection in &DRAWING_INDEXED_COLLECTIONS {
+                let stored = stored_collection_items(txn, &layer_map, collection, layer_id)?;
+                tidy_stored_collection_order(txn, &layer_map, collection);
+                write_collection_as_indexed_map(
+                    &mut object,
+                    collection,
+                    &stored,
+                    client_id,
+                    layer_id,
+                    true,
+                )?;
+                if layer_map.get(txn, collection.array_key).is_some() {
+                    layer_map.remove(txn, collection.array_key);
+                }
+            }
+            replace_drawing_map_contents(txn, &layer_map, &object)?;
+            layer_map
+        }
+        Some(_) => {
+            return Err(format!(
+                "Refusing to write drawing {}: the stored drawing is not a map",
+                layer_id
+            ));
+        }
+        None => {
+            for collection in &DRAWING_INDEXED_COLLECTIONS {
+                write_collection_as_indexed_map(
+                    &mut object,
+                    collection,
+                    &[],
+                    client_id,
+                    layer_id,
+                    true,
+                )?;
+            }
+            let layer_map: yrs::MapRef = layers_map.insert(txn, layer_id, MapPrelim::<Any>::new());
+            fill_json_map(txn, &layer_map, &object)?;
+            layer_map
+        }
+    };
+    write_drawing_geometry(txn, &layer_map, layer_id, &shapes, client_id)?;
+    ensure_layer_order_contains(txn, glyph_map, layer_id)
+}
+
+pub fn ensure_layer_order_contains(
+    txn: &mut yrs::TransactionMut,
+    glyph_map: &yrs::MapRef,
+    layer_id: &str,
+) -> Result<(), String> {
+    match glyph_map.get(txn, "layerOrder") {
+        Some(yrs::types::Value::YArray(order)) => {
+            let already_present = (0..order.len(txn)).any(|index| {
+                matches!(
+                    order.get(txn, index),
+                    Some(yrs::types::Value::Any(Any::String(value))) if value.as_ref() == layer_id
+                )
+            });
+            if !already_present {
+                order.push_back(txn, layer_id.to_string());
+            }
+        }
+        Some(_) => {
+            return Err("layerOrder entry is not a Y.Array".to_string());
+        }
+        None => {
+            let order: yrs::ArrayRef =
+                glyph_map.insert(txn, "layerOrder", ArrayPrelim::from(Vec::<Any>::new()));
+            order.push_back(txn, layer_id.to_string());
+        }
+    }
+    Ok(())
+}
+
+pub fn remove_layer_id_from_order(
+    txn: &mut yrs::TransactionMut,
+    glyph_map: &yrs::MapRef,
+    layer_id: &str,
+) {
+    let Some(yrs::types::Value::YArray(order)) = glyph_map.get(txn, "layerOrder") else {
+        return;
+    };
+    let mut index = 0;
+    while index < order.len(txn) {
+        let matches_layer = matches!(
+            order.get(txn, index),
+            Some(yrs::types::Value::Any(Any::String(value))) if value.as_ref() == layer_id
+        );
+        if matches_layer {
+            order.remove(txn, index);
+            continue;
+        }
+        index += 1;
+    }
+}
+
+pub fn glyph_maps_for_layer_edit<T: ReadTxn>(
+    txn: &T,
+    font_map: &yrs::MapRef,
+    glyph_name: &str,
+) -> Result<(yrs::MapRef, yrs::MapRef), String> {
+    let glyphs_value = font_map
+        .get(txn, "glyphs")
+        .ok_or_else(|| "Missing glyphs map in Y.Doc".to_string())?;
+    let yrs::types::Value::YMap(glyphs_map) = glyphs_value else {
+        return Err("glyphs entry is not a Y.Map".to_string());
+    };
+
+    let glyph_value = glyphs_map
+        .get(txn, glyph_name)
+        .ok_or_else(|| format!("Glyph {} not found in Y.Doc", glyph_name))?;
+    let yrs::types::Value::YMap(glyph_map) = glyph_value else {
+        return Err(format!("Glyph {} is not stored as a Y.Map", glyph_name));
+    };
+
+    let layers_value = glyph_map
+        .get(txn, "layers")
+        .ok_or_else(|| format!("Glyph {} has no layers map", glyph_name))?;
+    let yrs::types::Value::YMap(layers_map) = layers_value else {
+        return Err(format!("Glyph {} layers entry is not a Y.Map", glyph_name));
+    };
+
+    Ok((glyph_map, layers_map))
+}
+
+pub fn glyph_root_maps(txn: &yrs::TransactionMut) -> Result<(yrs::MapRef, yrs::MapRef), String> {
+    let glyph_map = txn
+        .get_map("glyph")
+        .ok_or_else(|| "Missing glyph root map in glyph shard Y.Doc".to_string())?;
+    let layers_value = glyph_map
+        .get(txn, "layers")
+        .ok_or_else(|| "Glyph shard has no layers map".to_string())?;
+    let yrs::types::Value::YMap(layers_map) = layers_value else {
+        return Err("Glyph shard layers entry is not a Y.Map".to_string());
+    };
+    Ok((glyph_map, layers_map))
+}
+
+pub fn upsert_layer_on_glyph_root(
+    txn: &mut yrs::TransactionMut,
+    layer_id: &str,
+    layer_json: &JsonValue,
+) -> Result<(), String> {
+    let (glyph_map, layers_map) = glyph_root_maps(txn)?;
+    write_drawing(txn, &glyph_map, &layers_map, layer_id, layer_json)
+}
+
+pub fn remove_layer_on_glyph_root(
+    txn: &mut yrs::TransactionMut,
+    layer_id: &str,
+) -> Result<(), String> {
+    let (glyph_map, layers_map) = glyph_root_maps(txn)?;
+    layers_map.remove(txn, layer_id);
+    remove_layer_id_from_order(txn, &glyph_map, layer_id);
+    Ok(())
+}
+
+pub fn upsert_layer_json(
+    txn: &mut yrs::TransactionMut,
+    font_map: &yrs::MapRef,
+    glyph_name: &str,
+    layer_id: &str,
+    layer_json: &JsonValue,
+) -> Result<(), String> {
+    let (glyph_map, layers_map) = glyph_maps_for_layer_edit(txn, font_map, glyph_name)?;
+    write_drawing(txn, &glyph_map, &layers_map, layer_id, layer_json)
+}
+
+pub fn remove_layer_json(
+    txn: &mut yrs::TransactionMut,
+    font_map: &yrs::MapRef,
+    glyph_name: &str,
+    layer_id: &str,
+) -> Result<(), String> {
+    let (glyph_map, layers_map) = glyph_maps_for_layer_edit(txn, font_map, glyph_name)?;
+    layers_map.remove(txn, layer_id);
+    remove_layer_id_from_order(txn, &glyph_map, layer_id);
+    Ok(())
+}
+
+// ── Whole Font / Glyph Hydration Writers (jsonToYDoc / jsonToCoreFontMap / fillGlyphYMap) ──
+
+const MEMBERSHIP_DICT_KEYS: [&str; 5] = [
+    "first_kern_groups",
+    "second_kern_groups",
+    "first_kern_groups_rtl",
+    "second_kern_groups_rtl",
+    "codepointIndex",
+];
+
+pub fn write_membership_map(
+    txn: &mut yrs::TransactionMut,
+    parent: &yrs::MapRef,
+    key: &str,
+    items: &[String],
+) {
+    let map: yrs::MapRef = match parent.get(txn, key) {
+        Some(yrs::types::Value::YMap(existing)) => existing,
+        _ => parent.insert(txn, key, MapPrelim::<Any>::new()),
+    };
+    let want: HashSet<&str> = items.iter().map(String::as_str).collect();
+    let stale: Vec<String> = map
+        .keys(txn)
+        .filter(|k| !want.contains(*k))
+        .map(str::to_string)
+        .collect();
+    for k in stale {
+        map.remove(txn, &k);
+    }
+    for item in items {
+        if map.get(txn, item.as_str()) != Some(yrs::types::Value::Any(Any::Bool(true))) {
+            map.insert(txn, item.as_str(), true);
+        }
+    }
+}
+
+pub fn write_kern_groups_map(
+    txn: &mut yrs::TransactionMut,
+    parent: &yrs::MapRef,
+    key: &str,
+    groups: &JsonMap<String, JsonValue>,
+) {
+    let groups_map: yrs::MapRef = match parent.get(txn, key) {
+        Some(yrs::types::Value::YMap(existing)) => existing,
+        _ => parent.insert(txn, key, MapPrelim::<Any>::new()),
+    };
+    let stale: Vec<String> = groups_map
+        .keys(txn)
+        .filter(|k| !groups.contains_key(*k))
+        .map(str::to_string)
+        .collect();
+    for k in stale {
+        groups_map.remove(txn, &k);
+    }
+    for (group_name, members_val) in groups {
+        let members: Vec<String> = match members_val {
+            JsonValue::Array(arr) => arr
+                .iter()
+                .map(|v| match v {
+                    JsonValue::String(s) => s.clone(),
+                    other => other.to_string(),
+                })
+                .collect(),
+            JsonValue::Object(obj) => obj.keys().cloned().collect(),
+            _ => Vec::new(),
+        };
+        write_membership_map(txn, &groups_map, group_name, &members);
+    }
+}
+
+/// Flatten Babelfont nested or tuple-keyed kerning maps into `{ "left,right": value }`.
+pub fn flatten_kerning_map(value: Option<&JsonValue>) -> JsonMap<String, JsonValue> {
+    let mut out = JsonMap::new();
+    let Some(JsonValue::Object(map)) = value else {
+        return out;
+    };
+    for (k, v) in map {
+        match v {
+            JsonValue::Number(_) => {
+                out.insert(k.clone(), v.clone());
+            }
+            JsonValue::Object(inner) => {
+                for (right, val) in inner {
+                    if val.is_number() {
+                        out.insert(format!("{k},{right}"), val.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Populate `glyph_map` from a Babelfont glyph JSON object (`fillGlyphYMap`).
+pub fn fill_glyph_ymap(
+    txn: &mut yrs::TransactionMut,
+    glyph_map: &yrs::MapRef,
+    glyph_json: &JsonValue,
+) -> Result<(), String> {
+    let Some(obj) = glyph_json.as_object() else {
+        return Err("Glyph JSON must be an object".to_string());
+    };
+    let mut wrote_layers = false;
+    for (gk, gv) in obj {
+        if gk == "layers" {
+            let layers_map: yrs::MapRef = glyph_map.insert(txn, "layers", MapPrelim::<Any>::new());
+            let _layer_order: yrs::ArrayRef =
+                glyph_map.insert(txn, "layerOrder", ArrayPrelim::from(Vec::<Any>::new()));
+            match gv {
+                JsonValue::Array(layers) => {
+                    let mut seen_ids = HashSet::new();
+                    for drawing_val in layers {
+                        let drawing_id = drawing_val
+                            .get("id")
+                            .and_then(JsonValue::as_str)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                "RESTING_WRITE:drawing id is not a non-empty string".to_string()
+                            })?;
+                        if !seen_ids.insert(drawing_id.to_string()) {
+                            return Err(format!(
+                                "RESTING_WRITE:drawing “{drawing_id}” appears twice"
+                            ));
+                        }
+                        if drawing_val.get("master").is_none() {
+                            return Err(format!(
+                                "RESTING_WRITE:drawing “{drawing_id}” has no station link"
+                            ));
+                        }
+                        write_drawing(txn, glyph_map, &layers_map, drawing_id, drawing_val)?;
+                    }
+                }
+                JsonValue::Object(layers_obj) => {
+                    for (drawing_key, drawing_val) in layers_obj {
+                        if !drawing_val.is_object() {
+                            return Err(format!(
+                                "RESTING_WRITE:drawing “{drawing_key}” is not a plain object"
+                            ));
+                        }
+                        let actual_id = drawing_val.get("id").and_then(JsonValue::as_str);
+                        if actual_id != Some(drawing_key.as_str()) {
+                            return Err(format!(
+                                "RESTING_WRITE:drawing id “{}” does not match its key “{drawing_key}”",
+                                actual_id.unwrap_or("undefined")
+                            ));
+                        }
+                        if drawing_val.get("master").is_none() {
+                            return Err(format!(
+                                "RESTING_WRITE:drawing “{drawing_key}” has no station link"
+                            ));
+                        }
+                        write_drawing(txn, glyph_map, &layers_map, drawing_key, drawing_val)?;
+                    }
+                }
+                _ => {}
+            }
+            wrote_layers = true;
+        } else if gk == "codepoints" {
+            if let JsonValue::Array(cps) = gv {
+                let items: Vec<String> = cps
+                    .iter()
+                    .map(|v| match v {
+                        JsonValue::String(s) => s.clone(),
+                        other => other.to_string(),
+                    })
+                    .collect();
+                write_membership_map(txn, glyph_map, "codepoints", &items);
+            } else {
+                set_json_map_entry(txn, glyph_map, gk, gv)?;
+            }
+        } else {
+            set_json_map_entry(txn, glyph_map, gk, gv)?;
+        }
+    }
+    if !wrote_layers {
+        glyph_map.insert(txn, "layers", MapPrelim::<Any>::new());
+        glyph_map.insert(txn, "layerOrder", ArrayPrelim::from(Vec::<Any>::new()));
+    }
+    Ok(())
+}
+
+fn write_font_map_common_entry(
+    txn: &mut yrs::TransactionMut,
+    font_map: &yrs::MapRef,
+    key: &str,
+    value: &JsonValue,
+) -> Result<bool, String> {
+    if key == "masters" {
+        if let JsonValue::Array(stations) = value {
+            let normalized: Vec<JsonValue> = stations
+                .iter()
+                .map(|station| {
+                    let Some(obj) = station.as_object() else {
+                        return station.clone();
+                    };
+                    let mut cloned = obj.clone();
+                    cloned.insert(
+                        "kerning".to_string(),
+                        JsonValue::Object(flatten_kerning_map(obj.get("kerning"))),
+                    );
+                    cloned.insert(
+                        "kerning_rtl".to_string(),
+                        JsonValue::Object(flatten_kerning_map(obj.get("kerning_rtl"))),
+                    );
+                    JsonValue::Object(cloned)
+                })
+                .collect();
+            set_json_map_entry(txn, font_map, key, &JsonValue::Array(normalized))?;
+            return Ok(true);
+        }
+    }
+    if MEMBERSHIP_DICT_KEYS.contains(&key) {
+        if let JsonValue::Object(groups) = value {
+            write_kern_groups_map(txn, font_map, key, groups);
+            return Ok(true);
+        }
+    }
+    if key == "features" && value.is_object() {
+        let feat_map: yrs::MapRef = font_map.insert(txn, "features", MapPrelim::<Any>::new());
+        crate::ydoc::sync_features_into_ymap(txn, &feat_map, value);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Populate `font_map` with every non-glyph field plus `glyphOrder` (`jsonToCoreFontMap`).
+pub fn json_to_core_font_map(
+    txn: &mut yrs::TransactionMut,
+    font_map: &yrs::MapRef,
+    json: &JsonValue,
+) -> Result<(), String> {
+    let Some(obj) = json.as_object() else {
+        return Err("Font JSON must be an object".to_string());
+    };
+    let resident_glyph_names: Vec<String> = match obj.get("glyphs") {
+        Some(JsonValue::Array(arr)) => arr
+            .iter()
+            .filter_map(|g| g.get("name").and_then(JsonValue::as_str))
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect(),
+        Some(JsonValue::Object(map)) => map
+            .values()
+            .filter_map(|g| g.get("name").and_then(JsonValue::as_str))
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    };
+    let explicit_order: Vec<String> = match obj.get("glyphOrder") {
+        Some(JsonValue::Array(arr)) => arr
+            .iter()
+            .filter_map(|v| match v {
+                JsonValue::String(s) if !s.is_empty() => Some(s.clone()),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let glyph_names = if !explicit_order.is_empty()
+        && explicit_order.len() >= resident_glyph_names.len()
+    {
+        explicit_order
+    } else {
+        resident_glyph_names
+    };
+    for (key, value) in obj {
+        if key == "glyphs" || key == "fontDeps" || key == "glyphOrder" {
+            continue;
+        }
+        if key == "format_specific" {
+            if let JsonValue::Object(fs_obj) = value {
+                let mut cloned = fs_obj.clone();
+                cloned.remove("com.counterpunch.cloud");
+                if !cloned.is_empty() {
+                    set_json_map_entry(txn, font_map, key, &JsonValue::Object(cloned))?;
+                }
+                continue;
+            }
+        }
+        if write_font_map_common_entry(txn, font_map, key, value)? {
+            continue;
+        }
+        set_json_map_entry(txn, font_map, key, value)?;
+    }
+    let glyph_order: yrs::ArrayRef =
+        font_map.insert(txn, "glyphOrder", ArrayPrelim::from(Vec::<Any>::new()));
+    for name in glyph_names {
+        glyph_order.push_back(txn, name);
+    }
+    Ok(())
+}
+
+/// Populate `font_map` from a full Babelfont Font JSON object (`jsonToYDoc`).
+pub fn json_to_ydoc(
+    txn: &mut yrs::TransactionMut,
+    font_map: &yrs::MapRef,
+    json: &JsonValue,
+) -> Result<(), String> {
+    let Some(obj) = json.as_object() else {
+        return Err("Font JSON must be an object".to_string());
+    };
+    for (key, value) in obj {
+        if key == "glyphs" {
+            if let JsonValue::Array(glyphs) = value {
+                let glyphs_map: yrs::MapRef =
+                    font_map.insert(txn, "glyphs", MapPrelim::<Any>::new());
+                let glyph_order: yrs::ArrayRef =
+                    font_map.insert(txn, "glyphOrder", ArrayPrelim::from(Vec::<Any>::new()));
+                for glyph_val in glyphs {
+                    let name = glyph_val
+                        .get("name")
+                        .and_then(JsonValue::as_str)
+                        .ok_or_else(|| "Glyph is missing string name".to_string())?;
+                    let glyph_map: yrs::MapRef =
+                        glyphs_map.insert(txn, name, MapPrelim::<Any>::new());
+                    fill_glyph_ymap(txn, &glyph_map, glyph_val)?;
+                    glyph_order.push_back(txn, name.to_string());
+                }
+                continue;
+            }
+        }
+        if write_font_map_common_entry(txn, font_map, key, value)? {
+            continue;
+        }
+        set_json_map_entry(txn, font_map, key, value)?;
+    }
+    Ok(())
+}
+
+}
+
+
+pub mod ydoc_path {
+// Canonical `yrs::Doc` path navigation, indexed-collection sync, and in-place
+// drawing delta / map replacement helpers.
+//
+// Replaces the JS-side traversal & diffing logic in `change-bridge-ydoc.ts` so
+// `getYPath`, `stabilizeIndexedMapPath`, `applyIndexedMapArray`,
+// `replaceYMapContents`, `writeDrawingFormatSpecific`,
+// `mergeDrawingDeltaIntoYMap`, `applyDrawingDelta`, `setYPath`, and
+// `deleteYPath` execute in a single Rust WASM call directly on `yrs::Doc`.
+
+use crate::drawing_geometry::{
+    DRAWING_GEOMETRY_TOPOLOGY_KEY, DRAWING_NODE_POSITIONS_KEY, DRAWING_SHAPE_DATA_KEY,
+};
+use crate::handles::generate_stable_id;
+use crate::ydoc::yval_to_json;
+use crate::ydoc_read::{from_yval, read_keyed_pair_ids, SkippedPairTrace, YDocReadError};
+use crate::ydoc_write::{
+    array_edits, diff_json_array, fill_json_array, json_values_equal, read_drawing_geometry,
+    replace_json_map_entry, set_json_map_entry, with_canonical_component_transforms,
+    write_drawing_geometry, write_kern_groups_map, write_membership_map, ArrayEdit,
+    ATOMIC_TUPLE_ARRAY_KEYS, DRAWING_FORMAT_SPECIFIC_KEY,
+};
+use serde_json::{Map as JsonMap, Value as JsonValue};
+use std::collections::{HashMap, HashSet};
+use yrs::{Any, Array, ArrayPrelim, Map, MapPrelim, ReadTxn, Value as YValue};
+
+pub const YMAP_INFRASTRUCTURE_KEYS: &[&str] = &[
+    "kind",
+    "anchorsById",
+    "anchorOrder",
+    "guidesById",
+    "guideOrder",
+    "featuresById",
+    "featureOrder",
+    DRAWING_GEOMETRY_TOPOLOGY_KEY,
+    DRAWING_NODE_POSITIONS_KEY,
+    DRAWING_SHAPE_DATA_KEY,
+];
+
+pub const RESTING_DRAWING_IDENTITY_KEYS: &[&str] = &["id", "width", "master"];
+
+pub const RESTING_DRAWING_RUNTIME_KEYS: &[&str] = &[
+    "_cachedBounds",
+    "_cachedSvgPath",
+    "_dirty",
+    "geometryError",
+];
+
+pub const MEMBERSHIP_ARRAY_KEYS: &[&str] = &["codepoints"];
+
+pub const MEMBERSHIP_DICT_KEYS: &[&str] = &[
+    "first_kern_groups",
+    "second_kern_groups",
+    "first_kern_groups_rtl",
+    "second_kern_groups_rtl",
+    "codepointIndex",
+];
+
+pub fn indexed_pair_keys(array_key: &str) -> Option<(&'static str, &'static str)> {
+    match array_key {
+        "anchors" => Some(("anchorsById", "anchorOrder")),
+        "guides" => Some(("guidesById", "guideOrder")),
+        "features" => Some(("featuresById", "featureOrder")),
+        _ => None,
+    }
+}
+
+pub fn is_drawing_ymap<T: ReadTxn>(txn: &T, map: &yrs::MapRef) -> bool {
+    map.contains_key(txn, "width")
+        || map.contains_key(txn, "master")
+        || map.contains_key(txn, DRAWING_GEOMETRY_TOPOLOGY_KEY)
+        || map.contains_key(txn, "anchorsById")
+        || map.contains_key(txn, "guidesById")
+        || map.contains_key(txn, "shapes")
+}
+
+/// Coerce purely-numeric string segments (when not after `glyphs`, `layers`, etc.,
+/// matching `coerceNumericPath` in `change-bridge-ydoc.ts`).
+pub fn coerce_numeric_segment(seg: &JsonValue) -> PathSeg {
+    match seg {
+        JsonValue::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                PathSeg::Index(u as usize)
+            } else {
+                PathSeg::Key(n.to_string())
+            }
+        }
+        JsonValue::String(s) => {
+            if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(u) = s.parse::<usize>() {
+                    if u.to_string() == *s {
+                        return PathSeg::Index(u);
+                    }
+                }
+            }
+            PathSeg::Key(s.clone())
+        }
+        other => PathSeg::Key(other.to_string()),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum PathSeg {
+    Key(String),
+    Index(usize),
+}
+
+impl PathSeg {
+    pub fn as_str(&self) -> String {
+        match self {
+            PathSeg::Key(s) => s.clone(),
+            PathSeg::Index(i) => i.to_string(),
+        }
+    }
+}
+
+pub enum GetPathOutcome {
+    Undefined,
+    YMap(yrs::MapRef),
+    YArray(yrs::ArrayRef),
+    Value(JsonValue),
+}
+
+/// Canonical `getYPath` executed directly on `yrs::Doc`.
+pub fn get_ypath<T: ReadTxn>(
+    txn: &T,
+    root: &yrs::MapRef,
+    raw_path: &[JsonValue],
+    ctx: &mut Vec<SkippedPairTrace>,
+) -> Result<GetPathOutcome, YDocReadError> {
+    let path: Vec<PathSeg> = raw_path.iter().map(coerce_numeric_segment).collect();
+    enum Cur {
+        Map(yrs::MapRef),
+        Arr(yrs::ArrayRef),
+        Plain(JsonValue),
+    }
+    let mut cur = Cur::Map(root.clone());
+    let mut i = 0usize;
+
+    while i < path.len() {
+        let seg = &path[i];
+        match cur {
+            Cur::Map(map) => {
+                let seg_str = seg.as_str();
+                if seg_str == "shapes"
+                    && (map.contains_key(txn, DRAWING_GEOMETRY_TOPOLOGY_KEY)
+                        || map.contains_key(txn, DRAWING_NODE_POSITIONS_KEY)
+                        || map.contains_key(txn, DRAWING_SHAPE_DATA_KEY))
+                {
+                    let shapes = read_drawing_geometry(txn, &map)
+                        .map_err(|e| {
+                            if e.is_integrity() {
+                                YDocReadError::GeometryIntegrity(e.message().to_string())
+                            } else {
+                                YDocReadError::Type(e.message().to_string())
+                            }
+                        })?
+                        .unwrap_or_default();
+                    cur = Cur::Plain(JsonValue::Array(shapes));
+                    i += 1;
+                    continue;
+                }
+
+                if let (PathSeg::Key(key), Some((by_id_key, order_key))) =
+                    (seg, indexed_pair_keys(&seg_str))
+                {
+                    if let Some(YValue::YMap(by_id)) = map.get(txn, by_id_key) {
+                        if let Some(next_seg) = path.get(i + 1) {
+                            let target_id = match next_seg {
+                                PathSeg::Index(idx) => {
+                                    let Some(YValue::YArray(order)) = map.get(txn, order_key) else {
+                                        return Err(YDocReadError::MissingDrawing(format!(
+                                            "{by_id_key} is stored, but {order_key} is missing."
+                                        )));
+                                    };
+                                    let (ids, _, _) =
+                                        read_keyed_pair_ids(txn, &by_id, &order, key)?;
+                                    match ids.get(*idx) {
+                                        Some(id) => id.clone(),
+                                        None => return Ok(GetPathOutcome::Undefined),
+                                    }
+                                }
+                                PathSeg::Key(id) => id.clone(),
+                            };
+                            let Some(entry_val) = by_id.get(txn, &target_id) else {
+                                return Ok(GetPathOutcome::Undefined);
+                            };
+                            i += 2;
+                            if i >= path.len() && key == "features" {
+                                if let YValue::YMap(fm) = entry_val {
+                                    let rec = from_yval(txn, YValue::YMap(fm), None, ctx)?;
+                                    let tag = rec.get("tag").cloned().unwrap_or(JsonValue::Null);
+                                    let code = rec.get("code").cloned().unwrap_or(JsonValue::Null);
+                                    return Ok(GetPathOutcome::Value(JsonValue::Array(vec![
+                                        tag, code,
+                                    ])));
+                                }
+                            }
+                            cur = match entry_val {
+                                YValue::YMap(m) => Cur::Map(m),
+                                YValue::YArray(a) => Cur::Arr(a),
+                                other => Cur::Plain(from_yval(txn, other, None, ctx)?),
+                            };
+                            continue;
+                        } else {
+                            let Some(YValue::YArray(order)) = map.get(txn, order_key) else {
+                                return Err(YDocReadError::MissingDrawing(format!(
+                                    "{by_id_key} is stored, but {order_key} is missing."
+                                )));
+                            };
+                            let (ids, _, _) =
+                                read_keyed_pair_ids(txn, &by_id, &order, key)?;
+                            let mut out = Vec::with_capacity(ids.len());
+                            for id in ids {
+                                let Some(v) = by_id.get(txn, &id) else {
+                                    continue;
+                                };
+                                let rec = from_yval(txn, v, None, ctx)?;
+                                if key == "features" {
+                                    let tag = rec.get("tag").cloned().unwrap_or(JsonValue::Null);
+                                    let code = rec.get("code").cloned().unwrap_or(JsonValue::Null);
+                                    out.push(JsonValue::Array(vec![tag, code]));
+                                } else {
+                                    out.push(rec);
+                                }
+                            }
+                            return Ok(GetPathOutcome::Value(JsonValue::Array(out)));
+                        }
+                    }
+                }
+
+                let lookup_key = if map.contains_key(txn, "tag")
+                    && map.contains_key(txn, "code")
+                    && matches!(seg_str.as_str(), "0" | "1" | "tag" | "code")
+                {
+                    if seg_str == "0" || seg_str == "tag" {
+                        "tag".to_string()
+                    } else {
+                        "code".to_string()
+                    }
+                } else {
+                    seg_str
+                };
+
+                let Some(next_val) = map.get(txn, &lookup_key) else {
+                    return Ok(GetPathOutcome::Undefined);
+                };
+                if matches!(next_val, YValue::Any(Any::Undefined)) {
+                    return Ok(GetPathOutcome::Undefined);
+                }
+                cur = match next_val {
+                    YValue::YMap(m) => Cur::Map(m),
+                    YValue::YArray(a) => Cur::Arr(a),
+                    other => Cur::Plain(from_yval(txn, other, Some(&lookup_key), ctx)?),
+                };
+                i += 1;
+            }
+            Cur::Arr(arr) => {
+                let idx = match seg {
+                    PathSeg::Index(idx) => *idx,
+                    PathSeg::Key(s) => match s.parse::<usize>() {
+                        Ok(u) => u,
+                        Err(_) => return Ok(GetPathOutcome::Undefined),
+                    },
+                };
+                let Some(next_val) = arr.get(txn, idx as u32) else {
+                    return Ok(GetPathOutcome::Undefined);
+                };
+                if matches!(next_val, YValue::Any(Any::Undefined)) {
+                    return Ok(GetPathOutcome::Undefined);
+                }
+                cur = match next_val {
+                    YValue::YMap(m) => Cur::Map(m),
+                    YValue::YArray(a) => Cur::Arr(a),
+                    other => Cur::Plain(from_yval(txn, other, None, ctx)?),
+                };
+                i += 1;
+            }
+            Cur::Plain(val) => {
+                let next_val = match val {
+                    JsonValue::Array(mut arr) => {
+                        let idx = match seg {
+                            PathSeg::Index(idx) => *idx,
+                            PathSeg::Key(s) => match s.parse::<usize>() {
+                                Ok(u) => u,
+                                Err(_) => return Ok(GetPathOutcome::Undefined),
+                            },
+                        };
+                        if idx < arr.len() {
+                            arr.swap_remove(idx)
+                        } else {
+                            return Ok(GetPathOutcome::Undefined);
+                        }
+                    }
+                    JsonValue::Object(mut obj) => match obj.remove(&seg.as_str()) {
+                        Some(v) => v,
+                        None => return Ok(GetPathOutcome::Undefined),
+                    },
+                    _ => return Ok(GetPathOutcome::Undefined),
+                };
+                cur = Cur::Plain(next_val);
+                i += 1;
+            }
+        }
+    }
+
+    match cur {
+        Cur::Map(map) => {
+            if !path.is_empty() {
+                let last = path[path.len() - 1].as_str();
+                if map
+                    .get(txn, "featuresById")
+                    .is_some_and(|v| matches!(v, YValue::YMap(_)))
+                {
+                    let val = from_yval(txn, YValue::YMap(map), Some(&last), ctx)?;
+                    return Ok(GetPathOutcome::Value(val));
+                }
+                if last == "codepoints" {
+                    let val = crate::ydoc_read::membership_map_to_array(txn, &map, true);
+                    return Ok(GetPathOutcome::Value(val));
+                }
+                if MEMBERSHIP_DICT_KEYS.contains(&last.as_str()) {
+                    let val = from_yval(txn, YValue::YMap(map), Some(&last), ctx)?;
+                    return Ok(GetPathOutcome::Value(val));
+                }
+                if path.len() >= 2 {
+                    let parent_key = path[path.len() - 2].as_str();
+                    if MEMBERSHIP_DICT_KEYS.contains(&parent_key.as_str())
+                        && matches!(path[path.len() - 1], PathSeg::Key(_))
+                    {
+                        let val =
+                            crate::ydoc_read::membership_map_to_array(txn, &map, false);
+                        return Ok(GetPathOutcome::Value(val));
+                    }
+                }
+            }
+            Ok(GetPathOutcome::YMap(map))
+        }
+        Cur::Arr(arr) => Ok(GetPathOutcome::YArray(arr)),
+        Cur::Plain(val) => Ok(GetPathOutcome::Value(val)),
+    }
+}
+
+/// Canonical `stabilizeIndexedMapPath`: replace numeric indices after
+/// `anchors`/`guides`/`features` with their stable ids from `*Order`/`*ById`.
+pub fn stabilize_indexed_map_path<T: ReadTxn>(
+    txn: &T,
+    root: &yrs::MapRef,
+    path: &[JsonValue],
+) -> Vec<JsonValue> {
+    let mut next = path.to_vec();
+    let mut cur_map = Some(root.clone());
+    let mut i = 0usize;
+    while i < next.len() {
+        let Some(map) = cur_map.clone() else {
+            break;
+        };
+        let seg_str = match &next[i] {
+            JsonValue::String(s) => s.clone(),
+            JsonValue::Number(n) => n.to_string(),
+            other => other.to_string(),
+        };
+        if let Some((by_id_key, order_key)) = indexed_pair_keys(&seg_str) {
+            if let Some(idx) = next.get(i + 1).and_then(JsonValue::as_u64) {
+                if let (Some(YValue::YArray(order)), Some(YValue::YMap(by_id))) =
+                    (map.get(txn, order_key), map.get(txn, by_id_key))
+                {
+                    if let Ok((ids, _, _)) =
+                        read_keyed_pair_ids(txn, &by_id, &order, &seg_str)
+                    {
+                        if let Some(id) = ids.get(idx as usize) {
+                            next[i + 1] = JsonValue::String(id.clone());
+                            cur_map = match by_id.get(txn, id) {
+                                Some(YValue::YMap(m)) => Some(m),
+                                _ => None,
+                            };
+                            i += 2;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        cur_map = match map.get(txn, &seg_str) {
+            Some(YValue::YMap(m)) => Some(m),
+            _ => None,
+        };
+        i += 1;
+    }
+    next
+}
+
+/// Write `format_specific` in place on a drawing map (emptied, never deleted).
+pub fn write_drawing_format_specific(
+    txn: &mut yrs::TransactionMut,
+    drawing_map: &yrs::MapRef,
+    value: Option<&JsonValue>,
+) -> Result<bool, String> {
+    let existing = drawing_map.get(txn, DRAWING_FORMAT_SPECIFIC_KEY);
+    let (fs_map, created) = match existing {
+        Some(YValue::YMap(m)) => (m, false),
+        None => (
+            drawing_map.insert(txn, DRAWING_FORMAT_SPECIFIC_KEY, MapPrelim::<Any>::new()),
+            true,
+        ),
+        Some(_) => {
+            return Err(
+                "MISSING_DRAWING:Drawing format_specific is not stored as a map.".to_string(),
+            );
+        }
+    };
+    match value {
+        None | Some(JsonValue::Null) => {
+            let keys: Vec<String> = fs_map.keys(txn).map(str::to_string).collect();
+            for k in keys {
+                fs_map.remove(txn, &k);
+            }
+        }
+        Some(JsonValue::Object(obj)) => {
+            replace_ymap_contents(txn, &fs_map, obj)?;
+        }
+        Some(_) => {
+            return Err(
+                "TYPE:Drawing format_specific must be an object or null.".to_string(),
+            );
+        }
+    }
+    Ok(created)
+}
+
+/// Tidy stale/duplicate ids out of an indexed pair's `*Order` Y.Array.
+fn tidy_indexed_order(
+    txn: &mut yrs::TransactionMut,
+    by_id: &yrs::MapRef,
+    order: &yrs::ArrayRef,
+) {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut drop: Vec<u32> = Vec::new();
+    for (idx, val) in order.iter(txn).enumerate() {
+        if let YValue::Any(Any::String(id)) = val {
+            let id_str = id.to_string();
+            if !by_id.contains_key(txn, &id_str) || !seen.insert(id_str) {
+                drop.push(idx as u32);
+            }
+        }
+    }
+    for idx in drop.into_iter().rev() {
+        order.remove(txn, idx);
+    }
+}
+
+/// Canonical `applyIndexedMapArray` for `anchors`, `guides`, and `features`.
+pub fn apply_indexed_map_array(
+    txn: &mut yrs::TransactionMut,
+    owner: &yrs::MapRef,
+    array_key: &str,
+    items: &[JsonValue],
+) -> Result<Vec<String>, String> {
+    let Some((by_id_key, order_key)) = indexed_pair_keys(array_key) else {
+        return Ok(Vec::new());
+    };
+    let mut late_maps = Vec::new();
+    let (by_id, order) = match (owner.get(txn, by_id_key), owner.get(txn, order_key)) {
+        (Some(YValue::YMap(m)), Some(YValue::YArray(a))) => (m, a),
+        (Some(YValue::YMap(_)), None) => {
+            return Err(format!(
+                "MISSING_DRAWING:{by_id_key} is stored, but {order_key} is missing."
+            ));
+        }
+        (None, Some(YValue::YArray(_))) => {
+            return Err(format!(
+                "MISSING_DRAWING:{order_key} is stored, but {by_id_key} is missing."
+            ));
+        }
+        (None, None) => {
+            if array_key != "features" {
+                late_maps.push(by_id_key.to_string());
+            }
+            let m = owner.insert(txn, by_id_key, MapPrelim::<Any>::new());
+            let a = owner.insert(txn, order_key, ArrayPrelim::from(Vec::<Any>::new()));
+            (m, a)
+        }
+        (Some(YValue::YMap(_)), Some(_)) => {
+            return Err(format!(
+                "MISSING_DRAWING:{order_key} is not stored as a Y.Array."
+            ));
+        }
+        (Some(_), _) => {
+            return Err(format!(
+                "MISSING_DRAWING:{by_id_key} is not stored as a Y.Map."
+            ));
+        }
+        (None, Some(_)) => {
+            return Err(format!(
+                "MISSING_DRAWING:{order_key} is not stored as a Y.Array."
+            ));
+        }
+    };
+    if owner.contains_key(txn, array_key) {
+        owner.remove(txn, array_key);
+    }
+    // Validate pair integrity before tidying so unlisted entries still throw.
+    let _ = read_keyed_pair_ids(txn, &by_id, &order, array_key).map_err(|e| e.prefixed())?;
+    tidy_indexed_order(txn, &by_id, &order);
+
+    let current_order: Vec<JsonValue> = order
+        .iter(txn)
+        .map(|v| yval_to_json(txn, v))
+        .collect();
+    let mut existing_feature_ids_by_tag: HashMap<String, Vec<String>> = HashMap::new();
+    if array_key == "features" {
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut add_feat = |id: &str| {
+            if !visited.insert(id.to_string()) {
+                return;
+            }
+            if let Some(YValue::YMap(entry)) = by_id.get(txn, id) {
+                if let Some(YValue::Any(Any::String(tag))) = entry.get(txn, "tag") {
+                    existing_feature_ids_by_tag
+                        .entry(tag.to_string())
+                        .or_default()
+                        .push(id.to_string());
+                }
+            }
+        };
+        for v in &current_order {
+            if let Some(id) = v.as_str() {
+                add_feat(id);
+            }
+        }
+        let all_keys: Vec<String> = by_id.keys(txn).map(str::to_string).collect();
+        for k in &all_keys {
+            add_feat(k);
+        }
+    }
+
+    let mut next_ids: Vec<JsonValue> = Vec::with_capacity(items.len());
+    let mut seen_ids: HashSet<String> = HashSet::with_capacity(items.len());
+
+    for item in items {
+        if let Some(obj) = item.as_object() {
+            if obj.contains_key("Path") || obj.contains_key("Component") {
+                return Err(
+                    "TYPE:Wrapped shapes are not allowed before writing to Y.Doc.".to_string(),
+                );
+            }
+        }
+        let normalized_feature_owned: Option<JsonValue> = if array_key == "features" {
+            let (tag, code, explicit_id) = if let Some(arr) = item.as_array() {
+                (arr.first().cloned(), arr.get(1).cloned(), None)
+            } else if let Some(obj) = item.as_object() {
+                (
+                    obj.get("tag").cloned(),
+                    obj.get("code").cloned(),
+                    obj.get("id")
+                        .and_then(JsonValue::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                )
+            } else {
+                (None, None, None)
+            };
+            if tag.is_none() || matches!(tag, Some(JsonValue::Null)) {
+                return Err(
+                    "RESTING_WRITE:a feature written to the document has no tag".to_string(),
+                );
+            }
+            if code.is_none() || matches!(code, Some(JsonValue::Null)) {
+                return Err(
+                    "RESTING_WRITE:a feature written to the document has no code".to_string(),
+                );
+            }
+            let id = explicit_id
+                .or_else(|| {
+                    tag.as_ref()
+                        .and_then(JsonValue::as_str)
+                        .and_then(|t| existing_feature_ids_by_tag.get(t))
+                        .and_then(|list| list.iter().find(|cand| !seen_ids.contains(*cand)))
+                        .cloned()
+                })
+                .unwrap_or_else(generate_stable_id);
+            let mut m = JsonMap::new();
+            m.insert("id".into(), JsonValue::String(id));
+            m.insert("tag".into(), tag.unwrap());
+            m.insert("code".into(), code.unwrap());
+            Some(JsonValue::Object(m))
+        } else {
+            None
+        };
+        let item = normalized_feature_owned.as_ref().unwrap_or(item);
+        let mut owned = item.clone();
+        let id = owned
+            .get("id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(generate_stable_id);
+        if !seen_ids.insert(id.clone()) {
+            return Err(format!(
+                "RESTING_WRITE:{array_key} entry “{id}” appears twice in the written list"
+            ));
+        }
+        if let Some(obj) = owned.as_object_mut() {
+            obj.insert("id".into(), JsonValue::String(id.clone()));
+        }
+        next_ids.push(JsonValue::String(id.clone()));
+
+        match by_id.get(txn, &id) {
+            None => {
+                crate::ydoc::insert_json_as_ytype(txn, &by_id, &id, &owned);
+            }
+            Some(YValue::YMap(existing_map)) => {
+                if let Some(obj) = owned.as_object() {
+                    replace_ymap_contents(txn, &existing_map, obj)?;
+                } else {
+                    return Err(format!(
+                        "RESTING_WRITE:{array_key} entry “{id}” is not a map in the document or in the written list"
+                    ));
+                }
+            }
+            Some(_) => {
+                return Err(format!(
+                    "RESTING_WRITE:{array_key} entry “{id}” is not a map in the document or in the written list"
+                ));
+            }
+        }
+    }
+
+    let stale: Vec<String> = by_id
+        .keys(txn)
+        .filter(|k| !seen_ids.contains(*k))
+        .map(str::to_string)
+        .collect();
+    for k in stale {
+        by_id.remove(txn, &k);
+    }
+
+    if current_order != next_ids {
+        let mut cursor = 0u32;
+        for edit in array_edits(&current_order, &next_ids) {
+            match edit {
+                ArrayEdit::Keep => cursor += 1,
+                ArrayEdit::Delete => order.remove(txn, cursor),
+                ArrayEdit::Insert(idx) => {
+                    if let Some(id) = next_ids[idx].as_str() {
+                        order.insert(txn, cursor, Any::String(id.into()));
+                    }
+                    cursor += 1;
+                }
+            }
+        }
+    }
+
+    Ok(late_maps)
+}
+
+/// Canonical `replaceYMapContents`: merge `next_record` into `target` in place,
+/// preserving `YMAP_INFRASTRUCTURE_KEYS` and drawing identity/format_specific invariants.
+pub fn replace_ymap_contents(
+    txn: &mut yrs::TransactionMut,
+    target: &yrs::MapRef,
+    next_record: &JsonMap<String, JsonValue>,
+) -> Result<(), String> {
+    let target_is_drawing = is_drawing_ymap(txn, target);
+    let existing_keys: Vec<String> = target.keys(txn).map(str::to_string).collect();
+    for key in existing_keys {
+        if !next_record.contains_key(&key)
+            && !YMAP_INFRASTRUCTURE_KEYS.contains(&key.as_str())
+            && !(target_is_drawing && RESTING_DRAWING_IDENTITY_KEYS.contains(&key.as_str()))
+        {
+            if target_is_drawing && key == DRAWING_FORMAT_SPECIFIC_KEY {
+                write_drawing_format_specific(txn, target, None)?;
+                continue;
+            }
+            target.remove(txn, &key);
+        }
+    }
+
+    for (key, value) in next_record {
+        if target_is_drawing && key == DRAWING_FORMAT_SPECIFIC_KEY {
+            write_drawing_format_specific(txn, target, Some(value))?;
+            continue;
+        }
+        if (key == "features"
+            || ((key == "anchors" || key == "guides")
+                && (target_is_drawing
+                    || indexed_pair_keys(key)
+                        .and_then(|(b, _)| target.get(txn, b))
+                        .is_some_and(|v| matches!(v, YValue::YMap(_))))))
+            && value.is_array()
+        {
+            apply_indexed_map_array(txn, target, key, value.as_array().unwrap())?;
+            continue;
+        }
+        if MEMBERSHIP_ARRAY_KEYS.contains(&key.as_str()) && value.is_array() {
+            let items: Vec<String> = value
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| match v {
+                    JsonValue::String(s) => s.clone(),
+                    JsonValue::Number(n) => n.to_string(),
+                    other => other.to_string(),
+                })
+                .collect();
+            write_membership_map(txn, target, key, &items);
+            continue;
+        }
+        if MEMBERSHIP_DICT_KEYS.contains(&key.as_str()) && value.is_object() {
+            write_kern_groups_map(txn, target, key, value.as_object().unwrap());
+            continue;
+        }
+        if key == "shapes" && value.is_array() {
+            let layer_id = target
+                .get(txn, "id")
+                .and_then(|v| match v {
+                    YValue::Any(Any::String(s)) => Some(s.to_string()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let client_id = txn.doc().client_id();
+            write_drawing_geometry(txn, target, &layer_id, value.as_array().unwrap(), client_id)?;
+            continue;
+        }
+        if key == "nodes" && !value.is_array() {
+            return Err("TYPE:Y.Doc path nodes must be arrays.".to_string());
+        }
+
+        match target.get(txn, key) {
+            Some(YValue::YMap(existing_map)) if value.is_object() => {
+                replace_ymap_contents(txn, &existing_map, value.as_object().unwrap())?;
+            }
+            Some(YValue::YArray(existing_arr)) if value.is_array() => {
+                let next_arr = value.as_array().unwrap();
+                if ATOMIC_TUPLE_ARRAY_KEYS.contains(&key.as_str()) {
+                    let current = yval_to_json(txn, YValue::YArray(existing_arr));
+                    if !json_values_equal(&current, value) {
+                        let new_arr: yrs::ArrayRef =
+                            target.insert(txn, key.as_str(), ArrayPrelim::from(Vec::<Any>::new()));
+                        fill_json_array(txn, &new_arr, next_arr)?;
+                    }
+                } else {
+                    diff_json_array(txn, &existing_arr, next_arr)?;
+                }
+            }
+            Some(existing_val) => {
+                let current_json = yval_to_json(txn, existing_val);
+                if !json_values_equal(&current_json, value) {
+                    replace_json_map_entry(txn, target, key, value)?;
+                }
+            }
+            None => {
+                set_json_map_entry(txn, target, key, value)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Canonical `mergeDrawingDeltaIntoYMap`.
+pub fn merge_drawing_delta_into_ymap(
+    txn: &mut yrs::TransactionMut,
+    drawing_map: &yrs::MapRef,
+    delta: &JsonMap<String, JsonValue>,
+) -> Result<Vec<String>, String> {
+    let mut late_maps = Vec::new();
+    for runtime_key in RESTING_DRAWING_RUNTIME_KEYS {
+        if drawing_map.contains_key(txn, runtime_key) {
+            drawing_map.remove(txn, runtime_key);
+        }
+    }
+    let layer_id = drawing_map
+        .get(txn, "id")
+        .and_then(|v| match v {
+            YValue::Any(Any::String(s)) => Some(s.to_string()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let client_id = txn.doc().client_id();
+
+    for (key, value) in delta {
+        if value.is_null() {
+            if RESTING_DRAWING_IDENTITY_KEYS.contains(&key.as_str())
+                || YMAP_INFRASTRUCTURE_KEYS.contains(&key.as_str())
+            {
+                continue;
+            }
+            if key == "shapes" {
+                write_drawing_geometry(txn, drawing_map, &layer_id, &[], client_id)?;
+                continue;
+            }
+            if key == "anchors" || key == "guides" {
+                late_maps.extend(apply_indexed_map_array(txn, drawing_map, key, &[])?);
+                continue;
+            }
+            if key == DRAWING_FORMAT_SPECIFIC_KEY {
+                if write_drawing_format_specific(txn, drawing_map, None)? {
+                    late_maps.push(DRAWING_FORMAT_SPECIFIC_KEY.to_string());
+                }
+                continue;
+            }
+            drawing_map.remove(txn, key);
+        } else if key == DRAWING_FORMAT_SPECIFIC_KEY {
+            if write_drawing_format_specific(txn, drawing_map, Some(value))? {
+                late_maps.push(DRAWING_FORMAT_SPECIFIC_KEY.to_string());
+            }
+        } else if key == "shapes" && value.is_array() {
+            let canonical = with_canonical_component_transforms(&serde_json::json!({ "shapes": value }));
+            let shapes = canonical
+                .get("shapes")
+                .and_then(JsonValue::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            write_drawing_geometry(txn, drawing_map, &layer_id, shapes, client_id)?;
+        } else if (key == "anchors" || key == "guides") && value.is_array() {
+            late_maps.extend(apply_indexed_map_array(
+                txn,
+                drawing_map,
+                key,
+                value.as_array().unwrap(),
+            )?);
+        } else {
+            match drawing_map.get(txn, key) {
+                Some(YValue::YMap(existing_map)) if value.is_object() => {
+                    replace_ymap_contents(txn, &existing_map, value.as_object().unwrap())?;
+                }
+                Some(YValue::YArray(existing_arr)) if value.is_array() => {
+                    let next_arr = value.as_array().unwrap();
+                    if ATOMIC_TUPLE_ARRAY_KEYS.contains(&key.as_str()) {
+                        let current = yval_to_json(txn, YValue::YArray(existing_arr));
+                        if !json_values_equal(&current, value) {
+                            let new_arr: yrs::ArrayRef = drawing_map
+                                .insert(txn, key.as_str(), ArrayPrelim::from(Vec::<Any>::new()));
+                            fill_json_array(txn, &new_arr, next_arr)?;
+                        }
+                    } else {
+                        diff_json_array(txn, &existing_arr, next_arr)?;
+                    }
+                }
+                Some(existing_val) => {
+                    let current_json = yval_to_json(txn, existing_val);
+                    if !json_values_equal(&current_json, value) {
+                        replace_json_map_entry(txn, drawing_map, key, value)?;
+                    }
+                }
+                None => {
+                    set_json_map_entry(txn, drawing_map, key, value)?;
+                }
+            }
+        }
+    }
+    Ok(late_maps)
+}
+
+// ── Track 1 Wave B: Canonical setYPath & deleteYPath ─────────────────────────
+
+fn is_normalized_geometry(txn: &impl ReadTxn, map: &yrs::MapRef) -> bool {
+    map.contains_key(txn, DRAWING_GEOMETRY_TOPOLOGY_KEY)
+        || map.contains_key(txn, DRAWING_NODE_POSITIONS_KEY)
+        || map.contains_key(txn, DRAWING_SHAPE_DATA_KEY)
+}
+
+fn is_normalized_shape_data_path(rest: &[PathSeg]) -> bool {
+    if rest.len() < 3 || rest[0].as_str() != "shapes" {
+        return false;
+    }
+    if !matches!(rest[1], PathSeg::Index(_)) {
+        return false;
+    }
+    !matches!(rest[2].as_str().as_str(), "nodes" | "closed" | "id")
+}
+
+fn locate_drawing_map<T: ReadTxn>(
+    txn: &T,
+    root: &yrs::MapRef,
+    path: &[PathSeg],
+    strict_missing: bool,
+) -> Result<Option<(yrs::MapRef, String, usize)>, String> {
+    let layers_index = if path.len() >= 4
+        && path[0].as_str() == "glyphs"
+        && path[2].as_str() == "layers"
+    {
+        2usize
+    } else if path.len() >= 2 && path[0].as_str() == "layers" {
+        0usize
+    } else {
+        return Ok(None);
+    };
+
+    let glyph_map = if layers_index == 2 {
+        let Some(YValue::YMap(glyphs_map)) = root.get(txn, "glyphs") else {
+            return if strict_missing {
+                Err(format!(
+                    "MISSING_DRAWING:Cannot write {}: glyph “{}” is missing.",
+                    path.iter().map(PathSeg::as_str).collect::<Vec<_>>().join("."),
+                    path[1].as_str()
+                ))
+            } else {
+                Ok(None)
+            };
+        };
+        match glyphs_map.get(txn, &path[1].as_str()) {
+            Some(YValue::YMap(g)) => g,
+            _ => {
+                return if strict_missing {
+                    Err(format!(
+                        "MISSING_DRAWING:Cannot write {}: glyph “{}” is missing.",
+                        path.iter().map(PathSeg::as_str).collect::<Vec<_>>().join("."),
+                        path[1].as_str()
+                    ))
+                } else {
+                    Ok(None)
+                };
+            }
+        }
+    } else {
+        root.clone()
+    };
+
+    let Some(YValue::YMap(layers_map)) = glyph_map.get(txn, "layers") else {
+        return if strict_missing {
+            Err(format!(
+                "MISSING_DRAWING:Cannot write {}: drawing “{}” is missing.",
+                path.iter().map(PathSeg::as_str).collect::<Vec<_>>().join("."),
+                path[layers_index + 1].as_str()
+            ))
+        } else {
+            Ok(None)
+        };
+    };
+
+    let drawing_id = path[layers_index + 1].as_str();
+    let rest_start = layers_index + 2;
+    match layers_map.get(txn, &drawing_id) {
+        Some(YValue::YMap(drawing_map)) => Ok(Some((drawing_map, drawing_id, rest_start))),
+        other => {
+            if strict_missing && (other.is_some() || rest_start < path.len()) {
+                Err(format!(
+                    "MISSING_DRAWING:Cannot write {}: drawing “{}” is missing.",
+                    path.iter().map(PathSeg::as_str).collect::<Vec<_>>().join("."),
+                    drawing_id
+                ))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
+fn set_deep_json(root: &mut JsonValue, path: &[PathSeg], value: JsonValue) {
+    if path.is_empty() {
+        return;
+    }
+    let mut cur = root;
+    for i in 0..path.len() - 1 {
+        let next_is_index = matches!(path[i + 1], PathSeg::Index(_));
+        match &path[i] {
+            PathSeg::Index(idx) => {
+                if !cur.is_array() {
+                    *cur = JsonValue::Array(Vec::new());
+                }
+                let arr = cur.as_array_mut().unwrap();
+                while arr.len() <= *idx {
+                    arr.push(JsonValue::Null);
+                }
+                if !arr[*idx].is_object() && !arr[*idx].is_array() {
+                    arr[*idx] = if next_is_index {
+                        JsonValue::Array(Vec::new())
+                    } else {
+                        JsonValue::Object(JsonMap::new())
+                    };
+                }
+                cur = &mut arr[*idx];
+            }
+            PathSeg::Key(k) => {
+                if !cur.is_object() {
+                    *cur = JsonValue::Object(JsonMap::new());
+                }
+                let obj = cur.as_object_mut().unwrap();
+                let needs_init = match obj.get(k) {
+                    None => true,
+                    Some(v) if next_is_index => !v.is_array(),
+                    Some(v) => !v.is_object() && !v.is_array(),
+                };
+                if needs_init {
+                    obj.insert(
+                        k.clone(),
+                        if next_is_index {
+                            JsonValue::Array(Vec::new())
+                        } else {
+                            JsonValue::Object(JsonMap::new())
+                        },
+                    );
+                }
+                cur = obj.get_mut(k).unwrap();
+            }
+        }
+    }
+    match &path[path.len() - 1] {
+        PathSeg::Index(idx) => {
+            if let Some(arr) = cur.as_array_mut() {
+                while arr.len() <= *idx {
+                    arr.push(JsonValue::Null);
+                }
+                arr[*idx] = value;
+            }
+        }
+        PathSeg::Key(k) => {
+            if let Some(obj) = cur.as_object_mut() {
+                obj.insert(k.clone(), value);
+            }
+        }
+    }
+}
+
+fn delete_deep_json(root: &mut JsonValue, path: &[PathSeg]) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    let mut cur = root;
+    for seg in &path[..path.len() - 1] {
+        cur = match (cur, seg) {
+            (JsonValue::Array(arr), PathSeg::Index(idx)) => match arr.get_mut(*idx) {
+                Some(v) => v,
+                None => return false,
+            },
+            (JsonValue::Object(obj), seg) => match obj.get_mut(&seg.as_str()) {
+                Some(v) => v,
+                None => return false,
+            },
+            _ => return false,
+        };
+    }
+    match (cur, &path[path.len() - 1]) {
+        (JsonValue::Array(arr), PathSeg::Index(idx)) if *idx < arr.len() => {
+            arr.remove(*idx);
+            true
+        }
+        (JsonValue::Object(obj), seg) => obj.remove(&seg.as_str()).is_some(),
+        _ => false,
+    }
+}
+
+fn mutate_normalized_shape_data(
+    txn: &mut yrs::TransactionMut,
+    drawing_map: &yrs::MapRef,
+    rest: &[PathSeg],
+    mutate: impl FnOnce(&mut JsonValue, &[PathSeg]) -> bool,
+    throw_on_oob: bool,
+) -> Result<bool, String> {
+    let raw_topo = match drawing_map.get(txn, DRAWING_GEOMETRY_TOPOLOGY_KEY) {
+        Some(YValue::Any(Any::String(s))) => s.to_string(),
+        _ => {
+            return Err("INTEGRITY:geometryTopology must be a JSON string.".to_string());
+        }
+    };
+    let topo = crate::drawing_geometry::decode_geometry_topology(&raw_topo)
+        .map_err(|e| format!("TYPE:{e}"))?;
+    let PathSeg::Index(shape_idx) = rest[1] else {
+        return Ok(false);
+    };
+    let Some(topo_shape) = topo.shapes.get(shape_idx) else {
+        if throw_on_oob {
+            return Err(format!(
+                "MISSING_DRAWING:Cannot write shapes.{}: the drawing has no shape {shape_idx}.",
+                rest[1..].iter().map(PathSeg::as_str).collect::<Vec<_>>().join(".")
+            ));
+        }
+        return Ok(false);
+    };
+    let (shape_id, is_component) = match topo_shape {
+        crate::drawing_geometry::TopologyShape::Path { id, .. } => (id.as_str(), false),
+        crate::drawing_geometry::TopologyShape::Component { id, .. } => (id.as_str(), true),
+    };
+    let Some(YValue::YMap(shape_data_map)) = drawing_map.get(txn, DRAWING_SHAPE_DATA_KEY) else {
+        return Err(
+            "INTEGRITY:The drawing’s geometry has no shapeDataById map.".to_string(),
+        );
+    };
+    let Some(current_entry) = shape_data_map.get(txn, shape_id) else {
+        let kind_label = if is_component { "component" } else { "path" };
+        return Err(format!(
+            "INTEGRITY:Missing data for {kind_label} {shape_id}."
+        ));
+    };
+    let YValue::YMap(current_map) = current_entry else {
+        return Err(format!(
+            "INTEGRITY:The data of shape {shape_id} is not a map."
+        ));
+    };
+    let mut next_data = yval_to_json(txn, YValue::YMap(current_map.clone()));
+    if !next_data.is_object() {
+        return Err(format!(
+            "INTEGRITY:The data of shape {shape_id} is not a map."
+        ));
+    }
+    if mutate(&mut next_data, &rest[2..]) {
+        if is_component {
+            let valid_ref = next_data
+                .get("reference")
+                .and_then(JsonValue::as_str)
+                .is_some_and(|s| !s.is_empty());
+            if !valid_ref {
+                return Err(
+                    "TYPE:Shape must be a path with nodes or a component with reference."
+                        .to_string(),
+                );
+            }
+            if let Some(obj) = next_data.as_object_mut() {
+                let t = crate::ydoc_write::canonical_component_transform(obj.get("transform"));
+                obj.insert("transform".into(), t);
+            }
+        }
+        if let Some(obj) = next_data.as_object_mut() {
+            obj.remove("id");
+            replace_ymap_contents(txn, &current_map, obj)?;
+        }
+    }
+    Ok(true)
+}
+
+fn delete_normalized_shape_path(
+    txn: &mut yrs::TransactionMut,
+    drawing_map: &yrs::MapRef,
+    layer_id: &str,
+    rest: &[PathSeg],
+) -> Result<bool, String> {
+    if rest.is_empty() || rest[0].as_str() != "shapes" || !is_normalized_geometry(txn, drawing_map)
+    {
+        return Ok(false);
+    }
+    let client_id = txn.doc().client_id();
+    if rest.len() == 1 {
+        write_drawing_geometry(txn, drawing_map, layer_id, &[], client_id)?;
+        return Ok(true);
+    }
+    if is_normalized_shape_data_path(rest) {
+        return mutate_normalized_shape_data(
+            txn,
+            drawing_map,
+            rest,
+            |next_data, sub| delete_deep_json(next_data, sub),
+            false,
+        );
+    }
+    let Some(mut shapes) = read_drawing_geometry(txn, drawing_map)
+        .map_err(|e| {
+            if e.is_integrity() {
+                format!("INTEGRITY:{}", e.message())
+            } else {
+                format!("TYPE:{}", e.message())
+            }
+        })?
+    else {
+        return Ok(false);
+    };
+    let PathSeg::Index(shape_idx) = rest[1] else {
+        return Ok(false);
+    };
+    if shape_idx >= shapes.len() {
+        return Ok(false);
+    }
+    if rest.len() == 2 {
+        shapes.remove(shape_idx);
+        write_drawing_geometry(txn, drawing_map, layer_id, &shapes, client_id)?;
+        return Ok(true);
+    }
+    if rest.len() == 4 && rest[2].as_str() == "nodes" {
+        let PathSeg::Index(node_idx) = rest[3] else {
+            return Ok(false);
+        };
+        if let Some(nodes) = shapes[shape_idx]
+            .get_mut("nodes")
+            .and_then(JsonValue::as_array_mut)
+        {
+            if node_idx < nodes.len() {
+                nodes.remove(node_idx);
+                write_drawing_geometry(txn, drawing_map, layer_id, &shapes, client_id)?;
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+    if rest.len() >= 3 {
+        if delete_deep_json(&mut shapes[shape_idx], &rest[2..]) {
+            write_drawing_geometry(txn, drawing_map, layer_id, &shapes, client_id)?;
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+enum RawYContainer {
+    Map(yrs::MapRef),
+    Arr(yrs::ArrayRef),
+}
+
+fn resolve_raw_y_parent(
+    txn: &mut yrs::TransactionMut,
+    root: &yrs::MapRef,
+    parent_path: &[PathSeg],
+) -> Result<Option<RawYContainer>, String> {
+    let mut cur = RawYContainer::Map(root.clone());
+    let mut i = 0usize;
+    while i < parent_path.len() {
+        let seg = &parent_path[i];
+        match cur {
+            RawYContainer::Map(map) => {
+                let seg_str = seg.as_str();
+                if let (PathSeg::Key(key), Some((by_id_key, order_key))) =
+                    (seg, indexed_pair_keys(&seg_str))
+                {
+                    if let Some(YValue::YMap(by_id)) = map.get(txn, by_id_key) {
+                        let Some(next_seg) = parent_path.get(i + 1) else {
+                            return Ok(None);
+                        };
+                        let id = match next_seg {
+                            PathSeg::Index(idx) => {
+                                let Some(YValue::YArray(order)) = map.get(txn, order_key) else {
+                                    return Ok(None);
+                                };
+                                let (ids, _, _) = read_keyed_pair_ids(txn, &by_id, &order, key)
+                                    .map_err(|e| e.prefixed())?;
+                                match ids.get(*idx) {
+                                    Some(id) => id.clone(),
+                                    None => return Ok(None),
+                                }
+                            }
+                            PathSeg::Key(id) => id.clone(),
+                        };
+                        cur = match by_id.get(txn, &id) {
+                            Some(YValue::YMap(m)) => RawYContainer::Map(m),
+                            Some(YValue::YArray(a)) => RawYContainer::Arr(a),
+                            _ => return Ok(None),
+                        };
+                        i += 2;
+                        continue;
+                    }
+                }
+                let lookup_key = if map.contains_key(txn, "tag")
+                    && map.contains_key(txn, "code")
+                    && matches!(seg_str.as_str(), "0" | "1" | "tag" | "code")
+                {
+                    if seg_str == "0" || seg_str == "tag" {
+                        "tag".to_string()
+                    } else {
+                        "code".to_string()
+                    }
+                } else {
+                    seg_str
+                };
+                cur = match map.get(txn, &lookup_key) {
+                    Some(YValue::YMap(m)) => RawYContainer::Map(m),
+                    Some(YValue::YArray(a)) => RawYContainer::Arr(a),
+                    _ => return Ok(None),
+                };
+                i += 1;
+            }
+            RawYContainer::Arr(arr) => {
+                let PathSeg::Index(idx) = seg else {
+                    return Ok(None);
+                };
+                if *idx >= arr.len(txn) as usize {
+                    return Ok(None);
+                }
+                cur = match arr.get(txn, *idx as u32) {
+                    Some(YValue::YMap(m)) => RawYContainer::Map(m),
+                    Some(YValue::YArray(a)) => RawYContainer::Arr(a),
+                    _ => return Ok(None),
+                };
+                i += 1;
+            }
+        }
+    }
+    Ok(Some(cur))
+}
+
+fn delete_keyed_pair_entry(
+    txn: &mut yrs::TransactionMut,
+    by_id: &yrs::MapRef,
+    order: &yrs::ArrayRef,
+    array_key: &str,
+    order_key: &str,
+    target_seg: &PathSeg,
+) -> Result<(), String> {
+    tidy_indexed_order(txn, by_id, order);
+    let id = match target_seg {
+        PathSeg::Index(idx) => {
+            if *idx >= order.len(txn) as usize {
+                return Ok(());
+            }
+            match order.get(txn, *idx as u32) {
+                Some(YValue::Any(Any::String(s))) => s.to_string(),
+                _ => {
+                    return Err(format!(
+                        "MISSING_DRAWING:The {array_key} are damaged in the document: {order_key} holds a value that is not an id."
+                    ));
+                }
+            }
+        }
+        PathSeg::Key(id) => id.clone(),
+    };
+    let len = order.len(txn);
+    for idx in (0..len).rev() {
+        if let Some(YValue::Any(Any::String(s))) = order.get(txn, idx) {
+            if s.as_ref() == id.as_str() {
+                order.remove(txn, idx);
+            }
+        }
+    }
+    by_id.remove(txn, &id);
+    Ok(())
+}
+
+/// Canonical `deleteYPath` executed directly on `yrs::Doc`.
+pub fn delete_ypath(
+    txn: &mut yrs::TransactionMut,
+    root: &yrs::MapRef,
+    raw_path: &[JsonValue],
+) -> Result<(), String> {
+    if raw_path.is_empty() {
+        return Ok(());
+    }
+    let path: Vec<PathSeg> = raw_path.iter().map(coerce_numeric_segment).collect();
+
+    if let Some((drawing_map, drawing_id, rest_start)) =
+        locate_drawing_map(txn, root, &path, false)?
+    {
+        let rest = &path[rest_start..];
+        if rest.len() == 1 {
+            let key = rest[0].as_str();
+            if RESTING_DRAWING_IDENTITY_KEYS.contains(&key.as_str()) {
+                return Err(format!(
+                    "RESTING_WRITE:drawing {key} may not be deleted"
+                ));
+            }
+            if key == DRAWING_FORMAT_SPECIFIC_KEY {
+                write_drawing_format_specific(txn, &drawing_map, None)?;
+                return Ok(());
+            }
+        }
+        if delete_normalized_shape_path(txn, &drawing_map, &drawing_id, rest)? {
+            return Ok(());
+        }
+    }
+
+    if path.len() >= 2 {
+        let second_last = path[path.len() - 2].as_str();
+        let last_seg = &path[path.len() - 1];
+        if let Some((by_id_key, order_key)) = indexed_pair_keys(&second_last) {
+            if let Some(RawYContainer::Map(parent)) =
+                resolve_raw_y_parent(txn, root, &path[..path.len() - 2])?
+            {
+                if let (Some(YValue::YMap(by_id)), Some(YValue::YArray(order))) =
+                    (parent.get(txn, by_id_key), parent.get(txn, order_key))
+                {
+                    delete_keyed_pair_entry(
+                        txn,
+                        &by_id,
+                        &order,
+                        &second_last,
+                        order_key,
+                        last_seg,
+                    )?;
+                    return Ok(());
+                }
+            }
+        }
+        for (array_key, (by_id_key, order_key)) in [
+            ("anchors", ("anchorsById", "anchorOrder")),
+            ("guides", ("guidesById", "guideOrder")),
+            ("features", ("featuresById", "featureOrder")),
+        ] {
+            if second_last == by_id_key || second_last == order_key {
+                let Some(RawYContainer::Map(parent)) =
+                    resolve_raw_y_parent(txn, root, &path[..path.len() - 2])?
+                else {
+                    return Ok(());
+                };
+                let (Some(YValue::YMap(by_id)), Some(YValue::YArray(order))) =
+                    (parent.get(txn, by_id_key), parent.get(txn, order_key))
+                else {
+                    let missing = if matches!(parent.get(txn, by_id_key), Some(YValue::YMap(_))) {
+                        format!("{order_key} is missing or not a list")
+                    } else {
+                        format!("{by_id_key} is missing or not a map")
+                    };
+                    return Err(format!(
+                        "MISSING_DRAWING:The {array_key} are damaged in the document: {missing}."
+                    ));
+                };
+                delete_keyed_pair_entry(txn, &by_id, &order, array_key, order_key, last_seg)?;
+                return Ok(());
+            }
+        }
+    }
+
+    let Some(parent) = resolve_raw_y_parent(txn, root, &path[..path.len() - 1])? else {
+        return Ok(());
+    };
+    let last_seg = &path[path.len() - 1];
+    let last_str = last_seg.as_str();
+    match parent {
+        RawYContainer::Map(map) => {
+            if indexed_pair_keys(&last_str).is_some()
+                && (last_str == "features"
+                    || is_drawing_ymap(txn, &map)
+                    || indexed_pair_keys(&last_str)
+                        .and_then(|(b, _)| map.get(txn, b))
+                        .is_some_and(|v| matches!(v, YValue::YMap(_))))
+            {
+                apply_indexed_map_array(txn, &map, &last_str, &[])?;
+                return Ok(());
+            }
+            if let PathSeg::Index(idx) = last_seg {
+                let is_cp = path.len() >= 2 && path[path.len() - 2].as_str() == "codepoints";
+                let is_dict_member = path.len() >= 3
+                    && MEMBERSHIP_DICT_KEYS.contains(&path[path.len() - 3].as_str().as_str());
+                if is_cp || is_dict_member {
+                    let arr = crate::ydoc_read::membership_map_to_array(txn, &map, is_cp);
+                    if let Some(items) = arr.as_array() {
+                        if *idx < items.len() {
+                            let key = match &items[*idx] {
+                                JsonValue::String(s) => s.clone(),
+                                JsonValue::Number(n) => n.to_string(),
+                                other => other.to_string(),
+                            };
+                            map.remove(txn, &key);
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+            map.remove(txn, &last_str);
+        }
+        RawYContainer::Arr(arr) => {
+            if let PathSeg::Index(idx) = last_seg {
+                if *idx < arr.len(txn) as usize {
+                    arr.remove(txn, *idx as u32);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_drawing_identity_leaf_write(
+    txn: &impl ReadTxn,
+    drawing_map: &yrs::MapRef,
+    drawing_id: &str,
+    key: &str,
+    value: &JsonValue,
+) -> Result<bool, String> {
+    match key {
+        "width" => {
+            if !value.as_f64().is_some_and(f64::is_finite) {
+                return Err(format!(
+                    "RESTING_WRITE:drawing “{drawing_id}” width is not a finite number"
+                ));
+            }
+        }
+        "master" => {
+            let is_bg = drawing_map.get(txn, "is_background")
+                == Some(YValue::Any(Any::Bool(true)));
+            crate::ydoc_write::validate_station_link(drawing_id, value, is_bg)
+                .map_err(|e| format!("RESTING_WRITE:{e}"))?;
+        }
+        "id" => {
+            if value.as_str() != Some(drawing_id) {
+                return Err(format!(
+                    "RESTING_WRITE:drawing id “{}” does not match its key “{drawing_id}”",
+                    value
+                ));
+            }
+        }
+        _ => {}
+    }
+    if let Some(existing) = drawing_map.get(txn, key) {
+        if !matches!(existing, YValue::YMap(_) | YValue::YArray(_)) {
+            let cur = yval_to_json(txn, existing);
+            if json_values_equal(&cur, value) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn write_normalized_shape_path(
+    txn: &mut yrs::TransactionMut,
+    drawing_map: &yrs::MapRef,
+    layer_id: &str,
+    rest: &[PathSeg],
+    value: &JsonValue,
+    insert: bool,
+) -> Result<bool, String> {
+    if rest.is_empty() {
+        return Ok(false);
+    }
+    let client_id = txn.doc().client_id();
+    if rest[0].as_str() != "shapes" {
+        if rest[0].as_str() == DRAWING_NODE_POSITIONS_KEY && rest.len() == 2 {
+            let packed = match value {
+                JsonValue::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            crate::drawing_geometry::decode_packed_xy(&packed)
+                .map_err(|e| format!("TYPE:{e}"))?;
+            let Some(YValue::YMap(pos_map)) = drawing_map.get(txn, DRAWING_NODE_POSITIONS_KEY)
+            else {
+                return Err(
+                    "MISSING_DRAWING:Cannot write a node position: the drawing has no node positions map.".to_string(),
+                );
+            };
+            let node_id = rest[1].as_str();
+            let unchanged = matches!(
+                pos_map.get(txn, &node_id),
+                Some(YValue::Any(Any::String(s))) if s.as_ref() == packed.as_str()
+            );
+            if !unchanged {
+                pos_map.insert(txn, node_id.as_str(), packed);
+            }
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+
+    if rest.len() == 1 {
+        let Some(arr) = value.as_array() else {
+            if is_normalized_geometry(txn, drawing_map) {
+                return Err("TYPE:Drawing shapes must be an array.".to_string());
+            }
+            return Ok(false);
+        };
+        let canonical =
+            with_canonical_component_transforms(&serde_json::json!({ "shapes": arr }));
+        let shapes = canonical
+            .get("shapes")
+            .and_then(JsonValue::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        write_drawing_geometry(txn, drawing_map, layer_id, shapes, client_id)?;
+        return Ok(true);
+    }
+
+    if !is_normalized_geometry(txn, drawing_map) {
+        return Err(format!(
+            "MISSING_DRAWING:Cannot write shapes.{}: the drawing has no shapes.",
+            rest[1..]
+                .iter()
+                .map(PathSeg::as_str)
+                .collect::<Vec<_>>()
+                .join(".")
+        ));
+    }
+
+    // Fast path: single-axis node coordinate write `shapes.<idx>.nodes.<n>.x|y`
+    if rest.len() == 5
+        && rest[2].as_str() == "nodes"
+        && matches!(rest[4].as_str().as_str(), "x" | "y")
+    {
+        let raw_topo = match drawing_map.get(txn, DRAWING_GEOMETRY_TOPOLOGY_KEY) {
+            Some(YValue::Any(Any::String(s))) => s.to_string(),
+            _ => return Err("INTEGRITY:geometryTopology must be a JSON string.".to_string()),
+        };
+        let topo = crate::drawing_geometry::decode_geometry_topology(&raw_topo)
+            .map_err(|e| format!("TYPE:{e}"))?;
+        let PathSeg::Index(shape_idx) = rest[1] else {
+            return Err(format!(
+                "MISSING_DRAWING:Cannot write shapes.{}: the drawing has no shape {}.",
+                rest[1..].iter().map(PathSeg::as_str).collect::<Vec<_>>().join("."),
+                rest[1].as_str()
+            ));
+        };
+        let Some(topo_shape) = topo.shapes.get(shape_idx) else {
+            return Err(format!(
+                "MISSING_DRAWING:Cannot write shapes.{}: the drawing has no shape {shape_idx}.",
+                rest[1..].iter().map(PathSeg::as_str).collect::<Vec<_>>().join(".")
+            ));
+        };
+        let crate::drawing_geometry::TopologyShape::Path { n, .. } = topo_shape else {
+            return Err(format!(
+                "MISSING_DRAWING:Cannot write shapes.{}: shape {shape_idx} is not a path.",
+                rest[1..].iter().map(PathSeg::as_str).collect::<Vec<_>>().join(".")
+            ));
+        };
+        let PathSeg::Index(node_idx) = rest[3] else {
+            return Err(format!(
+                "MISSING_DRAWING:Cannot write shapes.{}: the path has no node {}.",
+                rest[1..].iter().map(PathSeg::as_str).collect::<Vec<_>>().join("."),
+                rest[3].as_str()
+            ));
+        };
+        let Some(node_id) = n.get(node_idx) else {
+            return Err(format!(
+                "MISSING_DRAWING:Cannot write shapes.{}: the path has no node {node_idx}.",
+                rest[1..].iter().map(PathSeg::as_str).collect::<Vec<_>>().join(".")
+            ));
+        };
+        let Some(YValue::YMap(pos_map)) = drawing_map.get(txn, DRAWING_NODE_POSITIONS_KEY) else {
+            return Err(
+                "INTEGRITY:The drawing’s geometry has no nodePositionsById map.".to_string(),
+            );
+        };
+        let Some(YValue::Any(Any::String(packed_cur))) = pos_map.get(txn, node_id.as_str()) else {
+            return Err(format!("INTEGRITY:Missing position for node {node_id}."));
+        };
+        let (x, y) = crate::drawing_geometry::decode_packed_xy(&packed_cur)
+            .map_err(|e| format!("TYPE:{e}"))?;
+        let next_coord = value
+            .as_f64()
+            .ok_or_else(|| "TYPE:Node coordinates must be finite numbers.".to_string())?;
+        let (nx, ny) = if rest[4].as_str() == "x" {
+            (next_coord, y)
+        } else {
+            (x, next_coord)
+        };
+        let next_packed =
+            crate::drawing_geometry::encode_packed_xy(nx, ny).map_err(|e| format!("TYPE:{e}"))?;
+        if packed_cur.as_ref() != next_packed.as_str() {
+            pos_map.insert(txn, node_id.as_str(), next_packed);
+        }
+        return Ok(true);
+    }
+
+    if is_normalized_shape_data_path(rest) {
+        return mutate_normalized_shape_data(
+            txn,
+            drawing_map,
+            rest,
+            |next_data, sub| {
+                set_deep_json(next_data, sub, value.clone());
+                true
+            },
+            true,
+        );
+    }
+
+    let Some(mut shapes) = read_drawing_geometry(txn, drawing_map).map_err(|e| {
+        if e.is_integrity() {
+            format!("INTEGRITY:{}", e.message())
+        } else {
+            format!("TYPE:{}", e.message())
+        }
+    })?
+    else {
+        return Ok(false);
+    };
+
+    let PathSeg::Index(shape_idx) = rest[1] else {
+        return Err(format!(
+            "MISSING_DRAWING:Cannot write shapes.{}: the drawing has no shape {}.",
+            rest[1..].iter().map(PathSeg::as_str).collect::<Vec<_>>().join("."),
+            rest[1].as_str()
+        ));
+    };
+    if shape_idx > shapes.len() || (rest.len() > 2 && shape_idx == shapes.len()) {
+        return Err(format!(
+            "MISSING_DRAWING:Cannot write shapes.{}: the drawing has no shape {shape_idx}.",
+            rest[1..].iter().map(PathSeg::as_str).collect::<Vec<_>>().join(".")
+        ));
+    }
+    if rest.len() == 2 {
+        if insert || shape_idx == shapes.len() {
+            shapes.insert(shape_idx, value.clone());
+        } else {
+            shapes[shape_idx] = value.clone();
+        }
+        let canonical =
+            with_canonical_component_transforms(&serde_json::json!({ "shapes": shapes }));
+        let next_shapes = canonical["shapes"].as_array().unwrap();
+        write_drawing_geometry(txn, drawing_map, layer_id, next_shapes, client_id)?;
+        return Ok(true);
+    }
+    if rest[2].as_str() == "nodes" {
+        if rest.len() == 3 {
+            if let Some(obj) = shapes[shape_idx].as_object_mut() {
+                obj.insert("nodes".into(), value.clone());
+            }
+            write_drawing_geometry(txn, drawing_map, layer_id, &shapes, client_id)?;
+            return Ok(true);
+        }
+        let Some(nodes) = shapes[shape_idx]
+            .get_mut("nodes")
+            .and_then(JsonValue::as_array_mut)
+        else {
+            return Err(format!(
+                "MISSING_DRAWING:Cannot write shapes.{}: shape {shape_idx} is not a path.",
+                rest[1..].iter().map(PathSeg::as_str).collect::<Vec<_>>().join(".")
+            ));
+        };
+        let PathSeg::Index(node_idx) = rest[3] else {
+            return Err(format!(
+                "MISSING_DRAWING:Cannot write shapes.{}: the path has no node {}.",
+                rest[1..].iter().map(PathSeg::as_str).collect::<Vec<_>>().join("."),
+                rest[3].as_str()
+            ));
+        };
+        if node_idx > nodes.len() || (rest.len() > 4 && node_idx == nodes.len()) {
+            return Err(format!(
+                "MISSING_DRAWING:Cannot write shapes.{}: the path has no node {node_idx}.",
+                rest[1..].iter().map(PathSeg::as_str).collect::<Vec<_>>().join(".")
+            ));
+        }
+        if rest.len() == 4 {
+            if insert || node_idx == nodes.len() {
+                nodes.insert(node_idx, value.clone());
+            } else {
+                nodes[node_idx] = value.clone();
+            }
+        } else {
+            set_deep_json(&mut nodes[node_idx], &rest[4..], value.clone());
+        }
+        write_drawing_geometry(txn, drawing_map, layer_id, &shapes, client_id)?;
+        return Ok(true);
+    }
+    set_deep_json(&mut shapes[shape_idx], &rest[2..], value.clone());
+    let canonical = with_canonical_component_transforms(&serde_json::json!({ "shapes": shapes }));
+    let next_shapes = canonical["shapes"].as_array().unwrap();
+    write_drawing_geometry(txn, drawing_map, layer_id, next_shapes, client_id)?;
+    Ok(true)
+}
+
+fn drawing_indexed_pair_array_key(key: &str) -> Option<&'static str> {
+    match key {
+        "anchorsById" | "anchorOrder" => Some("anchors"),
+        "guidesById" | "guideOrder" => Some("guides"),
+        _ => None,
+    }
+}
+
+fn order_array_key(key: &str) -> Option<&'static str> {
+    match key {
+        "anchorOrder" => Some("anchors"),
+        "guideOrder" => Some("guides"),
+        "featureOrder" => Some("features"),
+        "glyphOrder" => Some("glyphs"),
+        "layerOrder" => Some("layers"),
+        _ => None,
+    }
+}
+
+fn indexed_entry_fields(
+    array_key: &str,
+    id: &str,
+    value: &JsonValue,
+    path_str: &str,
+) -> Result<JsonMap<String, JsonValue>, String> {
+    if array_key == "features" {
+        if let Some(arr) = value.as_array() {
+            let tag = arr.first().filter(|v| !v.is_null());
+            let code = arr.get(1).filter(|v| !v.is_null());
+            if tag.is_none() {
+                return Err(
+                    "RESTING_WRITE:a feature written to the document has no tag".to_string(),
+                );
+            }
+            if code.is_none() {
+                return Err(
+                    "RESTING_WRITE:a feature written to the document has no code".to_string(),
+                );
+            }
+            let mut m = JsonMap::new();
+            m.insert("id".into(), JsonValue::String(id.to_string()));
+            m.insert("tag".into(), tag.unwrap().clone());
+            m.insert("code".into(), code.unwrap().clone());
+            return Ok(m);
+        }
+        if let Some(obj) = value.as_object() {
+            if obj.get("tag").map_or(true, JsonValue::is_null) {
+                return Err(
+                    "RESTING_WRITE:a feature written to the document has no tag".to_string(),
+                );
+            }
+            if obj.get("code").map_or(true, JsonValue::is_null) {
+                return Err(
+                    "RESTING_WRITE:a feature written to the document has no code".to_string(),
+                );
+            }
+            let mut m = obj.clone();
+            m.insert("id".into(), JsonValue::String(id.to_string()));
+            return Ok(m);
+        }
+        return Err(format!(
+            "MISSING_DRAWING:Cannot write {path_str}: feature entry must be a [tag, code] pair or object."
+        ));
+    }
+    let Some(obj) = value.as_object() else {
+        return Err(format!(
+            "MISSING_DRAWING:Cannot write {path_str}: {array_key} entry must be an object."
+        ));
+    };
+    let mut m = obj.clone();
+    m.insert("id".into(), JsonValue::String(id.to_string()));
+    Ok(m)
+}
+
+fn assert_order_write_only_reorders(
+    txn: &impl ReadTxn,
+    owner: &yrs::MapRef,
+    order_key: &str,
+    next_ids: &[String],
+) -> Result<(), String> {
+    let Some(array_key) = order_array_key(order_key) else {
+        return Ok(());
+    };
+    let Some((by_id_key, _)) = indexed_pair_keys(array_key) else {
+        return Ok(());
+    };
+    let Some(YValue::YMap(by_id)) = owner.get(txn, by_id_key) else {
+        return Ok(());
+    };
+    let mut seen = HashSet::with_capacity(next_ids.len());
+    for id in next_ids {
+        if !seen.insert(id.as_str()) {
+            return Err(format!(
+                "MISSING_DRAWING:Cannot write {order_key}: may only reorder the {array_key} (repeats {id})."
+            ));
+        }
+        if !by_id.contains_key(txn, id.as_str()) {
+            return Err(format!(
+                "MISSING_DRAWING:Cannot write {order_key}: may only reorder the {array_key} (adds {id})."
+            ));
+        }
+    }
+    for k in by_id.keys(txn) {
+        if !seen.contains(k) {
+            return Err(format!(
+                "MISSING_DRAWING:Cannot write {order_key}: may only reorder the {array_key} (drops {k})."
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Canonical `setYPath` executed directly on `yrs::Doc`.
+/// Returns any late child map paths created inside an existing drawing.
+pub fn set_ypath(
+    txn: &mut yrs::TransactionMut,
+    root: &yrs::MapRef,
+    raw_path: &[JsonValue],
+    value: Option<&JsonValue>,
+    insert: bool,
+) -> Result<Vec<String>, String> {
+    if raw_path.is_empty() {
+        return Ok(Vec::new());
+    }
+    let path: Vec<PathSeg> = raw_path.iter().map(coerce_numeric_segment).collect();
+    let path_str = path.iter().map(PathSeg::as_str).collect::<Vec<_>>().join(".");
+    let mut late_maps = Vec::new();
+
+    let located = locate_drawing_map(txn, root, &path, true)?;
+    if let Some((ref drawing_map, ref drawing_id, rest_start)) = located {
+        let rest = &path[rest_start..];
+        if rest.len() == 1 {
+            let key = rest[0].as_str();
+            if RESTING_DRAWING_IDENTITY_KEYS.contains(&key.as_str()) {
+                let val = value.unwrap_or(&JsonValue::Null);
+                if check_drawing_identity_leaf_write(txn, drawing_map, drawing_id, &key, val)? {
+                    return Ok(late_maps);
+                }
+            }
+        }
+        if let Some(val) = value {
+            if write_normalized_shape_path(txn, drawing_map, drawing_id, rest, val, insert)? {
+                return Ok(late_maps);
+            }
+        }
+    }
+
+    // Navigate to parent of target
+    let mut cur = RawYContainer::Map(root.clone());
+    let mut i = 0usize;
+    while i < path.len() - 1 {
+        let seg = &path[i];
+        let seg_str = seg.as_str();
+        match cur {
+            RawYContainer::Map(map) => {
+                if let (PathSeg::Key(key), Some((by_id_key, order_key))) =
+                    (seg, indexed_pair_keys(&seg_str))
+                {
+                    let existing_by_id = match map.get(txn, by_id_key) {
+                        Some(YValue::YMap(m)) => Some(m),
+                        _ => None,
+                    };
+                    if existing_by_id.is_none() {
+                        if let Some(YValue::YArray(flat_arr)) = map.get(txn, key.as_str()) {
+                            cur = RawYContainer::Arr(flat_arr);
+                            i += 1;
+                            continue;
+                        }
+                        if matches!(key.as_str(), "anchors" | "guides") && !is_drawing_ymap(txn, &map)
+                        {
+                            let created =
+                                map.insert(txn, key.as_str(), ArrayPrelim::from(Vec::<Any>::new()));
+                            cur = RawYContainer::Arr(created);
+                            i += 1;
+                            continue;
+                        }
+                    }
+                    let is_font_features_root = key == "features" && i == 0;
+                    if !is_font_features_root {
+                        let by_id = match existing_by_id {
+                            Some(m) => m,
+                            None => {
+                                if matches!(map.get(txn, order_key), Some(_)) {
+                                    return Err(format!(
+                                        "MISSING_DRAWING:{order_key} is stored, but {by_id_key} is missing."
+                                    ));
+                                }
+                                late_maps.push(by_id_key.to_string());
+                                let m = map.insert(txn, by_id_key, MapPrelim::<Any>::new());
+                                map.insert(txn, order_key, ArrayPrelim::from(Vec::<Any>::new()));
+                                m
+                            }
+                        };
+                        let Some(YValue::YArray(order)) = map.get(txn, order_key) else {
+                            return Err(format!(
+                                "MISSING_DRAWING:Cannot write {path_str}: {key} has no order."
+                            ));
+                        };
+                        let next_seg = &path[i + 1];
+                        let entry_is_target = i + 2 >= path.len();
+                        match next_seg {
+                            PathSeg::Index(idx) => {
+                                let _ = read_keyed_pair_ids(txn, &by_id, &order, key)
+                                    .map_err(|e| e.prefixed())?;
+                                tidy_indexed_order(txn, &by_id, &order);
+                                let cur_len = order.len(txn) as usize;
+                                if entry_is_target {
+                                    let val = value.unwrap_or(&JsonValue::Null);
+                                    if insert || *idx >= cur_len {
+                                        let new_id = if key == "features" {
+                                            val.get("id")
+                                                .and_then(JsonValue::as_str)
+                                                .filter(|s| !s.is_empty())
+                                                .map(str::to_string)
+                                                .unwrap_or_else(generate_stable_id)
+                                        } else {
+                                            let Some(id_str) = val
+                                                .get("id")
+                                                .and_then(JsonValue::as_str)
+                                                .filter(|s| !s.is_empty())
+                                            else {
+                                                return Err(format!(
+                                                    "RESTING_WRITE:Cannot write {path_str}: {key} entry has no id."
+                                                ));
+                                            };
+                                            id_str.to_string()
+                                        };
+                                        if by_id.contains_key(txn, &new_id) {
+                                            return Err(format!(
+                                                "RESTING_WRITE:Cannot write {path_str}: {key} entry “{new_id}” is already in the list."
+                                            ));
+                                        }
+                                        let fields =
+                                            indexed_entry_fields(key, &new_id, val, &path_str)?;
+                                        crate::ydoc::insert_json_as_ytype(
+                                            txn,
+                                            &by_id,
+                                            &new_id,
+                                            &JsonValue::Object(fields),
+                                        );
+                                        let insert_idx = (*idx).min(cur_len) as u32;
+                                        order.insert(txn, insert_idx, Any::String(new_id.into()));
+                                        return Ok(late_maps);
+                                    }
+                                    let Some(YValue::Any(Any::String(entry_id))) =
+                                        order.get(txn, *idx as u32)
+                                    else {
+                                        return Err(format!(
+                                            "MISSING_DRAWING:Cannot write {path_str}: {key} has no entry {idx}."
+                                        ));
+                                    };
+                                    let entry_id_str = entry_id.to_string();
+                                    if key != "features" {
+                                        let Some(written_id) = val
+                                            .get("id")
+                                            .and_then(JsonValue::as_str)
+                                            .filter(|s| !s.is_empty())
+                                        else {
+                                            return Err(format!(
+                                                "RESTING_WRITE:Cannot write {path_str}: {key} entry has no id."
+                                            ));
+                                        };
+                                        if written_id != entry_id_str {
+                                            if by_id.contains_key(txn, written_id) {
+                                                return Err(format!(
+                                                    "RESTING_WRITE:Cannot write {path_str}: {key} entry “{written_id}” is stored at another place."
+                                                ));
+                                            }
+                                            let fields = indexed_entry_fields(
+                                                key,
+                                                written_id,
+                                                val,
+                                                &path_str,
+                                            )?;
+                                            crate::ydoc::insert_json_as_ytype(
+                                                txn,
+                                                &by_id,
+                                                written_id,
+                                                &JsonValue::Object(fields),
+                                            );
+                                            order.insert(
+                                                txn,
+                                                *idx as u32,
+                                                Any::String(written_id.into()),
+                                            );
+                                            return Ok(late_maps);
+                                        }
+                                    }
+                                    let Some(YValue::YMap(entry_map)) =
+                                        by_id.get(txn, &entry_id_str)
+                                    else {
+                                        return Err(format!(
+                                            "MISSING_DRAWING:The {key} are damaged in the document: entry “{entry_id_str}” is not a map."
+                                        ));
+                                    };
+                                    let fields =
+                                        indexed_entry_fields(key, &entry_id_str, val, &path_str)?;
+                                    replace_ymap_contents(txn, &entry_map, &fields)?;
+                                    return Ok(late_maps);
+                                }
+                                if *idx >= cur_len {
+                                    return Err(format!(
+                                        "MISSING_DRAWING:Cannot write {path_str}: {key} has no entry {idx}."
+                                    ));
+                                }
+                                let Some(YValue::Any(Any::String(entry_id))) =
+                                    order.get(txn, *idx as u32)
+                                else {
+                                    return Err(format!(
+                                        "MISSING_DRAWING:Cannot write {path_str}: {key} has no entry {idx}."
+                                    ));
+                                };
+                                cur = match by_id.get(txn, entry_id.as_ref()) {
+                                    Some(YValue::YMap(m)) => RawYContainer::Map(m),
+                                    Some(YValue::YArray(a)) => RawYContainer::Arr(a),
+                                    _ => {
+                                        return Err(format!(
+                                            "MISSING_DRAWING:Cannot write {path_str}: {key} has no entry {idx}."
+                                        ));
+                                    }
+                                };
+                                i += 2;
+                                continue;
+                            }
+                            PathSeg::Key(id) => {
+                                let Some(entry_val) = by_id.get(txn, id.as_str()) else {
+                                    return Err(format!(
+                                        "MISSING_DRAWING:Cannot write {path_str}: {key} has no entry “{id}”."
+                                    ));
+                                };
+                                if entry_is_target {
+                                    let YValue::YMap(entry_map) = entry_val else {
+                                        return Err(format!(
+                                            "MISSING_DRAWING:The {key} are damaged in the document: entry “{id}” is not a map."
+                                        ));
+                                    };
+                                    let val = value.unwrap_or(&JsonValue::Null);
+                                    if key != "features" {
+                                        let written_id = val
+                                            .get("id")
+                                            .and_then(JsonValue::as_str);
+                                        if written_id != Some(id.as_str()) {
+                                            return Err(format!(
+                                                "RESTING_WRITE:Cannot write {path_str}: {key} entry must be a map whose id is “{id}”."
+                                            ));
+                                        }
+                                    }
+                                    let fields = indexed_entry_fields(key, id, val, &path_str)?;
+                                    replace_ymap_contents(txn, &entry_map, &fields)?;
+                                    return Ok(late_maps);
+                                }
+                                cur = match entry_val {
+                                    YValue::YMap(m) => RawYContainer::Map(m),
+                                    YValue::YArray(a) => RawYContainer::Arr(a),
+                                    _ => {
+                                        return Err(format!(
+                                            "TYPE:Cannot write {path_str}: entry “{id}” is not a container."
+                                        ));
+                                    }
+                                };
+                                i += 2;
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                if map.contains_key(txn, "tag")
+                    && map.contains_key(txn, "code")
+                    && matches!(seg_str.as_str(), "0" | "1" | "tag" | "code")
+                {
+                    let field = if seg_str == "0" || seg_str == "tag" {
+                        "tag"
+                    } else {
+                        "code"
+                    };
+                    cur = match map.get(txn, field) {
+                        Some(YValue::YMap(m)) => RawYContainer::Map(m),
+                        Some(YValue::YArray(a)) => RawYContainer::Arr(a),
+                        Some(_) => {
+                            return Err(format!(
+                                "TYPE:Cannot write {path_str}: feature {field} is a value, not a container."
+                            ));
+                        }
+                        None => {
+                            return Err(format!(
+                                "MISSING_DRAWING:Cannot write {path_str}: the feature has no {field}."
+                            ));
+                        }
+                    };
+                    i += 1;
+                    continue;
+                }
+
+                if map.get(txn, &seg_str).is_none() {
+                    if let Some((ref d_map, _, _)) = located {
+                        if d_map == &map {
+                            if let Some(arr_key) = drawing_indexed_pair_array_key(&seg_str) {
+                                let (by_id_key, order_key) = indexed_pair_keys(arr_key).unwrap();
+                                if by_id_key == seg_str {
+                                    return Err(format!(
+                                        "MISSING_DRAWING:Cannot write {path_str}: {seg_str} has no entry “{}”.",
+                                        path[i + 1].as_str()
+                                    ));
+                                }
+                                late_maps.push(by_id_key.to_string());
+                                map.insert(txn, by_id_key, MapPrelim::<Any>::new());
+                                map.insert(txn, order_key, ArrayPrelim::from(Vec::<Any>::new()));
+                            }
+                        }
+                    }
+                }
+
+                let is_by_id_parent = i > 0
+                    && matches!(
+                        path[i - 1].as_str().as_str(),
+                        "anchorsById" | "guidesById" | "featuresById"
+                    );
+                if map.get(txn, &seg_str).is_none() && is_by_id_parent {
+                    return Err(format!(
+                        "MISSING_DRAWING:Cannot write {path_str}: {} has no entry “{seg_str}”.",
+                        path[i - 1].as_str()
+                    ));
+                }
+
+                cur = match map.get(txn, &seg_str) {
+                    Some(YValue::YMap(m)) => RawYContainer::Map(m),
+                    Some(YValue::YArray(a)) => RawYContainer::Arr(a),
+                    None => {
+                        if let Some((_, _, rest_start)) = located {
+                            if i >= rest_start {
+                                late_maps.push(
+                                    path[rest_start..=i]
+                                        .iter()
+                                        .map(PathSeg::as_str)
+                                        .collect::<Vec<_>>()
+                                        .join("."),
+                                );
+                            }
+                        }
+                        RawYContainer::Map(map.insert(txn, seg_str.as_str(), MapPrelim::<Any>::new()))
+                    }
+                    Some(_) => {
+                        return Err(format!(
+                            "TYPE:Cannot write {path_str}: {} is a value, not a container.",
+                            path[..=i].iter().map(PathSeg::as_str).collect::<Vec<_>>().join(".")
+                        ));
+                    }
+                };
+                i += 1;
+            }
+            RawYContainer::Arr(arr) => {
+                let PathSeg::Index(idx) = seg else {
+                    return Err(format!(
+                        "MISSING_DRAWING:Cannot write {path_str}: {} has no entry {}.",
+                        path[..i].iter().map(PathSeg::as_str).collect::<Vec<_>>().join("."),
+                        seg_str
+                    ));
+                };
+                if *idx >= arr.len(txn) as usize {
+                    return Err(format!(
+                        "MISSING_DRAWING:Cannot write {path_str}: {} has no entry {idx}.",
+                        path[..i].iter().map(PathSeg::as_str).collect::<Vec<_>>().join(".")
+                    ));
+                }
+                cur = match arr.get(txn, *idx as u32) {
+                    Some(YValue::YMap(m)) => RawYContainer::Map(m),
+                    Some(YValue::YArray(a)) => RawYContainer::Arr(a),
+                    _ => {
+                        return Err(format!(
+                            "TYPE:Cannot write {path_str}: {} is a value, not a container.",
+                            path[..=i].iter().map(PathSeg::as_str).collect::<Vec<_>>().join(".")
+                        ));
+                    }
+                };
+                i += 1;
+            }
+        }
+    }
+
+    let last_seg = &path[path.len() - 1];
+    let last_str = last_seg.as_str();
+
+    match cur {
+        RawYContainer::Map(map) => {
+            if last_str == "nodes" {
+                return Err(
+                    "TYPE:Nested nodes arrays are not a Y.Doc authority. Write geometryTopology and nodePositionsById.".to_string(),
+                );
+            }
+            if let Some((ref d_map, _, _)) = located {
+                if d_map == &map && map.get(txn, &last_str).is_none() {
+                    if let Some(arr_key) = drawing_indexed_pair_array_key(&last_str) {
+                        if matches!(map.get(txn, arr_key), Some(YValue::YArray(_))) {
+                            return Err(format!(
+                                "MISSING_DRAWING:Cannot write {last_str}: {arr_key} are stored as a flat list."
+                            ));
+                        }
+                        let (by_id_key, order_key) = indexed_pair_keys(arr_key).unwrap();
+                        late_maps.push(by_id_key.to_string());
+                        map.insert(txn, by_id_key, MapPrelim::<Any>::new());
+                        map.insert(txn, order_key, ArrayPrelim::from(Vec::<Any>::new()));
+                    }
+                }
+            }
+            if let Some(arr_key) = order_array_key(&last_str) {
+                if let Some(YValue::YArray(existing_order)) = map.get(txn, &last_str) {
+                    let next_ids: Vec<String> = value
+                        .and_then(JsonValue::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .map(|v| match v {
+                                    JsonValue::String(s) => s.clone(),
+                                    other => other.to_string(),
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if !matches!(last_str.as_str(), "glyphOrder" | "layerOrder") {
+                        if let Some((by_id_key, _)) = indexed_pair_keys(arr_key) {
+                            if let Some(YValue::YMap(by_id)) = map.get(txn, by_id_key) {
+                                tidy_indexed_order(txn, &by_id, &existing_order);
+                            }
+                        }
+                        assert_order_write_only_reorders(txn, &map, &last_str, &next_ids)?;
+                    }
+                    let next_vals: Vec<JsonValue> =
+                        next_ids.into_iter().map(JsonValue::String).collect();
+                    diff_json_array(txn, &existing_order, &next_vals)?;
+                    return Ok(late_maps);
+                }
+            }
+            if let Some(val) = value {
+                if indexed_pair_keys(&last_str).is_some()
+                    && val.is_array()
+                    && (last_str == "features"
+                        || is_drawing_ymap(txn, &map)
+                        || indexed_pair_keys(&last_str)
+                            .and_then(|(b, _)| map.get(txn, b))
+                            .is_some_and(|v| matches!(v, YValue::YMap(_))))
+                {
+                    late_maps.extend(apply_indexed_map_array(
+                        txn,
+                        &map,
+                        &last_str,
+                        val.as_array().unwrap(),
+                    )?);
+                    return Ok(late_maps);
+                }
+                if last_str == "codepoints" && val.is_array() {
+                    let items: Vec<String> = val
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|v| match v {
+                            JsonValue::String(s) => s.clone(),
+                            JsonValue::Number(n) => n.to_string(),
+                            other => other.to_string(),
+                        })
+                        .collect();
+                    write_membership_map(txn, &map, "codepoints", &items);
+                    return Ok(late_maps);
+                }
+                if MEMBERSHIP_DICT_KEYS.contains(&last_str.as_str()) && val.is_object() {
+                    write_kern_groups_map(txn, &map, &last_str, val.as_object().unwrap());
+                    return Ok(late_maps);
+                }
+                if val.is_array()
+                    && path.len() >= 2
+                    && MEMBERSHIP_DICT_KEYS.contains(&path[path.len() - 2].as_str().as_str())
+                {
+                    let items: Vec<String> = val
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|v| match v {
+                            JsonValue::String(s) => s.clone(),
+                            JsonValue::Number(n) => n.to_string(),
+                            other => other.to_string(),
+                        })
+                        .collect();
+                    write_membership_map(txn, &map, &last_str, &items);
+                    return Ok(late_maps);
+                }
+                if let PathSeg::Index(idx) = last_seg {
+                    let is_cp = path.len() >= 2 && path[path.len() - 2].as_str() == "codepoints";
+                    let is_dict = path.len() >= 3
+                        && MEMBERSHIP_DICT_KEYS.contains(&path[path.len() - 3].as_str().as_str());
+                    if is_cp || is_dict {
+                        let mut items: Vec<String> =
+                            crate::ydoc_read::membership_map_to_array(txn, &map, is_cp)
+                                .as_array()
+                                .map(|a| {
+                                    a.iter()
+                                        .map(|v| match v {
+                                            JsonValue::String(s) => s.clone(),
+                                            JsonValue::Number(n) => n.to_string(),
+                                            other => other.to_string(),
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                        let val_str = match val {
+                            JsonValue::String(s) => s.clone(),
+                            JsonValue::Number(n) => n.to_string(),
+                            other => other.to_string(),
+                        };
+                        if *idx < items.len() {
+                            items[*idx] = val_str;
+                        } else if *idx == items.len() {
+                            items.push(val_str);
+                        }
+                        let want: HashSet<&str> = items.iter().map(String::as_str).collect();
+                        let stale: Vec<String> = map
+                            .keys(txn)
+                            .filter(|k| !want.contains(*k))
+                            .map(str::to_string)
+                            .collect();
+                        for k in stale {
+                            map.remove(txn, &k);
+                        }
+                        for item in &items {
+                            if map.get(txn, item.as_str()) != Some(YValue::Any(Any::Bool(true))) {
+                                map.insert(txn, item.as_str(), true);
+                            }
+                        }
+                        return Ok(late_maps);
+                    }
+                }
+                if map.contains_key(txn, "tag")
+                    && map.contains_key(txn, "code")
+                    && matches!(last_str.as_str(), "0" | "1" | "tag" | "code")
+                {
+                    let field = if last_str == "0" || last_str == "tag" {
+                        "tag"
+                    } else {
+                        "code"
+                    };
+                    match map.get(txn, field) {
+                        Some(YValue::YMap(em)) if val.is_object() => {
+                            replace_ymap_contents(txn, &em, val.as_object().unwrap())?;
+                        }
+                        Some(ev) if json_values_equal(&yval_to_json(txn, ev.clone()), val) => {}
+                        _ => {
+                            replace_json_map_entry(txn, &map, field, val)?;
+                        }
+                    }
+                    return Ok(late_maps);
+                }
+                if path.len() >= 2 && path[path.len() - 2].as_str() == "layers" {
+                    let Some(obj) = val.as_object() else {
+                        return Err(
+                            "RESTING_WRITE:drawing is not a plain object".to_string(),
+                        );
+                    };
+                    if let Some(YValue::YMap(existing_drawing)) = map.get(txn, &last_str) {
+                        if obj.contains_key("master")
+                            && obj.contains_key("shapes")
+                            && !obj.contains_key("width")
+                        {
+                            return Err("RESTING_WRITE:drawing has no width".to_string());
+                        }
+                        let is_bg = obj
+                            .get("is_background")
+                            .and_then(JsonValue::as_bool)
+                            .unwrap_or_else(|| {
+                                existing_drawing.get(txn, "is_background")
+                                    == Some(YValue::Any(Any::Bool(true)))
+                            });
+                        if let Some(w) = obj.get("width") {
+                            if !w.as_f64().is_some_and(f64::is_finite) {
+                                return Err(format!(
+                                    "RESTING_WRITE:drawing “{last_str}” width is not a finite number"
+                                ));
+                            }
+                        }
+                        if let Some(m) = obj.get("master") {
+                            crate::ydoc_write::validate_station_link(&last_str, m, is_bg)
+                                .map_err(|e| format!("RESTING_WRITE:{e}"))?;
+                        }
+                        if let Some(id_val) = obj.get("id") {
+                            if id_val.as_str() != Some(last_str.as_str()) {
+                                return Err(format!(
+                                    "RESTING_WRITE:drawing id “{id_val}” does not match its key “{last_str}”"
+                                ));
+                            }
+                        }
+                        late_maps.extend(merge_drawing_delta_into_ymap(
+                            txn,
+                            &existing_drawing,
+                            obj,
+                        )?);
+                        return Ok(late_maps);
+                    } else {
+                        if obj.get("id").and_then(JsonValue::as_str) != Some(last_str.as_str()) {
+                            return Err(format!(
+                                "RESTING_WRITE:drawing id “{}” does not match its key “{last_str}”",
+                                obj.get("id").unwrap_or(&JsonValue::Null)
+                            ));
+                        }
+                        if !obj.contains_key("master") {
+                            return Err(format!(
+                                "RESTING_WRITE:drawing “{last_str}” has no station link"
+                            ));
+                        }
+                        crate::ydoc_write::validate_drawing_identity(&last_str, val)
+                            .map_err(|e| format!("RESTING_WRITE:{e}"))?;
+                        let dm: yrs::MapRef = map.insert(txn, last_str.as_str(), MapPrelim::<Any>::new());
+                        let mut clean = obj.clone();
+                        for rk in RESTING_DRAWING_RUNTIME_KEYS {
+                            clean.remove(*rk);
+                        }
+                        let shapes = clean
+                            .remove("shapes")
+                            .and_then(|v| v.as_array().cloned())
+                            .unwrap_or_default();
+                        let anchors = clean
+                            .remove("anchors")
+                            .and_then(|v| v.as_array().cloned())
+                            .unwrap_or_default();
+                        let guides = clean
+                            .remove("guides")
+                            .and_then(|v| v.as_array().cloned())
+                            .unwrap_or_default();
+                        let fs = clean.remove(DRAWING_FORMAT_SPECIFIC_KEY);
+                        for (k, v) in &clean {
+                            set_json_map_entry(txn, &dm, k, v)?;
+                        }
+                        let canonical = with_canonical_component_transforms(
+                            &serde_json::json!({ "shapes": shapes }),
+                        );
+                        write_drawing_geometry(
+                            txn,
+                            &dm,
+                            &last_str,
+                            canonical["shapes"].as_array().unwrap(),
+                            txn.doc().client_id(),
+                        )?;
+                        apply_indexed_map_array(txn, &dm, "anchors", &anchors)?;
+                        apply_indexed_map_array(txn, &dm, "guides", &guides)?;
+                        write_drawing_format_specific(txn, &dm, fs.as_ref())?;
+                        return Ok(late_maps);
+                    }
+                }
+                if path.len() >= 2
+                    && matches!(
+                        path[path.len() - 2].as_str().as_str(),
+                        "anchorsById" | "guidesById"
+                    )
+                {
+                    let valid = val
+                        .as_object()
+                        .and_then(|o| o.get("id"))
+                        .and_then(JsonValue::as_str)
+                        == Some(last_str.as_str());
+                    if !valid {
+                        return Err(format!(
+                            "RESTING_WRITE:{} entry “{last_str}” must be a map whose id is “{last_str}”",
+                            path[path.len() - 2].as_str()
+                        ));
+                    }
+                }
+                if path.len() >= 2
+                    && matches!(
+                        path[path.len() - 2].as_str().as_str(),
+                        "anchorsById" | "guidesById" | "featuresById"
+                    )
+                    && map.get(txn, &last_str).is_none()
+                {
+                    return Err(format!(
+                        "MISSING_DRAWING:Cannot write {path_str}: a new entry is added with its place in the order, not into {} alone.",
+                        path[path.len() - 2].as_str()
+                    ));
+                }
+                if let Some((ref d_map, _, _)) = located {
+                    if d_map == &map && last_str == DRAWING_FORMAT_SPECIFIC_KEY {
+                        if write_drawing_format_specific(txn, &map, Some(val))? {
+                            late_maps.push(DRAWING_FORMAT_SPECIFIC_KEY.to_string());
+                        }
+                        return Ok(late_maps);
+                    }
+                }
+                match map.get(txn, &last_str) {
+                    Some(YValue::YArray(existing_arr)) if val.is_array() => {
+                        let next_arr = val.as_array().unwrap();
+                        if ATOMIC_TUPLE_ARRAY_KEYS.contains(&last_str.as_str()) {
+                            let cur_j = yval_to_json(txn, YValue::YArray(existing_arr));
+                            if !json_values_equal(&cur_j, val) {
+                                let new_arr: yrs::ArrayRef = map.insert(
+                                    txn,
+                                    last_str.as_str(),
+                                    ArrayPrelim::from(Vec::<Any>::new()),
+                                );
+                                fill_json_array(txn, &new_arr, next_arr)?;
+                            }
+                        } else {
+                            diff_json_array(txn, &existing_arr, next_arr)?;
+                        }
+                    }
+                    Some(YValue::YMap(existing_map)) if val.is_object() => {
+                        replace_ymap_contents(txn, &existing_map, val.as_object().unwrap())?;
+                    }
+                    Some(existing_val)
+                        if !matches!(existing_val, YValue::YMap(_) | YValue::YArray(_))
+                            && json_values_equal(&yval_to_json(txn, existing_val.clone()), val) => {}
+                    _ => {
+                        replace_json_map_entry(txn, &map, &last_str, val)?;
+                    }
+                }
+            } else {
+                if let Some((ref d_map, _, _)) = located {
+                    if d_map == &map && last_str == DRAWING_FORMAT_SPECIFIC_KEY {
+                        write_drawing_format_specific(txn, &map, None)?;
+                        return Ok(late_maps);
+                    }
+                }
+                map.remove(txn, &last_str);
+            }
+        }
+        RawYContainer::Arr(arr) => {
+            let PathSeg::Index(idx) = last_seg else {
+                return Err(format!(
+                    "MISSING_DRAWING:Cannot write {path_str}: index {last_str} is outside the list."
+                ));
+            };
+            let len = arr.len(txn) as usize;
+            if *idx > len {
+                return Err(format!(
+                    "MISSING_DRAWING:Cannot write {path_str}: index {idx} is outside the list."
+                ));
+            }
+            let val = value.unwrap_or(&JsonValue::Null);
+            if insert || *idx == len {
+                crate::ydoc_write::insert_json_array_value(txn, &arr, *idx as u32, val)?;
+            } else {
+                match arr.get(txn, *idx as u32) {
+                    Some(YValue::YMap(em)) if val.is_object() => {
+                        replace_ymap_contents(txn, &em, val.as_object().unwrap())?;
+                    }
+                    Some(ev) if json_values_equal(&yval_to_json(txn, ev.clone()), val) => {}
+                    _ => {
+                        arr.remove(txn, *idx as u32);
+                        crate::ydoc_write::insert_json_array_value(txn, &arr, *idx as u32, val)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(late_maps)
+}
+
+
+
 }
