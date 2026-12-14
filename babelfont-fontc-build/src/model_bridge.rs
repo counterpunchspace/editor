@@ -1376,11 +1376,18 @@ pub fn doc_set_lsb_and_cascade(
                 if !changed {
                     return std::collections::BTreeSet::new();
                 }
-                counterpunch_core::recomposition::recompose_cascade_with_maps(
+                let mut preserve = HashSet::with_capacity(1);
+                preserve.insert(glyph_name.clone());
+                let opts = counterpunch_core::recomposition::RecomposeOptions {
+                    preserve_glyphs: Some(&preserve),
+                    ..Default::default()
+                };
+                counterpunch_core::recomposition::recompose_cascade_with_options(
                     layer,
                     &[glyph_name.clone()],
                     station_id.as_deref(),
                     &maps,
+                    &opts,
                 )
             })
             .map_err(err_to_js)?;
@@ -1428,11 +1435,18 @@ pub fn doc_set_rsb_and_cascade(
                 if !changed {
                     return std::collections::BTreeSet::new();
                 }
-                counterpunch_core::recomposition::recompose_cascade_with_maps(
+                let mut preserve = HashSet::with_capacity(1);
+                preserve.insert(glyph_name.clone());
+                let opts = counterpunch_core::recomposition::RecomposeOptions {
+                    preserve_glyphs: Some(&preserve),
+                    ..Default::default()
+                };
+                counterpunch_core::recomposition::recompose_cascade_with_options(
                     layer,
                     &[glyph_name.clone()],
                     station_id.as_deref(),
                     &maps,
+                    &opts,
                 )
             })
             .map_err(err_to_js)?;

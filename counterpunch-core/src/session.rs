@@ -14,11 +14,12 @@ use crate::preflight::{
     GlyphDeletePreflight, OutlineCompatibility,
 };
 use crate::recomposition::{
-    collect_component_dependent_glyphs, convert_matching_manual_components_to_automatic,
-    find_direct_component_dependents, is_automatic_aligned_drawing,
-    preflight_manual_component_conversion, recompose_cascade,
-    recompose_for_kerning_group_membership, recompose_for_kerning_pair, set_component_automatic,
-    ManualConversionPreflight,
+    build_dependency_maps, collect_component_dependent_glyphs,
+    convert_matching_manual_components_to_automatic, find_direct_component_dependents,
+    is_automatic_aligned_drawing, preflight_manual_component_conversion, recompose_cascade,
+    recompose_cascade_with_options, recompose_for_kerning_group_membership,
+    recompose_for_kerning_pair, set_component_automatic, ManualConversionPreflight,
+    RecomposeOptions,
 };
 use crate::sparse_save::{save_package_sparse_in_place, PackageFormat, SparseSavePlan};
 use babelfont::{
@@ -519,6 +520,23 @@ impl SessionArena {
         recompose_cascade(&mut slot.layer, seeds, station_filter)
     }
 
+    fn run_automatics_for_glyphs_preserving_self(
+        slot: &mut FontSlot,
+        seeds: &[SmolStr],
+        station_filter: Option<&str>,
+    ) -> BTreeSet<SmolStr> {
+        if !slot.options.automatics {
+            return BTreeSet::new();
+        }
+        let preserve: HashSet<SmolStr> = seeds.iter().cloned().collect();
+        let maps = build_dependency_maps(&slot.layer);
+        let opts = RecomposeOptions {
+            preserve_glyphs: Some(&preserve),
+            ..Default::default()
+        };
+        recompose_cascade_with_options(&mut slot.layer, seeds, station_filter, &maps, &opts)
+    }
+
     pub fn rebuild_automatic_composites_for_glyphs(
         &mut self,
         handle: FontHandle,
@@ -657,6 +675,20 @@ impl SessionArena {
         run_automatics: bool,
         f: impl FnOnce(&mut Layer) -> CoreResult<R>,
     ) -> CoreResult<R> {
+        self.mutate_drawing_inner(handle, op, glyph_name, drawing_id, run_automatics, false, f)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mutate_drawing_inner<R>(
+        &mut self,
+        handle: FontHandle,
+        op: &str,
+        glyph_name: &str,
+        drawing_id: &str,
+        run_automatics: bool,
+        preserve_self: bool,
+        f: impl FnOnce(&mut Layer) -> CoreResult<R>,
+    ) -> CoreResult<R> {
         let slot = self.slot_mut_writable(handle, op)?;
         let (station_id, out) = {
             let glyph = slot
@@ -673,11 +705,12 @@ impl SessionArena {
             (station_id, out)
         };
         if run_automatics {
-            Self::run_automatics_for_glyphs(
-                slot,
-                &[SmolStr::new(glyph_name)],
-                station_id.as_deref(),
-            );
+            let seeds = [SmolStr::new(glyph_name)];
+            if preserve_self {
+                Self::run_automatics_for_glyphs_preserving_self(slot, &seeds, station_id.as_deref());
+            } else {
+                Self::run_automatics_for_glyphs(slot, &seeds, station_id.as_deref());
+            }
         }
         Ok(out)
     }
@@ -688,13 +721,22 @@ impl SessionArena {
         op: &str,
         glyph_name: &str,
         drawing_id: &str,
+        preserve_self: bool,
         f: impl FnOnce(&FontLayer, &mut Layer),
     ) -> CoreResult<()> {
         let read_layer = self.slot_mut_writable(handle, op)?.layer.clone();
-        self.mutate_drawing(handle, op, glyph_name, drawing_id, true, |drawing| {
-            f(&read_layer, drawing);
-            Ok(())
-        })
+        self.mutate_drawing_inner(
+            handle,
+            op,
+            glyph_name,
+            drawing_id,
+            true,
+            preserve_self,
+            |drawing| {
+                f(&read_layer, drawing);
+                Ok(())
+            },
+        )
     }
 
     fn find_path_mut(drawing: &mut Layer, shape_index: usize) -> CoreResult<&mut Path> {
@@ -832,11 +874,12 @@ impl SessionArena {
         if !width.is_finite() {
             return Err(CoreError::InvalidArgument("width must be finite".into()));
         }
-        self.mutate_drawing(
+        self.mutate_drawing_inner(
             handle,
             "set_drawing_width",
             glyph_name,
             drawing_id,
+            true,
             true,
             |drawing| {
                 drawing.width = round_metric(width);
@@ -861,6 +904,7 @@ impl SessionArena {
             "set_drawing_lsb",
             glyph_name,
             drawing_id,
+            true,
             |read_layer, drawing| {
                 apply_direct_lsb(read_layer, drawing, target_lsb);
             },
@@ -883,6 +927,7 @@ impl SessionArena {
             "set_drawing_rsb",
             glyph_name,
             drawing_id,
+            true,
             |read_layer, drawing| {
                 apply_direct_rsb(read_layer, drawing, target_rsb);
             },
@@ -1993,6 +2038,111 @@ mod cpk1_protocol_tests {
             parsed.deferred,
             vec!["glyph:A".to_string(), "glyph:B".to_string()]
         );
+    }
+
+    #[test]
+    fn cw10_direct_lsb_and_width_preserve_self_metrics_keys_and_cascade_to_dependents() {
+        use crate::metrics::{GLYPH_METRIC_LEFT_KEY, GLYPH_METRIC_RIGHT_KEY};
+        use babelfont::{Font, Glyph, Layer, LayerType, Master, Node, NodeType, Path, Shape};
+
+        let make_rect_glyph = |name: &str, x0: f64, x1: f64, width: f32| -> Glyph {
+            let mut g = Glyph::new(name);
+            let mut d = Layer::new(width);
+            d.id = Some("m1".to_string());
+            d.master = LayerType::DefaultForMaster("m1".to_string());
+            d.shapes.push(Shape::Path(Path {
+                nodes: vec![
+                    Node {
+                        x: x0,
+                        y: 0.0,
+                        nodetype: NodeType::Line,
+                        smooth: false,
+                        ..Default::default()
+                    },
+                    Node {
+                        x: x1,
+                        y: 0.0,
+                        nodetype: NodeType::Line,
+                        smooth: false,
+                        ..Default::default()
+                    },
+                    Node {
+                        x: x1,
+                        y: 500.0,
+                        nodetype: NodeType::Line,
+                        smooth: false,
+                        ..Default::default()
+                    },
+                    Node {
+                        x: x0,
+                        y: 500.0,
+                        nodetype: NodeType::Line,
+                        smooth: false,
+                        ..Default::default()
+                    },
+                ],
+                closed: true,
+                ..Default::default()
+            }));
+            g.layers.push(d);
+            g
+        };
+
+        let mut font = Font::new();
+        font.masters
+            .push(Master::new("Regular", "m1", Default::default()));
+
+        // Base `l`: lsb = 60, rsb = 60, width = 220 (rect 60..160)
+        font.glyphs.push(make_rect_glyph("l", 60.0, 160.0, 220.0));
+
+        // `n` has metrics keys `=l` on both sides (lsb = 60, rsb = 60, width = 500, rect 60..440)
+        let mut g_n = make_rect_glyph("n", 60.0, 440.0, 500.0);
+        g_n.format_specific
+            .insert(GLYPH_METRIC_LEFT_KEY.to_string(), serde_json::json!("=l"));
+        g_n.format_specific
+            .insert(GLYPH_METRIC_RIGHT_KEY.to_string(), serde_json::json!("=l"));
+        font.glyphs.push(g_n);
+
+        // `m` depends on `n` via `=n` on both sides (lsb = 60, rsb = 60, width = 700, rect 60..640)
+        let mut g_m = make_rect_glyph("m", 60.0, 640.0, 700.0);
+        g_m.format_specific
+            .insert(GLYPH_METRIC_LEFT_KEY.to_string(), serde_json::json!("=n"));
+        g_m.format_specific
+            .insert(GLYPH_METRIC_RIGHT_KEY.to_string(), serde_json::json!("=n"));
+        font.glyphs.push(g_m);
+
+        let mut arena = SessionArena::new();
+        let h = arena.open_font(font, FontOpenOptions::live_editable(true));
+
+        // 1. Direct set_drawing_lsb on `n`: must stick at 85 (not revert to l's 60) AND cascade to `m`.
+        arena
+            .set_drawing_lsb(h, "n", "m1", 85.0)
+            .expect("set_drawing_lsb should succeed");
+        assert_eq!(arena.drawing_lsb(h, "n", "m1").unwrap(), 85.0);
+        assert_eq!(arena.drawing_lsb(h, "m", "m1").unwrap(), 85.0);
+
+        let report = arena.dirty_report(h).unwrap();
+        assert!(
+            report.modified_glyphs.contains("n"),
+            "CW-10: dirty_report must include n"
+        );
+        assert!(
+            report.modified_glyphs.contains("m"),
+            "CW-10: dirty_report must include cascaded dependent m"
+        );
+
+        // 2. Direct set_drawing_width on `n`: must stick at 560 (rsb becomes 95) AND cascade rsb to `m`.
+        arena
+            .set_drawing_width(h, "n", "m1", 560.0)
+            .expect("set_drawing_width should succeed");
+        assert_eq!(
+            arena.layer(h).unwrap().get_glyph("n").unwrap().layers[0].width,
+            560.0
+        );
+        let n_rsb = arena.drawing_rsb(h, "n", "m1").unwrap();
+        let m_rsb = arena.drawing_rsb(h, "m", "m1").unwrap();
+        assert_eq!(n_rsb, 95.0);
+        assert_eq!(m_rsb, 95.0);
     }
 }
 
