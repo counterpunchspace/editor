@@ -3,7 +3,18 @@
     <head>
         <meta charset="UTF-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-        <meta name="theme-color" content="#181818" />
+        <meta name="theme-color" content="#808080" />
+        <style>
+            :where(html) {
+                background-color: #808080;
+            }
+            :where(html[data-theme='light']) {
+                background-color: #eaeaea;
+            }
+            :where(html[data-theme-resolved='dark']) {
+                background-color: #181818;
+            }
+        </style>
         <meta
             name="description"
             content="Start a new font or open one from your computer, the cloud or browser storage"
@@ -27,11 +38,15 @@
                     (preference === 'auto' &&
                         window.matchMedia('(prefers-color-scheme: light)')
                             .matches);
+                var root = document.documentElement;
                 if (light) {
-                    document.documentElement.setAttribute(
-                        'data-theme',
-                        'light'
-                    );
+                    root.setAttribute('data-theme', 'light');
+                } else {
+                    root.setAttribute('data-theme-resolved', 'dark');
+                }
+                var meta = document.querySelector('meta[name="theme-color"]');
+                if (meta) {
+                    meta.setAttribute('content', light ? '#eaeaea' : '#181818');
                 }
             })();
             window.isDevelopment = function () {

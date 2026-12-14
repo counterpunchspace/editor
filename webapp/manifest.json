@@ -8,7 +8,7 @@
     "launch_handler": {
         "client_mode": "navigate-new"
     },
-    "background_color": "#ffffff",
+    "background_color": "#808080",
     "theme_color": "#181818",
     "orientation": "any",
     "icons": [

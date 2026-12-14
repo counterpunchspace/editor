@@ -237,6 +237,9 @@ function applyTheme(): void {
         (preference === 'auto' && prefersLight.matches);
     document.documentElement.toggleAttribute('data-theme', light);
     if (light) document.documentElement.setAttribute('data-theme', 'light');
+    document
+        .querySelector('meta[name="theme-color"]')
+        ?.setAttribute('content', light ? '#eaeaea' : '#181818');
 }
 prefersLight.addEventListener('change', applyTheme);
 addEventListener('storage', (event) => {

@@ -3,7 +3,53 @@
     <head>
         <meta charset="UTF-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-        <meta name="theme-color" content="#181818" />
+        <meta name="theme-color" content="#808080" />
+        <style>
+            :where(html) {
+                background-color: #808080;
+            }
+            :where(html[data-theme='light']) {
+                background-color: #cecece;
+            }
+            :where(html[data-theme-resolved='dark']) {
+                background-color: #313131;
+            }
+        </style>
+        <script>
+            // Apply the saved (or URL/OS) theme before first paint (matches theme-switcher.ts).
+            (function () {
+                var preference = 'auto';
+                try {
+                    var params = new URLSearchParams(window.location.search);
+                    var urlTheme = params.get('theme');
+                    if (
+                        urlTheme === 'light' ||
+                        urlTheme === 'dark' ||
+                        urlTheme === 'auto'
+                    ) {
+                        preference = urlTheme;
+                    } else {
+                        preference =
+                            localStorage.getItem('preferredTheme') || 'auto';
+                    }
+                } catch (error) {}
+                var light =
+                    preference === 'light' ||
+                    (preference === 'auto' &&
+                        !window.matchMedia('(prefers-color-scheme: dark)')
+                            .matches);
+                var root = document.documentElement;
+                if (light) {
+                    root.setAttribute('data-theme', 'light');
+                } else {
+                    root.setAttribute('data-theme-resolved', 'dark');
+                }
+                var meta = document.querySelector('meta[name="theme-color"]');
+                if (meta) {
+                    meta.setAttribute('content', light ? '#ffffff' : '#404040');
+                }
+            })();
+        </script>
         <meta
             name="description"
             content="Modern font editor for creating and editing fonts"
