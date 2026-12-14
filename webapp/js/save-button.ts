@@ -3,14 +3,16 @@
  * Handles the save button state and save functionality
  */
 
-import { isPartiallyLoadedFont } from './font-files';
 import {
     beginLoadingCursor,
     endLoadingCursor,
     withLoadingCursor
 } from './loading-cursor';
 import { isTourKeyEventAllowed } from './tour-spotlight';
-import { savesInPlace } from './font-windows/font-formats';
+import {
+    isPartiallyLoadedFont,
+    savesInPlace
+} from './font-windows/font-formats';
 import { showNotice } from './font-windows/dialogs';
 
 declare const $: any;

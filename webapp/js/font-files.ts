@@ -2,14 +2,11 @@
 // Save As, the startup font named in the URL, and outside changes to a font
 // opened from this computer. The launcher picks what to open.
 
-export const PARTIAL_FONT_SAVE_AS_MESSAGE =
-    'Save As isn’t available while a cloud font is open with “Load outlines later”: the copy would miss every glyph that isn’t loaded. Open the font again without “Load outlines later” to save a copy.';
-export function isPartiallyLoadedFont(): boolean {
-    return (
-        Boolean(window.patchSyncEngine?.hasSparseWorkingSet?.()) &&
-        !window.fontManager?.isLocalSparseFont?.()
-    );
-}
+import {
+    isPartiallyLoadedFont,
+    PARTIAL_FONT_SAVE_AS_MESSAGE
+} from './font-windows/font-formats';
+export { isPartiallyLoadedFont, PARTIAL_FONT_SAVE_AS_MESSAGE };
 import { campaignQuery } from './campaign-tags';
 import { type NativeAdapter } from './file-system-adapter';
 import {

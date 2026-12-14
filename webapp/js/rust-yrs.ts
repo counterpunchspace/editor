@@ -61,7 +61,11 @@ export const splitYjsUpdateV1 = (
     m: number
 ): Uint8Array[] | null => b().yjs_split_update(u, t, m) ?? null;
 export const assertEncodableStateV1 = (u: Uint8Array, id: string): void => {
-    b().yjs_assert_encodable_state(u, id);
+    try {
+        b().yjs_assert_encodable_state(u, id);
+    } catch (e) {
+        throw e instanceof Error ? e : new Error(String(e));
+    }
 };
 export const clearBrokenDocumentRust = (id: string): void => {
     b().yjs_clear_broken_document(id);

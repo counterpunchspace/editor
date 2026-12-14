@@ -3849,7 +3849,7 @@ pub fn split_shapes_for_ydoc(
             shape_data.push((id, rest));
         } else {
             return Err(
-                "Shape must be a path with nodes or a component with reference.".to_string(),
+                "TYPE:Shape must be a path with nodes or a component with reference.".to_string(),
             );
         }
     }
@@ -5115,7 +5115,18 @@ pub fn fill_json_map(
     map: &yrs::MapRef,
     object: &JsonMap<String, JsonValue>,
 ) -> Result<(), String> {
+    let is_feats_obj = object.get("features").is_some_and(JsonValue::is_array)
+        && (object.contains_key("classes") || object.contains_key("prefixes"));
     for (key, value) in object {
+        if is_feats_obj && key == "features" {
+            crate::ydoc_path::apply_indexed_map_array(
+                txn,
+                map,
+                "features",
+                value.as_array().unwrap(),
+            )?;
+            continue;
+        }
         set_json_map_entry(txn, map, key, value)?;
     }
     Ok(())
@@ -5970,10 +5981,7 @@ pub fn write_drawing(
             );
         }
         Some(_) => {
-            return Err(format!(
-                "Refusing to write drawing {}: format_specific is not an object",
-                layer_id
-            ));
+            return Err("RESTING_WRITE:drawing format_specific is not a plain object".to_string());
         }
     }
     object
@@ -6563,9 +6571,7 @@ pub fn indexed_pair_keys(array_key: &str) -> Option<(&'static str, &'static str)
 }
 
 pub fn is_drawing_ymap<T: ReadTxn>(txn: &T, map: &yrs::MapRef) -> bool {
-    map.contains_key(txn, "width")
-        || map.contains_key(txn, "master")
-        || map.contains_key(txn, DRAWING_GEOMETRY_TOPOLOGY_KEY)
+    map.contains_key(txn, DRAWING_GEOMETRY_TOPOLOGY_KEY)
         || map.contains_key(txn, "anchorsById")
         || map.contains_key(txn, "guidesById")
         || map.contains_key(txn, "shapes")
@@ -7900,15 +7906,19 @@ pub fn delete_ypath(
     let last_str = last_seg.as_str();
     match parent {
         RawYContainer::Map(map) => {
-            if indexed_pair_keys(&last_str).is_some()
-                && (last_str == "features"
-                    || is_drawing_ymap(txn, &map)
-                    || indexed_pair_keys(&last_str)
-                        .and_then(|(b, _)| map.get(txn, b))
-                        .is_some_and(|v| matches!(v, YValue::YMap(_))))
-            {
-                apply_indexed_map_array(txn, &map, &last_str, &[])?;
-                return Ok(());
+            if let Some((by_id_key, order_key)) = indexed_pair_keys(&last_str) {
+                if last_str == "features" {
+                    map.remove(txn, by_id_key);
+                    map.remove(txn, order_key);
+                    map.remove(txn, "features");
+                    return Ok(());
+                }
+                if is_drawing_ymap(txn, &map)
+                    || map.get(txn, by_id_key).is_some_and(|v| matches!(v, YValue::YMap(_)))
+                {
+                    apply_indexed_map_array(txn, &map, &last_str, &[])?;
+                    return Ok(());
+                }
             }
             if let PathSeg::Index(idx) = last_seg {
                 let is_cp = path.len() >= 2 && path[path.len() - 2].as_str() == "codepoints";
@@ -8981,6 +8991,13 @@ pub fn set_ypath(
                         ));
                     }
                 }
+                if path.len() >= 2 && path[path.len() - 2].as_str() == DRAWING_NODE_POSITIONS_KEY {
+                    let Some(s) = val.as_str() else {
+                        return Err("TYPE:Packed node position must be a string.".to_string());
+                    };
+                    crate::drawing_geometry::decode_packed_xy(s)
+                        .map_err(|e| format!("TYPE:{e}"))?;
+                }
                 if path.len() >= 2
                     && matches!(
                         path[path.len() - 2].as_str().as_str(),
@@ -8992,6 +9009,9 @@ pub fn set_ypath(
                         "MISSING_DRAWING:Cannot write {path_str}: a new entry is added with its place in the order, not into {} alone.",
                         path[path.len() - 2].as_str()
                     ));
+                }
+                if path.len() >= 2 && path[path.len() - 2].as_str() == DRAWING_NODE_POSITIONS_KEY {
+                    return Err("TYPE:Packed node position must be a string.".to_string());
                 }
                 if let Some((ref d_map, _, _)) = located {
                     if d_map == &map && last_str == DRAWING_FORMAT_SPECIFIC_KEY {
@@ -9029,6 +9049,9 @@ pub fn set_ypath(
                     }
                 }
             } else {
+                if path.len() >= 2 && path[path.len() - 2].as_str() == DRAWING_NODE_POSITIONS_KEY {
+                    return Err("TYPE:Packed node position must be a string.".to_string());
+                }
                 if let Some((ref d_map, _, _)) = located {
                     if d_map == &map && last_str == DRAWING_FORMAT_SPECIFIC_KEY {
                         write_drawing_format_specific(txn, &map, None)?;
@@ -9171,8 +9194,15 @@ pub fn build_drawing_diff_delta(
     preserve_omitted: bool,
     include_old: bool,
 ) -> Option<JsonValue> {
-    const ID_KEYS: &[&str] = &["id", "master", "is_background", "background_of"];
-    const RT_KEYS: &[&str] = &["is_interpolated", "isInterpolated", "_font", "_glyph", "glyph"];
+    const ID_KEYS: &[&str] = &["id", "width", "master", "is_background", "background_of"];
+    const RT_KEYS: &[&str] = &[
+        "is_interpolated",
+        "isInterpolated",
+        "_font",
+        "_glyph",
+        "glyph",
+        "_interpolationRequestId",
+    ];
     const INFRA_KEYS: &[&str] = &[
         "kind", "anchorsById", "anchorOrder", "guidesById", "guideOrder",
         "featuresById", "featureOrder", "geometryTopology", "nodePositionsById", "shapeDataById",

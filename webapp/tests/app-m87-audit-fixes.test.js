@@ -266,7 +266,13 @@ describe('AP-2: script-editor.ts checkForExternalChanges guards against stale fi
         }));
         jest.doMock('../js/settings-folder', () => ({
             settingsFolder: mockSettingsFolder,
-            SETTINGS_FOLDER_SOURCE_ID: 'settings'
+            SETTINGS_FOLDER_SOURCE_ID: 'settings',
+            SETTINGS_FOLDER_PATHS: {
+                SCRIPTS: '/Scripts',
+                PLUGINS: '/Plugins',
+                METADATA: '/Metadata',
+                GLYPHDATA: '/GlyphData'
+            }
         }));
         jest.doMock('../js/folder-permissions-dialog', () => ({
             getFolderSetupCalloutHtml: jest.fn(() => ''),

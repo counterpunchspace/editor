@@ -308,6 +308,7 @@ describe('AP-3: showSaveAsDialog async state & cancelled cloud save guards', () 
             }
         }));
         jest.doMock('../js/font-files', () => ({
+            isPartiallyLoadedFont: () => false,
             saveCurrentFontAs: jest.fn().mockResolvedValue(undefined),
             syncEditorFileStateFromCurrentFont: jest.fn()
         }));
@@ -385,6 +386,7 @@ describe('AP-3: showSaveAsDialog async state & cancelled cloud save guards', () 
             }
         }));
         jest.doMock('../js/font-files', () => ({
+            isPartiallyLoadedFont: () => false,
             saveCurrentFontAs: jest.fn(() => saveDeferred.promise),
             syncEditorFileStateFromCurrentFont: jest.fn()
         }));

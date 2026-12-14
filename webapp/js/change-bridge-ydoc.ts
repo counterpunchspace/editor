@@ -291,8 +291,10 @@ export const normalizeValueForYDocWrite = (v: unknown): unknown => {
         return r;
     }
     if ('reference' in r) {
+        const nextTransform = toRestingComponentTransform(r.transform);
+        if (!('tcenter' in r) && J(nextTransform) === J(r.transform)) return r;
         const { tcenter: _, ...rest } = r;
-        return { ...rest, transform: toRestingComponentTransform(r.transform) };
+        return { ...rest, transform: nextTransform };
     }
     return r;
 };
@@ -457,16 +459,10 @@ export const applyIndexedMapArray = (
     if (hasDoc(m)) for (const lk of res.late) lateChild(m, lk);
 };
 export const replaceYMapContents = (m: M, next: R): void => {
-    withDocMap(
-        m,
-        (h, r) =>
-            b().yrs_map_replace_contents(
-                h,
-                r,
-                J(normalizeValueForYDocWrite(next))
-            ),
-        true
-    );
+    const norm = { ...(normalizeValueForYDocWrite(next) as R) };
+    if ('code' in next && next.code === undefined && m.has('code'))
+        norm.code = m.get('code');
+    withDocMap(m, (h, r) => b().yrs_map_replace_contents(h, r, J(norm)), true);
 };
 export const toYType = (v: unknown): unknown => {
     if (v instanceof Y.Map || v instanceof Y.Array)
@@ -481,11 +477,15 @@ export const toYType = (v: unknown): unknown => {
     );
 };
 export const fillGlyphYMap = (g: R, m: M): void => {
-    if (hasDoc(m))
-        mTxn(m, (h, r) => b().yrs_map_fill_glyph(h, r, J(g)), 'glyph creation');
+    withDocMap(
+        m,
+        (h, r) => b().yrs_map_fill_glyph(h, r, J(g)),
+        true,
+        'glyph creation'
+    );
 };
 export const jsonToCoreFontMap = (j: R, m: M): void => {
-    if (hasDoc(m)) mTxn(m, (h, r) => b().yrs_map_json_to_core_font(h, r, J(j)));
+    withDocMap(m, (h, r) => b().yrs_map_json_to_core_font(h, r, J(j)), true);
 };
 export const jsonToYDoc = (j: R, m: M): void => {
     if (Array.isArray(j.glyphs))
@@ -494,12 +494,12 @@ export const jsonToYDoc = (j: R, m: M): void => {
                 for (const l of g.layers)
                     if (isPlainObject(l) && Array.isArray(l.shapes))
                         ensureShapeIds(l.shapes);
-    if (hasDoc(m))
-        mTxn(
-            m,
-            (h, r) => b().yrs_map_json_to_ydoc(h, r, J(j)),
-            'glyph creation'
-        );
+    withDocMap(
+        m,
+        (h, r) => b().yrs_map_json_to_ydoc(h, r, J(j)),
+        true,
+        'glyph creation'
+    );
 };
 export const fromYType = (v: unknown): unknown => {
     if (v instanceof Y.Text)
@@ -576,8 +576,12 @@ export const readLiveIndexedPairIds = (
 };
 export const yDocToJson = (m: M): R =>
     withDocMap(m, (h, r) => parseRead(b().yrs_font_map_to_json(h, r)) as R);
-export const ensureCoreUpdateHasGlyphsMap = (u: Uint8Array): Uint8Array =>
-    ensureCoreHasGlyphsMapV1(u);
+export const ensureCoreUpdateHasGlyphsMap = (u: Uint8Array): Uint8Array => {
+    const out = ensureCoreHasGlyphsMapV1(u);
+    return out.byteLength === u.byteLength && out.every((v, i) => v === u[i])
+        ? u
+        : out;
+};
 export const getYPath = (root: M, path: PSeg): unknown => {
     if (!hasDoc(root)) return undefined;
     const env = call(() =>

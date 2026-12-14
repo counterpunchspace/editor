@@ -2,6 +2,16 @@
 
 import type { PickerAcceptType } from './file-access';
 
+export const PARTIAL_FONT_SAVE_AS_MESSAGE =
+    'Save As isn’t available while a cloud font is open with “Load outlines later”: the copy would miss every glyph that isn’t loaded. Open the font again without “Load outlines later” to save a copy.';
+
+export function isPartiallyLoadedFont(): boolean {
+    return (
+        Boolean(window.patchSyncEngine?.hasSparseWorkingSet?.()) &&
+        !window.fontManager?.isLocalSparseFont?.()
+    );
+}
+
 /**
  * - `file`: one file.
  * - `package`: a folder that is the font (.ufo, .glyphspackage).
