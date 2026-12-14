@@ -4538,7 +4538,9 @@ function recomputeMetricsKeysForModelDrawing(
         return;
     }
 
-    font.recomputeMetricsKeys(new Set([glyph.name]));
+    font.recomputeMetricsKeys(new Set([glyph.name]), {
+        stationId: drawing.getStation?.()?.id ?? undefined
+    });
 }
 
 function recomputeMetricsKeysForSelectableObject(
@@ -10491,7 +10493,8 @@ export class Drawing extends ArrayElementBase {
             () => {
                 this.setDirectSidebearing(side, value);
                 this.getFont()?.recomputeMetricsKeys(
-                    new Set([(this.parent() as Glyph)?.name].filter(Boolean))
+                    new Set([(this.parent() as Glyph)?.name].filter(Boolean)),
+                    { stationId: this.getStation?.()?.id ?? undefined }
                 );
             },
             this
@@ -15218,29 +15221,23 @@ export class Font extends ModelBase {
         return this._glyphsReadOnly;
     }
 
+    private _advancedMetricsKeyCacheRev = -1;
+    private _advancedMetricsKeyCacheVal = false;
+
     _hasAdvancedMetricsKeyOrBraceFallback(seeds: string[]): boolean {
+        if (this._advancedMetricsKeyCacheRev === this._topologyVersion) {
+            return this._advancedMetricsKeyCacheVal && seeds.length > 0;
+        }
         const lookup = this._getFullMetricsKeyDependencyLookup();
-        const reverseComp = this._ensureReverseComponentIndex();
-        const visited = new Set<string>();
-        const queue = [...seeds];
-        while (queue.length > 0) {
-            const name = queue.pop()!;
-            if (visited.has(name)) continue;
-            visited.add(name);
-            const entries = [
-                ...(lookup.keyedEntriesByGlyph.get(name) || []),
-                ...(lookup.referencedEntriesByGlyph.get(name) || []),
-                ...(lookup.automaticOffsetEntriesByGlyph.get(name) || [])
-            ];
+        let found = false;
+        for (const entries of lookup.keyedEntriesByGlyph.values()) {
             for (const entry of entries) {
                 if (
                     entry.parsed.kind === 'reference' &&
                     entry.parsed.offsetY !== null
                 ) {
-                    return true;
-                }
-                if (entry.parsed.kind === 'automatic-offset') {
-                    return true;
+                    found = true;
+                    break;
                 }
                 const rawDrawing = entry.drawing?.toJSON();
                 if (
@@ -15248,20 +15245,15 @@ export class Font extends ModelBase {
                     (isAssociatedFreeDrawing(rawDrawing) ||
                         hasDrawingLocation(rawDrawing))
                 ) {
-                    return true;
-                }
-                if (entry.glyphName && !visited.has(entry.glyphName)) {
-                    queue.push(entry.glyphName);
+                    found = true;
+                    break;
                 }
             }
-            const compDeps = reverseComp.get(name);
-            if (compDeps) {
-                for (const dep of compDeps) {
-                    if (!visited.has(dep)) queue.push(dep);
-                }
-            }
+            if (found) break;
         }
-        return false;
+        this._advancedMetricsKeyCacheRev = this._topologyVersion;
+        this._advancedMetricsKeyCacheVal = found;
+        return found && seeds.length > 0;
     }
 
     private _tryRunRustRecomposeCascade(
@@ -15312,14 +15304,28 @@ export class Font extends ModelBase {
                 mutated = res.mutated;
                 const recordableDiffs = res.diffs
                     .map((diff) => {
-                        const gObj = this.glyphs[diff.glyphIdx];
-                        const gName = gObj?.name;
-                        const rawLayers = (
-                            gObj?.toJSON() as {
-                                layers?: Array<{ id?: string }>;
-                            }
-                        )?.layers;
-                        const dId = rawLayers?.[diff.layerIdx]?.id;
+                        const gName =
+                            (diff as { glyphName?: string }).glyphName ??
+                            getRustDocBackend().doc_get_str(
+                                this._docHandle,
+                                JSON.stringify([
+                                    'glyphs',
+                                    diff.glyphIdx,
+                                    'name'
+                                ])
+                            );
+                        const dId =
+                            (diff as { layerId?: string }).layerId ??
+                            getRustDocBackend().doc_get_str(
+                                this._docHandle,
+                                JSON.stringify([
+                                    'glyphs',
+                                    diff.glyphIdx,
+                                    'layers',
+                                    diff.layerIdx,
+                                    'id'
+                                ])
+                            );
                         return gName && dId ? { diff, gName, dId } : null;
                     })
                     .filter(
@@ -15465,6 +15471,7 @@ export class Font extends ModelBase {
             preferredDrawingId?: string | null;
             preferredSourceGlyphName?: string | null;
             preserveGlyphNames?: Set<string>;
+            stationId?: string;
         }
     ): Set<string> {
         const startedAt = performance.now();
@@ -15810,6 +15817,7 @@ export class Font extends ModelBase {
             preferredSourceGlyphName?: string | null;
             /** Glyphs left as they are; their dependents still rebuild. */
             preserveGlyphNames?: Set<string>;
+            stationId?: string;
         }
     ): Set<string> {
         return this.rebuildAutomaticComposites(changedGlyphNames, options);
@@ -16275,6 +16283,7 @@ export class Font extends ModelBase {
             /** Glyphs whose sidebearings stay as they are; glyphs keyed to
              *  them still follow them. */
             preserveGlyphNames?: Set<string>;
+            stationId?: string;
         }
     ): Set<string> {
         if (this._isRecomputingMetricsKeys) {
@@ -16296,7 +16305,7 @@ export class Font extends ModelBase {
             ) {
                 const rustResult = this._tryRunRustRecomposeCascade(
                     changedGlyphNames,
-                    undefined,
+                    options?.stationId,
                     {
                         allowedGlyphNames: options?.allowedGlyphNames,
                         preserveGlyphNames: options?.preserveGlyphNames
