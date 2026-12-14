@@ -12,7 +12,11 @@
  */
 
 import { ensureRustKernelReady } from './rust-kernel';
-import { isRustDocReady } from './rust-doc-store';
+import {
+    getRustDocHandle,
+    isRustDocReady,
+    runRustRecomposeCascadeWithDiff
+} from './rust-doc-store';
 import { BrokenDocumentError, onDocumentBroken } from './yjs-update-integrity';
 import {
     CATCH_UP_COMPILE_SOURCE,
@@ -1100,6 +1104,133 @@ export function buildCascadingRecompositionOperations(
     }
     if (editKinds.size === 0) {
         return [];
+    }
+
+    // Fast path: run cascading recomposition directly in Rust (`counterpunch-core`)
+    // and emit granular Yjs ops (width / component transform / node / anchor)
+    // instead of serializing and diffing full drawing-snapshot JSONs in JS.
+    const docHandle =
+        (fontModel as unknown as { _docHandle?: number })._docHandle ??
+        getRustDocHandle(fontModel.toJSON?.());
+    if (typeof docHandle === 'number' && docHandle > 0) {
+        const seedNames = Array.from(
+            new Set(
+                sourceTargets
+                    .map((t) => t.glyphName)
+                    .filter(
+                        (n): n is string =>
+                            typeof n === 'string' && n.length > 0
+                    )
+            )
+        );
+        const uniqueLayerIds = new Set(
+            sourceTargets
+                .map((t) => t.layerId)
+                .filter(
+                    (id): id is string =>
+                        typeof id === 'string' && id.length > 0
+                )
+        );
+        const stationId =
+            uniqueLayerIds.size === 1 && sourceGlyphName && activeDrawingId
+                ? (fontModel
+                      .findGlyph(sourceGlyphName)
+                      ?.findDrawingById(activeDrawingId)
+                      ?.getStation?.()?.id ?? undefined)
+                : undefined;
+        const rustRes = runRustRecomposeCascadeWithDiff(
+            docHandle,
+            seedNames,
+            stationId,
+            0
+        );
+        if (rustRes) {
+            for (const name of rustRes.mutated) {
+                const g = fontModel.findGlyph(name);
+                if (g) {
+                    for (const d of g.drawings || []) {
+                        d.invalidateLayoutCache();
+                    }
+                }
+            }
+            const derived: TransactionBufferedOperation[] = [];
+            for (const diff of rustRes.diffs) {
+                const gName = (diff as { glyphName?: string }).glyphName;
+                const dId = (diff as { layerId?: string }).layerId;
+                if (!gName || !dId) continue;
+                const basePath: (string | number)[] = [
+                    'glyphs',
+                    gName,
+                    'layers',
+                    dId
+                ];
+                const replay = [{ glyphName: gName, layerId: dId }];
+                if (diff.oldWidth !== null && diff.newWidth !== null) {
+                    derived.push({
+                        op: 'set',
+                        path: [...basePath, 'width'],
+                        oldValue: diff.oldWidth,
+                        newValue: diff.newWidth,
+                        workerReplayTargets: replay,
+                        originatingGlyphName: sourceGlyphName ?? undefined,
+                        originatingLayerId: activeDrawingId ?? undefined
+                    });
+                }
+                for (const [shapeIdx, oldT, newT] of diff.compDiffs) {
+                    derived.push({
+                        op: 'set',
+                        path: [...basePath, 'shapes', shapeIdx, 'transform'],
+                        oldValue: oldT,
+                        newValue: newT,
+                        workerReplayTargets: replay,
+                        originatingGlyphName: sourceGlyphName ?? undefined,
+                        originatingLayerId: activeDrawingId ?? undefined
+                    });
+                }
+                for (const [nodeId, oldXY, newXY] of diff.nodeDiffs) {
+                    derived.push({
+                        op: 'set',
+                        path: [...basePath, 'nodePositionsById', nodeId],
+                        oldValue: oldXY,
+                        newValue: newXY,
+                        workerReplayTargets: replay,
+                        originatingGlyphName: sourceGlyphName ?? undefined,
+                        originatingLayerId: activeDrawingId ?? undefined
+                    });
+                }
+                for (const [
+                    anchorIdx,
+                    oldX,
+                    oldY,
+                    newX,
+                    newY
+                ] of diff.anchorDiffs) {
+                    if (oldX !== newX) {
+                        derived.push({
+                            op: 'set',
+                            path: [...basePath, 'anchors', anchorIdx, 'x'],
+                            oldValue: oldX,
+                            newValue: newX,
+                            workerReplayTargets: replay,
+                            originatingGlyphName: sourceGlyphName ?? undefined,
+                            originatingLayerId: activeDrawingId ?? undefined
+                        });
+                    }
+                    if (oldY !== newY) {
+                        derived.push({
+                            op: 'set',
+                            path: [...basePath, 'anchors', anchorIdx, 'y'],
+                            oldValue: oldY,
+                            newValue: newY,
+                            workerReplayTargets: replay,
+                            originatingGlyphName: sourceGlyphName ?? undefined,
+                            originatingLayerId: activeDrawingId ?? undefined
+                        });
+                    }
+                }
+            }
+            return derived;
+        }
     }
 
     const closure = computeDrawingRecompositionClosure({

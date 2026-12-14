@@ -15404,161 +15404,39 @@ export class Font extends ModelBase {
         }
     ): Set<string> {
         const startedAt = performance.now();
-        if (
-            this._docHandle > 0 &&
-            changedGlyphNames &&
-            changedGlyphNames.size > 0
-        ) {
-            const preferredDrawingId = options?.preferredDrawingId ?? null;
-            const preferredSourceGlyphName =
-                options?.preferredSourceGlyphName ??
-                (changedGlyphNames.values().next().value as string | null);
-            const preferredStationId =
-                preferredDrawingId && preferredSourceGlyphName
-                    ? (this.findGlyph(preferredSourceGlyphName)
-                          ?.findDrawingById(preferredDrawingId)
-                          ?.getStation?.()?.id ?? undefined)
-                    : undefined;
-            const rustResult = this._tryRunRustRecomposeCascade(
-                changedGlyphNames,
-                preferredStationId,
-                {
-                    allowedGlyphNames: options?.allowedGlyphNames,
-                    preserveGlyphNames: options?.preserveGlyphNames,
-                    skipSelfGlyphNames: options?.skipSelfGlyphNames
-                }
-            );
-            if (rustResult !== null) {
-                recordCompileBenchRecomposition(
-                    'rebuild',
-                    performance.now() - startedAt,
-                    { glyphCount: rustResult.size }
-                );
-                return rustResult;
-            }
+        if (this._docHandle <= 0) {
+            return new Set();
         }
-        const rebuiltGlyphNames = new Set<string>();
-        const queue =
+        const seeds =
             changedGlyphNames && changedGlyphNames.size > 0
-                ? new Set(changedGlyphNames)
+                ? changedGlyphNames
                 : new Set(this._readResidentGlyphNames());
-        const visitCounts = new Map<string, number>();
-        const maxVisitsPerGlyph = 8;
+        if (seeds.size === 0) {
+            return new Set();
+        }
         const preferredDrawingId = options?.preferredDrawingId ?? null;
         const preferredSourceGlyphName =
             options?.preferredSourceGlyphName ??
-            (changedGlyphNames && changedGlyphNames.size > 0
-                ? (changedGlyphNames.values().next().value as string | null)
-                : null);
-        const preferredSourceDrawing =
-            preferredDrawingId && preferredSourceGlyphName
-                ? this.findGlyph(preferredSourceGlyphName)?.findDrawingById(
-                      preferredDrawingId
-                  )
-                : null;
-        const sourceDataCache = new WeakMap<
-            object,
-            AutomaticCompositionSourceData
-        >();
-
-        while (queue.size > 0) {
-            const nextGlyphName = queue.values().next().value as string;
-            queue.delete(nextGlyphName);
-            if (!nextGlyphName) {
-                continue;
-            }
-            const nextVisits = (visitCounts.get(nextGlyphName) ?? 0) + 1;
-            if (nextVisits > maxVisitsPerGlyph) {
-                continue;
-            }
-            visitCounts.set(nextGlyphName, nextVisits);
-
-            const candidateGlyphNames = new Set<string>([
-                nextGlyphName,
-                ...this.findDirectGlyphsUsingComponent(nextGlyphName)
-            ]);
-
-            for (const candidateGlyphName of candidateGlyphNames) {
-                if (
-                    options?.allowedGlyphNames &&
-                    !options.allowedGlyphNames.has(candidateGlyphName)
-                ) {
-                    continue;
-                }
-
-                if (
-                    (candidateGlyphName === nextGlyphName &&
-                        options?.skipSelfGlyphNames?.has(candidateGlyphName)) ||
-                    options?.preserveGlyphNames?.has(candidateGlyphName)
-                ) {
-                    continue;
-                }
-
-                const glyph = this.findGlyph(candidateGlyphName);
-                if (!glyph) {
-                    continue;
-                }
-
-                let glyphChanged = false;
-                const changedDrawings: Drawing[] = [];
-                const drawingsToRebuild = preferredDrawingId
-                    ? [
-                          candidateGlyphName === preferredSourceGlyphName
-                              ? preferredSourceDrawing
-                              : preferredSourceDrawing?.getMatchingDrawingOnGlyph?.(
-                                    candidateGlyphName
-                                ) || glyph.findDrawingById(preferredDrawingId)
-                      ].filter((drawing): drawing is Drawing => !!drawing)
-                    : glyph.drawings || [];
-                for (const drawing of drawingsToRebuild) {
-                    if (drawing.isAutomaticAlignedDrawing()) {
-                        drawing.invalidateLayoutCache();
-                        if (
-                            drawing.rebuildAutomaticComposition(sourceDataCache)
-                        ) {
-                            glyphChanged = true;
-                            changedDrawings.push(drawing);
-                        }
-                    }
-                }
-
-                if (!glyphChanged) {
-                    continue;
-                }
-
-                for (const drawing of changedDrawings) {
-                    sourceDataCache.delete(
-                        drawing.getAutomaticCompositionSourceCacheKey()
-                    );
-                }
-
-                rebuiltGlyphNames.add(candidateGlyphName);
-                for (const dependentGlyphName of this.findDirectGlyphsUsingComponent(
-                    candidateGlyphName
-                )) {
-                    if (
-                        options?.allowedGlyphNames &&
-                        !options.allowedGlyphNames.has(dependentGlyphName)
-                    ) {
-                        continue;
-                    }
-
-                    if (
-                        (visitCounts.get(dependentGlyphName) ?? 0) <
-                        maxVisitsPerGlyph
-                    ) {
-                        queue.add(dependentGlyphName);
-                    }
-                }
-            }
-        }
-
+            (seeds.values().next().value as string | null);
+        const preferredStationId =
+            options?.stationId ??
+            (preferredDrawingId && preferredSourceGlyphName
+                ? (this.findGlyph(preferredSourceGlyphName)
+                      ?.findDrawingById(preferredDrawingId)
+                      ?.getStation?.()?.id ?? undefined)
+                : undefined);
+        const rustResult =
+            this._tryRunRustRecomposeCascade(seeds, preferredStationId, {
+                allowedGlyphNames: options?.allowedGlyphNames,
+                preserveGlyphNames: options?.preserveGlyphNames,
+                skipSelfGlyphNames: options?.skipSelfGlyphNames
+            }) ?? new Set<string>();
         recordCompileBenchRecomposition(
             'rebuild',
             performance.now() - startedAt,
-            { glyphCount: rebuiltGlyphNames.size }
+            { glyphCount: rustResult.size }
         );
-        return rebuiltGlyphNames;
+        return rustResult;
     }
 
     /**
