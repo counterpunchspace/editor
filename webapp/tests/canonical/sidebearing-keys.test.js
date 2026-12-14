@@ -633,8 +633,8 @@ describe('Sidebearing keys: live recompute during mouse drags', () => {
             format_specific: {}
         });
 
+        font.collectMetricsKeyDependentGlyphs(new Set(['A']));
         font.recomputeMetricsKeys(new Set(['A']));
-        expect(font._metricsKeyDependencyEntries?.length).toBeGreaterThan(0);
 
         const glyphData = font.findGlyph('A').data;
         glyphData.layers = glyphData.layers.map((drawingRecord) =>

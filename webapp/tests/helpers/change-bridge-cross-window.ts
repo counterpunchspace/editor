@@ -221,6 +221,14 @@ export async function installJsonCanonicalizer(page: Page): Promise<void> {
             if (canonicalDrawing.name === undefined) {
                 delete canonicalDrawing.name;
             }
+            if (
+                canonicalDrawing.format_specific &&
+                typeof canonicalDrawing.format_specific === 'object' &&
+                !Array.isArray(canonicalDrawing.format_specific) &&
+                Object.keys(canonicalDrawing.format_specific).length === 0
+            ) {
+                delete canonicalDrawing.format_specific;
+            }
 
             const station = canonicalDrawing.master;
             if (

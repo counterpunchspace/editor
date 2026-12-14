@@ -338,7 +338,9 @@ describe('Cycle 5 Webapp Fixes', () => {
                 const undone = engine.undo('A', 'L-A');
                 expect(undone).toBeTruthy();
                 expect(afterSyncCalls).toHaveLength(1);
-                expect(afterSyncCalls[0]).toEqual({ drawingScoped: true });
+                expect(afterSyncCalls[0]).toMatchObject({
+                    drawingScoped: true
+                });
             } finally {
                 engine.destroy?.();
                 fontModel.close();

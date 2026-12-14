@@ -171,6 +171,17 @@ export function doc_drawing_rsb(handle: number, glyph_idx: number, layer_idx: nu
 
 export function doc_drawing_set_width(handle: number, glyph_idx: number, layer_idx: number, width: number): boolean;
 
+/**
+ * Return ordered candidate target anchor names for component `comp_idx` in an
+ * automatic-aligned drawing, computed in canonical Rust.
+ */
+export function doc_get_automatic_component_target_anchor_options(handle: number, glyph_idx: number, layer_idx: number, comp_idx: number): string;
+
+/**
+ * Compute canonical automatic composition layout for a single drawing in Rust.
+ */
+export function doc_get_automatic_composition_layout(handle: number, glyph_idx: number, layer_idx: number, allow_manual: boolean): string;
+
 export function doc_get_f64(handle: number, path_json: string): number;
 
 export function doc_get_path_json(handle: number, path_json: string): string;
@@ -295,9 +306,10 @@ export function doc_recompose_cascade(handle: number, seed_glyphs_json: string, 
 
 /**
  * Scoped cascading recomposition supporting `allowed_glyphs`, `preserve_glyphs`,
- * and `skip_self_glyphs` (so live drags with visible-scope filtering run 100% in Rust).
+ * `skip_self_glyphs`, and `skip_composites` (so live drags with visible-scope
+ * filtering run 100% in Rust).
  */
-export function doc_recompose_cascade_ex(handle: number, seed_glyphs_json: string, station_id: string | null | undefined, allowed_glyphs_json: string | null | undefined, preserve_glyphs_json: string | null | undefined, skip_self_glyphs_json: string | null | undefined, publish_mode: number): string;
+export function doc_recompose_cascade_ex(handle: number, seed_glyphs_json: string, station_id: string | null | undefined, allowed_glyphs_json: string | null | undefined, preserve_glyphs_json: string | null | undefined, skip_self_glyphs_json: string | null | undefined, skip_composites: boolean, publish_mode: number): string;
 
 /**
  * Same as `doc_recompose_cascade_ex`, but also returns compact before/after
@@ -305,7 +317,7 @@ export function doc_recompose_cascade_ex(handle: number, seed_glyphs_json: strin
  * before snapshot) so `PatchSyncEngine` can record derived edits without
  * running any TS recomposition or metrics-key loops.
  */
-export function doc_recompose_cascade_with_diff(handle: number, seed_glyphs_json: string, station_id: string | null | undefined, allowed_glyphs_json: string | null | undefined, preserve_glyphs_json: string | null | undefined, skip_self_glyphs_json: string | null | undefined, publish_mode: number): string;
+export function doc_recompose_cascade_with_diff(handle: number, seed_glyphs_json: string, station_id: string | null | undefined, allowed_glyphs_json: string | null | undefined, preserve_glyphs_json: string | null | undefined, skip_self_glyphs_json: string | null | undefined, skip_composites: boolean, publish_mode: number): string;
 
 /**
  * Rebuild automatic composites affected by kerning group membership changes.
@@ -313,9 +325,21 @@ export function doc_recompose_cascade_with_diff(handle: number, seed_glyphs_json
 export function doc_recompose_for_kerning_group_membership(handle: number, glyph_names_json: string, publish_mode: number): string;
 
 /**
+ * Same as `doc_recompose_for_kerning_group_membership`, returning compact per-layer diffs
+ * so `PatchSyncEngine` can record derived edits when recording is active.
+ */
+export function doc_recompose_for_kerning_group_membership_with_diff(handle: number, glyph_names_json: string, publish_mode: number): string;
+
+/**
  * Rebuild automatic composites affected by a kerning pair edit `(first_key, second_key)`.
  */
 export function doc_recompose_for_kerning_pair(handle: number, first_key: string, second_key: string, station_id: string | null | undefined, publish_mode: number): string;
+
+/**
+ * Same as `doc_recompose_for_kerning_pair`, returning compact per-layer diffs
+ * so `PatchSyncEngine` can record derived edits when recording is active.
+ */
+export function doc_recompose_for_kerning_pair_with_diff(handle: number, first_key: string, second_key: string, station_id: string | null | undefined, publish_mode: number): string;
 
 /**
  * Resolve effective LTR kerning between `(left_glyph, right_glyph)` at `station_id`.
@@ -859,6 +883,8 @@ export interface InitOutput {
     readonly doc_drawing_path_indices: (a: number, b: number, c: number) => [number, number];
     readonly doc_drawing_rsb: (a: number, b: number, c: number) => number;
     readonly doc_drawing_set_width: (a: number, b: number, c: number, d: number) => number;
+    readonly doc_get_automatic_component_target_anchor_options: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+    readonly doc_get_automatic_composition_layout: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly doc_get_f64: (a: number, b: number, c: number) => [number, number, number];
     readonly doc_get_path_json: (a: number, b: number, c: number) => [number, number, number, number];
     readonly doc_get_str: (a: number, b: number, c: number) => [number, number, number];
@@ -888,10 +914,12 @@ export interface InitOutput {
     readonly doc_publish_shared_active_font_delta: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly doc_publish_shared_preview_glyphs: (a: number, b: number, c: number) => [number, number, number];
     readonly doc_recompose_cascade: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
-    readonly doc_recompose_cascade_ex: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number) => [number, number, number, number];
-    readonly doc_recompose_cascade_with_diff: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number) => [number, number, number, number];
+    readonly doc_recompose_cascade_ex: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number) => [number, number, number, number];
+    readonly doc_recompose_cascade_with_diff: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number) => [number, number, number, number];
     readonly doc_recompose_for_kerning_group_membership: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+    readonly doc_recompose_for_kerning_group_membership_with_diff: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly doc_recompose_for_kerning_pair: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
+    readonly doc_recompose_for_kerning_pair_with_diff: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
     readonly doc_resolve_ltr_kerning: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => number;
     readonly doc_revision: (a: number) => number;
     readonly doc_set_f64: (a: number, b: number, c: number, d: number) => [number, number, number];

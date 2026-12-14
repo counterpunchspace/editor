@@ -263,7 +263,8 @@ describe('resting-drawing-json', () => {
             shapes: [{ nodes, closed: false }]
         });
         expect(editorDrawing.shapes[0].closed).toBe(false);
-        expect(editorDrawing.shapes[0].nodes).toBe(nodes);
+        expect(editorDrawing.shapes[0].nodes).toEqual(nodes);
+        expect(editorDrawing.shapes[0].nodes).not.toBe(nodes);
 
         const stale = { shapes: [{ nodes: [], closed: true }] };
         expect(() =>

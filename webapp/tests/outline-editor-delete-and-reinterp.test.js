@@ -780,7 +780,7 @@ describe('OutlineEditor mid-drag Escape / clearState / exitComponentEditing tran
         expect(bridge.abortTransaction).toHaveBeenCalledTimes(1);
         expect(bridge.abortTransaction).toHaveBeenCalledWith({
             restoreModel: true,
-            glyphNames: new Set()
+            glyphNames: new Set(['A'])
         });
         expect(bridge.beginTransaction).toHaveBeenCalledTimes(2);
         expect(bridge.getTxDepth()).toBe(1);

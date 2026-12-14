@@ -12,17 +12,22 @@
 use crate::kerning::{expand_kerning_operand, resolve_ltr_kerning, KerningSide};
 use crate::layer::FontLayer;
 use crate::metrics::{
-    apply_direct_lsb_at_y_delta, apply_direct_rsb_at_y, drawing_horizontal_slice_bounds,
-    drawing_lsb, drawing_rsb, drawing_station_id, effective_metrics_key, find_station_drawing,
-    parse_metrics_key, parse_metrics_key_with_glyphs, round_metric, translate_drawing_contents_x,
-    ParsedMetricsKey, SidebearingSide, COMPONENT_ALIGNMENT_KEY,
+    apply_direct_lsb_at_y_delta, apply_direct_rsb_at_y, drawing_bounds_transformed,
+    drawing_horizontal_slice_bounds, drawing_lsb, drawing_rsb, drawing_station_id,
+    effective_metrics_key, find_station_drawing, parse_metrics_key, parse_metrics_key_with_glyphs,
+    round_metric, translate_drawing_contents_x, ParsedMetricsKey, SidebearingSide,
+    COMPONENT_ALIGNMENT_KEY,
 };
 use babelfont::{Component, Glyph, GlyphCategory, Layer, Shape};
+use kurbo::{Affine, Point};
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 const METRIC_EPSILON: f64 = 1e-3;
+pub const COMPONENT_ANCHOR_KEY: &str = "com.schriftgestalt.Glyphs.componentAnchor";
+const CHAINED_BASE_ENTRY_ANCHOR: &str = "#entry";
+const CHAINED_BASE_EXIT_ANCHOR: &str = "#exit";
 
 /// Returns `true` when `component` explicitly carries `com.schriftgestalt.Glyphs.alignment == 1`.
 pub fn is_component_automatic(component: &Component) -> bool {
@@ -54,38 +59,84 @@ pub fn is_automatic_aligned_drawing(drawing: &Layer) -> bool {
 }
 
 /// Computed placement for one component in an automatic composite layout.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct ComponentPlacement {
     pub tx: f64,
     pub ty: f64,
     pub attached: bool,
+    pub has_attachment: bool,
 }
 
 /// Result of computing automatic component placement for a drawing.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AutomaticLayout {
     pub placements: Vec<ComponentPlacement>,
+    pub base_bounds: Option<[f64; 4]>,
+    pub base_advance_width: f64,
     pub derived_width: f64,
 }
 
-/// Collect effective anchors of a drawing (its own anchors plus anchors inherited
-/// from its components, transformed into this drawing's coordinate space).
-pub fn effective_anchors(
-    layer: &FontLayer,
-    drawing: &Layer,
-    station_id: Option<&str>,
-) -> HashMap<String, (f64, f64)> {
-    let mut visited = HashSet::new();
-    collect_effective_anchors(layer, drawing, station_id, &mut visited)
+/// Anchor family name (strip leading `_`, take prefix before first `_`).
+fn anchor_family(name: &str) -> Option<&str> {
+    if name.is_empty() {
+        return None;
+    }
+    let normalized = name.strip_prefix('_').unwrap_or(name);
+    if normalized.is_empty() {
+        return None;
+    }
+    Some(match normalized.find('_') {
+        Some(idx) => &normalized[..idx],
+        None => normalized,
+    })
 }
 
-fn collect_effective_anchors(
+/// Ordered candidate outgoing anchor names matching `incoming_name`'s anchor family.
+fn automatic_component_anchor_choices(
+    incoming_name: &str,
+    available_anchors: &HashMap<String, (f64, f64)>,
+    override_anchor_name: Option<&str>,
+) -> Vec<String> {
+    let Some(family) = anchor_family(incoming_name) else {
+        return Vec::new();
+    };
+    let mut matches: Vec<String> = available_anchors
+        .keys()
+        .filter(|name| anchor_family(name.as_str()) == Some(family))
+        .cloned()
+        .collect();
+    if matches.len() <= 1 {
+        return matches;
+    }
+    matches.sort_by(|left, right| {
+        if override_anchor_name == Some(left.as_str()) {
+            return std::cmp::Ordering::Less;
+        }
+        if override_anchor_name == Some(right.as_str()) {
+            return std::cmp::Ordering::Greater;
+        }
+        if left == family {
+            return std::cmp::Ordering::Less;
+        }
+        if right == family {
+            return std::cmp::Ordering::Greater;
+        }
+        left.cmp(right)
+    });
+    matches
+}
+
+/// Collect effective anchors of a drawing (its own anchors plus anchors inherited
+/// from its components, transformed into this drawing's coordinate space),
+/// preserving insertion order so incoming-anchor resolution matches TS.
+fn collect_effective_anchors_ordered(
     layer: &FontLayer,
     drawing: &Layer,
     station_id: Option<&str>,
     visited: &mut HashSet<String>,
-) -> HashMap<String, (f64, f64)> {
-    let mut anchors: HashMap<String, (f64, f64)> = HashMap::new();
+) -> Vec<(String, (f64, f64))> {
+    let mut order: Vec<String> = Vec::new();
+    let mut map: HashMap<String, (f64, f64)> = HashMap::new();
 
     // Inherit from components first (explicit anchors on the drawing override)
     for shape in &drawing.shapes {
@@ -98,12 +149,15 @@ fn collect_effective_anchors(
                     .and_then(|sid| find_station_drawing(ref_glyph, sid))
                     .or_else(|| ref_glyph.layers.iter().find(|d| !d.is_background));
                 if let Some(rd) = ref_drawing {
-                    let sub = collect_effective_anchors(layer, rd, station_id, visited);
+                    let sub = collect_effective_anchors_ordered(layer, rd, station_id, visited);
                     let affine = comp.transform.as_affine();
                     for (name, (ax, ay)) in sub {
                         if !name.starts_with('_') {
-                            let pt = affine * kurbo::Point::new(ax, ay);
-                            anchors.insert(name, (pt.x, pt.y));
+                            let pt = affine * Point::new(ax, ay);
+                            if !map.contains_key(&name) {
+                                order.push(name.clone());
+                            }
+                            map.insert(name, (pt.x, pt.y));
                         }
                     }
                 }
@@ -114,11 +168,91 @@ fn collect_effective_anchors(
 
     for anc in &drawing.anchors {
         if !anc.name.is_empty() {
-            anchors.insert(anc.name.clone(), (anc.x, anc.y));
+            if !map.contains_key(&anc.name) {
+                order.push(anc.name.clone());
+            }
+            map.insert(anc.name.clone(), (anc.x, anc.y));
         }
     }
 
-    anchors
+    order
+        .into_iter()
+        .filter_map(|name| map.remove(&name).map(|pos| (name, pos)))
+        .collect()
+}
+
+/// Collect effective anchors of a drawing (its own anchors plus anchors inherited
+/// from its components, transformed into this drawing's coordinate space).
+pub fn effective_anchors(
+    layer: &FontLayer,
+    drawing: &Layer,
+    station_id: Option<&str>,
+) -> HashMap<String, (f64, f64)> {
+    let mut visited = HashSet::new();
+    collect_effective_anchors_ordered(layer, drawing, station_id, &mut visited)
+        .into_iter()
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttachmentKind {
+    ChainedBase,
+    Mark,
+}
+
+struct ResolvedAttachment {
+    source_pos: (f64, f64),
+    target_pos: (f64, f64),
+    kind: AttachmentKind,
+}
+
+fn resolve_component_attachment(
+    ref_anchors: &[(String, (f64, f64))],
+    available_anchors: &HashMap<String, (f64, f64)>,
+    override_anchor_name: Option<&str>,
+) -> Option<ResolvedAttachment> {
+    if let Some((_, entry_pos)) = ref_anchors
+        .iter()
+        .find(|(name, _)| name == CHAINED_BASE_ENTRY_ANCHOR)
+    {
+        if let Some(&exit_pos) = available_anchors.get(CHAINED_BASE_EXIT_ANCHOR) {
+            return Some(ResolvedAttachment {
+                source_pos: *entry_pos,
+                target_pos: exit_pos,
+                kind: AttachmentKind::ChainedBase,
+            });
+        }
+    }
+
+    for (name, pos) in ref_anchors {
+        if !name.starts_with('_') {
+            continue;
+        }
+        let choices =
+            automatic_component_anchor_choices(name, available_anchors, override_anchor_name);
+        if choices.is_empty() {
+            continue;
+        }
+        let preferred = match override_anchor_name {
+            Some(ov) if choices.iter().any(|c| c == ov) => ov,
+            _ => choices[0].as_str(),
+        };
+        if let Some(&target_pos) = available_anchors.get(preferred) {
+            return Some(ResolvedAttachment {
+                source_pos: *pos,
+                target_pos,
+                kind: AttachmentKind::Mark,
+            });
+        }
+    }
+
+    None
+}
+
+fn component_override_anchor(comp: &Component) -> Option<&str> {
+    comp.format_specific
+        .get(COMPONENT_ANCHOR_KEY)
+        .and_then(|v| v.as_str())
 }
 
 /// Compute automatic placement for a component-only drawing (works for both already-automatic
@@ -142,101 +276,6 @@ pub fn compute_automatic_layout(
 
     let station_id = drawing_station_id(drawing);
 
-    // Single standalone component must not be a Mark
-    if components.len() == 1 {
-        let ref_glyph = layer.get_glyph(&components[0].reference)?;
-        if ref_glyph.category == GlyphCategory::Mark {
-            return None;
-        }
-    }
-
-    let mut placements = Vec::with_capacity(components.len());
-    let mut accumulated_anchors: HashMap<String, (f64, f64)> = HashMap::new();
-    let mut cursor_x = 0.0_f64;
-    let mut last_base_name: Option<SmolStr> = None;
-
-    for (idx, comp) in components.iter().enumerate() {
-        let ref_glyph = layer.get_glyph(&comp.reference)?;
-        let ref_drawing = station_id
-            .and_then(|sid| find_station_drawing(ref_glyph, sid))
-            .or_else(|| ref_glyph.layers.iter().find(|d| !d.is_background))?;
-
-        let ref_anchors = effective_anchors(layer, ref_drawing, station_id);
-
-        if idx == 0 {
-            placements.push(ComponentPlacement {
-                tx: 0.0,
-                ty: 0.0,
-                attached: false,
-            });
-            cursor_x = ref_drawing.width as f64;
-            last_base_name = Some(comp.reference.clone());
-            for (name, pos) in ref_anchors {
-                if !name.starts_with('_') {
-                    accumulated_anchors.insert(name, pos);
-                }
-            }
-            continue;
-        }
-
-        // Look for matching `_<anchor>` -> `<anchor>` attachment
-        let mut attachment: Option<(f64, f64)> = None;
-        let mut mark_entry_names: Vec<&String> =
-            ref_anchors.keys().filter(|k| k.starts_with('_')).collect();
-        mark_entry_names.sort();
-        for mark_anc_name in mark_entry_names {
-            let base_anc_name = &mark_anc_name[1..];
-            if let (Some(&(bx, by)), Some(&(mx, my))) = (
-                accumulated_anchors.get(base_anc_name),
-                ref_anchors.get(mark_anc_name),
-            ) {
-                attachment = Some((bx - mx, by - my));
-                break;
-            }
-        }
-
-        if let Some((tx, ty)) = attachment {
-            placements.push(ComponentPlacement {
-                tx,
-                ty,
-                attached: true,
-            });
-            for (name, (ax, ay)) in ref_anchors {
-                if !name.starts_with('_') {
-                    accumulated_anchors.insert(name, (ax + tx, ay + ty));
-                }
-            }
-        } else if ref_glyph.category != GlyphCategory::Mark {
-            // Unattached consecutive non-mark base (automatic ligature)
-            let kern = match (&last_base_name, station_id) {
-                (Some(prev), Some(sid)) => resolve_ltr_kerning(layer, sid, prev, &comp.reference),
-                _ => 0.0,
-            };
-            let tx = cursor_x + kern;
-            let ty = 0.0;
-            placements.push(ComponentPlacement {
-                tx,
-                ty,
-                attached: false,
-            });
-            cursor_x = tx + ref_drawing.width as f64;
-            last_base_name = Some(comp.reference.clone());
-            for (name, (ax, ay)) in ref_anchors {
-                if !name.starts_with('_') {
-                    accumulated_anchors.insert(name, (ax + tx, ay + ty));
-                }
-            }
-        } else {
-            // Unattached mark with no matching anchor: preserve current translation
-            placements.push(ComponentPlacement {
-                tx: comp.transform.translation.0,
-                ty: comp.transform.translation.1,
-                attached: false,
-            });
-        }
-    }
-
-    // Apply relative `=+/-=` metrics-key width offsets if present on this automatic composite
     let left_offset = effective_metrics_key(glyph, drawing, SidebearingSide::Left)
         .and_then(|k| parse_metrics_key(&k))
         .and_then(|p| match p {
@@ -252,12 +291,250 @@ pub fn compute_automatic_layout(
         })
         .unwrap_or(0.0);
 
-    let derived_width = cursor_x + left_offset + right_offset;
+    let mut placements = Vec::with_capacity(components.len());
+    let mut available_anchors: HashMap<String, (f64, f64)> = HashMap::new();
+    let mut base_bounds: Option<[f64; 4]> = None;
+    let mut base_advance_width = 0.0_f64;
+    let mut base_advance_cursor = 0.0_f64;
+    let mut base_advance_min_x: Option<f64> = None;
+    let mut base_advance_max_x: Option<f64> = None;
+    let mut prev_unattached_base: Option<SmolStr> = None;
+
+    for comp in &components {
+        let Some(ref_glyph) = layer.get_glyph(&comp.reference) else {
+            placements.push(ComponentPlacement {
+                tx: 0.0,
+                ty: 0.0,
+                attached: false,
+                has_attachment: false,
+            });
+            continue;
+        };
+        let Some(ref_drawing) = station_id
+            .and_then(|sid| find_station_drawing(ref_glyph, sid))
+            .or_else(|| ref_glyph.layers.iter().find(|d| !d.is_background))
+        else {
+            placements.push(ComponentPlacement {
+                tx: 0.0,
+                ty: 0.0,
+                attached: false,
+                has_attachment: false,
+            });
+            continue;
+        };
+
+        let mut visited = HashSet::new();
+        let ref_anchors =
+            collect_effective_anchors_ordered(layer, ref_drawing, station_id, &mut visited);
+
+        let orig_coeffs = comp.transform.as_affine().as_coeffs();
+        let base_affine = Affine::new([
+            orig_coeffs[0],
+            orig_coeffs[1],
+            orig_coeffs[2],
+            orig_coeffs[3],
+            0.0,
+            0.0,
+        ]);
+
+        let attachment = resolve_component_attachment(
+            &ref_anchors,
+            &available_anchors,
+            component_override_anchor(comp),
+        );
+
+        let mut sticky_first_base_x = orig_coeffs[4];
+        if base_advance_cursor == 0.0
+            && left_offset.abs() > METRIC_EPSILON
+            && (sticky_first_base_x - left_offset).abs() <= METRIC_EPSILON
+        {
+            sticky_first_base_x = 0.0;
+        }
+
+        let is_unattached_base = attachment.is_none();
+        let kern_delta = if is_unattached_base {
+            match (&prev_unattached_base, station_id) {
+                (Some(prev), Some(sid)) => resolve_ltr_kerning(layer, sid, prev, &comp.reference),
+                _ => 0.0,
+            }
+        } else {
+            0.0
+        };
+
+        let (tx, ty, attached, has_attachment, contributes_base_metrics) = match attachment {
+            Some(att) => {
+                let src_pt = base_affine * Point::new(att.source_pos.0, att.source_pos.1);
+                (
+                    att.target_pos.0 - src_pt.x,
+                    att.target_pos.1 - src_pt.y,
+                    att.kind == AttachmentKind::Mark,
+                    true,
+                    att.kind == AttachmentKind::ChainedBase,
+                )
+            }
+            None => {
+                let tx = if base_advance_cursor == 0.0 {
+                    sticky_first_base_x
+                } else {
+                    round_metric(base_advance_cursor + kern_delta) as f64
+                };
+                (tx, orig_coeffs[5], false, false, true)
+            }
+        };
+
+        let rounded_tx = round_metric(tx) as f64;
+        let rounded_ty = round_metric(ty) as f64;
+
+        placements.push(ComponentPlacement {
+            tx: rounded_tx,
+            ty: rounded_ty,
+            attached,
+            has_attachment,
+        });
+
+        if is_unattached_base {
+            prev_unattached_base = Some(comp.reference.clone());
+        }
+
+        let applied_affine = Affine::new([
+            orig_coeffs[0],
+            orig_coeffs[1],
+            orig_coeffs[2],
+            orig_coeffs[3],
+            tx,
+            ty,
+        ]);
+
+        if contributes_base_metrics {
+            if let Some((bx0, by0, bx1, by1)) =
+                drawing_bounds_transformed(layer, ref_drawing, applied_affine)
+            {
+                base_bounds = Some(match base_bounds {
+                    Some([x0, y0, x1, y1]) => [x0.min(bx0), y0.min(by0), x1.max(bx1), y1.max(by1)],
+                    None => [bx0, by0, bx1, by1],
+                });
+            }
+
+            let adv_start = applied_affine * Point::new(0.0, 0.0);
+            let adv_end = applied_affine * Point::new(ref_drawing.width as f64, 0.0);
+            let adv_min = adv_start.x.min(adv_end.x);
+            let adv_max = adv_start.x.max(adv_end.x);
+
+            base_advance_min_x = Some(match base_advance_min_x {
+                Some(v) => v.min(adv_min),
+                None => adv_min,
+            });
+            base_advance_max_x = Some(match base_advance_max_x {
+                Some(v) => v.max(adv_max),
+                None => adv_max,
+            });
+            base_advance_cursor = round_metric(base_advance_cursor.max(adv_max)) as f64;
+            base_advance_width = round_metric(
+                base_advance_max_x.unwrap_or(0.0) - base_advance_min_x.unwrap_or(0.0),
+            ) as f64;
+        }
+
+        for (name, (ax, ay)) in ref_anchors {
+            if !name.starts_with('_') {
+                let pt = applied_affine * Point::new(ax, ay);
+                available_anchors.insert(name, (pt.x, pt.y));
+            }
+        }
+    }
+
+    let derived_width = round_metric(base_advance_width + left_offset + right_offset) as f64;
 
     Some(AutomaticLayout {
         placements,
+        base_bounds,
+        base_advance_width,
         derived_width,
     })
+}
+
+/// Return the ordered list of candidate target anchor names on preceding components
+/// for `comp_idx` in an automatic-aligned drawing.
+pub fn automatic_component_target_anchor_options(
+    layer: &FontLayer,
+    glyph: &Glyph,
+    drawing: &Layer,
+    comp_idx: usize,
+) -> Vec<String> {
+    if !is_automatic_aligned_drawing(drawing) {
+        return Vec::new();
+    }
+    let components: Vec<&Component> = drawing
+        .shapes
+        .iter()
+        .filter_map(|s| match s {
+            Shape::Component(c) => Some(c),
+            _ => None,
+        })
+        .collect();
+    if comp_idx >= components.len() {
+        return Vec::new();
+    }
+    let Some(layout) = compute_automatic_layout(layer, glyph, drawing) else {
+        return Vec::new();
+    };
+    let station_id = drawing_station_id(drawing);
+    let mut available_anchors: HashMap<String, (f64, f64)> = HashMap::new();
+
+    for (idx, comp) in components.iter().take(comp_idx).enumerate() {
+        let Some(placement) = layout.placements.get(idx) else {
+            continue;
+        };
+        let Some(ref_glyph) = layer.get_glyph(&comp.reference) else {
+            continue;
+        };
+        let Some(ref_drawing) = station_id
+            .and_then(|sid| find_station_drawing(ref_glyph, sid))
+            .or_else(|| ref_glyph.layers.iter().find(|d| !d.is_background))
+        else {
+            continue;
+        };
+        let mut coeffs = comp.transform.as_affine().as_coeffs();
+        coeffs[4] = placement.tx;
+        coeffs[5] = placement.ty;
+        let applied = Affine::new(coeffs);
+        let mut visited = HashSet::new();
+        for (name, (ax, ay)) in
+            collect_effective_anchors_ordered(layer, ref_drawing, station_id, &mut visited)
+        {
+            if !name.starts_with('_') {
+                let pt = applied * Point::new(ax, ay);
+                available_anchors.insert(name, (pt.x, pt.y));
+            }
+        }
+    }
+
+    let target_comp = components[comp_idx];
+    let Some(ref_glyph) = layer.get_glyph(&target_comp.reference) else {
+        return Vec::new();
+    };
+    let Some(ref_drawing) = station_id
+        .and_then(|sid| find_station_drawing(ref_glyph, sid))
+        .or_else(|| ref_glyph.layers.iter().find(|d| !d.is_background))
+    else {
+        return Vec::new();
+    };
+    let mut visited = HashSet::new();
+    let ref_anchors =
+        collect_effective_anchors_ordered(layer, ref_drawing, station_id, &mut visited);
+    for (name, _) in &ref_anchors {
+        if !name.starts_with('_') {
+            continue;
+        }
+        let choices = automatic_component_anchor_choices(
+            name,
+            &available_anchors,
+            component_override_anchor(target_comp),
+        );
+        if !choices.is_empty() {
+            return choices;
+        }
+    }
+    Vec::new()
 }
 
 /// Collect direct glyph names that reference `component_glyph_name`.
@@ -401,6 +678,7 @@ pub struct RecomposeOptions<'a> {
     pub allowed_glyphs: Option<&'a HashSet<SmolStr>>,
     pub preserve_glyphs: Option<&'a HashSet<SmolStr>>,
     pub skip_self_glyphs: Option<&'a HashSet<SmolStr>>,
+    pub skip_composites: bool,
 }
 
 /// Same as [`recompose_cascade`], but reuses precomputed [`DependencyMaps`] for
@@ -454,7 +732,9 @@ pub fn recompose_cascade_with_options(
                 .skip_self_glyphs
                 .is_some_and(|set| set.contains(seed));
         if allow_self {
-            if recompute_single_glyph_automatic_drawings(layer, seed, station_filter) {
+            if !options.skip_composites
+                && recompute_single_glyph_automatic_drawings(layer, seed, station_filter)
+            {
                 mutated.insert(seed.clone());
             }
             if recompute_single_glyph_metrics_keys(layer, seed, station_filter) {
@@ -477,43 +757,46 @@ pub fn recompose_cascade_with_options(
         }
 
         // 1. Automatic composite dependents of `source`
-        if let Some(comp_deps) = comp_rev.get(&source) {
-            for dep in comp_deps {
-                if options
-                    .allowed_glyphs
-                    .is_some_and(|set| !set.contains(dep))
-                {
-                    continue;
-                }
-                if options
-                    .preserve_glyphs
-                    .is_some_and(|set| set.contains(dep))
-                {
-                    continue;
-                }
-                let is_auto = layer.get_glyph(dep).is_some_and(|g| {
-                    g.layers.iter().any(|d| {
-                        station_filter.map_or(true, |sid| drawing_station_id(d) == Some(sid))
-                            && is_automatic_aligned_drawing(d)
-                    })
-                });
-                if !is_auto {
-                    let metrics_changed =
-                        recompute_single_glyph_metrics_keys(layer, dep, station_filter);
-                    if metrics_changed {
-                        mutated.insert(dep.clone());
-                        if queued.insert(dep.clone()) {
-                            queue.push_back(dep.clone());
-                        }
+        if !options.skip_composites {
+            if let Some(comp_deps) = comp_rev.get(&source) {
+                for dep in comp_deps {
+                    if options
+                        .allowed_glyphs
+                        .is_some_and(|set| !set.contains(dep))
+                    {
+                        continue;
                     }
-                    continue;
-                }
-                let changed = recompute_single_glyph_automatic_drawings(layer, dep, station_filter);
-                if changed {
-                    mutated.insert(dep.clone());
-                }
-                if queued.insert(dep.clone()) {
-                    queue.push_back(dep.clone());
+                    if options
+                        .preserve_glyphs
+                        .is_some_and(|set| set.contains(dep))
+                    {
+                        continue;
+                    }
+                    let is_auto = layer.get_glyph(dep).is_some_and(|g| {
+                        g.layers.iter().any(|d| {
+                            station_filter.map_or(true, |sid| drawing_station_id(d) == Some(sid))
+                                && is_automatic_aligned_drawing(d)
+                        })
+                    });
+                    if !is_auto {
+                        let metrics_changed =
+                            recompute_single_glyph_metrics_keys(layer, dep, station_filter);
+                        if metrics_changed {
+                            mutated.insert(dep.clone());
+                            if queued.insert(dep.clone()) {
+                                queue.push_back(dep.clone());
+                            }
+                        }
+                        continue;
+                    }
+                    let changed =
+                        recompute_single_glyph_automatic_drawings(layer, dep, station_filter);
+                    if changed {
+                        mutated.insert(dep.clone());
+                    }
+                    if queued.insert(dep.clone()) {
+                        queue.push_back(dep.clone());
+                    }
                 }
             }
         }
@@ -620,6 +903,15 @@ fn recompute_single_glyph_metrics_keys(
         Vec::new();
     for (idx, drawing) in glyph_snapshot.layers.iter().enumerate() {
         if drawing.is_background || is_automatic_aligned_drawing(drawing) {
+            continue;
+        }
+        let is_default_station = matches!(&drawing.master, babelfont::LayerType::DefaultForMaster(_));
+        let is_brace_drawing = matches!(&drawing.master, babelfont::LayerType::AssociatedWithMaster(_))
+            && drawing
+                .location
+                .as_ref()
+                .is_some_and(|loc| loc.iter().next().is_some());
+        if !is_default_station && !is_brace_drawing {
             continue;
         }
         let sid = drawing_station_id(drawing);
@@ -768,7 +1060,7 @@ fn resolve_metrics_key_value(
                 Some((metrics_op, operand)) => metrics_op.apply(base_val, operand)?,
                 None => base_val,
             };
-            Some((resolved, offset_y))
+            Some((round_metric(resolved) as f64, offset_y))
         }
     }
 }
@@ -804,22 +1096,20 @@ pub fn recompose_for_kerning_pair(
                         return false;
                     }
                 }
-                let comps: Vec<&Component> = d
+                let Some(layout) = compute_automatic_layout(layer, glyph, d) else {
+                    return false;
+                };
+                let unattached_refs: Vec<&SmolStr> = d
                     .shapes
                     .iter()
-                    .filter_map(|s| match s {
-                        Shape::Component(c) => Some(c),
+                    .zip(layout.placements.iter())
+                    .filter_map(|(s, p)| match s {
+                        Shape::Component(c) if !p.has_attachment => Some(&c.reference),
                         _ => None,
                     })
-                    .filter(|c| {
-                        layer
-                            .get_glyph(&c.reference)
-                            .is_some_and(|g| g.category != babelfont::GlyphCategory::Mark)
-                    })
                     .collect();
-                comps.windows(2).any(|pair| {
-                    first_glyphs.contains(&pair[0].reference)
-                        && second_glyphs.contains(&pair[1].reference)
+                unattached_refs.windows(2).any(|pair| {
+                    first_glyphs.contains(pair[0]) && second_glyphs.contains(pair[1])
                 })
             });
             if matches {
@@ -888,6 +1178,17 @@ pub fn preflight_manual_component_conversion(layer: &FontLayer) -> ManualConvers
         }
 
         let all_match = fg.iter().all(|d| {
+            // Single standalone component must not be a Mark for manual-to-auto conversion
+            if d.shapes.len() == 1 {
+                if let Some(Shape::Component(c)) = d.shapes.first() {
+                    if layer
+                        .get_glyph(&c.reference)
+                        .is_none_or(|rg| rg.category == GlyphCategory::Mark)
+                    {
+                        return false;
+                    }
+                }
+            }
             let Some(layout) = compute_automatic_layout(layer, glyph, d) else {
                 return false;
             };

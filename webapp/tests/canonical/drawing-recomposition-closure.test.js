@@ -472,7 +472,17 @@ describe('lean cascading layer recomposition', () => {
                             id: 'a0',
                             width: 500,
                             master: { type: 'DefaultForMaster', master: 'M0' },
-                            shapes: [makeRectPath(50, 0, 450, 700)],
+                            shapes: [
+                                {
+                                    nodes: [
+                                        { x: 50, y: 0, nodetype: 'Line' },
+                                        { x: 450, y: 0, nodetype: 'Line' },
+                                        { x: 450, y: 700, nodetype: 'Line' },
+                                        { x: 50, y: 700, nodetype: 'Line' }
+                                    ],
+                                    closed: true
+                                }
+                            ],
                             anchors: [{ name: 'top', x: 250, y: 700 }],
                             guides: [],
                             format_specific: {}
@@ -640,7 +650,17 @@ describe('lean cascading layer recomposition', () => {
                             id: 'ss0',
                             width: 500,
                             master: { type: 'DefaultForMaster', master: 'M0' },
-                            shapes: [makeRectPath(50, 0, 450, 700)],
+                            shapes: [
+                                {
+                                    nodes: [
+                                        { x: 50, y: 0, nodetype: 'Line' },
+                                        { x: 450, y: 0, nodetype: 'Line' },
+                                        { x: 450, y: 700, nodetype: 'Line' },
+                                        { x: 50, y: 700, nodetype: 'Line' }
+                                    ],
+                                    closed: true
+                                }
+                            ],
                             anchors: [],
                             guides: [],
                             format_specific: {}
@@ -884,6 +904,7 @@ describe('lean cascading layer recomposition', () => {
 
     test('finalizer writes only recomposed dependents for width cascade', () => {
         const fontJson = {
+            upm: 1000,
             masters: [makeStation()],
             glyphs: [
                 {
@@ -897,7 +918,17 @@ describe('lean cascading layer recomposition', () => {
                                 master: 'M0'
                             },
                             anchors: [],
-                            shapes: []
+                            shapes: [
+                                {
+                                    nodes: [
+                                        { x: 50, y: 0, nodetype: 'Line' },
+                                        { x: 450, y: 0, nodetype: 'Line' },
+                                        { x: 450, y: 700, nodetype: 'Line' },
+                                        { x: 50, y: 700, nodetype: 'Line' }
+                                    ],
+                                    closed: true
+                                }
+                            ]
                         }
                     ]
                 },
@@ -912,7 +943,7 @@ describe('lean cascading layer recomposition', () => {
                                 master: 'M0'
                             },
                             anchors: [],
-                            shapes: []
+                            shapes: [makeComponent('a', { auto: false })]
                         }
                     ]
                 },
@@ -927,12 +958,13 @@ describe('lean cascading layer recomposition', () => {
                                 master: 'M0'
                             },
                             anchors: [],
-                            shapes: []
+                            shapes: [makeComponent('a', { auto: true })]
                         }
                     ]
                 },
                 {
                     name: 'n',
+                    format_specific: { metric_right: '=a' },
                     layers: [
                         {
                             id: 'n0',
@@ -942,73 +974,30 @@ describe('lean cascading layer recomposition', () => {
                                 master: 'M0'
                             },
                             anchors: [],
-                            shapes: []
+                            shapes: [
+                                {
+                                    nodes: [
+                                        { x: 50, y: 0, nodetype: 'Line' },
+                                        { x: 430, y: 0, nodetype: 'Line' },
+                                        { x: 430, y: 700, nodetype: 'Line' },
+                                        { x: 50, y: 700, nodetype: 'Line' }
+                                    ],
+                                    closed: true
+                                }
+                            ]
                         }
                     ]
                 }
             ]
         };
         const bridge = new ChangeBridge('lean-cascade-test');
-        bridge.initFromJson(fontJson);
-
-        fontJson.glyphs[0].layers[0].width = 560;
-
-        const sourceDrawing = {
-            id: 'a0',
-            getMatchingDrawingOnGlyph: jest.fn((glyphName) => {
-                if (glyphName === 'adieresisManual') return { id: 'adm0' };
-                if (glyphName === 'adieresisAuto') return { id: 'ada0' };
-                if (glyphName === 'n') return { id: 'n0' };
-                return null;
-            })
-        };
+        bridge.initFromJson(JSON.parse(JSON.stringify(fontJson)));
+        const fontModel = Font.fromData(fontJson);
+        fontModel.findGlyph('a').drawings[0].data.width = 560;
 
         window.fontManager = {
             currentFont: {
-                fontModel: {
-                    findGlyph: jest.fn((glyphName) => {
-                        if (glyphName === 'a') {
-                            return {
-                                findDrawingById: jest.fn((drawingId) =>
-                                    drawingId === 'a0' ? sourceDrawing : null
-                                )
-                            };
-                        }
-                        const drawingIdByGlyph = {
-                            adieresisManual: 'adm0',
-                            adieresisAuto: 'ada0',
-                            n: 'n0'
-                        };
-                        const drawingId = drawingIdByGlyph[glyphName];
-                        if (!drawingId) {
-                            return null;
-                        }
-                        return {
-                            findDrawingById: jest.fn((id) =>
-                                id === drawingId ? { id: drawingId } : null
-                            )
-                        };
-                    }),
-                    collectComponentDependentGlyphs: jest.fn(
-                        () => new Set(['adieresisManual', 'adieresisAuto'])
-                    ),
-                    rebuildAutomaticCompositesForGlyphs: jest.fn(() => {
-                        bridge
-                            .getDocView()
-                            .glyphs.find(
-                                (glyph) => glyph.name === 'adieresisAuto'
-                            ).layers[0].width = 560;
-                        return new Set(['adieresisAuto']);
-                    }),
-                    recomputeMetricsKeys: jest.fn(() => {
-                        bridge
-                            .getDocView()
-                            .glyphs.find(
-                                (glyph) => glyph.name === 'n'
-                            ).layers[0].width = 540;
-                        return new Set(['n']);
-                    })
-                }
+                fontModel
             }
         };
 
@@ -1026,13 +1015,7 @@ describe('lean cascading layer recomposition', () => {
             expect.arrayContaining(['adieresisAuto', 'n'])
         );
         expect(glyphNames).not.toContain('adieresisManual');
-        expect(
-            window.fontManager.currentFont.fontModel
-                .rebuildAutomaticCompositesForGlyphs
-        ).toHaveBeenCalled();
-        expect(
-            window.fontManager.currentFont.fontModel.recomputeMetricsKeys
-        ).toHaveBeenCalled();
+        fontModel.close();
     });
 
     test('finalizer does not run metrics for anchor-only packets', () => {
@@ -1072,47 +1055,15 @@ describe('lean cascading layer recomposition', () => {
             ]
         };
         const bridge = new ChangeBridge('lean-anchor-cascade-test');
-        bridge.initFromJson(fontJson);
-
-        bridge.getDocView().glyphs[0].layers[0].anchors = [
+        bridge.initFromJson(JSON.parse(JSON.stringify(fontJson)));
+        const fontModel = Font.fromData(fontJson);
+        fontModel.findGlyph('a').drawings[0].data.anchors = [
             { name: 'orphan', x: 9, y: 9 }
         ];
 
-        const sourceDrawing = {
-            id: 'a0',
-            getMatchingDrawingOnGlyph: jest.fn((glyphName) =>
-                glyphName === 'adieresisManual' ? { id: 'adm0' } : null
-            )
-        };
-
         window.fontManager = {
             currentFont: {
-                fontModel: {
-                    findGlyph: jest.fn((glyphName) => {
-                        if (glyphName === 'a') {
-                            return {
-                                findDrawingById: jest.fn((drawingId) =>
-                                    drawingId === 'a0' ? sourceDrawing : null
-                                )
-                            };
-                        }
-                        if (glyphName === 'adieresisManual') {
-                            return {
-                                findDrawingById: jest.fn((drawingId) =>
-                                    drawingId === 'adm0' ? { id: 'adm0' } : null
-                                )
-                            };
-                        }
-                        return null;
-                    }),
-                    collectComponentDependentGlyphs: jest.fn(
-                        () => new Set(['adieresisManual'])
-                    ),
-                    rebuildAutomaticCompositesForGlyphs: jest.fn(
-                        () => new Set()
-                    ),
-                    recomputeMetricsKeys: jest.fn(() => new Set(['n']))
-                }
+                fontModel
             }
         };
 
@@ -1126,13 +1077,10 @@ describe('lean cascading layer recomposition', () => {
         ]);
 
         expect(operations).toEqual([]);
-        expect(
-            window.fontManager.currentFont.fontModel.recomputeMetricsKeys
-        ).not.toHaveBeenCalled();
-        expect(
-            window.fontManager.currentFont.fontModel
-                .rebuildAutomaticCompositesForGlyphs
-        ).toHaveBeenCalled();
+        expect(fontModel.findGlyph('adieresisManual').drawings[0].width).toBe(
+            520
+        );
+        fontModel.close();
     });
 });
 

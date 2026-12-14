@@ -2266,7 +2266,14 @@ export class OutlineEditor {
             return null;
         }
 
-        return fontModel.findGlyph(glyphName) ?? null;
+        if (typeof fontModel.findGlyph === 'function') {
+            return fontModel.findGlyph(glyphName) ?? null;
+        }
+        return (
+            (fontModel.glyphs as any[])?.find(
+                (g: any) => g?.name === glyphName
+            ) ?? null
+        );
     }
 
     private getGlyphViewByName(
@@ -22579,7 +22586,7 @@ export class OutlineEditor {
                 this.selectedGuideHandle
             ) {
                 e.preventDefault();
-                void this.deleteSelectedNodes();
+                await this.deleteSelectedNodes();
                 return;
             }
         }

@@ -92,7 +92,7 @@ function legacyDocumentSet() {
         doc.destroy();
         return { documentId: document.documentId, bytes };
     });
-    const fontJson = writer.getFontJsonSnapshot();
+    const fontJson = JSON.parse(JSON.stringify(writer.getFontJsonSnapshot()));
     writer.destroy?.();
     return { documents, fontJson, spaceId };
 }

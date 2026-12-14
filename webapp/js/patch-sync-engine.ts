@@ -12114,7 +12114,9 @@ export class PatchSyncEngine {
     }
 
     runWithoutRecording<T>(fn: () => T): T {
-        return this._runWithApplyKind(ApplyKind.Silent, fn);
+        return withSuppressedModelRecording(() =>
+            this._runWithApplyKind(ApplyKind.Silent, fn)
+        );
     }
 
     // ── Bulk sync (after drag / external mutation) ───────────────
@@ -15673,13 +15675,15 @@ export class PatchSyncEngine {
                 }
             );
             if (!glyphSnapshot) {
+                const fallbackExisting =
+                    existingGlyph ?? findExistingGlyph(glyphName, glyphId);
                 const existingId =
                     glyphId ||
-                    (typeof existingGlyph?.id === 'string'
-                        ? existingGlyph.id
+                    (typeof fallbackExisting?.id === 'string'
+                        ? fallbackExisting.id
                         : '');
                 if (
-                    existingGlyph &&
+                    fallbackExisting &&
                     (!existingId ||
                         (!dropGlyphIds.has(existingId) &&
                             !reconstructedIds.has(existingId)))
@@ -15687,7 +15691,7 @@ export class PatchSyncEngine {
                     reconstructed.push({
                         glyphName,
                         glyphId,
-                        glyphSnapshot: existingGlyph,
+                        glyphSnapshot: fallbackExisting,
                         preserveExisting: true
                     });
                     reconstructedNames.add(glyphName);

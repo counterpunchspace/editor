@@ -689,15 +689,76 @@ impl GlyphSlot {
             Self::Raw(v) => {
                 let mut norm = (**v).clone();
                 if let Some(obj) = norm.as_object_mut() {
-                    if !obj.contains_key("category") {
-                        obj.insert("category".to_string(), Value::String("Base".to_string()));
+                    match obj.get("category").and_then(Value::as_str) {
+                        Some("Base" | "Mark" | "Ligature" | "Unknown") => {}
+                        _ => {
+                            obj.insert("category".to_string(), Value::String("Base".to_string()));
+                        }
+                    }
+                    if !obj.contains_key("exported") {
+                        obj.insert("exported".to_string(), Value::Bool(true));
                     }
                     if let Some(layers) = obj.get_mut("layers").and_then(Value::as_array_mut) {
                         for layer in layers {
+                            if let Some(lo) = layer.as_object_mut() {
+                                lo.entry("width").or_insert_with(|| serde_json::json!(0.0));
+                                match lo.get("master") {
+                                    None => {
+                                        lo.insert(
+                                            "master".to_string(),
+                                            Value::String("FreeFloating".to_string()),
+                                        );
+                                    }
+                                    Some(Value::String(s))
+                                        if s != "FreeFloating" =>
+                                    {
+                                        let m = s.clone();
+                                        lo.insert(
+                                            "master".to_string(),
+                                            serde_json::json!({
+                                                "type": "DefaultForMaster",
+                                                "master": m,
+                                            }),
+                                        );
+                                    }
+                                    _ => {}
+                                }
+                            }
                             if let Some(shapes) =
                                 layer.get_mut("shapes").and_then(Value::as_array_mut)
                             {
                                 for shape in shapes {
+                                    // Unwrap tagged-union `{ Path: ... }` / `{ Component: ... }`
+                                    if let Some(so) = shape.as_object() {
+                                        if so.len() == 1 {
+                                            if let Some(inner) = so.get("Path").or_else(|| so.get("Component")) {
+                                                *shape = inner.clone();
+                                            }
+                                        }
+                                    }
+                                    // Normalize 6-element array transform `[a, b, c, d, tx, ty]`
+                                    if let Some(arr) =
+                                        shape.get("transform").and_then(Value::as_array)
+                                    {
+                                        if arr.len() == 6 {
+                                            let nums: Vec<f64> = arr
+                                                .iter()
+                                                .map(|v| v.as_f64().unwrap_or(0.0))
+                                                .collect();
+                                            let affine = kurbo::Affine::new([
+                                                nums[0], nums[1], nums[2], nums[3], nums[4],
+                                                nums[5],
+                                            ]);
+                                            let decomp =
+                                                babelfont::DecomposedAffine::try_from(affine)
+                                                    .unwrap_or_default();
+                                            if let Ok(dv) = serde_json::to_value(&decomp) {
+                                                if let Some(so) = shape.as_object_mut() {
+                                                    so.insert("transform".to_string(), dv);
+                                                }
+                                            }
+                                        }
+                                    }
                                     if let Some(t) = shape
                                         .get_mut("transform")
                                         .and_then(Value::as_object_mut)
@@ -719,6 +780,44 @@ impl GlyphSlot {
                                             if s != "Glyphs" && s != "RestOfTheWorld" {
                                                 *order =
                                                     Value::String("RestOfTheWorld".to_string());
+                                            }
+                                        }
+                                    }
+                                    // Normalize `{ type: "l"|"c"|"q"|"o"|"m"|"ls"|"cs"|"qs", x, y }` nodes
+                                    if let Some(nodes) =
+                                        shape.get_mut("nodes").and_then(Value::as_array_mut)
+                                    {
+                                        for node in nodes {
+                                            if let Some(no) = node.as_object_mut() {
+                                                if !no.contains_key("nodetype") {
+                                                    if let Some(t_str) =
+                                                        no.remove("type").and_then(|v| {
+                                                            v.as_str().map(str::to_string)
+                                                        })
+                                                    {
+                                                        let (nt, smooth) = match t_str.as_str() {
+                                                            "l" => ("Line", false),
+                                                            "ls" => ("Line", true),
+                                                            "c" => ("Curve", false),
+                                                            "cs" => ("Curve", true),
+                                                            "q" => ("QCurve", false),
+                                                            "qs" => ("QCurve", true),
+                                                            "o" => ("OffCurve", false),
+                                                            "m" => ("Move", false),
+                                                            _ => ("Line", false),
+                                                        };
+                                                        no.insert(
+                                                            "nodetype".to_string(),
+                                                            Value::String(nt.to_string()),
+                                                        );
+                                                        if smooth {
+                                                            no.insert(
+                                                                "smooth".to_string(),
+                                                                Value::Bool(true),
+                                                            );
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -1116,14 +1215,32 @@ impl RustDoc {
 
     fn parse_header_font(&self) -> Result<babelfont::Font, String> {
         let mut map = (*self.meta).clone();
+        if !map.contains_key("upm") {
+            map.insert("upm".to_string(), serde_json::json!(1000));
+        }
         if !map.contains_key("version") {
             map.insert("version".to_string(), serde_json::json!([1, 0]));
         }
-        if !map.contains_key("date") {
-            map.insert(
-                "date".to_string(),
-                Value::String("2020-01-01 00:00:00 +00:00".to_string()),
-            );
+        match map.get("date").and_then(Value::as_str) {
+            None | Some("") => {
+                map.insert(
+                    "date".to_string(),
+                    Value::String("2020-01-01 00:00:00 +00:00".to_string()),
+                );
+            }
+            Some(s) if s.len() == 10 && s.as_bytes()[4] == b'-' && s.as_bytes()[7] == b'-' => {
+                map.insert(
+                    "date".to_string(),
+                    Value::String(format!("{s} 00:00:00 +00:00")),
+                );
+            }
+            Some(_) => {}
+        }
+        if matches!(map.get("custom_ot_values"), Some(Value::Array(_))) {
+            map.insert("custom_ot_values".to_string(), Value::Object(Map::new()));
+        }
+        if matches!(map.get("variation_sequences"), Some(Value::Array(_))) {
+            map.insert("variation_sequences".to_string(), Value::Object(Map::new()));
         }
         if !map.contains_key("names") {
             map.insert("names".to_string(), Value::Object(Map::new()));
@@ -1133,7 +1250,35 @@ impl RustDoc {
                 map.insert("features".to_string(), v);
             }
         } else if let Some(features) = map.get_mut("features") {
+            if let Some(fo) = features.as_object_mut() {
+                fo.entry("classes")
+                    .or_insert_with(|| Value::Object(Map::new()));
+                fo.entry("prefixes")
+                    .or_insert_with(|| Value::Object(Map::new()));
+                fo.entry("features")
+                    .or_insert_with(|| Value::Array(Vec::new()));
+            }
             normalize_babelfont_feature_code(features);
+        }
+        if let Some(Value::Array(axes)) = map.get_mut("axes") {
+            for a in axes.iter_mut() {
+                if let Some(ao) = a.as_object_mut() {
+                    if !ao.contains_key("name") {
+                        let fallback = ao
+                            .get("tag")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Axis")
+                            .to_string();
+                        let mut i18n = Map::new();
+                        i18n.insert("dflt".to_string(), Value::String(fallback));
+                        ao.insert("name".to_string(), Value::Object(i18n));
+                    } else if let Some(Value::String(s)) = ao.get("name").cloned() {
+                        let mut i18n = Map::new();
+                        i18n.insert("dflt".to_string(), Value::String(s));
+                        ao.insert("name".to_string(), Value::Object(i18n));
+                    }
+                }
+            }
         }
         if !map.contains_key("masters") {
             map.insert("masters".to_string(), Value::Array(Vec::new()));

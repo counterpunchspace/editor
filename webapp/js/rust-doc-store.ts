@@ -175,6 +175,7 @@ export interface RustDocBackend {
         allowedGlyphsJson: string | undefined,
         preserveGlyphsJson: string | undefined,
         skipSelfGlyphsJson: string | undefined,
+        skipComposites: boolean,
         publishMode: number
     ): string;
     doc_recompose_cascade_with_diff?(
@@ -184,7 +185,32 @@ export interface RustDocBackend {
         allowedGlyphsJson: string | undefined,
         preserveGlyphsJson: string | undefined,
         skipSelfGlyphsJson: string | undefined,
+        skipComposites: boolean,
         publishMode: number
+    ): string;
+    doc_recompose_for_kerning_pair_with_diff?(
+        handle: number,
+        firstKey: string,
+        secondKey: string,
+        stationId: string | undefined,
+        publishMode: number
+    ): string;
+    doc_recompose_for_kerning_group_membership_with_diff?(
+        handle: number,
+        glyphNamesJson: string,
+        publishMode: number
+    ): string;
+    doc_get_automatic_composition_layout?(
+        handle: number,
+        glyphIdx: number,
+        layerIdx: number,
+        allowManual: boolean
+    ): string;
+    doc_get_automatic_component_target_anchor_options?(
+        handle: number,
+        glyphIdx: number,
+        layerIdx: number,
+        compIdx: number
     ): string;
     doc_path_insert_node?(
         handle: number,
@@ -637,13 +663,15 @@ export function runRustRecomposeCascade(
         allowedGlyphNames?: Iterable<string>;
         preserveGlyphNames?: Iterable<string>;
         skipSelfGlyphNames?: Iterable<string>;
+        skipComposites?: boolean;
     }
 ): string[] | null {
     const backend = getRustDocBackend();
     const hasFilter =
         Boolean(options?.allowedGlyphNames) ||
         Boolean(options?.preserveGlyphNames) ||
-        Boolean(options?.skipSelfGlyphNames);
+        Boolean(options?.skipSelfGlyphNames) ||
+        Boolean(options?.skipComposites);
     try {
         let raw: string;
         if (hasFilter) {
@@ -663,6 +691,7 @@ export function runRustRecomposeCascade(
                 options?.skipSelfGlyphNames
                     ? JSON.stringify(Array.from(options.skipSelfGlyphNames))
                     : undefined,
+                Boolean(options?.skipComposites),
                 publishMode
             );
         } else {
@@ -689,6 +718,8 @@ export function runRustRecomposeCascade(
 export interface RustCascadeLayerDiff {
     glyphIdx: number;
     layerIdx: number;
+    glyphName?: string;
+    layerId?: string;
     oldWidth: number | null;
     newWidth: number | null;
     compDiffs: Array<
@@ -707,6 +738,7 @@ export function runRustRecomposeCascadeWithDiff(
         allowedGlyphNames?: Iterable<string>;
         preserveGlyphNames?: Iterable<string>;
         skipSelfGlyphNames?: Iterable<string>;
+        skipComposites?: boolean;
     }
 ): { mutated: string[]; diffs: RustCascadeLayerDiff[] } | null {
     const backend = getRustDocBackend();
@@ -727,6 +759,7 @@ export function runRustRecomposeCascadeWithDiff(
             options?.skipSelfGlyphNames
                 ? JSON.stringify(Array.from(options.skipSelfGlyphNames))
                 : undefined,
+            Boolean(options?.skipComposites),
             publishMode
         );
         const parsed = JSON.parse(raw) as {
@@ -737,6 +770,142 @@ export function runRustRecomposeCascadeWithDiff(
             syncReadWindowAfterRustMutation(handle, parsed.mutated);
         }
         return parsed;
+    } catch {
+        return null;
+    }
+}
+
+export function runRustRecomposeForKerningPairWithDiff(
+    handle: number,
+    firstKey: string,
+    secondKey: string,
+    stationId?: string,
+    publishMode = 0
+): { mutated: string[]; diffs: RustCascadeLayerDiff[] } | null {
+    const backend = getRustDocBackend();
+    if (
+        typeof backend.doc_recompose_for_kerning_pair_with_diff !== 'function'
+    ) {
+        return null;
+    }
+    try {
+        const raw = backend.doc_recompose_for_kerning_pair_with_diff(
+            handle,
+            firstKey,
+            secondKey,
+            stationId,
+            publishMode
+        );
+        const parsed = JSON.parse(raw) as {
+            mutated: string[];
+            diffs: RustCascadeLayerDiff[];
+        };
+        if (parsed.mutated.length > 0) {
+            syncReadWindowAfterRustMutation(handle, parsed.mutated);
+        }
+        return parsed;
+    } catch {
+        return null;
+    }
+}
+
+export function runRustRecomposeForKerningGroupMembershipWithDiff(
+    handle: number,
+    glyphNames: string[],
+    publishMode = 0
+): { mutated: string[]; diffs: RustCascadeLayerDiff[] } | null {
+    const backend = getRustDocBackend();
+    if (
+        typeof backend.doc_recompose_for_kerning_group_membership_with_diff !==
+        'function'
+    ) {
+        return null;
+    }
+    try {
+        const raw =
+            backend.doc_recompose_for_kerning_group_membership_with_diff(
+                handle,
+                JSON.stringify(glyphNames),
+                publishMode
+            );
+        const parsed = JSON.parse(raw) as {
+            mutated: string[];
+            diffs: RustCascadeLayerDiff[];
+        };
+        if (parsed.mutated.length > 0) {
+            syncReadWindowAfterRustMutation(handle, parsed.mutated);
+        }
+        return parsed;
+    } catch {
+        return null;
+    }
+}
+
+export interface RustAutomaticCompositionLayout {
+    placements: Array<{
+        translationX: number;
+        translationY: number;
+        attached: boolean;
+        hasAttachment: boolean;
+    }>;
+    baseBounds: {
+        minX: number;
+        minY: number;
+        maxX: number;
+        maxY: number;
+        width: number;
+        height: number;
+    } | null;
+    baseAdvanceWidth: number;
+    derivedWidth: number;
+}
+
+export function runRustGetAutomaticCompositionLayout(
+    handle: number,
+    glyphIdx: number,
+    layerIdx: number,
+    allowManual = false
+): RustAutomaticCompositionLayout | null {
+    const backend = getRustDocBackend();
+    if (typeof backend.doc_get_automatic_composition_layout !== 'function') {
+        return null;
+    }
+    try {
+        const raw = backend.doc_get_automatic_composition_layout(
+            handle,
+            glyphIdx,
+            layerIdx,
+            allowManual
+        );
+        if (!raw || raw === 'null') return null;
+        return JSON.parse(raw) as RustAutomaticCompositionLayout;
+    } catch {
+        return null;
+    }
+}
+
+export function runRustGetAutomaticComponentTargetAnchorOptions(
+    handle: number,
+    glyphIdx: number,
+    layerIdx: number,
+    compIdx: number
+): string[] | null {
+    const backend = getRustDocBackend();
+    if (
+        typeof backend.doc_get_automatic_component_target_anchor_options !==
+        'function'
+    ) {
+        return null;
+    }
+    try {
+        const raw = backend.doc_get_automatic_component_target_anchor_options(
+            handle,
+            glyphIdx,
+            layerIdx,
+            compIdx
+        );
+        if (!raw) return [];
+        return JSON.parse(raw) as string[];
     } catch {
         return null;
     }

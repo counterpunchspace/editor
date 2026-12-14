@@ -700,11 +700,22 @@ test('on-canvas overlay-to-catchup settlement identity across all live edit type
             await page.mouse.move(tx, ty);
             await page.waitForTimeout(25);
         }
-        // Wait briefly for final live-overlay preview compile to present before mouseup
+        // Wait for final live-overlay preview compile to present before mouseup
+        // (up to 400ms so kerning GPOS worker round-trips don't race under load).
         await page.waitForTimeout(90);
-        const beforeCatchup: CanvasPointSnapshot = await page.evaluate(() =>
+        let beforeCatchup: CanvasPointSnapshot = await page.evaluate(() =>
             (window as any).__osCaptureCanvas()
         );
+        const overlayDeadline = Date.now() + 1500;
+        while (
+            !snapshotsDiffer(preEdit, beforeCatchup) &&
+            Date.now() < overlayDeadline
+        ) {
+            await page.waitForTimeout(25);
+            beforeCatchup = await page.evaluate(() =>
+                (window as any).__osCaptureCanvas()
+            );
+        }
 
         await page.mouse.up();
         const report = await waitForAuthoritativeCatchup(

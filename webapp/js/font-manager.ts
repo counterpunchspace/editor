@@ -5589,7 +5589,14 @@ class FontManager {
                     );
                 }
 
-                if (dataFreshnessModeAtRequest === 'authoritative-worker-yjs') {
+                const latestFreshnessMode =
+                    this.editingCompileContextsByRevision.get(
+                        String(this.currentFont?.compileRequestVersion ?? '')
+                    )?.dataFreshnessMode ?? null;
+                if (
+                    dataFreshnessModeAtRequest === 'authoritative-worker-yjs' &&
+                    latestFreshnessMode !== 'live-drag-worker-preview'
+                ) {
                     this._fusedPreviewOverlay = null;
                     this.clearStagedNonFusedPreviewOverlay();
                 }
@@ -7422,10 +7429,26 @@ class FontManager {
         options?: ForwardWorkerYjsUpdateOptions
     ): Promise<boolean> {
         // Keep JS-side fused preview staging in lockstep with Rust's
-        // apply_yjs_update, which clears PREVIEW_OVERLAY on every committed
-        // document mutation.
-        this._fusedPreviewOverlay = null;
-        this.clearStagedNonFusedPreviewOverlay();
+        // apply_yjs_update, which preserves preview overlays on cache-neutral
+        // docs (`font-deps`, `glyph-catalog`) and preserves kerning previews
+        // across non-kerning background updates (e.g. sparse glyph hydration).
+        const isCacheNeutralDoc =
+            options?.documentId === 'font-deps' ||
+            options?.documentId === 'glyph-catalog';
+        if (!isCacheNeutralDoc) {
+            const isKerningDoc =
+                !options?.documentId ||
+                options.documentId === 'font-core' ||
+                options.documentId.startsWith('kerning:');
+            const hasOnlyKerningPreview =
+                !!this._fusedPreviewOverlay?.kerningUpdates?.length &&
+                !this._fusedPreviewOverlay?.layerUpdates?.length &&
+                !this._fusedPreviewOverlay?.sharedPreviewTargets?.length;
+            if (!hasOnlyKerningPreview || isKerningDoc) {
+                this._fusedPreviewOverlay = null;
+            }
+            this.clearStagedNonFusedPreviewOverlay();
+        }
         const forwardedUpdatePromise = this.forwardWorkerYjsUpdateInternal(
             update,
             changedGlyphs,

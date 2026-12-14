@@ -63,41 +63,69 @@ pub fn calculate_outline_compatibility(glyph: &Glyph) -> OutlineCompatibility {
 }
 
 #[derive(PartialEq, Eq)]
-enum ShapeSig {
-    Path { closed: bool, node_types: Vec<u8> },
-    Component { reference: SmolStr },
-    FormatSpecific,
+struct PathSig {
+    closed: bool,
+    node_types: Vec<u8>,
+    is_subtraction: bool,
 }
 
-fn drawing_topology_signature(drawing: &babelfont::Layer) -> Vec<ShapeSig> {
-    drawing
-        .shapes
-        .iter()
-        .map(|s| match s {
-            Shape::Path(p) => ShapeSig::Path {
-                closed: p.closed,
-                node_types: p
-                    .nodes
-                    .iter()
-                    .map(|n| match n.nodetype {
-                        babelfont::NodeType::Move => 0,
-                        babelfont::NodeType::Line => 1,
-                        babelfont::NodeType::OffCurve => 2,
-                        babelfont::NodeType::Curve => 3,
-                        babelfont::NodeType::QCurve => 4,
-                        babelfont::NodeType::Quartic => 5,
-                        babelfont::NodeType::Hobby => 6,
-                        babelfont::NodeType::Spiro => 7,
-                        babelfont::NodeType::RaphNewSpiral => 8,
-                    })
-                    .collect(),
-            },
-            Shape::Component(c) => ShapeSig::Component {
-                reference: c.reference.clone(),
-            },
-            Shape::FormatSpecific(_) => ShapeSig::FormatSpecific,
-        })
-        .collect()
+#[derive(PartialEq, Eq)]
+struct DrawingSig {
+    components: Vec<SmolStr>,
+    paths: Vec<PathSig>,
+    anchors: Vec<String>,
+}
+
+fn path_has_subtraction_flag(fs: &babelfont::FormatSpecific) -> bool {
+    if fs.get("fip001-boolean").and_then(|v| v.as_str()) == Some("subtraction") {
+        return true;
+    }
+    fs.get("com.schriftgestalt.Glyphs.attr")
+        .and_then(|v| v.get("fip001-boolean"))
+        .and_then(|v| v.as_str())
+        == Some("subtraction")
+}
+
+fn drawing_topology_signature(drawing: &babelfont::Layer) -> DrawingSig {
+    let mut components = Vec::new();
+    let mut paths = Vec::new();
+    for s in &drawing.shapes {
+        match s {
+            Shape::Path(p) => {
+                paths.push(PathSig {
+                    closed: p.closed,
+                    node_types: p
+                        .nodes
+                        .iter()
+                        .map(|n| match n.nodetype {
+                            // Open-path endpoints can round-trip as either Move or Line
+                            // while remaining structurally equivalent for interpolation.
+                            babelfont::NodeType::Move | babelfont::NodeType::Line => 1,
+                            babelfont::NodeType::OffCurve => 2,
+                            babelfont::NodeType::Curve => 3,
+                            babelfont::NodeType::QCurve => 4,
+                            babelfont::NodeType::Quartic => 5,
+                            babelfont::NodeType::Hobby => 6,
+                            babelfont::NodeType::Spiro => 7,
+                            babelfont::NodeType::RaphNewSpiral => 8,
+                        })
+                        .collect(),
+                    is_subtraction: path_has_subtraction_flag(&p.format_specific),
+                });
+            }
+            Shape::Component(c) => {
+                components.push(c.reference.clone());
+            }
+            Shape::FormatSpecific(_) => {}
+        }
+    }
+    let mut anchors: Vec<String> = drawing.anchors.iter().map(|a| a.name.clone()).collect();
+    anchors.sort();
+    DrawingSig {
+        components,
+        paths,
+        anchors,
+    }
 }
 
 /// Result of `Font.analyzeOpenTypeCode()`.

@@ -334,6 +334,15 @@ pub fn find_station_drawing<'a>(glyph: &'a Glyph, station_id: &str) -> Option<&'
 /// Axis-aligned bounding box `(min_x, min_y, max_x, max_y)` of a drawing,
 /// recursively resolving components with their affine transforms.
 pub fn drawing_bounds(layer: &FontLayer, drawing: &Layer) -> Option<(f64, f64, f64, f64)> {
+    drawing_bounds_transformed(layer, drawing, Affine::IDENTITY)
+}
+
+/// Axis-aligned bounding box of `drawing` under an additional affine `transform`.
+pub(crate) fn drawing_bounds_transformed(
+    layer: &FontLayer,
+    drawing: &Layer,
+    transform: Affine,
+) -> Option<(f64, f64, f64, f64)> {
     let station_id = drawing_station_id(drawing);
     let mut visited = HashSet::new();
     let mut acc: Option<(f64, f64, f64, f64)> = None;
@@ -341,7 +350,7 @@ pub fn drawing_bounds(layer: &FontLayer, drawing: &Layer) -> Option<(f64, f64, f
         layer,
         drawing,
         station_id,
-        Affine::IDENTITY,
+        transform,
         &mut visited,
         &mut acc,
     );
@@ -639,24 +648,24 @@ fn accumulate_horizontal_slice_bounds(
     }
 }
 
-/// Left sidebearing (`min_x`, or `0.0` when empty).
+/// Left sidebearing (`round(min_x)`, or `0.0` when empty).
 pub fn drawing_lsb(layer: &FontLayer, drawing: &Layer) -> f64 {
     drawing_bounds(layer, drawing)
-        .map(|(x0, _, _, _)| x0)
+        .map(|(x0, _, _, _)| round_metric(x0) as f64)
         .unwrap_or(0.0)
 }
 
-/// Right sidebearing (`width - max_x`, or `width` when empty).
+/// Right sidebearing (`round(width - max_x)`, or `round(width)` when empty).
 pub fn drawing_rsb(layer: &FontLayer, drawing: &Layer) -> f64 {
     match drawing_bounds(layer, drawing) {
-        Some((_, _, x1, _)) => drawing.width as f64 - x1,
-        None => drawing.width as f64,
+        Some((_, _, x1, _)) => round_metric(drawing.width as f64 - x1) as f64,
+        None => round_metric(drawing.width as f64) as f64,
     }
 }
 
-/// Round a metric value cleanly (matches `roundMetricValue` in `babelfont-model.ts`).
+/// Round a metric value to nearest integer (matches `roundMetricValue` / `Math.round` in `babelfont-model.ts`).
 pub fn round_metric(value: f64) -> f32 {
-    (value * 1000.0).round() as f32 / 1000.0
+    value.round() as f32
 }
 
 /// Translate all geometry (paths, components, anchors) horizontally by `dx` and adjust `width` by `dx`.
@@ -697,7 +706,7 @@ pub fn apply_direct_lsb_at_y_delta(
 ) -> Option<f64> {
     let current_lsb = match offset_y {
         Some(y) => match drawing_horizontal_slice_bounds(layer, drawing, y) {
-            Some((min_x, _)) => min_x,
+            Some((min_x, _)) => round_metric(min_x) as f64,
             None => return None,
         },
         None => drawing_lsb(layer, drawing),
@@ -738,14 +747,14 @@ pub fn apply_direct_rsb_at_y(
     let dw = match offset_y {
         Some(y) => match drawing_horizontal_slice_bounds(layer, drawing, y) {
             Some((_, max_x)) => {
-                let current_rsb = drawing.width as f64 - max_x;
+                let current_rsb = round_metric(drawing.width as f64 - max_x) as f64;
                 target_rsb - current_rsb
             }
             None => return false,
         },
         None => match drawing_bounds(layer, drawing) {
             Some((_, _, max_x, _)) => {
-                let current_rsb = drawing.width as f64 - max_x;
+                let current_rsb = round_metric(drawing.width as f64 - max_x) as f64;
                 target_rsb - current_rsb
             }
             None => target_rsb,

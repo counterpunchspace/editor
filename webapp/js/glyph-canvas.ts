@@ -11738,6 +11738,13 @@ class GlyphCanvas {
         this.textInputFullCompileTimer = setTimeout(() => {
             this.textInputFullCompileTimer = null;
             if (
+                this._liveKerningPreview.kind !== 'idle' ||
+                this.textModeKerningHandleDrag !== null ||
+                this.outlineEditor?.draggingSomething
+            ) {
+                return;
+            }
+            if (
                 fontManager &&
                 fontManager.isReady() &&
                 fontManager.lastCompilationMode !== 'full'

@@ -27,6 +27,8 @@ import {
     openRustDoc,
     registerRustDocForGC,
     retainRustDocToken,
+    runRustGetAutomaticComponentTargetAnchorOptions,
+    runRustGetAutomaticCompositionLayout,
     runRustMoveAnchorAndCascade,
     runRustMoveNodeAndCascade,
     runRustOutlineCompatibility,
@@ -34,11 +36,14 @@ import {
     runRustRecomposeCascade,
     runRustRecomposeCascadeWithDiff,
     runRustRecomposeForKerningGroupMembership,
+    runRustRecomposeForKerningGroupMembershipWithDiff,
     runRustRecomposeForKerningPair,
+    runRustRecomposeForKerningPairWithDiff,
     runRustSetLsbAndCascade,
     runRustSetRsbAndCascade,
     runRustSetWidthAndCascade,
-    unregisterRustDocForGC
+    unregisterRustDocForGC,
+    type RustCascadeLayerDiff
 } from './rust-doc-store';
 import type { Babelfont } from './babelfont';
 import type {
@@ -7462,7 +7467,11 @@ export class Anchor extends ArrayElementBase<AnchorData, Drawing> {
     set x(value: number) {
         assertModelMutationAllowed();
         const drawing = getDrawingForSelectableObject(this);
-        if (drawing && canUseDirectRustCascade(this)) {
+        if (
+            drawing &&
+            suppressModelRecordingDepth === 0 &&
+            canUseDirectRustCascade(this)
+        ) {
             const addr = (
                 drawing as unknown as {
                     _getRustDocAddress?: () => {
@@ -7508,7 +7517,11 @@ export class Anchor extends ArrayElementBase<AnchorData, Drawing> {
     set y(value: number) {
         assertModelMutationAllowed();
         const drawing = getDrawingForSelectableObject(this);
-        if (drawing && canUseDirectRustCascade(this)) {
+        if (
+            drawing &&
+            suppressModelRecordingDepth === 0 &&
+            canUseDirectRustCascade(this)
+        ) {
             const addr = (
                 drawing as unknown as {
                     _getRustDocAddress?: () => {
@@ -9039,187 +9052,6 @@ export class Drawing extends ArrayElementBase {
         return computed;
     }
 
-    private getAutomaticComponentAnchorChoices(
-        incomingAnchorName: string,
-        availableAnchors: Map<string, AutomaticCompositionAnchorPoint>,
-        overrideAnchorName?: string
-    ): string[] {
-        const family = getAutomaticAnchorFamily(incomingAnchorName);
-        if (!family) {
-            return [];
-        }
-
-        const matchingAnchorNames = [...availableAnchors.keys()].filter(
-            (anchorName) => getAutomaticAnchorFamily(anchorName) === family
-        );
-        if (matchingAnchorNames.length <= 1) {
-            return matchingAnchorNames;
-        }
-
-        const exactFamilyName = family;
-        const ordered = matchingAnchorNames.sort((left, right) => {
-            if (left === overrideAnchorName) {
-                return -1;
-            }
-            if (right === overrideAnchorName) {
-                return 1;
-            }
-            if (left === exactFamilyName) {
-                return -1;
-            }
-            if (right === exactFamilyName) {
-                return 1;
-            }
-            return left.localeCompare(right);
-        });
-
-        return ordered;
-    }
-
-    private resolveAutomaticComponentAttachment(
-        sourceData: AutomaticCompositionSourceData,
-        availableAnchors: Map<string, AutomaticCompositionAnchorPoint>,
-        overrideAnchorName?: string
-    ): AutomaticCompositionAttachment | null {
-        const chainedBaseEntryAnchor = sourceData.chainedBaseEntryAnchor;
-        if (chainedBaseEntryAnchor) {
-            const chainedBaseTargetAnchor = availableAnchors.get(
-                CHAINED_BASE_EXIT_ANCHOR
-            );
-            if (chainedBaseTargetAnchor) {
-                return {
-                    sourceAnchor: chainedBaseEntryAnchor,
-                    targetAnchorName: CHAINED_BASE_EXIT_ANCHOR,
-                    targetAnchor: chainedBaseTargetAnchor,
-                    kind: 'chained-base'
-                };
-            }
-        }
-
-        for (const incomingAnchor of sourceData.incomingAnchors) {
-            if (!incomingAnchor.name) {
-                continue;
-            }
-
-            const choices = this.getAutomaticComponentAnchorChoices(
-                incomingAnchor.name,
-                availableAnchors,
-                overrideAnchorName
-            );
-            if (choices.length === 0) {
-                continue;
-            }
-
-            const preferredTargetName =
-                overrideAnchorName && choices.includes(overrideAnchorName)
-                    ? overrideAnchorName
-                    : choices[0];
-            const targetAnchor = availableAnchors.get(preferredTargetName);
-            if (!targetAnchor) {
-                continue;
-            }
-
-            return {
-                sourceAnchor: incomingAnchor,
-                targetAnchorName: preferredTargetName,
-                targetAnchor,
-                kind: 'mark'
-            };
-        }
-
-        return null;
-    }
-
-    private getAutomaticCompositionSourceData(
-        componentDrawing: Drawing,
-        sourceDataCache?: WeakMap<object, AutomaticCompositionSourceData>
-    ): AutomaticCompositionSourceData {
-        const cacheKey =
-            componentDrawing.getAutomaticCompositionSourceCacheKey();
-        const cachedSourceData = sourceDataCache?.get(cacheKey);
-        if (cachedSourceData) {
-            return cachedSourceData;
-        }
-
-        const outgoingAnchors: AutomaticCompositionSourceAnchor[] = [];
-        const incomingAnchors: AutomaticCompositionSourceAnchor[] = [];
-        let chainedBaseEntryAnchor: AutomaticCompositionSourceAnchor | null =
-            null;
-
-        const mergedAnchors = new Map<
-            string,
-            AutomaticCompositionSourceAnchor
-        >();
-        for (const [name, point] of Object.entries(
-            componentDrawing.computedAnchors()
-        )) {
-            mergedAnchors.set(name, {
-                name,
-                x: point.x,
-                y: point.y
-            });
-        }
-        for (const anchor of componentDrawing.anchors || []) {
-            if (!anchor.name) {
-                continue;
-            }
-            mergedAnchors.set(anchor.name, {
-                name: anchor.name,
-                x: anchor.x,
-                y: anchor.y
-            });
-        }
-
-        for (const anchorData of mergedAnchors.values()) {
-            if (isChainedBaseEntryAnchor(anchorData.name)) {
-                chainedBaseEntryAnchor = anchorData;
-            }
-
-            if (isAutomaticAttachmentAnchor(anchorData.name)) {
-                incomingAnchors.push(anchorData);
-                continue;
-            }
-
-            outgoingAnchors.push(anchorData);
-        }
-
-        const sourceData: AutomaticCompositionSourceData = {
-            shapes: componentDrawing.toJSON().shapes,
-            width: componentDrawing.width,
-            incomingAnchors,
-            outgoingAnchors,
-            chainedBaseEntryAnchor
-        };
-
-        sourceDataCache?.set(cacheKey, sourceData);
-        return sourceData;
-    }
-
-    private collectAutomaticComponentAnchors(
-        sourceData: AutomaticCompositionSourceData,
-        componentTransform: number[]
-    ): AutomaticCompositionAnchorPoint[] {
-        const anchorPoints: AutomaticCompositionAnchorPoint[] = [];
-        for (const anchor of sourceData.outgoingAnchors) {
-            if (!anchor.name || isAutomaticAttachmentAnchor(anchor.name)) {
-                continue;
-            }
-
-            const position = transformPointWithAffine(
-                componentTransform,
-                anchor.x,
-                anchor.y
-            );
-            anchorPoints.push({
-                name: anchor.name,
-                x: position.x,
-                y: position.y
-            });
-        }
-
-        return anchorPoints;
-    }
-
     private setComponentTranslation(
         component: Component,
         translationX: number,
@@ -9245,227 +9077,8 @@ export class Drawing extends ArrayElementBase {
         return true;
     }
 
-    private computeAutomaticCompositionLayoutFromInputs(
-        inputs: AutomaticCompositionComponentInput[],
-        sourceDataCache?: WeakMap<object, AutomaticCompositionSourceData>
-    ): AutomaticCompositionLayout | null {
-        if (inputs.length === 0) {
-            return null;
-        }
-
-        const availableAnchors = new Map<
-            string,
-            AutomaticCompositionAnchorPoint
-        >();
-        const placements: AutomaticCompositionPlacement[] = [];
-        let baseBounds: AutomaticCompositionLayout['baseBounds'] = null;
-        let baseAdvanceWidth = 0;
-        let baseAdvanceCursor = 0;
-        let baseAdvanceMinX: number | null = null;
-        let baseAdvanceMaxX: number | null = null;
-        const leftAdjustment = this.getAutomaticSidebearingAdjustment('left');
-        const font = this.getFont();
-        const kerningStation = this.getKerningStationForComposition();
-        let previousUnattachedBaseReference: string | null = null;
-
-        for (const input of inputs) {
-            const componentDrawing = input.reference
-                ? (this.getMatchingDrawingOnGlyph(input.reference) ??
-                  this.getFont()?.findGlyph(input.reference)?.drawings?.[0])
-                : undefined;
-            if (!componentDrawing) {
-                const syncEngine =
-                    typeof window !== 'undefined'
-                        ? (window as Unsafe).patchSyncEngine
-                        : (globalThis as Unsafe).patchSyncEngine;
-                if (
-                    input.reference &&
-                    syncEngine?.isSparseGlyphUnloaded?.(input.reference) ===
-                        true
-                ) {
-                    return null;
-                }
-                placements.push({
-                    translationX: 0,
-                    translationY: 0,
-                    attached: false,
-                    hasAttachment: false
-                });
-                continue;
-            }
-
-            const sourceData = this.getAutomaticCompositionSourceData(
-                componentDrawing,
-                sourceDataCache
-            );
-
-            const originalTransform = [...input.originalTransform];
-            const baseTransform = [...originalTransform];
-            baseTransform[4] = 0;
-            baseTransform[5] = 0;
-
-            const attachment = this.resolveAutomaticComponentAttachment(
-                sourceData,
-                availableAnchors,
-                input.overrideAnchorName
-            );
-
-            let stickyFirstBaseX = originalTransform[4];
-            if (
-                baseAdvanceCursor === 0 &&
-                Math.abs(leftAdjustment) > METRIC_UPDATE_EPSILON &&
-                Math.abs(stickyFirstBaseX - leftAdjustment) <=
-                    METRIC_UPDATE_EPSILON
-            ) {
-                stickyFirstBaseX = 0;
-            }
-            const isUnattachedBase = !attachment;
-            const kerningDelta =
-                isUnattachedBase &&
-                previousUnattachedBaseReference &&
-                input.reference &&
-                font &&
-                kerningStation
-                    ? resolveKerningValueForGlyphPair(
-                          kerningStation.kerning,
-                          previousUnattachedBaseReference,
-                          input.reference,
-                          font.first_kern_groups,
-                          font.second_kern_groups
-                      )
-                    : 0;
-            let translationX =
-                baseAdvanceCursor === 0
-                    ? stickyFirstBaseX
-                    : roundMetricValue(baseAdvanceCursor + kerningDelta);
-            let translationY = originalTransform[5];
-            let attached = false;
-            const contributesBaseMetrics =
-                !attachment || attachment.kind === 'chained-base';
-
-            if (attachment) {
-                const sourcePosition = transformPointWithAffine(
-                    baseTransform,
-                    attachment.sourceAnchor.x,
-                    attachment.sourceAnchor.y
-                );
-                translationX = attachment.targetAnchor.x - sourcePosition.x;
-                translationY = attachment.targetAnchor.y - sourcePosition.y;
-                attached = attachment.kind === 'mark';
-            }
-
-            placements.push({
-                translationX: roundMetricValue(translationX),
-                translationY: roundMetricValue(translationY),
-                attached,
-                hasAttachment: Boolean(attachment)
-            });
-
-            if (isUnattachedBase && input.reference) {
-                previousUnattachedBaseReference = input.reference;
-            }
-
-            const appliedTransform = [...baseTransform];
-            appliedTransform[4] = translationX;
-            appliedTransform[5] = translationY;
-
-            if (contributesBaseMetrics) {
-                const componentShapes = sourceData.shapes;
-                if (componentShapes) {
-                    const componentBounds = Drawing.calculateShapeBounds(
-                        componentShapes,
-                        appliedTransform
-                    );
-                    if (componentBounds) {
-                        baseBounds = baseBounds
-                            ? {
-                                  minX: Math.min(
-                                      baseBounds.minX,
-                                      componentBounds.minX
-                                  ),
-                                  minY: Math.min(
-                                      baseBounds.minY,
-                                      componentBounds.minY
-                                  ),
-                                  maxX: Math.max(
-                                      baseBounds.maxX,
-                                      componentBounds.maxX
-                                  ),
-                                  maxY: Math.max(
-                                      baseBounds.maxY,
-                                      componentBounds.maxY
-                                  ),
-                                  width: 0,
-                                  height: 0
-                              }
-                            : { ...componentBounds };
-                    }
-                }
-
-                const advanceStart = transformPointWithAffine(
-                    appliedTransform,
-                    0,
-                    0
-                );
-                const advanceEnd = transformPointWithAffine(
-                    appliedTransform,
-                    sourceData.width,
-                    0
-                );
-                const advanceMin = Math.min(advanceStart.x, advanceEnd.x);
-                const advanceMax = Math.max(advanceStart.x, advanceEnd.x);
-
-                baseAdvanceMinX =
-                    baseAdvanceMinX === null
-                        ? advanceMin
-                        : Math.min(baseAdvanceMinX, advanceMin);
-                baseAdvanceMaxX =
-                    baseAdvanceMaxX === null
-                        ? advanceMax
-                        : Math.max(baseAdvanceMaxX, advanceMax);
-                baseAdvanceCursor = roundMetricValue(
-                    Math.max(baseAdvanceCursor, advanceMax)
-                );
-                baseAdvanceWidth = roundMetricValue(
-                    (baseAdvanceMaxX ?? 0) - (baseAdvanceMinX ?? 0)
-                );
-            }
-
-            for (const anchorPoint of this.collectAutomaticComponentAnchors(
-                sourceData,
-                appliedTransform
-            )) {
-                availableAnchors.set(anchorPoint.name, anchorPoint);
-            }
-        }
-
-        if (baseBounds) {
-            baseBounds.width = baseBounds.maxX - baseBounds.minX;
-            baseBounds.height = baseBounds.maxY - baseBounds.minY;
-        }
-
-        return {
-            placements,
-            baseBounds,
-            baseAdvanceWidth: roundMetricValue(baseAdvanceWidth)
-        };
-    }
-
-    private getAutomaticCompositionInputsFromComponents(): AutomaticCompositionComponentInput[] {
-        return this.components.map((component) => {
-            const { affine } = parseAutomaticCompositionAffine(
-                getAutomaticComponentTransform(component)
-            );
-            return {
-                reference: component.reference ?? null,
-                originalTransform: affine,
-                overrideAnchorName: component.anchor
-            };
-        });
-    }
-
     private getAutomaticCompositionLayout(
-        sourceDataCache?: WeakMap<object, AutomaticCompositionSourceData>,
+        _sourceDataCache?: WeakMap<object, AutomaticCompositionSourceData>,
         options?: { allowManualComponents?: boolean }
     ): AutomaticCompositionLayout | null {
         const allowManualComponents = options?.allowManualComponents === true;
@@ -9477,29 +9090,29 @@ export class Drawing extends ArrayElementBase {
             if (drawingLayoutCache.has(cacheKey)) {
                 return drawingLayoutCache.get(cacheKey) ?? null;
             }
-
             if (!this.isAutomaticAlignedDrawing()) {
                 drawingLayoutCache.set(cacheKey, null);
                 return null;
             }
         }
 
-        const components = this.components;
-        const shapes = this.shapes || [];
-        if (
-            components.length === 0 ||
-            (allowManualComponents && components.length !== shapes.length)
-        ) {
-            if (!allowManualComponents && cacheKey) {
-                drawingLayoutCache.set(cacheKey, null);
-            }
+        const addr = this._getRustDocAddress();
+        if (!addr) {
             return null;
         }
-
-        const layout = this.computeAutomaticCompositionLayoutFromInputs(
-            this.getAutomaticCompositionInputsFromComponents(),
-            sourceDataCache
+        const rustLayout = runRustGetAutomaticCompositionLayout(
+            addr.handle,
+            addr.glyphIdx,
+            addr.layerIdx,
+            allowManualComponents
         );
+        const layout: AutomaticCompositionLayout | null = rustLayout
+            ? {
+                  placements: rustLayout.placements,
+                  baseBounds: rustLayout.baseBounds,
+                  baseAdvanceWidth: rustLayout.baseAdvanceWidth
+              }
+            : null;
         if (!allowManualComponents && cacheKey) {
             drawingLayoutCache.set(cacheKey, layout);
         }
@@ -9556,71 +9169,24 @@ export class Drawing extends ArrayElementBase {
             return [];
         }
 
-        const layout = this.getAutomaticCompositionLayout();
-        if (!layout) {
+        const addr = this._getRustDocAddress();
+        if (!addr) {
             return [];
         }
-
-        const availableAnchors = new Map<
-            string,
-            AutomaticCompositionAnchorPoint
-        >();
-
-        for (let index = 0; index < targetIndex; index++) {
-            const currentComponent = components[index];
-            const componentDrawing =
-                this.getAutomaticComponentDrawing(currentComponent);
-            const placement = layout.placements[index];
-            if (!componentDrawing || !placement) {
-                continue;
-            }
-
-            const { affine } = parseAutomaticCompositionAffine(
-                getAutomaticComponentTransform(currentComponent)
-            );
-            affine[4] = placement.translationX;
-            affine[5] = placement.translationY;
-
-            const sourceData =
-                this.getAutomaticCompositionSourceData(componentDrawing);
-
-            for (const anchorPoint of this.collectAutomaticComponentAnchors(
-                sourceData,
-                affine
-            )) {
-                availableAnchors.set(anchorPoint.name, anchorPoint);
-            }
-        }
-
-        const componentDrawing = this.getAutomaticComponentDrawing(component);
-        if (!componentDrawing) {
-            return [];
-        }
-
-        const sourceData =
-            this.getAutomaticCompositionSourceData(componentDrawing);
-        for (const incomingAnchor of sourceData.incomingAnchors) {
-            if (!incomingAnchor.name) {
-                continue;
-            }
-
-            const choices = this.getAutomaticComponentAnchorChoices(
-                incomingAnchor.name,
-                availableAnchors,
-                component.anchor
-            );
-            if (choices.length > 0) {
-                return choices;
-            }
-        }
-
-        return [];
+        return (
+            runRustGetAutomaticComponentTargetAnchorOptions(
+                addr.handle,
+                addr.glyphIdx,
+                addr.layerIdx,
+                targetIndex
+            ) ?? []
+        );
     }
 
     rebuildAutomaticComposition(
-        sourceDataCache?: WeakMap<object, AutomaticCompositionSourceData>
+        _sourceDataCache?: WeakMap<object, AutomaticCompositionSourceData>
     ): boolean {
-        const layout = this.getAutomaticCompositionLayout(sourceDataCache);
+        const layout = this.getAutomaticCompositionLayout();
         if (!layout) {
             return false;
         }
@@ -9646,7 +9212,9 @@ export class Drawing extends ArrayElementBase {
 
         const nextWidth = this.getAutomaticCompositionDerivedWidth(layout);
         if (Math.abs(this.width - nextWidth) > METRIC_UPDATE_EPSILON) {
-            this.width = nextWidth;
+            withSuppressedMetricsKeyRecompute(() => {
+                this.width = nextWidth;
+            });
             changed = true;
         }
 
@@ -9655,18 +9223,14 @@ export class Drawing extends ArrayElementBase {
 
     /**
      * Apply automatic component anchoring and derived width to mutable drawing
-     * data without mutating the model drawing itself.
-     *
-     * This is used by live editor interactions, such as resize-box scaling,
-     * where component transforms are already edited on a working copy and only
-     * the automatic translations and width need to be refreshed.
+     * data using canonical Rust layout computation.
      */
     applyAutomaticCompositionToDrawingData(
         drawingData: {
             shapes?: Unsafe[];
             width?: number;
         },
-        sourceDataCache?: WeakMap<object, AutomaticCompositionSourceData>
+        _sourceDataCache?: WeakMap<object, AutomaticCompositionSourceData>
     ): boolean {
         if (
             !this.isAutomaticAlignedDrawing() ||
@@ -9675,34 +9239,36 @@ export class Drawing extends ArrayElementBase {
             return false;
         }
 
-        const parsed = this.parseDrawingDataCompositionInputs(
-            drawingData.shapes
-        );
-        if (!parsed) {
-            return false;
-        }
-
-        const layout = this.computeAutomaticCompositionLayoutFromInputs(
-            parsed.inputs,
-            sourceDataCache
-        );
-        if (!layout || layout.placements.length !== parsed.entries.length) {
+        this.invalidateLayoutCache();
+        const layout = this.getAutomaticCompositionLayout();
+        if (!layout || layout.placements.length !== drawingData.shapes.length) {
             return false;
         }
 
         let changed = false;
-        for (let index = 0; index < parsed.entries.length; index++) {
-            const entry = parsed.entries[index];
+        for (let index = 0; index < drawingData.shapes.length; index++) {
+            const shape = drawingData.shapes[index];
             const placement = layout.placements[index];
-            if (!placement) {
+            if (
+                !placement ||
+                !shape ||
+                typeof shape !== 'object' ||
+                !('reference' in shape || 'Component' in shape)
+            ) {
                 continue;
             }
 
+            const componentData = (
+                'Component' in shape ? shape.Component : shape
+            ) as Unsafe;
+            const { affine: originalAffine, usesArrayTransform } =
+                parseAutomaticCompositionAffine(componentData.transform);
+
             const dxChanged =
-                Math.abs(entry.originalAffine[4] - placement.translationX) >
+                Math.abs(originalAffine[4] - placement.translationX) >
                 METRIC_UPDATE_EPSILON;
             const dyChanged =
-                Math.abs(entry.originalAffine[5] - placement.translationY) >
+                Math.abs(originalAffine[5] - placement.translationY) >
                 METRIC_UPDATE_EPSILON;
             if (!dxChanged && !dyChanged) {
                 continue;
@@ -9710,20 +9276,20 @@ export class Drawing extends ArrayElementBase {
             changed = true;
 
             if (
-                !entry.usesArrayTransform &&
-                entry.componentData.transform &&
-                typeof entry.componentData.transform === 'object' &&
-                !Array.isArray(entry.componentData.transform)
+                !usesArrayTransform &&
+                componentData.transform &&
+                typeof componentData.transform === 'object' &&
+                !Array.isArray(componentData.transform)
             ) {
-                entry.componentData.transform.translation = [
+                componentData.transform.translation = [
                     placement.translationX,
                     placement.translationY
                 ];
             } else {
-                const appliedTransform = [...entry.originalAffine];
+                const appliedTransform = [...originalAffine];
                 appliedTransform[4] = placement.translationX;
                 appliedTransform[5] = placement.translationY;
-                entry.componentData.transform = entry.usesArrayTransform
+                componentData.transform = usesArrayTransform
                     ? appliedTransform
                     : DecomposedAffineTransform.fromAffine(appliedTransform);
             }
@@ -9739,66 +9305,6 @@ export class Drawing extends ArrayElementBase {
         }
 
         return changed;
-    }
-
-    private parseDrawingDataCompositionInputs(shapes: Unsafe[]): {
-        inputs: AutomaticCompositionComponentInput[];
-        entries: {
-            componentData: Unsafe;
-            originalAffine: number[];
-            usesArrayTransform: boolean;
-        }[];
-    } | null {
-        const entries: {
-            componentData: Unsafe;
-            originalAffine: number[];
-            usesArrayTransform: boolean;
-        }[] = [];
-        const inputs: AutomaticCompositionComponentInput[] = [];
-
-        for (const shape of shapes) {
-            if (
-                !shape ||
-                typeof shape !== 'object' ||
-                !('reference' in shape || 'Component' in shape)
-            ) {
-                return null;
-            }
-
-            const componentData = (
-                'Component' in shape ? shape.Component : shape
-            ) as Unsafe;
-            const { affine, usesArrayTransform } =
-                parseAutomaticCompositionAffine(componentData.transform);
-            const overrideAnchorName =
-                typeof componentData.format_specific?.[
-                    GLYPHS_COMPONENT_ANCHOR_KEY
-                ] === 'string'
-                    ? (componentData.format_specific[
-                          GLYPHS_COMPONENT_ANCHOR_KEY
-                      ] as string)
-                    : undefined;
-
-            entries.push({
-                componentData,
-                originalAffine: affine,
-                usesArrayTransform
-            });
-            inputs.push({
-                reference:
-                    typeof componentData.reference === 'string'
-                        ? componentData.reference
-                        : null,
-                originalTransform: affine,
-                overrideAnchorName
-            });
-        }
-
-        if (entries.length === 0) {
-            return null;
-        }
-
-        return { inputs, entries };
     }
 
     private getPrimaryAutoAlignedComponentDrawing(): Drawing | undefined {
@@ -15229,6 +14735,96 @@ export class Font extends ModelBase {
         return this._glyphsReadOnly;
     }
 
+    private _recordRustCascadeDiffs(diffs: RustCascadeLayerDiff[]): void {
+        const recordableDiffs = diffs
+            .map((diff) => {
+                const gName = diff.glyphName;
+                const dId = diff.layerId;
+                return gName && dId ? { diff, gName, dId } : null;
+            })
+            .filter(
+                (
+                    item
+                ): item is {
+                    diff: RustCascadeLayerDiff;
+                    gName: string;
+                    dId: string;
+                } => item !== null
+            );
+        if (recordableDiffs.length === 0) {
+            return;
+        }
+        for (const { diff, gName, dId } of recordableDiffs) {
+            const baseLayerPath: (string | number)[] = [
+                'glyphs',
+                gName,
+                'layers',
+                dId
+            ];
+            if (diff.oldWidth !== null && diff.newWidth !== null) {
+                recordPathChangeAndMarkDirty(
+                    [...baseLayerPath, 'width'],
+                    diff.oldWidth,
+                    diff.newWidth,
+                    this
+                );
+            }
+            for (const [shapeIdx, oldT, newT] of diff.compDiffs) {
+                recordPathChangeAndMarkDirty(
+                    [...baseLayerPath, 'shapes', shapeIdx, 'transform'],
+                    oldT,
+                    newT,
+                    this
+                );
+            }
+            for (const [nodeId, oldXY, newXY] of diff.nodeDiffs) {
+                recordPathChangeAndMarkDirty(
+                    [...baseLayerPath, 'nodePositionsById', nodeId],
+                    oldXY,
+                    newXY,
+                    this
+                );
+            }
+            for (const [
+                anchorIdx,
+                oldX,
+                oldY,
+                newX,
+                newY
+            ] of diff.anchorDiffs) {
+                if (oldX !== newX) {
+                    recordPathChangeAndMarkDirty(
+                        [...baseLayerPath, 'anchors', anchorIdx, 'x'],
+                        oldX,
+                        newX,
+                        this
+                    );
+                }
+                if (oldY !== newY) {
+                    recordPathChangeAndMarkDirty(
+                        [...baseLayerPath, 'anchors', anchorIdx, 'y'],
+                        oldY,
+                        newY,
+                        this
+                    );
+                }
+            }
+        }
+    }
+
+    private _invalidateLayoutCachesForGlyphs(
+        glyphNames: Iterable<string>
+    ): void {
+        for (const name of glyphNames) {
+            const glyph = this.findGlyph(name);
+            if (glyph) {
+                for (const drawing of glyph.drawings || []) {
+                    drawing.invalidateLayoutCache();
+                }
+            }
+        }
+    }
+
     private _tryRunRustRecomposeCascade(
         seedGlyphNames: Iterable<string>,
         stationId?: string,
@@ -15236,6 +14832,7 @@ export class Font extends ModelBase {
             allowedGlyphNames?: Set<string>;
             preserveGlyphNames?: Set<string>;
             skipSelfGlyphNames?: Set<string>;
+            skipComposites?: boolean;
         }
     ): Set<string> | null {
         if (this._docHandle <= 0) {
@@ -15265,122 +14862,7 @@ export class Font extends ModelBase {
                     return null;
                 }
                 mutated = res.mutated;
-                const recordableDiffs = res.diffs
-                    .map((diff) => {
-                        const gName = (diff as { glyphName?: string })
-                            .glyphName;
-                        const dId = (diff as { layerId?: string }).layerId;
-                        return gName && dId ? { diff, gName, dId } : null;
-                    })
-                    .filter(
-                        (
-                            item
-                        ): item is {
-                            diff: (typeof res.diffs)[number];
-                            gName: string;
-                            dId: string;
-                        } => item !== null
-                    );
-                if (recordableDiffs.length > 0) {
-                    withBridgeTransaction(
-                        'Recompose',
-                        'recomposition',
-                        null,
-                        () => {
-                            for (const {
-                                diff,
-                                gName,
-                                dId
-                            } of recordableDiffs) {
-                                const baseLayerPath: (string | number)[] = [
-                                    'glyphs',
-                                    gName,
-                                    'layers',
-                                    dId
-                                ];
-                                if (
-                                    diff.oldWidth !== null &&
-                                    diff.newWidth !== null
-                                ) {
-                                    recordPathChangeAndMarkDirty(
-                                        [...baseLayerPath, 'width'],
-                                        diff.oldWidth,
-                                        diff.newWidth,
-                                        this
-                                    );
-                                }
-                                for (const [
-                                    shapeIdx,
-                                    oldT,
-                                    newT
-                                ] of diff.compDiffs) {
-                                    recordPathChangeAndMarkDirty(
-                                        [
-                                            ...baseLayerPath,
-                                            'shapes',
-                                            shapeIdx,
-                                            'transform'
-                                        ],
-                                        oldT,
-                                        newT,
-                                        this
-                                    );
-                                }
-                                for (const [
-                                    nodeId,
-                                    oldXY,
-                                    newXY
-                                ] of diff.nodeDiffs) {
-                                    recordPathChangeAndMarkDirty(
-                                        [
-                                            ...baseLayerPath,
-                                            'nodePositionsById',
-                                            nodeId
-                                        ],
-                                        oldXY,
-                                        newXY,
-                                        this
-                                    );
-                                }
-                                for (const [
-                                    anchorIdx,
-                                    oldX,
-                                    oldY,
-                                    newX,
-                                    newY
-                                ] of diff.anchorDiffs) {
-                                    if (oldX !== newX) {
-                                        recordPathChangeAndMarkDirty(
-                                            [
-                                                ...baseLayerPath,
-                                                'anchors',
-                                                anchorIdx,
-                                                'x'
-                                            ],
-                                            oldX,
-                                            newX,
-                                            this
-                                        );
-                                    }
-                                    if (oldY !== newY) {
-                                        recordPathChangeAndMarkDirty(
-                                            [
-                                                ...baseLayerPath,
-                                                'anchors',
-                                                anchorIdx,
-                                                'y'
-                                            ],
-                                            oldY,
-                                            newY,
-                                            this
-                                        );
-                                    }
-                                }
-                            }
-                        },
-                        this
-                    );
-                }
+                this._recordRustCascadeDiffs(res.diffs);
             } else {
                 mutated = runRustRecomposeCascade(
                     this._docHandle,
@@ -15393,14 +14875,7 @@ export class Font extends ModelBase {
             if (!mutated) {
                 return null;
             }
-            for (const name of mutated) {
-                const glyph = this.findGlyph(name);
-                if (glyph) {
-                    for (const drawing of glyph.drawings || []) {
-                        drawing.invalidateLayoutCache();
-                    }
-                }
-            }
+            this._invalidateLayoutCachesForGlyphs(mutated);
             return new Set(mutated);
         } catch {
             return null;
@@ -15678,35 +15153,6 @@ export class Font extends ModelBase {
         return reverseIndex.get(key) ?? new Set();
     }
 
-    private rebuildAutomaticCompositesFromCandidates(
-        candidateNames: Iterable<string>,
-        predicate: (drawing: Drawing) => boolean
-    ): Set<string> {
-        const seeds = new Set<string>();
-        for (const candidateName of candidateNames) {
-            const glyph = this.findGlyph(candidateName);
-            if (!glyph) {
-                continue;
-            }
-            for (const drawing of glyph.drawings || []) {
-                if (predicate(drawing)) {
-                    seeds.add(glyph.name);
-                    break;
-                }
-            }
-        }
-        if (seeds.size === 0) {
-            return new Set();
-        }
-        const rebuiltGlyphNames = this.rebuildAutomaticComposites(seeds);
-        if (rebuiltGlyphNames.size > 0) {
-            this.recomputeMetricsKeys(rebuiltGlyphNames, {
-                skipInitialAutomaticCompositeRebuild: true
-            });
-        }
-        return rebuiltGlyphNames;
-    }
-
     /**
      * Rebuild automatic ligatures whose unattached consecutive bases resolve
      * to this kerning pair (glyph or `@group` keys, overlay precedence).
@@ -15715,61 +15161,37 @@ export class Font extends ModelBase {
         firstKey: string,
         secondKey: string
     ): Set<string> {
-        if (this._docHandle > 0 && canUseDirectRustCascade(this)) {
-            try {
-                const mutated = runRustRecomposeForKerningPair(
-                    this._docHandle,
-                    firstKey,
-                    secondKey,
-                    undefined,
-                    0
-                );
-                if (mutated) {
-                    for (const name of mutated) {
-                        const glyph = this.findGlyph(name);
-                        if (glyph) {
-                            for (const drawing of glyph.drawings || []) {
-                                drawing.invalidateLayoutCache();
-                            }
-                        }
-                    }
-                    return new Set(mutated);
-                }
-            } catch {
-                // Fall back to TS path on partial mock fixtures.
-            }
+        if (this._docHandle <= 0) {
+            return new Set();
         }
-        const reverseIndex = this._ensureReverseComponentIndex();
-        const firstCandidates =
-            this._collectCompositeCandidatesForKerningOperand(
+        const needsBridgeRecord = !canUseDirectRustCascade(this);
+        if (needsBridgeRecord) {
+            const res = runRustRecomposeForKerningPairWithDiff(
+                this._docHandle,
                 firstKey,
-                this.first_kern_groups,
-                reverseIndex
-            );
-        if (firstCandidates.size === 0) {
-            return new Set();
-        }
-        const secondCandidates =
-            this._collectCompositeCandidatesForKerningOperand(
                 secondKey,
-                this.second_kern_groups,
-                reverseIndex
+                undefined,
+                0
             );
-        if (secondCandidates.size === 0) {
+            if (!res) {
+                return new Set();
+            }
+            this._recordRustCascadeDiffs(res.diffs);
+            this._invalidateLayoutCachesForGlyphs(res.mutated);
+            return new Set(res.mutated);
+        }
+        const mutated = runRustRecomposeForKerningPair(
+            this._docHandle,
+            firstKey,
+            secondKey,
+            undefined,
+            0
+        );
+        if (!mutated) {
             return new Set();
         }
-        const [smaller, larger] =
-            firstCandidates.size <= secondCandidates.size
-                ? [firstCandidates, secondCandidates]
-                : [secondCandidates, firstCandidates];
-        const sharedCandidates = [...smaller].filter((name) =>
-            larger.has(name)
-        );
-        return this.rebuildAutomaticCompositesFromCandidates(
-            sharedCandidates,
-            (drawing) =>
-                drawing.usesAutomaticLigatureKerningPair(firstKey, secondKey)
-        );
+        this._invalidateLayoutCachesForGlyphs(mutated);
+        return new Set(mutated);
     }
 
     /**
@@ -15777,62 +15199,51 @@ export class Font extends ModelBase {
      * corresponding unattached-base operand after a kern-group membership edit.
      */
     rebuildAutomaticCompositesForKerningGroupMembership(
-        pairSide: 'first' | 'second',
+        _pairSide: 'first' | 'second',
         glyphNames: Iterable<string>
     ): Set<string> {
-        const normalizedGlyphNames = new Set<string>();
+        if (this._docHandle <= 0) {
+            return new Set();
+        }
+        const normalizedGlyphNames: string[] = [];
+        const seen = new Set<string>();
         for (const name of glyphNames) {
-            if (typeof name === 'string' && name.length > 0) {
-                normalizedGlyphNames.add(name);
+            if (
+                typeof name === 'string' &&
+                name.length > 0 &&
+                !seen.has(name)
+            ) {
+                seen.add(name);
+                normalizedGlyphNames.push(name);
             }
         }
-        if (normalizedGlyphNames.size === 0) {
+        if (normalizedGlyphNames.length === 0) {
             return new Set();
         }
-        if (this._docHandle > 0 && canUseDirectRustCascade(this)) {
-            try {
-                const mutated = runRustRecomposeForKerningGroupMembership(
-                    this._docHandle,
-                    Array.from(normalizedGlyphNames),
-                    0
-                );
-                if (mutated) {
-                    for (const name of mutated) {
-                        const glyph = this.findGlyph(name);
-                        if (glyph) {
-                            for (const drawing of glyph.drawings || []) {
-                                drawing.invalidateLayoutCache();
-                            }
-                        }
-                    }
-                    return new Set(mutated);
-                }
-            } catch {
-                // Fall back to TS path on partial mock fixtures.
+        const needsBridgeRecord = !canUseDirectRustCascade(this);
+        if (needsBridgeRecord) {
+            const res = runRustRecomposeForKerningGroupMembershipWithDiff(
+                this._docHandle,
+                normalizedGlyphNames,
+                0
+            );
+            if (!res) {
+                return new Set();
             }
+            this._recordRustCascadeDiffs(res.diffs);
+            this._invalidateLayoutCachesForGlyphs(res.mutated);
+            return new Set(res.mutated);
         }
-        const reverseIndex = this._ensureReverseComponentIndex();
-        const candidateNames = new Set<string>();
-        for (const name of normalizedGlyphNames) {
-            const users = reverseIndex.get(name);
-            if (!users) {
-                continue;
-            }
-            for (const user of users) {
-                candidateNames.add(user);
-            }
-        }
-        if (candidateNames.size === 0) {
-            return new Set();
-        }
-        return this.rebuildAutomaticCompositesFromCandidates(
-            candidateNames,
-            (drawing) =>
-                drawing.usesAutomaticLigatureKerningGroupMembership(
-                    pairSide,
-                    normalizedGlyphNames
-                )
+        const mutated = runRustRecomposeForKerningGroupMembership(
+            this._docHandle,
+            normalizedGlyphNames,
+            0
         );
+        if (!mutated) {
+            return new Set();
+        }
+        this._invalidateLayoutCachesForGlyphs(mutated);
+        return new Set(mutated);
     }
 
     /**
@@ -15856,7 +15267,25 @@ export class Font extends ModelBase {
                 this._docHandle
             );
             if (rustPreflight) {
-                return rustPreflight;
+                const convertibleGlyphNames =
+                    rustPreflight.convertibleGlyphNames.filter((name) => {
+                        const glyph = this.findGlyph(name);
+                        if (!glyph) return false;
+                        const drawings = (glyph.drawings || []).filter(
+                            (d) =>
+                                !d.is_background && (d.shapes?.length ?? 0) > 0
+                        );
+                        return (
+                            drawings.length > 0 &&
+                            drawings.every((d) =>
+                                d.matchesAutomaticCompositionPreflight()
+                            )
+                        );
+                    });
+                return {
+                    convertibleGlyphNames,
+                    compositeGlyphCount: rustPreflight.compositeGlyphCount
+                };
             }
         }
         const sourceDataCache = new WeakMap<
@@ -16108,336 +15537,26 @@ export class Font extends ModelBase {
             stationId?: string;
         }
     ): Set<string> {
-        if (this._isRecomputingMetricsKeys) {
+        if (this._isRecomputingMetricsKeys || this._docHandle <= 0) {
             return new Set();
         }
 
         this._isRecomputingMetricsKeys = true;
-        const recomputedGlyphNames = new Set<string>();
-        const skipCompositeRebuild = !!options?.skipAutomaticCompositeRebuild;
-        const skipInitialAutomaticCompositeRebuild =
-            !!options?.skipInitialAutomaticCompositeRebuild;
-        const preserveGlyphNames = options?.preserveGlyphNames;
         try {
-            if (
-                this._docHandle > 0 &&
-                changedGlyphNames &&
-                changedGlyphNames.size > 0 &&
-                !skipCompositeRebuild
-            ) {
-                const rustResult = this._tryRunRustRecomposeCascade(
-                    changedGlyphNames,
-                    options?.stationId,
-                    {
-                        allowedGlyphNames: options?.allowedGlyphNames,
-                        preserveGlyphNames: options?.preserveGlyphNames
-                    }
-                );
-                if (rustResult !== null) {
-                    return rustResult;
-                }
-            }
-            const allowedGlyphNames = options?.allowedGlyphNames;
-            const filterGlyphNames = (
-                glyphNames: Iterable<string>
-            ): Set<string> =>
-                new Set(
-                    Array.from(glyphNames).filter(
-                        (glyphName): glyphName is string =>
-                            typeof glyphName === 'string' &&
-                            glyphName.length > 0 &&
-                            (!allowedGlyphNames ||
-                                allowedGlyphNames.has(glyphName))
-                    )
-                );
-            const skipSelfAutomaticRebuildGlyphNames = new Set<string>();
-            const initialGlyphNames =
+            const seeds =
                 changedGlyphNames && changedGlyphNames.size > 0
-                    ? filterGlyphNames(changedGlyphNames)
-                    : filterGlyphNames(this._readResidentGlyphNames());
-
-            const dependencyLookup = allowedGlyphNames
-                ? this.buildMetricsKeyDependencyLookup(
-                      this.collectMetricsKeyDependencyEntries({
-                          allowedGlyphNames
-                      })
-                  )
-                : this._getFullMetricsKeyDependencyLookup();
-            const reverseComponentIndex = this._ensureReverseComponentIndex();
-            // Fast O(1) exit when the edited glyph(s) have no metrics keys,
-            // no metrics-key dependents, no component dependents, and are not
-            // themselves automatic-aligned composite glyphs (clearing an
-            // override key on a composite still needs rebuildAutomaticComposites).
-            if (changedGlyphNames && changedGlyphNames.size > 0) {
-                let anyWork = false;
-                for (const name of initialGlyphNames) {
-                    if (
-                        dependencyLookup.keyedEntriesByGlyph.has(name) ||
-                        dependencyLookup.referencedEntriesByGlyph.has(name) ||
-                        (reverseComponentIndex.get(name)?.size ?? 0) > 0 ||
-                        this.findGlyph(name)?.drawings?.some((d) =>
-                            d.isAutomaticAlignedDrawing()
-                        )
-                    ) {
-                        anyWork = true;
-                        break;
-                    }
-                }
-                if (!anyWork) {
-                    return recomputedGlyphNames;
-                }
+                    ? changedGlyphNames
+                    : new Set(this._readResidentGlyphNames());
+            if (seeds.size === 0) {
+                return new Set();
             }
-            const getDirectComponentDependents = (
-                glyphName: string
-            ): string[] => {
-                const dependentGlyphNames =
-                    reverseComponentIndex.get(glyphName);
-                if (!dependentGlyphNames || dependentGlyphNames.size === 0) {
-                    return [];
-                }
-
-                return Array.from(dependentGlyphNames).filter(
-                    (dependentGlyphName) =>
-                        !allowedGlyphNames ||
-                        allowedGlyphNames.has(dependentGlyphName)
-                );
-            };
-            const pendingGlyphNames: string[] = [];
-            const queuedGlyphNames = new Set<string>();
-            const processedGlyphCounts = new Map<string, number>();
-            const maxGlyphVisits = Math.max(
-                (allowedGlyphNames?.size ?? this.glyphs.length) * 2,
-                8
+            return (
+                this._tryRunRustRecomposeCascade(seeds, options?.stationId, {
+                    allowedGlyphNames: options?.allowedGlyphNames,
+                    preserveGlyphNames: options?.preserveGlyphNames,
+                    skipComposites: !!options?.skipAutomaticCompositeRebuild
+                }) ?? new Set<string>()
             );
-            let warnedAboutMetricsKeyCascade = false;
-
-            const enqueueGlyphName = (glyphName: string | null | undefined) => {
-                if (
-                    !glyphName ||
-                    (allowedGlyphNames && !allowedGlyphNames.has(glyphName)) ||
-                    queuedGlyphNames.has(glyphName)
-                ) {
-                    return;
-                }
-
-                pendingGlyphNames.push(glyphName);
-                queuedGlyphNames.add(glyphName);
-            };
-
-            const recordChangedGlyph = (
-                glyphName: string,
-                changedOnlyByAutomaticOffset: boolean,
-                enqueueForPropagation: boolean
-            ) => {
-                recomputedGlyphNames.add(glyphName);
-                if (enqueueForPropagation) {
-                    enqueueGlyphName(glyphName);
-                }
-                if (changedOnlyByAutomaticOffset) {
-                    skipSelfAutomaticRebuildGlyphNames.add(glyphName);
-                    return;
-                }
-                skipSelfAutomaticRebuildGlyphNames.delete(glyphName);
-            };
-
-            for (const glyphName of initialGlyphNames) {
-                enqueueGlyphName(glyphName);
-            }
-
-            // When skipping full automatic-composite rebuild (sidebearing fast
-            // path), still rebuild composites for the initially changed glyphs
-            // so that the source glyph's own composites stay in sync. Skip
-            // only the downstream cascade rebuilds that are expensive and
-            // unnecessary when only sidebearing widths have changed.
-            if (!skipInitialAutomaticCompositeRebuild) {
-                for (const glyphName of skipCompositeRebuild
-                    ? this.rebuildAutomaticComposites(initialGlyphNames, {
-                          skipSelfGlyphNames: new Set<string>(),
-                          allowedGlyphNames,
-                          preserveGlyphNames
-                      })
-                    : this.rebuildAutomaticComposites(initialGlyphNames, {
-                          skipSelfGlyphNames:
-                              skipSelfAutomaticRebuildGlyphNames,
-                          allowedGlyphNames,
-                          preserveGlyphNames
-                      })) {
-                    recomputedGlyphNames.add(glyphName);
-                    enqueueGlyphName(glyphName);
-                }
-            } else {
-                // Caller already rebuilt automatic composites for initialGlyphNames;
-                // enqueue those composites so keyed glyphs referencing them still
-                // recompute (e.g. a -> adieresis -> x (=adieresis)).
-                for (const dependentGlyphName of this.collectComponentDependentGlyphs(
-                    initialGlyphNames
-                )) {
-                    if (
-                        allowedGlyphNames &&
-                        !allowedGlyphNames.has(dependentGlyphName)
-                    ) {
-                        continue;
-                    }
-                    const depGlyph = this.findGlyph(dependentGlyphName);
-                    if (
-                        depGlyph?.drawings?.some((d) =>
-                            d.isAutomaticAlignedDrawing()
-                        )
-                    ) {
-                        enqueueGlyphName(dependentGlyphName);
-                    }
-                }
-            }
-
-            if (dependencyLookup.keyedEntriesByGlyph.size === 0) {
-                return recomputedGlyphNames;
-            }
-
-            while (pendingGlyphNames.length > 0) {
-                const changedGlyphName = pendingGlyphNames.shift() as string;
-                queuedGlyphNames.delete(changedGlyphName);
-
-                const nextProcessedGlyphCount =
-                    (processedGlyphCounts.get(changedGlyphName) || 0) + 1;
-                processedGlyphCounts.set(
-                    changedGlyphName,
-                    nextProcessedGlyphCount
-                );
-                if (nextProcessedGlyphCount > maxGlyphVisits) {
-                    if (!warnedAboutMetricsKeyCascade) {
-                        warnedAboutMetricsKeyCascade = true;
-                        console.warn(
-                            '[MetricsKeys] Bailing out of a repeated metrics-key cascade',
-                            {
-                                seedGlyphNames: [...initialGlyphNames],
-                                repeatedGlyphName: changedGlyphName,
-                                maxGlyphVisits
-                            }
-                        );
-                    }
-                    continue;
-                }
-
-                const directComponentDependents = new Set(
-                    getDirectComponentDependents(changedGlyphName)
-                );
-                const candidateEntries = new Set<MetricsKeyDependencyEntry>([
-                    ...(dependencyLookup.keyedEntriesByGlyph.get(
-                        changedGlyphName
-                    ) || []),
-                    ...(dependencyLookup.referencedEntriesByGlyph.get(
-                        changedGlyphName
-                    ) || [])
-                ]);
-
-                for (const dependentGlyphName of directComponentDependents) {
-                    for (const entry of dependencyLookup.automaticOffsetEntriesByGlyph.get(
-                        dependentGlyphName
-                    ) || []) {
-                        candidateEntries.add(entry);
-                    }
-                }
-
-                const changedGlyphStates = new Map<
-                    string,
-                    { changedOnlyByAutomaticOffset: boolean }
-                >();
-
-                for (const entry of candidateEntries) {
-                    if (preserveGlyphNames?.has(entry.glyphName)) {
-                        continue;
-                    }
-                    const liveDrawing =
-                        this.rebindMetricsKeyDependencyEntry(entry);
-                    if (!liveDrawing) {
-                        continue;
-                    }
-
-                    const shouldRecompute =
-                        entry.parsed.kind === 'automatic-offset'
-                            ? entry.glyphName === changedGlyphName ||
-                              directComponentDependents.has(entry.glyphName)
-                            : entry.glyphName === changedGlyphName ||
-                              entry.parsed.referencedGlyphNames.includes(
-                                  changedGlyphName
-                              );
-                    if (!shouldRecompute) {
-                        continue;
-                    }
-
-                    const resolution = liveDrawing.resolveMetricsKey(
-                        entry.side
-                    );
-                    const applied = getAppliedMetricsKeySidebearing(
-                        liveDrawing,
-                        entry.side,
-                        resolution
-                    );
-                    const currentValue =
-                        entry.side === 'left'
-                            ? liveDrawing.lsb
-                            : liveDrawing.rsb;
-                    if (
-                        applied.error ||
-                        applied.value === null ||
-                        Math.abs(currentValue - applied.value) <=
-                            METRIC_UPDATE_EPSILON
-                    ) {
-                        continue;
-                    }
-
-                    if (!liveDrawing.isAutomaticAlignedDrawing()) {
-                        liveDrawing.setDirectSidebearing(
-                            entry.side,
-                            applied.value
-                        );
-                    } else {
-                        // Automatic drawings are mutation-owned exclusively by
-                        // rebuildAutomaticComposition. Never translate/bake
-                        // their contents from the metrics fast path — that
-                        // fights logical =+/- storage and live/commit parity.
-                        continue;
-                    }
-
-                    const previousState = changedGlyphStates.get(
-                        entry.glyphName
-                    );
-                    changedGlyphStates.set(entry.glyphName, {
-                        changedOnlyByAutomaticOffset:
-                            previousState?.changedOnlyByAutomaticOffset !==
-                            false
-                                ? entry.parsed.kind === 'automatic-offset'
-                                : false
-                    });
-                }
-
-                for (const [glyphName, glyphState] of changedGlyphStates) {
-                    recordChangedGlyph(
-                        glyphName,
-                        glyphState.changedOnlyByAutomaticOffset,
-                        glyphName !== changedGlyphName
-                    );
-
-                    if (skipCompositeRebuild) {
-                        continue;
-                    }
-
-                    for (const rebuiltGlyphName of this.rebuildAutomaticComposites(
-                        new Set([glyphName]),
-                        {
-                            skipSelfGlyphNames:
-                                skipSelfAutomaticRebuildGlyphNames,
-                            allowedGlyphNames,
-                            preserveGlyphNames
-                        }
-                    )) {
-                        recomputedGlyphNames.add(rebuiltGlyphName);
-                        enqueueGlyphName(rebuiltGlyphName);
-                    }
-                }
-            }
-
-            return recomputedGlyphNames;
         } finally {
             this._isRecomputingMetricsKeys = false;
         }

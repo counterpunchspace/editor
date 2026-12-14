@@ -2708,26 +2708,13 @@ describe('GlyphCanvas onMouseUp', () => {
                     { glyphName: 'adieresis', layerId: 'layer-1' }
                 ],
                 'layer-1',
-                {
+                expect.objectContaining({
                     dispatchGlyphChanged: false,
                     layerTargets: [
                         { glyphName: 'a', layerId: 'layer-1' },
                         { glyphName: 'adieresis', layerId: 'layer-1' }
-                    ],
-                    explicitDrawingData: [
-                        {
-                            glyphName: 'a',
-                            layerId: 'layer-1',
-                            layerData: {
-                                id: 'layer-1',
-                                width: 500,
-                                shapes: [],
-                                anchors: [],
-                                guides: []
-                            }
-                        }
                     ]
-                }
+                })
             );
         } finally {
             collectTargetsSpy.mockRestore();
@@ -3949,19 +3936,10 @@ describe('GlyphCanvas onMouseUp', () => {
             expect(saveDrawingDataSpy).toHaveBeenCalledTimes(0);
             expect(stageLiveDragPreviewFromModelSpy).toHaveBeenCalledTimes(1);
             expect(stageLiveDragPreviewFromModelSpy).toHaveBeenCalledWith(
-                ['A'],
+                [{ glyphName: 'A', layerId: 'layer-1' }],
                 'layer-1',
                 expect.objectContaining({
-                    dispatchGlyphChanged: false,
-                    explicitDrawingData: [
-                        expect.objectContaining({
-                            glyphName: 'A',
-                            layerId: 'layer-1',
-                            layerData: expect.objectContaining({
-                                width: 520
-                            })
-                        })
-                    ]
+                    dispatchGlyphChanged: false
                 })
             );
             expect(requestRecompileWithoutDataChange).toHaveBeenCalledTimes(1);
@@ -13919,7 +13897,7 @@ describe('GlyphCanvas command path drawing visuals', () => {
             expect(canvas.outlineEditor.canvasContextMenuTarget).toBeNull();
         });
 
-        test('keeps the context target available while a menu action runs', () => {
+        test('keeps the context target available while a menu action runs', async () => {
             const tippyInstance =
                 canvas.outlineEditor.ensureCanvasContextMenu();
 
@@ -13938,7 +13916,7 @@ describe('GlyphCanvas command path drawing visuals', () => {
                 .mockReturnValue(true);
 
             tippyInstance.props.onHide(tippyInstance);
-            canvas.outlineEditor.handleCanvasContextMenuAction(
+            await canvas.outlineEditor.handleCanvasContextMenuAction(
                 'reverse-path-direction'
             );
 

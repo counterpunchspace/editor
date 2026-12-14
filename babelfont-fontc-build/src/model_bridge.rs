@@ -1760,7 +1760,8 @@ pub fn doc_convert_matching_manual_components(
 }
 
 /// Scoped cascading recomposition supporting `allowed_glyphs`, `preserve_glyphs`,
-/// and `skip_self_glyphs` (so live drags with visible-scope filtering run 100% in Rust).
+/// `skip_self_glyphs`, and `skip_composites` (so live drags with visible-scope
+/// filtering run 100% in Rust).
 #[wasm_bindgen]
 pub fn doc_recompose_cascade_ex(
     handle: u32,
@@ -1769,6 +1770,7 @@ pub fn doc_recompose_cascade_ex(
     allowed_glyphs_json: Option<String>,
     preserve_glyphs_json: Option<String>,
     skip_self_glyphs_json: Option<String>,
+    skip_composites: bool,
     publish_mode: u8,
 ) -> Result<String, JsValue> {
     let seeds: Vec<SmolStr> = parse_string_list_json(seed_glyphs_json)?
@@ -1811,6 +1813,7 @@ pub fn doc_recompose_cascade_ex(
             allowed_glyphs: allowed.as_ref(),
             preserve_glyphs: preserve.as_ref(),
             skip_self_glyphs: skip_self.as_ref(),
+            skip_composites,
         };
         let (cascaded, modified) = doc
             .with_layer_mut(|layer| {
@@ -1829,6 +1832,106 @@ pub fn doc_recompose_cascade_ex(
     })
 }
 
+/// Shared helper: build compact before/after per-layer diffs for all glyphs in `cascaded`.
+fn collect_cascade_layer_diffs(
+    doc: &RustDoc,
+    prev_shared: &counterpunch_core::doc_store::SharedUnifiedFont,
+    cascaded: &std::collections::BTreeSet<SmolStr>,
+) -> Vec<serde_json::Value> {
+    let mut diffs: Vec<serde_json::Value> = Vec::new();
+    for name in cascaded {
+        let Some(&glyph_idx) = doc.glyph_index.get(name.as_str()) else {
+            continue;
+        };
+        let Some(before_g) = prev_shared.get_glyph(name.as_str()) else {
+            continue;
+        };
+        let Some(after_g) = doc.glyphs[glyph_idx].as_typed_arc() else {
+            continue;
+        };
+        for (layer_idx, (bl, al)) in
+            before_g.layers.iter().zip(after_g.layers.iter()).enumerate()
+        {
+            let width_changed = (bl.width - al.width).abs() > 1e-6;
+            let mut comp_diffs: Vec<serde_json::Value> = Vec::new();
+            let mut node_diffs: Vec<serde_json::Value> = Vec::new();
+            let mut anchor_diffs: Vec<serde_json::Value> = Vec::new();
+
+            for (shape_idx, (bs, as_)) in
+                bl.shapes.iter().zip(al.shapes.iter()).enumerate()
+            {
+                match (bs, as_) {
+                    (babelfont::Shape::Component(bc), babelfont::Shape::Component(ac)) => {
+                        if (bc.transform.translation.0 - ac.transform.translation.0).abs() > 1e-6
+                            || (bc.transform.translation.1 - ac.transform.translation.1).abs()
+                                > 1e-6
+                        {
+                            let old_t = serde_json::json!({
+                                "translation": [bc.transform.translation.0, bc.transform.translation.1],
+                                "scale": [bc.transform.scale.0, bc.transform.scale.1],
+                                "rotation": bc.transform.rotation,
+                                "skew": [bc.transform.skew.0, bc.transform.skew.1],
+                                "order": bc.transform.order,
+                            });
+                            let new_t = serde_json::json!({
+                                "translation": [ac.transform.translation.0, ac.transform.translation.1],
+                                "scale": [ac.transform.scale.0, ac.transform.scale.1],
+                                "rotation": ac.transform.rotation,
+                                "skew": [ac.transform.skew.0, ac.transform.skew.1],
+                                "order": ac.transform.order,
+                            });
+                            comp_diffs.push(serde_json::json!([shape_idx, old_t, new_t]));
+                        }
+                    }
+                    (babelfont::Shape::Path(bp), babelfont::Shape::Path(ap)) => {
+                        for (bn, an) in bp.nodes.iter().zip(ap.nodes.iter()) {
+                            if (bn.x - an.x).abs() > 1e-6 || (bn.y - an.y).abs() > 1e-6 {
+                                if let Some(ref nid) = an.id {
+                                    node_diffs.push(serde_json::json!([
+                                        nid,
+                                        format!("{} {}", bn.x, bn.y),
+                                        format!("{} {}", an.x, an.y),
+                                    ]));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            for (anchor_idx, (ba, aa)) in
+                bl.anchors.iter().zip(al.anchors.iter()).enumerate()
+            {
+                if (ba.x - aa.x).abs() > 1e-6 || (ba.y - aa.y).abs() > 1e-6 {
+                    anchor_diffs.push(serde_json::json!([
+                        anchor_idx, ba.x, ba.y, aa.x, aa.y
+                    ]));
+                }
+            }
+
+            if width_changed
+                || !comp_diffs.is_empty()
+                || !node_diffs.is_empty()
+                || !anchor_diffs.is_empty()
+            {
+                diffs.push(serde_json::json!({
+                    "glyphIdx": glyph_idx,
+                    "layerIdx": layer_idx,
+                    "glyphName": name.as_str(),
+                    "layerId": al.id.as_deref(),
+                    "oldWidth": if width_changed { Some(bl.width) } else { None },
+                    "newWidth": if width_changed { Some(al.width) } else { None },
+                    "compDiffs": comp_diffs,
+                    "nodeDiffs": node_diffs,
+                    "anchorDiffs": anchor_diffs,
+                }));
+            }
+        }
+    }
+    diffs
+}
+
 /// Same as `doc_recompose_cascade_ex`, but also returns compact before/after
 /// per-layer diffs (using `FontLayer`'s zero-copy `Arc<SharedUnifiedFont>`
 /// before snapshot) so `PatchSyncEngine` can record derived edits without
@@ -1841,6 +1944,7 @@ pub fn doc_recompose_cascade_with_diff(
     allowed_glyphs_json: Option<String>,
     preserve_glyphs_json: Option<String>,
     skip_self_glyphs_json: Option<String>,
+    skip_composites: bool,
     publish_mode: u8,
 ) -> Result<String, JsValue> {
     let seeds: Vec<SmolStr> = parse_string_list_json(seed_glyphs_json)?
@@ -1887,6 +1991,7 @@ pub fn doc_recompose_cascade_with_diff(
                 allowed_glyphs: allowed.as_ref(),
                 preserve_glyphs: preserve.as_ref(),
                 skip_self_glyphs: skip_self.as_ref(),
+                skip_composites,
             };
             let (cascaded, modified) = doc
                 .with_layer_mut(|layer| {
@@ -1901,100 +2006,7 @@ pub fn doc_recompose_cascade_with_diff(
                 .map_err(err_to_js)?;
             publish_modified_glyphs_from_doc(doc, &modified, publish_mode);
 
-            let mut diffs: Vec<serde_json::Value> = Vec::new();
-            for name in &cascaded {
-                let Some(&glyph_idx) = doc.glyph_index.get(name.as_str()) else {
-                    continue;
-                };
-                let Some(before_g) = prev_shared.get_glyph(name.as_str()) else {
-                    continue;
-                };
-                let Some(after_g) = doc.glyphs[glyph_idx].as_typed_arc() else {
-                    continue;
-                };
-                for (layer_idx, (bl, al)) in
-                    before_g.layers.iter().zip(after_g.layers.iter()).enumerate()
-                {
-                    let width_changed = (bl.width - al.width).abs() > 1e-6;
-                    let mut comp_diffs: Vec<serde_json::Value> = Vec::new();
-                    let mut node_diffs: Vec<serde_json::Value> = Vec::new();
-                    let mut anchor_diffs: Vec<serde_json::Value> = Vec::new();
-
-                    for (shape_idx, (bs, as_)) in
-                        bl.shapes.iter().zip(al.shapes.iter()).enumerate()
-                    {
-                        match (bs, as_) {
-                            (babelfont::Shape::Component(bc), babelfont::Shape::Component(ac)) => {
-                                if (bc.transform.translation.0 - ac.transform.translation.0).abs()
-                                    > 1e-6
-                                    || (bc.transform.translation.1 - ac.transform.translation.1)
-                                        .abs()
-                                        > 1e-6
-                                {
-                                    let old_t = serde_json::json!({
-                                        "translation": [bc.transform.translation.0, bc.transform.translation.1],
-                                        "scale": [bc.transform.scale.0, bc.transform.scale.1],
-                                        "rotation": bc.transform.rotation,
-                                        "skew": [bc.transform.skew.0, bc.transform.skew.1],
-                                        "order": bc.transform.order,
-                                    });
-                                    let new_t = serde_json::json!({
-                                        "translation": [ac.transform.translation.0, ac.transform.translation.1],
-                                        "scale": [ac.transform.scale.0, ac.transform.scale.1],
-                                        "rotation": ac.transform.rotation,
-                                        "skew": [ac.transform.skew.0, ac.transform.skew.1],
-                                        "order": ac.transform.order,
-                                    });
-                                    comp_diffs.push(serde_json::json!([shape_idx, old_t, new_t]));
-                                }
-                            }
-                            (babelfont::Shape::Path(bp), babelfont::Shape::Path(ap)) => {
-                                for (bn, an) in bp.nodes.iter().zip(ap.nodes.iter()) {
-                                    if (bn.x - an.x).abs() > 1e-6 || (bn.y - an.y).abs() > 1e-6 {
-                                        if let Some(ref nid) = an.id {
-                                            node_diffs.push(serde_json::json!([
-                                                nid,
-                                                format!("{} {}", bn.x, bn.y),
-                                                format!("{} {}", an.x, an.y),
-                                            ]));
-                                        }
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-
-                    for (anchor_idx, (ba, aa)) in
-                        bl.anchors.iter().zip(al.anchors.iter()).enumerate()
-                    {
-                        if (ba.x - aa.x).abs() > 1e-6 || (ba.y - aa.y).abs() > 1e-6 {
-                            anchor_diffs.push(serde_json::json!([
-                                anchor_idx, ba.x, ba.y, aa.x, aa.y
-                            ]));
-                        }
-                    }
-
-                    if width_changed
-                        || !comp_diffs.is_empty()
-                        || !node_diffs.is_empty()
-                        || !anchor_diffs.is_empty()
-                    {
-                        diffs.push(serde_json::json!({
-                            "glyphIdx": glyph_idx,
-                            "layerIdx": layer_idx,
-                            "glyphName": name.as_str(),
-                            "layerId": al.id.as_deref(),
-                            "oldWidth": if width_changed { Some(bl.width) } else { None },
-                            "newWidth": if width_changed { Some(al.width) } else { None },
-                            "compDiffs": comp_diffs,
-                            "nodeDiffs": node_diffs,
-                            "anchorDiffs": anchor_diffs,
-                        }));
-                    }
-                }
-            }
-
+            let diffs = collect_cascade_layer_diffs(doc, &prev_shared, &cascaded);
             let mutated: Vec<&str> = cascaded.iter().map(|s| s.as_str()).collect();
             serde_json::to_string(&serde_json::json!({
                 "mutated": mutated,
@@ -2003,6 +2015,174 @@ pub fn doc_recompose_cascade_with_diff(
             .map_err(err_to_js)
         },
     )
+}
+
+/// Same as `doc_recompose_for_kerning_pair`, returning compact per-layer diffs
+/// so `PatchSyncEngine` can record derived edits when recording is active.
+#[wasm_bindgen]
+pub fn doc_recompose_for_kerning_pair_with_diff(
+    handle: u32,
+    first_key: &str,
+    second_key: &str,
+    station_id: Option<String>,
+    publish_mode: u8,
+) -> Result<String, JsValue> {
+    with_doc_mut_result(
+        handle,
+        || r#"{"mutated":[],"diffs":[]}"#.to_string(),
+        |doc| {
+            let prev_shared = doc.to_shared_unified_arc().map_err(err_to_js)?;
+            let (cascaded, modified) = doc
+                .with_layer_mut(|layer| {
+                    counterpunch_core::recomposition::recompose_for_kerning_pair(
+                        layer,
+                        first_key,
+                        second_key,
+                        station_id.as_deref(),
+                    )
+                })
+                .map_err(err_to_js)?;
+            publish_modified_glyphs_from_doc(doc, &modified, publish_mode);
+            let diffs = collect_cascade_layer_diffs(doc, &prev_shared, &cascaded);
+            let mutated: Vec<&str> = cascaded.iter().map(|s| s.as_str()).collect();
+            serde_json::to_string(&serde_json::json!({
+                "mutated": mutated,
+                "diffs": diffs,
+            }))
+            .map_err(err_to_js)
+        },
+    )
+}
+
+/// Same as `doc_recompose_for_kerning_group_membership`, returning compact per-layer diffs
+/// so `PatchSyncEngine` can record derived edits when recording is active.
+#[wasm_bindgen]
+pub fn doc_recompose_for_kerning_group_membership_with_diff(
+    handle: u32,
+    glyph_names_json: &str,
+    publish_mode: u8,
+) -> Result<String, JsValue> {
+    let names: Vec<SmolStr> = parse_string_list_json(glyph_names_json)?
+        .into_iter()
+        .map(SmolStr::from)
+        .collect();
+    if names.is_empty() {
+        return Ok(r#"{"mutated":[],"diffs":[]}"#.to_string());
+    }
+    with_doc_mut_result(
+        handle,
+        || r#"{"mutated":[],"diffs":[]}"#.to_string(),
+        |doc| {
+            let prev_shared = doc.to_shared_unified_arc().map_err(err_to_js)?;
+            let (cascaded, modified) = doc
+                .with_layer_mut(|layer| {
+                    counterpunch_core::recomposition::recompose_for_kerning_group_membership(
+                        layer, &names,
+                    )
+                })
+                .map_err(err_to_js)?;
+            publish_modified_glyphs_from_doc(doc, &modified, publish_mode);
+            let diffs = collect_cascade_layer_diffs(doc, &prev_shared, &cascaded);
+            let mutated: Vec<&str> = cascaded.iter().map(|s| s.as_str()).collect();
+            serde_json::to_string(&serde_json::json!({
+                "mutated": mutated,
+                "diffs": diffs,
+            }))
+            .map_err(err_to_js)
+        },
+    )
+}
+
+/// Compute canonical automatic composition layout for a single drawing in Rust.
+#[wasm_bindgen]
+pub fn doc_get_automatic_composition_layout(
+    handle: u32,
+    glyph_idx: usize,
+    layer_idx: usize,
+    allow_manual: bool,
+) -> Result<String, JsValue> {
+    with_doc_mut_result(handle, || "null".to_string(), |doc| {
+        let Some(glyph_name) = doc.glyphs.get(glyph_idx).and_then(|s| s.name()).map(SmolStr::new)
+        else {
+            return Ok("null".to_string());
+        };
+        let layout = doc
+            .with_layer(|layer| {
+                let g = layer.get_glyph(glyph_name.as_str())?;
+                let d = g.layers.get(layer_idx)?;
+                if !allow_manual && !counterpunch_core::recomposition::is_automatic_aligned_drawing(d)
+                {
+                    return None;
+                }
+                counterpunch_core::recomposition::compute_automatic_layout(layer, g, d)
+            })
+            .map_err(err_to_js)?;
+        match layout {
+            Some(l) => {
+                let placements: Vec<serde_json::Value> = l
+                    .placements
+                    .iter()
+                    .map(|p| {
+                        serde_json::json!({
+                            "translationX": p.tx,
+                            "translationY": p.ty,
+                            "attached": p.attached,
+                            "hasAttachment": p.has_attachment,
+                        })
+                    })
+                    .collect();
+                let base_bounds = l.base_bounds.map(|[x0, y0, x1, y1]| {
+                    serde_json::json!({
+                        "minX": x0,
+                        "minY": y0,
+                        "maxX": x1,
+                        "maxY": y1,
+                        "width": x1 - x0,
+                        "height": y1 - y0,
+                    })
+                });
+                serde_json::to_string(&serde_json::json!({
+                    "placements": placements,
+                    "baseBounds": base_bounds,
+                    "baseAdvanceWidth": l.base_advance_width,
+                    "derivedWidth": l.derived_width,
+                }))
+                .map_err(err_to_js)
+            }
+            None => Ok("null".to_string()),
+        }
+    })
+}
+
+/// Return ordered candidate target anchor names for component `comp_idx` in an
+/// automatic-aligned drawing, computed in canonical Rust.
+#[wasm_bindgen]
+pub fn doc_get_automatic_component_target_anchor_options(
+    handle: u32,
+    glyph_idx: usize,
+    layer_idx: usize,
+    comp_idx: usize,
+) -> Result<String, JsValue> {
+    with_doc_mut_result(handle, || "[]".to_string(), |doc| {
+        let Some(glyph_name) = doc.glyphs.get(glyph_idx).and_then(|s| s.name()).map(SmolStr::new)
+        else {
+            return Ok("[]".to_string());
+        };
+        let options = doc
+            .with_layer(|layer| {
+                let Some(g) = layer.get_glyph(glyph_name.as_str()) else {
+                    return Vec::new();
+                };
+                let Some(d) = g.layers.get(layer_idx) else {
+                    return Vec::new();
+                };
+                counterpunch_core::recomposition::automatic_component_target_anchor_options(
+                    layer, g, d, comp_idx,
+                )
+            })
+            .map_err(err_to_js)?;
+        serde_json::to_string(&options).map_err(err_to_js)
+    })
 }
 
 /// Delete nodes from a path in Rust using canonical `babelfont::Path::delete_keeping_shape`

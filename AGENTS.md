@@ -18,7 +18,7 @@ When docs disagree, this order wins:
 - **Explicit state machines for multi-phase lifecycles:** Model async lifecycles, connection/sync gates, transport ownership, and compile runners as explicit TypeScript discriminated unions (`{ kind: '…'; … }`) with clear transition helpers — never as loose bags of interacting booleans, nullable timers, and parallel maps. Illegal state combinations (such as ready-while-poisoned, detached-while-alive, or dual transport ownership) must be unrepresentable by the type checker. Expose public query methods as thin projections over the state union.
 - Fix the root cause, no band-aids. Remove temporary code and debug logs before finishing.
 - Do not run `npm run build` after ordinary edits; use the running `npm run dev` server. CI and release build for you.
-- After changing `babelfont-fontc-build/src/*.rs`, run `./build-fontc-wasm.sh` before you're done.
+- After changing `babelfont-fontc-build/src/*.rs` or `counterpunch-core/src/*.rs`, rebuild WASM with `./build-fontc-wasm.sh --dev` (or `--no-opt` for release codegen without `wasm-opt`) during development so `wasm-opt` is skipped and `sccache` (`~/.cargo/config.toml`) keeps rebuilds fast. Add `--with-node` when Jest tests also need the updated Node WASM. Only run the full `wasm-opt` build (`./build-fontc-wasm.sh`) for benchmarks or release-bound checks.
 - No new `any` or `unknown`. Only at I/O, parsed-JSON or plugin boundaries, narrowed right away by a type guard or parser.
 - Type new `window` properties in `webapp/js/index.d.ts`.
 - Keep comments, docs and tests proportional: comments state non-obvious invariants, tests cover real regression risk.
@@ -90,7 +90,7 @@ npx prettier --write <files>                 # format (pre-commit hook also form
 npm run tokens                               # regenerate css/tokens.css from tokens.json
 ```
 
-From the repo root: `./build-fontc-wasm.sh` (Rust → WASM), `./update-rust-deps.sh`, `python3 plugins/skills/build.py` (skill wheels).
+From the repo root: `./build-fontc-wasm.sh --dev` (fast dev Rust → WASM, skips `wasm-opt`; add `--with-node` for Jest; use `--no-opt` for release without `wasm-opt`, or no flags for full `wasm-opt` release; `sccache` is active via `~/.cargo/config.toml`), `./update-rust-deps.sh`, `python3 plugins/skills/build.py` (skill wheels).
 
 Run the full suite before release-bound work that touches cross-window sync, the compile pipeline, or broadly shared UI.
 
@@ -109,7 +109,7 @@ Do it in the same change. Never hand-edit generated docs.
 | File open/save behaviour                                                                     | Update "Source File I/O" in `README.md`, status for every affected format                                                                                                                                 |
 | Compile scheduling, mode selection, worker cache, subsetting                                 | Update `developer-docs/COMPILATION_EDIT_POLICY.md` (after the author agrees)                                                                                                                              |
 | How a host calls a plugin type                                                               | Bump the contract per `developer-docs/PLUGIN_CONTRACTS.md`: `contracts.json`, probes, fixtures, `node plugin-contracts/generate.mjs`, bundled-wheel preflight, `npm run sync-plugin-contracts` in website |
-| Rust in `babelfont-fontc-build/src/`                                                         | `./build-fontc-wasm.sh`, check the generated files changed                                                                                                                                                |
+| Rust in `babelfont-fontc-build/src/` or `counterpunch-core/src/`                               | `./build-fontc-wasm.sh --dev` (or `--no-opt`, plus `--with-node` for Jest; skip `wasm-opt` during development; `sccache` is active via `~/.cargo/config.toml`), check the generated files changed        |
 | Skill Python or data (e.g. `plugins/skills/arabic/counterpunch_arabic/data/`) | `python3 plugins/skills/build.py`; the editor loads `webapp/wheels/`, not `plugins/`                                                                                                               |
 | Y.Doc shape, or code that writes or reads room documents (`change-bridge-ydoc.ts`, `patch-sync-engine.ts`, the compile worker’s seed) | Backward-compatibility tests: add a fixture written by the last release to `webapp/tests/fixtures/legacy-rooms/` (the header of `patch-sync-room-backcompat.test.js` says how; never by hand, never delete one), and keep every fixture loading, editing, handing on and compiling. If old rooms can’t stay readable, ask the author first |
 

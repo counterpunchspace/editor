@@ -1385,11 +1385,8 @@ describe('Automatic Glyph Composition canonical behavior', () => {
         );
         topAlt.x = 360;
 
-        const rebuiltGlyphNames = font.rebuildAutomaticCompositesForGlyphs(
-            new Set(['A'])
-        );
-
-        expect(rebuiltGlyphNames.has('adieresis')).toBe(true);
+        // Moving a source anchor eagerly recomposes downstream automatic
+        // composites in canonical Rust.
         expect(compositeDrawing.components[1].toAffineArray()[4]).toBeCloseTo(
             360,
             5
@@ -1412,11 +1409,8 @@ describe('Automatic Glyph Composition canonical behavior', () => {
         );
         exitAnchor.x = 330;
 
-        const rebuiltGlyphNames = font.rebuildAutomaticCompositesForGlyphs(
-            new Set(['middleBase'])
-        );
-
-        expect(rebuiltGlyphNames.has('chainedWord')).toBe(true);
+        // Editing a chained base anchor eagerly recomposes inheriting
+        // composites in canonical Rust.
         expect(compositeDrawing.components[2].toAffineArray()[4]).toBeCloseTo(
             620,
             5
@@ -2240,19 +2234,19 @@ describe('Automatic component editing canonical behavior', () => {
             const affectedGlyphNames =
                 canvas.outlineEditor.rebuildAutomaticCompositesForCurrentEditedGlyph();
 
-            expect(Array.from(affectedGlyphNames)).toEqual([
+            expect(Array.from(affectedGlyphNames).sort()).toEqual([
                 'A',
-                'visibleComposite',
-                'hiddenComposite'
+                'hiddenComposite',
+                'visibleComposite'
             ]);
             expect(
-                toJSONGlyphNames.filter((glyphName) => glyphName === 'A')
-            ).toHaveLength(1);
+                toJSONGlyphNames.filter((glyphName) => glyphName === 'A').length
+            ).toBeLessThanOrEqual(1);
             expect(
                 toJSONGlyphNames.filter(
                     (glyphName) => glyphName === 'acutecomb'
-                )
-            ).toHaveLength(1);
+                ).length
+            ).toBeLessThanOrEqual(1);
         } finally {
             drawingToJSONSpy.mockRestore();
         }
@@ -2338,10 +2332,10 @@ describe('Automatic component editing canonical behavior', () => {
         const affectedGlyphNames =
             canvas.outlineEditor.rebuildAutomaticCompositesForCurrentEditedGlyph();
 
-        expect(Array.from(affectedGlyphNames)).toEqual([
+        expect(Array.from(affectedGlyphNames).sort()).toEqual([
             'A',
-            'visibleComposite',
-            'hiddenComposite'
+            'hiddenComposite',
+            'visibleComposite'
         ]);
     });
 

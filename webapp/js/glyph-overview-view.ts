@@ -3194,8 +3194,7 @@ export class GlyphOverviewView {
             await fontComp.awaitWorkerDocumentReadyForCompile?.();
             if (
                 this.overviewFontIdentityKey() !== startFontKey ||
-                this.tileCacheReleaseGeneration !== startReleaseGeneration ||
-                this.outlineRenderGeneration !== startOutlineRenderGeneration
+                this.tileCacheReleaseGeneration !== startReleaseGeneration
             ) {
                 return;
             }
@@ -3211,8 +3210,7 @@ export class GlyphOverviewView {
             );
             if (
                 this.overviewFontIdentityKey() !== startFontKey ||
-                this.tileCacheReleaseGeneration !== startReleaseGeneration ||
-                this.outlineRenderGeneration !== startOutlineRenderGeneration
+                this.tileCacheReleaseGeneration !== startReleaseGeneration
             ) {
                 return;
             }

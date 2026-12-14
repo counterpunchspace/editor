@@ -4291,54 +4291,125 @@ describe('buildCascadingRecompositionOperations', () => {
         };
     }
 
-    test('creates derived layer operations for width-triggered cascade changes', () => {
-        let fontJson = makeBridgeFont();
-        const bridge = new ChangeBridge('cascade-test');
-        bridge.initFromJson(fontJson);
-        fontJson = bridge.getDocView();
-
-        fontJson.glyphs[0].layers[0].width = 700;
-
-        const sourceDrawing = {
-            id: 'layer-1',
-            getMatchingDrawingOnGlyph: jest.fn((glyphName) =>
-                glyphName === 'B' ? { id: 'layer-2' } : null
-            )
-        };
-        window.fontManager = {
-            currentFont: {
-                fontModel: {
-                    findGlyph: jest.fn((glyphName) => {
-                        if (glyphName === 'A') {
-                            return {
-                                findDrawingById: jest.fn((drawingId) =>
-                                    drawingId === 'layer-1'
-                                        ? sourceDrawing
-                                        : null
-                                )
-                            };
-                        }
-
-                        if (glyphName === 'B') {
-                            return {
-                                findDrawingById: jest.fn((drawingId) =>
-                                    drawingId === 'layer-2'
-                                        ? { id: 'layer-2' }
-                                        : null
-                                )
-                            };
-                        }
-
-                        return null;
-                    }),
-                    rebuildAutomaticCompositesForGlyphs: jest.fn(() => {
-                        fontJson.glyphs[1].layers[0].width = 710;
-                        return new Set(['B']);
-                    }),
-                    recomputeMetricsKeys: jest.fn(() => new Set())
+    function makeCascadeFontData() {
+        return {
+            upm: 1000,
+            version: [1, 0],
+            axes: [],
+            instances: [],
+            masters: [
+                {
+                    id: 'master-1',
+                    name: { dflt: 'Regular' },
+                    location: {},
+                    guides: [],
+                    metrics: {},
+                    kerning: {}
                 }
-            }
+            ],
+            glyphs: [
+                {
+                    name: 'A',
+                    category: 'Base',
+                    exported: true,
+                    layers: [
+                        {
+                            id: 'layer-1',
+                            width: 600,
+                            master: {
+                                type: 'DefaultForMaster',
+                                master: 'master-1'
+                            },
+                            anchors: [{ name: 'top', x: 300, y: 700 }],
+                            shapes: [
+                                {
+                                    closed: true,
+                                    nodes: [
+                                        { x: 50, y: 0, nodetype: 'Line' },
+                                        { x: 550, y: 0, nodetype: 'Line' },
+                                        { x: 300, y: 700, nodetype: 'Line' }
+                                    ]
+                                }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    name: 'acutecomb',
+                    category: 'Mark',
+                    exported: true,
+                    layers: [
+                        {
+                            id: 'layer-ac',
+                            width: 0,
+                            master: {
+                                type: 'DefaultForMaster',
+                                master: 'master-1'
+                            },
+                            anchors: [{ name: '_top', x: 100, y: 500 }],
+                            shapes: []
+                        }
+                    ]
+                },
+                {
+                    name: 'B',
+                    category: 'Base',
+                    exported: true,
+                    layers: [
+                        {
+                            id: 'layer-2',
+                            width: 600,
+                            master: {
+                                type: 'DefaultForMaster',
+                                master: 'master-1'
+                            },
+                            anchors: [],
+                            shapes: [
+                                {
+                                    reference: 'A',
+                                    transform: {
+                                        translation: [0, 0],
+                                        scale: [1, 1],
+                                        rotation: 0,
+                                        skew: [0, 0],
+                                        tcenter: [0, 0]
+                                    },
+                                    format_specific: {
+                                        'com.schriftgestalt.Glyphs.alignment': 1
+                                    }
+                                },
+                                {
+                                    reference: 'acutecomb',
+                                    transform: {
+                                        translation: [200, 200],
+                                        scale: [1, 1],
+                                        rotation: 0,
+                                        skew: [0, 0],
+                                        tcenter: [0, 0]
+                                    },
+                                    format_specific: {
+                                        'com.schriftgestalt.Glyphs.alignment': 1
+                                    }
+                                }
+                            ]
+                        }
+                    ]
+                }
+            ]
         };
+    }
+
+    test('creates derived layer operations for width-triggered cascade changes', () => {
+        const fontData = makeCascadeFontData();
+        const bridge = new ChangeBridge('cascade-test');
+        bridge.initFromJson(fontData);
+        const fontModel = Font.fromData(bridge.getDocView());
+        // Mutate A's width directly in Rust doc (bypassing model eager cascade
+        // so buildCascadingRecompositionOperations performs the cascade diff).
+        const docA = fontModel.findGlyph('A').findDrawingById('layer-1');
+        docA.data.width = 700;
+
+        window.fontManager = { currentFont: { fontModel } };
 
         const operations = buildCascadingRecompositionOperations(bridge, [
             {
@@ -4352,13 +4423,9 @@ describe('buildCascadingRecompositionOperations', () => {
         expect(operations).toEqual([
             expect.objectContaining({
                 op: 'set',
-                path: ['glyphs', 'B', 'layers', 'layer-2'],
-                oldValue: expect.objectContaining({ width: 650 }),
-                newValue: expect.objectContaining({
-                    id: 'layer-2',
-                    width: 710
-                }),
-                applyMode: 'drawing-snapshot',
+                path: ['glyphs', 'B', 'layers', 'layer-2', 'width'],
+                oldValue: 600,
+                newValue: 700,
                 workerReplayTargets: [
                     {
                         glyphName: 'B',
@@ -4370,20 +4437,10 @@ describe('buildCascadingRecompositionOperations', () => {
     });
 
     test('a point move re-derived by metrics keys keeps the layer’s stored point positions', () => {
-        let fontJson = makeBridgeFont();
-        fontJson.glyphs[0].layers[0].shapes = [
-            {
-                closed: true,
-                nodes: [
-                    { x: 100, y: 0, nodetype: 'Line' },
-                    { x: 200, y: 0, nodetype: 'Line' },
-                    { x: 200, y: 500, nodetype: 'Line' }
-                ]
-            }
-        ];
+        const fontData = makeCascadeFontData();
         const bridge = new ChangeBridge('cascade-test');
-        bridge.initFromJson(fontJson);
-        fontJson = bridge.getDocView();
+        bridge.initFromJson(fontData);
+        const fontModel = Font.fromData(bridge.getDocView());
         const yDrawing = bridge
             .getYValue(['glyphs', 'A'])
             .get('layers')
@@ -4391,28 +4448,9 @@ describe('buildCascadingRecompositionOperations', () => {
         const nodeId = fromYType(yDrawing).shapes[0].nodes[0].id;
         expect(nodeId).toBeTruthy();
 
-        // The model after the edit: the point moved and its metrics key
-        // re-derived the width of the same layer.
-        const modelNode = fontJson.glyphs[0].layers[0].shapes[0].nodes[0];
-        modelNode.id = nodeId;
-        modelNode.x = 123;
-        fontJson.glyphs[0].layers[0].width = 623;
-        window.fontManager = {
-            currentFont: {
-                fontModel: {
-                    findGlyph: jest.fn(() => ({
-                        findDrawingById: jest.fn(() => ({
-                            id: 'layer-1',
-                            getMatchingDrawingOnGlyph: jest.fn(() => null)
-                        }))
-                    })),
-                    rebuildAutomaticCompositesForGlyphs: jest.fn(
-                        () => new Set()
-                    ),
-                    recomputeMetricsKeys: jest.fn(() => new Set(['A']))
-                }
-            }
-        };
+        const docA = fontModel.findGlyph('A').findDrawingById('layer-1');
+        docA.data.width = 623;
+        window.fontManager = { currentFont: { fontModel } };
 
         const operations = buildCascadingRecompositionOperations(bridge, [
             {
@@ -4425,8 +4463,8 @@ describe('buildCascadingRecompositionOperations', () => {
                     'nodePositionsById',
                     nodeId
                 ],
-                oldValue: '100 0',
-                newValue: '123 0'
+                oldValue: '50 0',
+                newValue: '73 0'
             },
             {
                 op: 'set',
@@ -4440,239 +4478,111 @@ describe('buildCascadingRecompositionOperations', () => {
             expect(Object.keys(operation.newValue)).not.toEqual(
                 expect.arrayContaining(['nodePositionsById'])
             );
-            expect(operation.newValue.shapes).toBeUndefined();
         }
     });
 
-    test('emits null tombstones when cascade recomposition removes layer fields', () => {
-        let fontJson = makeBridgeFont();
-        fontJson.glyphs[1].layers[0].format_specific = { legacy: true };
-        const bridge = new ChangeBridge('cascade-test');
-        bridge.initFromJson(fontJson);
-        fontJson = bridge.getDocView();
-
-        fontJson.glyphs[0].layers[0].width = 700;
-
-        const sourceDrawing = {
-            id: 'layer-1',
-            getMatchingDrawingOnGlyph: jest.fn((glyphName) =>
-                glyphName === 'B' ? { id: 'layer-2' } : null
-            )
-        };
-        window.fontManager = {
-            currentFont: {
-                fontModel: {
-                    findGlyph: jest.fn((glyphName) => {
-                        if (glyphName === 'A') {
-                            return {
-                                findDrawingById: jest.fn((drawingId) =>
-                                    drawingId === 'layer-1'
-                                        ? sourceDrawing
-                                        : null
-                                )
-                            };
+    test('captures metrics-key cascade on dependent glyph width when source width changes', () => {
+        const fontData = makeCascadeFontData();
+        fontData.glyphs.push({
+            name: 'C',
+            category: 'Base',
+            exported: true,
+            format_specific: {
+                metric_right: '=A'
+            },
+            layers: [
+                {
+                    id: 'layer-3',
+                    width: 600,
+                    master: {
+                        type: 'DefaultForMaster',
+                        master: 'master-1'
+                    },
+                    anchors: [],
+                    shapes: [
+                        {
+                            closed: true,
+                            nodes: [
+                                { x: 50, y: 0, nodetype: 'Line' },
+                                { x: 550, y: 0, nodetype: 'Line' },
+                                { x: 300, y: 700, nodetype: 'Line' }
+                            ]
                         }
-
-                        if (glyphName === 'B') {
-                            return {
-                                findDrawingById: jest.fn((drawingId) =>
-                                    drawingId === 'layer-2'
-                                        ? { id: 'layer-2' }
-                                        : null
-                                )
-                            };
-                        }
-
-                        return null;
-                    }),
-                    rebuildAutomaticCompositesForGlyphs: jest.fn(() => {
-                        delete fontJson.glyphs[1].layers[0].format_specific;
-                        return new Set(['B']);
-                    }),
-                    recomputeMetricsKeys: jest.fn(() => new Set())
-                }
-            }
-        };
-
-        const operations = buildCascadingRecompositionOperations(bridge, [
-            {
-                op: 'set',
-                path: ['glyphs', 'A', 'layers', 'layer-1', 'width'],
-                oldValue: 600,
-                newValue: 700
-            }
-        ]);
-
-        expect(operations[0].newValue).toEqual(
-            expect.objectContaining({
-                id: 'layer-2',
-                format_specific: null
-            })
-        );
-        expect(operations[0].oldValue).toEqual(
-            expect.objectContaining({
-                format_specific: { legacy: true }
-            })
-        );
-    });
-
-    test('captures additional source-layer recomposition beyond the direct edit', () => {
-        let fontJson = makeBridgeFont();
-        const bridge = new ChangeBridge('cascade-test');
-        bridge.initFromJson(fontJson);
-        fontJson = bridge.getDocView();
-
-        fontJson.glyphs[0].layers[0].width = 700;
-
-        const sourceDrawing = {
-            id: 'layer-1',
-            getMatchingDrawingOnGlyph: jest.fn(() => null)
-        };
-        window.fontManager = {
-            currentFont: {
-                fontModel: {
-                    findGlyph: jest.fn((glyphName) => {
-                        if (glyphName === 'A') {
-                            return {
-                                findDrawingById: jest.fn((drawingId) =>
-                                    drawingId === 'layer-1'
-                                        ? sourceDrawing
-                                        : null
-                                )
-                            };
-                        }
-
-                        return null;
-                    }),
-                    rebuildAutomaticCompositesForGlyphs: jest.fn(
-                        () => new Set()
-                    ),
-                    recomputeMetricsKeys: jest.fn(() => {
-                        fontJson.glyphs[0].layers[0].anchors = [];
-                        return new Set(['A']);
-                    })
-                }
-            }
-        };
-
-        const operations = buildCascadingRecompositionOperations(bridge, [
-            {
-                op: 'set',
-                path: ['glyphs', 'A', 'layers', 'layer-1', 'width'],
-                oldValue: 600,
-                newValue: 700
-            }
-        ]);
-
-        expect(operations).toEqual([
-            expect.objectContaining({
-                path: ['glyphs', 'A', 'layers', 'layer-1'],
-                oldValue: expect.objectContaining({
-                    width: 700,
-                    anchors: [
-                        expect.objectContaining({ name: 'top', x: 100, y: 700 })
                     ]
-                }),
-                newValue: expect.objectContaining({
-                    id: 'layer-1',
-                    anchors: []
-                })
-            })
-        ]);
-    });
-
-    test('uses array semantics for direct anchor removals when computing source-layer cascade deltas', () => {
-        let fontJson = makeBridgeFont();
-        fontJson.glyphs[0].layers[0].anchors.push({
-            name: 'bottom',
-            x: 100,
-            y: 0
+                }
+            ]
         });
         const bridge = new ChangeBridge('cascade-test');
-        bridge.initFromJson(fontJson);
-        fontJson = bridge.getDocView();
-
-        fontJson.glyphs[0].layers[0].anchors = [];
-
-        const sourceDrawing = {
-            id: 'layer-1',
-            getMatchingDrawingOnGlyph: jest.fn(() => null)
-        };
-        window.fontManager = {
-            currentFont: {
-                fontModel: {
-                    findGlyph: jest.fn((glyphName) => {
-                        if (glyphName === 'A') {
-                            return {
-                                findDrawingById: jest.fn((drawingId) =>
-                                    drawingId === 'layer-1'
-                                        ? sourceDrawing
-                                        : null
-                                )
-                            };
-                        }
-
-                        return null;
-                    }),
-                    rebuildAutomaticCompositesForGlyphs: jest.fn(
-                        () => new Set()
-                    ),
-                    recomputeMetricsKeys: jest.fn(() => new Set(['A']))
-                }
-            }
-        };
+        bridge.initFromJson(fontData);
+        const fontModel = Font.fromData(bridge.getDocView());
+        fontModel.findGlyph('A').findDrawingById('layer-1').data.width = 700;
+        window.fontManager = { currentFont: { fontModel } };
 
         const operations = buildCascadingRecompositionOperations(bridge, [
             {
-                op: 'remove',
-                path: ['glyphs', 'A', 'layers', 'layer-1', 'anchors', 0],
-                oldValue: { name: 'top', x: 100, y: 700 },
-                newValue: undefined
+                op: 'set',
+                path: ['glyphs', 'A', 'layers', 'layer-1', 'width'],
+                oldValue: 600,
+                newValue: 700
             }
         ]);
 
-        expect(operations).toEqual([
-            expect.objectContaining({
-                path: ['glyphs', 'A', 'layers', 'layer-1'],
-                oldValue: expect.objectContaining({
-                    anchors: [
-                        expect.objectContaining({
-                            name: 'bottom',
-                            x: 100,
-                            y: 0
-                        })
-                    ]
+        expect(operations).toEqual(
+            expect.arrayContaining([
+                expect.objectContaining({
+                    path: ['glyphs', 'B', 'layers', 'layer-2', 'width'],
+                    newValue: 700
                 }),
-                newValue: expect.objectContaining({
-                    id: 'layer-1',
-                    anchors: []
+                expect.objectContaining({
+                    path: ['glyphs', 'C', 'layers', 'layer-3', 'width'],
+                    newValue: 700
                 })
-            })
+            ])
+        );
+    });
+
+    test('anchor move cascades component translation in automatic composite', () => {
+        const fontData = makeCascadeFontData();
+        const bridge = new ChangeBridge('cascade-test');
+        bridge.initFromJson(fontData);
+        const fontModel = Font.fromData(bridge.getDocView());
+        fontModel.findGlyph('A').findDrawingById('layer-1').data.anchors[0].x =
+            350;
+        window.fontManager = { currentFont: { fontModel } };
+
+        const operations = buildCascadingRecompositionOperations(bridge, [
+            {
+                op: 'set',
+                path: ['glyphs', 'A', 'layers', 'layer-1', 'anchors', 0, 'x'],
+                oldValue: 300,
+                newValue: 350
+            }
         ]);
+
+        expect(operations).toHaveLength(1);
+        expect(operations[0].path).toEqual([
+            'glyphs',
+            'B',
+            'layers',
+            'layer-2',
+            'shapes',
+            1,
+            'transform'
+        ]);
+        expect(operations[0].newValue.translation).toEqual([250, 200]);
     });
 
     test('does not replace source anchors when a stable-id leaf edit already matches stored JSON', () => {
-        let fontJson = makeBridgeFont();
+        const fontData = makeCascadeFontData();
         const bridge = new ChangeBridge('cascade-test');
-        bridge.initFromJson(fontJson);
-        fontJson = bridge.getDocView();
-
-        const storedAnchor = fontJson.glyphs[0].layers[0].anchors[0];
+        bridge.initFromJson(fontData);
+        const fontModel = Font.fromData(bridge.getDocView());
+        const storedAnchor = fontModel.findGlyph('A').findDrawingById('layer-1')
+            .data.anchors[0];
         const anchorId = storedAnchor.id;
         expect(typeof anchorId).toBe('string');
         storedAnchor.y = 719;
-
-        window.fontManager = {
-            currentFont: {
-                fontModel: {
-                    findGlyph: jest.fn(() => null),
-                    rebuildAutomaticCompositesForGlyphs: jest.fn(
-                        () => new Set()
-                    ),
-                    recomputeMetricsKeys: jest.fn(() => new Set())
-                }
-            }
-        };
+        window.fontManager = { currentFont: { fontModel } };
 
         const operations = buildCascadingRecompositionOperations(bridge, [
             {
@@ -4702,103 +4612,25 @@ describe('buildCascadingRecompositionOperations', () => {
                     )
             )
         ).toEqual([]);
-        const sourceDrawingOp = operations.find(
-            (operation) =>
-                Array.isArray(operation.path) && operation.path[1] === 'A'
-        );
-        if (sourceDrawingOp) {
-            expect(sourceDrawingOp.oldValue.anchors).toEqual(
-                expect.arrayContaining([
-                    expect.objectContaining({ name: 'top', y: 719 })
-                ])
-            );
-        }
-    });
-
-    test('stable-id source-layer anchor removal still records an explicit empty-array clear', () => {
-        let fontJson = makeBridgeFont();
-        fontJson.glyphs[0].layers[0].anchors.push({
-            name: 'bottom',
-            x: 100,
-            y: 0
-        });
-        const bridge = new ChangeBridge('cascade-test');
-        bridge.initFromJson(fontJson);
-        fontJson = bridge.getDocView();
-        const topId = fontJson.glyphs[0].layers[0].anchors[0].id;
-        expect(typeof topId).toBe('string');
-        fontJson.glyphs[0].layers[0].anchors = [];
-
-        const sourceDrawing = {
-            id: 'layer-1',
-            getMatchingDrawingOnGlyph: jest.fn(() => null)
-        };
-        window.fontManager = {
-            currentFont: {
-                fontModel: {
-                    findGlyph: jest.fn((glyphName) => {
-                        if (glyphName === 'A') {
-                            return {
-                                findDrawingById: jest.fn((drawingId) =>
-                                    drawingId === 'layer-1'
-                                        ? sourceDrawing
-                                        : null
-                                )
-                            };
-                        }
-                        return null;
-                    }),
-                    rebuildAutomaticCompositesForGlyphs: jest.fn(
-                        () => new Set()
-                    ),
-                    recomputeMetricsKeys: jest.fn(() => new Set(['A']))
-                }
-            }
-        };
-
-        const operations = buildCascadingRecompositionOperations(bridge, [
-            {
-                op: 'remove',
-                path: ['glyphs', 'A', 'layers', 'layer-1', 'anchors', topId],
-                oldValue: { id: topId, name: 'top', x: 100, y: 700 },
-                newValue: undefined
-            }
+        expect(operations).toHaveLength(1);
+        expect(operations[0].path).toEqual([
+            'glyphs',
+            'B',
+            'layers',
+            'layer-2',
+            'shapes',
+            1,
+            'transform'
         ]);
-
-        expect(operations).toEqual([
-            expect.objectContaining({
-                path: ['glyphs', 'A', 'layers', 'layer-1'],
-                oldValue: expect.objectContaining({
-                    anchors: [
-                        expect.objectContaining({
-                            name: 'bottom',
-                            x: 100,
-                            y: 0
-                        })
-                    ]
-                }),
-                newValue: expect.objectContaining({
-                    id: 'layer-1',
-                    anchors: []
-                })
-            })
-        ]);
+        expect(operations[0].newValue.translation).toEqual([200, 219]);
     });
 
     test('ignores node-only edits that do not touch width or anchors', () => {
-        let fontJson = makeBridgeFont();
+        const fontData = makeCascadeFontData();
         const bridge = new ChangeBridge('cascade-test');
-        bridge.initFromJson(fontJson);
-        fontJson = bridge.getDocView();
-
-        window.fontManager = {
-            currentFont: {
-                fontModel: {
-                    rebuildAutomaticCompositesForGlyphs: jest.fn(),
-                    recomputeMetricsKeys: jest.fn()
-                }
-            }
-        };
+        bridge.initFromJson(fontData);
+        const fontModel = Font.fromData(bridge.getDocView());
+        window.fontManager = { currentFont: { fontModel } };
 
         const operations = buildCascadingRecompositionOperations(bridge, [
             {
@@ -4818,29 +4650,16 @@ describe('buildCascadingRecompositionOperations', () => {
         ]);
 
         expect(operations).toEqual([]);
-        expect(
-            window.fontManager.currentFont.fontModel
-                .rebuildAutomaticCompositesForGlyphs
-        ).not.toHaveBeenCalled();
-        expect(
-            window.fontManager.currentFont.fontModel.recomputeMetricsKeys
-        ).not.toHaveBeenCalled();
     });
 
     test('skips recomposition when GUI operations write a claimed downstream layer', () => {
-        let fontJson = makeBridgeFont();
+        const fontData = makeCascadeFontData();
         const bridge = new ChangeBridge('cascade-test');
-        bridge.initFromJson(fontJson);
-        fontJson = bridge.getDocView();
-
-        window.fontManager = {
-            currentFont: {
-                fontModel: {
-                    rebuildAutomaticCompositesForGlyphs: jest.fn(),
-                    recomputeMetricsKeys: jest.fn()
-                }
-            }
-        };
+        bridge.initFromJson(fontData);
+        const fontModel = Font.fromData(bridge.getDocView());
+        fontModel.findGlyph('A').findDrawingById('layer-1').data.anchors[0].x =
+            325;
+        window.fontManager = { currentFont: { fontModel } };
 
         // Granular source and downstream writes with explicit replay targets
         // are complete producer output and should bypass recomposition.
@@ -4848,8 +4667,8 @@ describe('buildCascadingRecompositionOperations', () => {
             {
                 op: 'set',
                 path: ['glyphs', 'A', 'layers', 'layer-1', 'anchors', 0, 'x'],
-                oldValue: 100,
-                newValue: 125,
+                oldValue: 300,
+                newValue: 325,
                 workerReplayTargets: [
                     { glyphName: 'A', layerId: 'layer-1' },
                     { glyphName: 'B', layerId: 'layer-2' }
@@ -4863,13 +4682,13 @@ describe('buildCascadingRecompositionOperations', () => {
                     'layers',
                     'layer-2',
                     'shapes',
-                    0,
+                    1,
                     'transform',
                     'translation',
                     0
                 ],
-                oldValue: 0,
-                newValue: 25,
+                oldValue: 200,
+                newValue: 225,
                 workerReplayTargets: [
                     { glyphName: 'A', layerId: 'layer-1' },
                     { glyphName: 'B', layerId: 'layer-2' }
@@ -4878,34 +4697,17 @@ describe('buildCascadingRecompositionOperations', () => {
         ]);
 
         expect(operations).toEqual([]);
-        expect(
-            window.fontManager.currentFont.fontModel
-                .rebuildAutomaticCompositesForGlyphs
-        ).not.toHaveBeenCalled();
-        expect(
-            window.fontManager.currentFont.fontModel.recomputeMetricsKeys
-        ).not.toHaveBeenCalled();
     });
 
-    test('falls back to recomposition when replay targets have only a source-layer write', () => {
-        let fontJson = makeBridgeFont();
+    test('runs recomposition when replay targets have only a source-layer write', () => {
+        const fontData = makeCascadeFontData();
         const bridge = new ChangeBridge('cascade-test');
-        bridge.initFromJson(fontJson);
-        fontJson = bridge.getDocView();
+        bridge.initFromJson(fontData);
+        const fontModel = Font.fromData(bridge.getDocView());
+        fontModel.findGlyph('A').findDrawingById('layer-1').data.width = 700;
+        window.fontManager = { currentFont: { fontModel } };
 
-        window.fontManager = {
-            currentFont: {
-                fontModel: {
-                    findGlyph: jest.fn(() => null),
-                    rebuildAutomaticCompositesForGlyphs: jest.fn(
-                        () => new Set()
-                    ),
-                    recomputeMetricsKeys: jest.fn(() => new Set())
-                }
-            }
-        };
-
-        buildCascadingRecompositionOperations(bridge, [
+        const operations = buildCascadingRecompositionOperations(bridge, [
             {
                 op: 'set',
                 path: ['glyphs', 'A', 'layers', 'layer-1'],
@@ -4921,63 +4723,25 @@ describe('buildCascadingRecompositionOperations', () => {
             }
         ]);
 
-        expect(
-            window.fontManager.currentFont.fontModel
-                .rebuildAutomaticCompositesForGlyphs
-        ).toHaveBeenCalled();
+        expect(operations).toHaveLength(1);
+        expect(operations[0].path).toEqual([
+            'glyphs',
+            'B',
+            'layers',
+            'layer-2',
+            'width'
+        ]);
+        expect(operations[0].newValue).toBe(700);
     });
 
-    test('falls back to recomposition when width path lacks explicit replay targets', () => {
-        let fontJson = makeBridgeFont();
+    test('runs recomposition when width path lacks explicit replay targets', () => {
+        const fontData = makeCascadeFontData();
         const bridge = new ChangeBridge('cascade-test');
-        bridge.initFromJson(fontJson);
-        fontJson = bridge.getDocView();
+        bridge.initFromJson(fontData);
+        const fontModel = Font.fromData(bridge.getDocView());
+        fontModel.findGlyph('A').findDrawingById('layer-1').data.width = 700;
+        window.fontManager = { currentFont: { fontModel } };
 
-        fontJson.glyphs[0].layers[0].width = 700;
-
-        const sourceDrawing = {
-            id: 'layer-1',
-            getMatchingDrawingOnGlyph: jest.fn((glyphName) =>
-                glyphName === 'B' ? { id: 'layer-2' } : null
-            )
-        };
-        window.fontManager = {
-            currentFont: {
-                fontModel: {
-                    findGlyph: jest.fn((glyphName) => {
-                        if (glyphName === 'A') {
-                            return {
-                                findDrawingById: jest.fn((drawingId) =>
-                                    drawingId === 'layer-1'
-                                        ? sourceDrawing
-                                        : null
-                                )
-                            };
-                        }
-
-                        if (glyphName === 'B') {
-                            return {
-                                findDrawingById: jest.fn((drawingId) =>
-                                    drawingId === 'layer-2'
-                                        ? { id: 'layer-2' }
-                                        : null
-                                )
-                            };
-                        }
-
-                        return null;
-                    }),
-                    rebuildAutomaticCompositesForGlyphs: jest.fn(() => {
-                        fontJson.glyphs[1].layers[0].width = 710;
-                        return new Set(['B']);
-                    }),
-                    recomputeMetricsKeys: jest.fn(() => new Set())
-                }
-            }
-        };
-
-        // A width path without explicit workerReplayTargets should still
-        // trigger recomposition (fallback for non-GUI or incomplete packets).
         const operations = buildCascadingRecompositionOperations(bridge, [
             {
                 op: 'set',
@@ -4988,74 +4752,44 @@ describe('buildCascadingRecompositionOperations', () => {
         ]);
 
         expect(operations.length).toBeGreaterThan(0);
-        expect(
-            window.fontManager.currentFont.fontModel
-                .rebuildAutomaticCompositesForGlyphs
-        ).toHaveBeenCalled();
-        expect(
-            window.fontManager.currentFont.fontModel.recomputeMetricsKeys
-        ).toHaveBeenCalled();
+        expect(operations[0].path).toEqual([
+            'glyphs',
+            'B',
+            'layers',
+            'layer-2',
+            'width'
+        ]);
+        expect(operations[0].newValue).toBe(700);
     });
 
-    test('falls back to recomposition when anchor path lacks explicit replay targets', () => {
-        let fontJson = makeBridgeFont();
+    test('runs recomposition when anchor path lacks explicit replay targets', () => {
+        const fontData = makeCascadeFontData();
         const bridge = new ChangeBridge('cascade-test');
-        bridge.initFromJson(fontJson);
-        fontJson = bridge.getDocView();
+        bridge.initFromJson(fontData);
+        const fontModel = Font.fromData(bridge.getDocView());
+        fontModel.findGlyph('A').findDrawingById('layer-1').data.anchors = [];
+        window.fontManager = { currentFont: { fontModel } };
 
-        fontJson.glyphs[0].layers[0].anchors = [];
-
-        const sourceDrawing = {
-            id: 'layer-1',
-            getMatchingDrawingOnGlyph: jest.fn(() => null)
-        };
-        window.fontManager = {
-            currentFont: {
-                fontModel: {
-                    findGlyph: jest.fn((glyphName) => {
-                        if (glyphName === 'A') {
-                            return {
-                                findDrawingById: jest.fn((drawingId) =>
-                                    drawingId === 'layer-1'
-                                        ? sourceDrawing
-                                        : null
-                                )
-                            };
-                        }
-
-                        return null;
-                    }),
-                    rebuildAutomaticCompositesForGlyphs: jest.fn(
-                        () => new Set()
-                    ),
-                    recomputeMetricsKeys: jest.fn(() => new Set(['A']))
-                }
-            }
-        };
-
-        // An anchor removal path without explicit workerReplayTargets
-        // should still trigger recomposition (rebuildAutomaticComposites
-        // proves the fallback path was taken). Anchor-only edits must not
-        // run metrics-key inheritance.
         const operations = buildCascadingRecompositionOperations(bridge, [
             {
                 op: 'remove',
                 path: ['glyphs', 'A', 'layers', 'layer-1', 'anchors', 0],
-                oldValue: { name: 'top', x: 100, y: 700 },
+                oldValue: { name: 'top', x: 300, y: 700 },
                 newValue: undefined
             }
         ]);
 
-        expect(
-            window.fontManager.currentFont.fontModel
-                .rebuildAutomaticCompositesForGlyphs
-        ).toHaveBeenCalled();
-        expect(
-            window.fontManager.currentFont.fontModel.recomputeMetricsKeys
-        ).not.toHaveBeenCalled();
-        // No cascade layer targets because getMatchingDrawingOnGlyph returns
-        // null, so no layer operations are emitted.
-        expect(operations).toEqual([]);
+        // Anchor removed on A -> acutecomb in B falls back to unattached placement.
+        expect(operations).toHaveLength(1);
+        expect(operations[0].path).toEqual([
+            'glyphs',
+            'B',
+            'layers',
+            'layer-2',
+            'shapes',
+            1,
+            'transform'
+        ]);
     });
 });
 

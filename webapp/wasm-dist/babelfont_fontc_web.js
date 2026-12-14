@@ -748,6 +748,61 @@ export function doc_drawing_set_width(handle, glyph_idx, layer_idx, width) {
 }
 
 /**
+ * Return ordered candidate target anchor names for component `comp_idx` in an
+ * automatic-aligned drawing, computed in canonical Rust.
+ * @param {number} handle
+ * @param {number} glyph_idx
+ * @param {number} layer_idx
+ * @param {number} comp_idx
+ * @returns {string}
+ */
+export function doc_get_automatic_component_target_anchor_options(handle, glyph_idx, layer_idx, comp_idx) {
+    let deferred2_0;
+    let deferred2_1;
+    try {
+        const ret = wasm.doc_get_automatic_component_target_anchor_options(handle, glyph_idx, layer_idx, comp_idx);
+        var ptr1 = ret[0];
+        var len1 = ret[1];
+        if (ret[3]) {
+            ptr1 = 0; len1 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred2_0 = ptr1;
+        deferred2_1 = len1;
+        return getStringFromWasm0(ptr1, len1);
+    } finally {
+        wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+    }
+}
+
+/**
+ * Compute canonical automatic composition layout for a single drawing in Rust.
+ * @param {number} handle
+ * @param {number} glyph_idx
+ * @param {number} layer_idx
+ * @param {boolean} allow_manual
+ * @returns {string}
+ */
+export function doc_get_automatic_composition_layout(handle, glyph_idx, layer_idx, allow_manual) {
+    let deferred2_0;
+    let deferred2_1;
+    try {
+        const ret = wasm.doc_get_automatic_composition_layout(handle, glyph_idx, layer_idx, allow_manual);
+        var ptr1 = ret[0];
+        var len1 = ret[1];
+        if (ret[3]) {
+            ptr1 = 0; len1 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred2_0 = ptr1;
+        deferred2_1 = len1;
+        return getStringFromWasm0(ptr1, len1);
+    } finally {
+        wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+    }
+}
+
+/**
  * @param {number} handle
  * @param {string} path_json
  * @returns {number}
@@ -1316,17 +1371,19 @@ export function doc_recompose_cascade(handle, seed_glyphs_json, station_id, publ
 
 /**
  * Scoped cascading recomposition supporting `allowed_glyphs`, `preserve_glyphs`,
- * and `skip_self_glyphs` (so live drags with visible-scope filtering run 100% in Rust).
+ * `skip_self_glyphs`, and `skip_composites` (so live drags with visible-scope
+ * filtering run 100% in Rust).
  * @param {number} handle
  * @param {string} seed_glyphs_json
  * @param {string | null | undefined} station_id
  * @param {string | null | undefined} allowed_glyphs_json
  * @param {string | null | undefined} preserve_glyphs_json
  * @param {string | null | undefined} skip_self_glyphs_json
+ * @param {boolean} skip_composites
  * @param {number} publish_mode
  * @returns {string}
  */
-export function doc_recompose_cascade_ex(handle, seed_glyphs_json, station_id, allowed_glyphs_json, preserve_glyphs_json, skip_self_glyphs_json, publish_mode) {
+export function doc_recompose_cascade_ex(handle, seed_glyphs_json, station_id, allowed_glyphs_json, preserve_glyphs_json, skip_self_glyphs_json, skip_composites, publish_mode) {
     let deferred7_0;
     let deferred7_1;
     try {
@@ -1340,7 +1397,7 @@ export function doc_recompose_cascade_ex(handle, seed_glyphs_json, station_id, a
         var len3 = WASM_VECTOR_LEN;
         var ptr4 = isLikeNone(skip_self_glyphs_json) ? 0 : passStringToWasm0(skip_self_glyphs_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         var len4 = WASM_VECTOR_LEN;
-        const ret = wasm.doc_recompose_cascade_ex(handle, ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4, publish_mode);
+        const ret = wasm.doc_recompose_cascade_ex(handle, ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4, skip_composites, publish_mode);
         var ptr6 = ret[0];
         var len6 = ret[1];
         if (ret[3]) {
@@ -1366,10 +1423,11 @@ export function doc_recompose_cascade_ex(handle, seed_glyphs_json, station_id, a
  * @param {string | null | undefined} allowed_glyphs_json
  * @param {string | null | undefined} preserve_glyphs_json
  * @param {string | null | undefined} skip_self_glyphs_json
+ * @param {boolean} skip_composites
  * @param {number} publish_mode
  * @returns {string}
  */
-export function doc_recompose_cascade_with_diff(handle, seed_glyphs_json, station_id, allowed_glyphs_json, preserve_glyphs_json, skip_self_glyphs_json, publish_mode) {
+export function doc_recompose_cascade_with_diff(handle, seed_glyphs_json, station_id, allowed_glyphs_json, preserve_glyphs_json, skip_self_glyphs_json, skip_composites, publish_mode) {
     let deferred7_0;
     let deferred7_1;
     try {
@@ -1383,7 +1441,7 @@ export function doc_recompose_cascade_with_diff(handle, seed_glyphs_json, statio
         var len3 = WASM_VECTOR_LEN;
         var ptr4 = isLikeNone(skip_self_glyphs_json) ? 0 : passStringToWasm0(skip_self_glyphs_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         var len4 = WASM_VECTOR_LEN;
-        const ret = wasm.doc_recompose_cascade_with_diff(handle, ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4, publish_mode);
+        const ret = wasm.doc_recompose_cascade_with_diff(handle, ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4, skip_composites, publish_mode);
         var ptr6 = ret[0];
         var len6 = ret[1];
         if (ret[3]) {
@@ -1427,6 +1485,35 @@ export function doc_recompose_for_kerning_group_membership(handle, glyph_names_j
 }
 
 /**
+ * Same as `doc_recompose_for_kerning_group_membership`, returning compact per-layer diffs
+ * so `PatchSyncEngine` can record derived edits when recording is active.
+ * @param {number} handle
+ * @param {string} glyph_names_json
+ * @param {number} publish_mode
+ * @returns {string}
+ */
+export function doc_recompose_for_kerning_group_membership_with_diff(handle, glyph_names_json, publish_mode) {
+    let deferred3_0;
+    let deferred3_1;
+    try {
+        const ptr0 = passStringToWasm0(glyph_names_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.doc_recompose_for_kerning_group_membership_with_diff(handle, ptr0, len0, publish_mode);
+        var ptr2 = ret[0];
+        var len2 = ret[1];
+        if (ret[3]) {
+            ptr2 = 0; len2 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred3_0 = ptr2;
+        deferred3_1 = len2;
+        return getStringFromWasm0(ptr2, len2);
+    } finally {
+        wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+    }
+}
+
+/**
  * Rebuild automatic composites affected by a kerning pair edit `(first_key, second_key)`.
  * @param {number} handle
  * @param {string} first_key
@@ -1446,6 +1533,41 @@ export function doc_recompose_for_kerning_pair(handle, first_key, second_key, st
         var ptr2 = isLikeNone(station_id) ? 0 : passStringToWasm0(station_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         var len2 = WASM_VECTOR_LEN;
         const ret = wasm.doc_recompose_for_kerning_pair(handle, ptr0, len0, ptr1, len1, ptr2, len2, publish_mode);
+        var ptr4 = ret[0];
+        var len4 = ret[1];
+        if (ret[3]) {
+            ptr4 = 0; len4 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred5_0 = ptr4;
+        deferred5_1 = len4;
+        return getStringFromWasm0(ptr4, len4);
+    } finally {
+        wasm.__wbindgen_free(deferred5_0, deferred5_1, 1);
+    }
+}
+
+/**
+ * Same as `doc_recompose_for_kerning_pair`, returning compact per-layer diffs
+ * so `PatchSyncEngine` can record derived edits when recording is active.
+ * @param {number} handle
+ * @param {string} first_key
+ * @param {string} second_key
+ * @param {string | null | undefined} station_id
+ * @param {number} publish_mode
+ * @returns {string}
+ */
+export function doc_recompose_for_kerning_pair_with_diff(handle, first_key, second_key, station_id, publish_mode) {
+    let deferred5_0;
+    let deferred5_1;
+    try {
+        const ptr0 = passStringToWasm0(first_key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passStringToWasm0(second_key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len1 = WASM_VECTOR_LEN;
+        var ptr2 = isLikeNone(station_id) ? 0 : passStringToWasm0(station_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        var len2 = WASM_VECTOR_LEN;
+        const ret = wasm.doc_recompose_for_kerning_pair_with_diff(handle, ptr0, len0, ptr1, len1, ptr2, len2, publish_mode);
         var ptr4 = ret[0];
         var len4 = ret[1];
         if (ret[3]) {
@@ -3319,7 +3441,7 @@ function __wbg_get_imports(memory) {
             table.set(offset + 2, true);
             table.set(offset + 3, false);
         },
-        memory: memory || new WebAssembly.Memory({initial:114,maximum:32768,shared:true}),
+        memory: memory || new WebAssembly.Memory({initial:115,maximum:32768,shared:true}),
     };
     return {
         __proto__: null,
