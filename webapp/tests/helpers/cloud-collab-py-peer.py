@@ -735,6 +735,27 @@ def _apply_edit(
         if designer_dflt is not None:
             font.names.designer["dflt"] = str(designer_dflt)
             detail["designer_dflt"] = str(designer_dflt)
+        station_metric = params.get("station_metric")
+        if isinstance(station_metric, dict):
+            st_id = str(station_metric.get("station", "M1"))
+            st_key = str(station_metric.get("key", ""))
+            st_val = station_metric.get("value")
+            if not st_key or st_val is None:
+                raise ValueError(
+                    f"concurrent_anchor_only: invalid station_metric {station_metric!r}"
+                )
+            st = font.findStation(st_id)
+            if st is None:
+                raise ValueError(
+                    f"concurrent_anchor_only: station '{st_id}' not found"
+                )
+            st_val_int = int(round(float(st_val)))
+            st.metrics[st_key] = st_val_int
+            detail["station_metric"] = {
+                "station": st_id,
+                "key": st_key,
+                "value": st_val_int,
+            }
 
     elif kind == "dirty_pull_then_push":
         glyph_name = str(params.get("glyph", "p"))

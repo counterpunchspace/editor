@@ -10447,14 +10447,16 @@ test.describe('cloud collaboration fuzz', () => {
 
                 // 7. Concurrent browser-vs-Python CRDT conflict merge:
                 // Browser M edits `o` width, `font.names.designer.de` (FH-13 /
-                // CT-21), and `font.format_specific['com.counterpunch.fuzz-meta']`
-                // (FH-14 / CT-19) while Python concurrently edits `o` anchor
-                // and `font.names.designer["dflt"]` without pulling first ->
+                // CT-21), `font.format_specific['com.counterpunch.fuzz-meta']`
+                // (FH-14 / CT-19), and `masters` metrics `M1.metrics.Ascender`
+                // + `M2.metrics.CapHeight` (FH-40 / CT-37 / CT-38) while Python
+                // concurrently edits `o` anchor, `font.names.designer["dflt"]`,
+                // and `M1.metrics['XHeight']` without pulling first ->
                 // font.push() -> all sibling edits survive!
                 {
                     const beforeFlat = flatten(snapshot);
                     record(
-                        'Phase 2f-py (7/7): concurrent browser-vs-Python CRDT merge on o + names.designer + format_specific'
+                        'Phase 2f-py (7/7): concurrent browser-vs-Python CRDT merge on o + names.designer + format_specific + masters'
                     );
                     const prevWidth = (snapshot.glyphs.o as any)?.M1?.width;
                     const nextWidth = Math.round(Number(prevWidth ?? 500) + 17);
@@ -10466,12 +10468,34 @@ test.describe('cloud collaboration fuzz', () => {
                     const browserDesignerDe = `Browser DE ${runId}`;
                     const pyDesignerDflt = `Python DFLT ${runId}`;
                     const fuzzMetaValue = `fuzz-${runId}`;
+                    const beforeStations = (snapshot.font?.stations ??
+                        []) as Array<{
+                        id?: string;
+                        metrics?: Record<string, number>;
+                    }>;
+                    const prevM1Metrics =
+                        beforeStations.find((s) => s.id === 'M1')?.metrics ??
+                        {};
+                    const prevM2Metrics =
+                        beforeStations.find((s) => s.id === 'M2')?.metrics ??
+                        {};
+                    const nextM1Ascender = Math.round(
+                        Number(prevM1Metrics.Ascender ?? 800) + 11
+                    );
+                    const nextM2CapHeight = Math.round(
+                        Number(prevM2Metrics.CapHeight ?? 700) + 13
+                    );
+                    const nextM1XHeight = Math.round(
+                        Number(prevM1Metrics.XHeight ?? 500) + 15
+                    );
                     await mainPage.evaluate(
                         ({
                             targetWidth,
                             targetAlefWidth,
                             designerDe,
-                            fuzzMeta
+                            fuzzMeta,
+                            targetM1Ascender,
+                            targetM2CapHeight
                         }) => {
                             const w = window as any;
                             const font = w.currentFontModel;
@@ -10501,19 +10525,44 @@ test.describe('cloud collaboration fuzz', () => {
                             }
                             font.format_specific['com.counterpunch.fuzz-meta'] =
                                 fuzzMeta;
+                            const stations = font?.stations ?? [];
+                            const m1Idx = stations.findIndex(
+                                (s: any) => s.id === 'M1'
+                            );
+                            const m2Idx = stations.findIndex(
+                                (s: any) => s.id === 'M2'
+                            );
+                            if (m1Idx < 0 || m2Idx < 0) {
+                                throw new Error(
+                                    `Phase 2f-py (7/7): expected M1 and M2 stations (got m1Idx=${m1Idx}, m2Idx=${m2Idx})`
+                                );
+                            }
+                            w.fontInfoManager.commitStationMetricChanges(
+                                m1Idx,
+                                'Fuzz FH-40 M1 Ascender',
+                                [{ key: 'Ascender', value: targetM1Ascender }]
+                            );
+                            w.fontInfoManager.commitStationMetricChanges(
+                                m2Idx,
+                                'Fuzz FH-40 M2 CapHeight',
+                                [{ key: 'CapHeight', value: targetM2CapHeight }]
+                            );
                         },
                         {
                             targetWidth: nextWidth,
                             targetAlefWidth: nextAlefWidth,
                             designerDe: browserDesignerDe,
-                            fuzzMeta: fuzzMetaValue
+                            fuzzMeta: fuzzMetaValue,
+                            targetM1Ascender: nextM1Ascender,
+                            targetM2CapHeight: nextM2CapHeight
                         }
                     );
                     await waitForCloudLiveIdle(mainPage);
                     // Python edits `o` anchor + `font.names.designer["dflt"]`
-                    // on its pre-M-edit local state (skipPull: true) and pushes;
-                    // CRDT merge keeps both sibling keys and preserves M's
-                    // `format_specific`!
+                    // + `M1.metrics["XHeight"]` on its pre-M-edit local state
+                    // (skipPull: true) and pushes; CRDT merge keeps all
+                    // sibling keys across `o`, `names.designer`, `masters`
+                    // (`Y.Array<Y.Map>`), and preserves M's `format_specific`!
                     const pyMergeRes = await pyPeer.applyBidirectionalEdit(
                         'concurrent_anchor_only',
                         {
@@ -10522,7 +10571,12 @@ test.describe('cloud collaboration fuzz', () => {
                             anchor: 'fuzz_py_concurrent',
                             x: 265,
                             y: 545,
-                            designer_dflt: pyDesignerDflt
+                            designer_dflt: pyDesignerDflt,
+                            station_metric: {
+                                station: 'M1',
+                                key: 'XHeight',
+                                value: nextM1XHeight
+                            }
                         },
                         { skipPull: true }
                     );
@@ -10621,6 +10675,29 @@ test.describe('cloud collaboration fuzz', () => {
                         ],
                         'Phase 2f-py (7/7): FH-14 Browser M format_specific survived concurrent Python font-core push'
                     ).toBe(fuzzMetaValue);
+                    const mergedStations = (snapshot.font?.stations ??
+                        []) as Array<{
+                        id?: string;
+                        metrics?: Record<string, number>;
+                    }>;
+                    const mergedM1Metrics =
+                        mergedStations.find((s) => s.id === 'M1')?.metrics ??
+                        {};
+                    const mergedM2Metrics =
+                        mergedStations.find((s) => s.id === 'M2')?.metrics ??
+                        {};
+                    expect(
+                        mergedM1Metrics.Ascender,
+                        'Phase 2f-py (7/7): FH-40 Browser M M1.metrics.Ascender survived concurrent masters CRDT merge'
+                    ).toBe(nextM1Ascender);
+                    expect(
+                        mergedM2Metrics.CapHeight,
+                        'Phase 2f-py (7/7): FH-40 Browser M M2.metrics.CapHeight survived concurrent masters CRDT merge'
+                    ).toBe(nextM2CapHeight);
+                    expect(
+                        mergedM1Metrics.XHeight,
+                        'Phase 2f-py (7/7): FH-40 Python M1.metrics.XHeight survived concurrent masters CRDT merge'
+                    ).toBe(nextM1XHeight);
                     await pyVerifyPromise!;
                     recordPyChange(beforeFlat, snapshot);
                     step++;
