@@ -1,12 +1,10 @@
 /**
  * Canonical TypeScript interface to the Rust `yrs` CRDT engine in
  * `counterpunch-core` (exposed via `babelfont_fontc_web` WASM).
- *
- * Replaces JS `yjs` across the entire browser editor so the browser and
- * `counterpunch-py` share a single Rust `yrs` engine with zero JS CRDT heap.
  */
 
 import { getRustDocBackend } from './rust-doc-store';
+type FullYrsBackend = typeof import('../wasm-dist/babelfont_fontc_web');
 
 export interface YjsUpdateInspection {
     structCount: number;
@@ -27,244 +25,8 @@ interface YrsRefTag {
     id: number;
 }
 
-interface RustYrsBackend {
-    yjs_empty_doc_state(): Uint8Array;
-    yjs_merge_updates(updates: Uint8Array[]): Uint8Array;
-    yjs_encode_state_vector_from_update(update: Uint8Array): Uint8Array;
-    yjs_diff_update(update: Uint8Array, stateVector: Uint8Array): Uint8Array;
-    yjs_count_encoded_structs(update: Uint8Array): number;
-    yjs_inspect_update_json(update: Uint8Array): string;
-    yjs_split_update(
-        update: Uint8Array,
-        targetBytes: number,
-        maxBytes: number
-    ): Uint8Array[] | null;
-    yjs_assert_encodable_state(bytes: Uint8Array, documentId: string): void;
-    yjs_list_broken_documents_json(): string;
-    yjs_clear_broken_document(documentId: string): void;
-    yjs_clear_all_broken_documents(): void;
-    yjs_ensure_core_has_glyphs_map(update: Uint8Array): Uint8Array;
-    yjs_assert_complete_glyph_state(
-        update: Uint8Array,
-        documentId: string
-    ): void;
-    yjs_is_complete_document_state(
-        update: Uint8Array,
-        documentId: string
-    ): boolean;
-    yjs_decode_state_vector_json(svBytes: Uint8Array): string;
-    yjs_extract_root_map_string_values_json(
-        update: Uint8Array,
-        mapName: string,
-        keyName: string
-    ): string;
-
-    yrs_doc_create(clientId: number | undefined, skipGc: boolean): number;
-    yrs_doc_destroy(handle: number): boolean;
-    yrs_doc_client_id(handle: number): number;
-    yrs_doc_encode_state_v1(handle: number): Uint8Array;
-    yrs_doc_encode_diff_v1(handle: number, stateVector: Uint8Array): Uint8Array;
-    yrs_doc_encode_state_vector_v1(handle: number): Uint8Array;
-    yrs_doc_encode_snapshot_v1(handle: number): Uint8Array;
-    yrs_doc_apply_update_v1(handle: number, update: Uint8Array): void;
-    yrs_doc_apply_update_with_integrity(
-        handle: number,
-        update: Uint8Array,
-        documentId: string
-    ): void;
-    yrs_doc_begin_txn(handle: number): void;
-    yrs_doc_end_txn(handle: number): Uint8Array;
-    yrs_doc_take_last_sync_revisions_json(handle: number): string;
-    yrs_map_item_id_json(
-        handle: number,
-        mapId: number,
-        key: string
-    ): string | undefined;
-    yrs_doc_assert_encodable(handle: number, documentId: string): void;
-    yrs_doc_unsent_row_is_integrated(
-        handle: number,
-        update: Uint8Array
-    ): boolean;
-    yrs_doc_classify_unsent_row_json(
-        handle: number,
-        update: Uint8Array,
-        documentId: string
-    ): string;
-    yrs_doc_keys_changed_since_snapshot_json(
-        handle: number,
-        rootMapName: string,
-        snapshot: Uint8Array
-    ): string;
-    yrs_doc_is_untouched_seed_entry(
-        handle: number,
-        rootMapName: string,
-        key: string,
-        seedClient: number,
-        seedClock: number
-    ): boolean;
-    yrs_doc_get_state_clock(handle: number, clientId: number): number;
-    yrs_doc_has_deleted_map_key(
-        handle: number,
-        rootMapName: string,
-        key: string
-    ): boolean;
-    yrs_doc_is_update_noop(handle: number, update: Uint8Array): boolean;
-    yrs_doc_has_no_pending_state(handle: number): boolean;
-    yrs_doc_has_deletions(handle: number): boolean;
-    yrs_doc_struct_count(handle: number): number;
-    yrs_doc_get_map_json(handle: number, rootMapName: string): string;
-    yrs_doc_get_map_entry_json(
-        handle: number,
-        rootMapName: string,
-        key: string
-    ): string | undefined;
-    yrs_doc_set_map_entry_json(
-        handle: number,
-        rootMapName: string,
-        key: string,
-        valueJson: string
-    ): Uint8Array;
-    yrs_doc_delete_map_entry(
-        handle: number,
-        rootMapName: string,
-        key: string
-    ): Uint8Array;
-    yrs_doc_get_text(handle: number, rootTextName: string): string;
-    yrs_doc_set_text(
-        handle: number,
-        rootTextName: string,
-        content: string
-    ): Uint8Array;
-    yrs_doc_get_path_json(
-        handle: number,
-        rootMapName: string,
-        pathJson: string
-    ): string | undefined;
-    yrs_doc_set_path_json(
-        handle: number,
-        rootMapName: string,
-        pathJson: string,
-        valueJson: string
-    ): void;
-    yrs_doc_delete_path(
-        handle: number,
-        rootMapName: string,
-        pathJson: string
-    ): boolean;
-    yrs_doc_path_keys_json(
-        handle: number,
-        rootMapName: string,
-        pathJson: string
-    ): string;
-    yrs_doc_path_kind(
-        handle: number,
-        rootMapName: string,
-        pathJson: string
-    ): number;
-    yrs_doc_sync_glyph_json(handle: number, glyphJson: string): void;
-    yrs_doc_read_glyph_json(handle: number): string;
-    yrs_doc_sync_features_json(handle: number, featuresJson: string): void;
-
-    yrs_doc_get_map_ref(handle: number, name: string): number;
-    yrs_doc_get_array_ref(handle: number, name: string): number;
-    yrs_doc_get_text_ref(handle: number, name: string): number;
-
-    yrs_map_get(handle: number, mapId: number, key: string): unknown;
-    yrs_map_has(handle: number, mapId: number, key: string): boolean;
-    yrs_map_size(handle: number, mapId: number): number;
-    yrs_map_keys(handle: number, mapId: number): string[];
-    yrs_map_set_json(
-        handle: number,
-        mapId: number,
-        key: string,
-        valueJson: string
-    ): void;
-    yrs_map_set_primitive(
-        handle: number,
-        mapId: number,
-        key: string,
-        value: unknown
-    ): void;
-    yrs_map_set_new_map(handle: number, mapId: number, key: string): number;
-    yrs_map_set_new_array(handle: number, mapId: number, key: string): number;
-    yrs_map_set_new_text(
-        handle: number,
-        mapId: number,
-        key: string,
-        initial: string
-    ): number;
-    yrs_map_delete(handle: number, mapId: number, key: string): void;
-    yrs_map_clear(handle: number, mapId: number): void;
-    yrs_ref_map_to_json(handle: number, mapId: number): string;
-    yrs_map_sync_glyph_json(
-        handle: number,
-        mapId: number,
-        glyphJson: string
-    ): void;
-    yrs_map_sync_drawing_json(
-        handle: number,
-        mapId: number,
-        drawingId: string,
-        drawingJson: string
-    ): void;
-    yrs_map_read_glyph_json(handle: number, mapId: number): string;
-    yrs_map_read_drawing_json(handle: number, mapId: number): string;
-    yrs_map_replace_from_json(
-        handle: number,
-        mapId: number,
-        objJson: string
-    ): void;
-
-    yrs_array_len(handle: number, arrId: number): number;
-    yrs_array_get(handle: number, arrId: number, index: number): unknown;
-    yrs_array_insert_primitive(
-        handle: number,
-        arrId: number,
-        index: number,
-        value: unknown
-    ): void;
-    yrs_array_insert_new_map(
-        handle: number,
-        arrId: number,
-        index: number
-    ): number;
-    yrs_array_insert_new_array(
-        handle: number,
-        arrId: number,
-        index: number
-    ): number;
-    yrs_array_insert_new_text(
-        handle: number,
-        arrId: number,
-        index: number,
-        initial: string
-    ): number;
-    yrs_array_delete(
-        handle: number,
-        arrId: number,
-        index: number,
-        len: number
-    ): void;
-    yrs_ref_array_to_json(handle: number, arrId: number): string;
-
-    yrs_text_len(handle: number, textId: number): number;
-    yrs_text_to_string(handle: number, textId: number): string;
-    yrs_text_insert(
-        handle: number,
-        textId: number,
-        index: number,
-        chunk: string
-    ): void;
-    yrs_text_delete(
-        handle: number,
-        textId: number,
-        index: number,
-        len: number
-    ): void;
-}
-
-function backend(): RustYrsBackend {
-    return getRustDocBackend() as unknown as RustYrsBackend;
+function backend(): FullYrsBackend {
+    return getRustDocBackend() as unknown as FullYrsBackend;
 }
 
 function generateClientId(): number {
@@ -274,174 +36,119 @@ function generateClientId(): number {
     ) {
         const buf = new Uint32Array(1);
         crypto.getRandomValues(buf);
-        const val = buf[0] & 0x7fffffff;
-        return val > 0 ? val : 1;
+        return buf[0]! & 0x7fffffff;
     }
-    return Math.floor(Math.random() * 0x7ffffffe) + 1;
+    return Math.floor(Math.random() * 0x7fffffff);
 }
+
+// ── Stateless CRDT byte helpers ──────────────────────────────────────
 
 export function emptyDocStateV1(): Uint8Array {
     return backend().yjs_empty_doc_state();
 }
-
 export function mergeYjsUpdates(
     updates: ReadonlyArray<Uint8Array>
 ): Uint8Array {
-    if (updates.length === 0) {
-        return emptyDocStateV1();
-    }
-    if (updates.length === 1) {
-        return updates[0];
-    }
+    if (!updates.length) return emptyDocStateV1();
+    if (updates.length === 1) return new Uint8Array(updates[0]!);
     return backend().yjs_merge_updates(Array.from(updates));
 }
-
 export function encodeStateVectorFromUpdateV1(update: Uint8Array): Uint8Array {
     return backend().yjs_encode_state_vector_from_update(update);
 }
-
 export function diffYjsUpdateV1(
     update: Uint8Array,
     stateVector: Uint8Array
 ): Uint8Array {
     return backend().yjs_diff_update(update, stateVector);
 }
-
 export function countEncodedStructsV1(update: Uint8Array): number {
     return backend().yjs_count_encoded_structs(update);
 }
-
 export function inspectYjsUpdateV1(update: Uint8Array): YjsUpdateInspection {
     return JSON.parse(
         backend().yjs_inspect_update_json(update)
     ) as YjsUpdateInspection;
 }
-
 export function splitYjsUpdateV1(
     update: Uint8Array,
     targetBytes: number,
     maxBytes: number
 ): Uint8Array[] | null {
-    const res = backend().yjs_split_update(update, targetBytes, maxBytes);
-    if (!res) {
-        return null;
-    }
-    return Array.from(res);
+    return backend().yjs_split_update(update, targetBytes, maxBytes) ?? null;
 }
-
 export function assertEncodableStateV1(
     bytes: Uint8Array,
     documentId: string
 ): void {
-    try {
-        backend().yjs_assert_encodable_state(bytes, documentId);
-    } catch (err) {
-        throw err instanceof Error ? err : new Error(String(err));
-    }
+    backend().yjs_assert_encodable_state(bytes, documentId);
 }
-
 export function listBrokenDocumentsRust(): Array<{
     documentId: string;
-    error: string;
+    reason: string;
+    detail?: string;
 }> {
-    return JSON.parse(backend().yjs_list_broken_documents_json()) as Array<{
-        documentId: string;
-        error: string;
-    }>;
+    return JSON.parse(backend().yjs_list_broken_documents_json());
 }
-
 export function clearBrokenDocumentRust(documentId: string): void {
     backend().yjs_clear_broken_document(documentId);
 }
-
 export function clearAllBrokenDocumentsRust(): void {
     backend().yjs_clear_all_broken_documents();
 }
-
 export function ensureCoreHasGlyphsMapV1(update: Uint8Array): Uint8Array {
-    if (!update?.byteLength) {
-        return update;
-    }
-    const out = backend().yjs_ensure_core_has_glyphs_map(update);
-    if (out.byteLength === update.byteLength) {
-        let same = true;
-        for (let i = 0; i < update.byteLength; i += 1) {
-            if (out[i] !== update[i]) {
-                same = false;
-                break;
-            }
-        }
-        if (same) {
-            return update;
-        }
-    }
-    return out;
+    return backend().yjs_ensure_core_has_glyphs_map(update);
 }
-
 export function assertCompleteGlyphStateV1(
     update: Uint8Array,
     documentId: string
 ): void {
     backend().yjs_assert_complete_glyph_state(update, documentId);
 }
-
 export function isCompleteDocumentStateV1(
     update: Uint8Array,
     documentId: string
 ): boolean {
     return backend().yjs_is_complete_document_state(update, documentId);
 }
-
 export function decodeStateVector(svBytes: Uint8Array): Map<number, number> {
-    if (!svBytes?.byteLength) {
-        return new Map();
-    }
-    const parsed = JSON.parse(
+    const out = new Map<number, number>();
+    if (!svBytes || !svBytes.byteLength) return out;
+    const raw = JSON.parse(
         backend().yjs_decode_state_vector_json(svBytes)
     ) as Record<string, number>;
-    const out = new Map<number, number>();
-    for (const [k, v] of Object.entries(parsed)) {
-        out.set(Number(k), v);
-    }
+    for (const [k, v] of Object.entries(raw)) out.set(Number(k), v);
     return out;
 }
-
 export function extractRootMapStringValuesV1(
     update: Uint8Array,
     mapName: string,
     keyName: string
 ): string[] {
-    if (!update?.byteLength) {
-        return [];
-    }
     return JSON.parse(
         backend().yjs_extract_root_map_string_values_json(
             update,
             mapName,
             keyName
         )
-    ) as string[];
+    );
 }
+
+// ── Shared Types ─────────────────────────────────────────────────────
 
 function isYrsRefTag(val: unknown): val is YrsRefTag {
     return (
         typeof val === 'object' &&
         val !== null &&
-        typeof (val as YrsRefTag).__yrsRef === 'string' &&
+        '__yrsRef' in val &&
         typeof (val as YrsRefTag).id === 'number'
     );
 }
 
 function wrapRustValue(doc: RustYrsDoc, raw: unknown): unknown {
-    if (!isYrsRefTag(raw)) {
-        return raw;
-    }
-    if (raw.__yrsRef === 'map') {
-        return doc._wrapMap(raw.id);
-    }
-    if (raw.__yrsRef === 'array') {
-        return doc._wrapArray(raw.id);
-    }
+    if (!isYrsRefTag(raw)) return raw;
+    if (raw.__yrsRef === 'map') return doc._wrapMap(raw.id);
+    if (raw.__yrsRef === 'array') return doc._wrapArray(raw.id);
     return doc._wrapText(raw.id);
 }
 
@@ -461,19 +168,15 @@ function isBatchablePrelim(val: unknown): boolean {
         typeof val === 'string' ||
         typeof val === 'number' ||
         typeof val === 'boolean'
-    ) {
+    )
         return true;
-    }
     if (val instanceof YrsMap && !val.doc && val._prelimMap) {
-        for (const v of val._prelimMap.values()) {
+        for (const v of val._prelimMap.values())
             if (!isBatchablePrelim(v)) return false;
-        }
         return true;
     }
     if (val instanceof YrsArray && !val.doc && val._prelimArr) {
-        for (const v of val._prelimArr) {
-            if (!isBatchablePrelim(v)) return false;
-        }
+        for (const v of val._prelimArr) if (!isBatchablePrelim(v)) return false;
         return true;
     }
     return false;
@@ -482,25 +185,19 @@ function isBatchablePrelim(val: unknown): boolean {
 export abstract class YrsAbstractType {
     protected _doc: RustYrsDoc | null = null;
     protected _refId = 0;
+    parent: YrsAbstractType | null = null;
+    _parentSub: string | null = null;
+    _createdInTxnId = 0;
 
     get rustRefId(): number {
         return this._refId;
     }
-    /** Parent container (if known from traversal/insertion). */
-    parent: YrsAbstractType | null = null;
-    /** @internal Key under which this container sits in its parent map. */
-    _parentSub: string | null = null;
-    /** @internal Transaction ID in which this container was attached. */
-    _createdInTxnId = 0;
-
     get doc(): RustYrsDoc | null {
         return this._doc;
     }
-
     get _item(): { parentSub: string | null } | null {
         return this._parentSub !== null ? { parentSub: this._parentSub } : null;
     }
-
     abstract toJSON(): unknown;
 }
 
@@ -508,10 +205,9 @@ export class YrsMap<T = unknown> extends YrsAbstractType {
     private _prelim: Map<string, unknown> | null;
     private _observers = new Map<
         (...args: unknown[]) => void,
-        (update: Uint8Array, origin: unknown, doc: RustYrsDoc) => void
+        (u: Uint8Array, o: unknown, d: RustYrsDoc) => void
     >();
 
-    /** @internal */
     get _prelimMap(): Map<string, unknown> | null {
         return this._prelim;
     }
@@ -519,14 +215,9 @@ export class YrsMap<T = unknown> extends YrsAbstractType {
     constructor(entries?: Iterable<readonly [string, T]>) {
         super();
         this._prelim = new Map();
-        if (entries) {
-            for (const [k, v] of entries) {
-                this._prelim.set(k, v);
-            }
-        }
+        if (entries) for (const [k, v] of entries) this._prelim.set(k, v);
     }
 
-    /** @internal */
     static _fromAttached<U = unknown>(
         doc: RustYrsDoc,
         refId: number
@@ -538,7 +229,6 @@ export class YrsMap<T = unknown> extends YrsAbstractType {
         return m;
     }
 
-    /** @internal */
     _attachOnly(doc: RustYrsDoc, refId: number): void {
         this._doc = doc;
         this._refId = refId;
@@ -546,45 +236,35 @@ export class YrsMap<T = unknown> extends YrsAbstractType {
         doc._registerMap(refId, this);
     }
 
-    /** @internal */
     _attachAndFlush(doc: RustYrsDoc, refId: number): void {
         const pending = this._prelim;
-        this._doc = doc;
-        this._refId = refId;
-        this._prelim = null;
-        doc._registerMap(refId, this);
-        if (pending && pending.size > 0) {
-            for (const [k, v] of pending.entries()) {
-                this.set(k, v as T);
-            }
-        }
+        this._attachOnly(doc, refId);
+        if (pending && pending.size > 0)
+            for (const [k, v] of pending.entries()) this.set(k, v as T);
     }
 
     get size(): number {
-        if (!this._doc) {
-            return this._prelim?.size ?? 0;
-        }
-        return backend().yrs_map_size(this._doc.handle, this._refId);
+        return this._doc
+            ? backend().yrs_map_size(this._doc.handle, this._refId)
+            : (this._prelim?.size ?? 0);
+    }
+    has(key: string): boolean {
+        return this._doc
+            ? backend().yrs_map_has(this._doc.handle, this._refId, key)
+            : (this._prelim?.has(key) ?? false);
     }
 
     get(key: string): T | undefined {
-        if (!this._doc) {
-            return this._prelim?.get(key) as T | undefined;
-        }
-        const raw = backend().yrs_map_get(this._doc.handle, this._refId, key);
-        const wrapped = wrapRustValue(this._doc, raw);
+        if (!this._doc) return this._prelim?.get(key) as T | undefined;
+        const wrapped = wrapRustValue(
+            this._doc,
+            backend().yrs_map_get(this._doc.handle, this._refId, key)
+        );
         if (wrapped instanceof YrsAbstractType) {
             wrapped.parent = this;
             wrapped._parentSub = key;
         }
         return wrapped as T | undefined;
-    }
-
-    has(key: string): boolean {
-        if (!this._doc) {
-            return this._prelim?.has(key) ?? false;
-        }
-        return backend().yrs_map_has(this._doc.handle, this._refId, key);
     }
 
     set(key: string, value: T): T {
@@ -619,7 +299,7 @@ export class YrsMap<T = unknown> extends YrsAbstractType {
                         value._attachOnly(doc, raw.id);
                     }
                 } else {
-                    const childId = backend().yrs_map_set_new_map(
+                    const id = backend().yrs_map_set_new_map(
                         doc.handle,
                         this._refId,
                         key
@@ -627,7 +307,7 @@ export class YrsMap<T = unknown> extends YrsAbstractType {
                     value.parent = this;
                     value._parentSub = key;
                     value._createdInTxnId = doc._currentTxnId;
-                    value._attachAndFlush(doc, childId);
+                    value._attachAndFlush(doc, id);
                 }
             } else if (value instanceof YrsArray) {
                 if (
@@ -654,7 +334,7 @@ export class YrsMap<T = unknown> extends YrsAbstractType {
                         value._attachOnly(doc, raw.id);
                     }
                 } else {
-                    const childId = backend().yrs_map_set_new_array(
+                    const id = backend().yrs_map_set_new_array(
                         doc.handle,
                         this._refId,
                         key
@@ -662,20 +342,19 @@ export class YrsMap<T = unknown> extends YrsAbstractType {
                     value.parent = this;
                     value._parentSub = key;
                     value._createdInTxnId = doc._currentTxnId;
-                    value._attachAndFlush(doc, childId);
+                    value._attachAndFlush(doc, id);
                 }
             } else if (value instanceof YrsText) {
-                const initial = value._prelimText ?? '';
-                const childId = backend().yrs_map_set_new_text(
+                const id = backend().yrs_map_set_new_text(
                     doc.handle,
                     this._refId,
                     key,
-                    initial
+                    value._prelimText ?? ''
                 );
                 value.parent = this;
                 value._parentSub = key;
                 value._createdInTxnId = doc._currentTxnId;
-                value._attach(doc, childId);
+                value._attach(doc, id);
             } else {
                 backend().yrs_map_set_primitive(
                     doc.handle,
@@ -693,10 +372,9 @@ export class YrsMap<T = unknown> extends YrsAbstractType {
             this._prelim?.delete(key);
             return;
         }
-        const doc = this._doc;
-        doc._mutate(() => {
-            backend().yrs_map_delete(doc.handle, this._refId, key);
-        });
+        this._doc._mutate(() =>
+            backend().yrs_map_delete(this._doc!.handle, this._refId, key)
+        );
     }
 
     clear(): void {
@@ -704,51 +382,38 @@ export class YrsMap<T = unknown> extends YrsAbstractType {
             this._prelim?.clear();
             return;
         }
-        const doc = this._doc;
-        doc._mutate(() => {
-            backend().yrs_map_clear(doc.handle, this._refId);
-        });
+        this._doc._mutate(() =>
+            backend().yrs_map_clear(this._doc!.handle, this._refId)
+        );
     }
 
     keys(): IterableIterator<string> {
-        if (!this._doc) {
+        if (!this._doc)
             return (this._prelim?.keys() ??
                 [][Symbol.iterator]()) as IterableIterator<string>;
-        }
-        const arr = backend().yrs_map_keys(this._doc.handle, this._refId);
-        return arr[Symbol.iterator]();
+        return backend()
+            .yrs_map_keys(this._doc.handle, this._refId)
+            [Symbol.iterator]();
     }
-
     *entries(): IterableIterator<[string, T]> {
-        for (const k of this.keys()) {
-            yield [k, this.get(k) as T];
-        }
+        for (const k of this.keys()) yield [k, this.get(k) as T];
     }
-
     *values(): IterableIterator<T> {
-        for (const k of this.keys()) {
-            yield this.get(k) as T;
-        }
+        for (const k of this.keys()) yield this.get(k) as T;
     }
-
     [Symbol.iterator](): IterableIterator<[string, T]> {
         return this.entries();
     }
-
     forEach(cb: (value: T, key: string, map: YrsMap<T>) => void): void {
-        for (const [k, v] of this.entries()) {
-            cb(v, k, this);
-        }
+        for (const [k, v] of this.entries()) cb(v, k, this);
     }
 
     toJSON(): Record<string, unknown> {
         if (!this._doc) {
             const out: Record<string, unknown> = {};
-            if (this._prelim) {
-                for (const [k, v] of this._prelim.entries()) {
+            if (this._prelim)
+                for (const [k, v] of this._prelim.entries())
                     out[k] = v instanceof YrsAbstractType ? v.toJSON() : v;
-                }
-            }
             return out;
         }
         return JSON.parse(
@@ -757,8 +422,8 @@ export class YrsMap<T = unknown> extends YrsAbstractType {
     }
 
     get _map(): Map<string, { id: { client: number; clock: number } }> {
-        const doc = this._doc;
-        const refId = this._refId;
+        const doc = this._doc,
+            refId = this._refId;
         return {
             get(key: string) {
                 if (!doc) return undefined;
@@ -767,168 +432,85 @@ export class YrsMap<T = unknown> extends YrsAbstractType {
                     refId,
                     key
                 );
-                if (!raw) return undefined;
-                return {
-                    id: JSON.parse(raw) as { client: number; clock: number }
-                };
+                return raw
+                    ? {
+                          id: JSON.parse(raw) as {
+                              client: number;
+                              clock: number;
+                          }
+                      }
+                    : undefined;
             }
         } as unknown as Map<string, { id: { client: number; clock: number } }>;
     }
 
     observe(cb: (...args: unknown[]) => void): void {
         if (!this._doc || this._observers.has(cb)) return;
-        let lastObj = this.toJSON();
-        let lastJson = JSON.stringify(lastObj);
+        let lastObj = this.toJSON(),
+            lastJson = JSON.stringify(lastObj);
         const handler = (_u: Uint8Array, origin: unknown, doc: RustYrsDoc) => {
-            const nextObj = this.toJSON();
-            const nextJson = JSON.stringify(nextObj);
-            if (nextJson !== lastJson) {
-                const keysChanged = new Set<string>();
-                const allKeys = new Set([
-                    ...Object.keys(lastObj),
-                    ...Object.keys(nextObj)
-                ]);
-                for (const k of allKeys) {
-                    if (
-                        JSON.stringify(lastObj[k]) !==
-                        JSON.stringify(nextObj[k])
-                    ) {
-                        keysChanged.add(k);
-                    }
-                }
-                lastObj = nextObj;
-                lastJson = nextJson;
-                cb({ target: this, keysChanged, transaction: { origin, doc } });
+            const nextObj = this.toJSON(),
+                nextJson = JSON.stringify(nextObj);
+            if (nextJson === lastJson) return;
+            const keysChanged = new Set<string>();
+            for (const k of new Set([
+                ...Object.keys(lastObj),
+                ...Object.keys(nextObj)
+            ])) {
+                if (JSON.stringify(lastObj[k]) !== JSON.stringify(nextObj[k]))
+                    keysChanged.add(k);
             }
+            lastObj = nextObj;
+            lastJson = nextJson;
+            cb({ target: this, keysChanged, transaction: { origin, doc } });
         };
         this._observers.set(cb, handler);
         this._doc.on('update', handler);
     }
 
     unobserve(cb: (...args: unknown[]) => void): void {
-        const handler = this._observers.get(cb);
-        if (handler && this._doc) {
-            this._doc.off('update', handler);
-        }
+        const h = this._observers.get(cb);
+        if (h && this._doc) this._doc.off('update', h);
         this._observers.delete(cb);
     }
-
     observeDeep(cb: (...args: unknown[]) => void): void {
         this.observe(cb);
     }
-
     unobserveDeep(cb: (...args: unknown[]) => void): void {
         this.unobserve(cb);
     }
 
-    /** Single-call Rust batch write of a JSON value (primitives or nested YMap/YArray). */
     setJsonTree(key: string, value: unknown): void {
         if (!this._doc) {
             this._prelim!.set(key, value);
             return;
         }
-        const doc = this._doc;
-        doc._mutate(() => {
+        this._doc._mutate(() =>
             backend().yrs_map_set_json(
-                doc.handle,
+                this._doc!.handle,
                 this._refId,
                 key,
                 JSON.stringify(value)
-            );
-        });
-    }
-
-    /** Single-call Rust canonical glyph write (`counterpunch_core::ydoc::sync_glyph_json_into_ymap`). */
-    syncGlyphJson(glyph: Record<string, unknown>): void {
-        if (!this._doc) {
-            throw new Error('syncGlyphJson requires an attached YrsMap');
-        }
-        const doc = this._doc;
-        doc._mutate(() => {
-            backend().yrs_map_sync_glyph_json(
-                doc.handle,
-                this._refId,
-                JSON.stringify(glyph)
-            );
-        });
-    }
-
-    /** Single-call Rust canonical drawing write (`counterpunch_core::ydoc::sync_drawing_json_into_ymap`). */
-    syncDrawingJson(drawingId: string, drawing: Record<string, unknown>): void {
-        if (!this._doc) {
-            throw new Error('syncDrawingJson requires an attached YrsMap');
-        }
-        const doc = this._doc;
-        doc._mutate(() => {
-            backend().yrs_map_sync_drawing_json(
-                doc.handle,
-                this._refId,
-                drawingId,
-                JSON.stringify(drawing)
-            );
-        });
-    }
-
-    /** Single-call Rust canonical glyph read (`counterpunch_core::ydoc::reconstruct_glyph_json`). */
-    readGlyphJson(): Record<string, unknown> {
-        if (!this._doc) {
-            return this.toJSON();
-        }
-        return JSON.parse(
-            backend().yrs_map_read_glyph_json(this._doc.handle, this._refId)
-        ) as Record<string, unknown>;
-    }
-
-    /** Single-call Rust canonical drawing read (`counterpunch_core::ydoc::reconstruct_layer_json`). */
-    readDrawingJson(): Record<string, unknown> {
-        if (!this._doc) {
-            return this.toJSON();
-        }
-        return JSON.parse(
-            backend().yrs_map_read_drawing_json(this._doc.handle, this._refId)
-        ) as Record<string, unknown>;
-    }
-
-    /** Single-call Rust replace of map contents from a JSON object. */
-    replaceFromJson(obj: Record<string, unknown>): void {
-        if (!this._doc) {
-            this._prelim!.clear();
-            for (const [k, v] of Object.entries(obj)) {
-                this._prelim!.set(k, v);
-            }
-            return;
-        }
-        const doc = this._doc;
-        doc._mutate(() => {
-            backend().yrs_map_replace_from_json(
-                doc.handle,
-                this._refId,
-                JSON.stringify(obj)
-            );
-        });
+            )
+        );
     }
 }
 
 export class YrsArray<T = unknown> extends YrsAbstractType {
     private _prelim: unknown[] | null;
-
-    /** @internal */
     get _prelimArr(): unknown[] | null {
         return this._prelim;
     }
-
     constructor() {
         super();
         this._prelim = [];
     }
 
     static from<U>(items: U[]): YrsArray<U> {
-        const arr = new YrsArray<U>();
-        arr.push(items);
-        return arr;
+        const a = new YrsArray<U>();
+        a.push(items);
+        return a;
     }
-
-    /** @internal */
     static _fromAttached<U = unknown>(
         doc: RustYrsDoc,
         refId: number
@@ -940,7 +522,6 @@ export class YrsArray<T = unknown> extends YrsAbstractType {
         return a;
     }
 
-    /** @internal */
     _attachOnly(doc: RustYrsDoc, refId: number): void {
         const pending = this._prelim;
         this._doc = doc;
@@ -950,14 +531,17 @@ export class YrsArray<T = unknown> extends YrsAbstractType {
         if (pending && pending.length > 0) {
             for (let i = 0; i < pending.length; i += 1) {
                 const item = pending[i];
-                if (item instanceof YrsMap && !item.doc) {
+                if (
+                    (item instanceof YrsMap || item instanceof YrsArray) &&
+                    !item.doc
+                ) {
                     const raw = backend().yrs_array_get(doc.handle, refId, i);
-                    if (isYrsRefTag(raw) && raw.__yrsRef === 'map') {
-                        item._attachOnly(doc, raw.id);
-                    }
-                } else if (item instanceof YrsArray && !item.doc) {
-                    const raw = backend().yrs_array_get(doc.handle, refId, i);
-                    if (isYrsRefTag(raw) && raw.__yrsRef === 'array') {
+                    if (
+                        isYrsRefTag(raw) &&
+                        ((item instanceof YrsMap && raw.__yrsRef === 'map') ||
+                            (item instanceof YrsArray &&
+                                raw.__yrsRef === 'array'))
+                    ) {
                         item._attachOnly(doc, raw.id);
                     }
                 }
@@ -965,35 +549,26 @@ export class YrsArray<T = unknown> extends YrsAbstractType {
         }
     }
 
-    /** @internal */
     _attachAndFlush(doc: RustYrsDoc, refId: number): void {
         const pending = this._prelim;
         this._doc = doc;
         this._refId = refId;
         this._prelim = null;
         doc._registerArray(refId, this);
-        if (pending && pending.length > 0) {
-            this.insert(0, pending as T[]);
-        }
+        if (pending && pending.length > 0) this.insert(0, pending as T[]);
     }
 
     get length(): number {
-        if (!this._doc) {
-            return this._prelim?.length ?? 0;
-        }
-        return backend().yrs_array_len(this._doc.handle, this._refId);
+        return this._doc
+            ? backend().yrs_array_len(this._doc.handle, this._refId)
+            : (this._prelim?.length ?? 0);
     }
-
     get(index: number): T {
-        if (!this._doc) {
-            return this._prelim![index] as T;
-        }
-        const raw = backend().yrs_array_get(
-            this._doc.handle,
-            this._refId,
-            index
-        );
-        return wrapRustValue(this._doc, raw) as T;
+        if (!this._doc) return this._prelim![index] as T;
+        return wrapRustValue(
+            this._doc,
+            backend().yrs_array_get(this._doc.handle, this._refId, index)
+        ) as T;
     }
 
     insert(index: number, content: T[]): void {
@@ -1006,37 +581,41 @@ export class YrsArray<T = unknown> extends YrsAbstractType {
         doc._mutate(() => {
             let pos = index;
             for (const item of content) {
-                if (item instanceof YrsMap) {
-                    const childId = backend().yrs_array_insert_new_map(
-                        doc.handle,
-                        this._refId,
-                        pos
+                if (item instanceof YrsMap)
+                    item._attachAndFlush(
+                        doc,
+                        backend().yrs_array_insert_new_map(
+                            doc.handle,
+                            this._refId,
+                            pos
+                        )
                     );
-                    item._attachAndFlush(doc, childId);
-                } else if (item instanceof YrsArray) {
-                    const childId = backend().yrs_array_insert_new_array(
-                        doc.handle,
-                        this._refId,
-                        pos
+                else if (item instanceof YrsArray)
+                    item._attachAndFlush(
+                        doc,
+                        backend().yrs_array_insert_new_array(
+                            doc.handle,
+                            this._refId,
+                            pos
+                        )
                     );
-                    item._attachAndFlush(doc, childId);
-                } else if (item instanceof YrsText) {
-                    const initial = item._prelimText ?? '';
-                    const childId = backend().yrs_array_insert_new_text(
-                        doc.handle,
-                        this._refId,
-                        pos,
-                        initial
+                else if (item instanceof YrsText)
+                    item._attach(
+                        doc,
+                        backend().yrs_array_insert_new_text(
+                            doc.handle,
+                            this._refId,
+                            pos,
+                            item._prelimText ?? ''
+                        )
                     );
-                    item._attach(doc, childId);
-                } else {
+                else
                     backend().yrs_array_insert_primitive(
                         doc.handle,
                         this._refId,
                         pos,
                         item
                     );
-                }
                 pos += 1;
             }
         });
@@ -1045,61 +624,49 @@ export class YrsArray<T = unknown> extends YrsAbstractType {
     push(content: T[]): void {
         this.insert(this.length, content);
     }
-
     unshift(content: T[]): void {
         this.insert(0, content);
     }
-
     delete(index: number, length = 1): void {
         if (length <= 0) return;
         if (!this._doc) {
             this._prelim!.splice(index, length);
             return;
         }
-        const doc = this._doc;
-        doc._mutate(() => {
-            backend().yrs_array_delete(doc.handle, this._refId, index, length);
-        });
+        this._doc._mutate(() =>
+            backend().yrs_array_delete(
+                this._doc!.handle,
+                this._refId,
+                index,
+                length
+            )
+        );
     }
 
     toArray(): T[] {
-        if (!this._doc) {
-            return [...(this._prelim ?? [])] as T[];
-        }
-        const len = this.length;
-        const out: T[] = new Array(len);
-        for (let i = 0; i < len; i += 1) {
-            out[i] = this.get(i);
-        }
+        if (!this._doc) return [...(this._prelim ?? [])] as T[];
+        const len = this.length,
+            out: T[] = new Array(len);
+        for (let i = 0; i < len; i += 1) out[i] = this.get(i);
         return out;
     }
-
     slice(start = 0, end?: number): T[] {
         return this.toArray().slice(start, end);
     }
-
-    forEach(cb: (value: T, index: number, arr: YrsArray<T>) => void): void {
-        const items = this.toArray();
-        for (let i = 0; i < items.length; i += 1) {
-            cb(items[i], i, this);
-        }
+    forEach(cb: (v: T, i: number, a: YrsArray<T>) => void): void {
+        this.toArray().forEach((v, i) => cb(v, i, this));
     }
-
-    map<R>(cb: (value: T, index: number, arr: YrsArray<T>) => R): R[] {
-        const items = this.toArray();
-        return items.map((v, i) => cb(v, i, this));
+    map<R>(cb: (v: T, i: number, a: YrsArray<T>) => R): R[] {
+        return this.toArray().map((v, i) => cb(v, i, this));
     }
-
     [Symbol.iterator](): IterableIterator<T> {
         return this.toArray()[Symbol.iterator]();
     }
-
     toJSON(): unknown[] {
-        if (!this._doc) {
+        if (!this._doc)
             return (this._prelim ?? []).map((v) =>
                 v instanceof YrsAbstractType ? v.toJSON() : v
             );
-        }
         return JSON.parse(
             backend().yrs_ref_array_to_json(this._doc.handle, this._refId)
         ) as unknown[];
@@ -1107,15 +674,11 @@ export class YrsArray<T = unknown> extends YrsAbstractType {
 }
 
 export class YrsText extends YrsAbstractType {
-    /** @internal */
     _prelimText: string | null;
-
     constructor(initial = '') {
         super();
         this._prelimText = initial;
     }
-
-    /** @internal */
     static _fromAttached(doc: RustYrsDoc, refId: number): YrsText {
         const t = new YrsText('');
         t._doc = doc;
@@ -1123,63 +686,63 @@ export class YrsText extends YrsAbstractType {
         t._prelimText = null;
         return t;
     }
-
-    /** @internal */
     _attach(doc: RustYrsDoc, refId: number): void {
         this._doc = doc;
         this._refId = refId;
         this._prelimText = null;
         doc._registerText(refId, this);
     }
-
     get length(): number {
-        if (!this._doc) {
-            return this._prelimText?.length ?? 0;
-        }
-        return backend().yrs_text_len(this._doc.handle, this._refId);
+        return this._doc
+            ? backend().yrs_text_len(this._doc.handle, this._refId)
+            : (this._prelimText?.length ?? 0);
     }
-
     insert(index: number, chunk: string): void {
         if (!chunk) return;
         if (!this._doc) {
-            const cur = this._prelimText ?? '';
-            this._prelimText = cur.slice(0, index) + chunk + cur.slice(index);
+            const c = this._prelimText ?? '';
+            this._prelimText = c.slice(0, index) + chunk + c.slice(index);
             return;
         }
-        const doc = this._doc;
-        doc._mutate(() => {
-            backend().yrs_text_insert(doc.handle, this._refId, index, chunk);
-        });
+        this._doc._mutate(() =>
+            backend().yrs_text_insert(
+                this._doc!.handle,
+                this._refId,
+                index,
+                chunk
+            )
+        );
     }
-
     delete(index: number, length: number): void {
         if (length <= 0) return;
         if (!this._doc) {
-            const cur = this._prelimText ?? '';
-            this._prelimText = cur.slice(0, index) + cur.slice(index + length);
+            const c = this._prelimText ?? '';
+            this._prelimText = c.slice(0, index) + c.slice(index + length);
             return;
         }
-        const doc = this._doc;
-        doc._mutate(() => {
-            backend().yrs_text_delete(doc.handle, this._refId, index, length);
-        });
+        this._doc._mutate(() =>
+            backend().yrs_text_delete(
+                this._doc!.handle,
+                this._refId,
+                index,
+                length
+            )
+        );
     }
-
     toString(): string {
-        if (!this._doc) {
-            return this._prelimText ?? '';
-        }
-        return backend().yrs_text_to_string(this._doc.handle, this._refId);
+        return this._doc
+            ? backend().yrs_text_to_string(this._doc.handle, this._refId)
+            : (this._prelimText ?? '');
     }
-
     toJSON(): string {
         return this.toString();
     }
 }
 
+// ── RustYrsDoc ───────────────────────────────────────────────────────
+
 const pendingDestroyHandles: number[] = [];
 let destroyDrainScheduled = false;
-
 function scheduleHandleDestroy(handle: number): void {
     pendingDestroyHandles.push(handle);
     if (destroyDrainScheduled) return;
@@ -1187,38 +750,28 @@ function scheduleHandleDestroy(handle: number): void {
     const drain = () => {
         destroyDrainScheduled = false;
         while (pendingDestroyHandles.length > 0) {
-            const h = pendingDestroyHandles.pop()!;
             try {
-                backend().yrs_doc_destroy(h);
+                backend().yrs_doc_destroy(pendingDestroyHandles.pop()!);
             } catch {
-                // Ignore cleanup errors during shutdown.
+                /* shutdown */
             }
         }
     };
-    if (typeof queueMicrotask === 'function') {
-        queueMicrotask(drain);
-    } else {
-        Promise.resolve().then(drain);
-    }
+    if (typeof queueMicrotask === 'function') queueMicrotask(drain);
+    else Promise.resolve().then(drain);
 }
 
 const docCleanupRegistry =
     typeof FinalizationRegistry !== 'undefined'
-        ? new FinalizationRegistry<number>((handle) => {
-              scheduleHandleDestroy(handle);
-          })
+        ? new FinalizationRegistry<number>(scheduleHandleDestroy)
         : null;
 
-/**
- * Lightweight handle to a live Rust `yrs::Doc` in WASM linear memory.
- */
 export class RustYrsDoc {
     private _handle: number;
     private _destroyed = false;
     gc: boolean;
     private _txnDepth = 0;
     private _txnSeq = 0;
-    /** @internal */
     _currentTxnId = 0;
     private _txnSvBefore: Uint8Array | null = null;
     private _txnRecording = false;
@@ -1234,10 +787,10 @@ export class RustYrsDoc {
         };
     } | null = null;
     private _updateListeners = new Set<
-        (update: Uint8Array, origin: unknown, doc: RustYrsDoc) => void
+        (u: Uint8Array, o: unknown, d: RustYrsDoc) => void
     >();
     private _afterTransactionListeners = new Set<
-        (tr: YrsTransaction, doc: RustYrsDoc) => void
+        (tr: YrsTransaction, d: RustYrsDoc) => void
     >();
     private _destroyListeners = new Set<() => void>();
     private _mapCache = new Map<number, YrsMap<unknown>>();
@@ -1257,27 +810,23 @@ export class RustYrsDoc {
     }
 
     get handle(): number {
-        if (this._destroyed) {
-            throw new Error('RustYrsDoc has been destroyed');
-        }
+        if (this._destroyed) throw new Error('RustYrsDoc has been destroyed');
         return this._handle;
     }
 
     get clientID(): number {
         return backend().yrs_doc_client_id(this.handle);
     }
-
     set clientID(next: number) {
-        if (!Number.isFinite(next) || next < 0) return;
-        if (this.clientID === next) return;
-        const prevHandle = this.handle;
-        const prevState = backend().yrs_doc_encode_state_v1(prevHandle);
+        if (!Number.isFinite(next) || next < 0 || this.clientID === next)
+            return;
+        const prev = this.handle,
+            state = backend().yrs_doc_encode_state_v1(prev);
         const nextHandle = backend().yrs_doc_create(next, !this.gc);
-        if (prevState.byteLength > 2) {
-            backend().yrs_doc_apply_update_v1(nextHandle, prevState);
-        }
+        if (state.byteLength > 2)
+            backend().yrs_doc_apply_update_v1(nextHandle, state);
         docCleanupRegistry?.unregister(this);
-        backend().yrs_doc_destroy(prevHandle);
+        backend().yrs_doc_destroy(prev);
         this._handle = nextHandle;
         this._mapCache.clear();
         this._arrayCache.clear();
@@ -1285,70 +834,61 @@ export class RustYrsDoc {
         docCleanupRegistry?.register(this, this._handle, this);
     }
 
-    /** @internal */
-    _registerMap(refId: number, map: YrsMap<unknown>): void {
-        this._mapCache.set(refId, map);
+    _registerMap(id: number, m: YrsMap<unknown>): void {
+        this._mapCache.set(id, m);
+    }
+    _registerArray(id: number, a: YrsArray<unknown>): void {
+        this._arrayCache.set(id, a);
+    }
+    _registerText(id: number, t: YrsText): void {
+        this._textCache.set(id, t);
     }
 
-    /** @internal */
-    _registerArray(refId: number, arr: YrsArray<unknown>): void {
-        this._arrayCache.set(refId, arr);
-    }
-
-    /** @internal */
-    _registerText(refId: number, text: YrsText): void {
-        this._textCache.set(refId, text);
-    }
-
-    /** @internal */
-    _wrapMap<T = unknown>(refId: number): YrsMap<T> {
-        let cached = this._mapCache.get(refId);
-        if (!cached) {
-            cached = YrsMap._fromAttached(this, refId);
-            this._mapCache.set(refId, cached);
+    _wrapMap<T = unknown>(id: number): YrsMap<T> {
+        let c = this._mapCache.get(id);
+        if (!c) {
+            c = YrsMap._fromAttached(this, id);
+            this._mapCache.set(id, c);
         }
-        return cached as YrsMap<T>;
+        return c as YrsMap<T>;
     }
-
-    /** @internal */
-    _wrapArray<T = unknown>(refId: number): YrsArray<T> {
-        let cached = this._arrayCache.get(refId);
-        if (!cached) {
-            cached = YrsArray._fromAttached(this, refId);
-            this._arrayCache.set(refId, cached);
+    _wrapArray<T = unknown>(id: number): YrsArray<T> {
+        let c = this._arrayCache.get(id);
+        if (!c) {
+            c = YrsArray._fromAttached(this, id);
+            this._arrayCache.set(id, c);
         }
-        return cached as YrsArray<T>;
+        return c as YrsArray<T>;
     }
-
-    /** @internal */
-    _wrapText(refId: number): YrsText {
-        let cached = this._textCache.get(refId);
-        if (!cached) {
-            cached = YrsText._fromAttached(this, refId);
-            this._textCache.set(refId, cached);
+    _wrapText(id: number): YrsText {
+        let c = this._textCache.get(id);
+        if (!c) {
+            c = YrsText._fromAttached(this, id);
+            this._textCache.set(id, c);
         }
-        return cached;
+        return c;
     }
 
     getMap<T = unknown>(name = ''): YrsMap<T> {
-        const id = backend().yrs_doc_get_map_ref(this.handle, name);
-        const m = this._wrapMap<T>(id);
+        const m = this._wrapMap<T>(
+            backend().yrs_doc_get_map_ref(this.handle, name)
+        );
         m._parentSub = name;
         this.share.set(name, m);
         return m;
     }
-
     getArray<T = unknown>(name = ''): YrsArray<T> {
-        const id = backend().yrs_doc_get_array_ref(this.handle, name);
-        const a = this._wrapArray<T>(id);
+        const a = this._wrapArray<T>(
+            backend().yrs_doc_get_array_ref(this.handle, name)
+        );
         a._parentSub = name;
         this.share.set(name, a);
         return a;
     }
-
     getText(name = ''): YrsText {
-        const id = backend().yrs_doc_get_text_ref(this.handle, name);
-        const t = this._wrapText(id);
+        const t = this._wrapText(
+            backend().yrs_doc_get_text_ref(this.handle, name)
+        );
         t._parentSub = name;
         this.share.set(name, t);
         return t;
@@ -1356,95 +896,61 @@ export class RustYrsDoc {
 
     on(
         event: 'update' | 'afterTransaction' | 'destroy',
-        listener:
-            | ((update: Uint8Array, origin: unknown, doc: RustYrsDoc) => void)
-            | ((tr: YrsTransaction, doc: RustYrsDoc) => void)
-            | (() => void)
+        listener: (...args: never[]) => void
     ): void {
-        if (event === 'update') {
-            this._updateListeners.add(
-                listener as (
-                    update: Uint8Array,
-                    origin: unknown,
-                    doc: RustYrsDoc
-                ) => void
-            );
-        } else if (event === 'afterTransaction') {
-            this._afterTransactionListeners.add(
-                listener as (tr: YrsTransaction, doc: RustYrsDoc) => void
-            );
-        } else if (event === 'destroy') {
-            this._destroyListeners.add(listener as () => void);
-        }
+        if (event === 'update') this._updateListeners.add(listener as never);
+        else if (event === 'afterTransaction')
+            this._afterTransactionListeners.add(listener as never);
+        else if (event === 'destroy')
+            this._destroyListeners.add(listener as never);
     }
-
     once(event: 'destroy', listener: () => void): void {
-        if (event === 'destroy') {
-            this._destroyListeners.add(listener);
-        }
+        if (event === 'destroy') this._destroyListeners.add(listener);
     }
-
     off(
         event: 'update' | 'afterTransaction' | 'destroy',
-        listener:
-            | ((update: Uint8Array, origin: unknown, doc: RustYrsDoc) => void)
-            | ((tr: YrsTransaction, doc: RustYrsDoc) => void)
-            | (() => void)
+        listener: (...args: never[]) => void
     ): void {
-        if (event === 'update') {
-            this._updateListeners.delete(
-                listener as (
-                    update: Uint8Array,
-                    origin: unknown,
-                    doc: RustYrsDoc
-                ) => void
-            );
-        } else if (event === 'afterTransaction') {
-            this._afterTransactionListeners.delete(
-                listener as (tr: YrsTransaction, doc: RustYrsDoc) => void
-            );
-        } else if (event === 'destroy') {
-            this._destroyListeners.delete(listener as () => void);
-        }
+        if (event === 'update') this._updateListeners.delete(listener as never);
+        else if (event === 'afterTransaction')
+            this._afterTransactionListeners.delete(listener as never);
+        else if (event === 'destroy')
+            this._destroyListeners.delete(listener as never);
     }
 
     private _buildTransaction(
         origin: unknown,
-        beforeSvBytes: Uint8Array,
-        afterSvBytes: Uint8Array,
-        updateBytes?: Uint8Array
+        beforeSv: Uint8Array,
+        afterSv: Uint8Array,
+        update?: Uint8Array
     ): YrsTransaction {
-        const beforeState = decodeStateVector(beforeSvBytes);
-        const afterState = decodeStateVector(afterSvBytes);
         const changed = new Map<unknown, Set<string | null>>();
         const deleteClients = new Map<number, unknown[]>();
-        if (updateBytes && updateBytes.byteLength > 2) {
+        if (update && update.byteLength > 2) {
             try {
-                const inspected = inspectYjsUpdateV1(updateBytes);
-                if (inspected.structCount > 0) {
-                    changed.set(this, new Set(inspected.parentSubs));
-                }
-                for (const [client, clock, len] of inspected.deleteRanges) {
+                const info = inspectYjsUpdateV1(update);
+                if (info.structCount > 0)
+                    changed.set(this, new Set(info.parentSubs));
+                for (const [client, clock, len] of info.deleteRanges) {
                     const list = deleteClients.get(client) ?? [];
                     list.push({ clock, len });
                     deleteClients.set(client, list);
                 }
             } catch {
-                // Ignore non-decodable synthetic bytes.
+                /* synthetic */
             }
         }
         return {
             origin,
             local: origin !== 'remote',
             doc: this,
-            beforeState,
-            afterState,
+            beforeState: decodeStateVector(beforeSv),
+            afterState: decodeStateVector(afterSv),
             changed,
             deleteSet: { clients: deleteClients }
         };
     }
 
-    /** @internal Execute a single mutation, auto-emitting an update if outside `transact()`. */
     _mutate(fn: () => void): void {
         if (
             this._txnDepth > 0 ||
@@ -1474,14 +980,13 @@ export class RustYrsDoc {
             }
         }
         this._txnDepth += 1;
-        const beforeState = svBeforeBytes
-            ? decodeStateVector(svBeforeBytes)
-            : decodeStateVector(this.encodeStateVector());
         const tr: YrsTransaction = {
             origin: this._txnOrigin,
             local: this._txnOrigin !== 'remote',
             doc: this,
-            beforeState,
+            beforeState: decodeStateVector(
+                svBeforeBytes ?? this.encodeStateVector()
+            ),
             afterState: new Map(),
             changed: new Map(),
             deleteSet: { clients: new Map() }
@@ -1492,39 +997,34 @@ export class RustYrsDoc {
             this._txnDepth -= 1;
             if (this._txnDepth === 0) {
                 this._currentTxnId = 0;
-                const svBefore = this._txnSvBefore;
-                const wasRecording = this._txnRecording;
-                const txnOrigin = this._txnOrigin;
+                const svBefore = this._txnSvBefore,
+                    wasRec = this._txnRecording,
+                    txnOrigin = this._txnOrigin;
                 this._txnSvBefore = null;
                 this._txnRecording = false;
                 this._txnOrigin = null;
                 let diff: Uint8Array = new Uint8Array(0);
-                if (wasRecording && !this._destroyed) {
+                if (wasRec && !this._destroyed) {
                     try {
                         diff = backend().yrs_doc_end_txn(this.handle);
                     } catch {
-                        diff = new Uint8Array(0);
+                        /* noop */
                     }
                 }
                 if (svBefore && !this._destroyed) {
                     if (diff.byteLength > 2 && this._updateListeners.size > 0) {
-                        for (const listener of [...this._updateListeners]) {
-                            listener(diff, txnOrigin, this);
-                        }
+                        for (const l of [...this._updateListeners])
+                            l(diff, txnOrigin, this);
                     }
                     if (this._afterTransactionListeners.size > 0) {
-                        const svAfter = this.encodeStateVector();
                         const finishedTr = this._buildTransaction(
                             txnOrigin,
                             svBefore,
-                            svAfter,
+                            this.encodeStateVector(),
                             diff
                         );
-                        for (const listener of [
-                            ...this._afterTransactionListeners
-                        ]) {
-                            listener(finishedTr, this);
-                        }
+                        for (const l of [...this._afterTransactionListeners])
+                            l(finishedTr, this);
                     }
                 }
             }
@@ -1532,37 +1032,35 @@ export class RustYrsDoc {
     }
 
     encodeState(stateVector?: Uint8Array): Uint8Array {
-        if (stateVector && stateVector.byteLength > 0) {
-            return backend().yrs_doc_encode_diff_v1(this.handle, stateVector);
-        }
-        return backend().yrs_doc_encode_state_v1(this.handle);
+        return stateVector && stateVector.byteLength > 0
+            ? backend().yrs_doc_encode_diff_v1(this.handle, stateVector)
+            : backend().yrs_doc_encode_state_v1(this.handle);
     }
-
-    encodeDiff(stateVector: Uint8Array): Uint8Array {
-        return backend().yrs_doc_encode_diff_v1(this.handle, stateVector);
+    encodeDiff(sv: Uint8Array): Uint8Array {
+        return backend().yrs_doc_encode_diff_v1(this.handle, sv);
     }
-
     encodeStateVector(): Uint8Array {
         return backend().yrs_doc_encode_state_vector_v1(this.handle);
     }
-
     encodeSnapshot(): Uint8Array {
         return backend().yrs_doc_encode_snapshot_v1(this.handle);
     }
 
-    applyUpdate(update: Uint8Array, origin: unknown = null): void {
+    private _applyUpdateImpl(
+        update: Uint8Array,
+        origin: unknown,
+        applyFn: () => void
+    ): void {
         if (!update.byteLength) return;
-        const trackUpdate = this._updateListeners.size > 0;
-        const trackAfter = this._afterTransactionListeners.size > 0;
+        const trackUpdate = this._updateListeners.size > 0,
+            trackAfter = this._afterTransactionListeners.size > 0;
         const svBefore = trackAfter ? this.encodeStateVector() : null;
         const wasNoop = trackAfter ? this.isUpdateNoop(update) : false;
         const shouldRecord = trackUpdate && !this._txnRecording;
-        if (shouldRecord) {
-            backend().yrs_doc_begin_txn(this.handle);
-        }
+        if (shouldRecord) backend().yrs_doc_begin_txn(this.handle);
         let appliedDelta: Uint8Array = update;
         try {
-            backend().yrs_doc_apply_update_v1(this.handle, update);
+            applyFn();
         } finally {
             if (shouldRecord && !this._destroyed) {
                 try {
@@ -1578,76 +1076,37 @@ export class RustYrsDoc {
             (!shouldRecord || appliedDelta.byteLength > 2)
         ) {
             const payload = shouldRecord ? appliedDelta : update;
-            for (const listener of [...this._updateListeners]) {
-                listener(payload, origin, this);
-            }
+            for (const l of [...this._updateListeners])
+                l(payload, origin, this);
         }
         if (trackAfter && svBefore && !this._destroyed) {
-            const svAfter = this.encodeStateVector();
             const tr = this._buildTransaction(
                 origin,
                 svBefore,
-                svAfter,
+                this.encodeStateVector(),
                 wasNoop ? undefined : update
             );
-            for (const listener of [...this._afterTransactionListeners]) {
-                listener(tr, this);
-            }
+            for (const l of [...this._afterTransactionListeners]) l(tr, this);
         }
     }
 
+    applyUpdate(update: Uint8Array, origin: unknown = null): void {
+        this._applyUpdateImpl(update, origin, () =>
+            backend().yrs_doc_apply_update_v1(this.handle, update)
+        );
+    }
     applyUpdateWithIntegrity(
         update: Uint8Array,
         documentId: string,
         origin: unknown = null
     ): void {
-        if (!update.byteLength) return;
-        const trackUpdate = this._updateListeners.size > 0;
-        const trackAfter = this._afterTransactionListeners.size > 0;
-        const svBefore = trackAfter ? this.encodeStateVector() : null;
-        const wasNoop = trackAfter ? this.isUpdateNoop(update) : false;
-        const shouldRecord = trackUpdate && !this._txnRecording;
-        if (shouldRecord) {
-            backend().yrs_doc_begin_txn(this.handle);
-        }
-        let appliedDelta: Uint8Array = update;
-        try {
+        this._applyUpdateImpl(update, origin, () =>
             backend().yrs_doc_apply_update_with_integrity(
                 this.handle,
                 update,
                 documentId
-            );
-        } finally {
-            if (shouldRecord && !this._destroyed) {
-                try {
-                    appliedDelta = backend().yrs_doc_end_txn(this.handle);
-                } catch {
-                    appliedDelta = new Uint8Array(0);
-                }
-            }
-        }
-        if (
-            trackUpdate &&
-            !this._destroyed &&
-            (!shouldRecord || appliedDelta.byteLength > 2)
-        ) {
-            const payload = shouldRecord ? appliedDelta : update;
-            for (const listener of [...this._updateListeners]) {
-                listener(payload, origin, this);
-            }
-        }
-        if (trackAfter && svBefore && !this._destroyed) {
-            const svAfter = this.encodeStateVector();
-            const tr = this._buildTransaction(
-                origin,
-                svBefore,
-                svAfter,
-                wasNoop ? undefined : update
-            );
-            for (const listener of [...this._afterTransactionListeners]) {
-                listener(tr, this);
-            }
-        }
+            )
+        );
     }
 
     takeLastSyncRevisions(): string[] {
@@ -1660,25 +1119,20 @@ export class RustYrsDoc {
             return [];
         }
     }
-
     assertEncodable(documentId: string): void {
-        if (this._mockPendingStructs) {
+        if (this._mockPendingStructs)
             throw new Error(
                 `ClockGapError: "${documentId}": this copy holds changes it could not place`
             );
-        }
-        if (this._mockPendingDs) {
+        if (this._mockPendingDs)
             throw new Error(
                 `ClockGapError: "${documentId}": this copy holds deletions it could not place`
             );
-        }
         backend().yrs_doc_assert_encodable(this.handle, documentId);
     }
-
     unsentRowIsIntegrated(update: Uint8Array): boolean {
         return backend().yrs_doc_unsent_row_is_integrated(this.handle, update);
     }
-
     classifyUnsentRow(
         update: Uint8Array,
         documentId: string
@@ -1691,7 +1145,6 @@ export class RustYrsDoc {
             )
         ) as RustUnsentRowVerdict;
     }
-
     keysChangedSinceSnapshot(
         rootMapName: string,
         snapshot: Uint8Array
@@ -1704,7 +1157,6 @@ export class RustYrsDoc {
             )
         ) as string[];
     }
-
     isUntouchedSeedEntry(
         rootMapName: string,
         key: string,
@@ -1719,11 +1171,9 @@ export class RustYrsDoc {
             seedClock
         );
     }
-
     getStateClock(clientId: number): number {
         return backend().yrs_doc_get_state_clock(this.handle, clientId);
     }
-
     hasDeletedMapKey(rootMapName: string, key: string): boolean {
         return backend().yrs_doc_has_deleted_map_key(
             this.handle,
@@ -1731,169 +1181,54 @@ export class RustYrsDoc {
             key
         );
     }
-
     isUpdateNoop(update: Uint8Array): boolean {
         return backend().yrs_doc_is_update_noop(this.handle, update);
     }
-
     hasNoPendingState(): boolean {
         return backend().yrs_doc_has_no_pending_state(this.handle);
     }
+    hasDeletions(): boolean {
+        return backend().yrs_doc_has_deletions(this.handle);
+    }
+    structCount(): number {
+        return backend().yrs_doc_struct_count(this.handle);
+    }
 
-    get store(): {
-        doc: RustYrsDoc;
-        pendingStructs: object | null;
-        pendingDs: object | null;
-        clients: {
-            forEach: (cb: (structs: unknown[], client: number) => void) => void;
-        };
-    } {
+    get store() {
         if (!this._storeFacade) {
             const self = this;
             this._storeFacade = {
                 doc: self,
                 get pendingStructs() {
-                    if (self._mockPendingStructs !== undefined) {
-                        return self._mockPendingStructs;
-                    }
-                    return self.hasNoPendingState() ? null : {};
+                    return self._mockPendingStructs !== undefined
+                        ? self._mockPendingStructs
+                        : self.hasNoPendingState()
+                          ? null
+                          : {};
                 },
-                set pendingStructs(val: object | null) {
-                    self._mockPendingStructs = val;
+                set pendingStructs(v: object | null) {
+                    self._mockPendingStructs = v;
                 },
                 get pendingDs() {
-                    if (self._mockPendingDs !== undefined) {
-                        return self._mockPendingDs;
-                    }
-                    return self.hasNoPendingState() ? null : {};
+                    return self._mockPendingDs !== undefined
+                        ? self._mockPendingDs
+                        : self.hasNoPendingState()
+                          ? null
+                          : {};
                 },
-                set pendingDs(val: object | null) {
-                    self._mockPendingDs = val;
+                set pendingDs(v: object | null) {
+                    self._mockPendingDs = v;
                 },
                 clients: {
                     forEach(cb: (structs: unknown[], client: number) => void) {
-                        const count = self.structCount();
-                        if (count > 0) {
-                            cb({ length: count } as unknown[], self.clientID);
-                        }
+                        const n = self.structCount();
+                        if (n > 0)
+                            cb({ length: n } as unknown[], self.clientID);
                     }
                 }
             };
         }
         return this._storeFacade;
-    }
-
-    hasDeletions(): boolean {
-        return backend().yrs_doc_has_deletions(this.handle);
-    }
-
-    structCount(): number {
-        return backend().yrs_doc_struct_count(this.handle);
-    }
-
-    getMapJson<T = Record<string, unknown>>(rootMapName: string): T {
-        return JSON.parse(
-            backend().yrs_doc_get_map_json(this.handle, rootMapName)
-        ) as T;
-    }
-
-    getMapEntry<T = unknown>(rootMapName: string, key: string): T | undefined {
-        const raw = backend().yrs_doc_get_map_entry_json(
-            this.handle,
-            rootMapName,
-            key
-        );
-        if (raw === undefined) {
-            return undefined;
-        }
-        return JSON.parse(raw) as T;
-    }
-
-    setMapEntry(rootMapName: string, key: string, value: unknown): Uint8Array {
-        return backend().yrs_doc_set_map_entry_json(
-            this.handle,
-            rootMapName,
-            key,
-            JSON.stringify(value)
-        );
-    }
-
-    deleteMapEntry(rootMapName: string, key: string): Uint8Array {
-        return backend().yrs_doc_delete_map_entry(
-            this.handle,
-            rootMapName,
-            key
-        );
-    }
-
-    getPathJson<T = unknown>(
-        rootMapName: string,
-        path: Array<string | number>
-    ): T | undefined {
-        const raw = backend().yrs_doc_get_path_json(
-            this.handle,
-            rootMapName,
-            JSON.stringify(path)
-        );
-        return raw === undefined ? undefined : (JSON.parse(raw) as T);
-    }
-
-    setPathJson(
-        rootMapName: string,
-        path: Array<string | number>,
-        value: unknown
-    ): void {
-        backend().yrs_doc_set_path_json(
-            this.handle,
-            rootMapName,
-            JSON.stringify(path),
-            JSON.stringify(value)
-        );
-    }
-
-    deletePath(rootMapName: string, path: Array<string | number>): boolean {
-        return backend().yrs_doc_delete_path(
-            this.handle,
-            rootMapName,
-            JSON.stringify(path)
-        );
-    }
-
-    pathKeys(rootMapName: string, path: Array<string | number>): string[] {
-        return JSON.parse(
-            backend().yrs_doc_path_keys_json(
-                this.handle,
-                rootMapName,
-                JSON.stringify(path)
-            )
-        ) as string[];
-    }
-
-    pathKind(rootMapName: string, path: Array<string | number>): number {
-        return backend().yrs_doc_path_kind(
-            this.handle,
-            rootMapName,
-            JSON.stringify(path)
-        );
-    }
-
-    syncGlyphJson(glyphJson: Record<string, unknown>): void {
-        backend().yrs_doc_sync_glyph_json(
-            this.handle,
-            JSON.stringify(glyphJson)
-        );
-    }
-
-    readGlyphJson(): Record<string, unknown> | null {
-        const raw = backend().yrs_doc_read_glyph_json(this.handle);
-        return JSON.parse(raw) as Record<string, unknown> | null;
-    }
-
-    syncFeaturesJson(featuresJson: Record<string, unknown>): void {
-        backend().yrs_doc_sync_features_json(
-            this.handle,
-            JSON.stringify(featuresJson)
-        );
     }
 
     destroy(): void {
@@ -1903,7 +1238,7 @@ export class RustYrsDoc {
             try {
                 cb();
             } catch {
-                // Ignore destroy listener errors.
+                /* noop */
             }
         }
         this._destroyListeners.clear();
@@ -1917,7 +1252,8 @@ export class RustYrsDoc {
     }
 }
 
-// Yjs-compatible free-function aliases backed 100% by Rust `yrs`
+// ── Yjs-compatible free-function aliases & UndoManager ───────────────
+
 export {
     RustYrsDoc as Doc,
     YrsMap as Map,
@@ -1926,170 +1262,113 @@ export {
     YrsAbstractType as AbstractType
 };
 export type { YrsTransaction as Transaction };
-
-export function encodeStateAsUpdate(
+export type Snapshot = Uint8Array;
+export const emptySnapshot: Snapshot = new Uint8Array([0, 0]);
+export const encodeStateAsUpdate = (
     doc: RustYrsDoc,
-    encodedTargetStateVector?: Uint8Array
-): Uint8Array {
-    return doc.encodeState(encodedTargetStateVector);
-}
-
-export function encodeStateVector(doc: RustYrsDoc): Uint8Array {
-    return doc.encodeStateVector();
-}
-
-export function applyUpdate(
+    sv?: Uint8Array
+): Uint8Array => doc.encodeState(sv);
+export const encodeStateVector = (doc: RustYrsDoc): Uint8Array =>
+    doc.encodeStateVector();
+export const applyUpdate = (
     doc: RustYrsDoc,
     update: Uint8Array,
     origin?: unknown
-): void {
-    doc.applyUpdate(update, origin);
-}
-
-export function mergeUpdates(updates: ReadonlyArray<Uint8Array>): Uint8Array {
-    return mergeYjsUpdates(updates);
-}
-
-export function encodeStateVectorFromUpdate(update: Uint8Array): Uint8Array {
-    return encodeStateVectorFromUpdateV1(update);
-}
-
-export function diffUpdate(
-    update: Uint8Array,
-    stateVector: Uint8Array
-): Uint8Array {
-    return diffYjsUpdateV1(update, stateVector);
-}
-
-export type Snapshot = Uint8Array;
-
-export const emptySnapshot: Snapshot = new Uint8Array([0, 0]);
-
-export function snapshot(doc: RustYrsDoc): Snapshot {
-    return doc.encodeSnapshot();
-}
-
-export function encodeSnapshot(snap: Snapshot): Uint8Array {
-    return snap;
-}
-
-export function decodeSnapshot(bytes: Uint8Array): Snapshot {
-    return bytes;
-}
-
-export function getState(
+): void => doc.applyUpdate(update, origin);
+export const mergeUpdates = mergeYjsUpdates;
+export const encodeStateVectorFromUpdate = encodeStateVectorFromUpdateV1;
+export const diffUpdate = diffYjsUpdateV1;
+export const snapshot = (doc: RustYrsDoc): Snapshot => doc.encodeSnapshot();
+export const encodeSnapshot = (snap: Snapshot): Uint8Array => snap;
+export const decodeSnapshot = (bytes: Uint8Array): Snapshot => bytes;
+export const getState = (
     store: { doc?: RustYrsDoc },
     clientId: number
-): number {
-    if (store && store.doc) {
-        return store.doc.getStateClock(clientId);
-    }
-    return 0;
-}
+): number => (store?.doc ? store.doc.getStateClock(clientId) : 0);
 
-/**
- * Lightweight scope-level UndoManager backed by Rust `yrs` snapshots/diffs,
- * supporting tests that construct `new Y.UndoManager(scope)` with `stopCapturing()`,
- * `undo()`, and `redo()`.
- */
 export class UndoManager {
     private _scope: YrsAbstractType;
     private _doc: RustYrsDoc;
-    private _undoStack: Array<{ before: unknown; after: unknown }> = [];
-    private _redoStack: Array<{ before: unknown; after: unknown }> = [];
+    readonly undoStack: Array<{ before: unknown; after: unknown }> = [];
+    readonly redoStack: Array<{ before: unknown; after: unknown }> = [];
     private _capturing = true;
     private _lastSnapshot: unknown;
     private _inUndoRedo = false;
     private _listener: () => void;
 
     constructor(scope: YrsAbstractType) {
-        this._scope = scope;
-        if (!scope.doc) {
+        if (!scope.doc)
             throw new Error('UndoManager requires an attached YrsAbstractType');
-        }
+        this._scope = scope;
         this._doc = scope.doc;
         this._lastSnapshot = JSON.parse(JSON.stringify(scope.toJSON()));
         this._listener = () => {
             if (this._inUndoRedo) return;
             const next = JSON.parse(JSON.stringify(this._scope.toJSON()));
-            if (JSON.stringify(next) === JSON.stringify(this._lastSnapshot)) {
+            if (JSON.stringify(next) === JSON.stringify(this._lastSnapshot))
                 return;
-            }
-            if (!this._capturing || this._undoStack.length === 0) {
-                this._undoStack.push({
+            if (!this._capturing || !this.undoStack.length) {
+                this.undoStack.push({
                     before: this._lastSnapshot,
                     after: next
                 });
                 this._capturing = true;
-            } else {
-                this._undoStack[this._undoStack.length - 1].after = next;
-            }
-            this._redoStack.length = 0;
+            } else this.undoStack[this.undoStack.length - 1]!.after = next;
+            this.redoStack.length = 0;
             this._lastSnapshot = next;
         };
         this._doc.on('update', this._listener);
     }
 
-    get undoStack(): Array<{ before: unknown; after: unknown }> {
-        return this._undoStack;
-    }
-
-    get redoStack(): Array<{ before: unknown; after: unknown }> {
-        return this._redoStack;
-    }
-
     stopCapturing(): void {
         this._capturing = false;
     }
-
     private _applySnapshot(snap: unknown): void {
-        if (this._scope instanceof YrsMap && snap && typeof snap === 'object') {
-            const map = this._scope as YrsMap<unknown>;
-            const obj = snap as Record<string, unknown>;
-            this._doc.transact(() => {
-                for (const key of [...map.keys()]) {
-                    if (!(key in obj)) {
-                        map.delete(key);
-                    }
-                }
-                for (const [key, val] of Object.entries(obj)) {
-                    const cur = map.get(key);
-                    const curJson =
-                        cur instanceof YrsAbstractType ? cur.toJSON() : cur;
-                    if (JSON.stringify(curJson) !== JSON.stringify(val)) {
-                        map.setJsonTree(key, val);
-                    }
-                }
-            });
-        }
+        if (
+            !(this._scope instanceof YrsMap) ||
+            !snap ||
+            typeof snap !== 'object'
+        )
+            return;
+        const map = this._scope as YrsMap<unknown>,
+            obj = snap as Record<string, unknown>;
+        this._doc.transact(() => {
+            for (const k of [...map.keys()]) if (!(k in obj)) map.delete(k);
+            for (const [k, v] of Object.entries(obj)) {
+                const cur = map.get(k);
+                if (
+                    JSON.stringify(
+                        cur instanceof YrsAbstractType ? cur.toJSON() : cur
+                    ) !== JSON.stringify(v)
+                )
+                    map.setJsonTree(k, v);
+            }
+        });
     }
-
     undo(): void {
-        const entry = this._undoStack.pop();
-        if (!entry) return;
+        const e = this.undoStack.pop();
+        if (!e) return;
         this._inUndoRedo = true;
         try {
-            this._applySnapshot(entry.before);
-            this._redoStack.push(entry);
-            this._lastSnapshot = JSON.parse(JSON.stringify(entry.before));
+            this._applySnapshot(e.before);
+            this.redoStack.push(e);
+            this._lastSnapshot = JSON.parse(JSON.stringify(e.before));
         } finally {
             this._inUndoRedo = false;
         }
     }
-
     redo(): void {
-        const entry = this._redoStack.pop();
-        if (!entry) return;
+        const e = this.redoStack.pop();
+        if (!e) return;
         this._inUndoRedo = true;
         try {
-            this._applySnapshot(entry.after);
-            this._undoStack.push(entry);
-            this._lastSnapshot = JSON.parse(JSON.stringify(entry.after));
+            this._applySnapshot(e.after);
+            this.undoStack.push(e);
+            this._lastSnapshot = JSON.parse(JSON.stringify(e.after));
         } finally {
             this._inUndoRedo = false;
         }
     }
-
     destroy(): void {
         this._doc.off('update', this._listener);
     }
@@ -2100,27 +1379,14 @@ export function decodeUpdate(update: Uint8Array): {
     ds: { clients: Map<number, Array<{ clock: number; len: number }>> };
 } {
     const info = inspectYjsUpdateV1(update);
-    const structs: Array<{
-        id: { client: number; clock: number };
-        length: number;
-    }> = [];
-    for (const [clientKey, minClock] of Object.entries(info.minClocks)) {
-        const client = Number(clientKey);
-        const maxClock = info.maxClocks[clientKey] ?? minClock;
-        structs.push({
-            id: { client, clock: minClock },
-            length: Math.max(1, maxClock - minClock)
-        });
-    }
-    // Preserve exact structCount for callers inspecting `decodeUpdate(u).structs.length`
-    const firstClient = info.clients[0] ?? 0;
-    const firstMinClock = info.minClocks[String(firstClient)] ?? 0;
-    while (structs.length < info.structCount) {
-        structs.push({
-            id: { client: firstClient, clock: firstMinClock },
-            length: 1
-        });
-    }
+    const structs = Object.entries(info.minClocks).map(([k, min]) => ({
+        id: { client: Number(k), clock: min },
+        length: Math.max(1, (info.maxClocks[k] ?? min) - min)
+    }));
+    const c0 = info.clients[0] ?? 0,
+        m0 = info.minClocks[String(c0)] ?? 0;
+    while (structs.length < info.structCount)
+        structs.push({ id: { client: c0, clock: m0 }, length: 1 });
     const dsClients = new Map<number, Array<{ clock: number; len: number }>>();
     for (const [client, clock, len] of info.deleteRanges) {
         const list = dsClients.get(client) ?? [];
