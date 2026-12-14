@@ -356,6 +356,15 @@ export interface RustDocBackend {
         mapId: number,
         deltaJson: string
     ): string;
+    yrs_map_delete_path?(handle: number, mapId: number, pathJson: string): void;
+    yrs_map_set_path?(
+        handle: number,
+        mapId: number,
+        pathJson: string,
+        valueJson: string,
+        hasValue: boolean,
+        insert: boolean
+    ): string;
     yrs_font_map_to_json?(handle: number, fontMapId: number): string;
     yrs_map_fill_glyph?(handle: number, mapId: number, glyphJson: string): void;
     yrs_map_json_to_core_font?(

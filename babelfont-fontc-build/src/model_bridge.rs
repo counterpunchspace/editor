@@ -4467,3 +4467,50 @@ pub fn yrs_map_merge_drawing_delta(
         serde_json::to_string(&late).map_err(err_to_js)
     })
 }
+
+#[wasm_bindgen]
+pub fn yrs_map_delete_path(
+    handle: u32,
+    map_id: u32,
+    path_json: &str,
+) -> Result<(), JsValue> {
+    use yrs::Transact;
+    let path: Vec<serde_json::Value> = serde_json::from_str(path_json).map_err(err_to_js)?;
+    with_yrs_entry(handle, |entry| {
+        let m = entry
+            .maps
+            .get(&map_id)
+            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
+        let mut txn = entry.doc.transact_mut();
+        counterpunch_core::ydoc_path::delete_ypath(&mut txn, m, &path).map_err(err_to_js)
+    })
+}
+
+#[wasm_bindgen]
+pub fn yrs_map_set_path(
+    handle: u32,
+    map_id: u32,
+    path_json: &str,
+    value_json: &str,
+    has_value: bool,
+    insert: bool,
+) -> Result<String, JsValue> {
+    use yrs::Transact;
+    let path: Vec<serde_json::Value> = serde_json::from_str(path_json).map_err(err_to_js)?;
+    let val: Option<serde_json::Value> = if has_value {
+        Some(serde_json::from_str(value_json).map_err(err_to_js)?)
+    } else {
+        None
+    };
+    with_yrs_entry(handle, |entry| {
+        let m = entry
+            .maps
+            .get(&map_id)
+            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
+        let mut txn = entry.doc.transact_mut();
+        let late =
+            counterpunch_core::ydoc_path::set_ypath(&mut txn, m, &path, val.as_ref(), insert)
+                .map_err(err_to_js)?;
+        serde_json::to_string(&late).map_err(err_to_js)
+    })
+}
