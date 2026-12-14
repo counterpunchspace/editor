@@ -21112,11 +21112,24 @@ test.describe('cloud collaboration fuzz', () => {
                                 overviewHydration: 'idle'
                             }
                         });
-                    // Wait for any in-flight cloud catch-up on L2 from M's
-                    // glyph creation to settle before unloading fuzz.held_delta
-                    // (FH-35), so a late catch-up cannot re-hydrate it before
-                    // I's +4/+3 delta arrives.
-                    await waitForCloudLiveIdle(l2Page, 30000);
+                    // Wait for any in-flight cloud catch-up on I (leader) and L2
+                    // from M's glyph creation to settle and flush I's outbound
+                    // BroadcastChannel before unloading fuzz.held_delta on L2
+                    // (FH-35/FH-37), so a late catch-up cannot re-hydrate it
+                    // before I's +4/+3 delta arrives.
+                    await Promise.all([
+                        waitForCloudLiveIdle(iPage, 30000),
+                        waitForCloudLiveIdle(l2Page, 30000)
+                    ]);
+                    await iPage.evaluate(() => {
+                        (window as any).windowSync?._flushOutboundBroadcast?.();
+                    });
+                    await l2Page.evaluate(
+                        () =>
+                            new Promise<void>((resolve) =>
+                                setTimeout(resolve, 0)
+                            )
+                    );
                     try {
                         const heldDeltaSetup = await Promise.all([
                             iPage.evaluate(
@@ -21181,25 +21194,66 @@ test.describe('cloud collaboration fuzz', () => {
                                             origEnsure;
                                         fm.ensureSparseHydration = (input: {
                                             glyphNames?: string[];
+                                            glyphIds?: string[];
                                             [key: string]: unknown;
                                         }) => {
                                             if (
                                                 (w.__fuzzHeldDeltaCount ??
-                                                    0) === 0 &&
-                                                Array.isArray(input?.glyphNames)
+                                                    0) === 0
                                             ) {
-                                                const filtered =
-                                                    input.glyphNames.filter(
-                                                        (g: string) =>
-                                                            g !== name
-                                                    );
-                                                if (filtered.length === 0) {
-                                                    return Promise.resolve([]);
+                                                const nextInput = { ...input };
+                                                let filteredOut = false;
+                                                if (
+                                                    Array.isArray(
+                                                        input?.glyphNames
+                                                    )
+                                                ) {
+                                                    const filteredNames =
+                                                        input.glyphNames.filter(
+                                                            (g: string) =>
+                                                                g !== name
+                                                        );
+                                                    filteredOut =
+                                                        filteredNames.length !==
+                                                        input.glyphNames.length;
+                                                    nextInput.glyphNames =
+                                                        filteredNames;
                                                 }
-                                                return origEnsure({
-                                                    ...input,
-                                                    glyphNames: filtered
-                                                });
+                                                if (
+                                                    Array.isArray(
+                                                        input?.glyphIds
+                                                    )
+                                                ) {
+                                                    const filteredIds =
+                                                        input.glyphIds.filter(
+                                                            (id: string) =>
+                                                                id !== rawId &&
+                                                                id !== docId
+                                                        );
+                                                    filteredOut =
+                                                        filteredOut ||
+                                                        filteredIds.length !==
+                                                            input.glyphIds
+                                                                .length;
+                                                    nextInput.glyphIds =
+                                                        filteredIds;
+                                                }
+                                                if (filteredOut) {
+                                                    const hasRemaining =
+                                                        (nextInput.glyphNames
+                                                            ?.length ?? 0) >
+                                                            0 ||
+                                                        (nextInput.glyphIds
+                                                            ?.length ?? 0) > 0;
+                                                    if (!hasRemaining) {
+                                                        return Promise.resolve(
+                                                            []
+                                                        );
+                                                    }
+                                                    return origEnsure(
+                                                        nextInput
+                                                    );
+                                                }
                                             }
                                             return origEnsure(input);
                                         };
