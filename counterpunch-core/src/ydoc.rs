@@ -1250,6 +1250,11 @@ fn sync_drawing_geometry_into_ymap(
             };
             sobj.insert("id".into(), JsonValue::String(sid));
         }
+        if sobj.get("reference").is_some_and(JsonValue::is_string) {
+            let norm_tf = crate::ydoc_write::canonical_component_transform(sobj.get("transform"));
+            sobj.remove("tcenter");
+            sobj.insert("transform".into(), norm_tf);
+        }
         if let Some(JsonValue::Array(nodes)) = sobj.get_mut("nodes") {
             let prev_nids = match prev_shape {
                 Some(crate::drawing_geometry::TopologyShape::Path { n, .. })
@@ -2084,7 +2089,12 @@ pub fn encode_glyph_json_to_ydoc_v1(
                     let Some(sobj) = sv.as_object_mut() else { continue };
                     if !sobj.contains_key("nodes") && !sobj.contains_key("reference") { continue; }
                     ensure_unique_json_id(sobj, &mut used_s);
-                    if let Some(JsonValue::Array(nodes)) = sobj.get_mut("nodes") {
+                    if sobj.get("reference").is_some_and(JsonValue::is_string) {
+            let norm_tf = crate::ydoc_write::canonical_component_transform(sobj.get("transform"));
+            sobj.remove("tcenter");
+            sobj.insert("transform".into(), norm_tf);
+        }
+        if let Some(JsonValue::Array(nodes)) = sobj.get_mut("nodes") {
                         for nv in nodes.iter_mut() {
                             if let Some(nobj) = nv.as_object_mut() {
                                 ensure_unique_json_id(nobj, &mut used_n);
@@ -3446,6 +3456,81 @@ mod stage4b_tests {
         assert!(layer0_after.shapes.is_empty());
         assert!(layer0_after.anchors.is_empty());
         assert!(layer0_after.guides.is_empty());
+    }
+
+    #[test]
+    fn ct5_sync_glyph_json_canonicalizes_component_transforms() {
+        use babelfont::{Component, Glyph, Layer, LayerType, Shape};
+
+        let mut glyph = Glyph::new("Aacute");
+        glyph.exported = true;
+        let mut layer = Layer::new(600.0);
+        layer.id = Some("m1".to_string());
+        layer.master = LayerType::DefaultForMaster("m1".to_string());
+
+        // 1. Identity component: babelfont::DecomposedAffine skips all 5 default fields when serialized!
+        let id_comp = Component {
+            reference: "A".into(),
+            ..Default::default()
+        };
+        // 2. Translated component: babelfont::DecomposedAffine only serializes `translation`, omitting scale/rotation/skew/order!
+        let mut trans_comp = Component {
+            reference: "acutecomb".into(),
+            ..Default::default()
+        };
+        trans_comp.transform.translation = (278.0, 120.0);
+
+        layer.shapes.push(Shape::Component(id_comp));
+        layer.shapes.push(Shape::Component(trans_comp));
+        glyph.layers.push(layer);
+
+        let glyph_json = serde_json::to_value(&glyph).expect("serialize babelfont::Glyph");
+        // Confirm serde omitted default fields before sync (proving the test covers the bug).
+        let raw_shapes = glyph_json["layers"][0]["shapes"].as_array().unwrap();
+        assert!(raw_shapes[0].get("transform").is_none() || raw_shapes[0]["transform"].as_object().map_or(true, |o| o.len() < 5));
+        assert!(raw_shapes[1]["transform"].as_object().unwrap().len() < 5);
+
+        let doc = Doc::with_client_id(7);
+        {
+            let mut txn = doc.transact_mut();
+            let gmap = txn.get_or_insert_map("glyph");
+            sync_glyph_json_into_ymap(&mut txn, &gmap, &glyph_json).unwrap();
+        }
+
+        let txn = doc.transact();
+        let gmap = txn.get_map("glyph").unwrap();
+        let read_back = reconstruct_glyph_json(&txn, &gmap).expect("reconstruct_glyph_json");
+        let shapes = read_back["layers"][0]["shapes"].as_array().unwrap();
+        assert_eq!(shapes.len(), 2);
+
+        for (idx, shape) in shapes.iter().enumerate() {
+            let tf = shape
+                .get("transform")
+                .and_then(JsonValue::as_object)
+                .unwrap_or_else(|| panic!("CT-5: component {idx} missing transform object"));
+            assert_eq!(
+                tf.len(),
+                5,
+                "CT-5: component {idx} transform must have all 5 canonical keys, got {:?}",
+                tf
+            );
+            for key in ["translation", "scale", "rotation", "skew", "order"] {
+                assert!(
+                    tf.contains_key(key),
+                    "CT-5: component {idx} transform missing key {key}"
+                );
+            }
+        }
+        let t0 = shapes[0]["transform"]["translation"].as_array().unwrap();
+        assert_eq!(
+            (t0[0].as_f64().unwrap(), t0[1].as_f64().unwrap()),
+            (0.0, 0.0)
+        );
+        let t1 = shapes[1]["transform"]["translation"].as_array().unwrap();
+        assert_eq!(
+            (t1[0].as_f64().unwrap(), t1[1].as_f64().unwrap()),
+            (278.0, 120.0)
+        );
     }
 }
 
@@ -7222,7 +7307,10 @@ pub fn replace_ymap_contents(
                 })
                 .unwrap_or_default();
             let client_id = txn.doc().client_id();
-            write_drawing_geometry(txn, target, &layer_id, value.as_array().unwrap(), client_id)?;
+            let canonical =
+                with_canonical_component_transforms(&serde_json::json!({ "shapes": value }));
+            let shapes = canonical["shapes"].as_array().unwrap();
+            write_drawing_geometry(txn, target, &layer_id, shapes, client_id)?;
             continue;
         }
         if key == "nodes" && !value.is_array() {
