@@ -649,6 +649,23 @@ export function runRustRecomposeForKerningGroupMembership(
     return mutated;
 }
 
+function runRustMutatedGlyphs(
+    handle: number,
+    invoke: (backend: RustDocBackend) => string | null | undefined
+): string[] | null {
+    const backend = getRustDocBackend();
+    try {
+        const raw = invoke(backend);
+        if (raw === undefined) return null;
+        const mutated = raw ? (JSON.parse(raw) as string[]) : [];
+        if (mutated.length > 0)
+            syncReadWindowAfterRustMutation(handle, mutated);
+        return mutated;
+    } catch {
+        return null;
+    }
+}
+
 export function runRustMoveAnchorAndCascade(
     handle: number,
     glyphIdx: number,
@@ -658,25 +675,19 @@ export function runRustMoveAnchorAndCascade(
     y: number,
     publishMode = 0
 ): string[] | null {
-    const backend = getRustDocBackend();
-    if (typeof backend.doc_move_anchor_and_cascade !== 'function') return null;
-    try {
-        const raw = backend.doc_move_anchor_and_cascade(
-            handle,
-            glyphIdx,
-            layerIdx,
-            anchorIdx,
-            x,
-            y,
-            publishMode
-        );
-        const mutated = raw ? (JSON.parse(raw) as string[]) : [];
-        if (mutated.length > 0)
-            syncReadWindowAfterRustMutation(handle, mutated);
-        return mutated;
-    } catch {
-        return null;
-    }
+    return runRustMutatedGlyphs(handle, (backend) =>
+        typeof backend.doc_move_anchor_and_cascade === 'function'
+            ? backend.doc_move_anchor_and_cascade(
+                  handle,
+                  glyphIdx,
+                  layerIdx,
+                  anchorIdx,
+                  x,
+                  y,
+                  publishMode
+              )
+            : undefined
+    );
 }
 
 export function runRustSetLsbAndCascade(
@@ -686,23 +697,17 @@ export function runRustSetLsbAndCascade(
     targetLsb: number,
     publishMode = 0
 ): string[] | null {
-    const backend = getRustDocBackend();
-    if (typeof backend.doc_set_lsb_and_cascade !== 'function') return null;
-    try {
-        const raw = backend.doc_set_lsb_and_cascade(
-            handle,
-            glyphIdx,
-            layerIdx,
-            targetLsb,
-            publishMode
-        );
-        const mutated = raw ? (JSON.parse(raw) as string[]) : [];
-        if (mutated.length > 0)
-            syncReadWindowAfterRustMutation(handle, mutated);
-        return mutated;
-    } catch {
-        return null;
-    }
+    return runRustMutatedGlyphs(handle, (backend) =>
+        typeof backend.doc_set_lsb_and_cascade === 'function'
+            ? backend.doc_set_lsb_and_cascade(
+                  handle,
+                  glyphIdx,
+                  layerIdx,
+                  targetLsb,
+                  publishMode
+              )
+            : undefined
+    );
 }
 
 export function runRustSetRsbAndCascade(
@@ -712,23 +717,17 @@ export function runRustSetRsbAndCascade(
     targetRsb: number,
     publishMode = 0
 ): string[] | null {
-    const backend = getRustDocBackend();
-    if (typeof backend.doc_set_rsb_and_cascade !== 'function') return null;
-    try {
-        const raw = backend.doc_set_rsb_and_cascade(
-            handle,
-            glyphIdx,
-            layerIdx,
-            targetRsb,
-            publishMode
-        );
-        const mutated = raw ? (JSON.parse(raw) as string[]) : [];
-        if (mutated.length > 0)
-            syncReadWindowAfterRustMutation(handle, mutated);
-        return mutated;
-    } catch {
-        return null;
-    }
+    return runRustMutatedGlyphs(handle, (backend) =>
+        typeof backend.doc_set_rsb_and_cascade === 'function'
+            ? backend.doc_set_rsb_and_cascade(
+                  handle,
+                  glyphIdx,
+                  layerIdx,
+                  targetRsb,
+                  publishMode
+              )
+            : undefined
+    );
 }
 
 export function runRustSetWidthAndCascade(
@@ -738,23 +737,17 @@ export function runRustSetWidthAndCascade(
     width: number,
     publishMode = 0
 ): string[] | null {
-    const backend = getRustDocBackend();
-    if (typeof backend.doc_set_width_and_cascade !== 'function') return null;
-    try {
-        const raw = backend.doc_set_width_and_cascade(
-            handle,
-            glyphIdx,
-            layerIdx,
-            width,
-            publishMode
-        );
-        const mutated = raw ? (JSON.parse(raw) as string[]) : [];
-        if (mutated.length > 0)
-            syncReadWindowAfterRustMutation(handle, mutated);
-        return mutated;
-    } catch {
-        return null;
-    }
+    return runRustMutatedGlyphs(handle, (backend) =>
+        typeof backend.doc_set_width_and_cascade === 'function'
+            ? backend.doc_set_width_and_cascade(
+                  handle,
+                  glyphIdx,
+                  layerIdx,
+                  width,
+                  publishMode
+              )
+            : undefined
+    );
 }
 
 export function runRustMoveNodeAndCascade(
@@ -767,41 +760,19 @@ export function runRustMoveNodeAndCascade(
     y: number,
     publishMode = 0
 ): string[] | null {
-    const backend = getRustDocBackend();
-    if (typeof backend.doc_move_node_and_cascade !== 'function') return null;
-    try {
-        const raw = backend.doc_move_node_and_cascade(
-            handle,
-            glyphIdx,
-            layerIdx,
-            shapeIdx,
-            nodeIdx,
-            x,
-            y,
-            publishMode
-        );
-        const mutated = raw ? (JSON.parse(raw) as string[]) : [];
-        if (mutated.length > 0)
-            syncReadWindowAfterRustMutation(handle, mutated);
-        return mutated;
-    } catch {
-        return null;
-    }
-}
-
-export function runRustResolveLtrKerning(
-    handle: number,
-    stationId: string,
-    leftGlyph: string,
-    rightGlyph: string
-): number | null {
-    const backend = getRustDocBackend();
-    if (typeof backend.doc_resolve_ltr_kerning !== 'function') return null;
-    return backend.doc_resolve_ltr_kerning(
-        handle,
-        stationId,
-        leftGlyph,
-        rightGlyph
+    return runRustMutatedGlyphs(handle, (backend) =>
+        typeof backend.doc_move_node_and_cascade === 'function'
+            ? backend.doc_move_node_and_cascade(
+                  handle,
+                  glyphIdx,
+                  layerIdx,
+                  shapeIdx,
+                  nodeIdx,
+                  x,
+                  y,
+                  publishMode
+              )
+            : undefined
     );
 }
 

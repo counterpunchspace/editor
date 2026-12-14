@@ -519,6 +519,17 @@ impl SessionArena {
         recompose_cascade(&mut slot.layer, seeds, station_filter)
     }
 
+    pub fn rebuild_automatic_composites_for_glyphs(
+        &mut self,
+        handle: FontHandle,
+        glyph_names: &[String],
+    ) -> CoreResult<Vec<String>> {
+        let slot = self.slot_mut_writable(handle, "rebuild_automatic_composites_for_glyphs")?;
+        let seeds: Vec<SmolStr> = glyph_names.iter().map(|s| SmolStr::new(s)).collect();
+        let recomposed = recompose_cascade(&mut slot.layer, &seeds, None);
+        Ok(recomposed.into_iter().map(|s| s.to_string()).collect())
+    }
+
     // ── Glyph & Drawing Queries ──────────────────────────────────────────────
 
     fn resolve_drawing(
@@ -1764,10 +1775,10 @@ impl SessionArena {
 
 const CPK1_MAGIC: &[u8; 4] = b"CPK1";
 const CPK1_FRAME_SHARD: u8 = 1;
-const CPK1_FRAME_DEFERRED: u8 = 2;
+const CPK1_FRAME_RECEIPT: u8 = 2;
 const CPK1_FRAME_ERROR: u8 = 3;
 const CPK1_FRAME_END: u8 = 4;
-const CPK1_FRAME_RECEIPT: u8 = 5;
+const CPK1_FRAME_DEFERRED: u8 = 5;
 const CPK1_DIGEST_BYTES: usize = 32;
 
 /// Decode binary framed response from `GET /room/:id/shards/:path/live`.
@@ -1935,6 +1946,54 @@ pub fn parse_cpk1_pack_with_receipts(data: &[u8]) -> Result<ParsedCpk1Pack, Stri
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod cpk1_protocol_tests {
+    use super::*;
+
+    fn push_cpk1_frame(buf: &mut Vec<u8>, frame_type: u8, shard_id: &str, payload: &[u8]) {
+        let id_bytes = shard_id.as_bytes();
+        buf.push(frame_type);
+        buf.push(0);
+        buf.extend_from_slice(&(id_bytes.len() as u16).to_be_bytes());
+        buf.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        buf.extend_from_slice(id_bytes);
+        buf.extend_from_slice(&[0u8; CPK1_DIGEST_BYTES]);
+        buf.extend_from_slice(payload);
+    }
+
+    #[test]
+    fn ct1_cpk1_decodes_receipt_frame_2_and_deferred_frame_5() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(CPK1_MAGIC);
+        push_cpk1_frame(&mut buf, 1, "font-core", b"core-bytes");
+        push_cpk1_frame(
+            &mut buf,
+            2,
+            "font-core",
+            br#"{"shardId":"font-core","throughLogId":42}"#,
+        );
+        push_cpk1_frame(
+            &mut buf,
+            5,
+            "",
+            br#"{"shardIds":["glyph:A","glyph:B"]}"#,
+        );
+        push_cpk1_frame(&mut buf, 4, "", &[]);
+
+        let parsed =
+            parse_cpk1_pack_with_receipts(&buf).expect("CT-1: CPK1 pack should parse cleanly");
+        assert_eq!(
+            parsed.shards.get("font-core").map(Vec::as_slice),
+            Some(&b"core-bytes"[..])
+        );
+        assert_eq!(parsed.receipts.get("font-core").copied(), Some(42));
+        assert_eq!(
+            parsed.deferred,
+            vec!["glyph:A".to_string(), "glyph:B".to_string()]
+        );
+    }
 }
 
 #[cfg(all(test, feature = "ydoc"))]

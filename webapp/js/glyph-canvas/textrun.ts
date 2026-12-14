@@ -23,6 +23,10 @@ import {
 } from '../clipboard';
 import { get_glyph_name, get_glyph_order } from '../opentype-table-reader';
 import {
+    calculateGlyphPathBounds,
+    type GlyphBounds
+} from '../glyph-path-geometry';
+import {
     collectOperandKerningGroupMemberships,
     resolvePreferredKerningPairValue,
     type KerningContainer
@@ -99,6 +103,8 @@ export type SpaceKeyPreviewState =
     | { kind: 'preview-active' }
     | { kind: 'typed-before-release' };
 
+const MAX_EXPLICIT_GLYPH_OUTLINE_CACHE = 256;
+
 export class TextRunEditor {
     featuresManager: FeaturesManager;
     axesManager: AxesManager;
@@ -159,6 +165,49 @@ export class TextRunEditor {
     private _spaceKeyPreview: SpaceKeyPreviewState = { kind: 'idle' };
     saveTextBufferToFontTimer: any; // Debounce timer for saveTextBufferToFont()
     cursorStyleBeforePreview: string | null; // Cursor style before entering preview mode
+    private _hbGlyphOutlineCacheFont: any = null;
+    private _hbGlyphOutlineCacheEpoch = -1;
+    private _hbGlyphOutlineCache: Map<
+        number,
+        {
+            pathData: string;
+            path2D: Path2D | null;
+            bounds: GlyphBounds | null;
+        }
+    > = new Map();
+
+    getCachedHbGlyphOutline(glyphId: number): {
+        pathData: string;
+        path2D: Path2D | null;
+        bounds: GlyphBounds | null;
+    } | null {
+        const hbFont = this.hbFont;
+        if (!hbFont) return null;
+        const epoch =
+            typeof hbFont.variationEpoch === 'number'
+                ? hbFont.variationEpoch
+                : 0;
+        if (
+            this._hbGlyphOutlineCacheFont !== hbFont ||
+            this._hbGlyphOutlineCacheEpoch !== epoch
+        ) {
+            this._hbGlyphOutlineCacheFont = hbFont;
+            this._hbGlyphOutlineCacheEpoch = epoch;
+            this._hbGlyphOutlineCache.clear();
+        }
+        const existing = this._hbGlyphOutlineCache.get(glyphId);
+        if (existing !== undefined) return existing;
+        const pathData = hbFont.glyphToPath(glyphId) || '';
+        const trimmed = pathData.trim();
+        const path2D =
+            trimmed && typeof Path2D !== 'undefined'
+                ? new Path2D(pathData)
+                : null;
+        const bounds = trimmed ? calculateGlyphPathBounds(pathData) : null;
+        const entry = { pathData, path2D, bounds };
+        this._hbGlyphOutlineCache.set(glyphId, entry);
+        return entry;
+    }
 
     get spaceActivatedPreview(): boolean {
         return this._spaceKeyPreview.kind === 'preview-active';
@@ -2962,7 +3011,41 @@ export class TextRunEditor {
             glyphName,
             this.getCurrentVariationLocationKey()
         );
-        return this.explicitGlyphOutlineCache.get(key) || null;
+        const cached = this.explicitGlyphOutlineCache.get(key);
+        if (!cached) return null;
+        // PM-3: Refresh LRU recency on hit.
+        this.explicitGlyphOutlineCache.delete(key);
+        this.explicitGlyphOutlineCache.set(key, cached);
+        return cached;
+    }
+
+    private setCachedExplicitGlyphOutline(
+        cacheKey: string,
+        outline: ExplicitGlyphOutlineData,
+        isSameLocation: boolean
+    ): void {
+        if (
+            !isSameLocation &&
+            !this.explicitGlyphOutlineCache.has(cacheKey) &&
+            this.explicitGlyphOutlineCache.size >=
+                MAX_EXPLICIT_GLYPH_OUTLINE_CACHE
+        ) {
+            return;
+        }
+        if (this.explicitGlyphOutlineCache.has(cacheKey)) {
+            this.explicitGlyphOutlineCache.delete(cacheKey);
+        }
+        this.explicitGlyphOutlineCache.set(cacheKey, outline);
+        while (
+            this.explicitGlyphOutlineCache.size >
+            MAX_EXPLICIT_GLYPH_OUTLINE_CACHE
+        ) {
+            const oldestKey = this.explicitGlyphOutlineCache
+                .keys()
+                .next().value;
+            if (oldestKey === undefined) break;
+            this.explicitGlyphOutlineCache.delete(oldestKey);
+        }
     }
 
     getCachedExplicitGlyphAdvance(glyphName: string): number | null {
@@ -3171,6 +3254,8 @@ export class TextRunEditor {
                 return;
             }
 
+            const isSameLocation =
+                this.getCurrentVariationLocationKey() === locationKey;
             for (const outline of outlines) {
                 if (!outline?.name) {
                     continue;
@@ -3179,18 +3264,18 @@ export class TextRunEditor {
                     outline.name,
                     locationKey
                 );
-                this.explicitGlyphOutlineCache.set(cacheKey, outline);
+                this.setCachedExplicitGlyphOutline(
+                    cacheKey,
+                    outline,
+                    isSameLocation
+                );
             }
 
-            // Always merge the received outlines into the cache (they are
-            // keyed by their own location, so future reads at that location
-            // are O(1)). Only attempt to patch the live shapedGlyphs widths
+            // Only attempt to patch the live shapedGlyphs widths
             // and trigger a re-render when the worker's location still
             // matches the current variation location — otherwise a newer
             // shapeText() pass will seed widths via synchronous Rust
             // interpolation.
-            const isSameLocation =
-                this.getCurrentVariationLocationKey() === locationKey;
             if (!isSameLocation) {
                 return;
             }

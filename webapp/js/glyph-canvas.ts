@@ -3498,10 +3498,30 @@ class GlyphCanvas {
             const y = pos.yOffset;
             if (!this.isShapedGlyphVisuallyEmpty(i)) {
                 try {
-                    const glyphData =
-                        this.textRunEditor!.hbFont.glyphToPath(glyphId);
-                    if (glyphData) {
-                        const path = new Path2D(glyphData);
+                    const cached =
+                        this.textRunEditor!.getCachedHbGlyphOutline(glyphId);
+                    const path =
+                        cached?.path2D ??
+                        (cached?.pathData && typeof Path2D !== 'undefined'
+                            ? new Path2D(cached.pathData)
+                            : null);
+                    if (path) {
+                        const hitTolerance =
+                            APP_SETTINGS.OUTLINE_EDITOR.HIT_TOLERANCE /
+                            this.viewportManager!.scale;
+                        const bounds = cached?.bounds;
+                        if (bounds) {
+                            const localX = fontSpace.x - x;
+                            const localY = fontSpace.y - y;
+                            if (
+                                localX < bounds.minX - hitTolerance ||
+                                localX > bounds.maxX + hitTolerance ||
+                                localY < bounds.minY - hitTolerance ||
+                                localY > bounds.maxY + hitTolerance
+                            ) {
+                                continue;
+                            }
+                        }
                         this.ctx!.save();
                         const transform =
                             this.viewportManager!.getTransformMatrix();
@@ -3514,9 +3534,7 @@ class GlyphCanvas {
                             transform.f
                         );
                         this.ctx!.translate(x, y);
-                        this.ctx!.lineWidth =
-                            APP_SETTINGS.OUTLINE_EDITOR.HIT_TOLERANCE /
-                            this.viewportManager!.scale;
+                        this.ctx!.lineWidth = hitTolerance;
                         if (
                             this.ctx!.isPointInPath(
                                 path,
@@ -3669,11 +3687,12 @@ class GlyphCanvas {
         }
         if (!this.textRunEditor.hbFont) return true;
         try {
-            const glyphData = this.textRunEditor.hbFont.glyphToPath(shaped.g);
-            if (!glyphData || !glyphData.trim()) return true;
-            const bounds = Drawing.calculateSvgPathBounds(glyphData);
-            if (!bounds) return true;
-            return bounds.maxX <= bounds.minX && bounds.maxY <= bounds.minY;
+            const cached = this.textRunEditor.getCachedHbGlyphOutline(shaped.g);
+            if (!cached || !cached.bounds) return true;
+            return (
+                cached.bounds.maxX <= cached.bounds.minX &&
+                cached.bounds.maxY <= cached.bounds.minY
+            );
         } catch {
             return true;
         }
@@ -4043,6 +4062,7 @@ class GlyphCanvas {
         this.outlineEditor.selectedDrawingId = null;
         this.outlineEditor.glyphStack = '';
         this.outlineEditor.clearState();
+        this.outlineEditor.clearDrawingSelectionStateCache();
         if (this.textRunEditor) {
             this.textRunEditor.selectedGlyphIndex = -1;
             this.textRunEditor.cursorPosition = 0;

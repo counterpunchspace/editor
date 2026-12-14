@@ -10,10 +10,7 @@ use counterpunch_core::compile::{
     compile_materialized_font, materialize_for_compile, CompileRequest,
 };
 use counterpunch_core::preflight::analyze_opentype_code;
-use counterpunch_core::recomposition::{
-    is_component_automatic, recompose_cascade, recompose_for_kerning_group_membership,
-    recompose_for_kerning_pair,
-};
+use counterpunch_core::recomposition::is_component_automatic;
 use counterpunch_core::shaping::shape_ttf_bytes;
 use counterpunch_core::{CoreError, FontHandle, FontOpenOptions, SessionArena};
 use indexmap::IndexMap;
@@ -605,17 +602,9 @@ fn rebuild_automatic_composites_for_glyphs(
     handle: u32,
     glyph_names: Vec<String>,
 ) -> PyResult<Vec<String>> {
-    let arena = lock_arena();
-    let _ = arena.layer(FontHandle(handle)).map_err(map_err)?;
-    let _ = glyph_names;
-    // Note: eager automatics already run on every mutation; this entry point is
-    // kept for API.md parity when scripts call it explicitly.
-    let _ = (
-        recompose_cascade,
-        recompose_for_kerning_pair,
-        recompose_for_kerning_group_membership,
-    );
-    Ok(Vec::new())
+    lock_arena()
+        .rebuild_automatic_composites_for_glyphs(FontHandle(handle), &glyph_names)
+        .map_err(map_err)
 }
 
 #[pyfunction]

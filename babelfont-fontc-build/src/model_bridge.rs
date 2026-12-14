@@ -2858,6 +2858,51 @@ impl YrsDocEntry {
         self.texts.insert(id, t);
         id
     }
+
+    fn release_ref(&mut self, kind: u8, id: u32) -> bool {
+        match kind {
+            0 => {
+                if let Some(m) = self.maps.remove(&id) {
+                    let key = m.as_ref() as *const _ as usize;
+                    if self.map_ids.get(&key) == Some(&id) {
+                        self.map_ids.remove(&key);
+                    } else {
+                        self.map_ids.retain(|_, v| *v != id);
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            1 => {
+                if let Some(a) = self.arrays.remove(&id) {
+                    let key = a.as_ref() as *const _ as usize;
+                    if self.array_ids.get(&key) == Some(&id) {
+                        self.array_ids.remove(&key);
+                    } else {
+                        self.array_ids.retain(|_, v| *v != id);
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            2 => {
+                if let Some(t) = self.texts.remove(&id) {
+                    let key = t.as_ref() as *const _ as usize;
+                    if self.text_ids.get(&key) == Some(&id) {
+                        self.text_ids.remove(&key);
+                    } else {
+                        self.text_ids.retain(|_, v| *v != id);
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
 }
 
 thread_local! {
@@ -3044,6 +3089,18 @@ pub fn yrs_doc_create(client_id: Option<f64>, skip_gc: bool) -> u32 {
 #[wasm_bindgen]
 pub fn yrs_doc_destroy(handle: u32) -> bool {
     YRS_DOC_ARENA.with(|arena| arena.borrow_mut().remove(&handle).is_some())
+}
+
+/// CT-4: Release a cached sub-container ref (`kind`: 0 = map, 1 = array, 2 = text)
+/// from both the forward and reverse interning tables of a live `YrsDocEntry`.
+#[wasm_bindgen]
+pub fn yrs_doc_release_ref(handle: u32, kind: u8, id: u32) -> bool {
+    YRS_DOC_ARENA.with(|arena| {
+        arena
+            .borrow_mut()
+            .get_mut(&handle)
+            .is_some_and(|entry| entry.release_ref(kind, id))
+    })
 }
 
 #[wasm_bindgen]
@@ -4347,4 +4404,60 @@ pub fn yjs_assert_complete_glyph_state(update: &[u8], document_id: &str) -> Resu
 #[wasm_bindgen]
 pub fn yjs_is_complete_document_state(update: &[u8], document_id: &str) -> bool {
     counterpunch_core::update_integrity::is_complete_document_state_v1(update, document_id)
+}
+
+#[cfg(test)]
+mod ct4_yrs_ref_tests {
+    use super::*;
+    use yrs::{ArrayPrelim, Map, MapPrelim, TextPrelim, Transact};
+
+    #[test]
+    fn ct4_yrs_doc_release_ref_removes_forward_and_reverse_entries() {
+        let handle = yrs_doc_create(Some(1234.0), false);
+
+        let (map_id, array_id, text_id) = YRS_DOC_ARENA.with(|arena| {
+            let mut borrow = arena.borrow_mut();
+            let entry = borrow.get_mut(&handle).expect("doc exists");
+            let root = entry.doc.get_or_insert_map("root");
+            let (child_map, child_array, child_text) = {
+                let mut txn = entry.doc.transact_mut();
+                let m = root.insert(&mut txn, "m", MapPrelim::<yrs::Any>::new());
+                let a = root.insert(&mut txn, "a", ArrayPrelim::from(Vec::<yrs::Any>::new()));
+                let t = root.insert(&mut txn, "t", TextPrelim::new("hello"));
+                (m, a, t)
+            };
+            let mid = entry.intern_map(child_map);
+            let aid = entry.intern_array(child_array);
+            let tid = entry.intern_text(child_text);
+            assert_eq!(entry.maps.len(), 1);
+            assert_eq!(entry.map_ids.len(), 1);
+            assert_eq!(entry.arrays.len(), 1);
+            assert_eq!(entry.array_ids.len(), 1);
+            assert_eq!(entry.texts.len(), 1);
+            assert_eq!(entry.text_ids.len(), 1);
+            (mid, aid, tid)
+        });
+
+        assert!(yrs_doc_release_ref(handle, 0, map_id));
+        assert!(yrs_doc_release_ref(handle, 1, array_id));
+        assert!(yrs_doc_release_ref(handle, 2, text_id));
+        // Second release and unknown kind must return false cleanly.
+        assert!(!yrs_doc_release_ref(handle, 0, map_id));
+        assert!(!yrs_doc_release_ref(handle, 99, map_id));
+
+        YRS_DOC_ARENA.with(|arena| {
+            let borrow = arena.borrow();
+            let entry = borrow.get(&handle).expect("doc exists");
+            assert!(entry.maps.is_empty(), "forward maps table must be empty");
+            assert!(entry.map_ids.is_empty(), "reverse map_ids table must be empty");
+            assert!(entry.arrays.is_empty(), "forward arrays table must be empty");
+            assert!(entry.array_ids.is_empty(), "reverse array_ids table must be empty");
+            assert!(entry.texts.is_empty(), "forward texts table must be empty");
+            assert!(entry.text_ids.is_empty(), "reverse text_ids table must be empty");
+        });
+
+        assert!(yrs_doc_destroy(handle));
+        // Post-destroy release must be a safe no-op returning false.
+        assert!(!yrs_doc_release_ref(handle, 0, map_id));
+    }
 }

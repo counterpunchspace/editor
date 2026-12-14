@@ -166,6 +166,7 @@ async function serve(port, portExplicit) {
         if (!fs.existsSync(file)) {
             file = path.join(root, 'index.html');
         }
+        const isHtmlShell = path.basename(file) === 'index.html';
         response.writeHead(200, {
             'Content-Type':
                 CONTENT_TYPES[path.extname(file)] || 'application/octet-stream',
@@ -173,7 +174,9 @@ async function serve(port, portExplicit) {
             'Cross-Origin-Embedder-Policy': 'require-corp',
             'Cross-Origin-Opener-Policy': 'same-origin',
             'Cross-Origin-Resource-Policy': 'cross-origin',
-            'Cache-Control': 'no-store'
+            'Cache-Control': isHtmlShell
+                ? 'no-store'
+                : 'public, max-age=3600, immutable'
         });
         fs.createReadStream(file).pipe(response);
     });

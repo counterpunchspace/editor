@@ -457,42 +457,6 @@ pub fn doc_get_path_json(
     Some(crate::ydoc::yval_to_json(&txn, val))
 }
 
-/// Return keys of the `Y.Map` at `path` inside `root_map_name`.
-pub fn doc_path_keys(doc: &Doc, root_map_name: &str, path: &[PathSeg]) -> Vec<String> {
-    let txn = doc.transact();
-    let Some(ContainerRef::Map(m)) = resolve_container(&txn, root_map_name, path) else {
-        return Vec::new();
-    };
-    yrs::Map::keys(&m, &txn).map(|k| k.to_string()).collect()
-}
-
-/// Return kind of value at `path`: 0=missing, 1=map, 2=array, 3=text, 4=primitive.
-pub fn doc_path_kind(doc: &Doc, root_map_name: &str, path: &[PathSeg]) -> u8 {
-    let txn = doc.transact();
-    if path.is_empty() {
-        return if txn.get_map(root_map_name).is_some() { 1 } else { 0 };
-    }
-    let Some((last, parent_path)) = path.split_last() else {
-        return 0;
-    };
-    let Some(parent) = resolve_container(&txn, root_map_name, parent_path) else {
-        return 0;
-    };
-    let val = match (&parent, last) {
-        (ContainerRef::Map(m), PathSeg::Key(k)) => yrs::Map::get(m, &txn, k.as_str()),
-        (ContainerRef::Map(m), PathSeg::Index(i)) => yrs::Map::get(m, &txn, &i.to_string()),
-        (ContainerRef::Array(a), PathSeg::Index(i)) => yrs::Array::get(a, &txn, *i),
-        (ContainerRef::Array(_), PathSeg::Key(_)) => None,
-    };
-    match val {
-        None => 0,
-        Some(yrs::types::Value::YMap(_)) => 1,
-        Some(yrs::types::Value::YArray(_)) => 2,
-        Some(yrs::types::Value::YText(_)) => 3,
-        Some(_) => 4,
-    }
-}
-
 /// Write `value` at `path` inside `root_map_name`, creating intermediate `Y.Map`s as needed.
 pub fn doc_set_path_json(
     doc: &Doc,

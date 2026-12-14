@@ -17,17 +17,6 @@ export function yMapKeys(map: Y.Map<unknown>): string[] {
     return Array.from(map.keys());
 }
 
-export function yMapSize(map: Y.Map<unknown>): number {
-    return map.size;
-}
-
-export function yMapForEach(
-    map: Y.Map<unknown>,
-    fn: (value: unknown, key: string, map: Y.Map<unknown>) => void
-): void {
-    map.forEach(fn);
-}
-
 export function yArrayToArray(arr: Y.Array<unknown>): unknown[] {
     return arr.toArray();
 }
@@ -40,16 +29,6 @@ export function isYMap(v: unknown): v is Y.Map<unknown> {
             typeof (v as { forEach?: unknown }).forEach === 'function' &&
             typeof (v as { set?: unknown }).set === 'function' &&
             typeof (v as { insert?: unknown }).insert !== 'function')
-    );
-}
-
-export function isYArray(v: unknown): v is Y.Array<unknown> {
-    return (
-        v instanceof Y.Array ||
-        (!!v &&
-            typeof (v as { insert?: unknown }).insert === 'function' &&
-            typeof (v as { push?: unknown }).push === 'function' &&
-            typeof (v as { toArray?: unknown }).toArray === 'function')
     );
 }
 

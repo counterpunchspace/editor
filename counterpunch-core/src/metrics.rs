@@ -732,7 +732,7 @@ pub fn apply_direct_lsb_at_y(
 
 /// Adjust `width` so that `rsb == target_rsb`.
 /// On an empty drawing (no geometry bounds), matches `babelfont-model.ts` by
-/// adding `target_rsb` to `width`.
+/// setting `width` to `round_metric(target_rsb)`.
 pub fn apply_direct_rsb(layer: &FontLayer, drawing: &mut Layer, target_rsb: f64) -> bool {
     apply_direct_rsb_at_y(layer, drawing, target_rsb, None)
 }
@@ -757,7 +757,7 @@ pub fn apply_direct_rsb_at_y(
                 let current_rsb = round_metric(drawing.width as f64 - max_x) as f64;
                 target_rsb - current_rsb
             }
-            None => target_rsb,
+            None => target_rsb - round_metric(drawing.width as f64) as f64,
         },
     };
     if dw.abs() <= 1e-6 {
@@ -1205,4 +1205,77 @@ pub fn extend_axes_for_designspace_location(
     serde_json::json!({ "axes": next_axes, "changed": changed })
 }
 
+}
+
+#[cfg(test)]
+mod cw1_tests {
+    use super::*;
+    use crate::recomposition::recompose_cascade;
+    use babelfont::{Component, Font, Glyph, Layer, LayerType, Master, Shape};
+    use smol_str::SmolStr;
+    use std::sync::Arc;
+
+    #[test]
+    fn cw1_apply_direct_rsb_on_empty_drawing_is_idempotent() {
+        let mut font = Font::new();
+        font.masters
+            .push(Master::new("Regular", "m1", Default::default()));
+
+        let mut g_empty_ref = Glyph::new("empty_ref");
+        let mut l_ref = Layer::new(500.0);
+        l_ref.id = Some("m1".to_string());
+        l_ref.master = LayerType::DefaultForMaster("m1".to_string());
+        g_empty_ref.layers.push(l_ref);
+
+        let mut g_comp = Glyph::new("empty_comp");
+        g_comp.format_specific.insert(
+            GLYPH_METRIC_RIGHT_KEY.to_string(),
+            serde_json::json!("=empty_ref"),
+        );
+        let mut l_comp = Layer::new(200.0);
+        l_comp.id = Some("m1".to_string());
+        l_comp.master = LayerType::DefaultForMaster("m1".to_string());
+        l_comp.shapes.push(Shape::Component(Component {
+            reference: SmolStr::new("empty_ref"),
+            ..Default::default()
+        }));
+        g_comp.layers.push(l_comp);
+
+        font.glyphs.push(g_empty_ref);
+        font.glyphs.push(g_comp);
+
+        let mut layer = FontLayer::from_base(Arc::new(font));
+
+        // Direct apply_direct_rsb on an empty drawing sets width = target_rsb idempotently.
+        let mut d = layer.get_glyph("empty_comp").unwrap().layers[0].clone();
+        assert!(
+            apply_direct_rsb(&layer, &mut d, 500.0),
+            "CW-1: first apply_direct_rsb should update width from 200 to 500"
+        );
+        assert_eq!(d.width, 500.0);
+        assert!(
+            !apply_direct_rsb(&layer, &mut d, 500.0),
+            "CW-1: second apply_direct_rsb with same target must be a no-op"
+        );
+        assert_eq!(d.width, 500.0);
+
+        // Cascading recomposition with metric_right = "=empty_ref" must converge to 500
+        // without runaway width growth across repeated cascade passes.
+        let changed1 = recompose_cascade(&mut layer, &[SmolStr::new("empty_ref")], Some("m1"));
+        assert!(changed1.contains("empty_comp"));
+        assert_eq!(
+            layer.get_glyph("empty_comp").unwrap().layers[0].width,
+            500.0
+        );
+
+        let changed2 = recompose_cascade(&mut layer, &[SmolStr::new("empty_ref")], Some("m1"));
+        assert!(
+            !changed2.contains("empty_comp"),
+            "CW-1: second recompose_cascade pass must not mutate empty_comp again"
+        );
+        assert_eq!(
+            layer.get_glyph("empty_comp").unwrap().layers[0].width,
+            500.0
+        );
+    }
 }

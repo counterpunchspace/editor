@@ -820,6 +820,8 @@ export class GlyphCanvasRenderer {
                     const explicitGlyphName = glyph.explicitGlyphName;
                     const {
                         glyphData,
+                        glyphPath2D,
+                        glyphBounds,
                         explicitOutline,
                         useExplicitOutline,
                         isNotdef
@@ -829,7 +831,7 @@ export class GlyphCanvasRenderer {
                     );
                     // Get bounds for hit testing
                     const pathBounds = glyphData
-                        ? Drawing.calculateSvgPathBounds(glyphData)
+                        ? glyphBounds
                         : useExplicitOutline && explicitOutline?.bounds
                           ? {
                                 minX: explicitOutline.bounds.xMin,
@@ -897,6 +899,7 @@ export class GlyphCanvasRenderer {
                             this.ctx.fillStyle = color;
                             this.paintShapedGlyphOutline(
                                 glyphData,
+                                glyphPath2D,
                                 explicitOutline,
                                 useExplicitOutline,
                                 x,
@@ -1022,8 +1025,13 @@ export class GlyphCanvasRenderer {
             if (skipHarfBuzz) continue;
             const glyphId = op.glyph.g;
             const explicitGlyphName = op.glyph.explicitGlyphName;
-            const { glyphData, explicitOutline, useExplicitOutline, isNotdef } =
-                this.resolveShapedGlyphOutline(glyphId, explicitGlyphName);
+            const {
+                glyphData,
+                glyphPath2D,
+                explicitOutline,
+                useExplicitOutline,
+                isNotdef
+            } = this.resolveShapedGlyphOutline(glyphId, explicitGlyphName);
             const fillColor = this.resolveShapedGlyphFillColor({
                 colors,
                 isDarkTheme,
@@ -1043,6 +1051,7 @@ export class GlyphCanvasRenderer {
             this.ctx.fillStyle = fillColor;
             this.paintShapedGlyphOutline(
                 glyphData,
+                glyphPath2D,
                 explicitOutline,
                 useExplicitOutline,
                 op.x,
@@ -1063,6 +1072,7 @@ export class GlyphCanvasRenderer {
     }
     private paintShapedGlyphOutline(
         glyphData: string | null,
+        glyphPath2D: Path2D | null,
         explicitOutline: any,
         useExplicitOutline: boolean,
         x: number,
@@ -1072,9 +1082,13 @@ export class GlyphCanvasRenderer {
         if (useExplicitOutline && explicitOutline?.shapes)
             this.drawCachedExplicitGlyphOutline(explicitOutline, x, y);
         else if (glyphData && !isVisuallyEmpty) {
+            const path =
+                glyphPath2D ??
+                (typeof Path2D !== 'undefined' ? new Path2D(glyphData) : null);
+            if (!path) return;
             this.ctx.save();
             this.ctx.translate(x, y);
-            this.ctx.fill(new Path2D(glyphData));
+            this.ctx.fill(path);
             this.ctx.restore();
         }
     }
@@ -1101,9 +1115,10 @@ export class GlyphCanvasRenderer {
         glyphId: number,
         explicitGlyphName?: string
     ) {
-        const glyphData = this.textRunEditor.hbFont
-            ? this.textRunEditor.hbFont.glyphToPath(glyphId)
-            : null;
+        const cached = this.textRunEditor.getCachedHbGlyphOutline(glyphId);
+        const glyphData = cached ? cached.pathData : null;
+        const glyphPath2D = cached ? cached.path2D : null;
+        const glyphBounds = cached ? cached.bounds : null;
         const explicitOutline = explicitGlyphName
             ? this.textRunEditor.getCachedExplicitGlyphOutline(
                   explicitGlyphName
@@ -1113,6 +1128,8 @@ export class GlyphCanvasRenderer {
             !!explicitOutline && !!explicitGlyphName && glyphId === 0;
         return {
             glyphData,
+            glyphPath2D,
+            glyphBounds,
             explicitOutline,
             useExplicitOutline,
             isNotdef: glyphId === 0 && !useExplicitOutline
@@ -2772,12 +2789,16 @@ export class GlyphCanvasRenderer {
                 const shapedGlyph = this.textRunEditor.shapedGlyphs[glyphIndex];
                 const glyphId = shapedGlyph.g;
                 try {
-                    // Get glyph outline from HarfBuzz
-                    const glyphData =
-                        this.textRunEditor.hbFont.glyphToPath(glyphId);
-                    if (glyphData) {
+                    // Get cached glyph outline from HarfBuzz
+                    const cached =
+                        this.textRunEditor.getCachedHbGlyphOutline(glyphId);
+                    const path =
+                        cached?.path2D ??
+                        (cached?.pathData && typeof Path2D !== 'undefined'
+                            ? new Path2D(cached.pathData)
+                            : null);
+                    if (path) {
                         this.ctx.beginPath();
-                        const path = new Path2D(glyphData);
                         this.ctx.strokeStyle = isDarkTheme
                             ? 'rgba(255, 255, 255, 0.2)'
                             : 'rgba(0, 0, 0, 0.2)';
@@ -4935,12 +4956,9 @@ export class GlyphCanvasRenderer {
     drawShapedGlyphsWithStackPreview() {
         const colors = this.getOutlineEditorColors();
         this.forEachShapedGlyph(({ glyphIndex, glyphId, xAdvance, x, y }) => {
-            const glyphData = this.textRunEditor.hbFont
-                ? this.textRunEditor.hbFont.glyphToPath(glyphId)
-                : null;
-            const pathBounds = glyphData
-                ? Drawing.calculateSvgPathBounds(glyphData)
-                : null;
+            const cached = this.textRunEditor.getCachedHbGlyphOutline(glyphId);
+            const glyphData = cached ? cached.pathData : null;
+            const pathBounds = cached ? cached.bounds : null;
             this.pushShapedGlyphBounds(glyphIndex, x, y, xAdvance, pathBounds);
             // For selected glyph, draw stack preview instead
             if (glyphIndex === this.textRunEditor.selectedGlyphIndex) {
@@ -4954,7 +4972,12 @@ export class GlyphCanvasRenderer {
             if (glyphData || placeholderName) {
                 this.ctx.save();
                 this.ctx.translate(x, y);
-                if (glyphData) this.ctx.fill(new Path2D(glyphData));
+                const path =
+                    cached?.path2D ??
+                    (glyphData && typeof Path2D !== 'undefined'
+                        ? new Path2D(glyphData)
+                        : null);
+                if (path) this.ctx.fill(path);
                 if (placeholderName) {
                     this.drawPlaceholderOverlay(
                         placeholderName,

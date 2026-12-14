@@ -8955,12 +8955,10 @@ struct PreviewLayerOverlayUpdate {
     layer_data: serde_json::Value,
 }
 
-fn apply_preview_layer_overlay_internal(
-    layer_updates_json: &str,
+fn apply_preview_layer_updates_internal(
+    layer_updates: Vec<PreviewLayerOverlayUpdate>,
     update_metadata_json: &str,
 ) -> Result<String, String> {
-    let layer_updates: Vec<PreviewLayerOverlayUpdate> = serde_json::from_str(layer_updates_json)
-        .map_err(|e| format!("apply_preview_layer_overlay: layer update parse failed: {e}"))?;
     let (
         metadata_changed_glyphs,
         non_glyph_change_hints,
@@ -9059,6 +9057,15 @@ fn apply_preview_layer_overlay_internal(
         .map_err(|e| format!("apply_preview_layer_overlay: result serialisation failed: {e}"))
 }
 
+fn apply_preview_layer_overlay_internal(
+    layer_updates_json: &str,
+    update_metadata_json: &str,
+) -> Result<String, String> {
+    let layer_updates: Vec<PreviewLayerOverlayUpdate> = serde_json::from_str(layer_updates_json)
+        .map_err(|e| format!("apply_preview_layer_overlay: layer update parse failed: {e}"))?;
+    apply_preview_layer_updates_internal(layer_updates, update_metadata_json)
+}
+
 /// Apply live-drag layer replacements to a transient preview overlay. This
 /// keeps the authoritative Rust Y.Doc and committed caches untouched until
 /// mouseup sends the real bridge packet through `apply_yjs_update`.
@@ -9080,30 +9087,23 @@ struct SharedPreviewTarget {
     layer_id: String,
 }
 
-/// Stage `PREVIEW_OVERLAY` directly from `SHARED_PREVIEW_GLYPHS` in shared WASM
-/// memory, avoiding JS proxy reads, `normalizeDrawingForRust`, `postMessage`
-/// structured-cloning of layer geometry, and worker `JSON.stringify`.
-#[wasm_bindgen]
-pub fn apply_shared_preview_layer_overlay(
+fn apply_shared_preview_layer_overlay_internal(
     targets_json: &str,
     update_metadata_json: &str,
-) -> Result<String, JsValue> {
-    let _span = PerfSpan::start("apply_shared_preview_layer_overlay.total");
+) -> Result<String, String> {
     let targets: Vec<SharedPreviewTarget> = serde_json::from_str(targets_json).map_err(|e| {
-        JsValue::from_str(&format!(
-            "apply_shared_preview_layer_overlay: targets parse failed: {e}"
-        ))
+        format!("apply_shared_preview_layer_overlay: targets parse failed: {e}")
     })?;
     let shared_guard = crate::model_bridge::SHARED_PREVIEW_GLYPHS.load();
     let active_guard = crate::model_bridge::SHARED_ACTIVE_FONT.load();
     let shared_map = shared_guard.as_deref();
     let active_font = active_guard.as_deref();
     if shared_map.is_none() && active_font.is_none() {
-        return Err(JsValue::from_str(
-            "apply_shared_preview_layer_overlay: SHARED_PREVIEW_GLYPHS is empty",
-        ));
+        return Err(
+            "apply_shared_preview_layer_overlay: SHARED_PREVIEW_GLYPHS is empty".to_string(),
+        );
     }
-    let mut layer_updates: Vec<serde_json::Value> = Vec::with_capacity(targets.len());
+    let mut layer_updates: Vec<PreviewLayerOverlayUpdate> = Vec::with_capacity(targets.len());
     for target in targets {
         let glyph = shared_map
             .and_then(|m| m.get(&target.glyph_name))
@@ -9115,38 +9115,52 @@ pub fn apply_shared_preview_layer_overlay(
                 })
             });
         let Some(glyph) = glyph else {
-            return Err(JsValue::from_str(&format!(
+            return Err(format!(
                 "apply_shared_preview_layer_overlay: missing shared glyph {}",
                 target.glyph_name
-            )));
+            ));
         };
         let Some(layer) = glyph
             .layers
             .iter()
             .find(|l| l.id.as_deref() == Some(target.layer_id.as_str()))
         else {
-            return Err(JsValue::from_str(&format!(
+            return Err(format!(
                 "apply_shared_preview_layer_overlay: missing layer {}::{}",
                 target.glyph_name, target.layer_id
-            )));
+            ));
         };
-        let layer_data = serde_json::to_value(layer).map_err(|e| {
-            JsValue::from_str(&format!(
-                "apply_shared_preview_layer_overlay: layer serialize failed: {e}"
-            ))
+        let layer_data = if layer_is_automatic_aligned(layer) {
+            let mut baked = layer.clone();
+            let glyph_left_key =
+                format_specific_string(&glyph.format_specific, GLYPHS_GLYPH_METRIC_LEFT_KEY);
+            bake_automatic_sidebearing_offset_on_layer(&mut baked, &glyph_left_key);
+            serde_json::to_value(&baked)
+        } else {
+            serde_json::to_value(layer)
+        }
+        .map_err(|e| {
+            format!("apply_shared_preview_layer_overlay: layer serialize failed: {e}")
         })?;
-        layer_updates.push(serde_json::json!({
-            "glyphName": target.glyph_name,
-            "layerId": target.layer_id,
-            "layerData": layer_data,
-        }));
+        layer_updates.push(PreviewLayerOverlayUpdate {
+            glyph_name: target.glyph_name,
+            layer_id: target.layer_id,
+            layer_data,
+        });
     }
-    let layer_updates_json = serde_json::to_string(&layer_updates).map_err(|e| {
-        JsValue::from_str(&format!(
-            "apply_shared_preview_layer_overlay: encode failed: {e}"
-        ))
-    })?;
-    apply_preview_layer_overlay_internal(&layer_updates_json, update_metadata_json)
+    apply_preview_layer_updates_internal(layer_updates, update_metadata_json)
+}
+
+/// Stage `PREVIEW_OVERLAY` directly from `SHARED_PREVIEW_GLYPHS` in shared WASM
+/// memory, avoiding JS proxy reads, `normalizeDrawingForRust`, `postMessage`
+/// structured-cloning of layer geometry, and worker `JSON.stringify`.
+#[wasm_bindgen]
+pub fn apply_shared_preview_layer_overlay(
+    targets_json: &str,
+    update_metadata_json: &str,
+) -> Result<String, JsValue> {
+    let _span = PerfSpan::start("apply_shared_preview_layer_overlay.total");
+    apply_shared_preview_layer_overlay_internal(targets_json, update_metadata_json)
         .map_err(|e| JsValue::from_str(&e))
 }
 
@@ -12488,7 +12502,10 @@ pub fn set_debug_font_cache_max_bytes(max_bytes: u32) {
     lock_unpoisoned(&DEBUG_FONT_BYTES_CACHE).set_max_bytes(max_bytes as usize);
 }
 
+const MAX_DEBUG_SETTINGS_TO_FONT_HASH_ENTRIES: usize = 256;
+
 /// CW-05: non-nested debug cache lookup (drop settings lock before bytes lock).
+/// CW-9: prune stale settings keys whose font bytes were evicted.
 fn lookup_debug_cached_font_hash(settings_key: &str) -> Option<String> {
     let font_hash = lock_unpoisoned(&DEBUG_SETTINGS_TO_FONT_HASH_CACHE)
         .get(settings_key)
@@ -12496,16 +12513,39 @@ fn lookup_debug_cached_font_hash(settings_key: &str) -> Option<String> {
     if lock_unpoisoned(&DEBUG_FONT_BYTES_CACHE).touch_if_present(&font_hash) {
         Some(font_hash)
     } else {
+        let mut settings_cache = lock_unpoisoned(&DEBUG_SETTINGS_TO_FONT_HASH_CACHE);
+        if settings_cache.get(settings_key).map(String::as_str) == Some(font_hash.as_str()) {
+            settings_cache.remove(settings_key);
+        }
         None
     }
 }
 
 /// CW-05: non-nested debug cache insert (drop bytes lock before settings lock).
+/// CW-9: bound `DEBUG_SETTINGS_TO_FONT_HASH_CACHE` at 256 entries by pruning
+/// evicted hashes first, or clearing if still over cap.
 fn store_debug_cached_font(settings_key: Option<String>, compiled_font: Vec<u8>) -> String {
     let font_hash = stable_hash_bytes(&compiled_font);
     lock_unpoisoned(&DEBUG_FONT_BYTES_CACHE).insert(font_hash.clone(), compiled_font);
     if let Some(key) = settings_key {
-        lock_unpoisoned(&DEBUG_SETTINGS_TO_FONT_HASH_CACHE).insert(key, font_hash.clone());
+        let over_cap = {
+            let mut settings_cache = lock_unpoisoned(&DEBUG_SETTINGS_TO_FONT_HASH_CACHE);
+            settings_cache.insert(key.clone(), font_hash.clone());
+            settings_cache.len() > MAX_DEBUG_SETTINGS_TO_FONT_HASH_ENTRIES
+        };
+        if over_cap {
+            let live_hashes: HashSet<String> = lock_unpoisoned(&DEBUG_FONT_BYTES_CACHE)
+                .entries
+                .keys()
+                .cloned()
+                .collect();
+            let mut settings_cache = lock_unpoisoned(&DEBUG_SETTINGS_TO_FONT_HASH_CACHE);
+            settings_cache.retain(|_, hash| live_hashes.contains(hash));
+            if settings_cache.len() > MAX_DEBUG_SETTINGS_TO_FONT_HASH_ENTRIES {
+                settings_cache.clear();
+                settings_cache.insert(key, font_hash.clone());
+            }
+        }
     }
     font_hash
 }
@@ -31211,5 +31251,102 @@ mod tests {
         crate::model_bridge::SHARED_ACTIVE_FONT.store(None);
         clear_font_cache();
         reset_ydoc_set();
+    }
+
+    #[test]
+    fn cw2_cw7_apply_shared_preview_layer_overlay_bakes_automatic_left_offset() {
+        clear_font_cache();
+        reset_ydoc_set();
+        *lock_unpoisoned(&PREVIEW_OVERLAY) = None;
+
+        let mut glyph = babelfont::Glyph::new("A.comp");
+        glyph.format_specific.insert(
+            GLYPHS_GLYPH_METRIC_LEFT_KEY.to_string(),
+            serde_json::json!("=+25"),
+        );
+        let mut layer = babelfont::Layer::new(625.0);
+        layer.id = Some("m1".to_string());
+        layer.master = babelfont::LayerType::DefaultForMaster("m1".to_string());
+        let mut comp = babelfont::Component {
+            reference: SmolStr::new("A"),
+            ..Default::default()
+        };
+        comp.format_specific.insert(
+            "com.schriftgestalt.Glyphs.alignment".to_string(),
+            serde_json::json!(1),
+        );
+        layer.shapes.push(babelfont::Shape::Component(comp));
+        glyph.layers.push(layer);
+
+        let mut shared_map: HashMap<String, Arc<babelfont::Glyph>> = HashMap::new();
+        shared_map.insert("A.comp".to_string(), Arc::new(glyph));
+        crate::model_bridge::SHARED_PREVIEW_GLYPHS.store(Some(Arc::new(shared_map)));
+
+        let result_json = apply_shared_preview_layer_overlay_internal(
+            r#"[{"glyphName":"A.comp","layerId":"m1"}]"#,
+            r#"{"changedGlyphs":["A.comp"]}"#,
+        )
+        .expect("CW-2/CW-7: apply_shared_preview_layer_overlay_internal should succeed");
+        let parsed_result: serde_json::Value = serde_json::from_str(&result_json).unwrap();
+        assert_eq!(parsed_result["changedGlyphs"], serde_json::json!(["A.comp"]));
+
+        {
+            let overlay_guard = lock_unpoisoned(&PREVIEW_OVERLAY);
+            let overlay = overlay_guard
+                .as_ref()
+                .expect("PREVIEW_OVERLAY should be populated");
+            let staged = overlay
+                .layer_overrides
+                .get(&LayerTarget {
+                    glyph_name: "A.comp".to_string(),
+                    layer_id: "m1".to_string(),
+                })
+                .expect("A.comp::m1 should be staged in PREVIEW_OVERLAY");
+            let staged_layer: babelfont::Layer =
+                serde_json::from_value(staged.clone()).expect("valid staged babelfont::Layer");
+            let babelfont::Shape::Component(staged_comp) = &staged_layer.shapes[0] else {
+                panic!("expected component shape");
+            };
+            assert!(
+                (staged_comp.transform.translation.0 - 25.0).abs() <= 1e-6,
+                "CW-2: staged automatic composite must have =+25 baked into component X translation, got {}",
+                staged_comp.transform.translation.0
+            );
+        }
+
+        crate::model_bridge::SHARED_PREVIEW_GLYPHS.store(None);
+        *lock_unpoisoned(&PREVIEW_OVERLAY) = None;
+        clear_font_cache();
+        reset_ydoc_set();
+    }
+
+    #[test]
+    fn cw9_debug_settings_cache_prunes_evicted_and_enforces_cap() {
+        clear_font_cache();
+        lock_unpoisoned(&DEBUG_FONT_BYTES_CACHE).clear();
+        lock_unpoisoned(&DEBUG_SETTINGS_TO_FONT_HASH_CACHE).clear();
+
+        // 1. lookup_debug_cached_font_hash removes stale settings keys when bytes are evicted.
+        let hash = store_debug_cached_font(Some("stale-key".to_string()), vec![1, 2, 3, 4]);
+        assert_eq!(lookup_debug_cached_font_hash("stale-key"), Some(hash));
+        lock_unpoisoned(&DEBUG_FONT_BYTES_CACHE).clear();
+        assert_eq!(lookup_debug_cached_font_hash("stale-key"), None);
+        assert!(
+            !lock_unpoisoned(&DEBUG_SETTINGS_TO_FONT_HASH_CACHE).contains_key("stale-key"),
+            "CW-9: lookup must prune evicted settings key"
+        );
+
+        // 2. store_debug_cached_font bounds DEBUG_SETTINGS_TO_FONT_HASH_CACHE at <= 256 entries.
+        for i in 0..300u32 {
+            store_debug_cached_font(Some(format!("settings-{i}")), i.to_le_bytes().to_vec());
+        }
+        let len = lock_unpoisoned(&DEBUG_SETTINGS_TO_FONT_HASH_CACHE).len();
+        assert!(
+            len <= MAX_DEBUG_SETTINGS_TO_FONT_HASH_ENTRIES,
+            "CW-9: DEBUG_SETTINGS_TO_FONT_HASH_CACHE len {len} exceeded cap {MAX_DEBUG_SETTINGS_TO_FONT_HASH_ENTRIES}"
+        );
+
+        lock_unpoisoned(&DEBUG_FONT_BYTES_CACHE).clear();
+        lock_unpoisoned(&DEBUG_SETTINGS_TO_FONT_HASH_CACHE).clear();
     }
 }

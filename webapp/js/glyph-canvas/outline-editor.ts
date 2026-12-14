@@ -1254,6 +1254,8 @@ export type TransientKeyboardCommitState =
           pending: PendingTransientKeyboardCommit;
       };
 
+const MAX_DRAWING_SELECTION_STATE_CACHE = 512;
+
 export class OutlineEditor {
     active: boolean = false;
     isPreviewMode: boolean = false;
@@ -7154,6 +7156,9 @@ export class OutlineEditor {
             !state.guideHandle
         );
     }
+    public clearDrawingSelectionStateCache(): void {
+        this.drawingSelectionStateByKey.clear();
+    }
     private storeSelectionStateForDrawing(
         drawing: any,
         state: DrawingSelectionState = this.getCurrentSelectionState(),
@@ -7170,7 +7175,20 @@ export class OutlineEditor {
             this.pendingGlyphSwitchSourceDrawingKey === key
         )
             return;
+        if (this.drawingSelectionStateByKey.has(key)) {
+            this.drawingSelectionStateByKey.delete(key);
+        }
         this.drawingSelectionStateByKey.set(key, nextState);
+        while (
+            this.drawingSelectionStateByKey.size >
+            MAX_DRAWING_SELECTION_STATE_CACHE
+        ) {
+            const oldestKey = this.drawingSelectionStateByKey
+                .keys()
+                .next().value;
+            if (oldestKey === undefined) break;
+            this.drawingSelectionStateByKey.delete(oldestKey);
+        }
     }
     private getStoredSelectionStateForDrawing(
         drawing: any,
@@ -7179,7 +7197,10 @@ export class OutlineEditor {
         const key = this.getDrawingSelectionStorageKey(drawing, glyphName);
         if (!key) return null;
         const storedState = this.drawingSelectionStateByKey.get(key);
-        return storedState ? this.cloneSelectionState(storedState) : null;
+        if (!storedState) return null;
+        this.drawingSelectionStateByKey.delete(key);
+        this.drawingSelectionStateByKey.set(key, storedState);
+        return this.cloneSelectionState(storedState);
     }
     private isPathShape(shape: any): boolean {
         if (!shape) return false;

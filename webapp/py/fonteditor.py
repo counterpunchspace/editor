@@ -776,6 +776,29 @@ def _cp_compile_filter_guide(plugin_id, change_json):
     return json.dumps(before, default=str) != json.dumps(after, default=str)
 
 
+def _cp_drawing_station_id(drawing):
+    station_info = _materialize_py_value(getattr(drawing, 'station', None))
+    if isinstance(station_info, dict):
+        master_id = station_info.get('master')
+        if master_id is not None:
+            return str(master_id)
+    get_station = getattr(drawing, 'getStation', None)
+    if callable(get_station):
+        station = get_station()
+        if station is not None:
+            sid = getattr(station, 'id', None)
+            if sid is not None:
+                return str(sid)
+    return None
+
+
+def _cp_serialize_drawing_for_compile(drawing):
+    to_compile = getattr(drawing, 'toCompileJSON', None)
+    if not callable(to_compile):
+        return None
+    return _materialize_py_value(to_compile())
+
+
 def _cp_compile_filters_run(payload_json):
     """Run CompileFilter Contract 3 hooks on an isolated Font.copy() clone."""
     payload = json.loads(payload_json)
@@ -783,24 +806,49 @@ def _cp_compile_filters_run(payload_json):
     raw_subset = payload.get('subset')
     subset_arg = {str(n) for n in raw_subset if n} if raw_subset else None
     chunks, anchor_shifts = [], []
+    drawings_out = {}
     if plugins:
         with Font().copy() as compile_model_font:
+            visited_drawings = {}
             for plugin in plugins:
-                ctx = _cp_compile_filter_ctx(plugin, compile_model_font, subset_arg)
+                base_ctx = _cp_compile_filter_ctx(plugin, compile_model_font, subset_arg)
                 draw_fn = getattr(plugin, 'filter_drawing', None)
                 if callable(draw_fn):
                     target_glyphs = [compile_model_font.findGlyph(n) for n in subset_arg] if subset_arg is not None else list(compile_model_font.glyphs or [])
                     for glyph in target_glyphs:
-                        if glyph is not None:
-                            for drawing in list(getattr(glyph, 'drawings', None) or []):
-                                draw_fn(drawing, compile_model_font, ctx)
+                        if glyph is None:
+                            continue
+                        glyph_name = str(getattr(glyph, 'name', '') or '')
+                        for drawing in list(getattr(glyph, 'drawings', None) or []):
+                            if getattr(drawing, 'is_background', False):
+                                continue
+                            drawing_id = str(getattr(drawing, 'id', '') or '')
+                            if glyph_name and drawing_id:
+                                dkey = f"{glyph_name}\x1f{drawing_id}"
+                                if dkey not in visited_drawings:
+                                    before_data = _cp_serialize_drawing_for_compile(drawing)
+                                    before_sig = json.dumps(before_data, sort_keys=True, default=str) if before_data is not None else None
+                                    visited_drawings[dkey] = (drawing, before_sig)
+                            get_station = getattr(drawing, 'getStation', None)
+                            drawing_ctx = dict(
+                                base_ctx,
+                                station=get_station() if callable(get_station) else None,
+                                stationId=_cp_drawing_station_id(drawing),
+                            )
+                            draw_fn(drawing, compile_model_font, drawing_ctx)
                 font_fn = getattr(plugin, 'filter_font', None)
                 if callable(font_fn):
-                    result = font_fn(compile_model_font, ctx)
+                    result = font_fn(compile_model_font, base_ctx)
                     if isinstance(result, dict):
                         if isinstance(result.get('features'), str): chunks.append(result['features'])
                         anchor_shifts.extend(s for s in (result.get('anchorShifts') or []) if isinstance(s, dict))
-    return json.dumps({'drawings': {}, 'features': '\n'.join(chunks), 'anchorShifts': anchor_shifts})
+            for dkey, (drawing, before_sig) in visited_drawings.items():
+                after_data = _cp_serialize_drawing_for_compile(drawing)
+                if after_data is None:
+                    continue
+                if before_sig is None or json.dumps(after_data, sort_keys=True, default=str) != before_sig:
+                    drawings_out[dkey] = after_data
+    return json.dumps({'drawings': drawings_out, 'features': '\n'.join(chunks), 'anchorShifts': anchor_shifts})
 
 
 def _cp_compile_filter_ctx(plugin, font, subset):

@@ -699,4 +699,97 @@ describe('compile filter links', () => {
             delete window.pyodide;
         }
     });
+
+    test('CW-5: prepareCompileFilters returns mutated drawings and does not warm feature-only cache when drawings are returned', async () => {
+        invalidateCompileFilterCache();
+        let runCount = 0;
+        const runPythonAsync = jest.fn(async (code) => {
+            if (code.startsWith('_cp_compile_filters_discover')) {
+                return JSON.stringify([
+                    {
+                        id: 'de.yanone.outline_filter',
+                        name: 'Outline Filter',
+                        description: 'Mutates drawings',
+                        hasDrawing: false,
+                        hasFont: true,
+                        hasSetup: false,
+                        hasTakedown: false,
+                        hasGuide: false
+                    }
+                ]);
+            }
+            if (code.startsWith('_cp_compile_filters_run(')) {
+                runCount += 1;
+                return JSON.stringify({
+                    drawings: {
+                        'a\u001fm1': {
+                            id: 'm1',
+                            width: 500 + runCount,
+                            shapes: []
+                        }
+                    },
+                    features: 'feature calt { } calt;',
+                    anchorShifts: []
+                });
+            }
+            throw new Error(`Unexpected Python call: ${code}`);
+        });
+        const globals = new Map([
+            ['_cp_compile_filters_discover', () => '[]'],
+            ['_cp_compile_filters_run', () => '{}']
+        ]);
+        window.pyodide = {
+            runPythonAsync,
+            globals: {
+                has: (name) => globals.has(name),
+                get: (name) => globals.get(name)
+            }
+        };
+        const fontModel = {
+            upm: 1000,
+            format_specific: {
+                [KEY]: [{ id: 'de.yanone.outline_filter', active: true }]
+            },
+            axes: [],
+            features: {},
+            stations: [{ id: 'm1', name: { dflt: 'Regular' } }],
+            glyphs: [{ name: 'a', exported: true, drawings: [] }]
+        };
+        window.currentFontModel = fontModel;
+        const prevFontManager = window.fontManager;
+        window.fontManager = { currentFont: { fontModel, changeVersion: 3 } };
+
+        try {
+            await discoverCompileFilters();
+            runPythonAsync.mockClear();
+
+            const first = await prepareCompileFilters(['a']);
+            expect(first.features).toBe('feature calt { } calt;');
+            expect(first.drawingUpdates).toEqual([
+                {
+                    glyphName: 'a',
+                    layerId: 'm1',
+                    layerData: { id: 'm1', width: 501, shapes: [] }
+                }
+            ]);
+
+            // Because parsed.drawings was non-empty, the feature-only cache
+            // must NOT have been warmed; a second call must re-run Python.
+            const second = await prepareCompileFilters(['a']);
+            expect(runPythonAsync).toHaveBeenCalledTimes(2);
+            expect(second.drawingUpdates).toEqual([
+                {
+                    glyphName: 'a',
+                    layerId: 'm1',
+                    layerData: { id: 'm1', width: 502, shapes: [] }
+                }
+            ]);
+        } finally {
+            invalidateCompileFilterCache();
+            if (prevFontManager === undefined) delete window.fontManager;
+            else window.fontManager = prevFontManager;
+            delete window.currentFontModel;
+            delete window.pyodide;
+        }
+    });
 });

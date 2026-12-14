@@ -15,7 +15,16 @@ from unittest.mock import patch
 import pytest
 
 import counterpunch as cp
-from counterpunch.cloud import CloudSession, PACK_FRAME_END, PACK_FRAME_SHARD, PACK_MAGIC
+from counterpunch import _core
+from counterpunch.cloud import (
+    CloudSession,
+    PACK_FRAME_DEFERRED,
+    PACK_FRAME_END,
+    PACK_FRAME_RECEIPT,
+    PACK_FRAME_SHARD,
+    PACK_MAGIC,
+    parse_cpk1_pack_with_receipts,
+)
 
 EDITOR_ROOT = Path(__file__).resolve().parents[2]
 
@@ -557,3 +566,79 @@ def test_cw36_parallel_live_tail_401_coalesces_room_token_refresh() -> None:
     assert refresh_calls == 1, f"expected 1 coalesced room-token refresh, got {refresh_calls}"
     assert session.room_token == "fresh-tok"
     assert len(updates) == 4
+
+
+def test_ct1_cpk1_pack_parses_receipt_frame_2_and_deferred_frame_5() -> None:
+    """CT-1: parse_cpk1_pack_with_receipts must decode RECEIPT (2) and DEFERRED (5) frames."""
+    buf = bytearray(PACK_MAGIC)
+
+    def push_frame(frame_type: int, shard_id: str, payload: bytes) -> None:
+        id_bytes = shard_id.encode("utf-8")
+        buf.extend(struct.pack(">BBHI", frame_type, 0, len(id_bytes), len(payload)))
+        buf.extend(id_bytes)
+        buf.extend(b"\x00" * 32)
+        buf.extend(payload)
+
+    push_frame(PACK_FRAME_SHARD, "font-core", b"core-state")
+    push_frame(
+        PACK_FRAME_RECEIPT,
+        "font-core",
+        json.dumps({"shardId": "font-core", "throughLogId": 99}).encode("utf-8"),
+    )
+    push_frame(
+        PACK_FRAME_DEFERRED,
+        "",
+        json.dumps({"shardIds": ["glyph:A", "glyph:B"]}).encode("utf-8"),
+    )
+    push_frame(PACK_FRAME_END, "", b"")
+
+    shards, receipts, deferred = parse_cpk1_pack_with_receipts(bytes(buf))
+    assert shards == {"font-core": b"core-state"}
+    assert receipts == {"font-core": 99}
+    assert deferred == ["glyph:A", "glyph:B"]
+
+
+def test_cw6_rebuild_automatic_composites_for_glyphs_runs_cascade() -> None:
+    """CW-6: _core.rebuild_automatic_composites_for_glyphs delegates to recompose_cascade."""
+    font_data = json.loads(_make_minimal_font_json((".notdef", "A")))
+    # Add an automatic composite A.comp referencing A with stale width 100 (A has width 600).
+    font_data["glyphs"].append(
+        {
+            "name": "A.comp",
+            "exported": True,
+            "category": "Base",
+            "codepoints": [],
+            "layers": [
+                {
+                    "id": "m1",
+                    "width": 100,
+                    "master": {"type": "DefaultForMaster", "master": "m1"},
+                    "shapes": [
+                        {
+                            "reference": "A",
+                            "transform": {
+                                "translation": [0.0, 0.0],
+                                "rotation": 0.0,
+                                "scale": [1.0, 1.0],
+                                "skew": [0.0, 0.0],
+                                "t_center": [0.0, 0.0],
+                            },
+                            "format_specific": {
+                                "com.schriftgestalt.Glyphs.alignment": 1,
+                            },
+                        }
+                    ],
+                    "anchors": [],
+                    "guides": [],
+                }
+            ],
+        }
+    )
+    font = cp.Font.from_json_string(json.dumps(font_data), automatics=False)
+    try:
+        assert font.glyphs["A.comp"].drawings[0].width == 100
+        mutated = _core.rebuild_automatic_composites_for_glyphs(font._handle, ["A"])
+        assert "A.comp" in mutated
+        assert font.glyphs["A.comp"].drawings[0].width == 600
+    finally:
+        font.close()

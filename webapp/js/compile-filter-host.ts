@@ -1087,7 +1087,8 @@ export async function prepareCompileFilters(
     if (
         !hasUncommittedPreview &&
         compileFilterCacheState.epoch === startEpoch &&
-        !needsDrawingData
+        !needsDrawingData &&
+        Object.keys(parsed.drawings || {}).length === 0
     ) {
         compileFilterCacheState = {
             kind: 'warm',

@@ -181,19 +181,6 @@ fn collect_effective_anchors_ordered(
         .collect()
 }
 
-/// Collect effective anchors of a drawing (its own anchors plus anchors inherited
-/// from its components, transformed into this drawing's coordinate space).
-pub fn effective_anchors(
-    layer: &FontLayer,
-    drawing: &Layer,
-    station_id: Option<&str>,
-) -> HashMap<String, (f64, f64)> {
-    let mut visited = HashSet::new();
-    collect_effective_anchors_ordered(layer, drawing, station_id, &mut visited)
-        .into_iter()
-        .collect()
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AttachmentKind {
     ChainedBase,

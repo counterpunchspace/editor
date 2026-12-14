@@ -659,6 +659,24 @@ def _apply_edit(
             left, right, val = str(rtl[0]), str(rtl[1]), int(round(float(rtl[2])))
             st.kerning_rtl[(left, right)] = val
             detail["rtl"] = [left, right, val]
+        first_kern_group = params.get("first_kern_group")
+        if isinstance(first_kern_group, dict):
+            gname = str(first_kern_group.get("name", ""))
+            gmembers = [str(m) for m in (first_kern_group.get("members") or [])]
+            if gname:
+                groups = dict(font.first_kern_groups)
+                groups[gname] = gmembers
+                font.first_kern_groups = groups
+                detail["first_kern_group"] = {gname: gmembers}
+        metric_key = params.get("metric_key")
+        metric_value = params.get("metric_value")
+        if metric_key is not None and metric_value is not None:
+            st.metrics[str(metric_key)] = int(round(float(metric_value)))
+            detail["metric"] = {str(metric_key): int(round(float(metric_value)))}
+        designer = params.get("designer")
+        if designer is not None:
+            font.names.designer["dflt"] = str(designer)
+            detail["designer"] = str(designer)
 
     elif kind == "catalog_add_delete":
         action = str(params.get("action", "add"))

@@ -343,8 +343,6 @@ pub fn compile_materialized_font(
             .map_err(|e| CoreError::Compile(format!("RewriteSmartAxes failed: {e:?}")))?;
     }
 
-    bake_automatic_sidebearing_offsets_in_font(&mut font, &HashSet::new());
-
     if subset_keep.is_some() || font.glyphs.iter().any(|g| !g.exported) {
         let keep: Vec<String> = font
             .glyphs
@@ -670,6 +668,107 @@ mod tests {
         assert_eq!(
             fast_ttf, ref_ttf,
             "CW-37: direct fontc::generate_font in compile_materialized_font must match BabelfontIrSource::compile byte-for-byte"
+        );
+    }
+
+    #[test]
+    fn cw4_compile_materialized_font_bakes_automatic_left_offset_once() {
+        use babelfont::{Component, Node, NodeType, Path, Shape};
+        use read_fonts::{FontRef, TableProvider};
+
+        let mut font = babelfont::Font::new();
+        font.upm = 1000;
+        let mut master = babelfont::Master::new("Regular", "m1", Default::default());
+        master.metrics.insert(babelfont::MetricType::Ascender, 800);
+        master.metrics.insert(babelfont::MetricType::Descender, -200);
+        font.masters.push(master);
+
+        let mut notdef = babelfont::Glyph::new(".notdef");
+        notdef.exported = true;
+        let mut notdef_layer = babelfont::Layer::new(500.0);
+        notdef_layer.master = babelfont::LayerType::DefaultForMaster("m1".to_string());
+        notdef.layers.push(notdef_layer);
+        font.glyphs.push(notdef);
+
+        // Base glyph "A" with a simple closed triangle whose x_min = 50, x_max = 150.
+        let mut glyph_a = babelfont::Glyph::new("A");
+        glyph_a.exported = true;
+        glyph_a.codepoints.push(0x0041);
+        let mut layer_a = babelfont::Layer::new(200.0);
+        layer_a.id = Some("m1".to_string());
+        layer_a.master = babelfont::LayerType::DefaultForMaster("m1".to_string());
+        layer_a.shapes.push(Shape::Path(Path {
+            nodes: vec![
+                Node {
+                    x: 50.0,
+                    y: 0.0,
+                    nodetype: NodeType::Line,
+                    smooth: false,
+                    ..Default::default()
+                },
+                Node {
+                    x: 150.0,
+                    y: 0.0,
+                    nodetype: NodeType::Line,
+                    smooth: false,
+                    ..Default::default()
+                },
+                Node {
+                    x: 100.0,
+                    y: 700.0,
+                    nodetype: NodeType::Line,
+                    smooth: false,
+                    ..Default::default()
+                },
+            ],
+            closed: true,
+            ..Default::default()
+        }));
+        glyph_a.layers.push(layer_a);
+        font.glyphs.push(glyph_a);
+
+        // Automatic-aligned composite "A.comp" with metric_left = "=+25" and alignment == 1.
+        let mut glyph_comp = babelfont::Glyph::new("A.comp");
+        glyph_comp.exported = true;
+        glyph_comp.codepoints.push(0x0042);
+        glyph_comp.format_specific.insert(
+            GLYPHS_GLYPH_METRIC_LEFT_KEY.to_string(),
+            serde_json::json!("=+25"),
+        );
+        let mut layer_comp = babelfont::Layer::new(225.0);
+        layer_comp.id = Some("m1".to_string());
+        layer_comp.master = babelfont::LayerType::DefaultForMaster("m1".to_string());
+        let mut comp = Component {
+            reference: SmolStr::new("A"),
+            ..Default::default()
+        };
+        comp.format_specific.insert(
+            GLYPHS_COMPONENT_ALIGNMENT_KEY.to_string(),
+            serde_json::json!(1),
+        );
+        layer_comp.shapes.push(Shape::Component(comp));
+        glyph_comp.layers.push(layer_comp);
+        font.glyphs.push(glyph_comp);
+
+        let ttf = compile_materialized_font(font, &CompileRequest::default())
+            .expect("CW-4: compile_materialized_font should succeed");
+        let font_ref = FontRef::new(&ttf).expect("valid compiled TTF");
+        let cmap = font_ref.cmap().expect("cmap table");
+        let loca = font_ref.loca(None).expect("loca table");
+        let glyf = font_ref.glyf().expect("glyf table");
+
+        let gid_comp = cmap.map_codepoint(0x0042u32).expect("A.comp in cmap");
+        let compiled_glyph = loca
+            .get_glyf(gid_comp, &glyf)
+            .expect("loca lookup")
+            .expect("A.comp has glyf entry");
+
+        // Base A has x_min = 50. With metric_left = "=+25" baked ONCE, A.comp x_min must be 75
+        // (not 100 from double-baking).
+        assert_eq!(
+            compiled_glyph.x_min(),
+            75,
+            "CW-4: automatic left offset must be baked once (+25 -> x_min 75), not twice (+50 -> 100)"
         );
     }
 }

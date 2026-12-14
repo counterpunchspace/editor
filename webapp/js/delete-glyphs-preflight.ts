@@ -89,12 +89,6 @@ export const forEachKerningPair = (
     k: unknown,
     fn: (l: string, r: string, v: number) => void
 ): void => walkKern(k, false, fn);
-export const kerningPairIsAffected = (
-    l: string,
-    r: string,
-    lk: ReadonlySet<string>,
-    rk: ReadonlySet<string>
-): boolean => lk.has(l) || rk.has(r);
 export const flattenKerningMap = (k: unknown): Record<string, number> => {
     const out: Record<string, number> = {};
     walkKern(k, true, (l, r, v) => {
@@ -135,13 +129,6 @@ export const collectFeatureLinesReferencingDeletedGlyphs = (
                   dj(d)
               )
           );
-export const featureCodeReferencesDeletedGlyph = (
-    c: string,
-    d: ReadonlySet<string>
-): boolean =>
-    !c || !d.size
-        ? false
-        : w().core_feature_code_references_deleted_glyph!(c, dj(d));
 export const stripDeletedGlyphTokensFromClassCode = (
     c: string,
     d: ReadonlySet<string>

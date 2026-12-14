@@ -82,21 +82,14 @@ import { assertGlyphRenamePreflight } from './rename-glyphs-preflight';
 import { applyGlyphDeleteUiContext } from './delete-glyphs-ui-context';
 import { generateStableId, topologyEqualsForNodes } from './change-bridge-ydoc';
 import {
-    countDeletedGlyphTokensInFeatureCode,
-    collectFeatureLinesReferencingDeletedGlyphs,
     stripDeletedGlyphTokensFromClassCode,
     commentOutFeatureLinesReferencingDeletedGlyphs,
     buildAffectedKerningKeys,
     flattenKerningMap,
-    forEachKerningPair,
-    kerningPairIsAffected,
     filterKerningMap,
     type GlyphDeletePreflight
 } from './delete-glyphs-preflight';
-import {
-    getKerningOperandKeys,
-    resolveKerningValueForGlyphPair
-} from './kerning-utils';
+import { getKerningOperandKeys } from './kerning-utils';
 import { recordCompileBenchRecomposition } from './compile-bench-probe';
 
 export type { GlyphDeletePreflight };
@@ -179,16 +172,13 @@ export function ensureStableIds(
 }
 import {
     affineToDecomposedAffine,
-    boundsFromMinMax,
     calculateGlyphPathBounds,
     calculateGlyphShapeBounds,
-    clampUnitInterval,
     createIdentityAffine,
     createIdentityDecomposedAffine,
     decomposedAffineToAffine,
     flattenShapesToPaths,
     isOffCurveNodeType,
-    lerpPoint,
     normalizeAffineTransform,
     transformPointWithAffine,
     type ComponentShapeResolver,

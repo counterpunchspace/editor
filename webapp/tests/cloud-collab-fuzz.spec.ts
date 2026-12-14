@@ -931,6 +931,55 @@ test.describe('cloud collaboration fuzz', () => {
                     `[fuzz-app-timings] commit=${fmt(appTimings.commit)} undo=${fmt(appTimings.undo)} undoSync=${fmt(appTimings.undoSync)} redo=${fmt(appTimings.redo)} redoSync=${fmt(appTimings.redoSync)}`
                 );
             };
+            const appMemory = {
+                baselineHeapMb: null as number | null,
+                peakHeapMb: 0
+            };
+            const readMainMemorySample = async (): Promise<{
+                heapMb: number;
+                wasmMb: number;
+            }> => {
+                try {
+                    return await mainPage.evaluate(() => {
+                        const perf = performance as unknown as {
+                            memory?: { usedJSHeapSize?: number };
+                        };
+                        const heapBytes = perf?.memory?.usedJSHeapSize ?? 0;
+                        const wasmMem = (
+                            window as unknown as {
+                                __wasmMemory?: {
+                                    buffer?: { byteLength?: number };
+                                };
+                            }
+                        ).__wasmMemory;
+                        const wasmBytes = wasmMem?.buffer?.byteLength ?? 0;
+                        return {
+                            heapMb: heapBytes / (1024 * 1024),
+                            wasmMb: wasmBytes / (1024 * 1024)
+                        };
+                    });
+                } catch {
+                    return { heapMb: 0, wasmMb: 0 };
+                }
+            };
+            const sampleAppMemory = async (isBaseline = false) => {
+                const sample = await readMainMemorySample();
+                if (isBaseline && appMemory.baselineHeapMb === null) {
+                    appMemory.baselineHeapMb = sample.heapMb;
+                }
+                if (sample.heapMb > appMemory.peakHeapMb) {
+                    appMemory.peakHeapMb = sample.heapMb;
+                }
+                return sample;
+            };
+            const logAppMemory = async () => {
+                const end = await sampleAppMemory(false);
+                const base = appMemory.baselineHeapMb ?? end.heapMb;
+                const growth = end.heapMb - base;
+                console.log(
+                    `[fuzz-app-memory] heapMb=${end.heapMb.toFixed(1)} peakHeapMb=${appMemory.peakHeapMb.toFixed(1)} wasmMb=${end.wasmMb.toFixed(1)} memGrowthMb=${growth.toFixed(1)}`
+                );
+            };
             let lastConvergedAt = 0;
             let lastConvergedPolls = 0;
             let lastCheckAllCleanAndNoPoll = false;
@@ -2457,6 +2506,7 @@ test.describe('cloud collaboration fuzz', () => {
             if (baselinePyVerifyPromise) {
                 await baselinePyVerifyPromise;
             }
+            await sampleAppMemory(true);
 
             // ── Edit generators ──────────────────────────────────────────
             const outlineEdit = (glyph: string): FuzzEdit => {
@@ -5869,6 +5919,7 @@ test.describe('cloud collaboration fuzz', () => {
                 if (STOP_AT !== null && step >= STOP_AT) {
                     printProfileSummary();
                     logAppTimings();
+                    await logAppMemory();
                     record(`stopped at step ${step}`);
                     return;
                 }
@@ -10263,40 +10314,65 @@ test.describe('cloud collaboration fuzz', () => {
                     step++;
                 }
 
-                // 4. Kerning (LTR + RTL)
+                // 4 + 6 (FH-2 / FH-4): Kerning (LTR + RTL) + first_kern_groups +
+                // station metrics + designer name folded into a single checkAll().
                 {
                     const beforeFlat = flatten(snapshot);
-                    record('Phase 2f-py (4/7): LTR + RTL kerning');
+                    record(
+                        'Phase 2f-py (4+6/7): LTR + RTL kerning + first_kern_groups + station metrics + names'
+                    );
                     const nextLtr =
                         ((snapshot.kerning?.M1?.['a:o'] as
                             number | undefined) ?? 0) - 25;
                     const nextRtl =
                         ((snapshot.kerningRtl?.M1?.['beh-ar:alef-ar'] as
                             number | undefined) ?? 0) - 30;
+                    const pyKernGroupName = 'fuzz_py_left';
+                    const pyKernGroupMembers = ['a', 'o'];
+                    const stationsList = (snapshot.font?.stations ??
+                        []) as Array<{
+                        id?: string;
+                        metrics?: Record<string, number>;
+                    }>;
+                    const m1Metrics =
+                        stationsList.find((s) => s.id === 'M1')?.metrics ?? {};
+                    const nextCapHeight = (m1Metrics.CapHeight ?? 700) + 12;
+                    const nextDesigner = `Counterpunch Py Fuzz ${runId}`;
                     const editRes = await pyPeer.applyBidirectionalEdit(
                         'kerning',
                         {
                             station: 'M1',
                             ltr: ['a', 'o', nextLtr],
-                            rtl: ['beh-ar', 'alef-ar', nextRtl]
+                            rtl: ['beh-ar', 'alef-ar', nextRtl],
+                            first_kern_group: {
+                                name: pyKernGroupName,
+                                members: pyKernGroupMembers
+                            },
+                            metric_key: 'CapHeight',
+                            metric_value: nextCapHeight,
+                            designer: nextDesigner
                         },
                         { skipPull: true }
                     );
                     expect(
                         editRes.push.pushed_shards.length,
-                        'Phase 2f-py (4/7): Python pushed kerning shard'
+                        'Phase 2f-py (4+6/7): Python pushed kerning + font-core shards'
                     ).toBeGreaterThan(0);
+                    expect(
+                        editRes.push.pushed_shards,
+                        'Phase 2f-py (4+6/7): Python pushed font-core metadata + first_kern_groups'
+                    ).toContain('font-core');
                     let pyVerifyPromise: ReturnType<
                         typeof pyPeer.pullAndVerify
                     > | null = null;
                     snapshot = await checkAll(
-                        'Phase 2f-py (4/7): LTR + RTL kerning',
+                        'Phase 2f-py (4+6/7): kerning + kern groups + station metrics + names',
                         {
                             expectChange: true,
                             onConverged: (convergedSnap) => {
                                 pyVerifyPromise = pyPeer!.pullAndVerify(
                                     convergedSnap,
-                                    'Phase 2f-py (4/7): kerning parity'
+                                    'Phase 2f-py (4+6/7): kerning + kern groups + station metrics + names parity'
                                 );
                                 pyVerifyPromise.catch(() => {});
                             }
@@ -10304,12 +10380,16 @@ test.describe('cloud collaboration fuzz', () => {
                     );
                     expect(
                         snapshot.kerning?.M1?.['a:o'],
-                        'Phase 2f-py (4/7): LTR kerning synced to browsers'
+                        'Phase 2f-py (4+6/7): LTR kerning synced to browsers'
                     ).toBe(nextLtr);
                     expect(
                         snapshot.kerningRtl?.M1?.['beh-ar:alef-ar'],
-                        'Phase 2f-py (4/7): RTL kerning synced to browsers'
+                        'Phase 2f-py (4+6/7): RTL kerning synced to browsers'
                     ).toBe(nextRtl);
+                    expect(
+                        snapshot.groups?.first?.[pyKernGroupName],
+                        'Phase 2f-py (4+6/7): first_kern_groups synced to browsers'
+                    ).toEqual(pyKernGroupMembers);
                     await pyVerifyPromise!;
                     recordPyChange(beforeFlat, snapshot);
                     step++;
@@ -10394,54 +10474,6 @@ test.describe('cloud collaboration fuzz', () => {
                     ).toBeNull();
                     await pyDelVerifyPromise!;
                     recordPyChange(beforeDelFlat, snapshot);
-                    step++;
-                }
-
-                // 6. Station/metadata (metrics + names)
-                {
-                    const beforeFlat = flatten(snapshot);
-                    record('Phase 2f-py (6/7): station metrics + names');
-                    const stationsList = (snapshot.font?.stations ??
-                        []) as Array<{
-                        id?: string;
-                        metrics?: Record<string, number>;
-                    }>;
-                    const m1Metrics =
-                        stationsList.find((s) => s.id === 'M1')?.metrics ?? {};
-                    const nextCapHeight = (m1Metrics.CapHeight ?? 700) + 12;
-                    const nextDesigner = `Counterpunch Py Fuzz ${runId}`;
-                    const editRes = await pyPeer.applyBidirectionalEdit(
-                        'station_metadata',
-                        {
-                            station: 'M1',
-                            metric_key: 'CapHeight',
-                            metric_value: nextCapHeight,
-                            designer: nextDesigner
-                        },
-                        { skipPull: true }
-                    );
-                    expect(
-                        editRes.push.pushed_shards.length,
-                        'Phase 2f-py (6/7): Python pushed font-core metadata'
-                    ).toBeGreaterThan(0);
-                    let pyVerifyPromise: ReturnType<
-                        typeof pyPeer.pullAndVerify
-                    > | null = null;
-                    snapshot = await checkAll(
-                        'Phase 2f-py (6/7): station metrics + names',
-                        {
-                            expectChange: true,
-                            onConverged: (convergedSnap) => {
-                                pyVerifyPromise = pyPeer!.pullAndVerify(
-                                    convergedSnap,
-                                    'Phase 2f-py (6/7): station metrics + names parity'
-                                );
-                                pyVerifyPromise.catch(() => {});
-                            }
-                        }
-                    );
-                    await pyVerifyPromise!;
-                    recordPyChange(beforeFlat, snapshot);
                     step++;
                 }
 
@@ -16005,7 +16037,7 @@ test.describe('cloud collaboration fuzz', () => {
                             ).toBe(5);
 
                             record(
-                                'FH-11 (a2): Py retryPush() through 503/429/GET-503'
+                                'FH-11 (a2): Py retryPush() through 503/429/GET-503/network-reset'
                             );
                             await pyPeer.setFaults([
                                 {
@@ -16028,6 +16060,12 @@ test.describe('cloud collaboration fuzz', () => {
                                         retryable: true
                                     },
                                     headers: { 'Retry-After': '0.05' },
+                                    remaining: 1
+                                },
+                                {
+                                    method: 'POST',
+                                    url_contains: '/live',
+                                    network_error: 'Simulated connection reset',
                                     remaining: 1
                                 },
                                 {
@@ -25400,7 +25438,7 @@ test.describe('cloud collaboration fuzz', () => {
                 if (pyPeer) {
                     try {
                         record(
-                            'FH-11 (b2): Py 403 POST /pack room-token refresh'
+                            'FH-11 (b2): Py 403 POST /pack + 4x 401 GET /live room-token refresh'
                         );
                         await pyPeer.setFaults([
                             {
@@ -25409,27 +25447,38 @@ test.describe('cloud collaboration fuzz', () => {
                                 status: 403,
                                 body: { error: 'Room token expired' },
                                 remaining: 1
+                            },
+                            {
+                                method: 'GET',
+                                url_contains: '/live',
+                                status: 401,
+                                body: { error: 'Room token expired' },
+                                remaining: 4
                             }
                         ]);
                         await pyPeer.pullAndVerify(
                             snapshot,
-                            'Phase 3g-token-expiry: 403 pull refresh parity'
+                            'Phase 3g-token-expiry: 403/401 pull refresh parity'
                         );
                         const b2Report = await pyPeer.getFaultReport({
                             clear: true
                         });
                         expect(
                             b2Report.injected.length,
-                            'FH-11 (b2): 1 POST /pack 403 fault injected'
-                        ).toBe(1);
+                            'FH-11 (b2): POST /pack 403 + 4x GET /live 401 faults injected'
+                        ).toBe(5);
                         expect(
                             b2Report.remainingRules,
-                            'FH-11 (b2): 403 fault rule consumed'
+                            'FH-11 (b2): all 403/401 fault rules consumed'
                         ).toBe(0);
                         expect(
                             b2Report.roomTokenRequests,
-                            'FH-11 (b2): refreshed room token via POST /room-token on 403 pull'
+                            'FH-11 (b2): refreshed room token via POST /room-token on 403/401 pull'
                         ).toBeGreaterThanOrEqual(1);
+                        expect(
+                            b2Report.roomTokenRequests,
+                            'FH-11 (b2): coalesced concurrent 401 token refreshes (<= 2 requests)'
+                        ).toBeLessThanOrEqual(2);
                         expect(
                             (
                                 ((snapshot.glyphs.o as any)?.M1?.anchors ??
@@ -36033,10 +36082,28 @@ test.describe('cloud collaboration fuzz', () => {
                         );
                     }
 
+                    let pyRebaseKerningPromise: ReturnType<
+                        NonNullable<typeof pyPeer>['pullAndVerify']
+                    > | null = null;
                     snapshot = await checkAll(
                         'after room layout rebase & retired forwarding',
-                        { expectChange: true }
+                        {
+                            expectChange: true,
+                            onConverged: (convergedSnap) => {
+                                if (pyPeer) {
+                                    pyRebaseKerningPromise =
+                                        pyPeer.pullAndVerify(
+                                            convergedSnap,
+                                            'Phase 4e (FH-1): rebased kerning:3..8 parity'
+                                        );
+                                    pyRebaseKerningPromise.catch(() => {});
+                                }
+                            }
+                        }
                     );
+                    if (pyRebaseKerningPromise) {
+                        await pyRebaseKerningPromise;
+                    }
                     expect(
                         snapshot.kerning.M1?.[pairA],
                         `room layout rebase (FG-1): converged snapshot preserves late forwarded ${pairA}=${vLate}`
@@ -36539,11 +36606,29 @@ test.describe('cloud collaboration fuzz', () => {
                         waitForCloudLiveIdle(inviteePage, 60000)
                     ]);
 
-                    // 7. Full 5-window convergence check.
+                    // 7. Full 5-window convergence check (+ FH-1 pyPeer parity on rebased catalog:3..8).
+                    let pyRebaseCatalogPromise: ReturnType<
+                        NonNullable<typeof pyPeer>['pullAndVerify']
+                    > | null = null;
                     snapshot = await checkAll(
                         'after catalog room layout rebase & retired forwarding',
-                        { expectChange: true }
+                        {
+                            expectChange: true,
+                            onConverged: (convergedSnap) => {
+                                if (pyPeer) {
+                                    pyRebaseCatalogPromise =
+                                        pyPeer.pullAndVerify(
+                                            convergedSnap,
+                                            'Phase 4e-catalog (FH-1): rebased catalog:3..8 parity'
+                                        );
+                                    pyRebaseCatalogPromise.catch(() => {});
+                                }
+                            }
+                        }
                     );
+                    if (pyRebaseCatalogPromise) {
+                        await pyRebaseCatalogPromise;
+                    }
                     expect(
                         snapshot.catalog[catLateGlyph],
                         `catalog room layout rebase (FG-1): converged snapshot has ${catLateGlyph} with [U+E191]`
@@ -36591,9 +36676,24 @@ test.describe('cloud collaboration fuzz', () => {
                         )
                         .catch(() => {});
                 }
+                let pyCatalogCleanupPromise: ReturnType<
+                    NonNullable<typeof pyPeer>['pullAndVerify']
+                > | null = null;
                 snapshot = await checkAll('after catalog rebase cleanup', {
-                    expectChange: true
+                    expectChange: true,
+                    onConverged: (convergedSnap) => {
+                        if (pyPeer) {
+                            pyCatalogCleanupPromise = pyPeer.pullAndVerify(
+                                convergedSnap,
+                                'Phase 4e-catalog (FH-1): post-cleanup rebased catalog:3..8 parity'
+                            );
+                            pyCatalogCleanupPromise.catch(() => {});
+                        }
+                    }
                 });
+                if (pyCatalogCleanupPromise) {
+                    await pyCatalogCleanupPromise;
+                }
                 step++;
             }
 
@@ -37178,10 +37278,28 @@ test.describe('cloud collaboration fuzz', () => {
                         await w.patchSyncEngine?.waitForPendingCloudCommits?.();
                     }
                 }, compactSparseGlyph);
+                let pyPostCompactPromise: ReturnType<
+                    NonNullable<typeof pyPeer>['pullAndVerify']
+                > | null = null;
                 snapshot = await checkAll(
                     'after deleting fuzz.compact_sparse',
-                    { convergeTimeout: 120000, expectChange: true }
+                    {
+                        convergeTimeout: 120000,
+                        expectChange: true,
+                        onConverged: (convergedSnap) => {
+                            if (pyPeer) {
+                                pyPostCompactPromise = pyPeer.pullAndVerify(
+                                    convergedSnap,
+                                    'Phase 5a (FH-1): post-debug-compact R2 checkpoint parity'
+                                );
+                                pyPostCompactPromise.catch(() => {});
+                            }
+                        }
+                    }
                 );
+                if (pyPostCompactPromise) {
+                    await pyPostCompactPromise;
+                }
                 step++;
             }
 
@@ -37489,6 +37607,7 @@ test.describe('cloud collaboration fuzz', () => {
             }
             expect(freshErrors).toEqual([]);
             logAppTimings();
+            await logAppMemory();
             record(`done: ${items.length} edits, seed ${SEED}`);
         } catch (error) {
             failed = true;

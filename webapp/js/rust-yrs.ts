@@ -476,6 +476,47 @@ const cleanupReg =
           })
         : null;
 
+const REF_KIND: Record<'map' | 'array' | 'text', 0 | 1 | 2> = {
+    map: 0,
+    array: 1,
+    text: 2
+};
+type RefCleanupHeld = {
+    docRef: WeakRef<RustYrsDoc>;
+    handle: number;
+    key: string;
+    kind: 0 | 1 | 2;
+    id: number;
+};
+const refCleanupReg =
+    typeof FinalizationRegistry !== 'undefined' &&
+    typeof WeakRef !== 'undefined'
+        ? new FinalizationRegistry<RefCleanupHeld>((held) => {
+              const doc = held.docRef.deref();
+              if (
+                  !doc ||
+                  doc._isDestroyed ||
+                  doc._currentHandle !== held.handle
+              )
+                  return;
+              const cur = doc._getWeakRef(held.key);
+              if (cur && cur.deref() !== undefined) return;
+              doc._deleteWeakRef(held.key);
+              try {
+                  const release = (
+                      b() as {
+                          yrs_doc_release_ref?: (
+                              h: number,
+                              k: number,
+                              id: number
+                          ) => boolean;
+                      }
+                  ).yrs_doc_release_ref;
+                  release?.(held.handle, held.kind, held.id);
+              } catch {}
+          })
+        : null;
+
 export class RustYrsDoc {
     private _handle: number;
     private _destroyed = false;
@@ -499,7 +540,9 @@ export class RustYrsDoc {
         afterTransaction: new Set(),
         destroy: new Set()
     };
-    private _refs = new Map<string, YrsAbstractType>();
+    private _refs = new Map<string, WeakRef<YrsAbstractType>>();
+    private _selfWeakRef: WeakRef<RustYrsDoc> | null =
+        typeof WeakRef !== 'undefined' ? new WeakRef(this) : null;
     readonly share = new Map<string, YrsAbstractType>();
 
     constructor(opts: { clientId?: number; gc?: boolean } = {}) {
@@ -531,16 +574,53 @@ export class RustYrsDoc {
         this._refs.clear();
         cleanupReg?.register(this, this._handle, this);
     }
+    get _isDestroyed(): boolean {
+        return this._destroyed;
+    }
+    get _currentHandle(): number {
+        return this._handle;
+    }
+    _getWeakRef = (key: string): WeakRef<YrsAbstractType> | undefined =>
+        this._refs.get(key);
+    _deleteWeakRef = (key: string): void => {
+        this._refs.delete(key);
+    };
+    private _trackRef = (
+        k: 'map' | 'array' | 'text',
+        id: number,
+        r: YrsAbstractType,
+        registerFinalizer: boolean
+    ): void => {
+        const key = `${k}:${id}`;
+        this._refs.set(key, new WeakRef(r));
+        if (registerFinalizer && refCleanupReg && this._selfWeakRef) {
+            refCleanupReg.register(
+                r,
+                {
+                    docRef: this._selfWeakRef,
+                    handle: this._handle,
+                    key,
+                    kind: REF_KIND[k],
+                    id
+                },
+                r
+            );
+        }
+    };
     _register = (
         k: 'map' | 'array' | 'text',
         id: number,
         r: YrsAbstractType
     ): void => {
-        this._refs.set(`${k}:${id}`, r);
+        this._trackRef(k, id, r, true);
     };
-    _wrap = (k: 'map' | 'array' | 'text', id: number): YrsAbstractType => {
+    _wrap = (
+        k: 'map' | 'array' | 'text',
+        id: number,
+        registerFinalizer = true
+    ): YrsAbstractType => {
         const key = `${k}:${id}`;
-        let c = this._refs.get(key);
+        let c = this._refs.get(key)?.deref();
         if (!c) {
             c =
                 k === 'map'
@@ -548,7 +628,9 @@ export class RustYrsDoc {
                     : k === 'array'
                       ? YrsArray._fromAttached(this, id)
                       : YrsText._fromAttached(this, id);
-            this._refs.set(key, c);
+            this._trackRef(k, id, c, registerFinalizer);
+        } else if (!registerFinalizer) {
+            refCleanupReg?.unregister(c);
         }
         return c;
     };
@@ -561,7 +643,7 @@ export class RustYrsDoc {
         n: string,
         id: number
     ): T => {
-        const r = this._wrap(k, id) as T;
+        const r = this._wrap(k, id, false) as T;
         r._parentSub = n;
         this.share.set(n, r);
         return r;
@@ -627,7 +709,10 @@ export class RustYrsDoc {
         let svB: Uint8Array | null = null;
         if (this._txnDepth === 0) {
             this._currentTxnId = ++this._txnSeq;
-            svB = this._txnSvBefore = track ? this.encodeStateVector() : null;
+            svB = this._txnSvBefore =
+                this._ls.afterTransaction.size > 0
+                    ? this.encodeStateVector()
+                    : null;
             this._txnOrigin = origin;
             if (track && !this._destroyed) {
                 b().yrs_doc_begin_txn(this.handle);
@@ -635,11 +720,21 @@ export class RustYrsDoc {
             }
         }
         this._txnDepth += 1;
+        const doc = this;
+        const capturedSv = svB ?? this._txnSvBefore;
+        let cachedBeforeState: Map<number, number> | null = null;
         const tr: YrsTransaction = {
             origin: this._txnOrigin,
             local: this._txnOrigin !== 'remote',
             doc: this,
-            beforeState: decodeStateVector(svB ?? this.encodeStateVector()),
+            get beforeState(): Map<number, number> {
+                if (cachedBeforeState === null) {
+                    cachedBeforeState = decodeStateVector(
+                        capturedSv ?? doc.encodeStateVector()
+                    );
+                }
+                return cachedBeforeState;
+            },
             afterState: new Map(),
             changed: new Map(),
             deleteSet: { clients: new Map() }
@@ -661,16 +756,22 @@ export class RustYrsDoc {
                         diff = b().yrs_doc_end_txn(this.handle);
                     } catch {}
                 }
+                if (
+                    rec &&
+                    !this._destroyed &&
+                    diff.byteLength > 2 &&
+                    this._ls.update.size
+                ) {
+                    for (const l of [...this._ls.update])
+                        (
+                            l as (
+                                u: Uint8Array,
+                                o: unknown,
+                                d: RustYrsDoc
+                            ) => void
+                        )(diff, orig, this);
+                }
                 if (sv && !this._destroyed) {
-                    if (diff.byteLength > 2 && this._ls.update.size)
-                        for (const l of [...this._ls.update])
-                            (
-                                l as (
-                                    u: Uint8Array,
-                                    o: unknown,
-                                    d: RustYrsDoc
-                                ) => void
-                            )(diff, orig, this);
                     this._emitAfter(orig, sv, diff);
                 }
             }

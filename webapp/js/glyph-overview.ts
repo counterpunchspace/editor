@@ -3202,7 +3202,7 @@ class GlyphOverview extends GlyphOverviewView {
         this.showFilterOverlay({
             overlayClass: 'glyph-overview-error-overlay',
             iconName: 'error',
-            title: `Filter "${pluginName}" Error`,
+            title: `Filter “${pluginName}” Error`,
             messageTag: 'pre',
             messageClass: 'glyph-overview-error-message',
             messageText: errorText
@@ -3223,7 +3223,7 @@ class GlyphOverview extends GlyphOverviewView {
         this.showFilterOverlay({
             overlayClass: `glyph-overview-error-overlay glyph-overview-notice-${type}`,
             iconName: type === 'warning' ? 'warning' : 'info',
-            title: `Filter "${pluginName}"`,
+            title: `Filter “${pluginName}”`,
             messageTag: 'div',
             messageClass:
                 'glyph-overview-error-message glyph-overview-notice-message',

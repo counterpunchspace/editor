@@ -1266,7 +1266,7 @@ export type EditingCompileRunnerState =
           lastSkippedNotReady: boolean;
       };
 
-function mergeFusedPreviewOverlay(
+export function mergeFusedPreviewOverlay(
     base: FusedPreviewOverlay | null,
     incoming: {
         layerUpdates?: FusedPreviewLayerUpdate[];
@@ -1329,6 +1329,47 @@ function mergeFusedPreviewOverlay(
             false,
         ...(kerningUpdates.length > 0 ? { kerningUpdates } : undefined)
     };
+}
+
+/**
+ * CW-3: When a fused preview overlay carries both explicit `layerUpdates` and
+ * `sharedPreviewTargets`, materialize any non-overlapping `sharedPreviewTargets`
+ * into `layerUpdates` and clear `sharedPreviewTargets` so the worker's single
+ * `PREVIEW_OVERLAY` slot (`stagePreviewDrawingOverlayInWorker`) never drops
+ * shared targets.
+ */
+export function materializeMixedFusedPreviewOverlay(
+    overlay: FusedPreviewOverlay,
+    collectTargets: (targets: WorkerReplayTarget[]) => Array<{
+        glyphName: string;
+        layerId: string;
+        layerData: Babelfont.Layer;
+    }> | null,
+    normalizeDrawing: (layerData: Babelfont.Layer) => Babelfont.Layer
+): FusedPreviewOverlay {
+    const sharedTargets = overlay.sharedPreviewTargets ?? [];
+    if (sharedTargets.length === 0 || overlay.layerUpdates.length === 0) {
+        return overlay;
+    }
+    const existingKeys = new Set(
+        overlay.layerUpdates.map((u) => `${u.glyphName}\0${u.layerId}`)
+    );
+    const nonOverlapping = sharedTargets.filter(
+        (t) => !existingKeys.has(`${t.glyphName}\0${t.layerId}`)
+    );
+    const materializedShared: FusedPreviewLayerUpdate[] =
+        nonOverlapping.length > 0
+            ? (collectTargets(nonOverlapping) ?? []).map((u) => ({
+                  glyphName: u.glyphName,
+                  layerId: u.layerId,
+                  layerData: normalizeDrawing(u.layerData)
+              }))
+            : [];
+    return mergeFusedPreviewOverlay(null, {
+        ...overlay,
+        layerUpdates: [...overlay.layerUpdates, ...materializedShared],
+        sharedPreviewTargets: []
+    });
 }
 
 function expandComponentReferences(
@@ -4937,13 +4978,24 @@ class FontManager {
                     // PREVIEW_OVERLAY slot holds both (live preview wins per
                     // glyphName/layerId) without compileFilterOverlay wiping
                     // the staged live preview (CW-263).
-                    const materializedLiveUpdates: FusedPreviewLayerUpdate[] =
-                        livePreviewForFilterMerge.layerUpdates.length > 0
-                            ? livePreviewForFilterMerge.layerUpdates
-                            : (
+                    const existingLiveKeys = new Set(
+                        livePreviewForFilterMerge.layerUpdates.map(
+                            (u) => `${u.glyphName}\0${u.layerId}`
+                        )
+                    );
+                    const nonOverlappingSharedTargets = (
+                        livePreviewForFilterMerge.sharedPreviewTargets ?? []
+                    ).filter(
+                        (t) =>
+                            !existingLiveKeys.has(
+                                `${t.glyphName}\0${t.layerId}`
+                            )
+                    );
+                    const materializedSharedUpdates: FusedPreviewLayerUpdate[] =
+                        nonOverlappingSharedTargets.length > 0
+                            ? (
                                   this.collectChangedDrawingUpdatesFromTargets(
-                                      livePreviewForFilterMerge.sharedPreviewTargets ??
-                                          []
+                                      nonOverlappingSharedTargets
                                   ) ?? []
                               ).map((u) => ({
                                   glyphName: u.glyphName,
@@ -4951,7 +5003,12 @@ class FontManager {
                                   layerData: this.normalizeDrawingForRust(
                                       u.layerData
                                   )
-                              }));
+                              }))
+                            : [];
+                    const materializedLiveUpdates: FusedPreviewLayerUpdate[] = [
+                        ...livePreviewForFilterMerge.layerUpdates,
+                        ...materializedSharedUpdates
+                    ];
                     const filterBase = mergeFusedPreviewOverlay(null, {
                         layerUpdates: compileFilters.drawingUpdates.map(
                             (update) => ({
@@ -4964,7 +5021,8 @@ class FontManager {
                     });
                     fusedPreviewOverlay = mergeFusedPreviewOverlay(filterBase, {
                         ...livePreviewForFilterMerge,
-                        layerUpdates: materializedLiveUpdates
+                        layerUpdates: materializedLiveUpdates,
+                        sharedPreviewTargets: []
                     });
                 } else if (hasFilterDrawingUpdates) {
                     // Fuse compile-filter drawing updates directly into the
@@ -4983,6 +5041,20 @@ class FontManager {
                         })),
                         invalidateLayoutClosure: true
                     };
+                }
+                if (
+                    fusedPreviewOverlay &&
+                    fusedPreviewOverlay.layerUpdates.length > 0 &&
+                    (fusedPreviewOverlay.sharedPreviewTargets?.length ?? 0) > 0
+                ) {
+                    fusedPreviewOverlay = materializeMixedFusedPreviewOverlay(
+                        fusedPreviewOverlay,
+                        (targets) =>
+                            this.collectChangedDrawingUpdatesFromTargets(
+                                targets
+                            ),
+                        (layerData) => this.normalizeDrawingForRust(layerData)
+                    );
                 }
                 const canSkipAnchorGposForLiveDrag = (() => {
                     if (

@@ -51,7 +51,6 @@ import {
     type UndoSurfaceAffinity,
     type WorkerReplayTarget,
     type GlyphRename,
-    buildHistoryStackItems,
     getActiveHistoryItemsAfter,
     getEarlierHistoryItemsWithChangedStateSince,
     createLogEntry,

@@ -53,6 +53,7 @@ export interface HarfrustCompatFace {
 
 export interface HarfrustCompatFont {
     readonly id: number;
+    readonly variationEpoch?: number;
     setVariations(variations: Record<string, number>): void;
     glyphToPath(glyphId: number): string;
     glyphHAdvance(glyphId: number): number;
@@ -374,18 +375,30 @@ function buildHarfrustHbCompat(): HarfrustHbCompatApi {
         createFont(face: HarfrustCompatFace): HarfrustCompatFont {
             const id = harfrust_create_font(face.blob.bytes);
             let destroyed = false;
+            let lastVariationsJson: string | null = null;
+            let variationEpoch = 0;
+            const pathCache = new Map<number, string>();
             return {
                 id,
+                get variationEpoch(): number {
+                    return variationEpoch;
+                },
                 setVariations(variations: Record<string, number>) {
                     if (destroyed) return;
-                    harfrust_set_variations(
-                        id,
-                        JSON.stringify(variations || {})
-                    );
+                    const nextJson = JSON.stringify(variations || {});
+                    if (nextJson === lastVariationsJson) return;
+                    lastVariationsJson = nextJson;
+                    variationEpoch += 1;
+                    pathCache.clear();
+                    harfrust_set_variations(id, nextJson);
                 },
                 glyphToPath(glyphId: number): string {
                     if (destroyed) return '';
-                    return harfrust_glyph_to_path(id, glyphId);
+                    const cached = pathCache.get(glyphId);
+                    if (cached !== undefined) return cached;
+                    const path = harfrust_glyph_to_path(id, glyphId);
+                    pathCache.set(glyphId, path);
+                    return path;
                 },
                 glyphHAdvance(glyphId: number): number {
                     if (destroyed) return 0;
@@ -398,6 +411,7 @@ function buildHarfrustHbCompat(): HarfrustHbCompatApi {
                 destroy() {
                     if (destroyed) return;
                     destroyed = true;
+                    pathCache.clear();
                     harfrust_destroy_font(id);
                 }
             };
@@ -491,6 +505,9 @@ function buildKernelInstance(
         memory !== null &&
         typeof SharedArrayBuffer !== 'undefined' &&
         memory.buffer instanceof SharedArrayBuffer;
+    if (memory !== null && typeof globalThis !== 'undefined') {
+        (globalThis as Record<string, unknown>).__wasmMemory = memory;
+    }
 
     return {
         module,

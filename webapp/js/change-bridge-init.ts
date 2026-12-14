@@ -13,16 +13,7 @@ import {
     type CommittedChangeOrigin,
     type CommittedUiBatch
 } from './patch-sync-engine';
-import {
-    buildDrawingDiffDeltaWithOldValues,
-    fromYDrawing,
-    YMAP_INFRASTRUCTURE_KEYS
-} from './change-bridge-ydoc';
-import {
-    decodePackedXY,
-    DRAWING_NODE_POSITIONS_KEY,
-    DRAWING_SHAPE_DATA_KEY
-} from './change-bridge-ydoc';
+import { DRAWING_SHAPE_DATA_KEY } from './change-bridge-ydoc';
 import { isGlyphRevisionPath } from './filesystem-plugins/cloud-document-set';
 import { listOverviewGlyphRecords } from './filesystem-plugins/cloud-glyph-catalog';
 import {
@@ -460,29 +451,6 @@ export function shouldInvalidateLayoutClosureForCommittedEntries(
         }
     }
     return false;
-}
-
-function resolveDrawingArrayIndex(
-    items: unknown[],
-    segment: string | number
-): number | null {
-    if (
-        typeof segment === 'number' ||
-        (typeof segment === 'string' && /^\d+$/.test(segment))
-    ) {
-        const numericIndex = Number(segment);
-        if (!Number.isInteger(numericIndex) || numericIndex < 0) return null;
-        return numericIndex;
-    }
-    if (typeof segment !== 'string' || !segment.length) return null;
-    const found = items.findIndex(
-        (item) =>
-            !!item &&
-            typeof item === 'object' &&
-            !Array.isArray(item) &&
-            String((item as Record<string, unknown>).id) === segment
-    );
-    return found >= 0 ? found : null;
 }
 
 /**
