@@ -161,6 +161,102 @@ export interface RustDocBackend {
         locationJson: string,
         featuresJson: string
     ): string;
+    // Stage B: Canonical counterpunch-core domain operations
+    doc_recompose_cascade?(
+        handle: number,
+        seedGlyphsJson: string,
+        stationId: string | undefined,
+        publishMode: number
+    ): string;
+    doc_recompose_for_kerning_pair?(
+        handle: number,
+        firstKey: string,
+        secondKey: string,
+        stationId: string | undefined,
+        publishMode: number
+    ): string;
+    doc_recompose_for_kerning_group_membership?(
+        handle: number,
+        glyphNamesJson: string,
+        publishMode: number
+    ): string;
+    doc_collect_component_dependents?(
+        handle: number,
+        seedGlyphsJson: string
+    ): string;
+    doc_move_anchor_and_cascade?(
+        handle: number,
+        glyphIdx: number,
+        layerIdx: number,
+        anchorIdx: number,
+        x: number,
+        y: number,
+        publishMode: number
+    ): string;
+    doc_set_lsb_and_cascade?(
+        handle: number,
+        glyphIdx: number,
+        layerIdx: number,
+        targetLsb: number,
+        publishMode: number
+    ): string;
+    doc_set_rsb_and_cascade?(
+        handle: number,
+        glyphIdx: number,
+        layerIdx: number,
+        targetRsb: number,
+        publishMode: number
+    ): string;
+    doc_set_width_and_cascade?(
+        handle: number,
+        glyphIdx: number,
+        layerIdx: number,
+        width: number,
+        publishMode: number
+    ): string;
+    doc_move_node_and_cascade?(
+        handle: number,
+        glyphIdx: number,
+        layerIdx: number,
+        shapeIdx: number,
+        nodeIdx: number,
+        x: number,
+        y: number,
+        publishMode: number
+    ): string;
+    doc_parse_metrics_key?(raw: string): string;
+    doc_drawing_lsb?(
+        handle: number,
+        glyphIdx: number,
+        layerIdx: number
+    ): number;
+    doc_drawing_rsb?(
+        handle: number,
+        glyphIdx: number,
+        layerIdx: number
+    ): number;
+    doc_resolve_ltr_kerning?(
+        handle: number,
+        stationId: string,
+        leftGlyph: string,
+        rightGlyph: string
+    ): number;
+    doc_calculate_outline_compatibility?(
+        handle: number,
+        glyphName: string
+    ): string;
+    doc_preflight_delete_glyphs?(handle: number, namesJson: string): string;
+    doc_preflight_manual_component_conversion?(handle: number): string;
+    doc_convert_matching_manual_components?(
+        handle: number,
+        publishMode: number
+    ): string;
+    // Canonical Rust SFNT introspection (babelfont-fontc-build/src/font_reader.rs)
+    get_glyph_name?(fontBytes: Uint8Array, glyphId: number): string;
+    get_glyph_order?(fontBytes: Uint8Array): string[];
+    get_font_axes?(fontBytes: Uint8Array): string;
+    get_font_features_with_tables?(fontBytes: Uint8Array): string;
+    get_stylistic_set_names?(fontBytes: Uint8Array): string;
 }
 
 let cachedBackend: RustDocBackend | null = null;
@@ -452,6 +548,271 @@ export function publishSharedPreviewGlyphs(
     return backend.doc_publish_shared_preview_glyphs(
         handle,
         JSON.stringify(glyphNames)
+    );
+}
+
+/**
+ * Evict only the mutated glyph indices from `glyphReadWindows` and advance
+ * `win.rev` to match Rust's new `doc_revision(handle)` so unaffected cached
+ * glyphs stay hot across Rust-side cascades.
+ */
+function syncReadWindowAfterRustMutation(
+    handle: number,
+    mutatedGlyphNames: readonly string[]
+): void {
+    const win = glyphReadWindows.get(handle);
+    if (!win) return;
+    const backend = getRustDocBackend();
+    for (const name of mutatedGlyphNames) {
+        const idx = backend.doc_glyph_index_by_name(handle, name);
+        if (idx >= 0) {
+            win.glyphs.delete(idx);
+        }
+    }
+    win.rev = backend.doc_revision(handle);
+}
+
+export function runRustRecomposeCascade(
+    handle: number,
+    seedGlyphNames: string[],
+    stationId?: string,
+    publishMode = 0
+): string[] | null {
+    const backend = getRustDocBackend();
+    if (typeof backend.doc_recompose_cascade !== 'function') {
+        return null;
+    }
+    const raw = backend.doc_recompose_cascade(
+        handle,
+        JSON.stringify(seedGlyphNames),
+        stationId,
+        publishMode
+    );
+    const mutated = raw ? (JSON.parse(raw) as string[]) : [];
+    if (mutated.length > 0) {
+        syncReadWindowAfterRustMutation(handle, mutated);
+    }
+    return mutated;
+}
+
+export function runRustRecomposeForKerningPair(
+    handle: number,
+    firstKey: string,
+    secondKey: string,
+    stationId?: string,
+    publishMode = 0
+): string[] | null {
+    const backend = getRustDocBackend();
+    if (typeof backend.doc_recompose_for_kerning_pair !== 'function') {
+        return null;
+    }
+    const raw = backend.doc_recompose_for_kerning_pair(
+        handle,
+        firstKey,
+        secondKey,
+        stationId,
+        publishMode
+    );
+    const mutated = raw ? (JSON.parse(raw) as string[]) : [];
+    if (mutated.length > 0) {
+        syncReadWindowAfterRustMutation(handle, mutated);
+    }
+    return mutated;
+}
+
+export function runRustRecomposeForKerningGroupMembership(
+    handle: number,
+    glyphNames: string[],
+    publishMode = 0
+): string[] | null {
+    const backend = getRustDocBackend();
+    if (
+        typeof backend.doc_recompose_for_kerning_group_membership !== 'function'
+    ) {
+        return null;
+    }
+    const raw = backend.doc_recompose_for_kerning_group_membership(
+        handle,
+        JSON.stringify(glyphNames),
+        publishMode
+    );
+    const mutated = raw ? (JSON.parse(raw) as string[]) : [];
+    if (mutated.length > 0) {
+        syncReadWindowAfterRustMutation(handle, mutated);
+    }
+    return mutated;
+}
+
+export function runRustMoveAnchorAndCascade(
+    handle: number,
+    glyphIdx: number,
+    layerIdx: number,
+    anchorIdx: number,
+    x: number,
+    y: number,
+    publishMode = 0
+): string[] | null {
+    const backend = getRustDocBackend();
+    if (typeof backend.doc_move_anchor_and_cascade !== 'function') {
+        return null;
+    }
+    try {
+        const raw = backend.doc_move_anchor_and_cascade(
+            handle,
+            glyphIdx,
+            layerIdx,
+            anchorIdx,
+            x,
+            y,
+            publishMode
+        );
+        const mutated = raw ? (JSON.parse(raw) as string[]) : [];
+        if (mutated.length > 0) {
+            syncReadWindowAfterRustMutation(handle, mutated);
+        }
+        return mutated;
+    } catch {
+        return null;
+    }
+}
+
+export function runRustSetLsbAndCascade(
+    handle: number,
+    glyphIdx: number,
+    layerIdx: number,
+    targetLsb: number,
+    publishMode = 0
+): string[] | null {
+    const backend = getRustDocBackend();
+    if (typeof backend.doc_set_lsb_and_cascade !== 'function') {
+        return null;
+    }
+    try {
+        const raw = backend.doc_set_lsb_and_cascade(
+            handle,
+            glyphIdx,
+            layerIdx,
+            targetLsb,
+            publishMode
+        );
+        const mutated = raw ? (JSON.parse(raw) as string[]) : [];
+        if (mutated.length > 0) {
+            syncReadWindowAfterRustMutation(handle, mutated);
+        }
+        return mutated;
+    } catch {
+        return null;
+    }
+}
+
+export function runRustSetRsbAndCascade(
+    handle: number,
+    glyphIdx: number,
+    layerIdx: number,
+    targetRsb: number,
+    publishMode = 0
+): string[] | null {
+    const backend = getRustDocBackend();
+    if (typeof backend.doc_set_rsb_and_cascade !== 'function') {
+        return null;
+    }
+    try {
+        const raw = backend.doc_set_rsb_and_cascade(
+            handle,
+            glyphIdx,
+            layerIdx,
+            targetRsb,
+            publishMode
+        );
+        const mutated = raw ? (JSON.parse(raw) as string[]) : [];
+        if (mutated.length > 0) {
+            syncReadWindowAfterRustMutation(handle, mutated);
+        }
+        return mutated;
+    } catch {
+        return null;
+    }
+}
+
+export function runRustSetWidthAndCascade(
+    handle: number,
+    glyphIdx: number,
+    layerIdx: number,
+    width: number,
+    publishMode = 0
+): string[] | null {
+    const backend = getRustDocBackend();
+    if (typeof backend.doc_set_width_and_cascade !== 'function') {
+        return null;
+    }
+    try {
+        const raw = backend.doc_set_width_and_cascade(
+            handle,
+            glyphIdx,
+            layerIdx,
+            width,
+            publishMode
+        );
+        const mutated = raw ? (JSON.parse(raw) as string[]) : [];
+        if (mutated.length > 0) {
+            syncReadWindowAfterRustMutation(handle, mutated);
+        }
+        return mutated;
+    } catch {
+        return null;
+    }
+}
+
+export function runRustMoveNodeAndCascade(
+    handle: number,
+    glyphIdx: number,
+    layerIdx: number,
+    shapeIdx: number,
+    nodeIdx: number,
+    x: number,
+    y: number,
+    publishMode = 0
+): string[] | null {
+    const backend = getRustDocBackend();
+    if (typeof backend.doc_move_node_and_cascade !== 'function') {
+        return null;
+    }
+    try {
+        const raw = backend.doc_move_node_and_cascade(
+            handle,
+            glyphIdx,
+            layerIdx,
+            shapeIdx,
+            nodeIdx,
+            x,
+            y,
+            publishMode
+        );
+        const mutated = raw ? (JSON.parse(raw) as string[]) : [];
+        if (mutated.length > 0) {
+            syncReadWindowAfterRustMutation(handle, mutated);
+        }
+        return mutated;
+    } catch {
+        return null;
+    }
+}
+
+export function runRustResolveLtrKerning(
+    handle: number,
+    stationId: string,
+    leftGlyph: string,
+    rightGlyph: string
+): number | null {
+    const backend = getRustDocBackend();
+    if (typeof backend.doc_resolve_ltr_kerning !== 'function') {
+        return null;
+    }
+    return backend.doc_resolve_ltr_kerning(
+        handle,
+        stationId,
+        leftGlyph,
+        rightGlyph
     );
 }
 

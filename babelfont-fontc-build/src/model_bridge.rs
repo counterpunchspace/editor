@@ -1114,3 +1114,584 @@ pub fn harfrust_glyph_name(font_id: u32, glyph_id: u32) -> String {
         None => String::new(),
     }
 }
+
+// ============================================================================
+// Stage B: Canonical counterpunch-core domain operations (zero TS duplication)
+// ============================================================================
+
+/// Helper: publish `modified` glyph `Arc`s from `doc` into either
+/// `SHARED_PREVIEW_GLYPHS` (`publish_mode == 1`) or `SHARED_ACTIVE_FONT`
+/// (`publish_mode == 2`), zero-copy.
+fn publish_modified_glyphs_from_doc(doc: &RustDoc, modified: &[SmolStr], publish_mode: u8) {
+    if publish_mode == 0 || modified.is_empty() {
+        return;
+    }
+    if publish_mode == 1 {
+        let prev_guard = SHARED_PREVIEW_GLYPHS.load();
+        let mut map: HashMap<String, Arc<babelfont::Glyph>> = prev_guard
+            .as_deref()
+            .map(|prev| {
+                let mut cloned = HashMap::with_capacity(prev.len() + modified.len());
+                for (k, v) in prev.iter() {
+                    cloned.insert(k.clone(), Arc::clone(v));
+                }
+                cloned
+            })
+            .unwrap_or_else(|| HashMap::with_capacity(modified.len()));
+        for name in modified {
+            if let Some(&idx) = doc.glyph_index.get(name.as_str()) {
+                if let Some(g_arc) = doc.glyphs[idx].to_babelfont_glyph_arc() {
+                    map.insert(name.to_string(), g_arc);
+                }
+            }
+        }
+        if !map.is_empty() {
+            SHARED_PREVIEW_GLYPHS.store(Some(Arc::new(map)));
+        }
+    } else if publish_mode == 2 && SHARED_MEMORY_UNIFIED_MODE.load(Ordering::Relaxed) {
+        if let Some(prev) = SHARED_ACTIVE_FONT.load().as_deref() {
+            let mut updated_arcs = Vec::with_capacity(modified.len());
+            for name in modified {
+                if let Some(&idx) = doc.glyph_index.get(name.as_str()) {
+                    if let Some(g_arc) = doc.glyphs[idx].to_babelfont_glyph_arc() {
+                        updated_arcs.push(g_arc);
+                    }
+                }
+            }
+            if !updated_arcs.is_empty() {
+                merge_glyph_arcs_into_shared_active_font(prev, updated_arcs, true, doc.revision);
+            }
+        }
+    }
+}
+
+/// Run `counterpunch_core::recomposition::recompose_cascade` directly on `RustDoc`
+/// using cached reverse dependency maps. Returns JSON array of mutated glyph names.
+#[wasm_bindgen]
+pub fn doc_recompose_cascade(
+    handle: u32,
+    seed_glyphs_json: &str,
+    station_id: Option<String>,
+    publish_mode: u8,
+) -> Result<String, JsValue> {
+    let seeds: Vec<SmolStr> = parse_string_list_json(seed_glyphs_json)?
+        .into_iter()
+        .map(SmolStr::from)
+        .collect();
+    if seeds.is_empty() {
+        return Ok("[]".to_string());
+    }
+    with_doc_mut_result(handle, || "[]".to_string(), |doc| {
+        let maps = doc.dependency_maps().map_err(err_to_js)?;
+        let (cascaded, modified) = doc
+            .with_layer_mut(|layer| {
+                counterpunch_core::recomposition::recompose_cascade_with_maps(
+                    layer,
+                    &seeds,
+                    station_id.as_deref(),
+                    &maps,
+                )
+            })
+            .map_err(err_to_js)?;
+        publish_modified_glyphs_from_doc(doc, &modified, publish_mode);
+        let out: Vec<&str> = cascaded.iter().map(|s| s.as_str()).collect();
+        serde_json::to_string(&out).map_err(err_to_js)
+    })
+}
+
+/// Rebuild automatic composites affected by a kerning pair edit `(first_key, second_key)`.
+#[wasm_bindgen]
+pub fn doc_recompose_for_kerning_pair(
+    handle: u32,
+    first_key: &str,
+    second_key: &str,
+    station_id: Option<String>,
+    publish_mode: u8,
+) -> Result<String, JsValue> {
+    with_doc_mut_result(handle, || "[]".to_string(), |doc| {
+        let (cascaded, modified) = doc
+            .with_layer_mut(|layer| {
+                counterpunch_core::recomposition::recompose_for_kerning_pair(
+                    layer,
+                    first_key,
+                    second_key,
+                    station_id.as_deref(),
+                )
+            })
+            .map_err(err_to_js)?;
+        publish_modified_glyphs_from_doc(doc, &modified, publish_mode);
+        let out: Vec<&str> = cascaded.iter().map(|s| s.as_str()).collect();
+        serde_json::to_string(&out).map_err(err_to_js)
+    })
+}
+
+/// Rebuild automatic composites affected by kerning group membership changes.
+#[wasm_bindgen]
+pub fn doc_recompose_for_kerning_group_membership(
+    handle: u32,
+    glyph_names_json: &str,
+    publish_mode: u8,
+) -> Result<String, JsValue> {
+    let names: Vec<SmolStr> = parse_string_list_json(glyph_names_json)?
+        .into_iter()
+        .map(SmolStr::from)
+        .collect();
+    if names.is_empty() {
+        return Ok("[]".to_string());
+    }
+    with_doc_mut_result(handle, || "[]".to_string(), |doc| {
+        let (cascaded, modified) = doc
+            .with_layer_mut(|layer| {
+                counterpunch_core::recomposition::recompose_for_kerning_group_membership(
+                    layer, &names,
+                )
+            })
+            .map_err(err_to_js)?;
+        publish_modified_glyphs_from_doc(doc, &modified, publish_mode);
+        let out: Vec<&str> = cascaded.iter().map(|s| s.as_str()).collect();
+        serde_json::to_string(&out).map_err(err_to_js)
+    })
+}
+
+/// Collect all glyph names transitively referencing any glyph in `seed_glyphs_json`.
+#[wasm_bindgen]
+pub fn doc_collect_component_dependents(
+    handle: u32,
+    seed_glyphs_json: &str,
+) -> Result<String, JsValue> {
+    let seeds: Vec<SmolStr> = parse_string_list_json(seed_glyphs_json)?
+        .into_iter()
+        .map(SmolStr::from)
+        .collect();
+    if seeds.is_empty() {
+        return Ok("[]".to_string());
+    }
+    with_doc_mut_result(handle, || "[]".to_string(), |doc| {
+        let deps = doc
+            .with_layer(|layer| {
+                counterpunch_core::recomposition::collect_component_dependent_glyphs(layer, &seeds)
+            })
+            .map_err(err_to_js)?;
+        let out: Vec<&str> = deps.iter().map(|s| s.as_str()).collect();
+        serde_json::to_string(&out).map_err(err_to_js)
+    })
+}
+
+/// Coarse-grained single-call cascading edit: move anchor `(x, y)` + recompose
+/// all automatic composite & metrics-key dependents in Rust + publish to shared
+/// memory (`publish_mode`: 0=none, 1=preview, 2=active). Zero JSON on input!
+#[wasm_bindgen]
+pub fn doc_move_anchor_and_cascade(
+    handle: u32,
+    glyph_idx: usize,
+    layer_idx: usize,
+    anchor_idx: usize,
+    x: f64,
+    y: f64,
+    publish_mode: u8,
+) -> Result<String, JsValue> {
+    with_doc_mut_result(handle, || "[]".to_string(), |doc| {
+        let Some(glyph_name) = doc.glyphs.get(glyph_idx).and_then(|s| s.name()).map(SmolStr::new)
+        else {
+            return Ok("[]".to_string());
+        };
+        let maps = doc.dependency_maps().map_err(err_to_js)?;
+        let (cascaded, modified) = doc
+            .with_layer_mut(|layer| {
+                let mut station_id: Option<String> = None;
+                if let Some(g) = layer.get_glyph_mut(glyph_name.as_str()) {
+                    if let Some(d) = g.layers.get_mut(layer_idx) {
+                        station_id = counterpunch_core::metrics::drawing_station_id(d)
+                            .map(str::to_string);
+                        if let Some(a) = d.anchors.get_mut(anchor_idx) {
+                            a.x = x;
+                            a.y = y;
+                        }
+                    }
+                }
+                counterpunch_core::recomposition::recompose_cascade_with_maps(
+                    layer,
+                    &[glyph_name.clone()],
+                    station_id.as_deref(),
+                    &maps,
+                )
+            })
+            .map_err(err_to_js)?;
+        publish_modified_glyphs_from_doc(doc, &modified, publish_mode);
+        let mut out: Vec<&str> = Vec::with_capacity(cascaded.len() + 1);
+        out.push(glyph_name.as_str());
+        for s in &cascaded {
+            if s != &glyph_name {
+                out.push(s.as_str());
+            }
+        }
+        serde_json::to_string(&out).map_err(err_to_js)
+    })
+}
+
+/// Coarse-grained single-call cascading edit: set direct LSB + recompose cascade.
+#[wasm_bindgen]
+pub fn doc_set_lsb_and_cascade(
+    handle: u32,
+    glyph_idx: usize,
+    layer_idx: usize,
+    target_lsb: f64,
+    publish_mode: u8,
+) -> Result<String, JsValue> {
+    with_doc_mut_result(handle, || "[]".to_string(), |doc| {
+        let Some(glyph_name) = doc.glyphs.get(glyph_idx).and_then(|s| s.name()).map(SmolStr::new)
+        else {
+            return Ok("[]".to_string());
+        };
+        let maps = doc.dependency_maps().map_err(err_to_js)?;
+        let (cascaded, modified) = doc
+            .with_layer_mut(|layer| {
+                let read_snap = layer.clone();
+                let mut station_id: Option<String> = None;
+                let mut changed = false;
+                if let Some(g) = layer.get_glyph_mut(glyph_name.as_str()) {
+                    if let Some(d) = g.layers.get_mut(layer_idx) {
+                        station_id = counterpunch_core::metrics::drawing_station_id(d)
+                            .map(str::to_string);
+                        changed = counterpunch_core::metrics::apply_direct_lsb(
+                            &read_snap, d, target_lsb,
+                        );
+                    }
+                }
+                if !changed {
+                    return std::collections::BTreeSet::new();
+                }
+                counterpunch_core::recomposition::recompose_cascade_with_maps(
+                    layer,
+                    &[glyph_name.clone()],
+                    station_id.as_deref(),
+                    &maps,
+                )
+            })
+            .map_err(err_to_js)?;
+        publish_modified_glyphs_from_doc(doc, &modified, publish_mode);
+        let mut out: Vec<&str> = Vec::with_capacity(cascaded.len() + 1);
+        out.push(glyph_name.as_str());
+        for s in &cascaded {
+            if s != &glyph_name {
+                out.push(s.as_str());
+            }
+        }
+        serde_json::to_string(&out).map_err(err_to_js)
+    })
+}
+
+/// Coarse-grained single-call cascading edit: set direct RSB + recompose cascade.
+#[wasm_bindgen]
+pub fn doc_set_rsb_and_cascade(
+    handle: u32,
+    glyph_idx: usize,
+    layer_idx: usize,
+    target_rsb: f64,
+    publish_mode: u8,
+) -> Result<String, JsValue> {
+    with_doc_mut_result(handle, || "[]".to_string(), |doc| {
+        let Some(glyph_name) = doc.glyphs.get(glyph_idx).and_then(|s| s.name()).map(SmolStr::new)
+        else {
+            return Ok("[]".to_string());
+        };
+        let maps = doc.dependency_maps().map_err(err_to_js)?;
+        let (cascaded, modified) = doc
+            .with_layer_mut(|layer| {
+                let read_snap = layer.clone();
+                let mut station_id: Option<String> = None;
+                let mut changed = false;
+                if let Some(g) = layer.get_glyph_mut(glyph_name.as_str()) {
+                    if let Some(d) = g.layers.get_mut(layer_idx) {
+                        station_id = counterpunch_core::metrics::drawing_station_id(d)
+                            .map(str::to_string);
+                        changed = counterpunch_core::metrics::apply_direct_rsb(
+                            &read_snap, d, target_rsb,
+                        );
+                    }
+                }
+                if !changed {
+                    return std::collections::BTreeSet::new();
+                }
+                counterpunch_core::recomposition::recompose_cascade_with_maps(
+                    layer,
+                    &[glyph_name.clone()],
+                    station_id.as_deref(),
+                    &maps,
+                )
+            })
+            .map_err(err_to_js)?;
+        publish_modified_glyphs_from_doc(doc, &modified, publish_mode);
+        let mut out: Vec<&str> = Vec::with_capacity(cascaded.len() + 1);
+        out.push(glyph_name.as_str());
+        for s in &cascaded {
+            if s != &glyph_name {
+                out.push(s.as_str());
+            }
+        }
+        serde_json::to_string(&out).map_err(err_to_js)
+    })
+}
+
+/// Coarse-grained single-call cascading edit: set advance width + recompose cascade.
+#[wasm_bindgen]
+pub fn doc_set_width_and_cascade(
+    handle: u32,
+    glyph_idx: usize,
+    layer_idx: usize,
+    width: f64,
+    publish_mode: u8,
+) -> Result<String, JsValue> {
+    with_doc_mut_result(handle, || "[]".to_string(), |doc| {
+        let Some(glyph_name) = doc.glyphs.get(glyph_idx).and_then(|s| s.name()).map(SmolStr::new)
+        else {
+            return Ok("[]".to_string());
+        };
+        let maps = doc.dependency_maps().map_err(err_to_js)?;
+        let (cascaded, modified) = doc
+            .with_layer_mut(|layer| {
+                let mut station_id: Option<String> = None;
+                if let Some(g) = layer.get_glyph_mut(glyph_name.as_str()) {
+                    if let Some(d) = g.layers.get_mut(layer_idx) {
+                        station_id = counterpunch_core::metrics::drawing_station_id(d)
+                            .map(str::to_string);
+                        d.width = width as f32;
+                    }
+                }
+                counterpunch_core::recomposition::recompose_cascade_with_maps(
+                    layer,
+                    &[glyph_name.clone()],
+                    station_id.as_deref(),
+                    &maps,
+                )
+            })
+            .map_err(err_to_js)?;
+        publish_modified_glyphs_from_doc(doc, &modified, publish_mode);
+        let mut out: Vec<&str> = Vec::with_capacity(cascaded.len() + 1);
+        out.push(glyph_name.as_str());
+        for s in &cascaded {
+            if s != &glyph_name {
+                out.push(s.as_str());
+            }
+        }
+        serde_json::to_string(&out).map_err(err_to_js)
+    })
+}
+
+/// Coarse-grained single-call cascading edit: move node `(x, y)` + recompose cascade.
+#[wasm_bindgen]
+pub fn doc_move_node_and_cascade(
+    handle: u32,
+    glyph_idx: usize,
+    layer_idx: usize,
+    shape_idx: usize,
+    node_idx: usize,
+    x: f64,
+    y: f64,
+    publish_mode: u8,
+) -> Result<String, JsValue> {
+    with_doc_mut_result(handle, || "[]".to_string(), |doc| {
+        let Some(glyph_name) = doc.glyphs.get(glyph_idx).and_then(|s| s.name()).map(SmolStr::new)
+        else {
+            return Ok("[]".to_string());
+        };
+        let maps = doc.dependency_maps().map_err(err_to_js)?;
+        let (cascaded, modified) = doc
+            .with_layer_mut(|layer| {
+                let mut station_id: Option<String> = None;
+                if let Some(g) = layer.get_glyph_mut(glyph_name.as_str()) {
+                    if let Some(d) = g.layers.get_mut(layer_idx) {
+                        station_id = counterpunch_core::metrics::drawing_station_id(d)
+                            .map(str::to_string);
+                        if let Some(babelfont::Shape::Path(p)) = d.shapes.get_mut(shape_idx) {
+                            if let Some(n) = p.nodes.get_mut(node_idx) {
+                                n.x = x;
+                                n.y = y;
+                            }
+                        }
+                    }
+                }
+                counterpunch_core::recomposition::recompose_cascade_with_maps(
+                    layer,
+                    &[glyph_name.clone()],
+                    station_id.as_deref(),
+                    &maps,
+                )
+            })
+            .map_err(err_to_js)?;
+        publish_modified_glyphs_from_doc(doc, &modified, publish_mode);
+        let mut out: Vec<&str> = Vec::with_capacity(cascaded.len() + 1);
+        out.push(glyph_name.as_str());
+        for s in &cascaded {
+            if s != &glyph_name {
+                out.push(s.as_str());
+            }
+        }
+        serde_json::to_string(&out).map_err(err_to_js)
+    })
+}
+
+/// Parse a Glyphs/Babelfont metrics key expression using canonical Rust parser.
+#[wasm_bindgen]
+pub fn doc_parse_metrics_key(raw: &str) -> Result<String, JsValue> {
+    let parsed = counterpunch_core::metrics::parse_metrics_key(raw);
+    match parsed {
+        None => Ok("null".to_string()),
+        Some(counterpunch_core::metrics::ParsedMetricsKey::Absolute(v)) => {
+            serde_json::to_string(&serde_json::json!({ "kind": "absolute", "value": v }))
+                .map_err(err_to_js)
+        }
+        Some(counterpunch_core::metrics::ParsedMetricsKey::RelativeOffset(v)) => {
+            serde_json::to_string(&serde_json::json!({ "kind": "relative", "delta": v }))
+                .map_err(err_to_js)
+        }
+        Some(counterpunch_core::metrics::ParsedMetricsKey::GlyphRef {
+            glyph_name,
+            delta,
+            opposite_side,
+        }) => serde_json::to_string(&serde_json::json!({
+            "kind": "glyphRef",
+            "glyphName": glyph_name,
+            "delta": delta,
+            "oppositeSide": opposite_side,
+        }))
+        .map_err(err_to_js),
+    }
+}
+
+/// Compute drawing LSB directly in Rust (`counterpunch_core::metrics::drawing_lsb`).
+#[wasm_bindgen]
+pub fn doc_drawing_lsb(handle: u32, glyph_idx: usize, layer_idx: usize) -> f64 {
+    DOC_STORE.with(|cell| {
+        let mut store = cell.borrow_mut();
+        let Some(doc) = store.get_mut(handle) else {
+            return f64::NAN;
+        };
+        let Some(name) = doc.glyphs.get(glyph_idx).and_then(|s| s.name()).map(SmolStr::new) else {
+            return f64::NAN;
+        };
+        doc.with_layer(|layer| {
+            let Some(g) = layer.get_glyph(name.as_str()) else {
+                return f64::NAN;
+            };
+            let Some(d) = g.layers.get(layer_idx) else {
+                return f64::NAN;
+            };
+            counterpunch_core::metrics::drawing_lsb(layer, d)
+        })
+        .unwrap_or(f64::NAN)
+    })
+}
+
+/// Compute drawing RSB directly in Rust (`counterpunch_core::metrics::drawing_rsb`).
+#[wasm_bindgen]
+pub fn doc_drawing_rsb(handle: u32, glyph_idx: usize, layer_idx: usize) -> f64 {
+    DOC_STORE.with(|cell| {
+        let mut store = cell.borrow_mut();
+        let Some(doc) = store.get_mut(handle) else {
+            return f64::NAN;
+        };
+        let Some(name) = doc.glyphs.get(glyph_idx).and_then(|s| s.name()).map(SmolStr::new) else {
+            return f64::NAN;
+        };
+        doc.with_layer(|layer| {
+            let Some(g) = layer.get_glyph(name.as_str()) else {
+                return f64::NAN;
+            };
+            let Some(d) = g.layers.get(layer_idx) else {
+                return f64::NAN;
+            };
+            counterpunch_core::metrics::drawing_rsb(layer, d)
+        })
+        .unwrap_or(f64::NAN)
+    })
+}
+
+/// Resolve effective LTR kerning between `(left_glyph, right_glyph)` at `station_id`.
+#[wasm_bindgen]
+pub fn doc_resolve_ltr_kerning(
+    handle: u32,
+    station_id: &str,
+    left_glyph: &str,
+    right_glyph: &str,
+) -> f64 {
+    DOC_STORE.with(|cell| {
+        let mut store = cell.borrow_mut();
+        let Some(doc) = store.get_mut(handle) else {
+            return 0.0;
+        };
+        doc.with_layer(|layer| {
+            counterpunch_core::kerning::resolve_ltr_kerning(
+                layer,
+                station_id,
+                left_glyph,
+                right_glyph,
+            )
+        })
+        .unwrap_or(0.0)
+    })
+}
+
+/// Calculate outline interpolation compatibility across a glyph's drawings in Rust.
+#[wasm_bindgen]
+pub fn doc_calculate_outline_compatibility(
+    handle: u32,
+    glyph_name: &str,
+) -> Result<String, JsValue> {
+    with_doc_mut_result(handle, || "null".to_string(), |doc| {
+        let res = doc
+            .with_layer(|layer| {
+                layer
+                    .get_glyph(glyph_name)
+                    .map(counterpunch_core::preflight::calculate_outline_compatibility)
+            })
+            .map_err(err_to_js)?;
+        serde_json::to_string(&res).map_err(err_to_js)
+    })
+}
+
+/// Preflight glyph deletions directly in Rust (`counterpunch_core::preflight`).
+#[wasm_bindgen]
+pub fn doc_preflight_delete_glyphs(
+    handle: u32,
+    names_json: &str,
+) -> Result<String, JsValue> {
+    let names = parse_string_list_json(names_json)?;
+    with_doc_mut_result(handle, || "null".to_string(), |doc| {
+        let res = doc
+            .with_layer(|layer| {
+                counterpunch_core::preflight::preflight_delete_glyphs(layer, &names)
+            })
+            .map_err(err_to_js)?;
+        serde_json::to_string(&res).map_err(err_to_js)
+    })
+}
+
+/// Preflight manual-to-automatic component conversion in Rust.
+#[wasm_bindgen]
+pub fn doc_preflight_manual_component_conversion(handle: u32) -> Result<String, JsValue> {
+    with_doc_mut_result(handle, || "null".to_string(), |doc| {
+        let res = doc
+            .with_layer(counterpunch_core::recomposition::preflight_manual_component_conversion)
+            .map_err(err_to_js)?;
+        serde_json::to_string(&res).map_err(err_to_js)
+    })
+}
+
+/// Convert matching manual components to automatic in Rust.
+#[wasm_bindgen]
+pub fn doc_convert_matching_manual_components(
+    handle: u32,
+    publish_mode: u8,
+) -> Result<String, JsValue> {
+    with_doc_mut_result(handle, || "[]".to_string(), |doc| {
+        let (converted, modified) = doc
+            .with_layer_mut(
+                counterpunch_core::recomposition::convert_matching_manual_components_to_automatic,
+            )
+            .map_err(err_to_js)?;
+        doc.bump_topology_revision();
+        publish_modified_glyphs_from_doc(doc, &modified, publish_mode);
+        serde_json::to_string(&converted).map_err(err_to_js)
+    })
+}

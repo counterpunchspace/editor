@@ -724,6 +724,11 @@ pub struct RustDoc {
     /// Cached `Arc<SharedUnifiedFont>` paired with the `revision` it was built for,
     /// enabling O(1) `with_layer` / `with_layer_mut` entry into `counterpunch-core`.
     pub cached_shared: Option<(u64, Arc<SharedUnifiedFont>)>,
+    /// Monotonic topology revision bumped on structural edits (glyph add/remove,
+    /// component/metrics-key changes), NOT on coordinate-only edits (node/anchor/width/LSB).
+    pub topology_revision: u64,
+    /// Cached reverse component & metrics-key dependency maps keyed by `topology_revision`.
+    pub cached_dep_maps: Option<(u64, Arc<crate::recomposition::DependencyMaps>)>,
 }
 
 impl RustDoc {
@@ -759,7 +764,32 @@ impl RustDoc {
             meta_revision: 1,
             cached_header: None,
             cached_shared: None,
+            topology_revision: 1,
+            cached_dep_maps: None,
         })
+    }
+
+    /// Return cached reverse component & metrics-key dependency maps in O(1) when
+    /// `topology_revision` has not changed.
+    pub fn dependency_maps(
+        &mut self,
+    ) -> Result<Arc<crate::recomposition::DependencyMaps>, String> {
+        if let Some((rev, ref cached)) = self.cached_dep_maps {
+            if rev == self.topology_revision {
+                return Ok(Arc::clone(cached));
+            }
+        }
+        let maps = self.with_layer(crate::recomposition::build_dependency_maps)?;
+        let arc = Arc::new(maps);
+        self.cached_dep_maps = Some((self.topology_revision, Arc::clone(&arc)));
+        Ok(arc)
+    }
+
+    /// Invalidate cached dependency maps (call on structural/component/metrics-key writes).
+    #[inline]
+    pub fn bump_topology_revision(&mut self) {
+        self.topology_revision += 1;
+        self.cached_dep_maps = None;
     }
 
     /// Return a cached `Arc<SharedUnifiedFont>` in O(1) when `revision` is unchanged.
@@ -924,6 +954,9 @@ impl RustDoc {
         }
 
         self.revision += 1;
+        if meta_changed || had_delete {
+            self.bump_topology_revision();
+        }
         if meta_changed {
             self.meta_revision += 1;
             self.cached_header = None;
@@ -1067,6 +1100,7 @@ impl RustDoc {
     pub fn upsert_glyph(&mut self, value: Value) {
         let slot = GlyphSlot::from_value(value);
         if let Some(name) = slot.name().map(SmolStr::new) {
+            self.bump_topology_revision();
             if let Some(&idx) = self.glyph_index.get(name.as_str()) {
                 self.glyphs[idx] = slot;
                 self.revision += 1;

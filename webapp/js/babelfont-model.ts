@@ -27,6 +27,13 @@ import {
     openRustDoc,
     registerRustDocForGC,
     retainRustDocToken,
+    runRustMoveAnchorAndCascade,
+    runRustRecomposeCascade,
+    runRustRecomposeForKerningGroupMembership,
+    runRustRecomposeForKerningPair,
+    runRustSetLsbAndCascade,
+    runRustSetRsbAndCascade,
+    runRustSetWidthAndCascade,
     unregisterRustDocForGC
 } from './rust-doc-store';
 import type { Babelfont } from './babelfont';
@@ -7392,8 +7399,47 @@ export class Anchor extends ArrayElementBase<AnchorData, Drawing> {
     }
 
     set x(value: number) {
-        this._setDataProp('x', value);
         const drawing = getDrawingForSelectableObject(this);
+        if (
+            drawing &&
+            (suppressModelRecordingDepth > 0 ||
+                !isModelTrackChangesEnabled(this))
+        ) {
+            const addr = (
+                drawing as unknown as {
+                    _getRustDocAddress?: () => {
+                        handle: number;
+                        glyphIdx: number;
+                        layerIdx: number;
+                    } | null;
+                }
+            )._getRustDocAddress?.();
+            if (addr) {
+                const mutated = runRustMoveAnchorAndCascade(
+                    addr.handle,
+                    addr.glyphIdx,
+                    addr.layerIdx,
+                    this._index,
+                    value,
+                    this.y,
+                    0
+                );
+                if (mutated) {
+                    drawing.invalidateLayoutCache();
+                    const font = drawing.getFont();
+                    for (const name of mutated) {
+                        const g = font?.findGlyph(name);
+                        if (g) {
+                            for (const d of g.drawings || []) {
+                                d.invalidateLayoutCache();
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+        this._setDataProp('x', value);
         drawing?.invalidateLayoutCache();
     }
 
@@ -7402,8 +7448,47 @@ export class Anchor extends ArrayElementBase<AnchorData, Drawing> {
     }
 
     set y(value: number) {
-        this._setDataProp('y', value);
         const drawing = getDrawingForSelectableObject(this);
+        if (
+            drawing &&
+            (suppressModelRecordingDepth > 0 ||
+                !isModelTrackChangesEnabled(this))
+        ) {
+            const addr = (
+                drawing as unknown as {
+                    _getRustDocAddress?: () => {
+                        handle: number;
+                        glyphIdx: number;
+                        layerIdx: number;
+                    } | null;
+                }
+            )._getRustDocAddress?.();
+            if (addr) {
+                const mutated = runRustMoveAnchorAndCascade(
+                    addr.handle,
+                    addr.glyphIdx,
+                    addr.layerIdx,
+                    this._index,
+                    this.x,
+                    value,
+                    0
+                );
+                if (mutated) {
+                    drawing.invalidateLayoutCache();
+                    const font = drawing.getFont();
+                    for (const name of mutated) {
+                        const g = font?.findGlyph(name);
+                        if (g) {
+                            for (const d of g.drawings || []) {
+                                d.invalidateLayoutCache();
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+        this._setDataProp('y', value);
         drawing?.invalidateLayoutCache();
     }
 
@@ -10259,7 +10344,36 @@ export class Drawing extends ArrayElementBase {
     set width(value: number) {
         assertModelMutationAllowed();
         assertFiniteDrawingMetric('width', value);
-        this._setDataProp('width', roundMetricValue(value));
+        const rounded = roundMetricValue(value);
+        if (
+            suppressModelRecordingDepth > 0 ||
+            !isModelTrackChangesEnabled(this)
+        ) {
+            const addr = this._getRustDocAddress();
+            if (addr) {
+                const mutated = runRustSetWidthAndCascade(
+                    addr.handle,
+                    addr.glyphIdx,
+                    addr.layerIdx,
+                    rounded,
+                    0
+                );
+                if (mutated) {
+                    this.invalidateLayoutCache();
+                    const font = this.getFont();
+                    for (const name of mutated) {
+                        const g = font?.findGlyph(name);
+                        if (g) {
+                            for (const d of g.drawings || []) {
+                                d.invalidateLayoutCache();
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+        this._setDataProp('width', rounded);
     }
 
     /**
@@ -10276,6 +10390,43 @@ export class Drawing extends ArrayElementBase {
     ): void {
         assertModelMutationAllowed();
         assertFiniteDrawingMetric(side, value);
+        if (
+            suppressModelRecordingDepth > 0 ||
+            !isModelTrackChangesEnabled(this)
+        ) {
+            const addr = this._getRustDocAddress();
+            if (addr) {
+                const mutated =
+                    side === 'left'
+                        ? runRustSetLsbAndCascade(
+                              addr.handle,
+                              addr.glyphIdx,
+                              addr.layerIdx,
+                              value,
+                              0
+                          )
+                        : runRustSetRsbAndCascade(
+                              addr.handle,
+                              addr.glyphIdx,
+                              addr.layerIdx,
+                              value,
+                              0
+                          );
+                if (mutated) {
+                    this.invalidateLayoutCache();
+                    const font = this.getFont();
+                    for (const name of mutated) {
+                        const g = font?.findGlyph(name);
+                        if (g) {
+                            for (const d of g.drawings || []) {
+                                d.invalidateLayoutCache();
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+        }
         withBridgeTransaction(
             getSidebearingTransactionLabel(side),
             'keyboard-sidebearing',
@@ -14950,6 +15101,46 @@ export class Font extends ModelBase {
         return this._glyphsReadOnly;
     }
 
+    private _tryRunRustRecomposeCascade(
+        seedGlyphNames: Iterable<string>,
+        stationId?: string
+    ): Set<string> | null {
+        if (this._docHandle <= 0) {
+            return null;
+        }
+        const seeds: string[] = [];
+        for (const name of seedGlyphNames) {
+            if (typeof name === 'string' && name.length > 0) {
+                seeds.push(name);
+            }
+        }
+        if (seeds.length === 0) {
+            return new Set();
+        }
+        try {
+            const mutated = runRustRecomposeCascade(
+                this._docHandle,
+                seeds,
+                stationId,
+                0
+            );
+            if (!mutated) {
+                return null;
+            }
+            for (const name of mutated) {
+                const glyph = this.findGlyph(name);
+                if (glyph) {
+                    for (const drawing of glyph.drawings || []) {
+                        drawing.invalidateLayoutCache();
+                    }
+                }
+            }
+            return new Set(mutated);
+        } catch {
+            return null;
+        }
+    }
+
     private rebuildAutomaticComposites(
         changedGlyphNames?: Set<string>,
         options?: {
@@ -14961,6 +15152,38 @@ export class Font extends ModelBase {
         }
     ): Set<string> {
         const startedAt = performance.now();
+        if (
+            this._docHandle > 0 &&
+            (suppressModelRecordingDepth > 0 || !this._trackChanges) &&
+            changedGlyphNames &&
+            changedGlyphNames.size > 0 &&
+            !options?.allowedGlyphNames &&
+            !options?.preserveGlyphNames &&
+            !options?.skipSelfGlyphNames
+        ) {
+            const preferredDrawingId = options?.preferredDrawingId ?? null;
+            const preferredSourceGlyphName =
+                options?.preferredSourceGlyphName ??
+                (changedGlyphNames.values().next().value as string | null);
+            const preferredStationId =
+                preferredDrawingId && preferredSourceGlyphName
+                    ? (this.findGlyph(preferredSourceGlyphName)
+                          ?.findDrawingById(preferredDrawingId)
+                          ?.getStation?.()?.id ?? undefined)
+                    : undefined;
+            const rustResult = this._tryRunRustRecomposeCascade(
+                changedGlyphNames,
+                preferredStationId
+            );
+            if (rustResult !== null) {
+                recordCompileBenchRecomposition(
+                    'rebuild',
+                    performance.now() - startedAt,
+                    { glyphCount: rustResult.size }
+                );
+                return rustResult;
+            }
+        }
         const rebuiltGlyphNames = new Set<string>();
         const queue =
             changedGlyphNames && changedGlyphNames.size > 0
@@ -15345,6 +15568,33 @@ export class Font extends ModelBase {
         firstKey: string,
         secondKey: string
     ): Set<string> {
+        if (
+            this._docHandle > 0 &&
+            (suppressModelRecordingDepth > 0 || !this._trackChanges)
+        ) {
+            try {
+                const mutated = runRustRecomposeForKerningPair(
+                    this._docHandle,
+                    firstKey,
+                    secondKey,
+                    undefined,
+                    0
+                );
+                if (mutated) {
+                    for (const name of mutated) {
+                        const glyph = this.findGlyph(name);
+                        if (glyph) {
+                            for (const drawing of glyph.drawings || []) {
+                                drawing.invalidateLayoutCache();
+                            }
+                        }
+                    }
+                    return new Set(mutated);
+                }
+            } catch {
+                // Fall back to TS path on partial mock fixtures.
+            }
+        }
         const reverseIndex = this._ensureReverseComponentIndex();
         const firstCandidates =
             this._collectCompositeCandidatesForKerningOperand(
@@ -15394,6 +15644,31 @@ export class Font extends ModelBase {
         }
         if (normalizedGlyphNames.size === 0) {
             return new Set();
+        }
+        if (
+            this._docHandle > 0 &&
+            (suppressModelRecordingDepth > 0 || !this._trackChanges)
+        ) {
+            try {
+                const mutated = runRustRecomposeForKerningGroupMembership(
+                    this._docHandle,
+                    Array.from(normalizedGlyphNames),
+                    0
+                );
+                if (mutated) {
+                    for (const name of mutated) {
+                        const glyph = this.findGlyph(name);
+                        if (glyph) {
+                            for (const drawing of glyph.drawings || []) {
+                                drawing.invalidateLayoutCache();
+                            }
+                        }
+                    }
+                    return new Set(mutated);
+                }
+            } catch {
+                // Fall back to TS path on partial mock fixtures.
+            }
         }
         const reverseIndex = this._ensureReverseComponentIndex();
         const candidateNames = new Set<string>();
@@ -15694,6 +15969,21 @@ export class Font extends ModelBase {
             !!options?.skipInitialAutomaticCompositeRebuild;
         const preserveGlyphNames = options?.preserveGlyphNames;
         try {
+            if (
+                this._docHandle > 0 &&
+                (suppressModelRecordingDepth > 0 || !this._trackChanges) &&
+                changedGlyphNames &&
+                changedGlyphNames.size > 0 &&
+                !options?.allowedGlyphNames &&
+                !options?.preserveGlyphNames &&
+                !skipCompositeRebuild
+            ) {
+                const rustResult =
+                    this._tryRunRustRecomposeCascade(changedGlyphNames);
+                if (rustResult !== null) {
+                    return rustResult;
+                }
+            }
             const allowedGlyphNames = options?.allowedGlyphNames;
             const filterGlyphNames = (
                 glyphNames: Iterable<string>

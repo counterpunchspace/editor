@@ -352,6 +352,26 @@ fn build_reverse_metrics_key_map(layer: &FontLayer) -> HashMap<SmolStr, Vec<Smol
 /// Recompute automatic composites and metrics-key dependents starting from `seed_glyphs`.
 ///
 /// When `station_filter` is `Some(sid)`, only drawings matching `sid` are updated
+/// Precomputed reverse component and metrics-key dependency maps so repeated
+/// live-drag cascades (60–120 FPS) skip rescanning all glyphs on every tick.
+#[derive(Debug, Clone, Default)]
+pub struct DependencyMaps {
+    pub comp_rev: HashMap<SmolStr, Vec<SmolStr>>,
+    pub metrics_rev: HashMap<SmolStr, Vec<SmolStr>>,
+}
+
+/// Build reverse component and metrics-key dependency maps for `layer`.
+pub fn build_dependency_maps(layer: &FontLayer) -> DependencyMaps {
+    DependencyMaps {
+        comp_rev: build_reverse_component_map(layer),
+        metrics_rev: build_reverse_metrics_key_map(layer),
+    }
+}
+
+/// Recompute all automatic composites and metrics-key dependents transitively
+/// affected by mutations to `seed_glyphs`.
+///
+/// When `station_filter` is `Some(sid)`, only drawings matching `sid` are updated
 /// (preserving multi-station isolation).
 ///
 /// Returns the set of glyph names whose drawings were mutated.
@@ -363,9 +383,24 @@ pub fn recompose_cascade(
     if seed_glyphs.is_empty() {
         return BTreeSet::new();
     }
+    let maps = build_dependency_maps(layer);
+    recompose_cascade_with_maps(layer, seed_glyphs, station_filter, &maps)
+}
 
-    let comp_rev = build_reverse_component_map(layer);
-    let metrics_rev = build_reverse_metrics_key_map(layer);
+/// Same as [`recompose_cascade`], but reuses precomputed [`DependencyMaps`] for
+/// O(affected_glyphs) live-drag ticks without rescanning the entire font.
+pub fn recompose_cascade_with_maps(
+    layer: &mut FontLayer,
+    seed_glyphs: &[SmolStr],
+    station_filter: Option<&str>,
+    maps: &DependencyMaps,
+) -> BTreeSet<SmolStr> {
+    if seed_glyphs.is_empty() {
+        return BTreeSet::new();
+    }
+
+    let comp_rev = &maps.comp_rev;
+    let metrics_rev = &maps.metrics_rev;
 
     let mut mutated: BTreeSet<SmolStr> = BTreeSet::new();
     let mut queue: VecDeque<SmolStr> = VecDeque::new();
