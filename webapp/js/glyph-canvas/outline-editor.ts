@@ -16864,6 +16864,56 @@ export class OutlineEditor {
         return isInPath;
     }
 
+    private findClosestNodeHit(
+        currentDrawingData: { shapes?: Babelfont.Shape[] } | null | undefined,
+        x: number,
+        y: number,
+        scaledHitRadius: number,
+        onCurveBias: number,
+        preferLaterOnTie: boolean
+    ): { point: Point | null; dist: number } {
+        let point: Point | null = null;
+        let bestDist = Infinity;
+        let bestScore = Infinity;
+
+        currentDrawingData?.shapes?.forEach(
+            (shape: Babelfont.Shape, contourIndex: number) => {
+                const contour = getEditableContour(shape);
+                if (!contour?.nodes?.length) return;
+
+                contour.nodes.forEach(
+                    (node: Babelfont.Node, nodeIndex: number) => {
+                        // Closed contours do not expose a Move start node in the editor.
+                        if (node.nodetype === 'Move' && contour.closed) return;
+
+                        const dist = Math.hypot(node.x - x, node.y - y);
+                        if (dist > scaledHitRadius) return;
+
+                        const score = isOnCurveNode(node)
+                            ? dist
+                            : dist + onCurveBias;
+                        const isBetterTie =
+                            score === bestScore &&
+                            (dist < bestDist ||
+                                (preferLaterOnTie &&
+                                    dist === bestDist &&
+                                    (!point ||
+                                        contourIndex > point.contourIndex ||
+                                        (contourIndex === point.contourIndex &&
+                                            nodeIndex > point.nodeIndex))));
+                        if (score < bestScore || isBetterTie) {
+                            bestScore = score;
+                            bestDist = dist;
+                            point = { contourIndex, nodeIndex };
+                        }
+                    }
+                );
+            }
+        );
+
+        return { point, dist: bestDist };
+    }
+
     updateHoveredPointAndAnchor(): void {
         const currentDrawingData = this.getCurrentDrawingDataFromStack();
         const scale = Math.max(this.glyphCanvas.viewportManager!.scale, 0.001);
@@ -16872,58 +16922,14 @@ export class OutlineEditor {
         const onCurveBias =
             APP_SETTINGS.OUTLINE_EDITOR.ON_CURVE_HIT_PREFERENCE / scale;
 
-        let bestPoint: Point | null = null;
-        let bestPointDist = Infinity;
-        let bestPointScore = Infinity;
-
-        if (currentDrawingData?.shapes) {
-            currentDrawingData.shapes.forEach(
-                (shape: Babelfont.Shape, contourIndex: number) => {
-                    const contour = getEditableContour(shape);
-                    if (!contour?.nodes?.length) {
-                        return;
-                    }
-
-                    contour.nodes.forEach(
-                        (node: Babelfont.Node, nodeIndex: number) => {
-                            // Closed contours do not expose a Move start node in the editor.
-                            if (node.nodetype === 'Move' && contour.closed) {
-                                return;
-                            }
-
-                            const dist = Math.hypot(
-                                node.x - glyphX,
-                                node.y - glyphY
-                            );
-                            if (dist > nodeHitRadius) {
-                                return;
-                            }
-
-                            const score = isOnCurveNode(node)
-                                ? dist
-                                : dist + onCurveBias;
-                            if (
-                                score < bestPointScore ||
-                                (score === bestPointScore &&
-                                    (dist < bestPointDist ||
-                                        (dist === bestPointDist &&
-                                            (!bestPoint ||
-                                                contourIndex >
-                                                    bestPoint.contourIndex ||
-                                                (contourIndex ===
-                                                    bestPoint.contourIndex &&
-                                                    nodeIndex >
-                                                        bestPoint.nodeIndex)))))
-                            ) {
-                                bestPointScore = score;
-                                bestPointDist = dist;
-                                bestPoint = { contourIndex, nodeIndex };
-                            }
-                        }
-                    );
-                }
-            );
-        }
+        let { point: bestPoint, dist: bestPointDist } = this.findClosestNodeHit(
+            currentDrawingData,
+            glyphX,
+            glyphY,
+            nodeHitRadius,
+            onCurveBias,
+            true
+        );
 
         let bestAnchorIndex: number | null = null;
         let bestAnchorDist = Infinity;
@@ -18211,59 +18217,20 @@ export class OutlineEditor {
         hitRadius?: number
     ): Point | null {
         const currentDrawingData = this.getCurrentDrawingDataFromStack();
-        if (!currentDrawingData?.shapes) {
-            return null;
-        }
-
-        const resolvedHitRadius = hitRadius ?? this.getNodeHitRadiusScreen();
+        const scale = Math.max(this.glyphCanvas.viewportManager!.scale, 0.001);
         const scaledHitRadius =
-            resolvedHitRadius /
-            Math.max(this.glyphCanvas.viewportManager!.scale, 0.001);
+            (hitRadius ?? this.getNodeHitRadiusScreen()) / scale;
         const onCurveBias =
-            APP_SETTINGS.OUTLINE_EDITOR.ON_CURVE_HIT_PREFERENCE /
-            Math.max(this.glyphCanvas.viewportManager!.scale, 0.001);
-        let bestScore = Infinity;
-        let bestDist = Infinity;
-        let bestPoint: Point | null = null;
+            APP_SETTINGS.OUTLINE_EDITOR.ON_CURVE_HIT_PREFERENCE / scale;
 
-        currentDrawingData.shapes.forEach(
-            (shape: Babelfont.Shape, contourIndex) => {
-                const contour = getEditableContour(shape);
-                if (!contour?.nodes?.length) {
-                    return;
-                }
-
-                contour.nodes.forEach(
-                    (node: Babelfont.Node, nodeIndex: number) => {
-                        if (node.nodetype === 'Move' && contour.closed) {
-                            return;
-                        }
-
-                        const dist = Math.hypot(
-                            node.x - glyphPoint.x,
-                            node.y - glyphPoint.y
-                        );
-                        if (dist > scaledHitRadius) {
-                            return;
-                        }
-
-                        const score = isOnCurveNode(node)
-                            ? dist
-                            : dist + onCurveBias;
-                        if (
-                            score < bestScore ||
-                            (score === bestScore && dist < bestDist)
-                        ) {
-                            bestScore = score;
-                            bestDist = dist;
-                            bestPoint = { contourIndex, nodeIndex };
-                        }
-                    }
-                );
-            }
-        );
-
-        return bestPoint;
+        return this.findClosestNodeHit(
+            currentDrawingData,
+            glyphPoint.x,
+            glyphPoint.y,
+            scaledHitRadius,
+            onCurveBias,
+            false
+        ).point;
     }
 
     private findClosestPathSegmentHitAt(

@@ -30,7 +30,11 @@ import {
     unregisterRustDocForGC
 } from './rust-doc-store';
 import type { Babelfont } from './babelfont';
-import type { RustBatchResult } from './font-manager';
+import type {
+    RustBatchDrawingTarget,
+    RustBatchMetadata,
+    RustBatchResult
+} from './font-manager';
 import {
     describeDrawingStationViolation,
     RestingDrawingWriteError,
@@ -927,33 +931,85 @@ export function withSuppressedMetricsKeyRecompute<T>(fn: () => T): T {
     }
 }
 
-export type InterpolationRustDrawingTarget = {
-    glyphName: string;
-    layerId: string;
-};
+export type InterpolationRustDrawingTarget = RustBatchDrawingTarget;
+export type InterpolationRustBatchMetadata = RustBatchMetadata;
 
-export type InterpolationRustBatchMetadata = {
-    changedGlyphs: string[];
-    layerTargets: InterpolationRustDrawingTarget[];
-    layerOperations: Array<{
-        glyphName: string;
-        layerId: string;
-        oldValue?: unknown;
-        newValue?: unknown;
-    }>;
-    mastersOperation?: {
-        oldValue?: unknown;
-        newValue: unknown;
-    } | null;
-    axesOperation?: {
-        oldValue?: unknown;
-        newValue: unknown;
-    } | null;
-    instancesOperation?: {
-        oldValue?: unknown;
-        newValue: unknown;
-    } | null;
-};
+function scanRawGlyphForReferenceHits(
+    rawGlyph: Record<string, unknown>,
+    matchesMetricsKey: (key: string | undefined) => boolean,
+    matchesComponentRef: (ref: string) => boolean,
+    stopOnAnyLayerHit = false
+): {
+    glyphLeftHit: boolean;
+    glyphRightHit: boolean;
+    drawingMetricsKeyHit: boolean;
+    componentRefHit: boolean;
+} {
+    const glyphFs = rawGlyph.format_specific as
+        Record<string, unknown> | undefined;
+    const glyphLeftHit = matchesMetricsKey(
+        normalizeMetricsKeyValue(
+            glyphFs?.[GLYPHS_GLYPH_METRIC_LEFT_KEY] as string | undefined
+        )
+    );
+    const glyphRightHit = matchesMetricsKey(
+        normalizeMetricsKeyValue(
+            glyphFs?.[GLYPHS_GLYPH_METRIC_RIGHT_KEY] as string | undefined
+        )
+    );
+    let drawingMetricsKeyHit = false;
+    let componentRefHit = false;
+    const rawLayers = Array.isArray(rawGlyph.layers) ? rawGlyph.layers : [];
+    for (let l = 0; l < rawLayers.length; l++) {
+        const rawLayer = rawLayers[l];
+        if (!rawLayer || typeof rawLayer !== 'object') {
+            continue;
+        }
+        if (!drawingMetricsKeyHit) {
+            const layerFs = rawLayer.format_specific as
+                Record<string, unknown> | undefined;
+            const leftLocal = localMetricsKeyStorageToPublic(
+                layerFs?.[GLYPHS_LAYER_METRIC_LEFT_KEY] as string | undefined
+            );
+            const rightLocal = localMetricsKeyStorageToPublic(
+                layerFs?.[GLYPHS_LAYER_METRIC_RIGHT_KEY] as string | undefined
+            );
+            if (matchesMetricsKey(leftLocal) || matchesMetricsKey(rightLocal)) {
+                drawingMetricsKeyHit = true;
+            }
+        }
+        if (
+            !componentRefHit &&
+            !(stopOnAnyLayerHit && drawingMetricsKeyHit) &&
+            Array.isArray(rawLayer.shapes)
+        ) {
+            for (let s = 0; s < rawLayer.shapes.length; s++) {
+                const rawShape = rawLayer.shapes[s];
+                if (!rawShape || typeof rawShape !== 'object') {
+                    continue;
+                }
+                const ref = rawShape.reference ?? rawShape.Component?.reference;
+                if (typeof ref === 'string' && matchesComponentRef(ref)) {
+                    componentRefHit = true;
+                    break;
+                }
+            }
+        }
+        if (
+            stopOnAnyLayerHit
+                ? drawingMetricsKeyHit || componentRefHit
+                : drawingMetricsKeyHit && componentRefHit
+        ) {
+            break;
+        }
+    }
+    return {
+        glyphLeftHit,
+        glyphRightHit,
+        drawingMetricsKeyHit,
+        componentRefHit
+    };
+}
 
 /**
  * A new axis plus copies of existing stations along it, committed as one
@@ -16481,68 +16537,16 @@ export class Font extends ModelBase {
                         value: string | undefined
                     ): string | undefined => replaceMetricsKey(value, lookup);
 
-                    const glyphFs = rawGlyph.format_specific as
-                        Record<string, unknown> | undefined;
-                    const rawLeftKey = normalizeMetricsKeyValue(
-                        glyphFs?.[GLYPHS_GLYPH_METRIC_LEFT_KEY] as
-                            string | undefined
-                    );
-                    const rawRightKey = normalizeMetricsKeyValue(
-                        glyphFs?.[GLYPHS_GLYPH_METRIC_RIGHT_KEY] as
-                            string | undefined
+                    const hits = scanRawGlyphForReferenceHits(
+                        rawGlyph,
+                        (key) => replaceGlyphMetricsKey(key) !== key,
+                        (ref) => replaceGlyphRef(ref) !== ref,
+                        true
                     );
                     const glyphMetricsChanged =
-                        replaceGlyphMetricsKey(rawLeftKey) !== rawLeftKey ||
-                        replaceGlyphMetricsKey(rawRightKey) !== rawRightKey;
-
-                    let drawingNeedsRewrite = false;
-                    const rawLayers = Array.isArray(rawGlyph.layers)
-                        ? rawGlyph.layers
-                        : [];
-                    for (let l = 0; l < rawLayers.length; l++) {
-                        const rawLayer = rawLayers[l];
-                        if (!rawLayer || typeof rawLayer !== 'object') {
-                            continue;
-                        }
-                        const layerFs = rawLayer.format_specific as
-                            Record<string, unknown> | undefined;
-                        const leftLocal = localMetricsKeyStorageToPublic(
-                            layerFs?.[GLYPHS_LAYER_METRIC_LEFT_KEY] as
-                                string | undefined
-                        );
-                        const rightLocal = localMetricsKeyStorageToPublic(
-                            layerFs?.[GLYPHS_LAYER_METRIC_RIGHT_KEY] as
-                                string | undefined
-                        );
-                        if (
-                            replaceGlyphMetricsKey(leftLocal) !== leftLocal ||
-                            replaceGlyphMetricsKey(rightLocal) !== rightLocal
-                        ) {
-                            drawingNeedsRewrite = true;
-                            break;
-                        }
-                        if (Array.isArray(rawLayer.shapes)) {
-                            for (let s = 0; s < rawLayer.shapes.length; s++) {
-                                const rawShape = rawLayer.shapes[s];
-                                if (!rawShape || typeof rawShape !== 'object') {
-                                    continue;
-                                }
-                                const ref =
-                                    rawShape.reference ??
-                                    rawShape.Component?.reference;
-                                if (
-                                    typeof ref === 'string' &&
-                                    replaceGlyphRef(ref) !== ref
-                                ) {
-                                    drawingNeedsRewrite = true;
-                                    break;
-                                }
-                            }
-                            if (drawingNeedsRewrite) {
-                                break;
-                            }
-                        }
-                    }
+                        hits.glyphLeftHit || hits.glyphRightHit;
+                    const drawingNeedsRewrite =
+                        hits.drawingMetricsKeyHit || hits.componentRefHit;
 
                     if (!glyphMetricsChanged && !drawingNeedsRewrite) {
                         continue;
@@ -16596,31 +16600,16 @@ export class Font extends ModelBase {
                     }
                 }
 
-                const renameGroups = (
-                    groups: Record<string, string[]> | undefined
-                ) =>
-                    groups &&
-                    Object.fromEntries(
-                        Object.entries(groups).map(([name, members]) => [
-                            name,
-                            members.map(replaceName)
-                        ])
-                    );
-                const nextFirstGroups = renameGroups(this.first_kern_groups);
-                if (
-                    !kerningGroupsEqual(this.first_kern_groups, nextFirstGroups)
-                ) {
-                    this.first_kern_groups = nextFirstGroups;
-                }
-                const nextSecondGroups = renameGroups(this.second_kern_groups);
-                if (
-                    !kerningGroupsEqual(
-                        this.second_kern_groups,
-                        nextSecondGroups
-                    )
-                ) {
-                    this.second_kern_groups = nextSecondGroups;
-                }
+                this._updateKerningGroups(
+                    (groups) =>
+                        groups &&
+                        Object.fromEntries(
+                            Object.entries(groups).map(([name, members]) => [
+                                name,
+                                members.map(replaceName)
+                            ])
+                        )
+                );
 
                 this._rewriteFeaturesCode(
                     replaceFeatureCode,
@@ -16680,6 +16669,21 @@ export class Font extends ModelBase {
             bridge.runAfterOutermostCommit(applyUiContext);
         } else {
             applyUiContext();
+        }
+    }
+
+    private _updateKerningGroups(
+        transform: (
+            groups: Record<string, string[]> | undefined
+        ) => Record<string, string[]> | undefined
+    ): void {
+        const nextFirst = transform(this.first_kern_groups);
+        if (!kerningGroupsEqual(this.first_kern_groups, nextFirst)) {
+            this.first_kern_groups = nextFirst;
+        }
+        const nextSecond = transform(this.second_kern_groups);
+        if (!kerningGroupsEqual(this.second_kern_groups, nextSecond)) {
+            this.second_kern_groups = nextSecond;
         }
     }
 
@@ -18923,78 +18927,16 @@ export class Font extends ModelBase {
                     ) {
                         continue;
                     }
-                    const glyphFs = rawGlyph.format_specific as
-                        Record<string, unknown> | undefined;
-                    const clearGlyphLeft = shouldClearMetricsKey(
-                        normalizeMetricsKeyValue(
-                            glyphFs?.[GLYPHS_GLYPH_METRIC_LEFT_KEY] as
-                                string | undefined
-                        )
+                    const hits = scanRawGlyphForReferenceHits(
+                        rawGlyph,
+                        shouldClearMetricsKey,
+                        (ref) => deletedNames.has(ref)
                     );
-                    const clearGlyphRight = shouldClearMetricsKey(
-                        normalizeMetricsKeyValue(
-                            glyphFs?.[GLYPHS_GLYPH_METRIC_RIGHT_KEY] as
-                                string | undefined
-                        )
-                    );
-                    let hasDrawingMetricsKeyHit = false;
-                    let hasComponentRefHit = false;
-                    const rawLayers = Array.isArray(rawGlyph.layers)
-                        ? rawGlyph.layers
-                        : [];
-                    for (let l = 0; l < rawLayers.length; l++) {
-                        const rawLayer = rawLayers[l];
-                        if (!rawLayer || typeof rawLayer !== 'object') {
-                            continue;
-                        }
-                        if (!hasDrawingMetricsKeyHit) {
-                            const layerFs = rawLayer.format_specific as
-                                Record<string, unknown> | undefined;
-                            const leftLocal = localMetricsKeyStorageToPublic(
-                                layerFs?.[GLYPHS_LAYER_METRIC_LEFT_KEY] as
-                                    string | undefined
-                            );
-                            const rightLocal = localMetricsKeyStorageToPublic(
-                                layerFs?.[GLYPHS_LAYER_METRIC_RIGHT_KEY] as
-                                    string | undefined
-                            );
-                            if (
-                                shouldClearMetricsKey(leftLocal) ||
-                                shouldClearMetricsKey(rightLocal)
-                            ) {
-                                hasDrawingMetricsKeyHit = true;
-                            }
-                        }
-                        if (
-                            !hasComponentRefHit &&
-                            Array.isArray(rawLayer.shapes)
-                        ) {
-                            for (let s = 0; s < rawLayer.shapes.length; s++) {
-                                const rawShape = rawLayer.shapes[s];
-                                if (!rawShape || typeof rawShape !== 'object') {
-                                    continue;
-                                }
-                                const ref =
-                                    rawShape.reference ??
-                                    rawShape.Component?.reference;
-                                if (
-                                    typeof ref === 'string' &&
-                                    deletedNames.has(ref)
-                                ) {
-                                    hasComponentRefHit = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if (hasDrawingMetricsKeyHit && hasComponentRefHit) {
-                            break;
-                        }
-                    }
                     if (
-                        !clearGlyphLeft &&
-                        !clearGlyphRight &&
-                        !hasDrawingMetricsKeyHit &&
-                        !hasComponentRefHit
+                        !hits.glyphLeftHit &&
+                        !hits.glyphRightHit &&
+                        !hits.drawingMetricsKeyHit &&
+                        !hits.componentRefHit
                     ) {
                         continue;
                     }
@@ -19002,19 +18944,19 @@ export class Font extends ModelBase {
                     if (!glyph) {
                         continue;
                     }
-                    if (clearGlyphLeft) {
+                    if (hits.glyphLeftHit) {
                         glyph.leftMetricsKey = undefined;
                     }
-                    if (clearGlyphRight) {
+                    if (hits.glyphRightHit) {
                         glyph.rightMetricsKey = undefined;
                     }
-                    if (hasDrawingMetricsKeyHit) {
+                    if (hits.drawingMetricsKeyHit) {
                         glyph._clearStoredDrawingMetricsKeysReferencing(
                             deletedNames,
                             this
                         );
                     }
-                    if (hasComponentRefHit) {
+                    if (hits.componentRefHit) {
                         glyph._removeStoredDrawingComponentReferences(
                             deletedNames
                         );
@@ -19050,9 +18992,7 @@ export class Font extends ModelBase {
                     }
                 }
 
-                const filterKernGroups = (
-                    groups: Record<string, string[]> | undefined
-                ): Record<string, string[]> | undefined => {
+                this._updateKerningGroups((groups) => {
                     if (!groups) return groups;
                     const next: Record<string, string[]> = {};
                     for (const [groupName, members] of Object.entries(groups)) {
@@ -19064,26 +19004,7 @@ export class Font extends ModelBase {
                         }
                     }
                     return next;
-                };
-                const nextFirstGroups = filterKernGroups(
-                    this.first_kern_groups
-                );
-                if (
-                    !kerningGroupsEqual(this.first_kern_groups, nextFirstGroups)
-                ) {
-                    this.first_kern_groups = nextFirstGroups;
-                }
-                const nextSecondGroups = filterKernGroups(
-                    this.second_kern_groups
-                );
-                if (
-                    !kerningGroupsEqual(
-                        this.second_kern_groups,
-                        nextSecondGroups
-                    )
-                ) {
-                    this.second_kern_groups = nextSecondGroups;
-                }
+                });
 
                 this._rewriteFeaturesCode(
                     (code) =>

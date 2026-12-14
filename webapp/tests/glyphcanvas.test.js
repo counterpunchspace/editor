@@ -6073,6 +6073,75 @@ describe('GlyphCanvas property panel metrics edits', () => {
         }
     });
 
+    test('PM-52: updatePropertiesUI refreshes property panel on skipAutoSelectMatchingDrawing unless mid-drag', async () => {
+        const container = document.createElement('div');
+        const propsSection = document.createElement('div');
+        container.appendChild(propsSection);
+        canvas.propertiesSection = propsSection;
+
+        canvas.outlineEditor.active = true;
+        canvas.outlineEditor._interactionState = { kind: 'idle' };
+        canvas.outlineEditor._activeDragCommitPromise = null;
+        canvas.outlineEditor.updateEditorTitleBar = jest.fn();
+        canvas.outlineEditor.updateDrawingSelection = jest.fn();
+        canvas.outlineEditor.autoSelectMatchingDrawing = jest.fn();
+        canvas.textRunEditor.selectedGlyphIndex = 0;
+        canvas.textRunEditor.shapedGlyphs = [
+            { g: 1, cl: 0, ax: 600, ay: 0, dx: 0, dy: 0 }
+        ];
+
+        const displaySpy = jest
+            .spyOn(canvas, 'displayStationsList')
+            .mockResolvedValue(undefined);
+        const panelSpy = jest
+            .spyOn(canvas, 'updatePropertyPanel')
+            .mockImplementation(() => {});
+
+        try {
+            // Not mid-drag: updatePropertyPanel runs on skipAutoSelectMatchingDrawing: true
+            await canvas.updatePropertiesUI({
+                skipAutoSelectMatchingDrawing: true
+            });
+            expect(
+                canvas.outlineEditor.updateDrawingSelection
+            ).toHaveBeenCalledTimes(1);
+            expect(panelSpy).toHaveBeenCalledTimes(1);
+            expect(
+                canvas.outlineEditor.autoSelectMatchingDrawing
+            ).not.toHaveBeenCalled();
+
+            // Mid-drag (draggingSomething): updatePropertyPanel is skipped
+            panelSpy.mockClear();
+            canvas.outlineEditor.updateDrawingSelection.mockClear();
+            canvas.outlineEditor._interactionState = { kind: 'dragging-point' };
+            expect(canvas.outlineEditor.draggingSomething).toBe(true);
+            await canvas.updatePropertiesUI({
+                skipAutoSelectMatchingDrawing: true
+            });
+            expect(
+                canvas.outlineEditor.updateDrawingSelection
+            ).toHaveBeenCalledTimes(1);
+            expect(panelSpy).not.toHaveBeenCalled();
+
+            // Mid-drag commit (isDragCommitInFlight): updatePropertyPanel is skipped
+            panelSpy.mockClear();
+            canvas.outlineEditor.updateDrawingSelection.mockClear();
+            canvas.outlineEditor._interactionState = { kind: 'idle' };
+            canvas.outlineEditor._activeDragCommitPromise = Promise.resolve();
+            expect(canvas.outlineEditor.isDragCommitInFlight).toBe(true);
+            await canvas.updatePropertiesUI({
+                skipAutoSelectMatchingDrawing: true
+            });
+            expect(
+                canvas.outlineEditor.updateDrawingSelection
+            ).toHaveBeenCalledTimes(1);
+            expect(panelSpy).not.toHaveBeenCalled();
+        } finally {
+            displaySpy.mockRestore();
+            panelSpy.mockRestore();
+        }
+    });
+
     test('committed sidebearing undo defers properties UI until its final anchored render', async () => {
         const { setupFontLoadingListener } = require('../js/glyph-canvas');
         setupFontLoadingListener();

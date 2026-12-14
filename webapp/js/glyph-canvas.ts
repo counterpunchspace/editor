@@ -6972,6 +6972,32 @@ class GlyphCanvas {
     /**
      * Prompt for an anchor name and add it at the captured canvas position.
      */
+    private alertIfAnchorNameExists(
+        drawing: Drawing,
+        name: string,
+        options?: { excludeIndices?: number[]; linkedDrawings?: Drawing[] }
+    ): boolean {
+        if (
+            this.drawingHasAnchorNamed(drawing, name, options?.excludeIndices)
+        ) {
+            window.alert(
+                `An anchor named “${name}” already exists on this drawing.`
+            );
+            return true;
+        }
+        if (
+            options?.linkedDrawings?.some((d) =>
+                this.drawingHasAnchorNamed(d, name)
+            )
+        ) {
+            window.alert(
+                `An anchor named “${name}” already exists on a linked drawing.`
+            );
+            return true;
+        }
+        return false;
+    }
+
     public async openAddAnchorDialogAt(position: {
         x: number;
         y: number;
@@ -6988,10 +7014,7 @@ class GlyphCanvas {
             return;
         }
 
-        if (this.drawingHasAnchorNamed(drawing, name)) {
-            window.alert(
-                `An anchor named “${name}” already exists on this drawing.`
-            );
+        if (this.alertIfAnchorNameExists(drawing, name)) {
             this.focusCanvasNextTick();
             return;
         }
@@ -7259,23 +7282,15 @@ class GlyphCanvas {
         }
         const { activeDrawing, glyphName } = resolved;
 
-        if (this.drawingHasAnchorNamed(activeDrawing, name)) {
-            window.alert(
-                `An anchor named “${name}” already exists on this drawing.`
-            );
+        const linkedDrawings = activeDrawing._getLinkedDrawings?.() || [];
+        if (
+            this.alertIfAnchorNameExists(activeDrawing, name, {
+                linkedDrawings
+            })
+        ) {
             return;
         }
-
-        const linkedDrawings = activeDrawing._getLinkedDrawings?.() || [];
         const targetDrawings = [activeDrawing, ...linkedDrawings];
-        for (const targetDrawing of linkedDrawings) {
-            if (this.drawingHasAnchorNamed(targetDrawing, name)) {
-                window.alert(
-                    `An anchor named “${name}” already exists on a linked drawing.`
-                );
-                return;
-            }
-        }
 
         const roundedX = Math.round(position.x);
         const roundedY = Math.round(position.y);
@@ -7575,10 +7590,13 @@ class GlyphCanvas {
             return;
         }
 
-        if (this.drawingHasAnchorNamed(drawing, nextName, [anchorIndex])) {
-            window.alert(
-                `An anchor named “${nextName}” already exists on this drawing.`
-            );
+        const linkedDrawings = drawing._getLinkedDrawings?.() || [];
+        if (
+            this.alertIfAnchorNameExists(drawing, nextName, {
+                excludeIndices: [anchorIndex],
+                linkedDrawings
+            })
+        ) {
             this.updatePropertyPanel();
             return;
         }
@@ -7588,17 +7606,6 @@ class GlyphCanvas {
         if (!glyphName) {
             this.updatePropertyPanel();
             return;
-        }
-
-        const linkedDrawings = drawing._getLinkedDrawings?.() || [];
-        for (const linkedDrawing of linkedDrawings) {
-            if (this.drawingHasAnchorNamed(linkedDrawing, nextName)) {
-                window.alert(
-                    `An anchor named “${nextName}” already exists on a linked drawing.`
-                );
-                this.updatePropertyPanel();
-                return;
-            }
         }
 
         await this.commitAndFinalizeDrawingMutation({
@@ -11610,6 +11617,12 @@ class GlyphCanvas {
             ) {
                 if (options?.skipAutoSelectMatchingDrawing) {
                     this.outlineEditor.updateDrawingSelection();
+                    if (
+                        !this.outlineEditor.draggingSomething &&
+                        !this.outlineEditor.isDragCommitInFlight
+                    ) {
+                        this.updatePropertyPanel();
+                    }
                     return;
                 }
                 if (

@@ -642,6 +642,17 @@ export type AddStationInterpolationLocation = {
     designLocation: DesignspaceLocation;
 };
 
+type SubsetCacheEntry = {
+    fontRef: WeakRef<object>;
+    topologyVersion: number;
+    changeVersion: number;
+    sparseHydrationSetVersion: number;
+    isHydrationSparse: boolean;
+    hydratedCount: number;
+    key: string;
+    result: string[];
+};
+
 type DrawingCacheUpdate = {
     glyphName: string;
     layerId: string;
@@ -4217,55 +4228,72 @@ class FontManager {
     }
 
     private _sparseHydrationSetVersion = 0;
-    private _derivedSubsetCache: {
-        fontRef: WeakRef<object>;
-        topologyVersion: number;
-        changeVersion: number;
-        sparseHydrationSetVersion: number;
-        isHydrationSparse: boolean;
-        hydratedCount: number;
-        text: string;
-        result: string[];
-    } | null = null;
-    private _constrainedSubsetCache: {
-        fontRef: WeakRef<object>;
-        topologyVersion: number;
-        changeVersion: number;
-        sparseHydrationSetVersion: number;
-        isHydrationSparse: boolean;
-        hydratedCount: number;
-        inputKey: string;
-        result: string[];
-    } | null = null;
+    private _derivedSubsetCache: SubsetCacheEntry | null = null;
+    private _constrainedSubsetCache: SubsetCacheEntry | null = null;
+
+    private readSubsetCache(
+        cache: SubsetCacheEntry | null,
+        fontModel: object | undefined,
+        isSparse: boolean,
+        hydratedCount: number,
+        key: string
+    ): string[] | null {
+        const tv = (fontModel as { topologyVersion?: unknown })
+            ?.topologyVersion;
+        if (
+            !fontModel ||
+            typeof tv !== 'number' ||
+            tv < 0 ||
+            !cache ||
+            cache.fontRef.deref() !== fontModel ||
+            cache.topologyVersion !== tv ||
+            cache.changeVersion !== (this.currentFont?.changeVersion ?? 0) ||
+            cache.sparseHydrationSetVersion !==
+                this._sparseHydrationSetVersion ||
+            cache.isHydrationSparse !== isSparse ||
+            cache.hydratedCount !== hydratedCount ||
+            cache.key !== key
+        ) {
+            return null;
+        }
+        return [...cache.result];
+    }
+
+    private buildSubsetCacheEntry(
+        fontModel: object | undefined,
+        isSparse: boolean,
+        hydratedCount: number,
+        key: string,
+        result: string[]
+    ): SubsetCacheEntry | null {
+        const tv = (fontModel as { topologyVersion?: unknown })
+            ?.topologyVersion;
+        if (!fontModel || typeof tv !== 'number' || tv < 0) return null;
+        return {
+            fontRef: new WeakRef(fontModel),
+            topologyVersion: tv,
+            changeVersion: this.currentFont?.changeVersion ?? 0,
+            sparseHydrationSetVersion: this._sparseHydrationSetVersion,
+            isHydrationSparse: isSparse,
+            hydratedCount,
+            key,
+            result
+        };
+    }
 
     constrainSubsetToHydratedGlyphs(glyphNames: string[]): string[] {
         const fontModel = this.currentFont?.fontModel;
         const isSparse = this.isHydrationSparse();
-        const topologyVersion =
-            typeof (fontModel as { topologyVersion?: unknown })
-                ?.topologyVersion === 'number'
-                ? (fontModel as { topologyVersion: number }).topologyVersion
-                : -1;
-        const changeVersion = this.currentFont?.changeVersion ?? 0;
-        const sparseHydrationSetVersion = this._sparseHydrationSetVersion;
         const hydratedList = this.getHydratedGlyphNames();
         const inputKey = glyphNames.join('\0');
-        if (
-            fontModel &&
-            topologyVersion >= 0 &&
-            this._constrainedSubsetCache &&
-            this._constrainedSubsetCache.fontRef.deref() === fontModel &&
-            this._constrainedSubsetCache.topologyVersion === topologyVersion &&
-            this._constrainedSubsetCache.changeVersion === changeVersion &&
-            this._constrainedSubsetCache.sparseHydrationSetVersion ===
-                sparseHydrationSetVersion &&
-            this._constrainedSubsetCache.isHydrationSparse === isSparse &&
-            this._constrainedSubsetCache.hydratedCount ===
-                hydratedList.length &&
-            this._constrainedSubsetCache.inputKey === inputKey
-        ) {
-            return [...this._constrainedSubsetCache.result];
-        }
+        const cached = this.readSubsetCache(
+            this._constrainedSubsetCache,
+            fontModel,
+            isSparse,
+            hydratedList.length,
+            inputKey
+        );
+        if (cached) return cached;
 
         const hydrated = new Set(hydratedList);
         if (!hydrated.size) {
@@ -4290,18 +4318,14 @@ class FontManager {
             const firstHydrated = [...hydrated][0];
             result = firstHydrated ? [firstHydrated] : [];
         }
-        if (fontModel && topologyVersion >= 0) {
-            this._constrainedSubsetCache = {
-                fontRef: new WeakRef(fontModel),
-                topologyVersion,
-                changeVersion,
-                sparseHydrationSetVersion,
-                isHydrationSparse: isSparse,
-                hydratedCount: hydratedList.length,
-                inputKey,
-                result
-            };
-        }
+        const entry = this.buildSubsetCacheEntry(
+            fontModel,
+            isSparse,
+            hydratedList.length,
+            inputKey,
+            result
+        );
+        if (entry) this._constrainedSubsetCache = entry;
         return [...result];
     }
 
@@ -5929,30 +5953,17 @@ class FontManager {
         }
 
         const isSparse = this.isHydrationSparse();
-        const topologyVersion =
-            typeof (fontModel as { topologyVersion?: unknown })
-                ?.topologyVersion === 'number'
-                ? (fontModel as { topologyVersion: number }).topologyVersion
-                : -1;
-        const changeVersion = this.currentFont?.changeVersion ?? 0;
-        const sparseHydrationSetVersion = this._sparseHydrationSetVersion;
         const hydratedCount = isSparse
             ? this.getHydratedGlyphNames().length
             : (fontModel.glyphs?.length ?? 0);
-        if (
-            topologyVersion >= 0 &&
-            this._derivedSubsetCache &&
-            this._derivedSubsetCache.fontRef.deref() === fontModel &&
-            this._derivedSubsetCache.topologyVersion === topologyVersion &&
-            this._derivedSubsetCache.changeVersion === changeVersion &&
-            this._derivedSubsetCache.sparseHydrationSetVersion ===
-                sparseHydrationSetVersion &&
-            this._derivedSubsetCache.isHydrationSparse === isSparse &&
-            this._derivedSubsetCache.hydratedCount === hydratedCount &&
-            this._derivedSubsetCache.text === text
-        ) {
-            return [...this._derivedSubsetCache.result];
-        }
+        const cached = this.readSubsetCache(
+            this._derivedSubsetCache,
+            fontModel,
+            isSparse,
+            hydratedCount,
+            text
+        );
+        if (cached) return cached;
 
         const subset: string[] = [];
         const seen = new Set<string>();
@@ -6092,18 +6103,14 @@ class FontManager {
             subset.filter((name) => name !== notdefName)
         );
 
-        if (topologyVersion >= 0) {
-            this._derivedSubsetCache = {
-                fontRef: new WeakRef(fontModel),
-                topologyVersion,
-                changeVersion,
-                sparseHydrationSetVersion,
-                isHydrationSparse: isSparse,
-                hydratedCount,
-                text,
-                result: subset
-            };
-        }
+        const entry = this.buildSubsetCacheEntry(
+            fontModel,
+            isSparse,
+            hydratedCount,
+            text,
+            subset
+        );
+        if (entry) this._derivedSubsetCache = entry;
         return [...subset];
     }
 
