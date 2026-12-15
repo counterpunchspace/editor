@@ -579,6 +579,23 @@ describe('arrow-key edit across a glyph model rebuild', () => {
             interpSpy.mockRestore();
         }
     });
+
+    test('PM-8: rebuildAutomaticCompositesForCurrentEditedGlyph preserves model format_specific when editor drawingData has empty {}', () => {
+        setUp({ withRebuildHook: true });
+        const drawingModel = modelDrawing();
+        drawingModel.format_specific = {
+            'com.schriftgestalt.Glyphs.metricLeft': '==+15',
+            'com.schriftgestalt.Glyphs.metricRight': '==-10'
+        };
+        canvas.outlineEditor.drawingData.format_specific = {};
+
+        canvas.outlineEditor.rebuildAutomaticCompositesForCurrentEditedGlyph();
+
+        expect(modelDrawing().format_specific).toEqual({
+            'com.schriftgestalt.Glyphs.metricLeft': '==+15',
+            'com.schriftgestalt.Glyphs.metricRight': '==-10'
+        });
+    });
 });
 
 describe('undo and redo notices', () => {

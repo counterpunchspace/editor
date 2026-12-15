@@ -52,7 +52,12 @@ import {
     installHistoryReplayNotices,
     showNotice
 } from '../font-windows/dialogs';
-import { drawingFingerprint, recordCollabTrace } from '../collab-trace';
+import {
+    canonicalDrawing,
+    describeDrawingDifference,
+    drawingFingerprint,
+    recordCollabTrace
+} from '../collab-trace';
 import { pushCollabIntegrityEvent } from '../cloud-collab-integrity-debug';
 import { beginLoadingCursor, endLoadingCursor } from '../loading-cursor';
 import {
@@ -3682,6 +3687,9 @@ export class OutlineEditor {
             this._dragType === 'point' &&
             this.isDraggingPoint &&
             !this.isDraggingComponent;
+        const hasNonEmptyFormatSpecific =
+            !!currentDrawingData.format_specific &&
+            Object.keys(currentDrawingData.format_specific).length > 0;
         const restingDrawing = toRestingDrawingJson(
             isPointOnlyDrag
                 ? { shapes: currentDrawingData.shapes }
@@ -3692,7 +3700,9 @@ export class OutlineEditor {
                       shapes: currentDrawingData.shapes,
                       anchors: currentDrawingData.anchors,
                       guides: currentDrawingData.guides,
-                      format_specific: currentDrawingData.format_specific
+                      ...(hasNonEmptyFormatSpecific && {
+                          format_specific: currentDrawingData.format_specific
+                      })
                   },
             {
                 existing: rawDrawing,
@@ -4691,10 +4701,22 @@ export class OutlineEditor {
                     if (guard && this.previewEditConflicts(guard)) {
                         // The documents changed this drawing under the pending
                         // edit; writing the editor's drawing would undo that.
+                        const currentModelDrawing =
+                            this.previewEditModelDrawing();
                         this.reportPreviewEditLost(
                             guard,
                             'conflict',
-                            'debounced-commit'
+                            'debounced-commit',
+                            {
+                                currentModel:
+                                    drawingFingerprint(currentModelDrawing),
+                                diffFromExpected: describeDrawingDifference(
+                                    canonicalDrawing(currentModelDrawing),
+                                    canonicalDrawing(
+                                        this.getCurrentDrawingDataFromStack()
+                                    )
+                                )
+                            }
                         );
                         return;
                     }
@@ -5366,9 +5388,11 @@ export class OutlineEditor {
                 ...(currentDrawingData.guides !== undefined && {
                     guides: currentDrawingData.guides
                 }),
-                ...(currentDrawingData.format_specific !== undefined && {
-                    format_specific: currentDrawingData.format_specific
-                })
+                ...(!!currentDrawingData.format_specific &&
+                    Object.keys(currentDrawingData.format_specific).length >
+                        0 && {
+                        format_specific: currentDrawingData.format_specific
+                    })
             });
         });
     }
@@ -5507,6 +5531,9 @@ export class OutlineEditor {
         // Bulk-sync the editor's working copy into the model drawing,
         // avoiding the expensive toJSON() round-trip that would
         // trigger layout recomputation for automatic-aligned drawings.
+        const shouldSyncFormatSpecific =
+            !!currentDrawingData.format_specific &&
+            Object.keys(currentDrawingData.format_specific).length > 0;
         drawingModel.syncFromEditorDrawingData({
             width: currentDrawingData.width,
             height: currentDrawingData.height,
@@ -5514,7 +5541,9 @@ export class OutlineEditor {
             shapes: currentDrawingData.shapes,
             anchors: currentDrawingData.anchors,
             guides: currentDrawingData.guides,
-            format_specific: currentDrawingData.format_specific
+            ...(shouldSyncFormatSpecific && {
+                format_specific: currentDrawingData.format_specific
+            })
         });
         const affectedGlyphNames = new Set<string>([glyphName]);
         const allowedGlyphNames = options?.allowedGlyphNames

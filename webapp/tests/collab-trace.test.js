@@ -154,4 +154,33 @@ describe('stored drawing drift', () => {
             drawingFingerprint(editorDrawing)
         );
     });
+
+    it('matches real RustDoc composite drawing after DrawingDataNormalizer and anchor nudge + syncFromEditorDrawingData', () => {
+        const {
+            DrawingDataNormalizer
+        } = require('../js/drawing-data-normalizer');
+        const { font } = setUp();
+        const oacute = font.findGlyph('oacute').drawings[0];
+        const normalized = DrawingDataNormalizer.normalize(
+            oacute.toJSON(),
+            false
+        );
+        expect(drawingFingerprint(oacute)).toBe(drawingFingerprint(normalized));
+
+        normalized.anchors.push({ name: 'fh214a_top', x: 270, y: 540 });
+        const expectedFp = drawingFingerprint(normalized);
+        withSuppressedModelRecording(() => {
+            oacute.syncFromEditorDrawingData({
+                width: normalized.width,
+                height: normalized.height,
+                vertWidth: normalized.vertWidth,
+                shapes: normalized.shapes,
+                anchors: normalized.anchors,
+                guides: normalized.guides,
+                format_specific: normalized.format_specific
+            });
+        });
+        const refreshed = font.findGlyph('oacute').findDrawingById(oacute.id);
+        expect(drawingFingerprint(refreshed)).toBe(expectedFp);
+    });
 });
