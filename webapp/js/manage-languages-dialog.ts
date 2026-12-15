@@ -5,6 +5,7 @@
  */
 
 import type { Font } from './babelfont-model';
+import { openConvertToCounterpunchDialog } from './convert-to-counterpunch-dialog';
 import { glyphDataIndex } from './glyph-data';
 import { normalizeAffineTransform } from './glyph-path-geometry';
 import { Logger } from './logger';
@@ -48,6 +49,7 @@ import {
     levelTokens,
     missingCharsForLanguage,
     readBackLanguagesState,
+    resolvePairedFigureSets,
     supportedLanguagesForSkill,
     type ChoiceState,
     type CyrillicTradKey,
@@ -602,10 +604,31 @@ export class ManageLanguagesDialog {
         const st = this.state!;
         const font = window.currentFontModel;
         const d = st.inspection.figureDetection;
-        const guess = guessFigureSet(d);
-        const have = FIGURE_SETS.filter((f) =>
-            st.inspection.glyphNames.has(`zero.${f.s}`)
-        );
+        const figAnalysis = st.inspection.parsedFeatures.figures;
+        const guess = guessFigureSet(d, figAnalysis);
+        const confirmedSets = FIGURE_SETS.filter((f) => st.lcg.sets[f.s]);
+        const defInfo = figAnalysis.bySuffix.get('');
+        const pairedSuffixes = defInfo
+            ? [...defInfo.sameHeightAs, ...defInfo.sameWidthAs].filter(Boolean)
+            : [];
+        let helperText = 'Your font has only one set of numbers.';
+        if (confirmedSets.length) {
+            helperText = `Your font already has ${escapeHtml(fmtList(confirmedSets.map((f) => f.label.toLowerCase())))} numbers, so the default 0–9 is one of the other sets.`;
+        } else if (pairedSuffixes.length && defInfo?.width) {
+            const pairList = pairedSuffixes
+                .map((suf) => `<code>zero${escapeHtml(suf)}</code>`)
+                .join(', ');
+            const otherWidth =
+                defInfo.width === 'proportional' ? 'tabular' : 'proportional';
+            helperText = `Your OpenType features pair default 0–9 (${defInfo.width}) with ${pairList} (${otherWidth}), but don’t specify whether they are lining or oldstyle. Confirm the default 0–9 to identify both sets.`;
+        } else if (pairedSuffixes.length && defInfo?.height) {
+            const pairList = pairedSuffixes
+                .map((suf) => `<code>zero${escapeHtml(suf)}</code>`)
+                .join(', ');
+            const otherHeight =
+                defInfo.height === 'lining' ? 'oldstyle' : 'lining';
+            helperText = `Your OpenType features pair default 0–9 (${defInfo.height}) with ${pairList} (${otherHeight}), but don’t specify whether they are proportional or tabular. Confirm the default 0–9 to identify both sets.`;
+        }
         const sampleSvg = renderFontGlyphsSvg(
             font,
             [
@@ -624,9 +647,10 @@ export class ManageLanguagesDialog {
             true
         );
         const cards = FIGURE_SETS.map((f) => {
-            const alreadyIn = st.inspection.glyphNames.has(`zero.${f.s}`);
+            const alreadyIn = st.lcg.sets[f.s];
+            const resolvedSuffix = figAnalysis.resolvedByKey[f.s] || `.${f.s}`;
             if (alreadyIn) {
-                return `<div class="ml-ccard ml-identify-opt is-already-in">
+                return `<div class="ml-ccard ml-identify-opt is-already-in" data-fig-card="${f.s}">
                     <div class="ml-ccard-top">
                         <span style="display:inline-flex;align-items:center;gap:6px"><span class="ml-tick on">✓</span> In font</span>
                         <button type="button" class="ml-mainbtn ml-reveal" tabindex="-1" style="margin-bottom:0">Make main</button>
@@ -634,10 +658,10 @@ export class ManageLanguagesDialog {
                     <div style="font-size:13px;font-weight:600">${escapeHtml(f.label)}</div>
                     <div>${this.svg(f.keys, 36, true)}</div>
                     <div style="font-size:11.5px;color:var(--text-secondary)">${escapeHtml(f.desc)}</div>
-                    <div class="ml-collapsible" style="font-size:11px;color:var(--text-muted);margin-top:auto;padding-top:4px">Found in font as <code>zero.${f.s}</code> … <code>nine.${f.s}</code></div>
+                    <div class="ml-collapsible" style="font-size:11px;color:var(--text-muted);margin-top:auto;padding-top:4px">Found in font as <code>zero${escapeHtml(resolvedSuffix)}</code> … <code>nine${escapeHtml(resolvedSuffix)}</code></div>
                 </div>`;
             }
-            return `<div role="button" tabindex="0" class="ml-ccard ml-identify-opt" data-identify="figures:${f.s}">
+            return `<div role="button" tabindex="0" class="ml-ccard ml-identify-opt" data-identify="figures:${f.s}" data-fig-card="${f.s}">
                 <div class="ml-ccard-top ml-reveal">
                     <span class="ml-reveal-in" style="display:inline-flex;align-items:center;gap:6px"><span class="ml-tick"></span> <span class="ml-reveal-in-label">Not in font</span></span>
                     <span class="ml-reveal-right"><button type="button" class="ml-mainbtn" tabindex="-1">Make main</button></span>
@@ -656,7 +680,7 @@ export class ManageLanguagesDialog {
                 <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px">
                     <div>
                         <div style="font-size:13.5px;font-weight:600">Which numbers did you draw as the default 0–9?</div>
-                        <div style="font-size:12px;color:var(--text-secondary);margin-top:2px">${have.length ? `Your font already has ${escapeHtml(fmtList(have.map((f) => f.label.toLowerCase())))} numbers, so the default 0–9 is one of the other sets.` : 'Your font has only one set of numbers.'}</div>
+                        <div style="font-size:12px;color:var(--text-secondary);margin-top:2px">${helperText}</div>
                     </div>
                     <span class="ml-pill ml-pill-warn">Identify</span>
                 </div>
@@ -808,7 +832,22 @@ export class ManageLanguagesDialog {
                         </div>
                     </div>
                     <nav class="ml-steps">${stepsHtml}</nav>
-                    <div class="ml-panel">${panelHtml}</div>
+                    <div class="ml-panel">${
+                        st.inspection.needsConvertToCounterpunch
+                            ? `<div class="ml-missing-banner" style="margin-bottom:12px">
+                                <div class="ml-missing-banner-text">
+                                    <div><strong>Convert to Counterpunch recommended first</strong></div>
+                                    <div style="color:var(--text-secondary)">${
+                                        st.inspection.featureSuffixRenameCount >
+                                        0
+                                            ? `This font has ${st.inspection.featureSuffixRenameCount} glyph${st.inspection.featureSuffixRenameCount === 1 ? '' : 's'} with non-Counterpunch feature suffixes. Run Convert to Counterpunch so Counterpunch can normalize them and keep your OpenType features in sync.`
+                                            : 'This font’s OpenType features are not yet managed by Counterpunch. Run Convert to Counterpunch first so Counterpunch can keep your features in sync.'
+                                    }</div>
+                                </div>
+                                <button type="button" class="dialog-button" data-open-convert>Convert to Counterpunch…</button>
+                            </div>`
+                            : ''
+                    }${panelHtml}</div>
                     <div class="ml-stepnav">${backBtn}${nextBtn}</div>
                 </section>
             </div>
@@ -1379,7 +1418,7 @@ export class ManageLanguagesDialog {
         }
 
         const el = target.closest<HTMLElement>(
-            '[data-skill],[data-step],[data-lang],[data-level],[data-region],[data-more],[data-main],[data-incl],[data-lcg],[data-ar],[data-open-review],[data-close-review],[data-close-dialog],[data-apply-languages],[data-comp],[data-add-missing],[data-targets-confirm],[data-identify]'
+            '[data-skill],[data-step],[data-lang],[data-level],[data-region],[data-more],[data-main],[data-incl],[data-lcg],[data-ar],[data-open-review],[data-close-review],[data-close-dialog],[data-apply-languages],[data-comp],[data-add-missing],[data-targets-confirm],[data-identify],[data-open-convert]'
         );
         if (!el) return;
         const d = el.dataset;
@@ -1469,6 +1508,15 @@ export class ManageLanguagesDialog {
                     const fig = opt as FigureSetKey;
                     this.state.lcg.def = fig;
                     this.state.lcg.sets[fig] = false;
+                    const paired = resolvePairedFigureSets(
+                        fig,
+                        this.state.inspection.parsedFeatures.figures
+                    );
+                    for (const f of FIGURE_SETS) {
+                        if (f.s !== fig && paired[f.s] !== undefined) {
+                            this.state.lcg.sets[f.s] = true;
+                        }
+                    }
                     this.state.appliedDef = fig;
                     this.state.inspection.hints.zero = fig;
                     delete this.state.onboard.figures;
@@ -1494,12 +1542,30 @@ export class ManageLanguagesDialog {
                 )) {
                     node.style.maxHeight = `${node.scrollHeight}px`;
                 }
+                const pairedAfterPick =
+                    qid === 'figures'
+                        ? resolvePairedFigureSets(
+                              opt as FigureSetKey,
+                              this.state.inspection.parsedFeatures.figures
+                          )
+                        : {};
                 for (const btn of card.querySelectorAll<HTMLElement>(
                     '.ml-identify-opt:not(.is-already-in)'
                 )) {
                     const isChosen = btn === el;
-                    btn.classList.add(isChosen ? 'is-chosen' : 'is-unchosen');
-                    if (isChosen) {
+                    const cardFigKey = btn.dataset.figCard as
+                        FigureSetKey | undefined;
+                    const isPairedIn =
+                        !isChosen &&
+                        Boolean(cardFigKey && pairedAfterPick[cardFigKey]);
+                    btn.classList.add(
+                        isChosen
+                            ? 'is-chosen'
+                            : isPairedIn
+                              ? 'is-already-in'
+                              : 'is-unchosen'
+                    );
+                    if (isChosen || isPairedIn) {
                         const tick = btn.querySelector('.ml-tick');
                         if (tick) {
                             tick.classList.add('on');
@@ -1509,10 +1575,12 @@ export class ManageLanguagesDialog {
                             '.ml-reveal-in-label'
                         );
                         if (inLabel) inLabel.textContent = 'In font';
-                        const right = btn.querySelector('.ml-reveal-right');
-                        if (right) {
-                            right.innerHTML =
-                                '<span class="ml-pill ml-pill-used">Main</span>';
+                        if (isChosen) {
+                            const right = btn.querySelector('.ml-reveal-right');
+                            if (right) {
+                                right.innerHTML =
+                                    '<span class="ml-pill ml-pill-used">Main</span>';
+                            }
                         }
                     }
                 }
@@ -1522,6 +1590,10 @@ export class ManageLanguagesDialog {
                 return;
             }
             commitIdentify();
+            return;
+        } else if (d.openConvert !== undefined) {
+            this.close();
+            void openConvertToCounterpunchDialog();
             return;
         } else if (d.openReview !== undefined) {
             this.reviewOpen = true;

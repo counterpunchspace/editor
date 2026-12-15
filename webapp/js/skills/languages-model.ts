@@ -17,6 +17,12 @@
 
 import type { CompositionOutput } from './composition-planner';
 import { ccmpShellNames } from './ccmp-shells';
+import {
+    parseFontFeatures,
+    planFeatureAwareSuffixRenames,
+    type FigureFeatureAnalysis,
+    type ParsedFeatures
+} from './feature-code-reader';
 import type {
     LanguageEntry,
     LanguagesCatalog,
@@ -524,6 +530,11 @@ export interface FontInspection {
     savedCompositionOutput: CompositionOutput | null;
     inferredCompositionOutput: CompositionOutput;
     figureDetection: FontFigureDetection | null;
+    parsedFeatures: ParsedFeatures;
+    /** Number of unconventional feature suffixes Convert to Counterpunch can normalize. */
+    featureSuffixRenameCount: number;
+    /** True when the font has features/suffixes that benefit from Convert to Counterpunch. */
+    needsConvertToCounterpunch: boolean;
 }
 
 export interface LanguagesState {
@@ -563,6 +574,7 @@ export interface FontLike {
     upm?: number;
     italicAngle?: number;
     features?: Parameters<typeof ccmpShellNames>[0];
+    counterpunchManagesFeatures?: boolean;
     stations?: Array<{
         id?: string;
         metrics?: object;
@@ -818,6 +830,32 @@ export function inspectFont(font: FontLike): FontInspection {
               ? familyName.dflt || Object.values(familyName)[0] || 'Untitled'
               : 'Untitled';
 
+    const encodedGlyphNames = new Set<string>();
+    for (const g of glyphs) {
+        if (g?.name && (g.codepoints || []).length > 0) {
+            encodedGlyphNames.add(g.name);
+        }
+    }
+    for (const entry of font._listSparseCatalogGlyphs?.() || []) {
+        if (entry?.name && (entry.codepoints || []).length > 0) {
+            encodedGlyphNames.add(entry.name);
+        }
+    }
+
+    const parsedFeatures = parseFontFeatures(font.features);
+    const featureSuffixRenames = planFeatureAwareSuffixRenames(
+        font.features,
+        glyphNames,
+        encodedGlyphNames
+    );
+    const hasAnyFeatures = Boolean(font.features?.features?.length);
+    const managesFeatures = font.counterpunchManagesFeatures === true;
+    const needsConvertToCounterpunch =
+        featureSuffixRenames.size > 0 ||
+        (hasAnyFeatures &&
+            !managesFeatures &&
+            font.counterpunchManagesFeatures !== undefined);
+
     return {
         name,
         glyphNames,
@@ -840,7 +878,10 @@ export function inspectFont(font: FontLike): FontInspection {
         ),
         savedCompositionOutput,
         inferredCompositionOutput,
-        figureDetection
+        figureDetection,
+        parsedFeatures,
+        featureSuffixRenameCount: featureSuffixRenames.size,
+        needsConvertToCounterpunch
     };
 }
 
@@ -955,15 +996,52 @@ export function computeMissingLanguageChars(
     };
 }
 
-export function guessFigureSet(det: FontFigureDetection | null): FigureSetKey {
-    if (!det) return 'lf';
-    return det.tabular
-        ? det.oldstyle
-            ? 'tosf'
-            : 'tf'
-        : det.oldstyle
-          ? 'osf'
-          : 'lf';
+export function resolvePairedFigureSets(
+    def: FigureSetKey,
+    figures: FigureFeatureAnalysis
+): Partial<Record<FigureSetKey, string>> {
+    const defWidth =
+        def === 'tf' || def === 'tosf' ? 'tabular' : 'proportional';
+    const defHeight = def === 'osf' || def === 'tosf' ? 'oldstyle' : 'lining';
+    const out: Partial<Record<FigureSetKey, string>> = {};
+    for (const info of figures.bySuffix.values()) {
+        if (!info.suffix) continue;
+        const w = info.width ?? (info.sameWidthAs.has('') ? defWidth : null);
+        const h = info.height ?? (info.sameHeightAs.has('') ? defHeight : null);
+        if (!w || !h) continue;
+        const key: FigureSetKey =
+            w === 'proportional'
+                ? h === 'lining'
+                    ? 'lf'
+                    : 'osf'
+                : h === 'lining'
+                  ? 'tf'
+                  : 'tosf';
+        if (key !== def && out[key] === undefined) {
+            out[key] = info.suffix;
+        }
+    }
+    return out;
+}
+
+export function guessFigureSet(
+    det: FontFigureDetection | null,
+    figures?: FigureFeatureAnalysis
+): FigureSetKey {
+    const defInfo = figures?.bySuffix.get('');
+    const tabular =
+        defInfo?.width === 'tabular'
+            ? true
+            : defInfo?.width === 'proportional'
+              ? false
+              : (det?.tabular ?? false);
+    const oldstyle =
+        defInfo?.height === 'oldstyle'
+            ? true
+            : defInfo?.height === 'lining'
+              ? false
+              : (det?.oldstyle ?? false);
+    return tabular ? (oldstyle ? 'tosf' : 'tf') : oldstyle ? 'osf' : 'lf';
 }
 
 export function freshLanguagesState(
@@ -1062,50 +1140,127 @@ export function readBackLanguagesState(
     const drawn = insp.drawnGlyphs;
     const lcgOn = LCG_SKILLS.some((k) => state.picks[k].length > 0);
 
-    // Numbers
-    const present = FIGURE_SETS.filter((f) => has.has(`zero.${f.s}`)).map(
-        (f) => f.s
-    );
-    for (const f of FIGURE_SETS) {
-        state.lcg.sets[f.s] = present.includes(f.s);
-    }
-    if (present.length === 3) {
-        const def = FIGURE_SETS.find((f) => !present.includes(f.s))!.s;
-        state.lcg.def = def;
-        state.appliedDef = def;
-        log.push(`Default numbers: ${def} (the only set without a suffix).`);
-    } else if (
-        insp.hints.zero &&
-        FIGURE_SETS.some((f) => f.s === insp.hints.zero)
-    ) {
-        const def = insp.hints.zero as FigureSetKey;
-        state.lcg.def = def;
-        state.appliedDef = def;
-        log.push(`Default numbers: ${def} (from stand-in hint).`);
-    } else if (lcgOn && drawn.has('zero')) {
-        state.onboard.figures = true;
-        state.lcg.def = guessFigureSet(insp.figureDetection);
-        log.push(
-            'Numbers: default 0–9 cannot be read from glyph names alone — please identify.'
+    // Numbers — prefer OpenType feature code (`tnum`/`pnum`/`onum`/`lnum`) over
+    // glyph-name suffixes so unconventional suffixes (`.tnum`, `.tlf`, etc.) are
+    // read accurately and `.tf` is never assumed to be lining without confirmation.
+    const figAnalysis = insp.parsedFeatures.figures;
+    const defFeatureResolved = figAnalysis.bySuffix.get('')?.resolved ?? null;
+    if (figAnalysis.hasFeatureRules) {
+        if (defFeatureResolved) {
+            state.lcg.def = defFeatureResolved;
+            state.appliedDef = defFeatureResolved;
+            for (const f of FIGURE_SETS) {
+                state.lcg.sets[f.s] =
+                    f.s !== defFeatureResolved &&
+                    figAnalysis.resolvedByKey[f.s] !== undefined;
+            }
+            log.push(
+                `Default numbers: ${defFeatureResolved} (from OpenType figure features).`
+            );
+        } else if (
+            insp.hints.zero &&
+            FIGURE_SETS.some((f) => f.s === insp.hints.zero)
+        ) {
+            const def = insp.hints.zero as FigureSetKey;
+            state.lcg.def = def;
+            state.appliedDef = def;
+            const paired = resolvePairedFigureSets(def, figAnalysis);
+            for (const f of FIGURE_SETS) {
+                state.lcg.sets[f.s] =
+                    f.s !== def &&
+                    (figAnalysis.resolvedByKey[f.s] !== undefined ||
+                        paired[f.s] !== undefined);
+            }
+            log.push(`Default numbers: ${def} (from stand-in hint).`);
+        } else if (lcgOn && drawn.has('zero')) {
+            // Only mark sets whose BOTH width and height are proven by feature code.
+            // Sets linked to default `0–9` with unknown height (e.g. `zero -> zero.tf`
+            // in `tnum` with no `onum`/`lnum`) stay unresolved until `0–9` is confirmed.
+            for (const f of FIGURE_SETS) {
+                state.lcg.sets[f.s] =
+                    figAnalysis.resolvedByKey[f.s] !== undefined &&
+                    figAnalysis.resolvedByKey[f.s] !== '';
+            }
+            state.onboard.figures = true;
+            state.lcg.def = guessFigureSet(insp.figureDetection, figAnalysis);
+            log.push(
+                'Numbers: feature code alone does not settle both width and height of default 0–9 — please identify.'
+            );
+        }
+    } else {
+        const present = FIGURE_SETS.filter((f) => has.has(`zero.${f.s}`)).map(
+            (f) => f.s
         );
+        for (const f of FIGURE_SETS) {
+            state.lcg.sets[f.s] = present.includes(f.s);
+        }
+        if (present.length === 3) {
+            const def = FIGURE_SETS.find((f) => !present.includes(f.s))!.s;
+            state.lcg.def = def;
+            state.appliedDef = def;
+            log.push(
+                `Default numbers: ${def} (the only set without a suffix).`
+            );
+        } else if (
+            insp.hints.zero &&
+            FIGURE_SETS.some((f) => f.s === insp.hints.zero)
+        ) {
+            const def = insp.hints.zero as FigureSetKey;
+            state.lcg.def = def;
+            state.appliedDef = def;
+            log.push(`Default numbers: ${def} (from stand-in hint).`);
+        } else if (lcgOn && drawn.has('zero')) {
+            state.onboard.figures = true;
+            state.lcg.def = guessFigureSet(insp.figureDetection);
+            log.push(
+                'Numbers: default 0–9 cannot be read from glyph names alone — please identify.'
+            );
+        }
     }
 
-    state.lcg.zero = has.has('zero.zero') || has.has('zero.slash');
-    state.lcg.fractions = has.has('zero.numr');
-    state.lcg.scripts = has.has('zero.sups') || has.has('zerosuperior');
-    state.lcg.smallcaps = [...has].some((n) => n.endsWith('.sc'));
-    state.lcg.caps = has.has('hyphen.case');
+    const parsed = insp.parsedFeatures;
+    state.lcg.zero =
+        has.has('zero.zero') ||
+        has.has('zero.slash') ||
+        (parsed.byTag.zero || []).some((r) => r.src === 'zero');
+    state.lcg.fractions =
+        has.has('zero.numr') ||
+        (parsed.byTag.numr || []).some((r) => r.src === 'zero');
+    state.lcg.scripts =
+        has.has('zero.sups') ||
+        has.has('zerosuperior') ||
+        (parsed.byTag.sups || []).some((r) => r.src === 'zero');
+    state.lcg.smallcaps =
+        [...has].some((n) => n.endsWith('.sc') || n.endsWith('.smcp')) ||
+        (parsed.byTag.smcp || []).length > 0;
+    state.lcg.caps =
+        has.has('hyphen.case') ||
+        (parsed.byTag.case || []).some(
+            (r) => r.dst.endsWith('.case') || r.dst.endsWith('.cap')
+        );
     for (const c of ARABIC_CONNECTIONS) {
         state.arabic[c.id] = has.has(c.glyphs[0]);
     }
 
-    // Shape choices
+    // Shape choices (check canonical `.locl<TAG>` names AND existing `feature locl` rules)
+    const optionLoclTags = (opt: PairOption): string[] =>
+        opt.alt
+            .map((n) => /\.locl([A-Z]{3,4})$/.exec(n)?.[1])
+            .filter((t): t is string => Boolean(t));
+
     for (const s of SHIPPED_SKILLS) {
         const pairs = PAIR_QUESTIONS[s.k] || [];
         for (const q of pairs) {
-            const withAlt = q.options.find((o) =>
-                o.alt.some((n) => has.has(n))
-            );
+            const withAlt = q.options.find((o) => {
+                if (o.alt.some((n) => has.has(n))) return true;
+                const tags = new Set(optionLoclTags(o));
+                return parsed.locl.some(
+                    (r) =>
+                        r.src === q.hint &&
+                        tags.has(r.language) &&
+                        has.has(r.dst)
+                );
+            });
             if (withAlt) {
                 const mainOpt = q.options.find((o) => o !== withAlt)!;
                 state.choices[q.id] = {
@@ -1136,8 +1291,18 @@ export function readBackLanguagesState(
     }
 
     // Polish kreska
+    const hasPolishLocl =
+        has.has('acutecomb.loclPLK') ||
+        parsed.locl.some(
+            (r) =>
+                r.language === 'PLK' &&
+                (r.src === 'acutecomb' ||
+                    r.src === 'Cacute' ||
+                    r.src === 'cacute') &&
+                has.has(r.dst)
+        );
     state.choices.polish = {
-        main: has.has('acutecomb.loclPLK') ? 'kreska' : 'same',
+        main: hasPolishLocl ? 'kreska' : 'same',
         alt: null,
         alts: {},
         confirmed: true
@@ -1145,12 +1310,13 @@ export function readBackLanguagesState(
     state.appliedMain.polish = state.choices.polish.main!;
 
     // Greek small caps
-    const alphaScComps = insp.components['alphatonos.sc'];
+    const alphaScComps =
+        insp.components['alphatonos.sc'] || insp.components['alphatonos.smcp'];
     const grScMain = alphaScComps
         ? alphaScComps.some((n) => /tonos|acute|oxia/.test(n))
             ? 'keep'
             : 'drop'
-        : has.has('tonoscomb.sc')
+        : has.has('tonoscomb.sc') || has.has('tonoscomb.smcp')
           ? 'keep'
           : 'drop';
     state.choices.gr_sc = {
@@ -1175,6 +1341,11 @@ export function readBackLanguagesState(
     for (const n of has) {
         const match = /-cy\.locl([A-Z]{3})$/.exec(n);
         if (match) loclTags.add(match[1]);
+    }
+    for (const r of parsed.locl) {
+        if ((r.script === 'cyrl' || r.src.includes('-cy')) && has.has(r.dst)) {
+            loclTags.add(r.language);
+        }
     }
     const tradKeys = Object.keys(CYRILLIC_TRADS) as CyrillicTradKey[];
     const tradAlts: Partial<Record<CyrillicTradKey, boolean>> = {};
@@ -1448,8 +1619,38 @@ export function computeLanguagesPlan(
         const extraFigSets = FIGURE_SETS.filter(
             (f) => f.s !== L.def && L.sets[f.s]
         );
+        // If existing feature code paired a suffixed set (e.g. `.tf` or `.tnum`)
+        // with default `0–9` and confirming `0–9` resolved it to a different
+        // canonical suffix (e.g. `.tosf`), rename those digits instead of duplicating.
+        const pairedByDef = !state.onboard.figures
+            ? resolvePairedFigureSets(
+                  L.def,
+                  state.inspection.parsedFeatures.figures
+              )
+            : {};
         for (const f of extraFigSets) {
-            for (const d of DIGITS) extraGlyphNames.add(`${d}.${f.s}`);
+            const existingSuffix = pairedByDef[f.s];
+            const canonicalSuffix = `.${f.s}`;
+            if (existingSuffix && existingSuffix !== canonicalSuffix) {
+                for (const d of DIGITS) {
+                    const from = `${d}${existingSuffix}`;
+                    const to = `${d}${canonicalSuffix}`;
+                    if (
+                        state.inspection.glyphNames.has(from) &&
+                        !state.inspection.glyphNames.has(to)
+                    ) {
+                        renames.set(from, to);
+                    }
+                }
+                changes.push({
+                    title: `${f.label} numbers: ${existingSuffix} → ${canonicalSuffix}`,
+                    lines: [
+                        `Renamed zero${existingSuffix} … nine${existingSuffix} to zero${canonicalSuffix} … nine${canonicalSuffix} to match your default 0–9.`
+                    ]
+                });
+            } else {
+                for (const d of DIGITS) extraGlyphNames.add(`${d}.${f.s}`);
+            }
             extras.push({ label: `${f.label} numbers`, count: 10 });
         }
         if (extraFigSets.length > 0) {

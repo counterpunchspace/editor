@@ -187,8 +187,19 @@ class LCGScriptsGenerator(_GlyphDrivenGenerator):
     def generate(self, batch: dict[str, Any], font: Any, context: dict[str, Any]) -> dict[str, Any]:
         del batch, context
         names = _glyph_name_set(font)
-        sups = [f"sub {d} by {d}.sups;" for d in _DIGITS if d in names and f"{d}.sups" in names]
-        subs = [f"sub {d} by {d}.subs;" for d in _DIGITS if d in names and f"{d}.subs" in names]
+        sups: list[str] = []
+        subs: list[str] = []
+        for d in _DIGITS:
+            if d not in names:
+                continue
+            if f"{d}.sups" in names:
+                sups.append(f"sub {d} by {d}.sups;")
+            elif f"{d}superior" in names:
+                sups.append(f"sub {d} by {d}superior;")
+            if f"{d}.subs" in names:
+                subs.append(f"sub {d} by {d}.subs;")
+            elif f"{d}inferior" in names:
+                subs.append(f"sub {d} by {d}inferior;")
         return {
             "blocks": [
                 {"block": "sups", "tag": "sups", "code": "\n".join(sups)},

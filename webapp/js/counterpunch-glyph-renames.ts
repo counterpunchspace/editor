@@ -6,6 +6,7 @@
 
 import { glyphDataIndex } from './glyph-data';
 import { getGlyphRenamePreflightErrors } from './rename-glyphs-preflight';
+import { planFeatureAwareSuffixRenames } from './skills/feature-code-reader';
 import { skillManager } from './skills/skill-manager';
 
 export interface RenameGlyphInput {
@@ -160,10 +161,32 @@ export async function planGlyphRenamesForFont(
     } catch {
         // A skill without the optional hook, or Python not ready: editor names only.
     }
+    const mergedExtra = new Map<string, string>(Object.entries(skillRenames));
+    const glyphNameSet = new Set<string>(
+        existingNames ? [...existingNames] : glyphs.map((g) => g.name)
+    );
+    const encodedGlyphNames = new Set<string>(
+        glyphs.filter((g) => (g.codepoints?.length ?? 0) > 0).map((g) => g.name)
+    );
+    const basePlusSkill = new Map<string, string>([
+        ...base.renames,
+        ...mergedExtra
+    ]);
+    const featureRenames = planFeatureAwareSuffixRenames(
+        font.features,
+        glyphNameSet,
+        encodedGlyphNames,
+        basePlusSkill
+    );
+    for (const [from, to] of featureRenames) {
+        if (!mergedExtra.has(from)) {
+            mergedExtra.set(from, to);
+        }
+    }
     return planCounterpunchGlyphRenames(
         glyphs,
         nameForCodepoint,
-        new Map(Object.entries(skillRenames)),
+        mergedExtra,
         existingNames
     );
 }

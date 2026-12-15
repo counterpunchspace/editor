@@ -240,7 +240,7 @@ const OPTION_ROWS: Array<{
         id: 'rename',
         title: 'Rename glyphs',
         description:
-            'Give encoded glyphs Counterpunch names and fix legacy names such as fathatan-ar.',
+            'Give encoded glyphs Counterpunch names, normalize OpenType feature suffixes (such as .locl, .smcp, or .tnum), and fix legacy names such as fathatan-ar.',
         checked: true
     },
     {

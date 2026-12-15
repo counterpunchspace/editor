@@ -8,8 +8,13 @@ const {
     SHIPPED_SKILLS,
     computeLanguagesPlan,
     computeMissingLanguageChars,
-    readBackLanguagesState
+    readBackLanguagesState,
+    resolvePairedFigureSets
 } = require('../js/skills/languages-model.ts');
+const {
+    parseFontFeatures,
+    planFeatureAwareSuffixRenames
+} = require('../js/skills/feature-code-reader.ts');
 
 const catalog = JSON.parse(
     fs.readFileSync(
@@ -18,11 +23,19 @@ const catalog = JSON.parse(
     )
 );
 
-function makeFont({ glyphs = [], settings = {}, italicAngle = 0 } = {}) {
+function makeFont({
+    glyphs = [],
+    settings = {},
+    italicAngle = 0,
+    features = undefined,
+    counterpunchManagesFeatures = undefined
+} = {}) {
     return {
         names: { familyName: { dflt: 'TestFont' } },
         italicAngle,
         glyphs,
+        features,
+        counterpunchManagesFeatures,
         getPluginSetting(pluginId, settingId) {
             return settings[`${pluginId}:${settingId}`];
         }
@@ -137,5 +150,195 @@ describe('languages model', () => {
             expect.arrayContaining(['locl', 'onum', 'zero', 'case'])
         );
         expect(plan.pickedCount).toBe(1);
+    });
+
+    test('tnum alone leaves lining vs oldstyle unresolved until user confirms 0–9', () => {
+        const digits = [
+            'zero',
+            'one',
+            'two',
+            'three',
+            'four',
+            'five',
+            'six',
+            'seven',
+            'eight',
+            'nine'
+        ];
+        const glyphs = [
+            ...digits.map((d, i) => ({
+                name: d,
+                codepoints: [0x30 + i],
+                drawings: [
+                    {
+                        width: 500 + i * 10,
+                        paths: [{ nodes: [{ x: 0, y: 700 }] }]
+                    }
+                ]
+            })),
+            ...digits.map((d) => ({
+                name: `${d}.tf`,
+                codepoints: [],
+                drawings: [
+                    { width: 600, paths: [{ nodes: [{ x: 0, y: 700 }] }] }
+                ]
+            }))
+        ];
+        const font = makeFont({
+            glyphs,
+            features: {
+                features: [
+                    [
+                        'tnum',
+                        {
+                            code: digits
+                                .map((d) => `sub ${d} by ${d}.tf;`)
+                                .join('\n')
+                        }
+                    ]
+                ]
+            },
+            settings: {
+                [`${LANGUAGES_PLUGIN_ID}:${LANGUAGES_TARGETS_SETTING}`]: {
+                    level: 'letters',
+                    targets: {
+                        latin: ['eng_Latn'],
+                        cyrillic: [],
+                        greek: [],
+                        arabic: []
+                    }
+                }
+            }
+        });
+
+        const state = readBackLanguagesState(font, catalog);
+        // Must NOT stamp Tabular lining as already in font before lining/oldstyle is confirmed!
+        expect(state.onboard.figures).toBe(true);
+        expect(state.lcg.sets.tf).toBe(false);
+        expect(state.lcg.sets.tosf).toBe(false);
+
+        // If user confirms default 0–9 is proportional oldstyle, paired `.tf` resolves to `tosf`
+        // and plans a rename `.tf` -> `.tosf`.
+        const pairedOsf = resolvePairedFigureSets(
+            'osf',
+            state.inspection.parsedFeatures.figures
+        );
+        expect(pairedOsf.tosf).toBe('.tf');
+        state.lcg.def = 'osf';
+        state.lcg.sets.tosf = true;
+        delete state.onboard.figures;
+        const plan = computeLanguagesPlan(state, catalog);
+        expect(plan.renames.get('zero.tf')).toBe('zero.tosf');
+        expect(plan.renames.get('nine.tf')).toBe('nine.tosf');
+    });
+
+    test('reads unconventional locl and feature suffixes and plans safe Convert to Counterpunch renames', () => {
+        const font = makeFont({
+            glyphs: [
+                {
+                    name: 'Eng',
+                    codepoints: [0x014a],
+                    drawings: [{ paths: [{ nodes: [{ x: 0, y: 0 }] }] }]
+                },
+                { name: 'Eng.sami', codepoints: [], drawings: [] },
+                {
+                    name: 'fourFarsi-ar',
+                    codepoints: [0x06f4],
+                    drawings: [{ paths: [{ nodes: [{ x: 0, y: 0 }] }] }]
+                },
+                { name: 'fourFarsi-ar.locl', codepoints: [], drawings: [] },
+                { name: 'be-cy', codepoints: [0x0431], drawings: [] },
+                { name: 'be-cy.loclSRBMKD', codepoints: [], drawings: [] },
+                { name: 'zero', codepoints: [0x30], drawings: [] },
+                { name: 'zero.tnum', codepoints: [], drawings: [] },
+                { name: 'zero.posf', codepoints: [], drawings: [] },
+                { name: 'zero.alt02', codepoints: [], drawings: [] },
+                { name: 'zero.numerator', codepoints: [], drawings: [] },
+                { name: 'zerosuperior', codepoints: [0x2070], drawings: [] },
+                { name: 'a', codepoints: [0x61], drawings: [] },
+                { name: 'a.smcp', codepoints: [], drawings: [] }
+            ],
+            features: {
+                features: [
+                    [
+                        'locl',
+                        {
+                            code: [
+                                'script latn;',
+                                'language NSM;',
+                                'sub Eng by Eng.sami;',
+                                'script arab;',
+                                'language URD;',
+                                'sub fourFarsi-ar by fourFarsi-ar.locl;',
+                                'script cyrl;',
+                                'language SRB;',
+                                'sub be-cy by be-cy.loclSRBMKD;',
+                                'language MKD;',
+                                'sub be-cy by be-cy.loclSRBMKD;'
+                            ].join('\n')
+                        }
+                    ],
+                    ['tnum', { code: 'sub zero by zero.tnum;' }],
+                    ['onum', { code: 'sub zero by zero.posf;' }],
+                    ['zero', { code: 'sub zero by zero.alt02;' }],
+                    ['numr', { code: 'sub zero by zero.numerator;' }],
+                    ['sups', { code: 'sub zero by zerosuperior;' }],
+                    ['smcp', { code: 'sub a by a.smcp;' }]
+                ]
+            },
+            counterpunchManagesFeatures: false,
+            settings: {
+                [`${LANGUAGES_PLUGIN_ID}:${LANGUAGES_TARGETS_SETTING}`]: {
+                    level: 'letters',
+                    targets: {
+                        latin: ['eng_Latn'],
+                        cyrillic: [],
+                        greek: [],
+                        arabic: ['urd_Arab']
+                    }
+                }
+            }
+        });
+
+        const parsed = parseFontFeatures(font.features);
+        expect(parsed.figures.resolvedByKey.lf).toBe('');
+        expect(parsed.figures.resolvedByKey.tf).toBe('.tnum');
+        expect(parsed.figures.resolvedByKey.osf).toBe('.posf');
+
+        const state = readBackLanguagesState(font, catalog);
+        expect(state.choices.eng.main).toBe('african');
+        expect(state.choices.eng.alt).toBe(true);
+        expect(state.choices.ar_num.main).toBe('persian');
+        expect(state.choices.ar_num.alt).toBe(true);
+        expect(state.lcg.def).toBe('lf');
+        expect(state.lcg.sets.tf).toBe(true);
+        expect(state.lcg.sets.osf).toBe(true);
+        expect(state.lcg.zero).toBe(true);
+        expect(state.lcg.fractions).toBe(true);
+        expect(state.lcg.smallcaps).toBe(true);
+        expect(state.inspection.needsConvertToCounterpunch).toBe(true);
+
+        const glyphNames = new Set(font.glyphs.map((g) => g.name));
+        const encoded = new Set(
+            font.glyphs
+                .filter((g) => g.codepoints.length > 0)
+                .map((g) => g.name)
+        );
+        const renames = planFeatureAwareSuffixRenames(
+            font.features,
+            glyphNames,
+            encoded
+        );
+        expect(renames.get('Eng.sami')).toBe('Eng.loclNSM');
+        expect(renames.get('fourFarsi-ar.locl')).toBe('fourFarsi-ar.loclURD');
+        expect(renames.get('zero.tnum')).toBe('zero.tf');
+        expect(renames.get('zero.posf')).toBe('zero.osf');
+        expect(renames.get('zero.alt02')).toBe('zero.zero');
+        expect(renames.get('zero.numerator')).toBe('zero.numr');
+        expect(renames.get('a.smcp')).toBe('a.sc');
+        // Shared across SRB + MKD -> NOT blindly renamed.
+        expect(renames.has('be-cy.loclSRBMKD')).toBe(false);
+        // Encoded glyph -> NEVER renamed by feature suffix.
+        expect(renames.has('zerosuperior')).toBe(false);
     });
 });
