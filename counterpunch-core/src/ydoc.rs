@@ -3532,6 +3532,87 @@ mod stage4b_tests {
             (278.0, 120.0)
         );
     }
+
+    #[test]
+    fn ct6_layer_order_preserved_across_delete_and_reverse_order_undo() {
+        let doc = Doc::with_client_id(11);
+        let make_drawing = |id: &str| {
+            serde_json::json!({
+                "id": id,
+                "width": 500,
+                "master": { "type": "DefaultForMaster", "master": "m1" },
+                "shapes": [],
+                "anchors": [],
+                "guides": []
+            })
+        };
+
+        // 1. Insert 3 drawings with reverse-lexicographical IDs via set_ypath.
+        {
+            let mut txn = doc.transact_mut();
+            let gmap = txn.get_or_insert_map("glyph");
+            gmap.insert(&mut txn, "name", Any::String("A".into()));
+            gmap.insert(&mut txn, "layers", MapPrelim::<Any>::new());
+            for id in ["z-rule1", "m-rule2", "a-rule3"] {
+                let d = make_drawing(id);
+                crate::ydoc_path::set_ypath(
+                    &mut txn,
+                    &gmap,
+                    &[serde_json::json!("layers"), serde_json::json!(id)],
+                    Some(&d),
+                    false,
+                )
+                .unwrap();
+            }
+        }
+
+        // 2. Delete "m-rule2" and "a-rule3".
+        {
+            let mut txn = doc.transact_mut();
+            let gmap = txn.get_or_insert_map("glyph");
+            for id in ["m-rule2", "a-rule3"] {
+                crate::ydoc_path::delete_ypath(
+                    &mut txn,
+                    &gmap,
+                    &[serde_json::json!("layers"), serde_json::json!(id)],
+                )
+                .unwrap();
+            }
+        }
+
+        // 3. Re-insert "a-rule3" first, then "m-rule2" (simulating reverse-order undo).
+        {
+            let mut txn = doc.transact_mut();
+            let gmap = txn.get_or_insert_map("glyph");
+            for id in ["a-rule3", "m-rule2"] {
+                let d = make_drawing(id);
+                crate::ydoc_path::set_ypath(
+                    &mut txn,
+                    &gmap,
+                    &[serde_json::json!("layers"), serde_json::json!(id)],
+                    Some(&d),
+                    false,
+                )
+                .unwrap();
+            }
+        }
+
+        // 4. Read back and assert exact original insertion order ["z-rule1", "m-rule2", "a-rule3"].
+        let txn = doc.transact();
+        let gmap = txn.get_map("glyph").unwrap();
+        let read_back = reconstruct_glyph_json(&txn, &gmap).expect("reconstruct_glyph_json");
+        let layer_ids: Vec<&str> = read_back["layers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            layer_ids,
+            vec!["z-rule1", "m-rule2", "a-rule3"],
+            "CT-6: undo must restore drawings in original layerOrder, not lexicographical UUID order"
+        );
+    }
 }
 
 
@@ -8466,12 +8547,14 @@ pub fn set_ypath(
 
     // Navigate to parent of target
     let mut cur = RawYContainer::Map(root.clone());
+    let mut parent_map: Option<yrs::MapRef> = None;
     let mut i = 0usize;
     while i < path.len() - 1 {
         let seg = &path[i];
         let seg_str = seg.as_str();
         match cur {
             RawYContainer::Map(map) => {
+                parent_map = Some(map.clone());
                 if let (PathSeg::Key(key), Some((by_id_key, order_key))) =
                     (seg, indexed_pair_keys(&seg_str))
                 {
@@ -8769,6 +8852,7 @@ pub fn set_ypath(
                 i += 1;
             }
             RawYContainer::Arr(arr) => {
+                parent_map = None;
                 let PathSeg::Index(idx) = seg else {
                     return Err(format!(
                         "MISSING_DRAWING:Cannot write {path_str}: {} has no entry {}.",
@@ -9058,6 +9142,30 @@ pub fn set_ypath(
                         apply_indexed_map_array(txn, &dm, "anchors", &anchors)?;
                         apply_indexed_map_array(txn, &dm, "guides", &guides)?;
                         write_drawing_format_specific(txn, &dm, fs.as_ref())?;
+                        if let Some(ref glyph_map) = parent_map {
+                            let layer_order: yrs::ArrayRef = match glyph_map.get(txn, "layerOrder") {
+                                Some(YValue::YArray(arr)) => arr,
+                                _ => {
+                                    let mut existing_ids: Vec<String> = map
+                                        .keys(txn)
+                                        .filter(|k| *k != last_str.as_str())
+                                        .map(str::to_string)
+                                        .collect();
+                                    existing_ids.sort();
+                                    let prelim: Vec<Any> = existing_ids
+                                        .into_iter()
+                                        .map(|id| Any::String(id.into()))
+                                        .collect();
+                                    glyph_map.insert(txn, "layerOrder", ArrayPrelim::from(prelim))
+                                }
+                            };
+                            let already_listed = layer_order.iter(txn).any(|v| {
+                                matches!(v, YValue::Any(Any::String(s)) if s.as_ref() == last_str.as_str())
+                            });
+                            if !already_listed {
+                                layer_order.push_back(txn, Any::String(last_str.clone().into()));
+                            }
+                        }
                         return Ok(late_maps);
                     }
                 }
