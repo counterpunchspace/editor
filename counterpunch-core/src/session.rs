@@ -485,6 +485,18 @@ impl SessionArena {
         serde_json::to_string(&font).map_err(|e| CoreError::Serialization(e.to_string()))
     }
 
+    /// Expand Glyphs 3 stroked paths into filled outlines across the font.
+    pub fn expand_strokes(&mut self, handle: FontHandle, remove_overlaps: bool) -> CoreResult<()> {
+        use babelfont::filters::{ExpandStrokes, FontFilter};
+        let slot = self.slot_mut_writable(handle, "expand_strokes")?;
+        let mut font = slot.layer.materialize_font(None);
+        ExpandStrokes::with_remove_overlaps(Vec::new(), remove_overlaps)
+            .apply(&mut font)
+            .map_err(|e| CoreError::InvalidArgument(e.to_string()))?;
+        slot.layer = FontLayer::from_base(Arc::new(font));
+        Ok(())
+    }
+
     fn slot(&self, handle: FontHandle) -> CoreResult<&FontSlot> {
         self.fonts
             .get(&handle)

@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
+from counterpunch_cyrillic.standin import StandInFontSource
+
 Lookup = Callable[[int], dict[str, Any] | None]
 
 _ABOVE_MARKS = {
@@ -21,6 +23,14 @@ class CyrillicCompositionProvider:
     claims = {"writing_scripts": ["Cyrillic"]}
     inherits = ["space.counterpunch.lcg"]
     version = "1.0.0"
+
+    def __init__(self) -> None:
+        self._standin: StandInFontSource | None = None
+
+    def drawings(self, names: list[str]) -> dict[str, Any]:
+        if self._standin is None:
+            self._standin = StandInFontSource("counterpunch_cyrillic", "cyrillic.babelfont")
+        return self._standin.drawings(names)
 
     def recipe(self, codepoint: int, lookup: Lookup) -> dict[str, Any] | None:
         cp = int(codepoint)

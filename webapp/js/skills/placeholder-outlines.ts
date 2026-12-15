@@ -333,18 +333,41 @@ async function flushPlaceholderLookups(): Promise<void> {
     if (!names.length) {
         return;
     }
+    const queryNames = new Set<string>(names);
+    const fallbackByName = new Map<string, string>();
+    const model = fontModel();
+    for (const name of names) {
+        const cps = model?.findGlyph?.(name)?.codepoints;
+        if (cps && cps.length === 1) {
+            const cp = cps[0];
+            const token =
+                cp <= 0xffff
+                    ? `uni${cp.toString(16).toUpperCase().padStart(4, '0')}`
+                    : `u${cp.toString(16).toUpperCase()}`;
+            if (!queryNames.has(token)) {
+                queryNames.add(token);
+            }
+            fallbackByName.set(name, token);
+        }
+    }
     let found: Record<string, GlyphDrawing> = {};
     try {
         const { skillManager } = await import('./skill-manager');
-        found = await skillManager.drawings(names);
+        found = await skillManager.drawings([...queryNames]);
     } catch {
         found = {};
     }
     for (const name of names) {
         hinted.add(name);
-    }
-    for (const [name, drawing] of Object.entries(found)) {
-        rememberPlaceholderDrawing(name, drawing);
+        const direct = found[name];
+        if (direct) {
+            rememberPlaceholderDrawing(name, direct);
+        } else {
+            const token = fallbackByName.get(name);
+            if (token && found[token]) {
+                rememberPlaceholderDrawing(name, found[token]);
+            }
+        }
     }
     (
         window as Window & { glyphCanvas?: { render?: () => void } }

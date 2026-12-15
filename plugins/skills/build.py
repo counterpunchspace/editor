@@ -29,8 +29,10 @@ PACKAGES = (
             "composition.py",
             "generator.py",
             "anchor_definitions.py",
+            "standin.py",
             "data/anchors.json",
             "data/overrides.json",
+            "data/latin.babelfont",
         ],
         "entry_points": (
             "[counterpunch_composition_plugins]\n"
@@ -68,7 +70,7 @@ PACKAGES = (
             "name": "Cyrillic Skill",
             "description": "Builds accented Cyrillic letters from base letters and marks, and supports East Slavic, Bulgarian, Serbian, and Macedonian regional styles.",
         },
-        "files": ["__init__.py", "composition.py"],
+        "files": ["__init__.py", "composition.py", "standin.py", "data/cyrillic.babelfont"],
         "entry_points": (
             "[counterpunch_composition_plugins]\n"
             "cyrillic = counterpunch_cyrillic:CyrillicCompositionProvider\n"
@@ -85,7 +87,7 @@ PACKAGES = (
             "name": "Greek Skill",
             "description": "Builds accented monotonic and polytonic Greek letters from base letters and marks.",
         },
-        "files": ["__init__.py", "composition.py"],
+        "files": ["__init__.py", "composition.py", "standin.py", "data/greek.babelfont"],
         "entry_points": (
             "[counterpunch_composition_plugins]\n"
             "greek = counterpunch_greek:GreekCompositionProvider\n"
