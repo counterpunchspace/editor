@@ -216,7 +216,9 @@ class AuthManager {
     }
 
     isLocalWebsiteURL(): boolean {
-        return this.websiteURL.startsWith('https://localhost:8788');
+        return /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\]):\d+/.test(
+            this.websiteURL
+        );
     }
 
     /**
@@ -364,14 +366,22 @@ class AuthManager {
     ): Promise<Response> {
         const isLocalWebsite = this.isLocalWebsiteURL();
         const maxAttempts = isLocalWebsite ? 4 : 1;
+        let localPort = '8788';
+        if (isLocalWebsite) {
+            try {
+                localPort = new URL(this.websiteURL).port || '8788';
+            } catch {
+                localPort = '8788';
+            }
+        }
         const localWebsiteCandidates = isLocalWebsite
             ? [
                   this.websiteURL,
-                  'https://localhost:8788',
-                  'https://127.0.0.1:8788',
-                  'http://localhost:8788',
-                  'http://127.0.0.1:8788',
-                  'http://[::1]:8788'
+                  `https://localhost:${localPort}`,
+                  `https://127.0.0.1:${localPort}`,
+                  `http://localhost:${localPort}`,
+                  `http://127.0.0.1:${localPort}`,
+                  `http://[::1]:${localPort}`
               ].filter((url, index, all) => all.indexOf(url) === index)
             : [this.websiteURL];
         let lastResponse: Response | null = null;

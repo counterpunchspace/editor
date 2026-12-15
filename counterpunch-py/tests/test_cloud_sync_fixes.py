@@ -809,3 +809,72 @@ def test_ct17_retryable_409_tail_full_reuses_seq_and_permanent_409_or_broken_jou
         with pytest.raises(RuntimeError, match="broken_journal"):
             session.push_shard_update("glyph:g-3", b"upd3")
     assert broken_calls == 1
+
+
+def test_ct21_inflight_push_seq_reuses_txn_id_on_same_payload_and_mints_fresh_on_new_payload() -> None:
+    """CT-21: Same payload retry reuses (seq, txn_id); different payload reuses seq with fresh txn_id."""
+    import io
+    import time
+    import urllib.error
+    from unittest.mock import patch
+
+    from counterpunch.cloud import CloudSession
+
+    session = CloudSession(
+        asset_id="asset-ct21",
+        api_token="api-tok",
+        api_url="https://counterpunch.space",
+        read_only=False,
+        room_token="tok",
+        room_url="https://rooms.counterpunch.space/r/asset-ct21",
+        room_token_acquired_at=time.monotonic(),
+    )
+
+    class FakeResp:
+        headers: dict[str, str] = {}
+
+        def read(self) -> bytes:
+            return b'{"ok":true}'
+
+        def __enter__(self) -> FakeResp:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            pass
+
+    seen: list[tuple[int, str]] = []
+
+    def fail_once_perm(req: Any, **kwargs: Any) -> FakeResp:
+        body = json.loads(req.data.decode("utf-8"))
+        seen.append((body["seq"], body["clientTransactionId"]))
+        raise urllib.error.HTTPError(
+            req.full_url,
+            409,
+            "Conflict",
+            {},
+            io.BytesIO(b'{"code":"clock_gap","retryable":false}'),
+        )
+
+    def ack_req(req: Any, **kwargs: Any) -> FakeResp:
+        body = json.loads(req.data.decode("utf-8"))
+        seen.append((body["seq"], body["clientTransactionId"]))
+        return FakeResp()
+
+    # 1. Fail on payload A -> caches (seq=1, txn_A, sha_A).
+    with patch("urllib.request.urlopen", side_effect=fail_once_perm):
+        with pytest.raises(RuntimeError, match="clock_gap"):
+            session._push_single_shard_update("glyph:g-1", b"payload-A", base_txn_id="txn-orig")
+    assert seen == [(1, "txn-orig")]
+
+    # 2. Retry with SAME payload A and a DIFFERENT base_txn_id -> must keep cached txn-orig & seq=1!
+    with patch("urllib.request.urlopen", side_effect=fail_once_perm):
+        with pytest.raises(RuntimeError, match="clock_gap"):
+            session._push_single_shard_update("glyph:g-1", b"payload-A", base_txn_id="txn-ignored")
+    assert seen[-1] == (1, "txn-orig")
+
+    # 3. Retry with DIFFERENT payload B -> must reuse seq=1, mint fresh txn_id, and clear on ack.
+    with patch("urllib.request.urlopen", side_effect=ack_req):
+        session._push_single_shard_update("glyph:g-1", b"payload-B")
+    assert seen[-1][0] == 1
+    assert seen[-1][1] != "txn-orig"
+    assert not session._inflight_push_seq

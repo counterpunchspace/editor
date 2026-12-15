@@ -1599,10 +1599,12 @@ export class FontCompilation {
                     );
                 }
             } finally {
-                this._inFlightSyncSharedFontCount = Math.max(
-                    0,
-                    this._inFlightSyncSharedFontCount - 1
-                );
+                if (this._workerDocCacheState.epoch === epoch) {
+                    this._inFlightSyncSharedFontCount = Math.max(
+                        0,
+                        this._inFlightSyncSharedFontCount - 1
+                    );
+                }
             }
         })();
         if (!options?.skipSyncTracking) this.trackWorkerDocumentSync(syncWork);
@@ -2401,6 +2403,7 @@ export class FontCompilation {
         this._docSyncPendingCount = 0;
         this._docSyncTail = null;
         this._docSyncFailedReason = undefined;
+        this._inFlightSyncSharedFontCount = 0;
         this._lastStoredFontFingerprint = null;
         this._storeFontJsonInFlight = null;
         this.lastEditingSubsetKey = null;

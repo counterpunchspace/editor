@@ -5180,47 +5180,17 @@ export class CloudAdapter {
     }
 }
 
-export interface CloudAdapter {
-    seedDocumentSet(
-        token: string,
-        roomUrl: string,
-        shards: EncodedShard[],
-        glyphCount: number,
-        options?: CloudShardIoOptions
-    ): Promise<CloudSeedDocumentSetResult>;
-    hydrateDocumentSet(
-        token: string,
-        roomUrl: string,
-        documentIds: string[],
-        options?: CloudShardIoOptions
-    ): Promise<Map<string, Uint8Array>>;
-    _teardownSocketForReconnect(options: {
-        reason: string;
-        ws?: WebSocket;
-        status?: { status: CloudConnectionStatus; detail: string };
-    }): void;
-    _reconnectAfterTimeout(options: {
-        reason: string;
-        detail: string;
-        ws?: WebSocket;
-    }): void;
-    _armInitialSyncTimeout(startedAt?: number, delayOverrideMs?: number): void;
-    _clearInitialSyncTimeout(): void;
-    _armOutboundAckTimeout(delayOverrideMs?: number): void;
-    _clearOutboundAckTimeout(): void;
-    _handleInitialSyncTimeout(): void;
-    _handleOutboundAckTimeout(seq: number): void;
-    _armAuthenticationTimeout(
-        ws: WebSocket,
-        startedAt?: number,
-        delayOverrideMs?: number
-    ): void;
-    _clearAuthenticationTimeout(): void;
-    _startLiveness(): void;
-    _stopLiveness(): void;
-    _sendPing(): void;
-    _checkLiveness(): void;
-}
+type OmitThisFromMethods<T> = {
+    [K in keyof T]: T[K] extends (...args: infer A) => infer R
+        ? (...args: A) => R
+        : T[K];
+};
+
+type CloudAdapterMixinMethods = OmitThisFromMethods<
+    typeof cloudAdapterTimeoutMethods & typeof cloudAdapterShardIoMethods
+>;
+
+export interface CloudAdapter extends CloudAdapterMixinMethods {}
 
 Object.assign(
     CloudAdapter.prototype,

@@ -618,33 +618,35 @@ async function handleTransferSubmit(form: HTMLFormElement): Promise<void> {
     });
 }
 
-async function handleCancelOwnershipTransfer(): Promise<void> {
+async function runSimpleShareMutation(
+    action: (cloudPlugin: NonNullable<Window['cloudPlugin']>) => Promise<void>,
+    notice: string,
+    confirmMessage?: string
+): Promise<void> {
     await runShareMutation({
-        confirmMessage: 'Cancel the pending ownership transfer?',
+        confirmMessage,
         run: async (cloudPlugin) => {
-            await cloudPlugin.cancelOwnershipTransfer();
-            return {
-                preserveInviteUrl: true,
-                notice: 'Ownership transfer canceled.'
-            };
+            await action(cloudPlugin);
+            return { preserveInviteUrl: true, notice };
         }
     });
 }
 
+async function handleCancelOwnershipTransfer(): Promise<void> {
+    await runSimpleShareMutation(
+        (cloudPlugin) => cloudPlugin.cancelOwnershipTransfer(),
+        'Ownership transfer canceled.',
+        'Cancel the pending ownership transfer?'
+    );
+}
+
 async function handleRevokeInvitation(invitationId: string): Promise<void> {
-    if (!invitationId) {
-        return;
-    }
-    await runShareMutation({
-        confirmMessage: 'Revoke this pending invitation?',
-        run: async (cloudPlugin) => {
-            await cloudPlugin.revokeInvitation(invitationId);
-            return {
-                preserveInviteUrl: true,
-                notice: 'Invitation revoked.'
-            };
-        }
-    });
+    if (!invitationId) return;
+    await runSimpleShareMutation(
+        (cloudPlugin) => cloudPlugin.revokeInvitation(invitationId),
+        'Invitation revoked.',
+        'Revoke this pending invitation?'
+    );
 }
 
 async function handleMemberRoleSubmit(form: HTMLFormElement): Promise<void> {
@@ -653,36 +655,20 @@ async function handleMemberRoleSubmit(form: HTMLFormElement): Promise<void> {
     const role = (
         roleSelect instanceof HTMLSelectElement ? roleSelect.value : 'viewer'
     ) as ShareRole;
-
-    if (!userId) {
-        return;
-    }
-
-    await runShareMutation({
-        run: async (cloudPlugin) => {
-            await cloudPlugin.updateMemberRole(userId, role);
-            return {
-                preserveInviteUrl: true,
-                notice: 'Member role updated.'
-            };
-        }
-    });
+    if (!userId) return;
+    await runSimpleShareMutation(
+        (cloudPlugin) => cloudPlugin.updateMemberRole(userId, role),
+        'Member role updated.'
+    );
 }
 
 async function handleRemoveMember(userId: string): Promise<void> {
-    if (!userId) {
-        return;
-    }
-    await runShareMutation({
-        confirmMessage: 'Remove this member from the shared font?',
-        run: async (cloudPlugin) => {
-            await cloudPlugin.removeMember(userId);
-            return {
-                preserveInviteUrl: true,
-                notice: 'Member removed.'
-            };
-        }
-    });
+    if (!userId) return;
+    await runSimpleShareMutation(
+        (cloudPlugin) => cloudPlugin.removeMember(userId),
+        'Member removed.',
+        'Remove this member from the shared font?'
+    );
 }
 
 /**

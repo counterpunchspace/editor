@@ -1288,6 +1288,14 @@ class GlyphCanvas {
         }
         return true;
     }
+    private finalizeOverviewGlyphsClipboardWrite(
+        prepared: NonNullable<
+            ReturnType<GlyphCanvas['prepareOverviewGlyphsClipboardWrite']>
+        >
+    ): void {
+        console.log(summarizeClipboardDocument(prepared.document));
+        this.rememberClipboardPasteKind('glyphs');
+    }
     private copySelectedOverviewGlyphsToClipboard(
         event?: ClipboardEvent | null
     ): boolean {
@@ -1302,8 +1310,7 @@ class GlyphCanvas {
             prepared.svgPaths,
             prepared.fontraOptions
         );
-        console.log(summarizeClipboardDocument(prepared.document));
-        this.rememberClipboardPasteKind('glyphs');
+        this.finalizeOverviewGlyphsClipboardWrite(prepared);
         return true;
     }
     rememberClipboardPasteKind(kind: ClipboardPasteKind): void {
@@ -1469,30 +1476,22 @@ class GlyphCanvas {
             !this.writePreparedOverviewGlyphsToClipboard(prepared, event)
         )
             return false;
-        if (event) {
-            void writeClipboardDocumentAsync(
-                prepared.document,
-                prepared.svgPaths,
-                prepared.fontraOptions
-            );
-        } else {
-            const wrote = await writeClipboardDocumentAsync(
-                prepared.document,
-                prepared.svgPaths,
-                prepared.fontraOptions
-            );
-            if (!wrote) {
-                window.alert?.('Unable to write the clipboard.');
-                return false;
-            }
+        const asyncWrite = writeClipboardDocumentAsync(
+            prepared.document,
+            prepared.svgPaths,
+            prepared.fontraOptions
+        );
+        if (!event && !(await asyncWrite)) {
+            window.alert?.('Unable to write the clipboard.');
+            return false;
         }
         if (window.currentFontModel !== fontBefore) return false;
-        console.log(summarizeClipboardDocument(prepared.document));
-        this.rememberClipboardPasteKind('glyphs');
+        this.finalizeOverviewGlyphsClipboardWrite(prepared);
         if (!fontBefore?.deleteGlyphs) return false;
-        const copiedGlyphNames = prepared.document.glyphs.map((g) => g.name);
         try {
-            fontBefore.deleteGlyphs(copiedGlyphNames);
+            fontBefore.deleteGlyphs(
+                prepared.document.glyphs.map((g) => g.name)
+            );
         } catch (error) {
             console.error('Failed to delete cut glyphs', error);
             reportRefusedEdit(error);
@@ -3507,7 +3506,6 @@ class GlyphCanvas {
         for (let i = 0; i < this.textRunEditor!.shapedGlyphs.length; i++) {
             const glyph = this.textRunEditor!.shapedGlyphs[i];
             const glyphId = glyph.g;
-            const xAdvance = glyph.ax || 0;
             const pos = this.textRunEditor!._getGlyphPosition(i);
             const x = pos.xPosition + (glyph.dx || 0);
             const y = pos.yOffset;
@@ -10952,8 +10950,10 @@ function scheduleDeferredFeaturesUiUpdate(): void {
     if (pendingDeferredFeaturesUiRaf) return;
     pendingDeferredFeaturesUiRaf = true;
     requestAnimationFrame(() => {
-        pendingDeferredFeaturesUiRaf = false;
-        void window.glyphCanvas?.featuresManager?.updateFeaturesUI?.();
+        setTimeout(() => {
+            pendingDeferredFeaturesUiRaf = false;
+            void window.glyphCanvas?.featuresManager?.updateFeaturesUI?.();
+        }, 0);
     });
 }
 
@@ -10961,19 +10961,22 @@ function scheduleDeferredPropertiesUiUpdate(): void {
     if (pendingDeferredPropertiesUiRaf) return;
     pendingDeferredPropertiesUiRaf = true;
     requestAnimationFrame(() => {
-        pendingDeferredPropertiesUiRaf = false;
-        const currentGc = window.glyphCanvas;
-        if (!currentGc) return;
-        const oe = currentGc.outlineEditor;
-        const skipAutoSelectMatchingDrawing = Boolean(
-            oe?.active &&
-            oe.selectedDrawingId &&
-            oe.drawingData &&
-            oe.findMatchingDrawingForActiveEdit?.()?.id === oe.selectedDrawingId
-        );
-        void currentGc.updatePropertiesUI({
-            skipAutoSelectMatchingDrawing
-        });
+        setTimeout(() => {
+            pendingDeferredPropertiesUiRaf = false;
+            const currentGc = window.glyphCanvas;
+            if (!currentGc) return;
+            const oe = currentGc.outlineEditor;
+            const skipAutoSelectMatchingDrawing = Boolean(
+                oe?.active &&
+                oe.selectedDrawingId &&
+                oe.drawingData &&
+                oe.findMatchingDrawingForActiveEdit?.()?.id ===
+                    oe.selectedDrawingId
+            );
+            void currentGc.updatePropertiesUI({
+                skipAutoSelectMatchingDrawing
+            });
+        }, 0);
     });
 }
 
@@ -11255,7 +11258,26 @@ function setupFontLoadingListener() {
                         if (gc.featuresManager) {
                             gc.featuresManager.editingFontBytes =
                                 detail.fontBytes;
-                            scheduleDeferredFeaturesUiUpdate();
+                            const rawIncSubsetKey =
+                                typeof detail?.subsetKey === 'string'
+                                    ? detail.subsetKey
+                                    : Array.isArray(detail?.subsetGlyphs)
+                                      ? detail.subsetGlyphs.join('\u001f')
+                                      : null;
+                            const incSubsetKey =
+                                rawIncSubsetKey !== null
+                                    ? `${typeof detail?.sparseTopologyVersion === 'number' ? detail.sparseTopologyVersion : ''}\0${rawIncSubsetKey}`
+                                    : null;
+                            const incSubsetUnchanged =
+                                incSubsetKey !== null &&
+                                gc._lastCompiledSubsetKey === incSubsetKey;
+                            if (
+                                detail?.editType === 'feature' ||
+                                detail?.changeSource === 'feature-code' ||
+                                !incSubsetUnchanged
+                            ) {
+                                scheduleDeferredFeaturesUiUpdate();
+                            }
                         }
                         return;
                     }
@@ -11306,12 +11328,16 @@ function setupFontLoadingListener() {
                         gc._lastCompiledAxesSignature !== null &&
                         gc._lastCompiledAxesSignature === currentAxesSignature;
                     gc._lastCompiledAxesSignature = currentAxesSignature;
-                    const currentSubsetKey =
+                    const rawSubsetKey =
                         typeof detail?.subsetKey === 'string'
                             ? detail.subsetKey
                             : Array.isArray(detail?.subsetGlyphs)
                               ? detail.subsetGlyphs.join('\u001f')
                               : null;
+                    const currentSubsetKey =
+                        rawSubsetKey !== null
+                            ? `${typeof detail?.sparseTopologyVersion === 'number' ? detail.sparseTopologyVersion : ''}\0${rawSubsetKey}`
+                            : null;
                     const subsetKeyUnchanged =
                         currentSubsetKey !== null &&
                         gc._lastCompiledSubsetKey === currentSubsetKey;
@@ -11387,7 +11413,11 @@ function setupFontLoadingListener() {
                     if (!isSidebearingSession && gc.hasPendingIdleViewLock())
                         gc.consumeIdleViewLockAfterReshape();
                     gc.renderSuppressed = false;
-                    if (deferFeaturesUiUpdate && gc.featuresManager)
+                    if (
+                        deferFeaturesUiUpdate &&
+                        gc.featuresManager &&
+                        !subsetKeyUnchanged
+                    )
                         scheduleDeferredFeaturesUiUpdate();
                     if (deferPropertiesUiUpdate)
                         scheduleDeferredPropertiesUiUpdate();

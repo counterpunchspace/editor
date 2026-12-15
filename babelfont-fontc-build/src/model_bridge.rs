@@ -1289,14 +1289,14 @@ pub fn doc_recompose_cascade(
     })
 }
 
-/// CW-20: Shared helper for single-drawing cascading edits in `model_bridge`.
+/// CW-20 / #10: Shared helper for single-drawing cascading edits in `model_bridge`.
 fn edit_drawing_and_cascade(
     handle: u32,
     glyph_idx: usize,
     layer_idx: usize,
     preserve_self: bool,
     publish_mode: u8,
-    edit: impl FnOnce(&mut counterpunch_core::FontLayer, &SmolStr, usize) -> (Option<String>, bool),
+    edit: impl FnOnce(&counterpunch_core::FontLayer, &mut babelfont::Glyph, usize) -> bool,
 ) -> Result<String, JsValue> {
     with_doc_mut_result(handle, || "[]".to_string(), |doc| {
         let Some(glyph_name) = doc
@@ -1310,7 +1310,16 @@ fn edit_drawing_and_cascade(
         let maps = doc.dependency_maps().map_err(err_to_js)?;
         let (cascaded, modified) = doc
             .with_layer_mut(|layer| {
-                let (station_id, changed) = edit(layer, &glyph_name, layer_idx);
+                let read_snap = layer.clone();
+                let mut station_id = None;
+                let mut changed = false;
+                if let Some(g) = layer.get_glyph_mut(glyph_name.as_str()) {
+                    if let Some(d) = g.layers.get(layer_idx) {
+                        station_id =
+                            counterpunch_core::metrics::drawing_station_id(d).map(str::to_string);
+                        changed = edit(&read_snap, g, layer_idx);
+                    }
+                }
                 if !changed {
                     return std::collections::BTreeSet::new();
                 }
@@ -1346,7 +1355,7 @@ fn edit_drawing_and_cascade(
                 out.push(s.as_str());
             }
         }
-        serde_json::to_string(&out).map_err(err_to_js)
+        to_json_js(&out)
     })
 }
 
@@ -1401,16 +1410,12 @@ pub fn doc_move_anchor_and_cascade(
     y: f64,
     publish_mode: u8,
 ) -> Result<String, JsValue> {
-    edit_drawing_and_cascade(handle, glyph_idx, layer_idx, false, publish_mode, |layer, glyph_name, l_idx| {
-        let mut station_id = None;
-        if let Some(d) = layer.get_glyph_mut(glyph_name.as_str()).and_then(|g| g.layers.get_mut(l_idx)) {
-            station_id = counterpunch_core::metrics::drawing_station_id(d).map(str::to_string);
-            if let Some(a) = d.anchors.get_mut(anchor_idx) {
-                a.x = x;
-                a.y = y;
-            }
+    edit_drawing_and_cascade(handle, glyph_idx, layer_idx, false, publish_mode, |_, g, l_idx| {
+        if let Some(a) = g.layers[l_idx].anchors.get_mut(anchor_idx) {
+            a.x = x;
+            a.y = y;
         }
-        (station_id, true)
+        true
     })
 }
 
@@ -1423,30 +1428,27 @@ pub fn doc_set_lsb_and_cascade(
     target_lsb: f64,
     publish_mode: u8,
 ) -> Result<String, JsValue> {
-    edit_drawing_and_cascade(handle, glyph_idx, layer_idx, true, publish_mode, |layer, glyph_name, l_idx| {
-        let read_snap = layer.clone();
-        let mut station_id = None;
-        let mut changed = false;
+    edit_drawing_and_cascade(handle, glyph_idx, layer_idx, true, publish_mode, |read_snap, g, l_idx| {
         let mut bg_shift: Option<(String, f64)> = None;
-        if let Some(g) = layer.get_glyph_mut(glyph_name.as_str()) {
-            if let Some(d) = g.layers.get_mut(l_idx) {
-                station_id = counterpunch_core::metrics::drawing_station_id(d).map(str::to_string);
-                if let Some(dx) = counterpunch_core::metrics::apply_direct_lsb_at_y_delta(
-                    &read_snap, d, target_lsb, None,
-                ) {
-                    changed = true;
-                    if let Some(ref bg_id) = d.background_layer_id {
-                        bg_shift = Some((bg_id.clone(), dx));
-                    }
-                }
+        let changed = if let Some(dx) = counterpunch_core::metrics::apply_direct_lsb_at_y_delta(
+            read_snap,
+            &mut g.layers[l_idx],
+            target_lsb,
+            None,
+        ) {
+            if let Some(ref bg_id) = g.layers[l_idx].background_layer_id {
+                bg_shift = Some((bg_id.clone(), dx));
             }
-            if let Some((bg_id, dx)) = bg_shift {
-                if let Some(bg_d) = g.layers.iter_mut().find(|l| l.id.as_deref() == Some(bg_id.as_str())) {
-                    counterpunch_core::metrics::translate_drawing_contents_x(bg_d, dx);
-                }
+            true
+        } else {
+            false
+        };
+        if let Some((bg_id, dx)) = bg_shift {
+            if let Some(bg_d) = g.layers.iter_mut().find(|l| l.id.as_deref() == Some(bg_id.as_str())) {
+                counterpunch_core::metrics::translate_drawing_contents_x(bg_d, dx);
             }
         }
-        (station_id, changed)
+        changed
     })
 }
 
@@ -1459,15 +1461,8 @@ pub fn doc_set_rsb_and_cascade(
     target_rsb: f64,
     publish_mode: u8,
 ) -> Result<String, JsValue> {
-    edit_drawing_and_cascade(handle, glyph_idx, layer_idx, true, publish_mode, |layer, glyph_name, l_idx| {
-        let read_snap = layer.clone();
-        let mut station_id = None;
-        let mut changed = false;
-        if let Some(d) = layer.get_glyph_mut(glyph_name.as_str()).and_then(|g| g.layers.get_mut(l_idx)) {
-            station_id = counterpunch_core::metrics::drawing_station_id(d).map(str::to_string);
-            changed = counterpunch_core::metrics::apply_direct_rsb(&read_snap, d, target_rsb);
-        }
-        (station_id, changed)
+    edit_drawing_and_cascade(handle, glyph_idx, layer_idx, true, publish_mode, |read_snap, g, l_idx| {
+        counterpunch_core::metrics::apply_direct_rsb(read_snap, &mut g.layers[l_idx], target_rsb)
     })
 }
 
@@ -1480,13 +1475,9 @@ pub fn doc_set_width_and_cascade(
     width: f64,
     publish_mode: u8,
 ) -> Result<String, JsValue> {
-    edit_drawing_and_cascade(handle, glyph_idx, layer_idx, true, publish_mode, |layer, glyph_name, l_idx| {
-        let mut station_id = None;
-        if let Some(d) = layer.get_glyph_mut(glyph_name.as_str()).and_then(|g| g.layers.get_mut(l_idx)) {
-            station_id = counterpunch_core::metrics::drawing_station_id(d).map(str::to_string);
-            d.width = width as f32;
-        }
-        (station_id, true)
+    edit_drawing_and_cascade(handle, glyph_idx, layer_idx, true, publish_mode, |_, g, l_idx| {
+        g.layers[l_idx].width = width as f32;
+        true
     })
 }
 
@@ -1502,18 +1493,14 @@ pub fn doc_move_node_and_cascade(
     y: f64,
     publish_mode: u8,
 ) -> Result<String, JsValue> {
-    edit_drawing_and_cascade(handle, glyph_idx, layer_idx, false, publish_mode, |layer, glyph_name, l_idx| {
-        let mut station_id = None;
-        if let Some(d) = layer.get_glyph_mut(glyph_name.as_str()).and_then(|g| g.layers.get_mut(l_idx)) {
-            station_id = counterpunch_core::metrics::drawing_station_id(d).map(str::to_string);
-            if let Some(babelfont::Shape::Path(p)) = d.shapes.get_mut(shape_idx) {
-                if let Some(n) = p.nodes.get_mut(node_idx) {
-                    n.x = x;
-                    n.y = y;
-                }
+    edit_drawing_and_cascade(handle, glyph_idx, layer_idx, false, publish_mode, |_, g, l_idx| {
+        if let Some(babelfont::Shape::Path(p)) = g.layers[l_idx].shapes.get_mut(shape_idx) {
+            if let Some(n) = p.nodes.get_mut(node_idx) {
+                n.x = x;
+                n.y = y;
             }
         }
-        (station_id, true)
+        true
     })
 }
 
@@ -2296,38 +2283,27 @@ struct YrsDocEntry {
     arrays: YrsRefTable<yrs::ArrayRef>,
     texts: YrsRefTable<yrs::TextRef>,
     next_ref_id: u32,
-    recording_updates: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    txn_depth: u32,
     recorded_updates: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
-    _update_sub: Option<yrs::Subscription>,
+    update_sub: Option<yrs::Subscription>,
     last_sync_revisions: Vec<String>,
 }
 
 impl YrsDocEntry {
     fn new(doc: yrs::Doc) -> Self {
-        let recording_updates = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let recorded_updates: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>> =
-            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let rec_flag = recording_updates.clone();
-        let rec_buf = recorded_updates.clone();
-        let sub = doc
-            .observe_update_v1(move |_txn, event| {
-                if rec_flag.load(std::sync::atomic::Ordering::Relaxed) && !event.update.is_empty()
-                {
-                    if let Ok(mut buf) = rec_buf.lock() {
-                        buf.push(event.update.clone());
-                    }
-                }
-            })
-            .ok();
+        // CW-43: Do NOT permanently register `doc.observe_update_v1` here;
+        // attach it lazily in `yrs_doc_begin_txn` and drop on `yrs_doc_end_txn`
+        // so `apply_update` outside transactions never allocates/encodes >1 MiB
+        // update buffers on `TransactionMut::drop`.
         Self {
             doc,
             maps: YrsRefTable::new(),
             arrays: YrsRefTable::new(),
             texts: YrsRefTable::new(),
             next_ref_id: 1,
-            recording_updates,
-            recorded_updates,
-            _update_sub: sub,
+            txn_depth: 0,
+            recorded_updates: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            update_sub: None,
             last_sync_revisions: Vec::new(),
         }
     }
@@ -2655,25 +2631,44 @@ pub fn yrs_doc_encode_snapshot_v1(handle: u32) -> Result<Vec<u8>, JsValue> {
 
 #[wasm_bindgen]
 pub fn yrs_doc_begin_txn(handle: u32) -> Result<(), JsValue> {
-    with_yrs_entry(handle, |entry| {
-        if let Ok(mut buf) = entry.recorded_updates.lock() {
-            buf.clear();
+    with_yrs_entry_mut(handle, |entry| {
+        if entry.txn_depth == 0 {
+            if let Ok(mut buf) = entry.recorded_updates.lock() {
+                buf.clear();
+            }
+            let rec_buf = entry.recorded_updates.clone();
+            entry.update_sub = entry
+                .doc
+                .observe_update_v1(move |_txn, event| {
+                    if !event.update.is_empty() {
+                        if let Ok(mut buf) = rec_buf.lock() {
+                            buf.push(event.update.clone());
+                        }
+                    }
+                })
+                .ok();
         }
-        entry
-            .recording_updates
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        entry.txn_depth = entry.txn_depth.saturating_add(1);
         Ok(())
     })
 }
 
 #[wasm_bindgen]
 pub fn yrs_doc_end_txn(handle: u32) -> Result<Vec<u8>, JsValue> {
-    with_yrs_entry(handle, |entry| {
-        entry
-            .recording_updates
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+    with_yrs_entry_mut(handle, |entry| {
+        if entry.txn_depth > 0 {
+            entry.txn_depth -= 1;
+        }
+        if entry.txn_depth > 0 {
+            return Ok(Vec::new());
+        }
+        entry.update_sub = None;
         let chunks: Vec<Vec<u8>> = match entry.recorded_updates.lock() {
-            Ok(mut buf) => std::mem::take(&mut *buf),
+            Ok(mut buf) => {
+                let taken = std::mem::take(&mut *buf);
+                buf.shrink_to_fit();
+                taken
+            }
             Err(_) => Vec::new(),
         };
         if chunks.is_empty() {
@@ -3697,5 +3692,71 @@ mod ct4_yrs_ref_tests {
         assert!(yrs_doc_destroy(handle));
         // Post-destroy release must be a safe no-op returning false.
         assert!(!yrs_doc_release_ref(handle, 0, map_id));
+    }
+
+    #[test]
+    fn cw43_lazy_observe_update_v1_handles_nested_txns_and_skips_outside_txn() {
+        let handle = yrs_doc_create(Some(4300.0), false);
+        let map_id = yrs_doc_get_map_ref(handle, "root").expect("root map");
+
+        // Outside begin_txn: no update_sub registered, edits record nothing.
+        YRS_DOC_ARENA.with(|arena| {
+            let borrow = arena.borrow();
+            let entry = borrow.get(&handle).expect("doc exists");
+            assert!(entry.update_sub.is_none());
+        });
+        yrs_map_set_json(handle, map_id, "outside", "1").expect("set outside");
+        YRS_DOC_ARENA.with(|arena| {
+            let borrow = arena.borrow();
+            let entry = borrow.get(&handle).expect("doc exists");
+            assert!(entry.recorded_updates.lock().unwrap().is_empty());
+        });
+
+        // Capture pre-txn state (contains "outside" at clock 0) so replay has
+        // the causal predecessor before replaying the nested-txn delta.
+        let pre_txn_state = yrs_doc_encode_state_v1(handle).expect("pre_txn_state");
+
+        // Nested begin_txn / end_txn: inner end_txn returns empty, outer returns merged update and drops subscription.
+        yrs_doc_begin_txn(handle).expect("outer begin");
+        yrs_map_set_json(handle, map_id, "a", "10").expect("set a");
+        yrs_doc_begin_txn(handle).expect("inner begin");
+        yrs_map_set_json(handle, map_id, "b", "20").expect("set b");
+        let inner_bytes = yrs_doc_end_txn(handle).expect("inner end");
+        assert!(inner_bytes.is_empty(), "inner end_txn must defer flush to outer end_txn");
+        let outer_bytes = yrs_doc_end_txn(handle).expect("outer end");
+        assert!(!outer_bytes.is_empty(), "outer end_txn must return merged update bytes");
+
+        YRS_DOC_ARENA.with(|arena| {
+            let borrow = arena.borrow();
+            let entry = borrow.get(&handle).expect("doc exists");
+            assert!(entry.update_sub.is_none(), "CW-43: update_sub must be dropped when txn_depth == 0");
+            assert_eq!(entry.txn_depth, 0);
+        });
+
+        // Replay pre_txn_state then outer_bytes onto a fresh doc and verify both nested keys arrived.
+        let replay = yrs::Doc::new();
+        {
+            use yrs::updates::decoder::Decode;
+            let mut txn = replay.transact_mut();
+            txn.apply_update(yrs::Update::decode_v1(&pre_txn_state).expect("decode pre"));
+        }
+        {
+            let rmap = replay.get_or_insert_map("root");
+            let rtxn = replay.transact();
+            assert!(rmap.get(&rtxn, "outside").is_some());
+            assert!(rmap.get(&rtxn, "a").is_none());
+            assert!(rmap.get(&rtxn, "b").is_none());
+        }
+        {
+            use yrs::updates::decoder::Decode;
+            let mut txn = replay.transact_mut();
+            txn.apply_update(yrs::Update::decode_v1(&outer_bytes).expect("decode"));
+        }
+        let rmap = replay.get_or_insert_map("root");
+        let rtxn = replay.transact();
+        assert!(rmap.get(&rtxn, "a").is_some());
+        assert!(rmap.get(&rtxn, "b").is_some());
+
+        assert!(yrs_doc_destroy(handle));
     }
 }

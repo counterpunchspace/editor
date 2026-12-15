@@ -1,9 +1,5 @@
 // Design utilities for color manipulation and visual styling
 
-import { Logger } from './logger';
-
-const console = new Logger('Design');
-
 function parseRgbaOrHex(
     colorString: string
 ): { r: number; g: number; b: number; a: number } | null {
@@ -148,46 +144,24 @@ export function toRgba(colorString: string): string {
         return `rgba(${r}, ${g}, ${b}, 1)`;
     }
 
-    // 8-digit hex with alpha (#RRGGBBAA)
-    const hex8Match = colorString.match(/^#([0-9a-fA-F]{8})$/);
-    if (hex8Match) {
-        const hex = hex8Match[1];
-        const r = parseInt(hex.substr(0, 2), 16);
-        const g = parseInt(hex.substr(2, 2), 16);
-        const b = parseInt(hex.substr(4, 2), 16);
-        const a = parseInt(hex.substr(6, 2), 16) / 255;
-        return `rgba(${r}, ${g}, ${b}, ${a.toFixed(3)})`;
-    }
-
-    // 6-digit hex (#RRGGBB) - alpha=1
-    const hex6Match = colorString.match(/^#([0-9a-fA-F]{6})$/);
-    if (hex6Match) {
-        const hex = hex6Match[1];
-        const r = parseInt(hex.substr(0, 2), 16);
-        const g = parseInt(hex.substr(2, 2), 16);
-        const b = parseInt(hex.substr(4, 2), 16);
+    // 3-, 4-, 6-, or 8-digit hex (#RGB, #RGBA, #RRGGBB, #RRGGBBAA)
+    const hexMatch = colorString.match(
+        /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/
+    );
+    if (hexMatch) {
+        const raw = hexMatch[1];
+        const hex =
+            raw.length <= 4
+                ? raw.replace(/./g, (ch) => ch + ch)
+                : raw;
+        const r = parseInt(hex.slice(0, 2), 16);
+        const g = parseInt(hex.slice(2, 4), 16);
+        const b = parseInt(hex.slice(4, 6), 16);
+        if (hex.length === 8) {
+            const a = parseInt(hex.slice(6, 8), 16) / 255;
+            return `rgba(${r}, ${g}, ${b}, ${a.toFixed(3)})`;
+        }
         return `rgba(${r}, ${g}, ${b}, 1)`;
-    }
-
-    // 3-digit hex (#RGB) - alpha=1
-    const hex3Match = colorString.match(/^#([0-9a-fA-F]{3})$/);
-    if (hex3Match) {
-        const hex = hex3Match[1];
-        const r = parseInt(hex[0] + hex[0], 16);
-        const g = parseInt(hex[1] + hex[1], 16);
-        const b = parseInt(hex[2] + hex[2], 16);
-        return `rgba(${r}, ${g}, ${b}, 1)`;
-    }
-
-    // 4-digit hex with alpha (#RGBA)
-    const hex4Match = colorString.match(/^#([0-9a-fA-F]{4})$/);
-    if (hex4Match) {
-        const hex = hex4Match[1];
-        const r = parseInt(hex[0] + hex[0], 16);
-        const g = parseInt(hex[1] + hex[1], 16);
-        const b = parseInt(hex[2] + hex[2], 16);
-        const a = parseInt(hex[3] + hex[3], 16) / 255;
-        return `rgba(${r}, ${g}, ${b}, ${a.toFixed(3)})`;
     }
 
     // Can't parse, return original

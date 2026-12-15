@@ -794,7 +794,7 @@ function isArrayIndexKey(prop: string | symbol): number | null {
  * are keyed on `doc_meta_revision(handle)` (when exported by WASM) so
  * glyph-only edits never discard and re-parse `masters`/`features`/`glyphCatalog`.
  */
-const MAX_GLYPH_READ_WINDOW = 48;
+const MAX_GLYPH_READ_WINDOW = 16;
 const glyphReadWindows = new Map<
     number,
     {
@@ -1764,10 +1764,12 @@ function createRustDocArrayProxy(
                 }
                 return result;
             };
-            if (prop === 'pop') {
+            if (prop === 'pop' || prop === 'shift') {
+                const isPop = prop === 'pop';
                 return () => {
                     const len = getArrayLengthFast(backend, handle, basePath);
                     if (len === 0) return undefined;
+                    const idx = isPop ? len - 1 : 0;
                     return mutateArrayAndSync(
                         () =>
                             (
@@ -1775,36 +1777,18 @@ function createRustDocArrayProxy(
                                     backend.doc_array_splice_json(
                                         handle,
                                         getPJson(),
-                                        len - 1,
+                                        idx,
                                         1,
                                         '[]'
                                     )
                                 ) as unknown[]
                             )[0],
-                        {
-                            invalidatePath: [...basePath, len - 1],
-                            includeSelf: true
-                        }
-                    );
-                };
-            }
-            if (prop === 'shift') {
-                return () => {
-                    const len = getArrayLengthFast(backend, handle, basePath);
-                    if (len === 0) return undefined;
-                    return mutateArrayAndSync(
-                        () =>
-                            (
-                                JSON.parse(
-                                    backend.doc_array_splice_json(
-                                        handle,
-                                        getPJson(),
-                                        0,
-                                        1,
-                                        '[]'
-                                    )
-                                ) as unknown[]
-                            )[0]
+                        isPop
+                            ? {
+                                  invalidatePath: [...basePath, idx],
+                                  includeSelf: true
+                              }
+                            : undefined
                     );
                 };
             }

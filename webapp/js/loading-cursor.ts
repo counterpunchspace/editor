@@ -1,4 +1,23 @@
-let loadingCursorCount = 0;
+export function createRefCountedDomToggle(
+    canUseDom: boolean,
+    onApply: () => void,
+    onClear: () => void
+): { begin: () => void; end: () => void; isActive: () => boolean } {
+    let count = 0;
+    return {
+        begin() {
+            if (!canUseDom) return;
+            count += 1;
+            if (count === 1) onApply();
+        },
+        end() {
+            if (!canUseDom) return;
+            if (count > 0) count -= 1;
+            if (count === 0) onClear();
+        },
+        isActive: () => count > 0
+    };
+}
 let loadingCursorSpinner: HTMLDivElement | null = null;
 let spinnerAnimation: Animation | null = null;
 let pointerTrackingInitialized = false;
@@ -72,7 +91,7 @@ export function getClampedPointerPosition(
 }
 
 function updateSpinnerPosition(): void {
-    if (!loadingCursorSpinner || loadingCursorCount === 0) {
+    if (!loadingCursorSpinner || !loadingCursorToggle.isActive()) {
         return;
     }
 
@@ -187,31 +206,14 @@ export async function withLoadingCursor<T>(work: () => Promise<T>): Promise<T> {
     }
 }
 
-export function beginLoadingCursor(): void {
-    if (!canUseLoadingCursorDom) {
-        return;
-    }
+const loadingCursorToggle = createRefCountedDomToggle(
+    canUseLoadingCursorDom,
+    applyLoadingCursor,
+    clearLoadingCursor
+);
 
-    loadingCursorCount += 1;
-
-    if (loadingCursorCount === 1) {
-        applyLoadingCursor();
-    }
-}
-
-export function endLoadingCursor(): void {
-    if (!canUseLoadingCursorDom) {
-        return;
-    }
-
-    if (loadingCursorCount > 0) {
-        loadingCursorCount -= 1;
-    }
-
-    if (loadingCursorCount === 0) {
-        clearLoadingCursor();
-    }
-}
+export const beginLoadingCursor = (): void => loadingCursorToggle.begin();
+export const endLoadingCursor = (): void => loadingCursorToggle.end();
 
 if (canUseLoadingCursorDom) {
     initializePointerTracking();

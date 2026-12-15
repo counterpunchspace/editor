@@ -5891,6 +5891,7 @@ describe('GlyphCanvas property panel metrics edits', () => {
             while (pendingFrames.length) {
                 pendingFrames.shift()();
             }
+            await new Promise((resolve) => setTimeout(resolve, 0));
             expect(
                 canvas.featuresManager.updateFeaturesUI
             ).toHaveBeenCalledTimes(1);
@@ -6014,6 +6015,7 @@ describe('GlyphCanvas property panel metrics edits', () => {
             while (pendingFrames.length) {
                 pendingFrames.shift()();
             }
+            await new Promise((resolve) => setTimeout(resolve, 0));
             expect(updatePropsSpy).toHaveBeenCalledTimes(1);
             expect(updatePropsSpy).toHaveBeenCalledWith({
                 skipAutoSelectMatchingDrawing: true
@@ -6040,6 +6042,7 @@ describe('GlyphCanvas property panel metrics edits', () => {
             while (pendingFrames.length) {
                 pendingFrames.shift()();
             }
+            await new Promise((resolve) => setTimeout(resolve, 0));
             expect(updatePropsSpy).toHaveBeenCalledTimes(1);
             expect(updatePropsSpy).toHaveBeenCalledWith({
                 skipAutoSelectMatchingDrawing: false

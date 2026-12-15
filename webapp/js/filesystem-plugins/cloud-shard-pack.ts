@@ -5,24 +5,11 @@
  */
 
 import {
-    PACK_MAGIC,
-    PACK_CONTENT_TYPE,
-    PACK_DIGEST_BYTES,
-    PACK_MAX_SHARD_ID_BYTES,
     PACK_MAX_SHARDS,
-    PACK_MAX_BYTES,
-    SEED_PACK_MAX_SHARDS,
     SEED_PACK_MAX_BYTES,
     LARGE_SHARD_BYTES,
     PACK_FRAME_TYPE,
-    concatBytes,
-    hexToBytes,
-    bytesToHex,
-    encodePackFrame,
-    encodePackShardFrame,
-    encodePackEndFrame,
-    encodePackBody,
-    createPackParser
+    encodePackFrame
 } from '../generated/collab-protocol-pack';
 
 export {
@@ -44,7 +31,7 @@ export {
     encodePackEndFrame,
     encodePackBody,
     createPackParser
-};
+} from '../generated/collab-protocol-pack';
 
 /** Prefer a live TextEncoder — generated module may capture one too early under Jest. */
 export function encodePackErrorFrame(

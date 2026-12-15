@@ -33,11 +33,7 @@ import {
     type RustCascadeLayerDiff
 } from './rust-doc-store';
 import type { Babelfont } from './babelfont';
-import type {
-    RustBatchDrawingTarget,
-    RustBatchMetadata,
-    RustBatchResult
-} from './font-manager';
+import type { RustBatchMetadata, RustBatchResult } from './font-manager';
 import {
     describeDrawingStationViolation,
     RestingDrawingWriteError,
@@ -339,6 +335,7 @@ type FilteredBooleanFingerprintCacheEntry = {
     layers: Record<string, string>;
 };
 
+const MAX_FILTERED_BOOLEAN_FINGERPRINT_CACHE = 256;
 const filteredBooleanFingerprintCache = new Map<
     string,
     FilteredBooleanFingerprintCacheEntry
@@ -8598,6 +8595,16 @@ export class Glyph extends ArrayElementBase {
                 )
                     return;
                 filteredBooleanFingerprintInflight.delete(glyphName);
+                filteredBooleanFingerprintCache.delete(glyphName);
+                while (
+                    filteredBooleanFingerprintCache.size >=
+                    MAX_FILTERED_BOOLEAN_FINGERPRINT_CACHE
+                ) {
+                    const oldest = filteredBooleanFingerprintCache.keys().next()
+                        .value as string | undefined;
+                    if (oldest === undefined) break;
+                    filteredBooleanFingerprintCache.delete(oldest);
+                }
                 filteredBooleanFingerprintCache.set(glyphName, {
                     sourceKey,
                     layers: drawings || {}

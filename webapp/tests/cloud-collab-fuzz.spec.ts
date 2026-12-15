@@ -477,6 +477,11 @@ test.describe('cloud collaboration fuzz', () => {
         const roomTraffic: CloudRoomTraffic[] = [];
         const prepareContext = async (session: typeof ownerSession) => {
             const context = await browser.newContext();
+            if (LOCAL_WEBSITE_ORIGIN !== 'https://localhost:8788') {
+                await context.addInitScript((origin) => {
+                    (window as any).__COUNTERPUNCH_LOCAL_WEBSITE_URL__ = origin;
+                }, LOCAL_WEBSITE_ORIGIN);
+            }
             // The fixture is far smaller than FUZZ_ROOM_LAYOUT's rooms; keep
             // them when the owner opens the font instead of shrinking.
             // Every window records how collaboration changed it
@@ -4547,7 +4552,6 @@ test.describe('cloud collaboration fuzz', () => {
                 const useShortQuietWindow =
                     !options?.fullSweep &&
                     options?.step !== undefined &&
-                    options.step % 10 !== 0 &&
                     lastCheckAllCleanAndNoPoll &&
                     preSleepTrafficSig === lastConvergedTrafficSig;
                 const quietWindowMs = useShortQuietWindow ? 300 : 1000;
@@ -4582,7 +4586,6 @@ test.describe('cloud collaboration fuzz', () => {
                         !options?.fullSweep &&
                         preSleepTouched.allUrlsMapped &&
                         options?.step !== undefined &&
-                        options.step % 10 !== 0 &&
                         ![...preSleepTouched.touchedDocIds].some(
                             (id) =>
                                 id.startsWith('catalog:') ||
@@ -5246,7 +5249,6 @@ test.describe('cloud collaboration fuzz', () => {
                             !pyPeerNeedsFullPull &&
                             !stepFullSweep &&
                             touched.allUrlsMapped &&
-                            step % 10 !== 0 &&
                             ![...touched.touchedDocIds].some(
                                 (id) =>
                                     id.startsWith('catalog:') ||
@@ -10462,19 +10464,20 @@ test.describe('cloud collaboration fuzz', () => {
                                 `Phase 2f-py (3/7): rightMetricsKey failed: ${rightRes.error}`
                             );
                         }
-                        // CW-23 / CW-31 (FH-15): Exercise `=|` self-mirror
-                        // metrics key on `p/M1` right sidebearing.
+                        // CW-23 / CW-31 (FH-15/FH-17): Exercise `=|+10`
+                        // self-mirror + offset metrics key on `p/M1` right
+                        // sidebearing.
                         const pDrawing = w.currentFontModel
                             ?.findGlyph?.('p')
                             ?.findDrawingById?.('M1');
                         if (pDrawing) {
                             const mirrorRes = pDrawing.applySidebearingInput(
                                 'right',
-                                '=|'
+                                '=|+10'
                             );
                             if (mirrorRes?.error) {
                                 throw new Error(
-                                    `Phase 2f-py (3/7) CW-23/CW-31: =| self-mirror failed: ${mirrorRes.error}`
+                                    `Phase 2f-py (3/7) CW-23/CW-31: =|+10 self-mirror failed: ${mirrorRes.error}`
                                 );
                             }
                         }
@@ -15085,6 +15088,14 @@ test.describe('cloud collaboration fuzz', () => {
                     snapshot.deps[walDepGlyph]?.a,
                     'tab close: cross-shard dependsOn WAL glyph + component survived'
                 ).toBe('component');
+                const restoredWalDepM1 = (snapshot.glyphs[walDepGlyph] as any)
+                    ?.M1;
+                expect(
+                    restoredWalDepM1?.shapes?.some(
+                        (s: any) => s?.ref === 'a' || s?.reference === 'a'
+                    ),
+                    'tab close (CT-18): complete-state offline WAL row for fuzz.waldep restored cleanly with component a'
+                ).toBe(true);
                 if (canCheckP) {
                     const pNodesAfter = (snapshot.glyphs[P] as any).M1.shapes[
                         pContour

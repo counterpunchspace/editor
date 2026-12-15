@@ -281,38 +281,27 @@ export class AxesManager {
         return result;
     }
 
-    private getDesignspaceValueForAxis(
+    private convertAxisValue(
         axisTag: string,
-        userspaceValue: number
+        value: number,
+        toUserspace: boolean
     ): number {
         const axes = this.getFontAxes();
-        if (!axes.length) {
-            return userspaceValue;
-        }
-
-        const designspaceLocation = userspaceToDesignspace(
-            { [axisTag]: userspaceValue },
-            axes
+        if (!axes.length) return value;
+        const loc = (
+            toUserspace
+                ? designspaceToUserspace({ [axisTag]: value } as never, axes)
+                : userspaceToDesignspace({ [axisTag]: value } as never, axes)
         ) as Record<string, number>;
-
-        return designspaceLocation[axisTag] ?? userspaceValue;
+        return loc[axisTag] ?? value;
     }
 
-    private getUserspaceValueForAxis(
-        axisTag: string,
-        designspaceValue: number
-    ): number {
-        const axes = this.getFontAxes();
-        if (!axes.length) {
-            return designspaceValue;
-        }
+    private getDesignspaceValueForAxis(axisTag: string, value: number): number {
+        return this.convertAxisValue(axisTag, value, false);
+    }
 
-        const userspaceLocation = designspaceToUserspace(
-            { [axisTag]: designspaceValue },
-            axes
-        ) as Record<string, number>;
-
-        return userspaceLocation[axisTag] ?? designspaceValue;
+    private getUserspaceValueForAxis(axisTag: string, value: number): number {
+        return this.convertAxisValue(axisTag, value, true);
     }
 
     updateAxisSliders(options: { refreshMarks?: boolean } = {}) {

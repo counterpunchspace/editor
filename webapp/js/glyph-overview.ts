@@ -226,10 +226,43 @@ class GlyphOverview extends GlyphOverviewView {
         }
     }
 
+    private pendingHiddenFontModelSync = false;
+    private overviewVisibilityObserver: MutationObserver | null = null;
+
+    private isOverviewHidden(): boolean {
+        if (typeof document === 'undefined') return false;
+        const overviewView = document.getElementById('view-overview');
+        if (!overviewView) return false;
+        if (
+            overviewView.classList.contains('collapsed-width') ||
+            overviewView.classList.contains('hidden') ||
+            overviewView.style.display === 'none'
+        ) {
+            return true;
+        }
+        return this.container?.parentElement?.style?.display === 'none';
+    }
+
+    public override setOutlinePaintAllowed(allowed: boolean): void {
+        super.setOutlinePaintAllowed(allowed);
+        if (
+            allowed &&
+            this.pendingHiddenFontModelSync &&
+            !this.isOverviewHidden()
+        ) {
+            this.pendingHiddenFontModelSync = false;
+            this.onFontModelSyncBound();
+        }
+    }
+
     // A cloud commit fetches or publishes one glyph shard at a time, and
     // each one fires fontModelSync. Every refresh walks all tiles, so
     // refresh once per frame instead of once per shard.
     private onFontModelSyncBound = (): void => {
+        if (this.isOverviewHidden()) {
+            this.pendingHiddenFontModelSync = true;
+            return;
+        }
         if (
             this.fontModelSyncRafId !== null ||
             this.fontModelSyncTimeoutId !== null
@@ -239,9 +272,14 @@ class GlyphOverview extends GlyphOverviewView {
         const runSync = (): void => {
             this.fontModelSyncRafId = null;
             this.fontModelSyncTimeoutId = null;
+            if (this.isOverviewHidden()) {
+                this.pendingHiddenFontModelSync = true;
+                return;
+            }
             if (window.cloudPlugin?.isHydratingOverviewGlyphs?.()) {
                 return;
             }
+            this.pendingHiddenFontModelSync = false;
             this.reconcileTileHydration();
             this.refreshCcmpTiles();
             this.updatePropertyPanel();
@@ -351,6 +389,27 @@ class GlyphOverview extends GlyphOverviewView {
         window.addEventListener('fontModelSync', this.onFontModelSyncBound, {
             signal
         });
+        if (
+            typeof document !== 'undefined' &&
+            typeof MutationObserver !== 'undefined'
+        ) {
+            const overviewView = document.getElementById('view-overview');
+            if (overviewView) {
+                this.overviewVisibilityObserver = new MutationObserver(() => {
+                    if (
+                        this.pendingHiddenFontModelSync &&
+                        !this.isOverviewHidden()
+                    ) {
+                        this.pendingHiddenFontModelSync = false;
+                        this.onFontModelSyncBound();
+                    }
+                });
+                this.overviewVisibilityObserver.observe(overviewView, {
+                    attributes: true,
+                    attributeFilter: ['class', 'style']
+                });
+            }
+        }
         window.addEventListener(
             'generatedFeaturesChanged',
             () => this.refreshCcmpTiles(),
@@ -3251,6 +3310,9 @@ class GlyphOverview extends GlyphOverviewView {
         this.cancelChangedGlyphRefresh();
         this.clearTypeaheadBuffer();
         this.cancelFontModelSyncSchedule();
+        this.overviewVisibilityObserver?.disconnect();
+        this.overviewVisibilityObserver = null;
+        this.pendingHiddenFontModelSync = false;
         if (this.propertyPanelUpdateRafId !== null) {
             cancelAnimationFrame(this.propertyPanelUpdateRafId);
             this.propertyPanelUpdateRafId = null;

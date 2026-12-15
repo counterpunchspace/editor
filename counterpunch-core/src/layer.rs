@@ -37,6 +37,44 @@ pub struct SharedUnifiedFont {
     pub revision: u64,
 }
 
+/// Collect `roots` and all transitively referenced component glyphs using `get_glyph`.
+pub fn collect_component_closure_with<'a, S, F>(
+    roots: &[S],
+    include_background: bool,
+    mut get_glyph: F,
+) -> HashSet<&'a str>
+where
+    S: AsRef<str>,
+    F: FnMut(&str) -> Option<&'a babelfont::Glyph>,
+{
+    let mut needed: HashSet<&'a str> = HashSet::with_capacity(roots.len());
+    let mut pending: Vec<&'a babelfont::Glyph> = Vec::with_capacity(roots.len());
+    for root in roots {
+        if let Some(glyph) = get_glyph(root.as_ref()) {
+            if needed.insert(glyph.name.as_str()) {
+                pending.push(glyph);
+            }
+        }
+    }
+    while let Some(glyph) = pending.pop() {
+        for layer in &glyph.layers {
+            if !include_background && layer.is_background {
+                continue;
+            }
+            for shape in &layer.shapes {
+                if let babelfont::Shape::Component(comp) = shape {
+                    if let Some(dep) = get_glyph(comp.reference.as_str()) {
+                        if needed.insert(dep.name.as_str()) {
+                            pending.push(dep);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    needed
+}
+
 impl SharedUnifiedFont {
     /// Split an owned `babelfont::Font` into a `SharedUnifiedFont` with zero
     /// glyph cloning (`std::mem::take` moves every glyph into its own `Arc`).
@@ -76,32 +114,7 @@ impl SharedUnifiedFont {
         roots: &[S],
         include_background: bool,
     ) -> HashSet<&'a str> {
-        let mut needed: HashSet<&'a str> = HashSet::with_capacity(roots.len());
-        let mut pending: Vec<&'a babelfont::Glyph> = Vec::with_capacity(roots.len());
-        for root in roots {
-            if let Some(glyph) = self.get_glyph(root.as_ref()) {
-                if needed.insert(glyph.name.as_str()) {
-                    pending.push(glyph);
-                }
-            }
-        }
-        while let Some(glyph) = pending.pop() {
-            for layer in &glyph.layers {
-                if !include_background && layer.is_background {
-                    continue;
-                }
-                for shape in &layer.shapes {
-                    if let babelfont::Shape::Component(comp) = shape {
-                        if let Some(dep) = self.get_glyph(comp.reference.as_str()) {
-                            if needed.insert(dep.name.as_str()) {
-                                pending.push(dep);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        needed
+        collect_component_closure_with(roots, include_background, |name| self.get_glyph(name))
     }
 
     /// Materialize a full `babelfont::Font` (cloning glyphs). Only used on

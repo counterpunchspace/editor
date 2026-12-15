@@ -54,8 +54,8 @@ export async function saveCurrentFontToCloud(
     }) => {
         const url = request.url();
         if (
-            url.includes('8787') ||
-            url.includes('8788') ||
+            url.startsWith(LOCAL_ROOM_ORIGIN) ||
+            url.startsWith(LOCAL_WEBSITE_ORIGIN) ||
             url.includes('/api/cloud/')
         ) {
             failedRequests.push(

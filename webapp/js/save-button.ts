@@ -14,6 +14,7 @@ import {
     savesInPlace
 } from './font-windows/font-formats';
 import { showNotice } from './font-windows/dialogs';
+import { flushPendingCloudSaveMutations } from './filesystem-plugins/plugins/cloud-plugin-support';
 
 declare const $: any;
 
@@ -127,18 +128,7 @@ class SaveButton {
             return;
         }
 
-        const glyphCanvas = (
-            window as Window & {
-                glyphCanvas?: {
-                    flushLiveKerningPreview?: () => void;
-                    outlineEditor?: {
-                        flushPendingKeyboardPreviewCommit?: () => Promise<void>;
-                    };
-                };
-            }
-        ).glyphCanvas;
-        glyphCanvas?.flushLiveKerningPreview?.();
-        await glyphCanvas?.outlineEditor?.flushPendingKeyboardPreviewCommit?.();
+        await flushPendingCloudSaveMutations();
 
         // A linked window shows its main window's font. The main window holds
         // the file, its folder layout and the access to it, so it saves.

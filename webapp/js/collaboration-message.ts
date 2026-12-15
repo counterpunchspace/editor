@@ -169,12 +169,15 @@ export function createCollaborationMessageEnvelope(
     };
 }
 
-export function createLinkedWindowCatchUpEnvelope(
-    documentId: string,
-    windowId: string | null
-): CollaborationMessageEnvelope {
+export function createSyntheticFontEnvelope(options: {
+    transactionId: string;
+    historyItemId: string;
+    source: string;
+    summary: string;
+    windowId: string | null;
+}): CollaborationMessageEnvelope {
     return createCollaborationMessageEnvelope({
-        transactionId: `catch-up:${documentId}`,
+        transactionId: options.transactionId,
         localSequence: 0,
         roomSequence: null,
         baseRevision: null,
@@ -184,15 +187,28 @@ export function createLinkedWindowCatchUpEnvelope(
             changedGlyphNames: [],
             changedLayerIds: [],
             workerReplayTargets: [],
-            historyItemId: `catch-up:${documentId}`,
+            historyItemId: options.historyItemId,
             historyAction: 'change',
             undoScope: 'font'
         },
-        source: 'window-sync.catch-up',
+        source: options.source,
         label: null,
-        summary: 'Linked-window document catch-up',
-        windowId,
+        summary: options.summary,
+        windowId: options.windowId,
         timestamp: Date.now()
+    });
+}
+
+export function createLinkedWindowCatchUpEnvelope(
+    documentId: string,
+    windowId: string | null
+): CollaborationMessageEnvelope {
+    return createSyntheticFontEnvelope({
+        transactionId: `catch-up:${documentId}`,
+        historyItemId: `catch-up:${documentId}`,
+        source: 'window-sync.catch-up',
+        summary: 'Linked-window document catch-up',
+        windowId
     });
 }
 
@@ -858,6 +874,70 @@ export function collaborationMessageKey(
         envelope.metadata.historyAction,
         envelope.metadata.historyItemId
     ].join(':');
+}
+
+export function collaborationEnvelopeToLogItem<TDerived = never>(
+    message: CollaborationMessageEnvelope,
+    options: {
+        direction: 'local' | 'remote';
+        fallbackWindowRoleLabel: string;
+        originatingGlyphName?: string | null;
+        originatingLayerId?: string | null;
+        updateByteLength?: number;
+        updateBase64Preview?: string;
+        cloneChanges?: boolean;
+        derivedForwardChanges?: TDerived[];
+    }
+) {
+    return {
+        id: collaborationMessageKey(message),
+        direction: options.direction,
+        timestamp: message.timestamp,
+        transactionDurationMs: message.metadata.transactionDurationMs ?? null,
+        summary: message.summary,
+        label: message.label,
+        source: message.source,
+        editSource: message.metadata.editSource ?? null,
+        windowId: message.windowId,
+        windowRoleLabel:
+            message.metadata.sourceWindowRoleLabel ??
+            options.fallbackWindowRoleLabel,
+        historyItemId: message.metadata.historyItemId,
+        promptGroupId: message.metadata.promptGroupId ?? null,
+        historyAction: message.metadata.historyAction,
+        targetHistoryItemId: message.metadata.targetHistoryItemId ?? null,
+        undoScope: message.metadata.undoScope,
+        undoSurfaceAffinity: message.metadata.undoSurfaceAffinity ?? null,
+        historyTargetKey: message.metadata.historyTargetKey ?? null,
+        historyTargetLabel: message.metadata.historyTargetLabel ?? null,
+        originatingGlyphName:
+            options.originatingGlyphName !== undefined
+                ? options.originatingGlyphName
+                : (message.metadata.originatingGlyphName ?? null),
+        originatingLayerId:
+            options.originatingLayerId !== undefined
+                ? options.originatingLayerId
+                : (message.metadata.originatingLayerId ?? null),
+        updateByteLength: options.updateByteLength ?? 0,
+        updateBase64Preview: options.updateBase64Preview ?? '',
+        changedGlyphNames: [...message.metadata.changedGlyphNames],
+        changedLayerIds: [...message.metadata.changedLayerIds],
+        workerReplayTargets: normalizeWorkerReplayTargets(
+            message.metadata.workerReplayTargets
+        ),
+        ...(message.metadata.allGlyphsChanged === true
+            ? { allGlyphsChanged: true as const }
+            : {}),
+        changes: options.cloneChanges
+            ? message.changes.map((change) => ({
+                  ...change,
+                  workerReplayTargets: change.workerReplayTargets
+                      ? [...change.workerReplayTargets]
+                      : undefined
+              }))
+            : message.changes,
+        derivedForwardChanges: options.derivedForwardChanges ?? []
+    };
 }
 
 function cloneValue<T>(value: T): T {

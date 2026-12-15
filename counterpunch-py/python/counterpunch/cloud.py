@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 import concurrent.futures
 from dataclasses import dataclass, field
+import hashlib
 import json
 import os
 import ssl
@@ -96,7 +97,7 @@ class CloudSession:
     _token_lock: threading.Lock = field(
         default_factory=threading.Lock, init=False, repr=False, compare=False
     )
-    _inflight_push_seq: dict[tuple[str, int, int], tuple[int, str]] = field(
+    _inflight_push_seq: dict[tuple[str, int, int], tuple[int, str, str]] = field(
         default_factory=dict, init=False, repr=False, compare=False
     )
 
@@ -415,8 +416,14 @@ class CloudSession:
                     f"Update for shard '{shard_id}' ({len(update_bytes)} bytes) exceeds "
                     f"the cloud packet limit ({max_part_bytes} bytes) and cannot be split."
                 )
-            base_txn_id = f"{self.client_id}:{self.seq + 1}:{uuid.uuid4().hex[:8]}"
             part_total = len(parts)
+            first_part_bytes = bytes(parts[0])
+            first_cached = self._inflight_push_seq.get((shard_id, 0, part_total))
+            first_sha = hashlib.sha256(first_part_bytes).hexdigest()
+            if first_cached is not None and first_cached[2] == first_sha:
+                base_txn_id = first_cached[1]
+            else:
+                base_txn_id = f"{self.client_id}:{self.seq + 1}:{uuid.uuid4().hex[:8]}"
             last_res: dict[str, object] = {"ok": True}
             for part_index, part in enumerate(parts):
                 last_res = self._push_single_shard_update(
@@ -442,16 +449,20 @@ class CloudSession:
         self._ensure_fresh_room_token()
 
         inflight_key = (shard_id, part_index, part_total)
+        update_sha256 = hashlib.sha256(update_bytes).hexdigest()
         cached = self._inflight_push_seq.get(inflight_key)
         if cached is not None:
-            assigned_seq, root_txn_id = cached
-            if base_txn_id:
-                root_txn_id = base_txn_id
+            assigned_seq, cached_txn_id, cached_sha256 = cached
+            if cached_sha256 == update_sha256:
+                root_txn_id = cached_txn_id
+            else:
+                root_txn_id = base_txn_id or f"{self.client_id}:{assigned_seq}:{uuid.uuid4().hex[:8]}"
+                self._inflight_push_seq[inflight_key] = (assigned_seq, root_txn_id, update_sha256)
         else:
             self.seq += 1
             assigned_seq = self.seq
             root_txn_id = base_txn_id or f"{self.client_id}:{assigned_seq}:{uuid.uuid4().hex[:8]}"
-            self._inflight_push_seq[inflight_key] = (assigned_seq, root_txn_id)
+            self._inflight_push_seq[inflight_key] = (assigned_seq, root_txn_id, update_sha256)
         shard_path = shard_id.replace(":", "/")
         is_leading_part = part_total > 1 and part_index < part_total - 1
         txn_id = (

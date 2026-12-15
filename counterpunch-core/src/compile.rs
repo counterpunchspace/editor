@@ -46,27 +46,13 @@ pub fn materialize_for_compile(
     let subset_set: Option<HashSet<SmolStr>> = if request.skip_features {
         request.subset_glyphs.as_ref().map(|names| {
             let mut set: HashSet<SmolStr> = names.iter().map(SmolStr::new).collect();
-            // Always include `.notdef` if present in the font
             set.insert(SmolStr::new(".notdef"));
-            // Include component dependencies so subset compiles remain self-contained
-            let layer = arena.layer(handle).ok();
-            if let Some(layer) = layer {
-                let mut stack: Vec<SmolStr> = set.iter().cloned().collect();
-                while let Some(gname) = stack.pop() {
-                    if let Some(g) = layer.get_glyph(&gname) {
-                        for d in &g.layers {
-                            if d.is_background {
-                                continue;
-                            }
-                            for s in &d.shapes {
-                                if let babelfont::Shape::Component(c) = s {
-                                    if set.insert(c.reference.clone()) {
-                                        stack.push(c.reference.clone());
-                                    }
-                                }
-                            }
-                        }
-                    }
+            if let Ok(layer) = arena.layer(handle) {
+                let roots: Vec<SmolStr> = set.iter().cloned().collect();
+                for name in crate::layer::collect_component_closure_with(&roots, false, |n| {
+                    layer.get_glyph(n)
+                }) {
+                    set.insert(SmolStr::new(name));
                 }
             }
             set
@@ -278,22 +264,11 @@ pub fn compile_materialized_font(
     let subset_keep: Option<HashSet<SmolStr>> = request.subset_glyphs.as_ref().map(|names| {
         let mut keep: HashSet<SmolStr> = names.iter().map(SmolStr::new).collect();
         keep.insert(SmolStr::new(".notdef"));
-        let mut stack: Vec<SmolStr> = keep.iter().cloned().collect();
-        while let Some(gname) = stack.pop() {
-            if let Some(g) = font.glyphs.get(gname.as_str()) {
-                for d in &g.layers {
-                    if d.is_background {
-                        continue;
-                    }
-                    for s in &d.shapes {
-                        if let babelfont::Shape::Component(c) = s {
-                            if keep.insert(c.reference.clone()) {
-                                stack.push(c.reference.clone());
-                            }
-                        }
-                    }
-                }
-            }
+        let roots: Vec<SmolStr> = keep.iter().cloned().collect();
+        for name in
+            crate::layer::collect_component_closure_with(&roots, false, |n| font.glyphs.get(n))
+        {
+            keep.insert(SmolStr::new(name));
         }
         keep
     });
@@ -388,8 +363,10 @@ pub fn compile_materialized_font(
     // whenever no rare post-compile table (avar2, cmap14, symbolEncoding, VARC smart composites)
     // is needed.
     if can_compile_already_filtered(&font, &opts) {
+        let mut fontc_opts = fontc::Options::default();
+        fontc_opts.skip_features = opts.skip_features;
         let source = BabelfontIrSource::new(font, opts);
-        fontc::generate_font(Box::new(source), fontc::Options::default())
+        fontc::generate_font(Box::new(source), fontc_opts)
             .map_err(|e| CoreError::Compile(format!("fontc compilation failed: {e:?}")))
     } else {
         BabelfontIrSource::compile(font, opts)

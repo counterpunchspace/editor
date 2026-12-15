@@ -11,6 +11,7 @@ import { prepareCompileFilters } from './compile-filter-host';
 import { Logger } from './logger';
 import { toTransferableArrayBuffer } from './transferable-bytes';
 import { showProceedDialog } from './ui/confirm-dialog';
+import { flushPendingCloudSaveMutations } from './filesystem-plugins/plugins/cloud-plugin-support';
 
 const console = new Logger('BinaryFontExport');
 
@@ -390,22 +391,7 @@ async function runBinaryFontExport(
     exportFeedbackReset?.();
     exportFeedbackReset = beginExportFeedback();
     try {
-        const glyphCanvas = (
-            window as Window & {
-                glyphCanvas?: {
-                    flushLiveKerningPreview?: () => void;
-                    outlineEditor?: {
-                        flushPendingKeyboardPreviewCommit?: () => Promise<void>;
-                    };
-                };
-            }
-        ).glyphCanvas;
-        glyphCanvas?.flushLiveKerningPreview?.();
-        const pendingKeyboardFlush =
-            glyphCanvas?.outlineEditor?.flushPendingKeyboardPreviewCommit?.();
-        if (pendingKeyboardFlush) {
-            await pendingKeyboardFlush;
-        }
+        await flushPendingCloudSaveMutations();
 
         const currentFont = getCurrentFont();
         const storageKey = getExportDestinationStorageKey(currentFont);

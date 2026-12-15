@@ -1506,16 +1506,44 @@ class FontManager {
     get isExternalReloading(): boolean {
         return this._externalReloadInProgress;
     }
+    private _lastDerivedTextSubset: {
+        fontModel: unknown;
+        topologyVersion: number;
+        text: string;
+        glyphs: string[];
+    } | null = null;
+    private deriveCachedSubsetGlyphsFromText(text: string): string[] {
+        const fontModel = this.currentFont?.fontModel ?? null;
+        const cached = this._lastDerivedTextSubset;
+        if (
+            cached &&
+            cached.fontModel === fontModel &&
+            cached.topologyVersion === this._sparseTopologyVersion &&
+            cached.text === text
+        ) {
+            return [...cached.glyphs];
+        }
+        const glyphs = this.deriveSubsetGlyphsFromText(text);
+        this._lastDerivedTextSubset = {
+            fontModel,
+            topologyVersion: this._sparseTopologyVersion,
+            text,
+            glyphs: [...glyphs]
+        };
+        return glyphs;
+    }
     private resetSparseHydrationState(): void {
         this._sparseHydrationState = { kind: 'idle' };
         this._sparseHydrationSetVersion += 1;
         this._sparseTopologyVersion += 1;
         this._lastRecompileSparseHydration = null;
+        this._lastDerivedTextSubset = null;
     }
     /** Bump topology version on glyph/component/feature/catalog/closure changes (not visual edits). */
     bumpSparseTopologyVersion(): void {
         this._sparseTopologyVersion += 1;
         this._lastRecompileSparseHydration = null;
+        this._lastDerivedTextSubset = null;
     }
     /** Invalidate cached sparse-hydration coverage after glyphs are unloaded. */
     invalidateSparseHydrationCoverage(): void {
@@ -1572,10 +1600,6 @@ class FontManager {
     private _cloudBadgeDelayTimer: number | null = null;
     private _cloudBadgeDelayAssetId: string | null = null;
     private cloudStatusTippy: TippyInstance | null;
-    /** Whether a cloud persist failure is currently latched. */
-    get hasCloudPersistFailure(): boolean {
-        return this._cloudPersistFailure !== null;
-    }
     /**
      * Running counters for traffic across the JS \u2194 Rust/worker boundary.
      * See {@link BoundaryCrossingStats} and {@link getBoundaryCrossingStats}.
@@ -4812,22 +4836,30 @@ class FontManager {
             }
             // Compute layout closure subset
             let glyphsToInclude = subsetGlyphs;
-            if (this.isLocalSparseFont()) {
-                glyphsToInclude = this.normalizeSubsetGlyphs([
-                    ...(glyphsToInclude || []),
-                    ...this.deriveSubsetGlyphsFromText(resolvedText)
-                ]);
-            } else if (this.isHydrationSparse()) {
-                glyphsToInclude = this.normalizeSubsetGlyphs([
-                    ...(glyphsToInclude || []),
-                    ...this.deriveSubsetGlyphsFromText(resolvedText),
-                    ...this.getLiveVisibleGlyphNames()
-                ]);
+            let subsetAlreadyConstrained =
+                alreadyCheckedSparseInRecompile &&
+                Array.isArray(glyphsToInclude) &&
+                glyphsToInclude.length > 0;
+            if (!subsetAlreadyConstrained) {
+                if (this.isLocalSparseFont()) {
+                    glyphsToInclude = this.normalizeSubsetGlyphs([
+                        ...(glyphsToInclude || []),
+                        ...this.deriveCachedSubsetGlyphsFromText(resolvedText)
+                    ]);
+                } else if (this.isHydrationSparse()) {
+                    glyphsToInclude = this.normalizeSubsetGlyphs([
+                        ...(glyphsToInclude || []),
+                        ...this.deriveCachedSubsetGlyphsFromText(resolvedText),
+                        ...this.getLiveVisibleGlyphNames()
+                    ]);
+                }
             }
             if (!glyphsToInclude || glyphsToInclude.length === 0) {
+                subsetAlreadyConstrained = false;
                 const fallbackText =
                     this.resolveEditingTextForCompile(resolvedText);
-                glyphsToInclude = this.deriveSubsetGlyphsFromText(fallbackText);
+                glyphsToInclude =
+                    this.deriveCachedSubsetGlyphsFromText(fallbackText);
                 if (!glyphsToInclude.length) {
                     const snapshotSubsetGlyphs =
                         this.getEditingSubsetSnapshot();
@@ -4848,6 +4880,7 @@ class FontManager {
                 }
             }
             if (isTextInputRequest) {
+                subsetAlreadyConstrained = false;
                 glyphsToInclude = this.expandStickyTypingSubset(
                     resolvedText,
                     glyphsToInclude
@@ -4859,8 +4892,10 @@ class FontManager {
             if (
                 activeEditedGlyphName &&
                 !glyphsToInclude.includes(activeEditedGlyphName)
-            )
+            ) {
+                subsetAlreadyConstrained = false;
                 glyphsToInclude = [...glyphsToInclude, activeEditedGlyphName];
+            }
             if (isLocalSparseTextInput) {
                 // `fontc-worker`'s FONT_CACHE already holds the complete local
                 // font, so compile immediately in 1 worker hop and hydrate
@@ -4873,7 +4908,7 @@ class FontManager {
                     );
                     if (filtered.length > 0) glyphsToInclude = filtered;
                 }
-            } else {
+            } else if (!subsetAlreadyConstrained) {
                 glyphsToInclude =
                     this.constrainSubsetToHydratedGlyphs(glyphsToInclude);
             }
@@ -5278,7 +5313,9 @@ class FontManager {
                         changeSource: incrementalChangeSource,
                         editType: editTypeAtRequest,
                         dataFreshnessMode: dataFreshnessModeAtRequest,
-                        compilationMode
+                        compilationMode,
+                        subsetKey: this.editingSubsetSnapshotKey,
+                        sparseTopologyVersion: this._sparseTopologyVersion
                     }
                 })
             );
@@ -5518,11 +5555,11 @@ class FontManager {
         if (textBuffer.length > 0) {
             subsetGlyphs = this.normalizeSubsetGlyphs([
                 ...subsetGlyphs,
-                ...this.deriveSubsetGlyphsFromText(textBuffer)
+                ...this.deriveCachedSubsetGlyphsFromText(textBuffer)
             ]);
         } else if (subsetGlyphs.length === 0) {
             subsetGlyphs = this.normalizeSubsetGlyphs(
-                this.deriveSubsetGlyphsFromText('Hamburgevons')
+                this.deriveCachedSubsetGlyphsFromText('Hamburgevons')
             );
         }
         if (subsetGlyphs.length > 0) {

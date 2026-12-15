@@ -4925,82 +4925,22 @@ export class CloudPlugin extends FilesystemPlugin {
     }
 }
 
-export interface CloudPlugin {
-    openAsset(assetId: string): Promise<void>;
-    saveAs(name: string): Promise<string>;
-    connectToRoom(assetId: string): Promise<void>;
-    connectToRoomWithToken(
-        assetId: string,
-        token: string,
-        roomUrl: string
-    ): Promise<void>;
-    disconnectFromRoom(): void;
-    measureCloudSeedBatch(
-        assetName: string,
-        concurrency: number,
-        options?: { transport?: 'auto' | 'pack' | 'per-shard' }
-    ): Promise<{
-        assetId: string;
-        seedMs: number;
-        shardCount: number;
-        byteLength: number;
-        documentIds: string[];
-        glyphCount: number;
-    }>;
-    measureCloudHydrateBatch(
-        assetId: string,
-        documentIds: string[],
-        concurrency: number,
-        options?: { transport?: 'auto' | 'pack' | 'per-shard' }
-    ): Promise<{
-        hydrateMs: number;
-        loaded: number;
-        byteLength: number;
-    }>;
-    getShareState(assetId?: string): Promise<CloudShareState>;
-    inviteUser(
-        email: string,
-        role: 'editor' | 'viewer',
-        assetId?: string
-    ): Promise<{ invitation: CloudAssetInvitation; inviteUrl?: string }>;
-    createOwnershipTransfer(
-        email: string,
-        previousOwnerRole: 'editor' | 'viewer' | 'remove',
-        assetId?: string
-    ): Promise<{
-        ownershipTransfer: CloudOwnershipTransfer;
-        transferUrl?: string;
-    }>;
-    cancelOwnershipTransfer(assetId?: string): Promise<void>;
-    revokeInvitation(invitationId: string, assetId?: string): Promise<void>;
-    updateMemberRole(
-        userId: string,
-        role: 'editor' | 'viewer',
-        assetId?: string
-    ): Promise<void>;
-    removeMember(userId: string, assetId?: string): Promise<void>;
-    _resolveShareAssetId(assetId?: string): string;
-    _cancelOpenRetry(): void;
-    _syncGlyphCatchUpFromCommittedChange: CommittedChangeListener;
-    _catchUpFromCoreRevisionMap(extraUnloadedIds?: string[]): void;
-    _catchUpMissingCatalogGlyphs(): void;
-    _editingSubsetGlyphIdsForCatchUp(bridge: PatchSyncEngine): string[];
-    _staleGlyphIdsForCatchUp(
-        bridge: PatchSyncEngine,
-        prefetchedTokens?: Array<{ glyphId?: string; revision?: string }>
-    ): string[];
-    _glyphIdEligibleForCatchUp(
-        bridge: PatchSyncEngine,
-        glyphId: string,
-        subsetIds: ReadonlySet<string> | string[]
-    ): boolean;
-    _enqueueGlyphCatchUp(
-        glyphIds?: string[],
-        options?: { includeUnloaded?: boolean },
-        prefetchedTokenByGlyphId?: ReadonlyMap<string, string>
-    ): void;
-    _scheduleGlyphCatchUpRetry(glyphIds: string[]): void;
-}
+type OmitThisFromMethods<T> = {
+    [K in keyof T]: T[K] extends (...args: infer A) => infer R
+        ? (...args: A) => R
+        : T[K];
+};
+
+type CloudPluginMixinMethods = OmitThisFromMethods<
+    typeof cloudPluginCatchUpMethods &
+        typeof cloudPluginSharingMethods &
+        typeof cloudPluginOpenMethods &
+        typeof cloudPluginSaveAsMethods &
+        typeof cloudPluginLiveMethods &
+        typeof cloudPluginMeasureMethods
+>;
+
+export interface CloudPlugin extends CloudPluginMixinMethods {}
 
 Object.assign(
     CloudPlugin.prototype,

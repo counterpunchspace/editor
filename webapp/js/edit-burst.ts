@@ -43,20 +43,10 @@ export type EditBurst = {
     origin: 'local' | 'remote';
 };
 
+import { realClock, type LivePreviewClock } from './linked-live-preview';
+
 type TimerHandle = ReturnType<typeof setTimeout>;
-
-export type EditBurstClock = {
-    now(): number;
-    setTimer(callback: () => void, ms: number): TimerHandle;
-    clearTimer(handle: TimerHandle): void;
-};
-
-const realClock: EditBurstClock = {
-    now: () =>
-        typeof performance !== 'undefined' ? performance.now() : Date.now(),
-    setTimer: (callback, ms) => setTimeout(callback, ms),
-    clearTimer: (handle) => clearTimeout(handle)
-};
+export type EditBurstClock = LivePreviewClock;
 
 export type EditBurstTrackerOptions = {
     idleMs: number;

@@ -23,7 +23,10 @@ const webappRoot = path.resolve(
     path.dirname(fileURLToPath(import.meta.url)),
     '..'
 );
-const workRoot = path.join(os.tmpdir(), 'counterpunch-fuzz-replay');
+const workRoot = path.join(
+    os.tmpdir(),
+    `counterpunch-fuzz-replay-${path.basename(path.resolve(webappRoot, '..'))}`
+);
 const buildDir = path.join(workRoot, 'build');
 const certDir = path.join(workRoot, 'cert');
 

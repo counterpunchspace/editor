@@ -183,6 +183,20 @@ fn parse_metrics_key_prefix(raw: &str) -> Option<MetricsKeyPrefix<'_>> {
     })
 }
 
+fn glyph_ref_key(
+    name: &str,
+    offset_y: Option<f64>,
+    op: Option<(MetricsOp, f64)>,
+    opposite_side: bool,
+) -> ParsedMetricsKey {
+    ParsedMetricsKey::GlyphRef {
+        glyph_name: Some(name.to_string()),
+        offset_y,
+        op,
+        opposite_side,
+    }
+}
+
 /// Parse a metrics key string using a glyph-name lookup predicate so glyph names
 /// containing `-` or `+` (e.g. `=beh-ar+10`) match the longest valid glyph prefix.
 pub fn parse_metrics_key_with_glyphs<F>(raw: &str, has_glyph: F) -> Option<ParsedMetricsKey>
@@ -199,12 +213,7 @@ where
 
     // Exact glyph-name match first
     if has_glyph(expr) {
-        return Some(ParsedMetricsKey::GlyphRef {
-            glyph_name: Some(expr.to_string()),
-            offset_y: None,
-            op: None,
-            opposite_side,
-        });
+        return Some(glyph_ref_key(expr, None, None, opposite_side));
     }
 
     // Scan right-to-left for the longest valid glyph-name prefix before an operator
@@ -215,12 +224,7 @@ where
         let candidate = expr[..idx].trim();
         if !candidate.is_empty() && has_glyph(candidate) {
             if let Some((offset_y, op)) = parse_suffix_tail(&expr[idx..]) {
-                return Some(ParsedMetricsKey::GlyphRef {
-                    glyph_name: Some(candidate.to_string()),
-                    offset_y,
-                    op,
-                    opposite_side,
-                });
+                return Some(glyph_ref_key(candidate, offset_y, op, opposite_side));
             }
         }
     }
@@ -244,12 +248,7 @@ pub fn parse_metrics_key(raw: &str) -> Option<ParsedMetricsKey> {
         if at_idx > 0 {
             let name = expr[..at_idx].trim();
             if let Some((offset_y, op)) = parse_suffix_tail(&expr[at_idx..]) {
-                return Some(ParsedMetricsKey::GlyphRef {
-                    glyph_name: Some(name.to_string()),
-                    offset_y,
-                    op,
-                    opposite_side,
-                });
+                return Some(glyph_ref_key(name, offset_y, op, opposite_side));
             }
         }
     }
@@ -261,22 +260,12 @@ pub fn parse_metrics_key(raw: &str) -> Option<ParsedMetricsKey> {
         if let Some((offset_y, op)) = parse_suffix_tail(&expr[idx..]) {
             let name = expr[..idx].trim();
             if !name.is_empty() {
-                return Some(ParsedMetricsKey::GlyphRef {
-                    glyph_name: Some(name.to_string()),
-                    offset_y,
-                    op,
-                    opposite_side,
-                });
+                return Some(glyph_ref_key(name, offset_y, op, opposite_side));
             }
         }
     }
 
-    Some(ParsedMetricsKey::GlyphRef {
-        glyph_name: Some(expr.to_string()),
-        offset_y: None,
-        op: None,
-        opposite_side,
-    })
+    Some(glyph_ref_key(expr, None, None, opposite_side))
 }
 
 /// CW-32: Returns `true` when `component` explicitly carries

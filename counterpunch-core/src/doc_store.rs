@@ -2202,14 +2202,14 @@ impl RustDoc {
         true
     }
 
-    pub fn node_set_xy(
+    fn mutate_glyph_xy_pair(
         &mut self,
         glyph_idx: usize,
-        layer_idx: usize,
-        shape_idx: usize,
-        node_idx: usize,
         x: f64,
         y: f64,
+        validate_typed: impl FnOnce(&babelfont::Glyph) -> bool,
+        apply_typed: impl FnOnce(&mut babelfont::Glyph),
+        apply_raw: impl FnOnce(&mut Arc<Value>, serde_json::Number, serde_json::Number, &mut u64) -> bool,
     ) -> bool {
         let Some((nx, ny)) = Self::finite_json_pair(x, y) else {
             return false;
@@ -2219,27 +2219,43 @@ impl RustDoc {
         };
         match slot {
             GlyphSlot::Typed(t) => {
-                let valid = matches!(
-                    t.glyph
-                        .layers
-                        .get(layer_idx)
-                        .and_then(|l| l.shapes.get(shape_idx)),
-                    Some(babelfont::Shape::Path(p)) if node_idx < p.nodes.len()
-                );
-                if !valid {
+                if !validate_typed(&t.glyph) {
                     return false;
                 }
-                if let babelfont::Shape::Path(p) =
-                    &mut Arc::make_mut(&mut t.glyph).layers[layer_idx].shapes[shape_idx]
-                {
+                apply_typed(Arc::make_mut(&mut t.glyph));
+                self.revision += 1;
+                true
+            }
+            GlyphSlot::Raw(g) => apply_raw(g, nx, ny, &mut self.revision),
+        }
+    }
+
+    pub fn node_set_xy(
+        &mut self,
+        glyph_idx: usize,
+        layer_idx: usize,
+        shape_idx: usize,
+        node_idx: usize,
+        x: f64,
+        y: f64,
+    ) -> bool {
+        self.mutate_glyph_xy_pair(
+            glyph_idx,
+            x,
+            y,
+            |g| {
+                matches!(
+                    g.layers.get(layer_idx).and_then(|l| l.shapes.get(shape_idx)),
+                    Some(babelfont::Shape::Path(p)) if node_idx < p.nodes.len()
+                )
+            },
+            |g| {
+                if let babelfont::Shape::Path(p) = &mut g.layers[layer_idx].shapes[shape_idx] {
                     p.nodes[node_idx].x = x;
                     p.nodes[node_idx].y = y;
-                    self.revision += 1;
-                    return true;
                 }
-                false
-            }
-            GlyphSlot::Raw(g) => {
+            },
+            |g, nx, ny, rev| {
                 let node = Self::get_raw_shape_mut(g, layer_idx, shape_idx)
                     .and_then(|shape| {
                         if shape.get("nodes").is_some() {
@@ -2253,9 +2269,9 @@ impl RustDoc {
                     })
                     .and_then(|a| a.get_mut(node_idx))
                     .and_then(Value::as_object_mut);
-                Self::set_raw_xy_object(node, nx, ny, &mut self.revision)
-            }
-        }
+                Self::set_raw_xy_object(node, nx, ny, rev)
+            },
+        )
     }
 
     pub fn anchor_get_coord(
@@ -2303,37 +2319,29 @@ impl RustDoc {
         x: f64,
         y: f64,
     ) -> bool {
-        let Some((nx, ny)) = Self::finite_json_pair(x, y) else {
-            return false;
-        };
-        let Some(slot) = self.glyphs.get_mut(glyph_idx) else {
-            return false;
-        };
-        match slot {
-            GlyphSlot::Typed(t) => {
-                let valid = t
-                    .glyph
-                    .layers
+        self.mutate_glyph_xy_pair(
+            glyph_idx,
+            x,
+            y,
+            |g| {
+                g.layers
                     .get(layer_idx)
-                    .is_some_and(|l| anchor_idx < l.anchors.len());
-                if !valid {
-                    return false;
-                }
-                let anchor = &mut Arc::make_mut(&mut t.glyph).layers[layer_idx].anchors[anchor_idx];
+                    .is_some_and(|l| anchor_idx < l.anchors.len())
+            },
+            |g| {
+                let anchor = &mut g.layers[layer_idx].anchors[anchor_idx];
                 anchor.x = x;
                 anchor.y = y;
-                self.revision += 1;
-                true
-            }
-            GlyphSlot::Raw(g) => {
+            },
+            |g, nx, ny, rev| {
                 let anchor = Self::get_raw_layer_mut(g, layer_idx)
                     .and_then(|l| l.get_mut("anchors"))
                     .and_then(Value::as_array_mut)
                     .and_then(|a| a.get_mut(anchor_idx))
                     .and_then(Value::as_object_mut);
-                Self::set_raw_xy_object(anchor, nx, ny, &mut self.revision)
-            }
-        }
+                Self::set_raw_xy_object(anchor, nx, ny, rev)
+            },
+        )
     }
 
     pub fn component_set_translation(
@@ -2344,34 +2352,24 @@ impl RustDoc {
         tx: f64,
         ty: f64,
     ) -> bool {
-        let Some((ntx, nty)) = Self::finite_json_pair(tx, ty) else {
-            return false;
-        };
-        let Some(slot) = self.glyphs.get_mut(glyph_idx) else {
-            return false;
-        };
-        match slot {
-            GlyphSlot::Typed(t) => {
-                let valid = matches!(
-                    t.glyph
-                        .layers
-                        .get(layer_idx)
-                        .and_then(|l| l.shapes.get(shape_idx)),
+        self.mutate_glyph_xy_pair(
+            glyph_idx,
+            tx,
+            ty,
+            |g| {
+                matches!(
+                    g.layers.get(layer_idx).and_then(|l| l.shapes.get(shape_idx)),
                     Some(babelfont::Shape::Component(_))
-                );
-                if !valid {
-                    return false;
-                }
+                )
+            },
+            |g| {
                 if let babelfont::Shape::Component(comp) =
-                    &mut Arc::make_mut(&mut t.glyph).layers[layer_idx].shapes[shape_idx]
+                    &mut g.layers[layer_idx].shapes[shape_idx]
                 {
                     comp.transform.translation = (tx, ty);
-                    self.revision += 1;
-                    return true;
                 }
-                false
-            }
-            GlyphSlot::Raw(g) => {
+            },
+            |g, ntx, nty, rev| {
                 let Some(shape) = Self::get_raw_shape_mut(g, layer_idx, shape_idx)
                     .and_then(Value::as_object_mut)
                 else {
@@ -2393,10 +2391,10 @@ impl RustDoc {
                     "translation".to_string(),
                     Value::Array(vec![Value::Number(ntx), Value::Number(nty)]),
                 );
-                self.revision += 1;
+                *rev += 1;
                 true
-            }
-        }
+            },
+        )
     }
 
     /// Compute the exact sorted & filtered foreground drawing indices for a glyph

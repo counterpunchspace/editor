@@ -2921,7 +2921,6 @@ export async function handleCommittedChangeRefresh(
             selectedDrawing?.is_background === true ||
             (selectedDrawingId?.startsWith('background-') ?? false);
         const canPreferExactVisualRefresh =
-            !isUndoRedoPacket &&
             !requiresBackgroundDrawingRefresh &&
             !committedEntriesTouchAxes(entries) &&
             !entriesTouchMasters(entries) &&
@@ -2998,6 +2997,14 @@ export async function handleCommittedChangeRefresh(
                 reapplyIdleViewLockAfterModelSync(appliedIdleViewLock);
             });
             const canPipelineCompile =
+                !dependencies?.awaitWorkerSync &&
+                (activePendingUnifiedWorkerBatches?.size ?? 0) === 0 &&
+                !(
+                    window.fontManager as
+                        | { workerCacheUpdatePromise?: Promise<void> | null }
+                        | undefined
+                )?.workerCacheUpdatePromise &&
+                window.fontCompilation?.hasWorkerCacheDocument?.() === true &&
                 typeof window.fontCompilation?.isSharedMemoryUnifiedMode ===
                     'function' &&
                 window.fontCompilation.isSharedMemoryUnifiedMode() === true;
@@ -3291,6 +3298,7 @@ let linkedPeerOpenDetail: {
 } | null = null;
 
 let activeCascadePreviewHostDispose: (() => void) | null = null;
+let activePendingUnifiedWorkerBatches: Map<string, unknown> | null = null;
 
 type BridgeBootstrapWindow = Window & {
     remoteCascadePreview?: RemoteCascadePreview;
@@ -3308,6 +3316,7 @@ type BridgeBootstrapWindow = Window & {
  * Tear down any existing PatchSyncEngine / WindowSync before loading a new font.
  */
 function destroyExisting(): void {
+    activePendingUnifiedWorkerBatches = null;
     resetCommittedUiRefreshCoalescer();
     resetUndoRedoContextStickyState();
     resetBridgeLifecycleStates();
@@ -3619,6 +3628,7 @@ function initializeBridge(detail: FontModelReadyDetail): void {
         string,
         PendingUnifiedWorkerBatch
     >();
+    activePendingUnifiedWorkerBatches = pendingUnifiedWorkerBatches;
     const emitWorkerYjsUpdate = (params: {
         update: Uint8Array;
         changedGlyphs: string[];

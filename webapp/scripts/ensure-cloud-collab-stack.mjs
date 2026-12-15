@@ -511,7 +511,34 @@ export function localCloudEnv() {
     };
 }
 
+export function isExternalCloudCollabStack() {
+    if (process.env.CLOUD_COLLAB_EXTERNAL_STACK === '1') {
+        return true;
+    }
+    const websiteUrl = (process.env.CLOUD_COLLAB_WEBSITE_URL || '').trim();
+    const roomUrl = (process.env.CLOUD_COLLAB_ROOM_URL || '').trim();
+    if (websiteUrl && websiteUrl !== 'https://localhost:8788') {
+        return true;
+    }
+    if (roomUrl && roomUrl !== 'http://localhost:8787') {
+        return true;
+    }
+    return false;
+}
+
 export async function ensureCloudCollabStack() {
+    if (isExternalCloudCollabStack()) {
+        console.log(
+            '[cloud-collab-stack] Using external cloud-collab stack; skipping local stack startup.'
+        );
+        return {
+            external: true,
+            websiteOrigin:
+                process.env.CLOUD_COLLAB_WEBSITE_URL || 'https://localhost:8788',
+            roomOrigin:
+                process.env.CLOUD_COLLAB_ROOM_URL || 'http://localhost:8787'
+        };
+    }
     registerActiveRunner();
     return withStackLock(() => ensureCloudCollabStackLocked());
 }

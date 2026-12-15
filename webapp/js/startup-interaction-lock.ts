@@ -1,4 +1,4 @@
-let startupInteractionLockCount = 0;
+import { createRefCountedDomToggle } from './loading-cursor';
 let startupInteractionLockOverlay: HTMLDivElement | null = null;
 const canUseStartupInteractionLockDom =
     typeof document !== 'undefined' && typeof window !== 'undefined';
@@ -37,7 +37,7 @@ function isModifierKeyEvent(event: KeyboardEvent): boolean {
 }
 
 function shouldBlockKeyboardEvent(event: KeyboardEvent): boolean {
-    if (!startupInteractionLockCount) {
+    if (!startupLockToggle.isActive()) {
         return false;
     }
 
@@ -53,7 +53,7 @@ function shouldBlockKeyboardEvent(event: KeyboardEvent): boolean {
 }
 
 function preventWhileLocked(event: Event): void {
-    if (!startupInteractionLockCount) {
+    if (!startupLockToggle.isActive()) {
         return;
     }
 
@@ -109,31 +109,15 @@ function clearStartupInteractionLock(): void {
     }
 }
 
-export function beginStartupInteractionLock(): void {
-    if (!canUseStartupInteractionLockDom) {
-        return;
-    }
+const startupLockToggle = createRefCountedDomToggle(
+    canUseStartupInteractionLockDom,
+    applyStartupInteractionLock,
+    clearStartupInteractionLock
+);
 
-    startupInteractionLockCount += 1;
-
-    if (startupInteractionLockCount === 1) {
-        applyStartupInteractionLock();
-    }
-}
-
-export function endStartupInteractionLock(): void {
-    if (!canUseStartupInteractionLockDom) {
-        return;
-    }
-
-    if (startupInteractionLockCount > 0) {
-        startupInteractionLockCount -= 1;
-    }
-
-    if (startupInteractionLockCount === 0) {
-        clearStartupInteractionLock();
-    }
-}
+export const beginStartupInteractionLock = (): void =>
+    startupLockToggle.begin();
+export const endStartupInteractionLock = (): void => startupLockToggle.end();
 
 if (canUseStartupInteractionLockDom) {
     document.addEventListener('keydown', preventKeyboardWhileLocked, true);

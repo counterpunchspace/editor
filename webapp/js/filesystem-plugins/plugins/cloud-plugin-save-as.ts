@@ -11,7 +11,7 @@ import {
     type CloudAssetRole
 } from '../../cloud-adapter-support';
 import {
-    createCollaborationMessageEnvelope,
+    createSyntheticFontEnvelope,
     type CollaborationMessageEnvelope
 } from '../../collaboration-message';
 import type { PatchSyncEngine } from '../../patch-sync-engine';
@@ -95,26 +95,12 @@ function createSaveAsDeltaEnvelope(
     assetId: string,
     documentId: string
 ): CollaborationMessageEnvelope {
-    return createCollaborationMessageEnvelope({
+    return createSyntheticFontEnvelope({
         transactionId: `save-as-delta:${assetId}:${documentId}:${Date.now()}`,
-        localSequence: 0,
-        roomSequence: null,
-        baseRevision: null,
-        changes: [],
-        metadata: {
-            editType: 'font',
-            changedGlyphNames: [],
-            changedLayerIds: [],
-            workerReplayTargets: [],
-            historyItemId: `save-as-delta:${assetId}:${documentId}`,
-            historyAction: 'change',
-            undoScope: 'font'
-        },
+        historyItemId: `save-as-delta:${assetId}:${documentId}`,
         source: 'cloud-plugin.save-as',
-        label: null,
         summary: 'Save As post-seed delta',
-        windowId: null,
-        timestamp: Date.now()
+        windowId: null
     });
 }
 

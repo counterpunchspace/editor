@@ -1126,25 +1126,33 @@ impl<'doc> GlyphWriteStore<'doc> {
         }
     }
 
+    fn with_shard_txn_mut(
+        &mut self,
+        glyph_name: &str,
+        f: impl FnOnce(&mut yrs::TransactionMut) -> Result<(), String>,
+    ) -> Result<(), String> {
+        use yrs::Transact;
+        let idx = self.shard_doc_index(glyph_name)?;
+        if let Self::Sharded { clones, .. } = self {
+            let mut txn = clones[idx].doc.transact_mut();
+            f(&mut txn)?;
+        }
+        Ok(())
+    }
+
     pub fn upsert_layer(
         &mut self,
         glyph_name: &str,
         layer_id: &str,
         value: &JsonValue,
     ) -> Result<(), String> {
-        use yrs::Transact;
         match self {
             Self::Core { txn, font_map } => {
                 crate::ydoc_write::upsert_layer_json(txn, font_map, glyph_name, layer_id, value)
             }
-            Self::Sharded { .. } => {
-                let idx = self.shard_doc_index(glyph_name)?;
-                if let Self::Sharded { clones, .. } = self {
-                    let mut txn = clones[idx].doc.transact_mut();
-                    crate::ydoc_write::upsert_layer_on_glyph_root(&mut txn, layer_id, value)?;
-                }
-                Ok(())
-            }
+            Self::Sharded { .. } => self.with_shard_txn_mut(glyph_name, |txn| {
+                crate::ydoc_write::upsert_layer_on_glyph_root(txn, layer_id, value)
+            }),
         }
     }
 
@@ -1162,19 +1170,13 @@ impl<'doc> GlyphWriteStore<'doc> {
     }
 
     pub fn remove_layer(&mut self, glyph_name: &str, layer_id: &str) -> Result<(), String> {
-        use yrs::Transact;
         match self {
             Self::Core { txn, font_map } => {
                 crate::ydoc_write::remove_layer_json(txn, font_map, glyph_name, layer_id)
             }
-            Self::Sharded { .. } => {
-                let idx = self.shard_doc_index(glyph_name)?;
-                if let Self::Sharded { clones, .. } = self {
-                    let mut txn = clones[idx].doc.transact_mut();
-                    crate::ydoc_write::remove_layer_on_glyph_root(&mut txn, layer_id)?;
-                }
-                Ok(())
-            }
+            Self::Sharded { .. } => self.with_shard_txn_mut(glyph_name, |txn| {
+                crate::ydoc_write::remove_layer_on_glyph_root(txn, layer_id)
+            }),
         }
     }
 
@@ -1183,22 +1185,16 @@ impl<'doc> GlyphWriteStore<'doc> {
         glyph_name: &str,
         f: impl FnOnce(&mut yrs::TransactionMut, &yrs::MapRef) -> Result<(), String>,
     ) -> Result<(), String> {
-        use yrs::Transact;
         match self {
             Self::Core { txn, font_map } => {
                 let (_, layers_map) =
                     crate::ydoc_write::glyph_maps_for_layer_edit(txn, font_map, glyph_name)?;
                 f(txn, &layers_map)
             }
-            Self::Sharded { .. } => {
-                let idx = self.shard_doc_index(glyph_name)?;
-                if let Self::Sharded { clones, .. } = self {
-                    let mut txn = clones[idx].doc.transact_mut();
-                    let (_, layers_map) = crate::ydoc_write::glyph_root_maps(&txn)?;
-                    f(&mut txn, &layers_map)?;
-                }
-                Ok(())
-            }
+            Self::Sharded { .. } => self.with_shard_txn_mut(glyph_name, |txn| {
+                let (_, layers_map) = crate::ydoc_write::glyph_root_maps(txn)?;
+                f(txn, &layers_map)
+            }),
         }
     }
 

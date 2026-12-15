@@ -216,23 +216,6 @@ pub fn inspect_update_v1(update: &[u8]) -> Result<UpdateInspection, String> {
                 .map_err(|e| format!("inspect_update_v1: {e:?}"))?;
             struct_count = struct_count.saturating_add(1);
             match info {
-                BLOCK_GC_REF_NUMBER => {
-                    let len = decoder
-                        .read_len()
-                        .map_err(|e| format!("inspect_update_v1: {e:?}"))?;
-                    let end = clock
-                        .checked_add(len)
-                        .ok_or_else(|| "inspect_update_v1: clock overflow".to_string())?;
-                    min_clocks
-                        .entry(client)
-                        .and_modify(|m| *m = (*m).min(clock))
-                        .or_insert(clock);
-                    max_clocks
-                        .entry(client)
-                        .and_modify(|m| *m = (*m).max(end))
-                        .or_insert(end);
-                    clock = end;
-                }
                 BLOCK_SKIP_REF_NUMBER => {
                     let len = decoder
                         .read_len()
@@ -242,39 +225,45 @@ pub fn inspect_update_v1(update: &[u8]) -> Result<UpdateInspection, String> {
                         .ok_or_else(|| "inspect_update_v1: clock overflow".to_string())?;
                 }
                 _ => {
-                    let cant_copy_parent_info = (info & (HAS_ORIGIN | HAS_RIGHT_ORIGIN)) == 0;
-                    if info & HAS_ORIGIN != 0 {
-                        let _ = decoder
-                            .read_left_id()
-                            .map_err(|e| format!("inspect_update_v1: {e:?}"))?;
-                    }
-                    if info & HAS_RIGHT_ORIGIN != 0 {
-                        let _ = decoder
-                            .read_right_id()
-                            .map_err(|e| format!("inspect_update_v1: {e:?}"))?;
-                    }
-                    if cant_copy_parent_info {
-                        if decoder
-                            .read_parent_info()
+                    let len = if info == BLOCK_GC_REF_NUMBER {
+                        decoder
+                            .read_len()
                             .map_err(|e| format!("inspect_update_v1: {e:?}"))?
-                        {
-                            let _ = decoder
-                                .read_string()
-                                .map_err(|e| format!("inspect_update_v1: {e:?}"))?;
-                        } else {
+                    } else {
+                        let cant_copy_parent_info = (info & (HAS_ORIGIN | HAS_RIGHT_ORIGIN)) == 0;
+                        if info & HAS_ORIGIN != 0 {
                             let _ = decoder
                                 .read_left_id()
                                 .map_err(|e| format!("inspect_update_v1: {e:?}"))?;
                         }
-                        if info & HAS_PARENT_SUB != 0 {
-                            let sub = decoder
-                                .read_string()
+                        if info & HAS_RIGHT_ORIGIN != 0 {
+                            let _ = decoder
+                                .read_right_id()
                                 .map_err(|e| format!("inspect_update_v1: {e:?}"))?;
-                            parent_subs_set.insert(sub.to_string());
                         }
-                    }
-                    let len = skip_item_content_and_len(&mut decoder, info)
-                        .map_err(|e| format!("inspect_update_v1: {e:?}"))?;
+                        if cant_copy_parent_info {
+                            if decoder
+                                .read_parent_info()
+                                .map_err(|e| format!("inspect_update_v1: {e:?}"))?
+                            {
+                                let _ = decoder
+                                    .read_string()
+                                    .map_err(|e| format!("inspect_update_v1: {e:?}"))?;
+                            } else {
+                                let _ = decoder
+                                    .read_left_id()
+                                    .map_err(|e| format!("inspect_update_v1: {e:?}"))?;
+                            }
+                            if info & HAS_PARENT_SUB != 0 {
+                                let sub = decoder
+                                    .read_string()
+                                    .map_err(|e| format!("inspect_update_v1: {e:?}"))?;
+                                parent_subs_set.insert(sub.to_string());
+                            }
+                        }
+                        skip_item_content_and_len(&mut decoder, info)
+                            .map_err(|e| format!("inspect_update_v1: {e:?}"))?
+                    };
                     let end = clock
                         .checked_add(len)
                         .ok_or_else(|| "inspect_update_v1: clock overflow".to_string())?;
@@ -319,15 +308,17 @@ pub fn count_encoded_structs_v1(update: &[u8]) -> Result<u32, String> {
     Ok(inspect_update_v1(update)?.struct_count)
 }
 
-/// True when `update` carries at least one non-skip change and `doc` already holds
-/// every struct clock and every deletion range in `update`.
-/// Mirrors `cloud-adapter-wal-restore.ts::unsentRowIsIntegrated`.
-pub fn unsent_row_is_integrated_on_doc(doc: &Doc, update: &[u8]) -> Result<bool, String> {
+fn check_update_applied_on_doc(
+    doc: &Doc,
+    update: &[u8],
+    require_structs: bool,
+    check_delete_clock_in_sv: bool,
+) -> Result<bool, String> {
     if update.is_empty() {
         return Ok(true);
     }
     let inspected = inspect_update_v1(update)?;
-    if inspected.max_clocks.is_empty() {
+    if require_structs && inspected.max_clocks.is_empty() {
         // Delete-only rows are never counted as integrated (deleting twice is harmless).
         return Ok(false);
     }
@@ -340,11 +331,21 @@ pub fn unsent_row_is_integrated_on_doc(doc: &Doc, update: &[u8]) -> Result<bool,
     }
     let store = txn.store();
     for &(client, clock, len) in &inspected.delete_ranges {
+        if check_delete_clock_in_sv && sv.get(&client) < clock.saturating_add(len) {
+            return Ok(false);
+        }
         if !store.is_range_deleted(client, clock, len) {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+/// True when `update` carries at least one non-skip change and `doc` already holds
+/// every struct clock and every deletion range in `update`.
+/// Mirrors `cloud-adapter-wal-restore.ts::unsentRowIsIntegrated`.
+pub fn unsent_row_is_integrated_on_doc(doc: &Doc, update: &[u8]) -> Result<bool, String> {
+    check_update_applied_on_doc(doc, update, true, false)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -576,27 +577,7 @@ pub fn doc_delete_path(doc: &Doc, root_map_name: &str, path: &[PathSeg]) -> bool
 /// True when applying `update` to `doc` would be a complete no-op:
 /// every struct clock is already `<= sv[client]` AND every delete range is already deleted.
 pub fn is_update_noop_on_doc(doc: &Doc, update: &[u8]) -> Result<bool, String> {
-    if update.is_empty() {
-        return Ok(true);
-    }
-    let inspected = inspect_update_v1(update)?;
-    let txn = doc.transact();
-    let sv = txn.state_vector();
-    for (&client, &needed_clock) in &inspected.max_clocks {
-        if sv.get(&client) < needed_clock {
-            return Ok(false);
-        }
-    }
-    let store = txn.store();
-    for &(client, clock, len) in &inspected.delete_ranges {
-        if sv.get(&client) < clock.saturating_add(len) {
-            return Ok(false);
-        }
-        if !store.is_range_deleted(client, clock, len) {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    check_update_applied_on_doc(doc, update, false, true)
 }
 
 /// Decode a Yjs v1 state vector into `{ clientId -> clock }`.

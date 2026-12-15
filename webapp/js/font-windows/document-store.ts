@@ -122,12 +122,14 @@ export async function getDiskDocument(
     );
 }
 
+async function getAllFromStore<T>(
+    store: 'disk' | 'folders' | 'recents'
+): Promise<T[]> {
+    return ((await run(store, 'readonly', (s) => s.getAll())) as T[]) ?? [];
+}
+
 export async function allDiskDocuments(): Promise<DiskDocument[]> {
-    return (
-        ((await run('disk', 'readonly', (s) =>
-            s.getAll()
-        )) as DiskDocument[]) ?? []
-    );
+    return getAllFromStore<DiskDocument>('disk');
 }
 
 export async function putDiskDocument(doc: DiskDocument): Promise<void> {
@@ -166,11 +168,7 @@ export async function upsertDiskDocument(
 // --- Granted folders --------------------------------------------------------
 
 export async function allGrantedFolders(): Promise<GrantedFolder[]> {
-    return (
-        ((await run('folders', 'readonly', (s) =>
-            s.getAll()
-        )) as GrantedFolder[]) ?? []
-    );
+    return getAllFromStore<GrantedFolder>('folders');
 }
 
 export async function rememberFolder(
@@ -195,11 +193,7 @@ export async function rememberFolder(
 // --- Recent fonts -----------------------------------------------------------
 
 export async function allRecentFonts(): Promise<RecentFont[]> {
-    return (
-        ((await run('recents', 'readonly', (s) =>
-            s.getAll()
-        )) as RecentFont[]) ?? []
-    );
+    return getAllFromStore<RecentFont>('recents');
 }
 
 export async function touchRecentFont(

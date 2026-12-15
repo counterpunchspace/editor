@@ -128,6 +128,7 @@ import {
     CloudWalPersistError
 } from './cloud-durable-wal';
 import {
+    collaborationEnvelopeToLogItem,
     collaborationMessageKey,
     createChangeLogEntriesFromCollaborationMessageEnvelope,
     createCollaborationMessageEnvelopeFromChangeLogEntries,
@@ -1952,7 +1953,7 @@ export class PatchSyncEngine {
     private _lastEncodedShardBytes = new Map<string, number>();
     private _encodedDocCache = new Map<Y.Doc, Uint8Array>();
     private _encodedDocCacheBytes = 0;
-    private static readonly MAX_ENCODED_DOC_CACHE_BYTES = 2 * 1024 * 1024;
+    private static readonly MAX_ENCODED_DOC_CACHE_BYTES = 512 * 1024;
     private _docUpdateUnsubById = new Map<string, () => void>();
     /** Glyph names touched by forward change-log entries (unload guard). */
     private _historyGlyphNames: {
@@ -2808,6 +2809,7 @@ export class PatchSyncEngine {
         this._docUpdateUnsubById.delete(documentId);
         docs.delete(documentId);
         this._deleteResidencyToken(documentId);
+        this._deleteEncodedDocCache(doc);
         doc.destroy();
         if (docs.size === 0) {
             this._retiredLayoutDocs = null;
@@ -3245,6 +3247,7 @@ export class PatchSyncEngine {
             this._outbox.delete(documentId);
             this._stateLoadedDocumentIds.delete(documentId);
             this._deleteResidencyToken(documentId);
+            this._deleteEncodedDocCache(doc);
             doc.destroy();
         }
         this._layoutDocs.clear();
@@ -3852,11 +3855,22 @@ export class PatchSyncEngine {
         fontJson: Record<string, unknown>;
         layout: RoomLayout;
     }): { shards: EncodedShard[]; wroteDeps: boolean } {
+        const allShards = this.encodeDocumentSet({ copyBytes: false });
+        const nonGlyphShards: EncodedShard[] = [];
+        const glyphShards: EncodedShard[] = [];
+        for (const shard of allShards) {
+            if (shard.documentId.startsWith('glyph:')) {
+                glyphShards.push({
+                    documentId: shard.documentId,
+                    bytes: shard.bytes.slice()
+                });
+            } else {
+                nonGlyphShards.push(shard);
+            }
+        }
         const clone = new PatchSyncEngine('save-as-seed-clone');
         try {
-            clone.applySnapshotBytes(
-                this.encodeDocumentSet({ copyBytes: false })
-            );
+            clone.applySnapshotBytes(nonGlyphShards);
             clone._roomLayoutCache = undefined;
             const existingOptHandle = getRustDocHandle(options.fontJson);
             if (existingOptHandle !== null) {
@@ -3874,7 +3888,7 @@ export class PatchSyncEngine {
             if (!wroteDeps) return { shards: [], wroteDeps: false };
             clone.adoptRoomLayout(options.layout, { seedsWholeAsset: true });
             return {
-                shards: clone.encodeDocumentSetForSeed(),
+                shards: [...clone.encodeDocumentSetForSeed(), ...glyphShards],
                 wroteDeps: true
             };
         } finally {
@@ -20586,48 +20600,16 @@ export class PatchSyncEngine {
                       }
                   ]
         );
-        return {
-            id: collaborationMessageKey(message),
+        return collaborationEnvelopeToLogItem(message, {
             direction,
-            timestamp: message.timestamp,
-            transactionDurationMs:
-                message.metadata.transactionDurationMs ?? null,
-            summary: message.summary,
-            label: message.label,
-            source: message.source,
-            editSource: message.metadata.editSource ?? null,
-            windowId: message.windowId,
-            windowRoleLabel:
-                message.metadata.sourceWindowRoleLabel ??
-                this._getWindowRoleLabel(),
-            historyItemId: message.metadata.historyItemId,
-            promptGroupId: message.metadata.promptGroupId ?? null,
-            historyAction: message.metadata.historyAction,
-            targetHistoryItemId: message.metadata.targetHistoryItemId ?? null,
-            undoScope: message.metadata.undoScope,
-            undoSurfaceAffinity: message.metadata.undoSurfaceAffinity ?? null,
-            historyTargetKey: message.metadata.historyTargetKey ?? null,
-            historyTargetLabel: message.metadata.historyTargetLabel ?? null,
+            fallbackWindowRoleLabel: this._getWindowRoleLabel(),
             originatingGlyphName: originating.glyphName,
             originatingLayerId: originating.layerId,
             updateByteLength: update.byteLength,
             updateBase64Preview: this._toUpdateBase64Preview(update),
-            changedGlyphNames: [...message.metadata.changedGlyphNames],
-            changedLayerIds: [...message.metadata.changedLayerIds],
-            workerReplayTargets: normalizeWorkerReplayTargets(
-                message.metadata.workerReplayTargets
-            ),
-            ...(message.metadata.allGlyphsChanged === true
-                ? { allGlyphsChanged: true as const }
-                : undefined),
-            changes: message.changes.map((change) => ({
-                ...change,
-                workerReplayTargets: change.workerReplayTargets
-                    ? [...change.workerReplayTargets]
-                    : undefined
-            })),
+            cloneChanges: true,
             derivedForwardChanges
-        };
+        });
     }
     private _appendCollaborationLogItems(items: CollaborationLogItem[]): void {
         if (!items.length) return;

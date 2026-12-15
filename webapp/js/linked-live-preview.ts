@@ -42,7 +42,7 @@ export type LivePreviewClock = {
     clearTimer(handle: TimerHandle): void;
 };
 
-const realClock: LivePreviewClock = {
+export const realClock: LivePreviewClock = {
     now: () =>
         typeof performance !== 'undefined' ? performance.now() : Date.now(),
     setTimer: (callback, ms) => setTimeout(callback, ms),

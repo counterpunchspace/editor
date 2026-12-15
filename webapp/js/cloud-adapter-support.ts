@@ -18,6 +18,7 @@ import { ROOM_LAYOUT_VERSION } from './filesystem-plugins/cloud-room-layout';
 import { getCloudRequestHeaders } from './cloud-website-api';
 import { throwIfAborted, yieldToUi } from './yield-to-ui';
 import {
+    collaborationEnvelopeToLogItem,
     collaborationMessageKey,
     createLinkedWindowCatchUpEnvelope,
     type CollaborationMessageEnvelope
@@ -2370,55 +2371,14 @@ export function importCollaborationMessageHistory(
     // view as collaborator items only: undo is author-only, and this
     // window’s own edits are already in its change log.
     bridge.mergeImportedCollaborationMessages(
-        envelopes.map((message) => ({
-            id: collaborationMessageKey(message),
-            direction: 'remote',
-            timestamp: message.timestamp,
-            transactionDurationMs:
-                message.metadata.transactionDurationMs ?? null,
-            summary: message.summary,
-            label: message.label,
-            source: message.source,
-            editSource: message.metadata.editSource ?? null,
-            windowId: message.windowId,
-            windowRoleLabel:
-                message.metadata.sourceWindowRoleLabel ??
-                window.windowRole?.getRoleLabel?.() ??
-                'main',
-            historyItemId: message.metadata.historyItemId,
-            promptGroupId: message.metadata.promptGroupId ?? null,
-            historyAction: message.metadata.historyAction,
-            targetHistoryItemId: message.metadata.targetHistoryItemId ?? null,
-            undoScope: message.metadata.undoScope,
-            undoSurfaceAffinity: message.metadata.undoSurfaceAffinity ?? null,
-            historyTargetKey: message.metadata.historyTargetKey ?? null,
-            historyTargetLabel: message.metadata.historyTargetLabel ?? null,
-            originatingGlyphName: message.metadata.originatingGlyphName ?? null,
-            originatingLayerId: message.metadata.originatingLayerId ?? null,
-            updateByteLength: 0,
-            updateBase64Preview: '',
-            changedGlyphNames: [...message.metadata.changedGlyphNames],
-            changedLayerIds: [...message.metadata.changedLayerIds],
-            workerReplayTargets: [...message.metadata.workerReplayTargets],
-            ...allGlyphsChangedFlag(message.metadata),
-            changes: message.changes,
-            derivedForwardChanges: []
-        }))
+        envelopes.map((message) =>
+            collaborationEnvelopeToLogItem(message, {
+                direction: 'remote',
+                fallbackWindowRoleLabel:
+                    window.windowRole?.getRoleLabel?.() ?? 'main'
+            })
+        )
     );
-}
-
-/**
- * `metadata.allGlyphsChanged` says the envelope was widened to every glyph
- * of its document (its glyph lists are empty on purpose). Every copy of an
- * envelope's metadata carries it, or a receiver would read “no glyphs”.
- */
-function allGlyphsChangedFlag(metadata: object): {
-    allGlyphsChanged?: true;
-} {
-    return (metadata as { allGlyphsChanged?: unknown }).allGlyphsChanged ===
-        true
-        ? { allGlyphsChanged: true }
-        : {};
 }
 
 // ── Binary ↔ base64 helpers ──────────────────────────────────────────────────

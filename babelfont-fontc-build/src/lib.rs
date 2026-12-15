@@ -242,6 +242,10 @@ static LAST_COMPILED_TTF_CACHE: Mutex<Option<CompiledTtfCacheEntry>> = Mutex::ne
 static COMMITTED_FONT_FINGERPRINT: Mutex<Option<String>> = Mutex::new(None);
 static LAYOUT_CLOSURE_CACHE: LazyLock<Mutex<HashMap<String, Vec<String>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+/// CW-45: 1-entry cache for `load_primed_closure_subset` avoiding per-frame
+/// `Vec<String>` cloning and `canonical_subset_key_from_sorted_unique` joining.
+static LAST_PRIMED_CLOSURE_SUBSET_CACHE: Mutex<Option<(String, Arc<Vec<String>>, Arc<str>)>> =
+    Mutex::new(None);
 static LAST_LAYOUT_CLOSURE_CACHE_KEY: Mutex<Option<String>> = Mutex::new(None);
 static LAST_DEBUG_LAYOUT_CLOSURE_CACHE_KEY: Mutex<Option<String>> = Mutex::new(None);
 static FONT_CACHE_EPOCH: AtomicU64 = AtomicU64::new(0);
@@ -716,19 +720,48 @@ fn layer_shape_topology_matches(existing: &babelfont::Layer, incoming: &babelfon
 /// sidebearing baking, and post-patch smart-composite/incompatible-component
 /// guards uniformly across both committed visual updates and live preview
 /// overlays. Returns `Ok(None)` whenever a clean filter pass is required.
-fn parse_and_validate_filtered_overlay_patches<'a, I>(
+/// Borrowed reference to either a typed `babelfont::Layer` or raw JSON layer
+/// for unified validation & selective baking into `FILTERED_FONT_CACHE`.
+enum PreviewOverlayLayerRef<'a> {
+    Typed(&'a babelfont::Layer),
+    Json(&'a serde_json::Value),
+}
+
+impl<'a> From<&'a PreviewOverlayLayer> for PreviewOverlayLayerRef<'a> {
+    fn from(layer: &'a PreviewOverlayLayer) -> Self {
+        match layer {
+            PreviewOverlayLayer::Typed(l) => Self::Typed(l.as_ref()),
+            PreviewOverlayLayer::Json(v) => Self::Json(v),
+        }
+    }
+}
+
+impl<'a> From<&'a serde_json::Value> for PreviewOverlayLayerRef<'a> {
+    fn from(val: &'a serde_json::Value) -> Self {
+        Self::Json(val)
+    }
+}
+
+/// Parse, validate topology/master/location, and bake layers against `base_arc`
+/// without mutating `base_arc` or holding `FILTERED_FONT_CACHE` (CW-05, CW-39).
+/// Returns `Ok(None)` whenever a clean filter pass is required.
+fn parse_and_validate_filtered_patches_unified<'a, V, I>(
     base_arc: &Arc<babelfont::Font>,
     layer_updates: I,
     skip_bake_targets: Option<&HashSet<LayerTarget>>,
 ) -> Result<Option<Vec<(&'a LayerTarget, babelfont::Layer)>>, JsValue>
 where
-    I: IntoIterator<Item = (&'a LayerTarget, &'a PreviewOverlayLayer)>,
+    V: Into<PreviewOverlayLayerRef<'a>>,
+    I: IntoIterator<Item = (&'a LayerTarget, V)>,
 {
     let mut parsed_layers: Vec<(&'a LayerTarget, babelfont::Layer)> = Vec::new();
-    for (target, overlay_layer) in layer_updates {
-        if overlay_layer.is_feature_variation()
-            || glyph_has_variation_glyphs(base_arc, &target.glyph_name)
-        {
+    for (target, raw_layer) in layer_updates {
+        let layer_ref: PreviewOverlayLayerRef<'a> = raw_layer.into();
+        let is_var = match layer_ref {
+            PreviewOverlayLayerRef::Typed(l) => l.is_feature_variation(),
+            PreviewOverlayLayerRef::Json(v) => layer_json_is_feature_variation(v),
+        };
+        if is_var || glyph_has_variation_glyphs(base_arc, &target.glyph_name) {
             return Ok(None);
         }
         let Some(glyph) = base_arc.glyphs.get(target.glyph_name.as_str()) else {
@@ -744,9 +777,9 @@ where
         if existing_layer.is_background {
             return Ok(None);
         }
-        let mut incoming_layer = match overlay_layer {
-            PreviewOverlayLayer::Typed(typed_layer) => (**typed_layer).clone(),
-            PreviewOverlayLayer::Json(layer_json) => {
+        let mut incoming_layer = match layer_ref {
+            PreviewOverlayLayerRef::Typed(typed_layer) => typed_layer.clone(),
+            PreviewOverlayLayerRef::Json(layer_json) => {
                 let mut layer = existing_layer.clone();
                 apply_sparse_layer_json_to_cached_layer(
                     &mut layer,
@@ -757,14 +790,19 @@ where
                 layer
             }
         };
-        if incoming_layer.is_background || incoming_layer.is_feature_variation() {
+        // CW-39: Master or location changes invalidate FILTERED_FONT_CACHE.
+        if incoming_layer.is_background
+            || incoming_layer.is_feature_variation()
+            || existing_layer.master != incoming_layer.master
+            || existing_layer.location != incoming_layer.location
+        {
             return Ok(None);
         }
         if !layer_shape_topology_matches(existing_layer, &incoming_layer) {
             return Ok(None);
         }
         if skip_bake_targets.map_or(true, |skip| !skip.contains(target)) {
-            if let PreviewOverlayLayer::Json(layer_json) = overlay_layer {
+            if let PreviewOverlayLayerRef::Json(layer_json) = layer_ref {
                 if layer_is_automatic_aligned(&incoming_layer)
                     && layer_json
                         .as_object()
@@ -782,9 +820,17 @@ where
     Ok(Some(parsed_layers))
 }
 
-/// Parse, validate topology, and bake resting layers against `base_arc` without
-/// mutating `base_arc` or holding `FILTERED_FONT_CACHE` (CW-05).
-/// Returns `Ok(None)` whenever a clean filter pass is required.
+fn parse_and_validate_filtered_overlay_patches<'a, I>(
+    base_arc: &Arc<babelfont::Font>,
+    layer_updates: I,
+    skip_bake_targets: Option<&HashSet<LayerTarget>>,
+) -> Result<Option<Vec<(&'a LayerTarget, babelfont::Layer)>>, JsValue>
+where
+    I: IntoIterator<Item = (&'a LayerTarget, &'a PreviewOverlayLayer)>,
+{
+    parse_and_validate_filtered_patches_unified(base_arc, layer_updates, skip_bake_targets)
+}
+
 fn parse_and_validate_filtered_layer_patches<'a, I>(
     base_arc: &Arc<babelfont::Font>,
     layer_updates: I,
@@ -793,72 +839,7 @@ fn parse_and_validate_filtered_layer_patches<'a, I>(
 where
     I: IntoIterator<Item = (&'a LayerTarget, &'a serde_json::Value)>,
 {
-    let mut parsed_layers: Vec<(&'a LayerTarget, babelfont::Layer)> = Vec::new();
-    for (target, layer_json) in layer_updates {
-        // The filters moved each variation's layers into a glyph of its own
-        // (`name.VAR.n`). A change to a variation layer, or to a glyph that has
-        // variations, cannot be patched in place; the filters have to run again.
-        if layer_json_is_feature_variation(layer_json)
-            || glyph_has_variation_glyphs(base_arc, &target.glyph_name)
-        {
-            return Ok(None);
-        }
-        let Some(glyph) = base_arc.glyphs.get(target.glyph_name.as_str()) else {
-            return Ok(None);
-        };
-        let Some(existing_layer) = glyph
-            .layers
-            .iter()
-            .find(|l| l.id.as_deref() == Some(target.layer_id.as_str()))
-        else {
-            return Ok(None);
-        };
-        if existing_layer.is_background {
-            return Ok(None);
-        }
-        // Sparse layer snapshots (e.g. OutlineEditor working drawingData)
-        // may omit unchanged fields such as `master` or `location`; apply
-        // them onto a clone of `existing_layer` (matching
-        // `replace_layer_in_font_cache`) so `DefaultForMaster` is never
-        // clobbered into `FreeFloating` (`NoDefaultLocation`).
-        let mut incoming_layer = existing_layer.clone();
-        apply_sparse_layer_json_to_cached_layer(
-            &mut incoming_layer,
-            &target.glyph_name,
-            &target.layer_id,
-            layer_json,
-        )?;
-        if incoming_layer.is_background || incoming_layer.is_feature_variation() {
-            return Ok(None);
-        }
-        // Any point/contour/component add/remove/reorder can change compatibility
-        // (`DropIncompatiblePaths` / `glyph_has_incompatible_components`), so force
-        // a clean filter pass instead of patching raw outlines into FILTERED_FONT_CACHE.
-        if !layer_shape_topology_matches(existing_layer, &incoming_layer) {
-            return Ok(None);
-        }
-        // `base_arc` in `FILTERED_FONT_CACHE` is already baked for every untouched
-        // layer. Bake ONLY newly deserialized resting layers (not in
-        // `skip_bake_targets`) so untouched automatic `=+/-=` composites are never
-        // shifted cumulatively. If a sparse update omits `"shapes"` on an
-        // automatic-aligned layer, `incoming_layer.shapes` still holds the
-        // already-baked transforms from `existing_layer`, so bail out to a clean
-        // filter pass from unbaked `SUBSET_FONT_CACHE` instead of double-baking.
-        if skip_bake_targets.map_or(true, |skip| !skip.contains(target)) {
-            if layer_is_automatic_aligned(&incoming_layer)
-                && layer_json
-                    .as_object()
-                    .is_some_and(|fields| !fields.contains_key("shapes"))
-            {
-                return Ok(None);
-            }
-            let glyph_left_key =
-                format_specific_string(&glyph.format_specific, GLYPHS_GLYPH_METRIC_LEFT_KEY);
-            bake_automatic_sidebearing_offset_on_layer(&mut incoming_layer, &glyph_left_key);
-        }
-        parsed_layers.push((target, incoming_layer));
-    }
-    Ok(Some(parsed_layers))
+    parse_and_validate_filtered_patches_unified(base_arc, layer_updates, skip_bake_targets)
 }
 
 fn apply_parsed_layer_patches_to_filtered_font<T: std::borrow::Borrow<LayerTarget>>(
@@ -908,7 +889,10 @@ where
             .layers
             .iter()
             .find(|l| l.id.as_deref() == Some(target.layer_id.as_str()))?;
-        if existing_layer.is_background {
+        if existing_layer.is_background
+            || existing_layer.master != layer.master
+            || existing_layer.location != layer.location
+        {
             return None;
         }
         if !layer_shape_topology_matches(existing_layer, layer) {
@@ -2327,6 +2311,8 @@ fn evict_non_pinned_layout_closures_for_glyphs(changed_glyphs: &[String]) {
                 .iter()
                 .any(|g| changed_glyphs.iter().any(|c| c == g))
     });
+    drop(closure_cache);
+    *lock_unpoisoned(&LAST_PRIMED_CLOSURE_SUBSET_CACHE) = None;
 }
 
 /// Synchronize worker derived caches after main-thread `DOC_STORE` updated
@@ -2415,6 +2401,13 @@ pub fn sync_shared_font_on_worker(
                         must_clear = true;
                         break;
                     }
+                    let layer_master_or_location_changed = new_glyph.layers.iter().any(|nl| {
+                        subset_glyph
+                            .layers
+                            .iter()
+                            .find(|sl| sl.id.is_some() && sl.id == nl.id)
+                            .is_some_and(|sl| sl.master != nl.master || sl.location != nl.location)
+                    });
                     if subset_glyph.category != new_glyph.category
                         || subset_glyph.codepoints != new_glyph.codepoints
                         || subset_glyph.production_name != new_glyph.production_name
@@ -2425,6 +2418,13 @@ pub fn sync_shared_font_on_worker(
                             &new_glyph.format_specific,
                             GLYPHS_GLYPH_METRIC_LEFT_KEY,
                         )
+                        || subset_glyph
+                            .format_specific
+                            .get("com.schriftgestalt.Glyphs.smartComponentAxes")
+                            != new_glyph
+                                .format_specific
+                                .get("com.schriftgestalt.Glyphs.smartComponentAxes")
+                        || layer_master_or_location_changed
                     {
                         glyph_meta_changed = true;
                     }
@@ -2606,14 +2606,26 @@ fn get_or_rebuild_font_cache_owned() -> Result<babelfont::Font, JsValue> {
     get_or_rebuild_font_cache().map(Arc::unwrap_or_clone)
 }
 
-/// Return the cached subset `babelfont::Font` when matching `expected_subset_key`.
+/// Return the cached subset `Arc<babelfont::Font>` when matching `expected_subset_key`.
+fn get_or_rebuild_subset_font_cache_arc(
+    expected_subset_key: &str,
+) -> Result<Option<Arc<babelfont::Font>>, JsValue> {
+    let current_epoch = SUBSET_CACHE_EPOCH.load(Ordering::Relaxed);
+    let built_epoch = SUBSET_FONT_CACHE_BUILT_AT_EPOCH.load(Ordering::Relaxed);
+    if current_epoch == 0 || built_epoch != current_epoch {
+        return Ok(None);
+    }
+    let guard = lock_unpoisoned(&SUBSET_FONT_CACHE);
+    Ok(guard.as_ref().and_then(|(key, cache_epoch, font)| {
+        (key == expected_subset_key && *cache_epoch == current_epoch).then(|| Arc::clone(font))
+    }))
+}
+
+#[cfg(test)]
 fn get_or_rebuild_subset_font_cache(
     expected_subset_key: &str,
 ) -> Result<Option<babelfont::Font>, JsValue> {
-    Ok(with_fresh_subset_font_cache(
-        expected_subset_key,
-        Clone::clone,
-    ))
+    Ok(get_or_rebuild_subset_font_cache_arc(expected_subset_key)?.map(|a| (*a).clone()))
 }
 
 fn build_subset_font_from_closure_subset(
@@ -2636,32 +2648,9 @@ fn collect_component_closure<'a, S: AsRef<str>>(
 ) -> HashSet<&'a str> {
     let glyph_index: HashMap<&'a str, &'a babelfont::Glyph> =
         glyphs.iter().map(|g| (g.name.as_str(), g)).collect();
-    let mut needed: HashSet<&'a str> = HashSet::with_capacity(roots.len());
-    let mut pending: Vec<&'a babelfont::Glyph> = Vec::with_capacity(roots.len());
-    for root in roots {
-        if let Some(&glyph) = glyph_index.get(root.as_ref()) {
-            if needed.insert(glyph.name.as_str()) {
-                pending.push(glyph);
-            }
-        }
-    }
-    while let Some(glyph) = pending.pop() {
-        for layer in &glyph.layers {
-            if !include_background && layer.is_background {
-                continue;
-            }
-            for shape in &layer.shapes {
-                if let babelfont::Shape::Component(component) = shape {
-                    if let Some(&target) = glyph_index.get(component.reference.as_str()) {
-                        if needed.insert(target.name.as_str()) {
-                            pending.push(target);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    needed
+    counterpunch_core::layer::collect_component_closure_with(roots, include_background, |name| {
+        glyph_index.get(name).copied()
+    })
 }
 
 /// The cached font as `RetainGlyphs` needs it to keep `closure_subset`:
@@ -5114,8 +5103,10 @@ fn compile_and_splice_mini_font(
     mini_opts.skip_kerning = true;
     mini_opts.produce_varc_table = false;
 
+    let mut mini_fontc_opts = fontc::Options::default();
+    mini_fontc_opts.skip_features = mini_opts.skip_features;
     let source = BabelfontIrSource::new(mini_font, mini_opts);
-    let mini_ttf = match fontc::generate_font(Box::new(source), fontc::Options::default()) {
+    let mini_ttf = match fontc::generate_font(Box::new(source), mini_fontc_opts) {
         Ok(bytes) => bytes,
         Err(_e) => {
             #[cfg(test)]
@@ -5405,9 +5396,10 @@ fn compile_filtered_with_feature_debug_context(
     sanitize_dangling_axis_references(&mut font);
     prepare_features_for_compile(&mut font, options);
     let result = if can_compile_already_filtered(&font, options) {
+        let mut fontc_opts = fontc::Options::default();
+        fontc_opts.skip_features = options.skip_features;
         let source = BabelfontIrSource::new(font, options.clone());
-        fontc::generate_font(Box::new(source), fontc::Options::default())
-            .map_err(convert_fontc_error)
+        fontc::generate_font(Box::new(source), fontc_opts).map_err(convert_fontc_error)
     } else {
         // Rare post-compile tables (avar2, cmap14, symbol_cmap, VARC smart composites):
         // delegate to BabelfontIrSource::compile.
@@ -7519,6 +7511,7 @@ fn install_font_and_feature_caches(font: babelfont::Font) {
 
 fn clear_layout_closure_caches() {
     lock_unpoisoned(&LAYOUT_CLOSURE_CACHE).clear();
+    *lock_unpoisoned(&LAST_PRIMED_CLOSURE_SUBSET_CACHE) = None;
     *lock_unpoisoned(&LAST_LAYOUT_CLOSURE_CACHE_KEY) = None;
     *lock_unpoisoned(&LAST_DEBUG_LAYOUT_CLOSURE_CACHE_KEY) = None;
     *lock_unpoisoned(&LAST_PREVIEW_LAYOUT_CLOSURE_CACHE_KEY) = None;
@@ -11865,13 +11858,27 @@ pub fn prime_debug_layout_closure_cache(glyph_names_json: &str) -> Result<u32, J
 fn load_primed_closure_subset(
     cache_key: &str,
     missing_msg: &str,
-) -> Result<(Vec<String>, String), JsValue> {
+) -> Result<(Arc<Vec<String>>, Arc<str>), JsValue> {
+    if let Some((ref k, ref subset, ref prepared_key)) =
+        *lock_unpoisoned(&LAST_PRIMED_CLOSURE_SUBSET_CACHE)
+    {
+        if k == cache_key {
+            return Ok((Arc::clone(subset), Arc::clone(prepared_key)));
+        }
+    }
     let closure_subset = lock_unpoisoned(&LAYOUT_CLOSURE_CACHE)
         .get(cache_key)
         .cloned()
         .ok_or_else(|| JsValue::from_str(missing_msg))?;
-    let prepared_subset_key = canonical_subset_key_from_sorted_unique(&closure_subset);
-    Ok((closure_subset, prepared_subset_key))
+    let prepared_subset_key: Arc<str> =
+        canonical_subset_key_from_sorted_unique(&closure_subset).into();
+    let subset_arc = Arc::new(closure_subset);
+    *lock_unpoisoned(&LAST_PRIMED_CLOSURE_SUBSET_CACHE) = Some((
+        cache_key.to_string(),
+        Arc::clone(&subset_arc),
+        Arc::clone(&prepared_subset_key),
+    ));
+    Ok((subset_arc, prepared_subset_key))
 }
 
 enum OverlayCompileOutcome {
@@ -11879,19 +11886,20 @@ enum OverlayCompileOutcome {
     Filtered(babelfont::Font, Vec<SmolStr>),
 }
 
+/// CW-40: Return `Arc<babelfont::Font>` to avoid immediate deep clone on cache miss.
 fn get_or_build_subset_font(
     prepared_subset_key: &str,
     closure_subset: &[String],
-) -> Result<babelfont::Font, JsValue> {
-    match get_or_rebuild_subset_font_cache(prepared_subset_key)? {
+) -> Result<Arc<babelfont::Font>, JsValue> {
+    match get_or_rebuild_subset_font_cache_arc(prepared_subset_key)? {
         Some(cached) => Ok(cached),
         None => {
             // CW-35: Drop the old SUBSET_FONT_CACHE entry BEFORE building its
             // replacement so old + new subset fonts never overlap in linear memory.
             *lock_unpoisoned(&SUBSET_FONT_CACHE) = None;
             SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
-            let built = build_subset_font_from_closure_subset(closure_subset)?;
-            store_subset_font_cache_arc(prepared_subset_key, Arc::new(built.clone()))?;
+            let built = Arc::new(build_subset_font_from_closure_subset(closure_subset)?);
+            store_subset_font_cache_arc(prepared_subset_key, Arc::clone(&built))?;
             Ok(built)
         }
     }
@@ -11924,7 +11932,7 @@ fn build_filtered_overlay_fallback(
                 None => {
                     let subset_font =
                         get_or_build_subset_font(prepared_subset_key, closure_subset)?;
-                    prepare_compile_facing_font(subset_font, overlay_layers)?
+                    prepare_compile_facing_font(Arc::unwrap_or_clone(subset_font), overlay_layers)?
                 }
             };
             apply_filter_pipeline_owned(compile_font, options, false)
@@ -12008,7 +12016,8 @@ fn try_fast_patch_or_build_filtered_overlay(
                 // subset_key: populate it and retry fast-patch once so frame #1
                 // still hits `fast_ttf_patch` when eligible.
                 let subset_font = get_or_build_subset_font(prepared_subset_key, closure_subset)?;
-                let compile_font = prepare_compile_facing_font(subset_font, overlay_layers)?;
+                let compile_font =
+                    prepare_compile_facing_font(Arc::unwrap_or_clone(subset_font), overlay_layers)?;
                 if let Some(patched) = try_fast_patch_compiled_ttf_with_gid_map(
                     &compile_font,
                     &dirty_glyph_names,
@@ -12085,16 +12094,6 @@ pub fn compile_preview_cached_font_from_last_layout_closure(
     compile_preview_cached_font_from_last_layout_closure_with_options_and_flags(
         parse_compilation_options(options),
         skip_anchor_gpos_splice,
-    )
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-fn compile_preview_cached_font_from_last_layout_closure_with_options(
-    compilation_options: CompilationOptions,
-) -> Result<Vec<u8>, JsValue> {
-    compile_preview_cached_font_from_last_layout_closure_with_options_and_flags(
-        compilation_options,
-        false,
     )
 }
 
@@ -12241,34 +12240,28 @@ fn compile_preview_cached_font_from_last_layout_closure_with_options_and_flags(
     // committed cache for the same (subset_key, base_epoch), and never store
     // a preview TTF whose GPOS or feature-variation glyphs/GSUB were mutated
     // (overlay_dirty_glyphs tracks base glyf glyphs only).
-    if !gpos_or_variation_mutated_by_preview {
-        if let Some(dirty_glyphs) = preview_dirty_glyphs_for_cache {
-            store_preview_compiled_ttf_if_needed(
-                &prepared_subset_key,
-                current_base_epoch,
-                &fallback_compile_options,
-                &compiled,
-                CompiledTtfOverlayKind::PreviewOutlines { dirty_glyphs },
-            );
-        }
+    let preview_kind = if !gpos_or_variation_mutated_by_preview {
+        preview_dirty_glyphs_for_cache
+            .map(|dirty_glyphs| CompiledTtfOverlayKind::PreviewOutlines { dirty_glyphs })
     } else if !preview_touches_feature_variation {
         if let Some(dirty_glyphs) = preview_dirty_glyphs_for_cache {
-            store_preview_compiled_ttf_if_needed(
-                &prepared_subset_key,
-                current_base_epoch,
-                &fallback_compile_options,
-                &compiled,
-                CompiledTtfOverlayKind::PreviewAnchorOutlines { dirty_glyphs },
-            );
+            Some(CompiledTtfOverlayKind::PreviewAnchorOutlines { dirty_glyphs })
         } else if !kerning_overlay_entries.is_empty() {
-            store_preview_compiled_ttf_if_needed(
-                &prepared_subset_key,
-                current_base_epoch,
-                &fallback_compile_options,
-                &compiled,
-                CompiledTtfOverlayKind::PreviewKerning,
-            );
+            Some(CompiledTtfOverlayKind::PreviewKerning)
+        } else {
+            None
         }
+    } else {
+        None
+    };
+    if let Some(kind) = preview_kind {
+        store_preview_compiled_ttf_if_needed(
+            &prepared_subset_key,
+            current_base_epoch,
+            &fallback_compile_options,
+            &compiled,
+            kind,
+        );
     }
     Ok(compiled)
 }
@@ -12358,8 +12351,9 @@ fn get_or_populate_filtered_base_font(
     // replacement so old + new filtered fonts never overlap in linear memory.
     *lock_unpoisoned(&FILTERED_FONT_CACHE) = None;
     let base_subset = get_or_build_subset_font(prepared_subset_key, closure_subset)?;
-    let base_compile = prepare_compile_facing_font(base_subset, &[])?;
-    let filtered = apply_filter_pipeline_owned(base_compile, compilation_options, false)?;
+    let base_compile = prepare_compile_facing_font(Arc::unwrap_or_clone(base_subset), &[])?;
+    let mut filtered = apply_filter_pipeline_owned(base_compile, compilation_options, false)?;
+    sanitize_dangling_axis_references(&mut filtered);
     let arc = Arc::new(filtered);
     *lock_unpoisoned(&FILTERED_FONT_CACHE) = Some(FilteredFontCacheEntry {
         subset_key: prepared_subset_key.to_string(),
@@ -12536,8 +12530,10 @@ fn compile_and_splice_gpos_font(
     // zeroed timestamps), so invoke `fontc::generate_font` directly without a
     // redundant `zero_head_timestamps` checksum pass or error-context formatting.
     prepare_features_for_compile(&mut gpos_font, &gpos_opts);
+    let mut fontc_opts = fontc::Options::default();
+    fontc_opts.skip_features = gpos_opts.skip_features;
     let source = BabelfontIrSource::new(gpos_font, gpos_opts);
-    let gpos_ttf = fontc::generate_font(Box::new(source), fontc::Options::default()).ok()?;
+    let gpos_ttf = fontc::generate_font(Box::new(source), fontc_opts).ok()?;
     fast_ttf_patch::splice_gpos_into_ttf(base_ttf, base_glyph_order, &gpos_ttf)
 }
 
@@ -12787,7 +12783,7 @@ fn compile_cached_font_from_last_layout_closure_with_options(
             None,
         )?;
         overlay_dirty_glyphs_for_cache = Some(dirty_glyph_names);
-        Arc::new(filtered_preview)
+        filtered_preview
     } else {
         // Check FILTERED_FONT_CACHE BEFORE fetching/cloning SUBSET_FONT_CACHE
         // so steady-state visual commits never waste a full subset Font clone.
@@ -12804,7 +12800,7 @@ fn compile_cached_font_from_last_layout_closure_with_options(
             if was_hit { "hit" } else { "miss" },
             current_perf_trace_suffix()
         ));
-        filtered_arc
+        Arc::unwrap_or_clone(filtered_arc)
     };
     drop(_filter_cache_span);
 
@@ -12814,10 +12810,8 @@ fn compile_cached_font_from_last_layout_closure_with_options(
     // Authoritative post-commit compiles (`overlay_layers.is_empty()`) ALWAYS
     // run full `fontc::generate_font` — direct TTF splicing (`fast_ttf_patch`)
     // is strictly limited to live-editing preview overlays.
-    // A font fresh from the overlay path is not shared and moves in for free;
-    // the cached filtered font stays cached for the next compile.
     let compiled_font = compile_filtered_with_feature_debug_context(
-        Arc::unwrap_or_clone(filtered_font),
+        filtered_font,
         &compilation_options,
         "compile_cached_font_from_last_layout_closure",
     )?;
@@ -13149,7 +13143,16 @@ fn compile_cached_font_inner(
                 (f, Some(h))
             }
         }
-        _ => (get_or_rebuild_font_cache_owned()?, None),
+        _ => {
+            // CW-44: Before full-font export, drop transient caches so they do
+            // not overlap with full-font `fontc::generate_font` in WASM memory.
+            *lock_unpoisoned(&FILTERED_FONT_CACHE) = None;
+            *lock_unpoisoned(&SUBSET_FONT_CACHE) = None;
+            SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
+            invalidate_last_compiled_ttf();
+            glyph_outlines::clear_outline_cache();
+            (get_or_rebuild_font_cache_owned()?, None)
+        }
     };
     // Always bake logical automatic `=+/-=` sidebearing offsets into the
     // compile-facing clone (even when no preview overlay is applied) so
@@ -13200,9 +13203,10 @@ fn compile_cached_font_inner(
 
     let _ir_compile_span = PerfSpan::start("compile_cached_font.ir_compile");
     let result = if can_compile_already_filtered(&filtered, &compilation_options) {
+        let mut fontc_opts = fontc::Options::default();
+        fontc_opts.skip_features = compilation_options.skip_features;
         let source = BabelfontIrSource::new(filtered, compilation_options.clone());
-        fontc::generate_font(Box::new(source), fontc::Options::default())
-            .map_err(convert_fontc_error)
+        fontc::generate_font(Box::new(source), fontc_opts).map_err(convert_fontc_error)
     } else {
         // Rare post-compile tables (avar2, cmap14, symbol_cmap, VARC smart composites):
         // delegate to BabelfontIrSource::compile.
@@ -31780,6 +31784,92 @@ mod tests {
         assert!(
             crate::model_bridge::SHARED_PREVIEW_GLYPHS.load().is_none(),
             "CW-22: matching generation clear must empty SHARED_PREVIEW_GLYPHS"
+        );
+    }
+
+    fn compile_preview_cached_font_from_last_layout_closure_with_options(
+        compilation_options: CompilationOptions,
+    ) -> Result<Vec<u8>, JsValue> {
+        compile_preview_cached_font_from_last_layout_closure_with_options_and_flags(
+            compilation_options,
+            false,
+        )
+    }
+
+    #[test]
+    fn cw39_master_or_location_change_bails_out_of_filtered_cache_patch() {
+        let mut font = babelfont::Font::new();
+        let mut glyph = babelfont::Glyph::new("A");
+        let mut layer = babelfont::Layer::new(500.0);
+        layer.id = Some("M1".to_string());
+        layer.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        glyph.layers.push(layer.clone());
+        font.glyphs.push(glyph);
+        let base_arc = Arc::new(font);
+
+        let target = LayerTarget {
+            glyph_name: "A".to_string(),
+            layer_id: "M1".to_string(),
+        };
+
+        // 1. Unchanged master & location -> passes validation.
+        let mut ok_layer = layer.clone();
+        ok_layer.width = 520.0;
+        let resting_ok = validate_parsed_resting_layer_patches(
+            &base_arc,
+            [(&target, &ok_layer)],
+        );
+        assert!(resting_ok.is_some(), "unchanged master/location should pass");
+        let overlay_ok_val = PreviewOverlayLayer::Typed(Arc::new(ok_layer));
+        let overlay_ok = parse_and_validate_filtered_overlay_patches(
+            &base_arc,
+            [(&target, &overlay_ok_val)],
+            None,
+        )
+        .expect("overlay validation should not error");
+        assert!(overlay_ok.is_some(), "unchanged master/location overlay should pass");
+
+        // 2. Changed master -> must bail out (return None).
+        let mut bad_master = layer.clone();
+        bad_master.master = babelfont::LayerType::FreeFloating;
+        assert!(
+            validate_parsed_resting_layer_patches(&base_arc, [(&target, &bad_master)]).is_none(),
+            "CW-39: master change must bail out of resting layer patch"
+        );
+        let bad_master_overlay = PreviewOverlayLayer::Typed(Arc::new(bad_master));
+        assert!(
+            parse_and_validate_filtered_overlay_patches(
+                &base_arc,
+                [(&target, &bad_master_overlay)],
+                None,
+            )
+            .expect("overlay validation should not error")
+            .is_none(),
+            "CW-39: master change must bail out of overlay layer patch"
+        );
+
+        // 3. Changed location -> must bail out (return None).
+        let mut bad_loc = layer;
+        let mut loc = babelfont::DesignLocation::new();
+        loc.insert(
+            fontdrasil::types::Tag::new(b"wght"),
+            fontdrasil::coords::DesignCoord::new(700.0),
+        );
+        bad_loc.location = Some(loc);
+        assert!(
+            validate_parsed_resting_layer_patches(&base_arc, [(&target, &bad_loc)]).is_none(),
+            "CW-39: location change must bail out of resting layer patch"
+        );
+        let bad_loc_overlay = PreviewOverlayLayer::Typed(Arc::new(bad_loc));
+        assert!(
+            parse_and_validate_filtered_overlay_patches(
+                &base_arc,
+                [(&target, &bad_loc_overlay)],
+                None,
+            )
+            .expect("overlay validation should not error")
+            .is_none(),
+            "CW-39: location change must bail out of overlay layer patch"
         );
     }
 }
