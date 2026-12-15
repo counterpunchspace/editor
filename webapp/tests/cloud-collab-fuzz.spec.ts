@@ -21771,11 +21771,13 @@ test.describe('cloud collaboration fuzz', () => {
                                 overviewHydration: 'idle'
                             }
                         });
-                    // Wait for any in-flight cloud catch-up on I (leader) and L2
-                    // from M's glyph creation to settle and flush I's outbound
-                    // BroadcastChannel before unloading fuzz.held_delta on L2
-                    // (FH-35/FH-37), so a late catch-up cannot re-hydrate it
-                    // before I's +4/+3 delta arrives.
+                    // Wait for M's deferred catalog/font-deps writes from
+                    // creating fuzz.held_delta to finish first (FH-25), then
+                    // settle any in-flight cloud catch-up on I (leader) and L2
+                    // and flush I's outbound BroadcastChannel before unloading
+                    // fuzz.held_delta on L2 (FH-35/FH-37), so a late catch-up
+                    // cannot re-hydrate it before I's +4/+3 delta arrives.
+                    await waitForCloudLiveIdle(mainPage, 30000);
                     await Promise.all([
                         waitForCloudLiveIdle(iPage, 30000),
                         waitForCloudLiveIdle(l2Page, 30000)
