@@ -210,4 +210,87 @@ describe('Cycle 6 Wave 1 fixes (PM-52, PM-53, PM-54)', () => {
             window.glyphOverviewFilterManager = prevFilter;
         }
     });
+
+    test('PM-54b: isolated fullFontCompilation resets tracking instead of mirroring collapsed shared-memory Yjs updates', async () => {
+        const prevFm = window.fontManager;
+        const prevBridge = window.patchSyncEngine;
+        const mainSharedSpy = jest
+            .spyOn(fontCompilation, 'isSharedMemoryUnifiedMode')
+            .mockReturnValue(true);
+        const fullSharedSpy = jest
+            .spyOn(fullFontCompilation, 'isSharedMemoryUnifiedMode')
+            .mockReturnValue(false);
+        const fullSeededSpy = jest
+            .spyOn(fullFontCompilation, 'hasSeededWorkerDocuments')
+            .mockReturnValue(true);
+        const fullMirrorSpy = jest
+            .spyOn(fullFontCompilation, 'mirrorYjsUpdate')
+            .mockResolvedValue(undefined);
+        const fullResetSpy = jest
+            .spyOn(fullFontCompilation, 'resetWorkerDocumentTracking')
+            .mockImplementation(() => {});
+
+        try {
+            window.fontManager = {
+                forwardWorkerYjsUpdate: jest.fn().mockResolvedValue(true),
+                bumpSparseTopologyVersion: jest.fn()
+            };
+            window.dispatchEvent(
+                new CustomEvent('fontModelReady', {
+                    detail: {
+                        babelfontData: {
+                            upm: 1000,
+                            axes: [],
+                            masters: [{ id: 'M1', name: 'Regular' }],
+                            glyphs: [
+                                {
+                                    name: 'A',
+                                    layers: [
+                                        {
+                                            id: 'M1',
+                                            master: {
+                                                type: 'DefaultForMaster',
+                                                master: 'M1'
+                                            },
+                                            width: 500
+                                        }
+                                    ]
+                                }
+                            ]
+                        }
+                    }
+                })
+            );
+            const bridge = window.patchSyncEngine;
+            expect(bridge).toBeTruthy();
+
+            bridge.beginTransaction('Test PM-54b', null, {
+                compileChangeSource: 'outline-edit',
+                compileEditType: 'outline'
+            });
+            bridge.recordChange(
+                'glyphs.A.layers.M1.width',
+                'modify',
+                500,
+                520
+            );
+            bridge.endTransaction();
+            await new Promise((r) => setTimeout(r, 0));
+
+            expect(
+                window.fontManager.forwardWorkerYjsUpdate
+            ).toHaveBeenCalled();
+            expect(fullMirrorSpy).not.toHaveBeenCalled();
+            expect(fullResetSpy).toHaveBeenCalled();
+        } finally {
+            window.patchSyncEngine?.destroy?.();
+            window.patchSyncEngine = prevBridge;
+            window.fontManager = prevFm;
+            mainSharedSpy.mockRestore();
+            fullSharedSpy.mockRestore();
+            fullSeededSpy.mockRestore();
+            fullMirrorSpy.mockRestore();
+            fullResetSpy.mockRestore();
+        }
+    });
 });

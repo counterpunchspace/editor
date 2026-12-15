@@ -3680,6 +3680,25 @@ function initializeBridge(detail: FontModelReadyDetail): void {
         const alreadyPublishingSharedFont =
             Boolean(window.fontManager?.forwardWorkerYjsUpdate) &&
             fontCompilation.isSharedMemoryUnifiedMode?.() === true;
+        const fullUsesSharedMemory =
+            fullFontCompilation.isSharedMemoryUnifiedMode?.() === true;
+        // PM-54b: When fontCompilation runs in shared-memory unified mode
+        // (collapsing multi-shard batches into `batch.lastUpdate`) while
+        // fullFontCompilation is an isolated on-demand export worker, do not
+        // mirror collapsed Yjs bytes into fullFontCompilation (which would
+        // cause a ClockGapError). Reset its tracking so the next export or
+        // analysis re-seeds cleanly from the bridge.
+        if (alreadyPublishingSharedFont && !fullUsesSharedMemory) {
+            if (fullFontCompilation.hasSeededWorkerDocuments?.()) {
+                if (
+                    typeof fullFontCompilation.resetWorkerDocumentTracking ===
+                    'function'
+                )
+                    fullFontCompilation.resetWorkerDocumentTracking();
+                else fullFontCompilation.setWorkerCacheDocumentReady?.(false);
+            }
+            return trackedForward;
+        }
         const mirrorUpdate = () =>
             fullFontCompilation.mirrorYjsUpdate({
                 update: params.update,
