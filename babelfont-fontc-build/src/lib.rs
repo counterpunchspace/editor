@@ -445,11 +445,22 @@ struct GlyphRename {
     new_name: String,
 }
 
+static LAST_STAGED_SHARED_PREVIEW_GEN: AtomicU64 = AtomicU64::new(0);
+
 fn clear_preview_overlay_internal() {
     *lock_unpoisoned(&PREVIEW_OVERLAY) = None;
     *lock_unpoisoned(&PREVIEW_KERNING_OVERLAY) = None;
     *lock_unpoisoned(&LAST_PREVIEW_LAYOUT_CLOSURE_CACHE_KEY) = None;
-    crate::model_bridge::SHARED_PREVIEW_GLYPHS.store(None);
+    // CW-15: Only clear SHARED_PREVIEW_GLYPHS if its monotonic generation still
+    // matches the snapshot this worker staged, so a late clear from drag #1
+    // cannot wipe drag #2's freshly published preview glyphs.
+    let expected_gen = LAST_STAGED_SHARED_PREVIEW_GEN.swap(0, Ordering::AcqRel);
+    if expected_gen != 0
+        && crate::model_bridge::SHARED_PREVIEW_GLYPHS_GENERATION.load(Ordering::Acquire)
+            == expected_gen
+    {
+        crate::model_bridge::SHARED_PREVIEW_GLYPHS.store(None);
+    }
     // CW-05: acquire LAST_COMPILED_TTF_CACHE sequentially after dropping the
     // preview locks, and drop only preview-only TTF entries (leaving
     // authoritative committed entries intact).
@@ -9094,6 +9105,7 @@ fn apply_shared_preview_layer_overlay_internal(
     let targets: Vec<SharedPreviewTarget> = serde_json::from_str(targets_json).map_err(|e| {
         format!("apply_shared_preview_layer_overlay: targets parse failed: {e}")
     })?;
+    let staged_gen = crate::model_bridge::SHARED_PREVIEW_GLYPHS_GENERATION.load(Ordering::Acquire);
     let shared_guard = crate::model_bridge::SHARED_PREVIEW_GLYPHS.load();
     let active_guard = crate::model_bridge::SHARED_ACTIVE_FONT.load();
     let shared_map = shared_guard.as_deref();
@@ -9102,6 +9114,9 @@ fn apply_shared_preview_layer_overlay_internal(
         return Err(
             "apply_shared_preview_layer_overlay: SHARED_PREVIEW_GLYPHS is empty".to_string(),
         );
+    }
+    if shared_map.is_some() {
+        LAST_STAGED_SHARED_PREVIEW_GEN.store(staged_gen, Ordering::Release);
     }
     let mut layer_updates: Vec<PreviewLayerOverlayUpdate> = Vec::with_capacity(targets.len());
     for target in targets {
@@ -12260,12 +12275,52 @@ fn try_fast_patch_anchor_gpos(
                     .get("width")
                     .and_then(|v| v.as_f64())
                     .map(|w| w as f32);
+                // CW-16: Detect component-transform changes in overlay_layers for composite
+                // glyphs; patch matching component transforms onto gpos_font, or return None
+                // to fall back cleanly to build_filtered_overlay_fallback on mismatch.
+                let overlay_comps: Option<Vec<babelfont::Component>> =
+                    if let Some(shapes_val) = layer_json.get("shapes") {
+                        let shapes: Vec<babelfont::Shape> =
+                            serde_json::from_value(shapes_val.clone()).ok()?;
+                        Some(
+                            shapes
+                                .into_iter()
+                                .filter_map(|s| match s {
+                                    babelfont::Shape::Component(c) => Some(c),
+                                    _ => None,
+                                })
+                                .collect(),
+                        )
+                    } else {
+                        None
+                    };
                 if let Some(glyph) = gpos_font.glyphs.get_mut(&target.glyph_name) {
                     for layer in &mut glyph.layers {
                         if layer.id.as_deref() == Some(target.layer_id.as_str()) {
                             layer.anchors = parsed_anchors.clone();
                             if let Some(w) = parsed_width {
                                 layer.width = w;
+                            }
+                            if let Some(ref ov_comps) = overlay_comps {
+                                let mut existing_comps: Vec<&mut babelfont::Component> = layer
+                                    .shapes
+                                    .iter_mut()
+                                    .filter_map(|s| match s {
+                                        babelfont::Shape::Component(c) => Some(c),
+                                        _ => None,
+                                    })
+                                    .collect();
+                                if ov_comps.len() != existing_comps.len()
+                                    || ov_comps
+                                        .iter()
+                                        .zip(existing_comps.iter())
+                                        .any(|(ov, ex)| ov.reference != ex.reference)
+                                {
+                                    return None;
+                                }
+                                for (ov, ex) in ov_comps.iter().zip(existing_comps.iter_mut()) {
+                                    ex.transform = ov.transform.clone();
+                                }
                             }
                         }
                     }

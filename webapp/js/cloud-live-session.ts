@@ -608,47 +608,12 @@ export class CloudLiveSession {
             if (adapter) yield [documentId, adapter];
         }
     }
-    private *_iterConnectingAdapters(): IterableIterator<
-        [string, CloudAdapter]
-    > {
-        for (const [documentId, state] of this._transportStates) {
-            if (state.kind === 'connecting' && state.adapter !== null)
-                yield [documentId, state.adapter];
-        }
-    }
     private *_iterHttpOutboxes(): IterableIterator<
         [string, HttpDocumentOutbox]
     > {
         for (const [documentId, state] of this._transportStates) {
             const outbox = this._outboxOfState(state);
             if (outbox) yield [documentId, outbox];
-        }
-    }
-    private *_iterDrainingStates(): IterableIterator<
-        [string, Extract<GlyphTransportState, { kind: 'draining' }>]
-    > {
-        for (const [documentId, state] of this._transportStates) {
-            if (state.kind === 'draining') yield [documentId, state];
-        }
-    }
-    private *_iterConnectRetryTimers(): IterableIterator<
-        [string, ReturnType<typeof setTimeout>]
-    > {
-        for (const [documentId, state] of this._transportStates) {
-            if (state.kind === 'connecting' && state.retryTimer !== null)
-                yield [documentId, state.retryTimer];
-        }
-    }
-    private *_iterErrorEntries(): IterableIterator<[string, string]> {
-        for (const entry of this._sessionErrors) yield entry;
-        for (const [documentId, state] of this._transportStates) {
-            if (state.kind === 'errored')
-                yield [state.errorKey ?? documentId, state.detail];
-            else if (
-                (state.kind === 'socket' || state.kind === 'connecting') &&
-                state.errorDetail !== undefined
-            )
-                yield [documentId, state.errorDetail];
         }
     }
     private _outboxOfState(

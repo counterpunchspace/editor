@@ -27,7 +27,6 @@ import { catalogEntriesForDepsParse, depsNeedUpdate } from '../cloud-font-deps';
 import {
     FONT_CORE_DOCUMENT_ID,
     FONT_DEPS_DOCUMENT_ID,
-    glyphDocumentId,
     glyphIdFromDocumentId,
     type EncodedShard
 } from '../cloud-document-set';

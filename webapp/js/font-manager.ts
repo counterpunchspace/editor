@@ -4510,8 +4510,13 @@ class FontManager {
         subsetGlyphs?: string[]
     ): Promise<unknown> {
         if (!this.currentFont) throw new Error('No font loaded');
-        if (!fontCompilation || !fontCompilation.isInitialized)
-            throw new Error('Font compilation system not initialized');
+        if (!fontCompilation || !fontCompilation.isInitialized) {
+            this._editingCompileRunnerState = {
+                ...this._editingCompileRunnerState,
+                lastSkippedNotReady: true
+            };
+            return this.editingFont;
+        }
         if (this._editingCompileRunnerState.kind === 'running') {
             if (
                 typeof this.currentFont.requestRecompileWithoutDataChange ===
@@ -4610,8 +4615,13 @@ class FontManager {
         subsetGlyphs?: string[]
     ) {
         if (!this.currentFont) throw new Error('No font loaded');
-        if (!fontCompilation || !fontCompilation.isInitialized)
-            throw new Error('Font compilation system not initialized');
+        if (!fontCompilation || !fontCompilation.isInitialized) {
+            this._editingCompileRunnerState = {
+                ...this._editingCompileRunnerState,
+                lastSkippedNotReady: true
+            };
+            return this.editingFont;
+        }
         const isSupersededSession = this.createSessionFence();
         this._editingCompileRunnerState = {
             ...this._editingCompileRunnerState,

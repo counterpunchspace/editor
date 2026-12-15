@@ -145,4 +145,39 @@ describe('a late older collaborator revision', () => {
         expect(events).toHaveLength(1);
         expect(events[0]).toEqual(['id-a', 'id-c', 'id-d', 'id-e', 'id-b']);
     });
+
+    test('CT-10: a newer single-glyph commit from the same author immediately flushes an earlier held multi-glyph commit', () => {
+        jest.useFakeTimers();
+        const receiver = new PatchSyncEngine('receiver');
+        receiver.initFromJson(makeFont());
+        const events = [];
+        receiver.onGlyphRevisionFeed((glyphIds) => events.push(glyphIds));
+
+        // Commit 1 (24-26): id-a (24) and id-c (26) arrive, while id-b (25) was
+        // overwritten by a later single-glyph commit (27) from the same author.
+        receiver.applyGlyphRevisionFeed([
+            { glyphId: 'id-a', revision: 'writer:24/24-26' },
+            { glyphId: 'id-c', revision: 'writer:26/24-26' }
+        ]);
+        expect(events).toEqual([]);
+
+        // A single-glyph commit from a different author does NOT flush writer's held commit.
+        receiver.applyGlyphRevisionFeed([
+            { glyphId: 'id-x', revision: 'other:30' }
+        ]);
+        expect(events).toEqual([['id-x']]);
+        expect(revisionFor(receiver, 'id-a')).toBeUndefined();
+
+        // A newer single-glyph commit from writer (27) arrives.
+        receiver.applyGlyphRevisionFeed([
+            { glyphId: 'id-b', revision: 'writer:27' }
+        ]);
+
+        // Both the older held commit and the single-glyph commit release immediately
+        // in causal order without waiting 10s for GLYPH_REVISION_COMMIT_HOLD_MS.
+        expect(revisionFor(receiver, 'id-a')).toBe('writer:24/24-26');
+        expect(revisionFor(receiver, 'id-c')).toBe('writer:26/24-26');
+        expect(revisionFor(receiver, 'id-b')).toBe('writer:27');
+        expect(events).toEqual([['id-x'], ['id-a', 'id-c', 'id-b']]);
+    });
 });

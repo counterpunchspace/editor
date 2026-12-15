@@ -60,6 +60,8 @@ export type RawFacts = {
     error?: string;
     /** SHA-256 (or FNV fallback) hex hash of the compiled TTF bytes. */
     binaryHash?: string;
+    /** Lightweight per-window JS heap & WASM linear memory telemetry (MB). */
+    memory?: { heapMb: number; wasmMb: number };
     model: {
         axes: Array<{
             tag: string;
@@ -510,6 +512,20 @@ export async function collectBinaryFacts(
             awaitEditingOutlinesMatch
         }) => {
             const w = window as any;
+            const readWindowMemoryNow = (): {
+                heapMb: number;
+                wasmMb: number;
+            } => {
+                const perf = performance as unknown as {
+                    memory?: { usedJSHeapSize?: number };
+                };
+                const heapBytes = perf?.memory?.usedJSHeapSize ?? 0;
+                const wasmBytes = w.__wasmMemory?.buffer?.byteLength ?? 0;
+                return {
+                    heapMb: heapBytes / (1024 * 1024),
+                    wasmMb: wasmBytes / (1024 * 1024)
+                };
+            };
             const readStateMachineIssuesNow = (
                 spec: { expectLinked: boolean } | null | undefined
             ): string[] | undefined => {
@@ -2107,6 +2123,11 @@ export async function collectBinaryFacts(
                         outlinesHash: await hashBytes(encoded)
                     };
                 }
+                let initialTileSnapRef: {
+                    tileLocationKey: string;
+                    atTileBinaryDigests: Map<string, string>;
+                } | null = null;
+                const initialEditingFontRef = w.fontManager?.editingFont;
                 const readTileSnapshot = async (
                     allowPipelineFixed: boolean
                 ) => {
@@ -2166,6 +2187,13 @@ export async function collectBinaryFacts(
                         mode === 'digest' &&
                         wantPipelinedFixed &&
                         !currentSameLocation;
+                    const canReuseInitialTileDigests =
+                        !allowPipelineFixed &&
+                        initialTileSnapRef !== null &&
+                        currentTileLocationKey ===
+                            initialTileSnapRef.tileLocationKey &&
+                        w.fontManager?.editingFont === initialEditingFontRef &&
+                        initialTileSnapRef.atTileBinaryDigests.size > 0;
                     const [
                         atTileRawOrNull,
                         atTileBinaryDigests,
@@ -2176,7 +2204,11 @@ export async function collectBinaryFacts(
                             ? outlinesRawAt(currentTileLocation)
                             : Promise.resolve(null),
                         currentNeedsBinaryTileDigests
-                            ? binaryDigestsAt(currentTileLocation)
+                            ? canReuseInitialTileDigests
+                                ? Promise.resolve(
+                                      initialTileSnapRef!.atTileBinaryDigests
+                                  )
+                                : binaryDigestsAt(currentTileLocation)
                             : Promise.resolve(new Map<string, string>()),
                         currentPipelineFixedJson
                             ? outlinesRawAt(fixedLocation)
@@ -2228,6 +2260,7 @@ export async function collectBinaryFacts(
                 };
                 let tileSnap = await readTileSnapshot(true);
                 const initialTileSnap = tileSnap;
+                initialTileSnapRef = tileSnap;
                 if (
                     mode === 'digest' &&
                     awaitCleanMs > 0 &&
@@ -2298,7 +2331,7 @@ export async function collectBinaryFacts(
                             });
                         } else {
                             const waitMs = Math.min(
-                                [25, 50, 100][
+                                [15, 25, 50][
                                     Math.min(Math.max(0, cleanAttempt - 2), 2)
                                 ],
                                 Math.max(1, cleanDeadline - performance.now())
@@ -5287,6 +5320,7 @@ export async function collectBinaryFacts(
                 const tiles = await tilesPromise;
                 return {
                     binaryHash,
+                    memory: readWindowMemoryNow(),
                     model,
                     binary: extractedBinary,
                     ...(compiledOutlines ? { compiledOutlines } : {}),
@@ -5306,6 +5340,7 @@ export async function collectBinaryFacts(
                 return {
                     ...empty,
                     binaryHash,
+                    memory: readWindowMemoryNow(),
                     model,
                     error:
                         error instanceof Error ? error.message : String(error),

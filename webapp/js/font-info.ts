@@ -3049,7 +3049,7 @@ class FontInfoManager {
     private resolveFeatureSpanTarget(
         start: number,
         end: number,
-        issueMessage?: string
+        _issueMessage?: string
     ): ResolvedFeatureSpanTarget | null {
         const normalizedStart = Math.max(0, start);
         const normalizedEnd = Math.max(normalizedStart, end);

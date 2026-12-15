@@ -12,7 +12,6 @@ import {
     rebasedRoomLayout,
     roomLayoutCounts
 } from '../cloud-room-layout';
-import { ROOM_LAYOUT_VERSION } from '../cloud-room-layout';
 import { CloudWalPersistError } from '../../cloud-durable-wal';
 import {
     keepRowUntilSession,

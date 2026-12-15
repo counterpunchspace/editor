@@ -646,10 +646,15 @@ export class CloudCollabPyPeer {
             shapeLocation?: Record<string, number>;
             shardIds?: string[];
         }
-    ): Promise<{ snapshot: PyPeerSnapshot; shaped?: PyShapedGlyph[] }> {
+    ): Promise<{
+        snapshot: PyPeerSnapshot;
+        shaped?: PyShapedGlyph[];
+        shardIds?: string[];
+    }> {
         const resp = await this.sendCommand<{
             ok: true;
             pulledCount: number;
+            shardIds?: string[];
             snapshot: PyPeerSnapshot;
             shaped?: PyShapedGlyph[];
         }>({
@@ -673,7 +678,11 @@ export class CloudCollabPyPeer {
                 `${label}: counterpunch-py model diverged from browser snapshot (${diffs.length} diff(s)):\n${diffs.slice(0, 12).join('\n')}`
             );
         }
-        return { snapshot: resp.snapshot, shaped: resp.shaped };
+        return {
+            snapshot: resp.snapshot,
+            shaped: resp.shaped,
+            shardIds: resp.shardIds
+        };
     }
 
     /**

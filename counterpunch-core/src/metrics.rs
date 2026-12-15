@@ -119,12 +119,12 @@ fn parse_suffix_tail(rest: &str) -> Option<(Option<f64>, Option<(MetricsOp, f64)
     Some((offset_y, op))
 }
 
-/// Parse a metrics key string using a glyph-name lookup predicate so glyph names
-/// containing `-` or `+` (e.g. `=beh-ar+10`) match the longest valid glyph prefix.
-pub fn parse_metrics_key_with_glyphs<F>(raw: &str, has_glyph: F) -> Option<ParsedMetricsKey>
-where
-    F: Fn(&str) -> bool,
-{
+enum MetricsKeyPrefix<'a> {
+    Resolved(ParsedMetricsKey),
+    Expr { opposite_side: bool, expr: &'a str },
+}
+
+fn parse_metrics_key_prefix(raw: &str) -> Option<MetricsKeyPrefix<'_>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -140,13 +140,17 @@ where
         if let Ok(offset) = body.parse::<f64>() {
             return offset
                 .is_finite()
-                .then_some(ParsedMetricsKey::RelativeOffset(offset));
+                .then_some(MetricsKeyPrefix::Resolved(ParsedMetricsKey::RelativeOffset(
+                    offset,
+                )));
         }
     }
 
     // Pure numeric: `=50`, `==50`
     if let Ok(val) = body.parse::<f64>() {
-        return val.is_finite().then_some(ParsedMetricsKey::Absolute(val));
+        return val
+            .is_finite()
+            .then_some(MetricsKeyPrefix::Resolved(ParsedMetricsKey::Absolute(val)));
     }
 
     let (opposite_side, expr) = match body.strip_prefix('|') {
@@ -156,13 +160,33 @@ where
 
     // Self-mirror: `=|`
     if expr.is_empty() {
-        return opposite_side.then_some(ParsedMetricsKey::GlyphRef {
+        return opposite_side.then_some(MetricsKeyPrefix::Resolved(ParsedMetricsKey::GlyphRef {
             glyph_name: None,
             offset_y: None,
             op: None,
             opposite_side: true,
-        });
+        }));
     }
+
+    Some(MetricsKeyPrefix::Expr {
+        opposite_side,
+        expr,
+    })
+}
+
+/// Parse a metrics key string using a glyph-name lookup predicate so glyph names
+/// containing `-` or `+` (e.g. `=beh-ar+10`) match the longest valid glyph prefix.
+pub fn parse_metrics_key_with_glyphs<F>(raw: &str, has_glyph: F) -> Option<ParsedMetricsKey>
+where
+    F: Fn(&str) -> bool,
+{
+    let (opposite_side, expr) = match parse_metrics_key_prefix(raw)? {
+        MetricsKeyPrefix::Resolved(parsed) => return Some(parsed),
+        MetricsKeyPrefix::Expr {
+            opposite_side,
+            expr,
+        } => (opposite_side, expr),
+    };
 
     // Exact glyph-name match first
     if has_glyph(expr) {
@@ -198,41 +222,13 @@ where
 
 /// Parse a metrics key string (`=a`, `=a+20`, `=a@100-5`, `=a*0.5`, `=+25`, `=-15`, `==50`, `=|`).
 pub fn parse_metrics_key(raw: &str) -> Option<ParsedMetricsKey> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let body = trimmed.strip_prefix('=').unwrap_or(trimmed).trim();
-    let body = body.strip_prefix('=').unwrap_or(body).trim();
-    if body.is_empty() {
-        return None;
-    }
-
-    if body.starts_with('+') || body.starts_with('-') {
-        if let Ok(offset) = body.parse::<f64>() {
-            return offset
-                .is_finite()
-                .then_some(ParsedMetricsKey::RelativeOffset(offset));
-        }
-    }
-
-    if let Ok(val) = body.parse::<f64>() {
-        return val.is_finite().then_some(ParsedMetricsKey::Absolute(val));
-    }
-
-    let (opposite_side, expr) = match body.strip_prefix('|') {
-        Some(rest) => (true, rest.trim()),
-        None => (false, body),
+    let (opposite_side, expr) = match parse_metrics_key_prefix(raw)? {
+        MetricsKeyPrefix::Resolved(parsed) => return Some(parsed),
+        MetricsKeyPrefix::Expr {
+            opposite_side,
+            expr,
+        } => (opposite_side, expr),
     };
-
-    if expr.is_empty() {
-        return opposite_side.then_some(ParsedMetricsKey::GlyphRef {
-            glyph_name: None,
-            offset_y: None,
-            op: None,
-            opposite_side: true,
-        });
-    }
 
     // Try splitting at `@` first, then right-to-left at `+`, `-`, `*`, `/`
     if let Some(at_idx) = expr.find('@') {
@@ -371,13 +367,18 @@ fn push_point_bounds(acc: &mut Option<(f64, f64, f64, f64)>, pt: Point) {
     });
 }
 
-fn accumulate_drawing_bounds(
+enum DrawingGeomItem {
+    Point(Point),
+    Seg(PathSeg),
+}
+
+fn for_each_drawing_path_segment(
     layer: &FontLayer,
     drawing: &Layer,
     station_id: Option<&str>,
     transform: Affine,
     visited: &mut HashSet<String>,
-    acc: &mut Option<(f64, f64, f64, f64)>,
+    on_item: &mut impl FnMut(DrawingGeomItem),
 ) {
     for shape in &drawing.shapes {
         match shape {
@@ -392,13 +393,18 @@ fn accumulate_drawing_bounds(
                     .position(|nd| !matches!(nd.nodetype, NodeType::OffCurve))
                 else {
                     for node in nodes {
-                        push_point_bounds(acc, transform * Point::new(node.x, node.y));
+                        on_item(DrawingGeomItem::Point(
+                            transform * Point::new(node.x, node.y),
+                        ));
                     }
                     continue;
                 };
                 let mut idx = first_on;
                 let mut cur_pt = transform * Point::new(nodes[idx].x, nodes[idx].y);
-                push_point_bounds(acc, cur_pt);
+                on_item(DrawingGeomItem::Point(cur_pt));
+                if n < 2 {
+                    continue;
+                }
                 let mut steps = 0usize;
                 let is_closed = path.closed;
                 let max_steps = if is_closed { n } else { n - 1 - first_on };
@@ -410,7 +416,7 @@ fn accumulate_drawing_bounds(
                     let next_node = &nodes[next_idx];
                     if !matches!(next_node.nodetype, NodeType::OffCurve) {
                         let p1 = transform * Point::new(next_node.x, next_node.y);
-                        push_point_bounds(acc, p1);
+                        on_item(DrawingGeomItem::Seg(PathSeg::Line(Line::new(cur_pt, p1))));
                         cur_pt = p1;
                         idx = next_idx;
                         steps += 1;
@@ -430,18 +436,12 @@ fn accumulate_drawing_bounds(
                         }
                         let end_pt = transform * Point::new(nodes[k].x, nodes[k].y);
                         match offs.len() {
-                            1 => {
-                                push_rect_bounds(
-                                    acc,
-                                    QuadBez::new(cur_pt, offs[0], end_pt).bounding_box(),
-                                );
-                            }
-                            2 => {
-                                push_rect_bounds(
-                                    acc,
-                                    CubicBez::new(cur_pt, offs[0], offs[1], end_pt).bounding_box(),
-                                );
-                            }
+                            1 => on_item(DrawingGeomItem::Seg(PathSeg::Quad(QuadBez::new(
+                                cur_pt, offs[0], end_pt,
+                            )))),
+                            2 => on_item(DrawingGeomItem::Seg(PathSeg::Cubic(CubicBez::new(
+                                cur_pt, offs[0], offs[1], end_pt,
+                            )))),
                             _ => {
                                 let mut prev = cur_pt;
                                 for w in 0..offs.len() {
@@ -450,10 +450,9 @@ fn accumulate_drawing_bounds(
                                     } else {
                                         end_pt
                                     };
-                                    push_rect_bounds(
-                                        acc,
-                                        QuadBez::new(prev, offs[w], p_end).bounding_box(),
-                                    );
+                                    on_item(DrawingGeomItem::Seg(PathSeg::Quad(QuadBez::new(
+                                        prev, offs[w], p_end,
+                                    ))));
                                     prev = p_end;
                                 }
                             }
@@ -474,13 +473,13 @@ fn accumulate_drawing_bounds(
                         .or_else(|| ref_glyph.layers.iter().find(|d| !d.is_background));
                     if let Some(rd) = ref_drawing {
                         let next_transform = transform * comp.transform.as_affine();
-                        accumulate_drawing_bounds(
+                        for_each_drawing_path_segment(
                             layer,
                             rd,
                             station_id,
                             next_transform,
                             visited,
-                            acc,
+                            on_item,
                         );
                     }
                 }
@@ -489,6 +488,22 @@ fn accumulate_drawing_bounds(
             Shape::FormatSpecific(_) => {}
         }
     }
+}
+
+fn accumulate_drawing_bounds(
+    layer: &FontLayer,
+    drawing: &Layer,
+    station_id: Option<&str>,
+    transform: Affine,
+    visited: &mut HashSet<String>,
+    acc: &mut Option<(f64, f64, f64, f64)>,
+) {
+    for_each_drawing_path_segment(layer, drawing, station_id, transform, visited, &mut |item| {
+        match item {
+            DrawingGeomItem::Point(pt) => push_point_bounds(acc, pt),
+            DrawingGeomItem::Seg(seg) => push_rect_bounds(acc, seg.bounding_box()),
+        }
+    });
 }
 
 /// Horizontal slice intersections `(min_x, max_x)` of a drawing at baseline offset `y`,
@@ -502,14 +517,19 @@ pub fn drawing_horizontal_slice_bounds(
     let mut visited = HashSet::new();
     let mut acc: Option<(f64, f64)> = None;
     let slice_line = Line::new(Point::new(-1e6, y), Point::new(1e6, y));
-    accumulate_horizontal_slice_bounds(
+    for_each_drawing_path_segment(
         layer,
         drawing,
         station_id,
         Affine::IDENTITY,
-        slice_line,
         &mut visited,
-        &mut acc,
+        &mut |item| {
+            if let DrawingGeomItem::Seg(seg) = item {
+                for hit in seg.intersect_line(slice_line) {
+                    push_slice_x(&mut acc, seg.eval(hit.segment_t).x);
+                }
+            }
+        },
     );
     acc
 }
@@ -522,130 +542,6 @@ fn push_slice_x(acc: &mut Option<(f64, f64)>, x: f64) {
         None => (x, x),
         Some((x0, x1)) => (x0.min(x), x1.max(x)),
     });
-}
-
-fn accumulate_horizontal_slice_bounds(
-    layer: &FontLayer,
-    drawing: &Layer,
-    station_id: Option<&str>,
-    transform: Affine,
-    slice_line: Line,
-    visited: &mut HashSet<String>,
-    acc: &mut Option<(f64, f64)>,
-) {
-    for shape in &drawing.shapes {
-        match shape {
-            Shape::Path(path) => {
-                let nodes = &path.nodes;
-                if nodes.len() < 2 {
-                    continue;
-                }
-                let n = nodes.len();
-                let is_closed = path.closed;
-                // Find first on-curve node
-                let Some(first_on) = nodes
-                    .iter()
-                    .position(|nd| !matches!(nd.nodetype, NodeType::OffCurve))
-                else {
-                    continue;
-                };
-                let mut idx = first_on;
-                let mut cur_pt = transform * Point::new(nodes[idx].x, nodes[idx].y);
-                let mut steps = 0usize;
-                let max_steps = if is_closed { n } else { n - 1 - first_on };
-                while steps < max_steps {
-                    let next_idx = (idx + 1) % n;
-                    if !is_closed && next_idx <= idx {
-                        break;
-                    }
-                    let next_node = &nodes[next_idx];
-                    if !matches!(next_node.nodetype, NodeType::OffCurve) {
-                        let p1 = transform * Point::new(next_node.x, next_node.y);
-                        let seg = Line::new(cur_pt, p1);
-                        for hit in PathSeg::Line(seg).intersect_line(slice_line) {
-                            push_slice_x(acc, seg.eval(hit.segment_t).x);
-                        }
-                        cur_pt = p1;
-                        idx = next_idx;
-                        steps += 1;
-                    } else {
-                        // Collect consecutive off-curve nodes (1 = quad, 2 = cubic)
-                        let mut offs = Vec::with_capacity(2);
-                        let mut k = next_idx;
-                        let mut k_steps = 1usize;
-                        while matches!(nodes[k].nodetype, NodeType::OffCurve)
-                            && steps + k_steps <= max_steps
-                        {
-                            offs.push(transform * Point::new(nodes[k].x, nodes[k].y));
-                            k = (k + 1) % n;
-                            k_steps += 1;
-                        }
-                        if matches!(nodes[k].nodetype, NodeType::OffCurve) {
-                            break;
-                        }
-                        let end_pt = transform * Point::new(nodes[k].x, nodes[k].y);
-                        match offs.len() {
-                            1 => {
-                                let q = QuadBez::new(cur_pt, offs[0], end_pt);
-                                for hit in PathSeg::Quad(q).intersect_line(slice_line) {
-                                    push_slice_x(acc, q.eval(hit.segment_t).x);
-                                }
-                            }
-                            2 => {
-                                let c = CubicBez::new(cur_pt, offs[0], offs[1], end_pt);
-                                for hit in PathSeg::Cubic(c).intersect_line(slice_line) {
-                                    push_slice_x(acc, c.eval(hit.segment_t).x);
-                                }
-                            }
-                            _ => {
-                                // TrueType implied on-curve midpoints for >2 off-curves
-                                let mut prev = cur_pt;
-                                for w in 0..offs.len() {
-                                    let p_end = if w + 1 < offs.len() {
-                                        offs[w].midpoint(offs[w + 1])
-                                    } else {
-                                        end_pt
-                                    };
-                                    let q = QuadBez::new(prev, offs[w], p_end);
-                                    for hit in PathSeg::Quad(q).intersect_line(slice_line) {
-                                        push_slice_x(acc, q.eval(hit.segment_t).x);
-                                    }
-                                    prev = p_end;
-                                }
-                            }
-                        }
-                        cur_pt = end_pt;
-                        idx = k;
-                        steps += k_steps;
-                    }
-                }
-            }
-            Shape::Component(comp) => {
-                if !visited.insert(comp.reference.to_string()) {
-                    continue;
-                }
-                if let Some(ref_glyph) = layer.get_glyph(&comp.reference) {
-                    let ref_drawing = station_id
-                        .and_then(|sid| find_station_drawing(ref_glyph, sid))
-                        .or_else(|| ref_glyph.layers.iter().find(|d| !d.is_background));
-                    if let Some(rd) = ref_drawing {
-                        let next_transform = transform * comp.transform.as_affine();
-                        accumulate_horizontal_slice_bounds(
-                            layer,
-                            rd,
-                            station_id,
-                            next_transform,
-                            slice_line,
-                            visited,
-                            acc,
-                        );
-                    }
-                }
-                visited.remove(comp.reference.as_str());
-            }
-            Shape::FormatSpecific(_) => {}
-        }
-    }
 }
 
 /// Left sidebearing (`round(min_x)`, or `0.0` when empty).
@@ -663,9 +559,13 @@ pub fn drawing_rsb(layer: &FontLayer, drawing: &Layer) -> f64 {
     }
 }
 
-/// Round a metric value to nearest integer (matches `roundMetricValue` / `Math.round` in `babelfont-model.ts`).
+/// Round a metric value to nearest integer, with `.5` rounding toward `+∞`
+/// (matches `roundMetricValue` / `Math.round` in `babelfont-model.ts`).
 pub fn round_metric(value: f64) -> f32 {
-    value.round() as f32
+    if !value.is_finite() {
+        return value as f32;
+    }
+    (value + 0.5).floor() as f32
 }
 
 /// Translate all geometry (paths, components, anchors) horizontally by `dx` and adjust `width` by `dx`.
@@ -1277,5 +1177,18 @@ mod cw1_tests {
             layer.get_glyph("empty_comp").unwrap().layers[0].width,
             500.0
         );
+    }
+
+    #[test]
+    fn cw17_round_metric_matches_js_math_round_for_negative_halves() {
+        assert_eq!(round_metric(0.5), 1.0);
+        assert_eq!(round_metric(2.5), 3.0);
+        assert_eq!(round_metric(-0.5), 0.0);
+        assert_eq!(round_metric(-1.5), -1.0);
+        assert_eq!(round_metric(-1.51), -2.0);
+        assert_eq!(round_metric(-2.5), -2.0);
+        assert!(round_metric(f64::NAN).is_nan());
+        assert_eq!(round_metric(f64::INFINITY), f32::INFINITY);
+        assert_eq!(round_metric(f64::NEG_INFINITY), f32::NEG_INFINITY);
     }
 }

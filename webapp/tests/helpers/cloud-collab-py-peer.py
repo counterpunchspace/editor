@@ -906,6 +906,7 @@ def main() -> int:
                     resp = {
                         "ok": True,
                         "pulledCount": len(pulled),
+                        "shardIds": sorted(font.cloud_shard_ids()),
                         "snapshot": snapshot,
                     }
                     shape_text = req.get("shape_text")

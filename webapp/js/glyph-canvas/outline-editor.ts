@@ -286,6 +286,76 @@ type HoveredPathSegment = {
     controlNodeIndices: number[];
 };
 
+function pointsEqual(a: Point | null, b: Point | null): boolean {
+    if (a === b) return true;
+    if (!a || !b) return false;
+    return a.contourIndex === b.contourIndex && a.nodeIndex === b.nodeIndex;
+}
+
+function hoveredPathSegmentsEqual(
+    a: HoveredPathSegment | null,
+    b: HoveredPathSegment | null
+): boolean {
+    if (a === b) return true;
+    if (!a || !b) return false;
+    if (
+        a.shapeIndex !== b.shapeIndex ||
+        a.segmentId !== b.segmentId ||
+        a.type !== b.type ||
+        a.startNodeIndex !== b.startNodeIndex ||
+        a.endNodeIndex !== b.endNodeIndex ||
+        a.controlNodeIndices.length !== b.controlNodeIndices.length
+    )
+        return false;
+    for (let i = 0; i < a.controlNodeIndices.length; i++) {
+        if (a.controlNodeIndices[i] !== b.controlNodeIndices[i]) return false;
+    }
+    return true;
+}
+
+function hoveredSegmentPreviewsEqual(
+    a: HoveredSegmentPreview | null,
+    b: HoveredSegmentPreview | null
+): boolean {
+    if (a === b) return true;
+    if (!a || !b) return false;
+    if (
+        a.shapeIndex !== b.shapeIndex ||
+        a.pathIndex !== b.pathIndex ||
+        a.segmentId !== b.segmentId ||
+        a.segments.length !== b.segments.length
+    )
+        return false;
+    for (let i = 0; i < a.segments.length; i++) {
+        const sa = a.segments[i];
+        const sb = b.segments[i];
+        if (sa.type !== sb.type || sa.points.length !== sb.points.length)
+            return false;
+        for (let j = 0; j < sa.points.length; j++) {
+            if (
+                sa.points[j].x !== sb.points[j].x ||
+                sa.points[j].y !== sb.points[j].y
+            )
+                return false;
+        }
+    }
+    return true;
+}
+
+function hoveredAddPointPreviewsEqual(
+    a: HoveredAddPointPreview | null,
+    b: HoveredAddPointPreview | null
+): boolean {
+    if (a === b) return true;
+    if (!a || !b) return false;
+    return (
+        a.t === b.t &&
+        a.point.x === b.point.x &&
+        a.point.y === b.point.y &&
+        hoveredSegmentPreviewsEqual(a, b)
+    );
+}
+
 type PathSegmentHit = {
     shapeIndex: number;
     pathIndex: number;
@@ -4460,15 +4530,20 @@ export class OutlineEditor {
     private runKeyboardAnchorPreview(): Promise<boolean> {
         return this.runKeyboardDependentGlyphPreview(
             (sourceGlyphName, fontModel, options) => {
-                const allowedGlyphNames =
-                    this.getCachedAnchorDragScopeGlyphNames(
-                        sourceGlyphName,
-                        fontModel
-                    );
-                this._anchorAffectedGlyphNames =
-                    this.rebuildAutomaticCompositesForCurrentEditedGlyph({
-                        allowedGlyphNames
-                    });
+                // PM-16: `moveSelectedAnchors` already rebuilt auto-composites
+                // and populated `_anchorAffectedGlyphNames`; avoid a duplicate
+                // rebuild when it is already populated.
+                if (this._anchorAffectedGlyphNames.size === 0) {
+                    const allowedGlyphNames =
+                        this.getCachedAnchorDragScopeGlyphNames(
+                            sourceGlyphName,
+                            fontModel
+                        );
+                    this._anchorAffectedGlyphNames =
+                        this.rebuildAutomaticCompositesForCurrentEditedGlyph({
+                            allowedGlyphNames
+                        });
+                }
                 return this.syncDependentGlyphsAfterAnchorEdit(
                     sourceGlyphName,
                     this._anchorAffectedGlyphNames,
@@ -5366,15 +5441,24 @@ export class OutlineEditor {
                 }
             }
         }
-        if (
-            this._dragType !== 'guide' &&
+        const storedJson =
             typeof drawingModel.toJSON === 'function'
-        ) {
-            const storedJson = drawingModel.toJSON() as Babelfont.Layer;
-            currentDrawingData.guides = Array.isArray(storedJson?.guides)
+                ? (drawingModel.toJSON() as Babelfont.Layer)
+                : null;
+        if (this._dragType !== 'guide' && storedJson) {
+            currentDrawingData.guides = Array.isArray(storedJson.guides)
                 ? JSON.parse(JSON.stringify(storedJson.guides))
                 : [];
         }
+        const shouldSyncAnchors =
+            Array.isArray(currentDrawingData.anchors) &&
+            (currentDrawingData.anchors.length > 0 ||
+                Array.isArray(storedJson?.anchors));
+        const shouldSyncGuides =
+            this._dragType === 'guide' &&
+            Array.isArray(currentDrawingData.guides) &&
+            (currentDrawingData.guides.length > 0 ||
+                Array.isArray(storedJson?.guides));
         withSuppressedModelRecording(() => {
             drawingModel.invalidateShapeCache?.();
             drawingModel.syncFromEditorDrawingData({
@@ -5382,10 +5466,10 @@ export class OutlineEditor {
                 height: currentDrawingData.height,
                 vertWidth: currentDrawingData.vertWidth,
                 shapes: currentDrawingData.shapes,
-                ...(currentDrawingData.anchors !== undefined && {
+                ...(shouldSyncAnchors && {
                     anchors: currentDrawingData.anchors
                 }),
-                ...(currentDrawingData.guides !== undefined && {
+                ...(shouldSyncGuides && {
                     guides: currentDrawingData.guides
                 }),
                 ...(!!currentDrawingData.format_specific &&
@@ -5528,22 +5612,46 @@ export class OutlineEditor {
             typeof fontModel.rebuildAutomaticCompositesForGlyphs !== 'function'
         )
             return new Set(changedGlyphNames);
-        // Bulk-sync the editor's working copy into the model drawing,
-        // avoiding the expensive toJSON() round-trip that would
-        // trigger layout recomputation for automatic-aligned drawings.
+        // PM-14: Reconcile any pending remote drawing fields before syncing
+        // the working copy into `drawingModel`, guard optional `anchors` /
+        // `guides`, and wrap in `withSuppressedModelRecording` (matching
+        // `rebuild()`).
+        this._reconcilePendingRemoteDrawingFieldsBeforeDragSave(
+            currentDrawingData,
+            drawingModel
+        );
+        const directModelDrawingData =
+            typeof drawingModel.toJSON === 'function'
+                ? drawingModel.toJSON()
+                : null;
+        const shouldSyncAnchors =
+            Array.isArray(currentDrawingData.anchors) &&
+            (currentDrawingData.anchors.length > 0 ||
+                Array.isArray(directModelDrawingData?.anchors));
+        const shouldSyncGuides =
+            this._dragType === 'guide' &&
+            Array.isArray(currentDrawingData.guides) &&
+            (currentDrawingData.guides.length > 0 ||
+                Array.isArray(directModelDrawingData?.guides));
         const shouldSyncFormatSpecific =
             !!currentDrawingData.format_specific &&
             Object.keys(currentDrawingData.format_specific).length > 0;
-        drawingModel.syncFromEditorDrawingData({
-            width: currentDrawingData.width,
-            height: currentDrawingData.height,
-            vertWidth: currentDrawingData.vertWidth,
-            shapes: currentDrawingData.shapes,
-            anchors: currentDrawingData.anchors,
-            guides: currentDrawingData.guides,
-            ...(shouldSyncFormatSpecific && {
-                format_specific: currentDrawingData.format_specific
-            })
+        withSuppressedModelRecording(() => {
+            drawingModel.syncFromEditorDrawingData({
+                width: currentDrawingData.width,
+                height: currentDrawingData.height,
+                vertWidth: currentDrawingData.vertWidth,
+                shapes: currentDrawingData.shapes,
+                ...(shouldSyncAnchors && {
+                    anchors: currentDrawingData.anchors
+                }),
+                ...(shouldSyncGuides && {
+                    guides: currentDrawingData.guides
+                }),
+                ...(shouldSyncFormatSpecific && {
+                    format_specific: currentDrawingData.format_specific
+                })
+            });
         });
         const affectedGlyphNames = new Set<string>([glyphName]);
         const allowedGlyphNames = options?.allowedGlyphNames
@@ -9018,9 +9126,7 @@ export class OutlineEditor {
             drawingId,
             glyphName
         );
-        const stationId = drawing?.station?.master || null;
         const wasSelected = this.selectedDrawingId === drawingId;
-        const isStationBound = drawing?.station?.type === 'DefaultForMaster';
         if (!this.checkOutlineWriteAllowed('Delete drawing')) return false;
         withSuppressedModelRecording(() => {
             glyph.removeDrawingById?.(drawingId);
@@ -14481,13 +14587,12 @@ export class OutlineEditor {
                 } else bestSegment = hoveredSegment;
             }
         }
-        const pointChanged =
-            JSON.stringify(bestPoint) !==
-            JSON.stringify(this.hoveredPointIndex);
+        const pointChanged = !pointsEqual(bestPoint, this.hoveredPointIndex);
         const anchorChanged = bestAnchorIndex !== this.hoveredAnchorIndex;
-        const segmentChanged =
-            JSON.stringify(bestSegment) !==
-            JSON.stringify(this.hoveredPathSegment);
+        const segmentChanged = !hoveredPathSegmentsEqual(
+            bestSegment,
+            this.hoveredPathSegment
+        );
         if (
             pointChanged ||
             anchorChanged ||
@@ -14969,9 +15074,12 @@ export class OutlineEditor {
                 ]
             };
         }
-        const previousPreview = JSON.stringify(this.hoveredAddPointPreview);
-        const nextPreview = JSON.stringify(bestPreview);
-        if (previousPreview !== nextPreview) {
+        if (
+            !hoveredAddPointPreviewsEqual(
+                this.hoveredAddPointPreview,
+                bestPreview
+            )
+        ) {
             this.hoveredAddPointPreview = bestPreview;
             this.glyphCanvas.render();
             if (this.cmdKeyPressed || this.isCutArmed())
@@ -15029,9 +15137,12 @@ export class OutlineEditor {
         const bestPreview = bestHit
             ? this.buildHoveredCommandCurvePreview(bestHit)
             : null;
-        const previousPreview = JSON.stringify(this.hoveredCommandCurvePreview);
-        const nextPreview = JSON.stringify(bestPreview);
-        if (previousPreview !== nextPreview) {
+        if (
+            !hoveredSegmentPreviewsEqual(
+                this.hoveredCommandCurvePreview,
+                bestPreview
+            )
+        ) {
             this.hoveredCommandCurvePreview = bestPreview;
             this.glyphCanvas.render();
         }
@@ -18402,7 +18513,6 @@ export class OutlineEditor {
         this.selectedPoints = [];
         this.clearNonPointSelection();
         // Update UI
-        const currentFont = fontManager.currentFont;
         this.performHitDetection(null);
         this.glyphCanvas.updatePropertyPanel();
         this.glyphCanvas.render();
@@ -19633,11 +19743,6 @@ export class OutlineEditor {
         const fetchGeneration = ++this._drawingDataFetchGeneration;
         const isCurrentFetch = () =>
             fetchGeneration === this._drawingDataFetchGeneration;
-        const stackPreview = new Error().stack
-            ?.split('\n')
-            .slice(2, 6)
-            .map((line) => line.trim())
-            .join(' | ');
         // Reset interpolation request tracking since we're loading exact drawing data
         this.clearQueuedInterpolationRequest();
         fontInterpolation.resetRequestTracking();

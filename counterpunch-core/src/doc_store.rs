@@ -1004,6 +1004,7 @@ impl RustDoc {
         let mut modified: Vec<SmolStr> = Vec::with_capacity(delta.glyphs.len());
         let mut had_delete = false;
         let mut had_insert = false;
+        let mut had_topology_change = false;
         let mut updated_arcs: Vec<Arc<babelfont::Glyph>> = Vec::with_capacity(delta.glyphs.len());
 
         for (name, entry) in delta.glyphs {
@@ -1014,9 +1015,15 @@ impl RustDoc {
                     if let Some(&idx) = self.glyph_index.get(&name) {
                         match &mut self.glyphs[idx] {
                             GlyphSlot::Typed(t) => {
+                                if !had_topology_change
+                                    && glyph_topology_changed(&t.glyph, &arc_glyph)
+                                {
+                                    had_topology_change = true;
+                                }
                                 t.glyph = arc_glyph;
                             }
                             slot => {
+                                had_topology_change = true;
                                 *slot = GlyphSlot::Typed(TypedGlyph {
                                     glyph: arc_glyph,
                                     id: None,
@@ -1120,7 +1127,7 @@ impl RustDoc {
         }
 
         self.revision += 1;
-        if meta_changed || had_delete || had_insert {
+        if meta_changed || had_delete || had_insert || had_topology_change {
             self.bump_topology_revision();
         }
         if meta_changed {
@@ -3117,6 +3124,53 @@ fn typed_glyph_path_f64(t: &TypedGlyph, sub: &[PathSeg]) -> Option<f64> {
         }
         _ => None,
     }
+}
+
+/// CW-18: Return `true` if a replaced glyph changed its component reference set
+/// or glyph/layer metrics keys (which invalidates `cached_dep_maps`).
+fn glyph_topology_changed(old: &babelfont::Glyph, new: &babelfont::Glyph) -> bool {
+    use crate::metrics::{
+        DRAWING_METRIC_LEFT_KEY, DRAWING_METRIC_RIGHT_KEY, GLYPH_METRIC_LEFT_KEY,
+        GLYPH_METRIC_RIGHT_KEY,
+    };
+    if old.format_specific.get(GLYPH_METRIC_LEFT_KEY)
+        != new.format_specific.get(GLYPH_METRIC_LEFT_KEY)
+        || old.format_specific.get(GLYPH_METRIC_RIGHT_KEY)
+            != new.format_specific.get(GLYPH_METRIC_RIGHT_KEY)
+    {
+        return true;
+    }
+    if old.layers.len() != new.layers.len() {
+        return true;
+    }
+    for (ol, nl) in old.layers.iter().zip(new.layers.iter()) {
+        if ol.id != nl.id
+            || ol.is_background != nl.is_background
+            || ol.master != nl.master
+            || ol.format_specific.get(DRAWING_METRIC_LEFT_KEY)
+                != nl.format_specific.get(DRAWING_METRIC_LEFT_KEY)
+            || ol.format_specific.get(DRAWING_METRIC_RIGHT_KEY)
+                != nl.format_specific.get(DRAWING_METRIC_RIGHT_KEY)
+        {
+            return true;
+        }
+        let mut old_comps = ol.shapes.iter().filter_map(|s| match s {
+            babelfont::Shape::Component(c) => Some(c.reference.as_str()),
+            _ => None,
+        });
+        let mut new_comps = nl.shapes.iter().filter_map(|s| match s {
+            babelfont::Shape::Component(c) => Some(c.reference.as_str()),
+            _ => None,
+        });
+        loop {
+            match (old_comps.next(), new_comps.next()) {
+                (None, None) => break,
+                (Some(a), Some(b)) if a == b => continue,
+                _ => return true,
+            }
+        }
+    }
+    false
 }
 
 /// CW-12: Return `true` if a path write/delete/push/splice may alter the reverse

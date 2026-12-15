@@ -32,10 +32,7 @@ import {
     timelineSpanStart
 } from './perf-timeline';
 import { mergeYjsUpdates } from './rust-yrs';
-import {
-    FONT_JSON_FINGERPRINT_PREFIX,
-    fingerprintFontJson
-} from './font-json-fingerprint';
+import { fingerprintFontJson } from './font-json-fingerprint';
 import {
     adoptUniqueTransferableBytes,
     toTransferableArrayBuffer
@@ -697,7 +694,6 @@ export class FontCompilation {
     private _workerRuntimeState: WorkerRuntimeState;
     connectInterpolation: boolean;
     private _ownsLocalSparseFontCache: boolean;
-    private _sharedMemoryUnifiedMode = false;
     pendingCompilations: Map<
         number,
         {
@@ -2151,16 +2147,12 @@ export class FontCompilation {
                 );
                 ensureRustKernelReady()
                     .then((kernel) => {
-                        this._sharedMemoryUnifiedMode = Boolean(
-                            kernel.module && kernel.memory
-                        );
                         activeWorker.postMessage({
                             module: kernel.module,
                             memory: kernel.memory
                         });
                     })
                     .catch(() => {
-                        this._sharedMemoryUnifiedMode = false;
                         activeWorker.postMessage({});
                     });
             });

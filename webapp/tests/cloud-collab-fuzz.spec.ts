@@ -933,7 +933,43 @@ test.describe('cloud collaboration fuzz', () => {
             };
             const appMemory = {
                 baselineHeapMb: null as number | null,
-                peakHeapMb: 0
+                peakHeapMb: 0,
+                byWindow: new Map<
+                    string,
+                    {
+                        baselineHeapMb: number;
+                        lastHeapMb: number;
+                        peakHeapMb: number;
+                        lastWasmMb: number;
+                    }
+                >()
+            };
+            const recordWindowMemory = (
+                winName: string,
+                sample?: { heapMb: number; wasmMb: number } | null
+            ) => {
+                if (!sample) return;
+                const prev = appMemory.byWindow.get(winName);
+                if (!prev) {
+                    appMemory.byWindow.set(winName, {
+                        baselineHeapMb: sample.heapMb,
+                        lastHeapMb: sample.heapMb,
+                        peakHeapMb: sample.heapMb,
+                        lastWasmMb: sample.wasmMb
+                    });
+                } else {
+                    prev.lastHeapMb = sample.heapMb;
+                    prev.lastWasmMb = sample.wasmMb;
+                    if (sample.heapMb > prev.peakHeapMb) {
+                        prev.peakHeapMb = sample.heapMb;
+                    }
+                }
+                if (sample.heapMb > appMemory.peakHeapMb) {
+                    appMemory.peakHeapMb = sample.heapMb;
+                }
+                if (winName === 'M' && appMemory.baselineHeapMb === null) {
+                    appMemory.baselineHeapMb = sample.heapMb;
+                }
             };
             const readMainMemorySample = async (): Promise<{
                 heapMb: number;
@@ -967,17 +1003,21 @@ test.describe('cloud collaboration fuzz', () => {
                 if (isBaseline && appMemory.baselineHeapMb === null) {
                     appMemory.baselineHeapMb = sample.heapMb;
                 }
-                if (sample.heapMb > appMemory.peakHeapMb) {
-                    appMemory.peakHeapMb = sample.heapMb;
-                }
+                recordWindowMemory('M', sample);
                 return sample;
             };
             const logAppMemory = async () => {
                 const end = await sampleAppMemory(false);
                 const base = appMemory.baselineHeapMb ?? end.heapMb;
                 const growth = end.heapMb - base;
+                const perWin = Array.from(appMemory.byWindow.entries())
+                    .map(
+                        ([name, st]) =>
+                            `${name}:${st.lastHeapMb.toFixed(1)}/${st.peakHeapMb.toFixed(1)}MB(wasm=${st.lastWasmMb.toFixed(1)},+${(st.lastHeapMb - st.baselineHeapMb).toFixed(1)})`
+                    )
+                    .join(' ');
                 console.log(
-                    `[fuzz-app-memory] heapMb=${end.heapMb.toFixed(1)} peakHeapMb=${appMemory.peakHeapMb.toFixed(1)} wasmMb=${end.wasmMb.toFixed(1)} memGrowthMb=${growth.toFixed(1)}`
+                    `[fuzz-app-memory] heapMb=${end.heapMb.toFixed(1)} peakHeapMb=${appMemory.peakHeapMb.toFixed(1)} wasmMb=${end.wasmMb.toFixed(1)} memGrowthMb=${growth.toFixed(1)}${perWin ? ` windows=[${perWin}]` : ''}`
                 );
             };
             let lastConvergedAt = 0;
@@ -1045,7 +1085,7 @@ test.describe('cloud collaboration fuzz', () => {
                             : (targetHashForLagging ?? initialExpectedHash)
                     );
                     const awaitTimeoutMs = Math.min(
-                        hasExpectedHash ? 2500 : 1000,
+                        hasExpectedHash ? (attempt === 0 ? 500 : 1500) : 1000,
                         Math.max(25, deadline - Date.now())
                     );
                     const readWindowState = (
@@ -1647,6 +1687,9 @@ test.describe('cloud collaboration fuzz', () => {
                             60000,
                             `${window.name}: reading its compiled font`
                         ));
+                    if (raw.memory) {
+                        recordWindowMemory(window.name, raw.memory);
+                    }
                     binaryDefaults ??= defaultBinaryNames(raw);
                     let binary = compareBinaryWithModel(raw, binaryDefaults);
                     if (
@@ -2469,7 +2512,6 @@ test.describe('cloud collaboration fuzz', () => {
                     }
                 }
                 lastCheckAllCleanAndNoPoll =
-                    lastConvergedPolls === 0 &&
                     allFusedStateMachines &&
                     stateMachineIssues.length === 0 &&
                     results.every(
@@ -5089,13 +5131,14 @@ test.describe('cloud collaboration fuzz', () => {
                         // checkAll()'s ~500–900ms compile/tile/binary checks.
                         if (
                             !pyPeer ||
-                            lastTokenExpiryAt >= measured.startedAt - 60000 ||
-                            edit.kind === 'glyph-add' ||
-                            edit.kind === 'glyph-delete' ||
-                            edit.kind === 'glyph-rename'
+                            lastTokenExpiryAt >= measured.startedAt - 60000
                         ) {
                             return;
                         }
+                        const isCatalogMutationKind =
+                            edit.kind === 'glyph-add' ||
+                            edit.kind === 'glyph-delete' ||
+                            edit.kind === 'glyph-rename';
                         const convergedTrafficSig =
                             roomTrafficQuietSignature(roomTraffic);
                         const stepSinceCounts = measured.mark.map(
@@ -5111,6 +5154,7 @@ test.describe('cloud collaboration fuzz', () => {
                             roomDocSet
                         );
                         const canUseScoped =
+                            !isCatalogMutationKind &&
                             !pyPeerNeedsFullPull &&
                             !stepFullSweep &&
                             touched.allUrlsMapped &&
@@ -8522,13 +8566,23 @@ test.describe('cloud collaboration fuzz', () => {
                     snapshot.kerningRtl[stationId!],
                     'station lifecycle (FG-1): removeStationsByIds cleared Mid RTL kerning'
                 ).toBeUndefined();
-                for (const [page, winName] of [
-                    [mainPage, 'M'],
-                    [inviteePage, 'I']
-                ] as const) {
-                    const shardCheck = await inspectLayout2KerningShards(page, [
-                        stationId!
-                    ]);
+                const removedStationShardChecks = await Promise.all(
+                    (
+                        [
+                            [mainPage, 'M'],
+                            [inviteePage, 'I']
+                        ] as const
+                    ).map(async ([page, winName]) => ({
+                        winName,
+                        shardCheck: await inspectLayout2KerningShards(page, [
+                            stationId!
+                        ])
+                    }))
+                );
+                for (const {
+                    winName,
+                    shardCheck
+                } of removedStationShardChecks) {
                     expect(
                         shardCheck.hasLayout2,
                         `station lifecycle (FG-1, ${winName}): Room Layout 2 active`
@@ -8750,14 +8804,24 @@ test.describe('cloud collaboration fuzz', () => {
                         snapshot.kerningRtl[stationId!],
                         'station lifecycle (FG-1): redone removeStationsByIds cleared Mid RTL kerning'
                     ).toBeUndefined();
-                    for (const [page, winName] of [
-                        [mainPage, 'M'],
-                        [inviteePage, 'I']
-                    ] as const) {
-                        const shardCheck = await inspectLayout2KerningShards(
-                            page,
-                            [stationId!]
-                        );
+                    const redoRemovedShardChecks = await Promise.all(
+                        (
+                            [
+                                [mainPage, 'M'],
+                                [inviteePage, 'I']
+                            ] as const
+                        ).map(async ([page, winName]) => ({
+                            winName,
+                            shardCheck: await inspectLayout2KerningShards(
+                                page,
+                                [stationId!]
+                            )
+                        }))
+                    );
+                    for (const {
+                        winName,
+                        shardCheck
+                    } of redoRemovedShardChecks) {
                         expect(
                             shardCheck.leakedCoreMasters,
                             `station lifecycle (FG-1, ${winName}): font-core masters stripped kerning keys after redo`
@@ -8943,15 +9007,22 @@ test.describe('cloud collaboration fuzz', () => {
                         snapshot.kerningRtl[stationId!],
                         'FH-206 (FG-1): zero orphaned Mid RTL kerning after O2 offline WAL replay vs M removeStationsByIds'
                     ).toBeUndefined();
-                    for (const [page, winName] of [
-                        [mainPage, 'M'],
-                        [inviteePage, 'I'],
-                        [ownerSecondPage, 'O2']
-                    ] as const) {
-                        const shardCheck = await inspectLayout2KerningShards(
-                            page,
-                            [stationId!]
-                        );
+                    const fh206ShardChecks = await Promise.all(
+                        (
+                            [
+                                [mainPage, 'M'],
+                                [inviteePage, 'I'],
+                                [ownerSecondPage, 'O2']
+                            ] as const
+                        ).map(async ([page, winName]) => ({
+                            winName,
+                            shardCheck: await inspectLayout2KerningShards(
+                                page,
+                                [stationId!]
+                            )
+                        }))
+                    );
+                    for (const { winName, shardCheck } of fh206ShardChecks) {
                         expect(
                             shardCheck.hasLayout2,
                             `FH-206 (FG-1, ${winName}): Room Layout 2 active`
@@ -27109,32 +27180,55 @@ test.describe('cloud collaboration fuzz', () => {
                         snapshot.kerningRtl[copyM2Id],
                         'FG-2 (CC-1): undo/cleanup cleared M2_slnt_copy RTL kerning'
                     ).toBeUndefined();
-                    for (const [page, winName] of [
-                        [mainPage, 'M'],
-                        [inviteePage, 'I']
-                    ] as const) {
-                        const afterUndo = await page.evaluate(
-                            ({ newM1Id, newM2Id }) => {
-                                const font = (window as any).currentFontModel;
-                                const stationIds = (font?.stations ?? []).map(
-                                    (s: any) => String(s.id)
-                                );
-                                const orphanLayers = (
-                                    font?.findGlyph?.('p')?.data?.layers ?? []
-                                ).filter(
-                                    (l: any) =>
-                                        l?.master?.master === newM1Id ||
-                                        l?.master?.master === newM2Id ||
-                                        String(l?.id ?? '').includes(newM1Id) ||
-                                        String(l?.id ?? '').includes(newM2Id)
-                                );
-                                return {
-                                    stationIds,
-                                    orphanCount: orphanLayers.length
-                                };
-                            },
-                            { newM1Id: copyM1Id, newM2Id: copyM2Id }
-                        );
+                    const copyUndoChecks = await Promise.all(
+                        (
+                            [
+                                [mainPage, 'M'],
+                                [inviteePage, 'I']
+                            ] as const
+                        ).map(async ([page, winName]) => {
+                            const [afterUndo, shardCheck] = await Promise.all([
+                                page.evaluate(
+                                    ({ newM1Id, newM2Id }) => {
+                                        const font = (window as any)
+                                            .currentFontModel;
+                                        const stationIds = (
+                                            font?.stations ?? []
+                                        ).map((s: any) => String(s.id));
+                                        const orphanLayers = (
+                                            font?.findGlyph?.('p')?.data
+                                                ?.layers ?? []
+                                        ).filter(
+                                            (l: any) =>
+                                                l?.master?.master === newM1Id ||
+                                                l?.master?.master === newM2Id ||
+                                                String(l?.id ?? '').includes(
+                                                    newM1Id
+                                                ) ||
+                                                String(l?.id ?? '').includes(
+                                                    newM2Id
+                                                )
+                                        );
+                                        return {
+                                            stationIds,
+                                            orphanCount: orphanLayers.length
+                                        };
+                                    },
+                                    { newM1Id: copyM1Id, newM2Id: copyM2Id }
+                                ),
+                                inspectLayout2KerningShards(page, [
+                                    copyM1Id,
+                                    copyM2Id
+                                ])
+                            ]);
+                            return { winName, afterUndo, shardCheck };
+                        })
+                    );
+                    for (const {
+                        winName,
+                        afterUndo,
+                        shardCheck
+                    } of copyUndoChecks) {
                         expect(
                             afterUndo.stationIds,
                             `FG-2 (${winName}): stations restored to 2 after single-step undo`
@@ -27143,10 +27237,6 @@ test.describe('cloud collaboration fuzz', () => {
                             afterUndo.orphanCount,
                             `FG-2 (${winName}): zero orphaned copied layers on glyph p after single-step undo`
                         ).toBe(0);
-                        const shardCheck = await inspectLayout2KerningShards(
-                            page,
-                            [copyM1Id, copyM2Id]
-                        );
                         expect(
                             shardCheck.leakedCoreMasters,
                             `FG-2 (CC-1, ${winName}): font-core masters stripped kerning keys after undo/cleanup`
@@ -30149,6 +30239,31 @@ test.describe('cloud collaboration fuzz', () => {
                 ).toBe(true);
 
                 try {
+                    // PM-8 / FH-10: Seed drawing.format_specific['com.counterpunch.pm8']
+                    // on beh-ar/M1 so we assert it survives the keyboard-preview commit.
+                    await mainPage.evaluate((glyphName) => {
+                        const w = window as any;
+                        const drawing = w.currentFontModel
+                            ?.findGlyph?.(glyphName)
+                            ?.findDrawingById?.('M1');
+                        if (!drawing) {
+                            throw new Error(
+                                `PM-8: missing ${glyphName}/M1 drawing`
+                            );
+                        }
+                        drawing.format_specific = {
+                            ...(drawing.format_specific ?? {}),
+                            'com.counterpunch.pm8': 'kept'
+                        };
+                        const oe = w.glyphCanvas?.outlineEditor;
+                        if (oe?.drawingData && oe.selectedDrawingId === 'M1') {
+                            oe.drawingData.format_specific = {
+                                ...(oe.drawingData.format_specific ?? {}),
+                                'com.counterpunch.pm8': 'kept'
+                            };
+                        }
+                    }, kbdGlyph);
+
                     // ── Part A: multi-key burst + linked endLivePreview + 1-step undo ──
                     record(
                         `keyboard preview (FG-2 Part A): M 3x Shift+ArrowRight on ${kbdGlyph}/M1 point 0:0 (${x0} -> ${x0 + 30}) + linked preview + 1-step undo`
@@ -30786,6 +30901,24 @@ test.describe('cloud collaboration fuzz', () => {
                         ),
                         `keyboard preview (FG-2 Part A): all 5 windows converged to x0 + 30 on ${kbdGlyph}/M1`
                     ).toBe(x0 + 30);
+                    const pm8Survived = await Promise.all(
+                        [mainPage, inviteePage].map((page) =>
+                            page.evaluate((glyphName) => {
+                                const drawing = (window as any).currentFontModel
+                                    ?.findGlyph?.(glyphName)
+                                    ?.findDrawingById?.('M1');
+                                return (
+                                    drawing?.format_specific?.[
+                                        'com.counterpunch.pm8'
+                                    ] ?? null
+                                );
+                            }, kbdGlyph)
+                        )
+                    );
+                    expect(
+                        pm8Survived,
+                        `PM-8 (FH-10): drawing.format_specific['com.counterpunch.pm8'] survived keyboard-preview commit across M and I`
+                    ).toEqual(['kept', 'kept']);
                     expect(
                         Number(
                             (snapshot.glyphs['a'] as any)?.M1?.shapes?.[0]
@@ -36116,7 +36249,17 @@ test.describe('cloud collaboration fuzz', () => {
                         }
                     );
                     if (pyRebaseKerningPromise) {
-                        await pyRebaseKerningPromise;
+                        const pyRebaseRes = await pyRebaseKerningPromise;
+                        expect(
+                            (pyRebaseRes.shardIds ?? []).filter((id) =>
+                                [
+                                    'kerning:0',
+                                    'kerning:1',
+                                    'kerning:2'
+                                ].includes(id)
+                            ),
+                            'Phase 4e (CT-8 / FH-10): pyPeer pruned retired kerning:0..2 shards after rebase'
+                        ).toEqual([]);
                     }
                     expect(
                         snapshot.kerning.M1?.[pairA],
@@ -36641,7 +36784,17 @@ test.describe('cloud collaboration fuzz', () => {
                         }
                     );
                     if (pyRebaseCatalogPromise) {
-                        await pyRebaseCatalogPromise;
+                        const pyCatRes = await pyRebaseCatalogPromise;
+                        expect(
+                            (pyCatRes.shardIds ?? []).filter((id) =>
+                                [
+                                    'catalog:0',
+                                    'catalog:1',
+                                    'catalog:2'
+                                ].includes(id)
+                            ),
+                            'Phase 4e-catalog (CT-8 / FH-10): pyPeer pruned retired catalog:0..2 shards after rebase'
+                        ).toEqual([]);
                     }
                     expect(
                         snapshot.catalog[catLateGlyph],

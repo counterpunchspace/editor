@@ -403,19 +403,41 @@ class CloudSession:
                     f"Update for shard '{shard_id}' ({len(update_bytes)} bytes) exceeds "
                     f"the cloud packet limit ({max_part_bytes} bytes) and cannot be split."
                 )
+            base_txn_id = f"{self.client_id}:{self.seq + 1}:{uuid.uuid4().hex[:8]}"
+            part_total = len(parts)
             last_res: dict[str, object] = {"ok": True}
-            for part in parts:
-                last_res = self._push_single_shard_update(shard_id, bytes(part))
+            for part_index, part in enumerate(parts):
+                last_res = self._push_single_shard_update(
+                    shard_id,
+                    bytes(part),
+                    part_index=part_index,
+                    part_total=part_total,
+                    base_txn_id=base_txn_id,
+                )
             return last_res
         return self._push_single_shard_update(shard_id, update_bytes)
 
-    def _push_single_shard_update(self, shard_id: str, update_bytes: bytes) -> dict[str, object]:
+    def _push_single_shard_update(
+        self,
+        shard_id: str,
+        update_bytes: bytes,
+        *,
+        part_index: int = 0,
+        part_total: int = 1,
+        base_txn_id: str | None = None,
+    ) -> dict[str, object]:
         """Push one sized Yjs v1 update to `POST /room/:id/shards/:path/live`."""
         self._ensure_fresh_room_token()
 
         self.seq += 1
         shard_path = shard_id.replace(":", "/")
-        txn_id = f"{self.client_id}:{self.seq}:{uuid.uuid4().hex[:8]}"
+        root_txn_id = base_txn_id or f"{self.client_id}:{self.seq}:{uuid.uuid4().hex[:8]}"
+        is_leading_part = part_total > 1 and part_index < part_total - 1
+        txn_id = (
+            f"{root_txn_id}#part-{part_index + 1}/{part_total}"
+            if is_leading_part
+            else root_txn_id
+        )
         is_glyph_shard = shard_id.startswith("glyph:")
         changes: list[dict[str, object]] = []
         if not is_glyph_shard:
@@ -449,7 +471,7 @@ class CloudSession:
             "changedGlyphNames": [],
             "changedLayerIds": [],
             "workerReplayTargets": [],
-            "historyItemId": txn_id,
+            "historyItemId": root_txn_id,
             "historyAction": "edit",
             "undoScope": "glyph" if is_glyph_shard else "font",
         }
@@ -469,8 +491,14 @@ class CloudSession:
             "windowId": self.client_id,
             "timestamp": int(time.time() * 1000),
         }
-        if is_glyph_shard:
-            envelope["glyphRevision"] = txn_id
+        if is_leading_part:
+            envelope["part"] = {
+                "index": part_index,
+                "total": part_total,
+                "transactionId": root_txn_id,
+            }
+        elif is_glyph_shard:
+            envelope["glyphRevision"] = root_txn_id
 
         body = json.dumps(
             {

@@ -197,7 +197,6 @@ import {
     buildSmoothPointSlideMutation,
     stripBatchDeleteTracking,
     cloneNodeData,
-    type SegmentPoint,
     type PathSegmentDescriptor,
     type BatchTrackedNode
 } from './glyph-path-geometry';
@@ -212,7 +211,6 @@ import {
     parseMetricsKeyText,
     type ParsedMetricsKey
 } from './rust-doc-store';
-import { Bezier } from 'bezier-js';
 import { Logger } from './logger';
 import { beginLoadingCursor, endLoadingCursor } from './loading-cursor';
 import type {
@@ -354,8 +352,6 @@ if (typeof window !== 'undefined') {
     });
 }
 
-const CHAINED_BASE_ENTRY_ANCHOR = '#entry';
-const CHAINED_BASE_EXIT_ANCHOR = '#exit';
 const METRIC_UPDATE_EPSILON = 0.01;
 let suppressModelRecordingDepth = 0;
 let suppressMetricsKeyRecomputeDepth = 0;
@@ -502,23 +498,10 @@ type AutomaticCompositionPlacement = {
     hasAttachment: boolean;
 };
 
-type AutomaticCompositionAttachment = {
-    sourceAnchor: AutomaticCompositionSourceAnchor;
-    targetAnchorName: string;
-    targetAnchor: AutomaticCompositionAnchorPoint;
-    kind: 'mark' | 'chained-base';
-};
-
 type AutomaticCompositionLayout = {
     placements: AutomaticCompositionPlacement[];
     baseBounds: GlyphBounds | null;
     baseAdvanceWidth: number;
-};
-
-type AutomaticCompositionComponentInput = {
-    reference: string | null;
-    originalTransform: number[];
-    overrideAnchorName?: string;
 };
 
 function parseAutomaticCompositionAffine(transformRaw: Unsafe): {
@@ -724,7 +707,6 @@ export function withSuppressedMetricsKeyRecompute<T>(fn: () => T): T {
     }
 }
 
-export type InterpolationRustDrawingTarget = RustBatchDrawingTarget;
 export type InterpolationRustBatchMetadata = RustBatchMetadata;
 
 function scanRawGlyphForReferenceHits(
@@ -1854,6 +1836,37 @@ function canUseDirectRustCascade(owner?: ModelBase): boolean {
     } | null;
     if (bridge?._suppressRecording || bridge?._isSyncing) return true;
     return !bridgeHasRecording(bridge);
+}
+
+function runDirectRustCascadeOnDrawing(
+    drawing: Drawing | null | undefined,
+    mutate: (addr: {
+        handle: number;
+        glyphIdx: number;
+        layerIdx: number;
+    }) => string[] | null
+): boolean {
+    const addr = (
+        drawing as unknown as {
+            _getRustDocAddress?: () => {
+                handle: number;
+                glyphIdx: number;
+                layerIdx: number;
+            } | null;
+        }
+    )?._getRustDocAddress?.();
+    if (!addr) return false;
+    const mutated = mutate(addr);
+    if (!mutated) return false;
+    drawing?.invalidateLayoutCache();
+    const font = drawing?.parent()?.parent() as Font | null;
+    for (const name of mutated) {
+        const g = font?.findGlyph(name);
+        if (g) {
+            for (const d of g.drawings || []) d.invalidateLayoutCache();
+        }
+    }
+    return true;
 }
 
 function recordPathChangeAndMarkDirty(
@@ -3013,40 +3026,22 @@ export class Node extends ArrayElementBase<Babelfont.Node, Path> {
             if (canUseDirectRustCascade(this)) {
                 const drawing = getDrawingForSelectableObject(this);
                 const shapeIdx = getPathIndex(path, 'shapes');
-                const addr = (
-                    drawing as unknown as {
-                        _getRustDocAddress?: () => {
-                            handle: number;
-                            glyphIdx: number;
-                            layerIdx: number;
-                        } | null;
-                    }
-                )?._getRustDocAddress?.();
-                if (addr && shapeIdx !== null) {
-                    const nextX = axis === 'x' ? value : this.x;
-                    const nextY = axis === 'y' ? value : this.y;
-                    const mutated = runRustMoveNodeAndCascade(
-                        addr.handle,
-                        addr.glyphIdx,
-                        addr.layerIdx,
-                        shapeIdx,
-                        this._index,
-                        nextX,
-                        nextY,
-                        0
-                    );
-                    if (mutated) {
-                        drawing?.invalidateLayoutCache();
-                        const font = drawing?.parent()?.parent() as Font | null;
-                        for (const name of mutated) {
-                            const g = font?.findGlyph(name);
-                            if (g) {
-                                for (const d of g.drawings || [])
-                                    d.invalidateLayoutCache();
-                            }
-                        }
-                        return;
-                    }
+                if (
+                    shapeIdx !== null &&
+                    runDirectRustCascadeOnDrawing(drawing, (addr) =>
+                        runRustMoveNodeAndCascade(
+                            addr.handle,
+                            addr.glyphIdx,
+                            addr.layerIdx,
+                            shapeIdx,
+                            this._index,
+                            axis === 'x' ? value : this.x,
+                            axis === 'y' ? value : this.y,
+                            0
+                        )
+                    )
+                ) {
+                    return;
                 }
                 this.data[axis] = value;
                 recomputeMetricsKeysForSelectableObject(this);
@@ -4326,19 +4321,9 @@ export class Anchor extends ArrayElementBase<AnchorData, Drawing> {
         if (
             drawing &&
             suppressModelRecordingDepth === 0 &&
-            canUseDirectRustCascade(this)
-        ) {
-            const addr = (
-                drawing as unknown as {
-                    _getRustDocAddress?: () => {
-                        handle: number;
-                        glyphIdx: number;
-                        layerIdx: number;
-                    } | null;
-                }
-            )._getRustDocAddress?.();
-            if (addr) {
-                const mutated = runRustMoveAnchorAndCascade(
+            canUseDirectRustCascade(this) &&
+            runDirectRustCascadeOnDrawing(drawing, (addr) =>
+                runRustMoveAnchorAndCascade(
                     addr.handle,
                     addr.glyphIdx,
                     addr.layerIdx,
@@ -4346,20 +4331,10 @@ export class Anchor extends ArrayElementBase<AnchorData, Drawing> {
                     value,
                     this.y,
                     0
-                );
-                if (mutated) {
-                    drawing.invalidateLayoutCache();
-                    const font = drawing.parent()?.parent() as Font | null;
-                    for (const name of mutated) {
-                        const g = font?.findGlyph(name);
-                        if (g) {
-                            for (const d of g.drawings || [])
-                                d.invalidateLayoutCache();
-                        }
-                    }
-                    return;
-                }
-            }
+                )
+            )
+        ) {
+            return;
         }
         this._setDataProp('x', value);
         drawing?.invalidateLayoutCache();
@@ -4373,19 +4348,9 @@ export class Anchor extends ArrayElementBase<AnchorData, Drawing> {
         if (
             drawing &&
             suppressModelRecordingDepth === 0 &&
-            canUseDirectRustCascade(this)
-        ) {
-            const addr = (
-                drawing as unknown as {
-                    _getRustDocAddress?: () => {
-                        handle: number;
-                        glyphIdx: number;
-                        layerIdx: number;
-                    } | null;
-                }
-            )._getRustDocAddress?.();
-            if (addr) {
-                const mutated = runRustMoveAnchorAndCascade(
+            canUseDirectRustCascade(this) &&
+            runDirectRustCascadeOnDrawing(drawing, (addr) =>
+                runRustMoveAnchorAndCascade(
                     addr.handle,
                     addr.glyphIdx,
                     addr.layerIdx,
@@ -4393,20 +4358,10 @@ export class Anchor extends ArrayElementBase<AnchorData, Drawing> {
                     this.x,
                     value,
                     0
-                );
-                if (mutated) {
-                    drawing.invalidateLayoutCache();
-                    const font = drawing.parent()?.parent() as Font | null;
-                    for (const name of mutated) {
-                        const g = font?.findGlyph(name);
-                        if (g) {
-                            for (const d of g.drawings || [])
-                                d.invalidateLayoutCache();
-                        }
-                    }
-                    return;
-                }
-            }
+                )
+            )
+        ) {
+            return;
         }
         this._setDataProp('y', value);
         drawing?.invalidateLayoutCache();
@@ -6146,29 +6101,19 @@ export class Drawing extends ArrayElementBase {
         assertModelMutationAllowed();
         assertFiniteDrawingMetric('width', value);
         const rounded = roundMetricValue(value);
-        if (canUseDirectRustCascade(this)) {
-            const addr = this._getRustDocAddress();
-            if (addr) {
-                const mutated = runRustSetWidthAndCascade(
+        if (
+            canUseDirectRustCascade(this) &&
+            runDirectRustCascadeOnDrawing(this, (addr) =>
+                runRustSetWidthAndCascade(
                     addr.handle,
                     addr.glyphIdx,
                     addr.layerIdx,
                     rounded,
                     0
-                );
-                if (mutated) {
-                    this.invalidateLayoutCache();
-                    const font = this.getFont();
-                    for (const name of mutated) {
-                        const g = font?.findGlyph(name);
-                        if (g) {
-                            for (const d of g.drawings || [])
-                                d.invalidateLayoutCache();
-                        }
-                    }
-                    return;
-                }
-            }
+                )
+            )
+        ) {
+            return;
         }
         this._setDataProp('width', rounded);
     }
@@ -6181,40 +6126,27 @@ export class Drawing extends ArrayElementBase {
     ): void {
         assertModelMutationAllowed();
         assertFiniteDrawingMetric(side, value);
-        const ownerFont = this.getFont();
-        const ownerGlyphName = (this.parent() as Glyph)?.name;
-        if (canUseDirectRustCascade(this)) {
-            const addr = this._getRustDocAddress();
-            if (addr) {
-                const mutated =
-                    side === 'left'
-                        ? runRustSetLsbAndCascade(
-                              addr.handle,
-                              addr.glyphIdx,
-                              addr.layerIdx,
-                              value,
-                              0
-                          )
-                        : runRustSetRsbAndCascade(
-                              addr.handle,
-                              addr.glyphIdx,
-                              addr.layerIdx,
-                              value,
-                              0
-                          );
-                if (mutated) {
-                    this.invalidateLayoutCache();
-                    const font = this.getFont();
-                    for (const name of mutated) {
-                        const g = font?.findGlyph(name);
-                        if (g) {
-                            for (const d of g.drawings || [])
-                                d.invalidateLayoutCache();
-                        }
-                    }
-                    return;
-                }
-            }
+        if (
+            canUseDirectRustCascade(this) &&
+            runDirectRustCascadeOnDrawing(this, (addr) =>
+                side === 'left'
+                    ? runRustSetLsbAndCascade(
+                          addr.handle,
+                          addr.glyphIdx,
+                          addr.layerIdx,
+                          value,
+                          0
+                      )
+                    : runRustSetRsbAndCascade(
+                          addr.handle,
+                          addr.glyphIdx,
+                          addr.layerIdx,
+                          value,
+                          0
+                      )
+            )
+        ) {
+            return;
         }
         withBridgeTransaction(
             getSidebearingTransactionLabel(side),

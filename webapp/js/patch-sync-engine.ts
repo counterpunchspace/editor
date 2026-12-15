@@ -613,6 +613,16 @@ function glyphRevisionCommit(revision: string): {
     };
 }
 
+function glyphRevisionSingleClock(
+    revision: string
+): { author: string; clock: number } | null {
+    const match = /^(.+):(\d+)$/.exec(revision);
+    if (!match) return null;
+    const clock = Number(match[2]);
+    if (!Number.isSafeInteger(clock)) return null;
+    return { author: match[1], clock };
+}
+
 /** A feed revision and when it arrived, for ordering late releases. */
 type HeldGlyphRevision = { glyphId: string; revision: string; arrival: number };
 
@@ -1404,6 +1414,108 @@ type UndoTarget = {
     layerId: string | null;
 };
 
+const changeLogEntryApproxBytesCache = new WeakMap<ChangeLogEntry, number>();
+
+function estimateValueApproxBytes(
+    value: unknown,
+    depth = 0,
+    budget = { nodes: 256 }
+): number {
+    if (value === null || value === undefined) return 4;
+    const kind = typeof value;
+    if (kind === 'boolean') return 4;
+    if (kind === 'number') return 8;
+    if (kind === 'string') return (value as string).length * 2 + 16;
+    if (kind !== 'object') return 8;
+    if (value instanceof Uint8Array) return value.byteLength + 32;
+    if (value instanceof ArrayBuffer) return value.byteLength + 32;
+    if (depth >= 8 || budget.nodes <= 0) return 64;
+    budget.nodes -= 1;
+    if (Array.isArray(value)) {
+        const len = value.length;
+        if (len === 0) return 32;
+        const sampleCount = Math.min(len, 16);
+        let sampledBytes = 0;
+        for (let i = 0; i < sampleCount; i += 1) {
+            sampledBytes += estimateValueApproxBytes(
+                value[i],
+                depth + 1,
+                budget
+            );
+        }
+        return 32 + Math.round((sampledBytes / sampleCount) * len);
+    }
+    const keys = Object.keys(value as Record<string, unknown>);
+    const keyCount = keys.length;
+    if (keyCount === 0) return 32;
+    const sampleCount = Math.min(keyCount, 16);
+    let sampledBytes = 0;
+    const record = value as Record<string, unknown>;
+    for (let i = 0; i < sampleCount; i += 1) {
+        const k = keys[i];
+        sampledBytes +=
+            k.length * 2 +
+            16 +
+            estimateValueApproxBytes(record[k], depth + 1, budget);
+    }
+    return 32 + Math.round((sampledBytes / sampleCount) * keyCount);
+}
+
+function getChangeLogEntryApproxBytes(entry: ChangeLogEntry): number {
+    const cached = changeLogEntryApproxBytesCache.get(entry);
+    if (cached !== undefined) return cached;
+    let total = 256 + (entry.path?.length ?? 0) * 2;
+    total += estimateValueApproxBytes(entry.oldValue);
+    total += estimateValueApproxBytes(entry.newValue);
+    if (
+        entry.replayOldValue !== undefined &&
+        entry.replayOldValue !== entry.oldValue
+    ) {
+        total += estimateValueApproxBytes(entry.replayOldValue);
+    }
+    if (
+        entry.replayNewValue !== undefined &&
+        entry.replayNewValue !== entry.newValue
+    ) {
+        total += estimateValueApproxBytes(entry.replayNewValue);
+    }
+    if (entry.semanticChangeLogEntries?.length) {
+        for (const sub of entry.semanticChangeLogEntries) {
+            total += getChangeLogEntryApproxBytes(sub);
+        }
+    }
+    changeLogEntryApproxBytesCache.set(entry, total);
+    return total;
+}
+
+const MAX_COLLAB_LOG_PREVIEW_STRING_LENGTH = 160;
+
+function summarizeCollaborationLogValue(value: unknown): unknown {
+    if (
+        value === undefined ||
+        value === null ||
+        typeof value === 'boolean' ||
+        typeof value === 'number'
+    ) {
+        return value;
+    }
+    if (typeof value === 'string') {
+        if (value.length <= MAX_COLLAB_LOG_PREVIEW_STRING_LENGTH) return value;
+        return `${value.slice(0, MAX_COLLAB_LOG_PREVIEW_STRING_LENGTH)}… (${value.length} chars)`;
+    }
+    if (Array.isArray(value)) {
+        return `[Array(${value.length})]`;
+    }
+    if (typeof value === 'object') {
+        const keys = Object.keys(value as Record<string, unknown>);
+        if (keys.length === 0) return '{}';
+        const previewKeys = keys.slice(0, 4).join(', ');
+        const suffix = keys.length > 4 ? ', …' : '';
+        return `{Object(${keys.length} keys: ${previewKeys}${suffix})}`;
+    }
+    return String(value);
+}
+
 function cloneChangeLogEntryForHistoryAction(
     entry: ChangeLogEntry,
     historyAction: 'undo' | 'redo',
@@ -1412,10 +1524,20 @@ function cloneChangeLogEntryForHistoryAction(
     windowId: string,
     windowRoleLabel: string
 ): ChangeLogEntry {
-    const { semanticChangeLogEntries: _semanticChangeLogEntries, ...fields } =
-        entry;
+    const {
+        semanticChangeLogEntries: _semanticChangeLogEntries,
+        oldValue: _oldValue,
+        newValue: _newValue,
+        replayOldValue: _replayOldValue,
+        replayNewValue: _replayNewValue,
+        ...fields
+    } = entry;
     return normalizeChangeLogEntry({
         ...fields,
+        oldValue: summarizeCollaborationLogValue(_oldValue),
+        newValue: summarizeCollaborationLogValue(_newValue),
+        replayOldValue: undefined,
+        replayNewValue: undefined,
         timestamp,
         windowId,
         windowRoleLabel,
@@ -1862,6 +1984,7 @@ export class PatchSyncEngine {
         return this._historyReplaySession;
     }
     private _changeLog: ChangeLogEntry[] = [];
+    private _changeLogApproxBytes = 0;
     /**
      * In-memory station id recorded for each `masters.<idx>.*` change-log entry
      * so history replay resolves the station by id even if stations were
@@ -2674,7 +2797,7 @@ export class PatchSyncEngine {
                 !isLayoutDocumentId(documentId)
             )
                 continue;
-            const doc = new Y.Doc({ gc: false });
+            const doc = new Y.Doc({ gc: true });
             this._holdRetiredLayoutDoc(documentId, doc);
             this._allocateResidencyToken(documentId);
             this._bindDocUpdates(doc, documentId);
@@ -3088,7 +3211,7 @@ export class PatchSyncEngine {
         let doc = this._layoutDocs.get(documentId);
         if (!doc) {
             this._assertDocumentIdWritable(documentId);
-            doc = new Y.Doc({ gc: false });
+            doc = new Y.Doc({ gc: true });
             this._layoutDocs.set(documentId, doc);
             this._allocateResidencyToken(documentId);
             this._bindDocUpdates(doc, documentId);
@@ -6221,11 +6344,43 @@ export class PatchSyncEngine {
      * The revisions to apply now for this one: none while its commit is
      * incomplete, all of the commit's once the last arrives.
      */
+    private _flushOlderHeldGlyphRevisions(
+        author: string,
+        beforeClock: number
+    ): HeldGlyphRevision[] {
+        // CT-7 / CT-10: When a newer commit (multi-glyph or single-glyph) from
+        // the same author arrives/completes, any earlier held commit from that
+        // author whose missing sibling was overwritten by a newer write can
+        // never complete on its own. Release those earlier held entries
+        // immediately in causal order so renames/cascades don’t sit torn for
+        // GLYPH_REVISION_COMMIT_HOLD_MS.
+        const olderKeys: Array<{ key: string; first: number }> = [];
+        for (const [olderKey, olderHeld] of this._heldGlyphRevisions) {
+            if (olderHeld.author === author && olderHeld.last < beforeClock) {
+                olderKeys.push({ key: olderKey, first: olderHeld.first });
+            }
+        }
+        if (olderKeys.length === 0) return [];
+        olderKeys.sort((a, b) => a.first - b.first);
+        const flushed: HeldGlyphRevision[] = [];
+        for (const { key } of olderKeys) {
+            flushed.push(...this._takeHeldGlyphRevisions(key));
+        }
+        return flushed;
+    }
     private _takeGlyphRevisionCommit(
         entry: HeldGlyphRevision
     ): HeldGlyphRevision[] {
         const commit = glyphRevisionCommit(entry.revision);
-        if (!commit) return [entry];
+        if (!commit) {
+            const single = glyphRevisionSingleClock(entry.revision);
+            if (!single) return [entry];
+            const older = this._flushOlderHeldGlyphRevisions(
+                single.author,
+                single.clock
+            );
+            return older.length > 0 ? [...older, entry] : [entry];
+        }
         let held = this._heldGlyphRevisions.get(commit.key);
         if (!held) {
             const key = commit.key;
@@ -6250,28 +6405,11 @@ export class PatchSyncEngine {
         held.entries.set(entry.glyphId, entry);
         if (held.arrived.size < held.size) return [];
         const released = this._takeHeldGlyphRevisions(commit.key);
-        // CT-7: When a newer multi-glyph commit from the same author completes,
-        // any earlier held commit from that author whose missing sibling was
-        // overwritten by a newer write can never complete on its own. Release
-        // those earlier held entries immediately in causal order alongside this
-        // commit so renames/cascades don't sit torn for GLYPH_REVISION_COMMIT_HOLD_MS.
-        const olderKeys: Array<{ key: string; first: number }> = [];
-        for (const [olderKey, olderHeld] of this._heldGlyphRevisions) {
-            if (
-                olderHeld.author === commit.author &&
-                olderHeld.last < commit.first
-            ) {
-                olderKeys.push({ key: olderKey, first: olderHeld.first });
-            }
-        }
-        if (olderKeys.length === 0) return released;
-        olderKeys.sort((a, b) => a.first - b.first);
-        const combined: HeldGlyphRevision[] = [];
-        for (const { key } of olderKeys) {
-            combined.push(...this._takeHeldGlyphRevisions(key));
-        }
-        combined.push(...released);
-        return combined;
+        const older = this._flushOlderHeldGlyphRevisions(
+            commit.author,
+            commit.first
+        );
+        return older.length > 0 ? [...older, ...released] : released;
     }
     private _takeHeldGlyphRevisions(key: string): HeldGlyphRevision[] {
         const held = this._heldGlyphRevisions.get(key);
@@ -6707,44 +6845,10 @@ export class PatchSyncEngine {
      * edits) is not uploaded. State vectors stay the same.
      */
     encodeDocumentSetForSeed(): EncodedShard[] {
-        return this.encodeDocumentSet({ copyBytes: false }).map((shard) => {
-            const layoutDoc = isLayoutDocumentId(shard.documentId)
-                ? (this._layoutDocs.get(shard.documentId) ??
-                  this._getRetiredLayoutDocs()?.get(shard.documentId) ??
-                  null)
-                : null;
-            const liveDoc =
-                layoutDoc ??
-                (shard.documentId === FONT_CORE_DOCUMENT_ID
-                    ? this.yDoc
-                    : shard.documentId === FONT_DEPS_DOCUMENT_ID
-                      ? this.depsDoc
-                      : shard.documentId.startsWith('glyph:')
-                        ? (this._liveGlyphDoc(
-                              shard.documentId.slice('glyph:'.length)
-                          ) ?? null)
-                        : null);
-            // `yDoc`, `depsDoc`, and all live/dormant glyph shards already run
-            // with `gc: true`; only `gc: false` shards (e.g. layout docs) need
-            // a temporary GC roundtrip. Always return a fresh buffer copy so
-            // callers never alias `_encodedDocCache` or `_dormantGlyphStates`.
-            if (!liveDoc || liveDoc.gc) {
-                return {
-                    documentId: shard.documentId,
-                    bytes: shard.bytes.slice()
-                };
-            }
-            const doc = new Y.Doc({ gc: true });
-            try {
-                Y.applyUpdate(doc, shard.bytes);
-                return {
-                    documentId: shard.documentId,
-                    bytes: Y.encodeStateAsUpdate(doc)
-                };
-            } finally {
-                doc.destroy();
-            }
-        });
+        // `yDoc`, `depsDoc`, layout docs, and all live/dormant glyph shards
+        // already run with `gc: true`. Return fresh buffer copies so callers
+        // never alias `_encodedDocCache` or `_dormantGlyphStates`.
+        return this.encodeDocumentSet({ copyBytes: true });
     }
     getEstimatedLiveEncodedBytes(): number {
         let total = 0;
@@ -9954,6 +10058,7 @@ export class PatchSyncEngine {
         this._glyphCatchUpPending.clear();
         this._attachDoc(null);
         this._changeLog = [];
+        this._changeLogApproxBytes = 0;
         this._stationIdByHistoryEntryId.clear();
         this._collaboratorTouches = [];
         this._collaboratorDrawingSetTouches = [];
@@ -14527,22 +14632,18 @@ export class PatchSyncEngine {
         const replayOldValue = ctx.replaySetOnly
             ? operation.op !== 'set'
                 ? undefined
-                : cloneHistoryValue(
-                      operation.applyOldValue === undefined
-                          ? operation.oldValue
-                          : operation.applyOldValue
-                  )
+                : operation.applyOldValue === undefined
+                  ? operation.oldValue
+                  : cloneHistoryValue(operation.applyOldValue)
             : operation.applyOldValue === undefined
               ? operation.oldValue
               : cloneHistoryValue(operation.applyOldValue);
         const replayNewValue = ctx.replaySetOnly
             ? operation.op !== 'set'
                 ? undefined
-                : cloneHistoryValue(
-                      operation.applyNewValue === undefined
-                          ? operation.newValue
-                          : operation.applyNewValue
-                  )
+                : operation.applyNewValue === undefined
+                  ? operation.newValue
+                  : cloneHistoryValue(operation.applyNewValue)
             : operation.applyNewValue === undefined
               ? operation.newValue
               : cloneHistoryValue(operation.applyNewValue);
@@ -14757,8 +14858,7 @@ export class PatchSyncEngine {
             if (mastersEntry) {
                 mastersEntry.oldValue = enrichedOldMasters;
                 if (mastersEntry.op === 'set') {
-                    mastersEntry.replayOldValue =
-                        cloneHistoryValue(enrichedOldMasters);
+                    mastersEntry.replayOldValue = enrichedOldMasters;
                 }
             }
         }
@@ -14936,6 +15036,10 @@ export class PatchSyncEngine {
         this._changeLog = entries.map((entry) =>
             normalizeChangeLogEntry(entry)
         );
+        this._changeLogApproxBytes = this._changeLog.reduce(
+            (sum, entry) => sum + getChangeLogEntryApproxBytes(entry),
+            0
+        );
         this._lastLocalUpdateLogIndex = this._changeLog.length;
         invalidateHistoryStateCache(this._changeLog);
         this._historyGlyphNames = null;
@@ -15077,6 +15181,7 @@ export class PatchSyncEngine {
     /** Reset state (for tests). */
     reset(): void {
         this._changeLog = [];
+        this._changeLogApproxBytes = 0;
         this._stationIdByHistoryEntryId.clear();
         this._collaboratorTouches = [];
         this._collaboratorDrawingSetTouches = [];
@@ -15745,6 +15850,7 @@ export class PatchSyncEngine {
     /** Explicit history wipe: drops every undo and redo target. Rebaseline must not call this implicitly. */
     truncateUndoHistory(): void {
         this._changeLog = [];
+        this._changeLogApproxBytes = 0;
         this._stationIdByHistoryEntryId.clear();
         this._collaboratorTouches = [];
         this._collaboratorDrawingSetTouches = [];
@@ -18137,6 +18243,13 @@ export class PatchSyncEngine {
         if (!sorted.length) return;
         for (const index of sorted) {
             const [removed] = this._changeLog.splice(index, 1);
+            if (removed) {
+                this._changeLogApproxBytes = Math.max(
+                    0,
+                    this._changeLogApproxBytes -
+                        getChangeLogEntryApproxBytes(removed)
+                );
+            }
             if (removed?.id) this._stationIdByHistoryEntryId.delete(removed.id);
             if (this._lastLocalUpdateLogIndex > index)
                 this._lastLocalUpdateLogIndex -= 1;
@@ -20228,7 +20341,12 @@ export class PatchSyncEngine {
     private _trimChangeLogIfNeeded(): void {
         const MAX_CHANGE_LOG_ITEMS = 2000;
         const MAX_CHANGE_LOG_ENTRIES = 20000;
-        if (this._changeLog.length <= MAX_CHANGE_LOG_ITEMS) return;
+        const MAX_CHANGE_LOG_BYTES = 16 * 1024 * 1024;
+        if (
+            this._changeLog.length <= MAX_CHANGE_LOG_ITEMS &&
+            this._changeLogApproxBytes <= MAX_CHANGE_LOG_BYTES
+        )
+            return;
         // Only trim entries already emitted to local-update listeners so
         // pending packet cursors stay intact, and never split a logical
         // historyItemId group.
@@ -20237,17 +20355,27 @@ export class PatchSyncEngine {
             0,
             this._changeLog.length - MAX_CHANGE_LOG_ENTRIES
         );
-        // Count logical history items from the end so multi-station /
-        // composite edits keep up to MAX_CHANGE_LOG_ITEMS undoable steps.
+        // Count logical history items and approximate retained bytes from the
+        // end so multi-station / composite edits keep up to MAX_CHANGE_LOG_ITEMS
+        // undoable steps within the MAX_CHANGE_LOG_BYTES memory budget.
         let itemCount = 0;
+        let retainedBytes = 0;
         let lastItemId: string | null | undefined = undefined;
         let itemCutoff = 0;
         for (let i = this._changeLog.length - 1; i >= 0; i -= 1) {
-            const id = this._changeLog[i]?.historyItemId ?? null;
+            const entry = this._changeLog[i];
+            const id = entry?.historyItemId ?? null;
             if (id === null || id !== lastItemId) {
                 itemCount += 1;
                 lastItemId = id;
                 if (itemCount > MAX_CHANGE_LOG_ITEMS) {
+                    itemCutoff = i + 1;
+                    break;
+                }
+            }
+            if (entry) {
+                retainedBytes += getChangeLogEntryApproxBytes(entry);
+                if (retainedBytes > MAX_CHANGE_LOG_BYTES && itemCount > 1) {
                     itemCutoff = i + 1;
                     break;
                 }
@@ -20268,6 +20396,13 @@ export class PatchSyncEngine {
         if (cut <= 0) return;
         const trimmed = this._changeLog.splice(0, cut);
         for (const removed of trimmed) {
+            if (removed) {
+                this._changeLogApproxBytes = Math.max(
+                    0,
+                    this._changeLogApproxBytes -
+                        getChangeLogEntryApproxBytes(removed)
+                );
+            }
             if (removed?.id) this._stationIdByHistoryEntryId.delete(removed.id);
         }
         invalidateHistoryStateCache(this._changeLog);
@@ -20316,6 +20451,7 @@ export class PatchSyncEngine {
         const normalized = normalizeChangeLogEntry(entry);
         this._recordStationIdForHistoryEntry(normalized);
         this._changeLog.push(normalized);
+        this._changeLogApproxBytes += getChangeLogEntryApproxBytes(normalized);
         this._trimChangeLogIfNeeded();
         this._notifyChangeLogListeners();
     }
@@ -20324,6 +20460,8 @@ export class PatchSyncEngine {
         const normalizedEntries = entries.map((entry) => {
             const normalized = normalizeChangeLogEntry(entry);
             this._recordStationIdForHistoryEntry(normalized);
+            this._changeLogApproxBytes +=
+                getChangeLogEntryApproxBytes(normalized);
             return normalized;
         });
         this._changeLog.push(...normalizedEntries);
@@ -20336,12 +20474,12 @@ export class PatchSyncEngine {
         return entries.map((entry) => ({
             path: entry.path,
             op: entry.op,
-            oldValue: cloneHistoryValue(
+            oldValue: summarizeCollaborationLogValue(
                 entry.replayOldValue === undefined
                     ? entry.oldValue
                     : entry.replayOldValue
             ),
-            newValue: cloneHistoryValue(
+            newValue: summarizeCollaborationLogValue(
                 entry.replayNewValue === undefined
                     ? entry.newValue
                     : entry.replayNewValue
@@ -20355,8 +20493,8 @@ export class PatchSyncEngine {
         return message.changes.map((change) => ({
             path: change.path,
             op: change.op,
-            oldValue: cloneHistoryValue(change.replayOldValue),
-            newValue: cloneHistoryValue(change.replayNewValue),
+            oldValue: summarizeCollaborationLogValue(change.replayOldValue),
+            newValue: summarizeCollaborationLogValue(change.replayNewValue),
             objectType: deriveObjectInfoFromPath(change.path).objectType
         }));
     }

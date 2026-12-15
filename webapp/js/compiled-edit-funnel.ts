@@ -31,7 +31,6 @@ const COMMITTED_DATA_FRESHNESS_MODE: EditingCompileContext['dataFreshnessMode'] 
 const NON_COMPILING_EDIT_TYPES = new Set<string>(['guide']);
 
 let deferredTimerId: number | null = null;
-let deferredFontRef: WeakRef<object> | null = null;
 
 /** Whether a trailing deferred full-compile timer is currently armed. */
 export function isDeferredFullCompileArmed(): boolean {
@@ -302,13 +301,11 @@ function armDeferredFullCompile(targetFont: unknown): void {
         targetFont !== null && typeof targetFont === 'object'
             ? new WeakRef(targetFont)
             : null;
-    deferredFontRef = fontRef;
     const timerId = window.setTimeout(() => {
         if (deferredTimerId !== timerId) {
             return;
         }
         deferredTimerId = null;
-        deferredFontRef = null;
 
         const fm = window.fontManager;
         const armedFont = fontRef?.deref() ?? null;
@@ -355,7 +352,6 @@ export function cancelDeferredFullCompile(): void {
         clearTimeout(deferredTimerId);
         deferredTimerId = null;
     }
-    deferredFontRef = null;
 }
 
 /**

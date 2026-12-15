@@ -1053,11 +1053,54 @@ fn resolve_metrics_key_value(
 }
 
 /// Rebuild automatic ligatures affected by a kerning pair edit `(first_key, second_key)`.
+/// Collect all glyph names transitively referencing any glyph in `seed_glyphs`
+/// using precomputed [`DependencyMaps`] (O(affected) BFS, no full-font scan).
+pub fn collect_component_dependent_glyphs_with_maps(
+    maps: &DependencyMaps,
+    seed_glyphs: &[SmolStr],
+) -> BTreeSet<SmolStr> {
+    let mut visited: BTreeSet<SmolStr> = BTreeSet::new();
+    let mut queue: VecDeque<SmolStr> = VecDeque::new();
+    for seed in seed_glyphs {
+        if let Some(deps) = maps.comp_rev.get(seed) {
+            for dep in deps {
+                if visited.insert(dep.clone()) {
+                    queue.push_back(dep.clone());
+                }
+            }
+        }
+    }
+    while let Some(cur) = queue.pop_front() {
+        if let Some(deps) = maps.comp_rev.get(&cur) {
+            for dep in deps {
+                if visited.insert(dep.clone()) {
+                    queue.push_back(dep.clone());
+                }
+            }
+        }
+    }
+    visited
+}
+
 pub fn recompose_for_kerning_pair(
     layer: &mut FontLayer,
     first_key: &str,
     second_key: &str,
     station_filter: Option<&str>,
+) -> BTreeSet<SmolStr> {
+    let maps = build_dependency_maps(layer);
+    recompose_for_kerning_pair_with_maps(layer, first_key, second_key, station_filter, &maps)
+}
+
+/// Same as [`recompose_for_kerning_pair`], but uses precomputed [`DependencyMaps`]
+/// to restrict candidate composites via `maps.comp_rev` and cascade via
+/// `recompose_cascade_with_maps` (CW-19).
+pub fn recompose_for_kerning_pair_with_maps(
+    layer: &mut FontLayer,
+    first_key: &str,
+    second_key: &str,
+    station_filter: Option<&str>,
+    maps: &DependencyMaps,
 ) -> BTreeSet<SmolStr> {
     let first_glyphs: HashSet<SmolStr> =
         expand_kerning_operand(layer, KerningSide::First, first_key)
@@ -1071,8 +1114,17 @@ pub fn recompose_for_kerning_pair(
         return BTreeSet::new();
     }
 
+    let mut candidates: BTreeSet<SmolStr> = BTreeSet::new();
+    for fg in &first_glyphs {
+        if let Some(deps) = maps.comp_rev.get(fg) {
+            for dep in deps {
+                candidates.insert(dep.clone());
+            }
+        }
+    }
+
     let mut seeds = Vec::new();
-    for gname in layer.glyph_order() {
+    for gname in candidates {
         if let Some(glyph) = layer.get_glyph(&gname) {
             let matches = glyph.layers.iter().any(|d| {
                 if !is_automatic_aligned_drawing(d) {
@@ -1105,7 +1157,7 @@ pub fn recompose_for_kerning_pair(
         }
     }
 
-    recompose_cascade(layer, &seeds, station_filter)
+    recompose_cascade_with_maps(layer, &seeds, station_filter, maps)
 }
 
 /// Rebuild automatic ligatures affected by kerning group membership changes for `glyph_names`.
@@ -1113,9 +1165,28 @@ pub fn recompose_for_kerning_group_membership(
     layer: &mut FontLayer,
     glyph_names: &[SmolStr],
 ) -> BTreeSet<SmolStr> {
+    let maps = build_dependency_maps(layer);
+    recompose_for_kerning_group_membership_with_maps(layer, glyph_names, &maps)
+}
+
+/// Same as [`recompose_for_kerning_group_membership`], but uses precomputed
+/// [`DependencyMaps`] (CW-19).
+pub fn recompose_for_kerning_group_membership_with_maps(
+    layer: &mut FontLayer,
+    glyph_names: &[SmolStr],
+    maps: &DependencyMaps,
+) -> BTreeSet<SmolStr> {
     let target_set: HashSet<&str> = glyph_names.iter().map(SmolStr::as_str).collect();
+    let mut candidates: BTreeSet<SmolStr> = BTreeSet::new();
+    for name in glyph_names {
+        if let Some(deps) = maps.comp_rev.get(name) {
+            for dep in deps {
+                candidates.insert(dep.clone());
+            }
+        }
+    }
     let mut seeds = Vec::new();
-    for gname in layer.glyph_order() {
+    for gname in candidates {
         if let Some(glyph) = layer.get_glyph(&gname) {
             let matches = glyph.layers.iter().any(|d| {
                 is_automatic_aligned_drawing(d)
@@ -1129,7 +1200,7 @@ pub fn recompose_for_kerning_group_membership(
             }
         }
     }
-    recompose_cascade(layer, &seeds, None)
+    recompose_cascade_with_maps(layer, &seeds, None, maps)
 }
 
 /// Result of `Font.preflightManualComponentConversion()`.

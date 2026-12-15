@@ -257,6 +257,7 @@ impl CloudRoomState {
     /// Apply remote Yjs v1 binary updates into the live `yrs::Doc` shards
     /// (CRDT merge) and re-hydrate the merged `babelfont::Font`.
     pub fn apply_remote_updates(&mut self, updates: &[(&str, &[u8])]) -> CoreResult<Font> {
+        let old_layout = self.room_layout.clone();
         for &(doc_id, bytes) in updates {
             if doc_id == "font-deps" || bytes.is_empty() {
                 continue;
@@ -286,20 +287,114 @@ impl CloudRoomState {
         if let Some(core_doc) = self.docs.get("font-core") {
             self.room_layout = parse_room_layout_from_doc(&core_doc.transact());
         }
-        // CT-8: Prune retired Layout 2 `kerning:*` and `catalog:*` shards after a
-        // rebase so stale pre-rebase pairs/tombstones cannot overwrite active shards
-        // or leak memory across layout generations.
-        if let Some(layout) = self.room_layout.clone() {
-            let pending = &self.pending_base_sv;
-            self.docs.retain(|doc_id, _| {
-                if pending.contains_key(doc_id) {
-                    return true;
+        // CT-9: When room_layout rebased (e.g. kerningBase or catalogBase changed),
+        // migrate any uncommitted local kerning/catalog edits from retired shards in
+        // `pending_base_sv` into the new active shards before pruning retired shards.
+        if let Some(new_layout) = self.room_layout.clone() {
+            if old_layout.as_ref() != Some(&new_layout) {
+                let retired_pending: Vec<(String, yrs::StateVector)> = self
+                    .pending_base_sv
+                    .iter()
+                    .filter(|(doc_id, _)| {
+                        (doc_id.starts_with("kerning:")
+                            && !new_layout.is_active_kerning_shard(doc_id))
+                            || (doc_id.starts_with("catalog:")
+                                && !new_layout.is_active_catalog_shard(doc_id))
+                    })
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+
+                for (old_doc_id, base_sv) in &retired_pending {
+                    let is_kerning = old_doc_id.starts_with("kerning:");
+                    let root_name = if is_kerning { "kerning" } else { "catalog" };
+                    let snapshot = yrs::Snapshot::new(base_sv.clone(), yrs::DeleteSet::new());
+                    let migrated_entries: Vec<(String, Option<JsonValue>)> =
+                        if let Some(old_doc) = self.docs.get(old_doc_id) {
+                            let txn = old_doc.transact();
+                            let changed_keys =
+                                txn.store().keys_changed_since_snapshot(root_name, &snapshot);
+                            let root_map = txn.get_map(root_name);
+                            changed_keys
+                                .into_iter()
+                                .map(|k| {
+                                    let val = root_map
+                                        .as_ref()
+                                        .and_then(|m| m.get(&txn, k.as_str()))
+                                        .map(|v| yval_to_json(&txn, v))
+                                        .filter(|jv| !jv.is_null());
+                                    (k, val)
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+
+                    for (entry_key, entry_val) in migrated_entries {
+                        let new_doc_id = if is_kerning {
+                            let mut parts = entry_key.splitn(3, '|');
+                            let Some((_, _, pair_key)) =
+                                parts.next().zip(parts.next()).zip(parts.next()).map(|((m, d), p)| (m, d, p))
+                            else {
+                                continue;
+                            };
+                            new_layout.kerning_doc_id(pair_key)
+                        } else {
+                            new_layout.catalog_doc_id(&entry_key)
+                        };
+                        let new_doc = self.docs.entry(new_doc_id.clone()).or_insert_with(Doc::new);
+                        let before_sv = new_doc.transact().state_vector();
+                        let had_deletes = {
+                            let mut txn = new_doc.transact_mut();
+                            let root_map = txn.get_or_insert_map(root_name);
+                            match entry_val {
+                                Some(jv) => {
+                                    if is_kerning {
+                                        if let Some(num) = jv.as_f64() {
+                                            set_if_changed_any(
+                                                &mut txn,
+                                                &root_map,
+                                                &entry_key,
+                                                Any::Number(num),
+                                            );
+                                        }
+                                    } else {
+                                        insert_json_as_ytype(&mut txn, &root_map, &entry_key, &jv);
+                                    }
+                                }
+                                None => {
+                                    if root_map.get(&txn, entry_key.as_str()).is_some() {
+                                        root_map.remove(&mut txn, entry_key.as_str());
+                                    }
+                                }
+                            }
+                            !txn.delete_set().is_empty()
+                        };
+                        if had_deletes || new_doc.transact().state_vector() != before_sv {
+                            self.pending_base_sv.entry(new_doc_id).or_insert(before_sv);
+                        }
+                    }
+
+                    self.pending_base_sv.remove(old_doc_id);
                 }
+            }
+
+            // CT-8 / CT-9: Prune retired Layout 2 `kerning:*` and `catalog:*` shards
+            // from both `pending_base_sv` and `docs` before `hydrate_font()`.
+            self.pending_base_sv.retain(|doc_id, _| {
                 if doc_id.starts_with("kerning:") {
-                    return layout.is_active_kerning_shard(doc_id);
+                    return new_layout.is_active_kerning_shard(doc_id);
                 }
                 if doc_id.starts_with("catalog:") {
-                    return layout.is_active_catalog_shard(doc_id);
+                    return new_layout.is_active_catalog_shard(doc_id);
+                }
+                true
+            });
+            self.docs.retain(|doc_id, _| {
+                if doc_id.starts_with("kerning:") {
+                    return new_layout.is_active_kerning_shard(doc_id);
+                }
+                if doc_id.starts_with("catalog:") {
+                    return new_layout.is_active_catalog_shard(doc_id);
                 }
                 true
             });
@@ -3758,6 +3853,150 @@ mod stage4b_tests {
             layer_ids,
             vec!["z-rule1", "m-rule2", "a-rule3"],
             "CT-6: undo must restore drawings in original layerOrder, not lexicographical UUID order"
+        );
+    }
+
+    #[test]
+    fn ct9_rebase_migrates_pending_kerning_and_catalog_edits_and_prunes_retired_shards() {
+        let core_doc = Doc::with_client_id(1);
+        {
+            let mut txn = core_doc.transact_mut();
+            let font_map = txn.get_or_insert_map("font");
+            font_map.insert(&mut txn, "upm", Any::Number(1000.0));
+            font_map.insert(
+                &mut txn,
+                "version",
+                ArrayPrelim::from([Any::Number(1.0), Any::Number(0.0)]),
+            );
+            font_map.insert(&mut txn, "axes", ArrayPrelim::from(Vec::<Any>::new()));
+            font_map.insert(&mut txn, "instances", ArrayPrelim::from(Vec::<Any>::new()));
+            insert_json_as_ytype(
+                &mut txn,
+                &font_map,
+                "masters",
+                &serde_json::json!([{
+                    "id": "m1",
+                    "name": { "dflt": "Regular" },
+                    "location": {},
+                    "metrics": {},
+                    "kerning": {},
+                    "guides": []
+                }]),
+            );
+            font_map.insert(
+                &mut txn,
+                "glyphOrder",
+                ArrayPrelim::from([Any::String("A".into()), Any::String("V".into())]),
+            );
+            let layout_map = txn.get_or_insert_map("layout");
+            layout_map.insert(&mut txn, "version", Any::Number(2.0));
+            layout_map.insert(&mut txn, "catalogBuckets", Any::Number(1.0));
+            layout_map.insert(&mut txn, "kerningBuckets", Any::Number(1.0));
+            layout_map.insert(&mut txn, "catalogBase", Any::Number(0.0));
+            layout_map.insert(&mut txn, "kerningBase", Any::Number(0.0));
+        }
+        let core_bytes = encode_ydoc_state(&core_doc);
+
+        let mut g_a_json = serde_json::json!({
+            "name": "A", "exported": true, "category": "Base", "codepoints": [65],
+            "layers": [{"id": "m1", "width": 600, "master": {"type": "DefaultForMaster", "master": "m1"}, "shapes": [], "anchors": [], "guides": []}]
+        });
+        let g_a_bytes = encode_glyph_json_to_ydoc_v1(&mut g_a_json, 2).unwrap();
+        let mut g_v_json = serde_json::json!({
+            "name": "V", "exported": true, "category": "Base", "codepoints": [86],
+            "layers": [{"id": "m1", "width": 600, "master": {"type": "DefaultForMaster", "master": "m1"}, "shapes": [], "anchors": [], "guides": []}]
+        });
+        let g_v_bytes = encode_glyph_json_to_ydoc_v1(&mut g_v_json, 3).unwrap();
+
+        let cat0 = Doc::with_client_id(4);
+        {
+            let mut txn = cat0.transact_mut();
+            let cmap = txn.get_or_insert_map("catalog");
+            cmap.insert(&mut txn, "g-A", MapPrelim::from([("name".to_string(), Any::String("A".into()))]));
+            cmap.insert(&mut txn, "g-V", MapPrelim::from([("name".to_string(), Any::String("V".into()))]));
+        }
+        let cat0_bytes = encode_ydoc_state(&cat0);
+
+        let kern0 = Doc::with_client_id(5);
+        {
+            let mut txn = kern0.transact_mut();
+            let kmap = txn.get_or_insert_map("kerning");
+            kmap.insert(&mut txn, "m1|ltr|A:V", Any::Number(-40.0));
+        }
+        let kern0_bytes = encode_ydoc_state(&kern0);
+
+        let (mut state, mut font) = CloudRoomState::from_document_set(&[
+            ("font-core", &core_bytes),
+            ("catalog:0", &cat0_bytes),
+            ("kerning:0", &kern0_bytes),
+            ("glyph:g-A", &g_a_bytes),
+            ("glyph:g-V", &g_v_bytes),
+        ])
+        .unwrap();
+
+        // Stage an uncommitted local kerning edit (-40 -> -75) and local glyph deletion (V) on base=0 shards.
+        font.masters[0].kerning.insert(("A".into(), "V".into()), -75);
+        font.glyphs.0.retain(|g| g.name.as_str() != "V");
+        state
+            .stage_local_edits(&font, &[], &["V".to_string()], true)
+            .unwrap();
+        assert!(state.pending_base_sv.contains_key("kerning:0"));
+        assert!(state.pending_base_sv.contains_key("catalog:0"));
+
+        // Remote rebases roomLayout to catalogBase=1, kerningBase=1 and seeds catalog:1 + kerning:1.
+        let remote_core = hydrate_ydoc_from_updates(&[&core_bytes]).unwrap();
+        {
+            let mut txn = remote_core.transact_mut();
+            let rl = txn.get_or_insert_map("layout");
+            rl.insert(&mut txn, "catalogBase", Any::Number(1.0));
+            rl.insert(&mut txn, "kerningBase", Any::Number(1.0));
+        }
+        let remote_core_bytes = encode_ydoc_state(&remote_core);
+
+        let cat1 = Doc::with_client_id(14);
+        {
+            let mut txn = cat1.transact_mut();
+            let cmap = txn.get_or_insert_map("catalog");
+            cmap.insert(&mut txn, "g-A", MapPrelim::from([("name".to_string(), Any::String("A".into()))]));
+            cmap.insert(&mut txn, "g-V", MapPrelim::from([("name".to_string(), Any::String("V".into()))]));
+        }
+        let cat1_bytes = encode_ydoc_state(&cat1);
+
+        let kern1 = Doc::with_client_id(15);
+        {
+            let mut txn = kern1.transact_mut();
+            let kmap = txn.get_or_insert_map("kerning");
+            kmap.insert(&mut txn, "m1|ltr|A:V", Any::Number(-40.0));
+        }
+        let kern1_bytes = encode_ydoc_state(&kern1);
+
+        let merged_font = state
+            .apply_remote_updates(&[
+                ("font-core", &remote_core_bytes),
+                ("catalog:1", &cat1_bytes),
+                ("kerning:1", &kern1_bytes),
+            ])
+            .unwrap();
+
+        // Retired shards must be pruned from both `docs` and `pending_base_sv`.
+        assert!(!state.docs.contains_key("kerning:0"));
+        assert!(!state.docs.contains_key("catalog:0"));
+        assert!(!state.pending_base_sv.contains_key("kerning:0"));
+        assert!(!state.pending_base_sv.contains_key("catalog:0"));
+        // Active rebased shards must have received the migrated local edits and pending_base_sv entries.
+        assert!(state.pending_base_sv.contains_key("kerning:1"));
+        assert!(state.pending_base_sv.contains_key("catalog:1"));
+        assert_eq!(
+            merged_font.masters[0]
+                .kerning
+                .get(&("A".into(), "V".into()))
+                .copied(),
+            Some(-75),
+            "CT-9: migrated local kerning edit must survive rebase"
+        );
+        assert!(
+            merged_font.glyphs.get("V").is_none(),
+            "CT-9: migrated local catalog tombstone must survive rebase"
         );
     }
 }

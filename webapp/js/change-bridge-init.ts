@@ -3084,7 +3084,13 @@ export function runBridgeUndoRedo(
     const executeSingleUndoRedo = async (
         step: Omit<PendingUndoRedoRequest, 'resolve'>
     ): Promise<boolean> => {
-        window.glyphCanvas?.flushLiveKerningPreview?.();
+        const kerningFlush = window.glyphCanvas?.flushLiveKerningPreview?.();
+        if (
+            kerningFlush &&
+            typeof (kerningFlush as Promise<void>).then === 'function'
+        ) {
+            await kerningFlush;
+        }
         await window.glyphCanvas?.outlineEditor?.prepareForHistoryUndoRedo?.();
         await window.glyphCanvas?.outlineEditor?.flushPendingKeyboardPreviewCommit?.();
         const activeElement = document.activeElement;

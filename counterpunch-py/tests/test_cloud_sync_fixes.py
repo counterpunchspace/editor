@@ -642,3 +642,58 @@ def test_cw6_rebuild_automatic_composites_for_glyphs_runs_cascade() -> None:
         assert font.glyphs["A.comp"].drawings[0].width == 600
     finally:
         font.close()
+
+
+def test_ct12_split_push_shard_update_sets_part_metadata_and_final_glyph_revision() -> None:
+    """CT-12: Oversized glyph shard push sets part metadata on leading parts and glyphRevision only on final part."""
+    session = CloudSession(
+        asset_id="asset-ct12",
+        api_token="tok",
+        api_url="https://counterpunch.space",
+        read_only=False,
+        room_token="room-tok",
+        room_url="https://rooms.counterpunch.space/r/asset-ct12",
+        room_token_acquired_at=time.monotonic(),
+    )
+    posted: list[dict[str, Any]] = []
+
+    class FakeResp:
+        headers: dict[str, str] = {}
+
+        def read(self) -> bytes:
+            return b'{"ok": true}'
+
+        def __enter__(self) -> FakeResp:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            pass
+
+    def fake_urlopen(req: Any, **kwargs: Any) -> FakeResp:
+        posted.append(json.loads(req.data.decode("utf-8")))
+        return FakeResp()
+
+    oversized = b"\x01" * (1048576 + 10)
+    with (
+        patch.object(_core, "split_yjs_update", return_value=[b"part-0", b"part-1", b"part-2"]),
+        patch("urllib.request.urlopen", side_effect=fake_urlopen),
+    ):
+        session.push_shard_update("glyph:g-big", oversized)
+
+    assert len(posted) == 3
+    final_env = posted[2]["collaborationMessages"][0]
+    base_txn_id = final_env["transactionId"]
+    assert "part" not in final_env
+    assert final_env["glyphRevision"] == base_txn_id
+    assert posted[2]["clientTransactionId"] == base_txn_id
+
+    for idx in (0, 1):
+        env = posted[idx]["collaborationMessages"][0]
+        assert env["transactionId"] == f"{base_txn_id}#part-{idx + 1}/3"
+        assert posted[idx]["clientTransactionId"] == env["transactionId"]
+        assert env["part"] == {
+            "index": idx,
+            "total": 3,
+            "transactionId": base_txn_id,
+        }
+        assert "glyphRevision" not in env

@@ -36,6 +36,23 @@ function transitionTo(next: InternalCompileRunnerState): void {
     state = next;
 }
 
+const TRANSIENT_COMPILE_ERROR_PATTERN =
+    /\b(not initialized|not ready|worker\b.*(terminat\w*|restart\w*|crash\w*|abort\w*|cancell?\w*|not ready|unavailable)|timed?\s*out|timeout|aborted|cancell?ed|sparse\s+hydrat\w*|hydrat\w*\s+fail\w*|network\s*error|failed to fetch|load failed|offline|websocket|connection\s*(lost|closed|reset|refused)|room\s+unavailable)\b/i;
+
+function isTransientCompileError(err: unknown): boolean {
+    const message =
+        err instanceof Error
+            ? err.message
+            : typeof err === 'string'
+              ? err
+              : err &&
+                  typeof err === 'object' &&
+                  typeof (err as { message?: unknown }).message === 'string'
+                ? ((err as { message: string }).message ?? '')
+                : '';
+    return TRANSIENT_COMPILE_ERROR_PATTERN.test(message);
+}
+
 function getCurrentCompileRequestVersion(): number | null {
     return fontManager.currentFont?.compileRequestVersion ?? null;
 }
@@ -222,10 +239,27 @@ async function triggerCompilation(): Promise<void> {
                 latchedFailure = null;
             } catch (err) {
                 console.error('Compilation error:', err);
-                if (
+                const sameRequest =
                     fontManager.currentFont === startedFont &&
-                    getCurrentCompileRequestVersion() === startedVersion
-                ) {
+                    getCurrentCompileRequestVersion() === startedVersion;
+                if (!sameRequest) {
+                    // A newer compile request or font switch arrived
+                    // while this one failed; do not latch failure on it.
+                    latchedFailure = null;
+                    needsRecompile = true;
+                } else if (startupBlocked || isTransientCompileError(err)) {
+                    // CW-21: Infrastructure / transient failures (worker not
+                    // ready/terminated/timed out, sparse hydration/network
+                    // errors, or startupBlocked turning true mid-compile) must
+                    // not latch the font into failed-latched. Return to idle
+                    // while preserving needsRecompile so the next readiness or
+                    // unblock event retries automatically.
+                    latchedFailure = null;
+                    if (fontManager.currentFont) {
+                        fontManager.currentFont.needsRecompile = true;
+                    }
+                    needsRecompile = false;
+                } else {
                     if (
                         startedVersion !== null &&
                         startedFont !== null &&
@@ -242,11 +276,6 @@ async function triggerCompilation(): Promise<void> {
                         fontManager.currentFont.needsRecompile = false;
                     }
                     needsRecompile = false;
-                } else {
-                    // A newer compile request or font switch arrived
-                    // while this one failed; do not latch failure on it.
-                    latchedFailure = null;
-                    needsRecompile = true;
                 }
             }
         }

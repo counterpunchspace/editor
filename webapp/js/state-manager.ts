@@ -2,7 +2,6 @@
 // Captures all state changes with full stack traces for error reporting
 
 import { Logger } from './logger';
-import type { UserspaceLocation } from './locations';
 import { updateUrlState, encodeLocation, encodeFeatures } from './url-state';
 import {
     DEFAULT_LINE_HEIGHT_PERCENT,

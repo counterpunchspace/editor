@@ -355,4 +355,95 @@ describe('auto-compile-manager explicit state machine', () => {
         expect(fontB.needsRecompile).toBe(false);
         expect(getCompileRunnerState()).toEqual({ kind: 'idle' });
     });
+
+    test('CW-21: transient infrastructure errors stay idle, preserve needsRecompile, and retry without latching', async () => {
+        const font = {
+            needsRecompile: true,
+            compileRequestVersion: 3
+        };
+        const recompileEditingFont = jest
+            .fn()
+            .mockRejectedValueOnce(new Error('Compile worker terminated'))
+            .mockRejectedValueOnce(
+                new Error('Sparse hydration failed: Failed to fetch')
+            )
+            .mockRejectedValueOnce(new Error('Compile request timed out'))
+            .mockImplementationOnce(async () => {
+                font.needsRecompile = false;
+                return false;
+            });
+        const { getCompileRunnerState } = loadManager({
+            currentFont: font,
+            recompileEditingFont
+        });
+
+        jest.runOnlyPendingTimers();
+        await flushMicrotasks();
+
+        // First transient failure: idle, not latched, needsRecompile preserved.
+        expect(recompileEditingFont).toHaveBeenCalledTimes(1);
+        expect(getCompileRunnerState()).toEqual({ kind: 'idle' });
+        expect(
+            window.autoCompileManager.getStatus().isCurrentRequestFailureLatched
+        ).toBe(false);
+        expect(font.needsRecompile).toBe(true);
+
+        // Second transient failure (same version): still not latched.
+        await window.autoCompileManager.forceTrigger();
+        expect(recompileEditingFont).toHaveBeenCalledTimes(2);
+        expect(getCompileRunnerState()).toEqual({ kind: 'idle' });
+        expect(font.needsRecompile).toBe(true);
+
+        // Third transient failure (timeout, same version): still not latched.
+        await window.autoCompileManager.forceTrigger();
+        expect(recompileEditingFont).toHaveBeenCalledTimes(3);
+        expect(getCompileRunnerState()).toEqual({ kind: 'idle' });
+        expect(font.needsRecompile).toBe(true);
+
+        // Next trigger succeeds on the same compileRequestVersion.
+        await window.autoCompileManager.forceTrigger();
+        expect(recompileEditingFont).toHaveBeenCalledTimes(4);
+        expect(font.needsRecompile).toBe(false);
+        expect(getCompileRunnerState()).toEqual({ kind: 'idle' });
+    });
+
+    test('CW-21: startupBlocked turning true mid-compile does not latch failure and resumes on unblock', async () => {
+        const font = {
+            needsRecompile: true,
+            compileRequestVersion: 4
+        };
+        const recompileEditingFont = jest
+            .fn()
+            .mockImplementationOnce(async () => {
+                window.autoCompileManager.setStartupBlocked(true);
+                throw new Error('FEA compile aborted during font open');
+            })
+            .mockImplementationOnce(async () => {
+                font.needsRecompile = false;
+                return false;
+            });
+        const { getCompileRunnerState } = loadManager({
+            currentFont: font,
+            recompileEditingFont
+        });
+
+        jest.runOnlyPendingTimers();
+        await flushMicrotasks();
+
+        expect(recompileEditingFont).toHaveBeenCalledTimes(1);
+        expect(getCompileRunnerState()).toEqual({ kind: 'idle' });
+        expect(
+            window.autoCompileManager.getStatus().isCurrentRequestFailureLatched
+        ).toBe(false);
+        expect(font.needsRecompile).toBe(true);
+
+        // Unblocking schedules a deferred compile and succeeds on the same version.
+        window.autoCompileManager.setStartupBlocked(false);
+        jest.runOnlyPendingTimers();
+        await flushMicrotasks();
+
+        expect(recompileEditingFont).toHaveBeenCalledTimes(2);
+        expect(font.needsRecompile).toBe(false);
+        expect(getCompileRunnerState()).toEqual({ kind: 'idle' });
+    });
 });

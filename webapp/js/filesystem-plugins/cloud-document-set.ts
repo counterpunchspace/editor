@@ -182,7 +182,7 @@ export class CloudDocumentSet {
               : id;
         let d = map.get(key);
         if (!d) {
-            d = new Y.Doc({ gc: false });
+            d = new Y.Doc({ gc: true });
             map.set(key, d);
         }
         return d;

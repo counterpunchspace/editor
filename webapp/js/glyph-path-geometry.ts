@@ -1,6 +1,5 @@
 import type { Babelfont } from './babelfont';
 import { Bezier } from 'bezier-js';
-import { generateStableId } from './yjs-prelim';
 import { getRustDocBackend } from './rust-doc-store';
 
 type Unsafe = ReturnType<typeof JSON.parse>;
@@ -1852,8 +1851,6 @@ function buildMergedSegmentNodeArray(
     if (!leftIsCurve && !rightIsCurve) {
         // Remove the deleted node and any off-curve nodes associated with it
         // The left segment end becomes the right segment end
-        const leftStartIdx = leftDescriptor.runStartNodeIndex;
-        const rightEndIdx = rightDescriptor.runEndNodeIndex;
         return [
             ...clonedNodes.slice(0, deletedNodeIndex),
             ...clonedNodes.slice(deletedNodeIndex + 1)

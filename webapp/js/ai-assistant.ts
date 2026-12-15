@@ -19,7 +19,6 @@ import tippy from 'tippy.js';
 import 'tippy.js/dist/tippy.css';
 import { getTheme } from './tippy-utils';
 import {
-    ASSISTANT_INITIAL_STATUS,
     AssistantChatSession,
     type AssistantChatMessage,
     type AssistantRoundResult,

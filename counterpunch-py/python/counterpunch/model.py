@@ -950,13 +950,21 @@ class Font(_HandleProxy):
         if discover_new and "font-core" in fetched_sids:
             core_raws = [raw for sid, raw in updates if sid == "font-core" and raw]
             discovered = json.loads(_core.discover_cloud_core_shards(core_raws)) if core_raws else {}
-            layout_ids = [lid for lid in dict.fromkeys(discovered.get("layout_shard_ids", [])) if lid not in fetched_sids]
+            active_layout_ids = list(dict.fromkeys(discovered.get("layout_shard_ids", [])))
+            active_catalog_ids = {lid for lid in active_layout_ids if lid.startswith("catalog:")}
+            layout_ids = [lid for lid in active_layout_ids if lid not in fetched_sids]
             glyph_ids = list(dict.fromkeys(discovered.get("glyph_shard_ids", [])))
             if layout_ids:
                 extra = self._fetch_session_updates(session, layout_ids)
                 updates.extend(extra)
                 fetched_sids.update(sid for sid, _ in extra)
-            catalog_docs = [(sid, raw) for sid, raw in updates if sid.startswith("catalog:") and raw]
+            catalog_docs = [
+                (sid, raw)
+                for sid, raw in updates
+                if sid.startswith("catalog:")
+                and raw
+                and (not active_catalog_ids or sid in active_catalog_ids)
+            ]
             if catalog_docs:
                 glyph_ids = list(dict.fromkeys(glyph_ids + _core.discover_cloud_catalog_glyphs(catalog_docs)))
             missing = [sid for sid in glyph_ids if sid not in fetched_sids]

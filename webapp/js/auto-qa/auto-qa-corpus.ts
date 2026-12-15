@@ -268,7 +268,6 @@ class CompactQaCorpusStore implements CompactQaCorpusTable {
  */
 export class QaCorpusIndex {
     private table: CompactQaCorpusStore | null = null;
-    private markAnchorNames = new Set<string>();
     private readyPromise: Promise<void> | null = null;
 
     isReady(): boolean {
@@ -305,7 +304,6 @@ export class QaCorpusIndex {
     /** Test helper: clear so ensureReady() reloads. */
     resetForTests(): void {
         this.table = null;
-        this.markAnchorNames = new Set();
         this.readyPromise = null;
     }
 
@@ -329,7 +327,6 @@ export class QaCorpusIndex {
 
     private applyTable(table: QaCorpusTable): void {
         this.table = new CompactQaCorpusStore(table);
-        this.markAnchorNames = new Set(this.table.mark_anchor_names);
     }
 }
 

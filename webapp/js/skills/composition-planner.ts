@@ -135,8 +135,6 @@ export interface PlanFont {
     composition?(name: string): readonly string[];
 }
 
-const CCMP_GENERATOR = 'space.counterpunch.ccmp';
-
 export function compositionOutputSetting(value: unknown): CompositionOutput {
     if (value === 'materialized' || value === 'none') {
         return value;

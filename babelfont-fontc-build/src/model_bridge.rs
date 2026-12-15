@@ -44,6 +44,12 @@ pub static SHARED_PREVIEW_GLYPHS: LazyLock<
     ArcSwapOption<std::collections::HashMap<String, Arc<babelfont::Glyph>>>,
 > = LazyLock::new(ArcSwapOption::empty);
 
+/// CW-15: Monotonic generation bumped on every main-thread publish/clear of
+/// `SHARED_PREVIEW_GLYPHS` so a stale worker clear from drag #1 cannot wipe
+/// drag #2's freshly published preview glyphs.
+pub static SHARED_PREVIEW_GLYPHS_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 #[wasm_bindgen]
 pub fn set_shared_memory_unified_mode(enabled: bool) {
     SHARED_MEMORY_UNIFIED_MODE.store(enabled, Ordering::Relaxed);
@@ -348,6 +354,7 @@ pub fn doc_publish_shared_preview_glyphs(
     let names = parse_string_list_json(glyph_names_json)?;
     if names.is_empty() {
         SHARED_PREVIEW_GLYPHS.store(None);
+        SHARED_PREVIEW_GLYPHS_GENERATION.fetch_add(1, Ordering::AcqRel);
         return Ok(0);
     }
     let prev_guard = SHARED_PREVIEW_GLYPHS.load();
@@ -381,6 +388,7 @@ pub fn doc_publish_shared_preview_glyphs(
     } else {
         SHARED_PREVIEW_GLYPHS.store(Some(Arc::new(map)));
     }
+    SHARED_PREVIEW_GLYPHS_GENERATION.fetch_add(1, Ordering::AcqRel);
     Ok(published)
 }
 
@@ -1147,6 +1155,7 @@ fn publish_modified_glyphs_from_doc(doc: &RustDoc, modified: &[SmolStr], publish
         }
         if !map.is_empty() {
             SHARED_PREVIEW_GLYPHS.store(Some(Arc::new(map)));
+            SHARED_PREVIEW_GLYPHS_GENERATION.fetch_add(1, Ordering::AcqRel);
         }
     } else if publish_mode == 2 && SHARED_MEMORY_UNIFIED_MODE.load(Ordering::Relaxed) {
         if let Some(prev) = SHARED_ACTIVE_FONT.load().as_deref() {
@@ -1199,6 +1208,67 @@ pub fn doc_recompose_cascade(
     })
 }
 
+/// CW-20: Shared helper for single-drawing cascading edits in `model_bridge`.
+fn edit_drawing_and_cascade(
+    handle: u32,
+    glyph_idx: usize,
+    layer_idx: usize,
+    preserve_self: bool,
+    publish_mode: u8,
+    edit: impl FnOnce(&mut counterpunch_core::FontLayer, &SmolStr, usize) -> (Option<String>, bool),
+) -> Result<String, JsValue> {
+    with_doc_mut_result(handle, || "[]".to_string(), |doc| {
+        let Some(glyph_name) = doc
+            .glyphs
+            .get(glyph_idx)
+            .and_then(|s| s.name())
+            .map(SmolStr::new)
+        else {
+            return Ok("[]".to_string());
+        };
+        let maps = doc.dependency_maps().map_err(err_to_js)?;
+        let (cascaded, modified) = doc
+            .with_layer_mut(|layer| {
+                let (station_id, changed) = edit(layer, &glyph_name, layer_idx);
+                if !changed {
+                    return std::collections::BTreeSet::new();
+                }
+                if preserve_self {
+                    let mut preserve = HashSet::with_capacity(1);
+                    preserve.insert(glyph_name.clone());
+                    let opts = counterpunch_core::recomposition::RecomposeOptions {
+                        preserve_glyphs: Some(&preserve),
+                        ..Default::default()
+                    };
+                    counterpunch_core::recomposition::recompose_cascade_with_options(
+                        layer,
+                        &[glyph_name.clone()],
+                        station_id.as_deref(),
+                        &maps,
+                        &opts,
+                    )
+                } else {
+                    counterpunch_core::recomposition::recompose_cascade_with_maps(
+                        layer,
+                        &[glyph_name.clone()],
+                        station_id.as_deref(),
+                        &maps,
+                    )
+                }
+            })
+            .map_err(err_to_js)?;
+        publish_modified_glyphs_from_doc(doc, &modified, publish_mode);
+        let mut out: Vec<&str> = Vec::with_capacity(cascaded.len() + 1);
+        out.push(glyph_name.as_str());
+        for s in &cascaded {
+            if s != &glyph_name {
+                out.push(s.as_str());
+            }
+        }
+        serde_json::to_string(&out).map_err(err_to_js)
+    })
+}
+
 /// Rebuild automatic composites affected by a kerning pair edit `(first_key, second_key)`.
 #[wasm_bindgen]
 pub fn doc_recompose_for_kerning_pair(
@@ -1209,13 +1279,15 @@ pub fn doc_recompose_for_kerning_pair(
     publish_mode: u8,
 ) -> Result<String, JsValue> {
     with_doc_mut_result(handle, || "[]".to_string(), |doc| {
+        let maps = doc.dependency_maps().map_err(err_to_js)?;
         let (cascaded, modified) = doc
             .with_layer_mut(|layer| {
-                counterpunch_core::recomposition::recompose_for_kerning_pair(
+                counterpunch_core::recomposition::recompose_for_kerning_pair_with_maps(
                     layer,
                     first_key,
                     second_key,
                     station_id.as_deref(),
+                    &maps,
                 )
             })
             .map_err(err_to_js)?;
@@ -1240,10 +1312,11 @@ pub fn doc_recompose_for_kerning_group_membership(
         return Ok("[]".to_string());
     }
     with_doc_mut_result(handle, || "[]".to_string(), |doc| {
+        let maps = doc.dependency_maps().map_err(err_to_js)?;
         let (cascaded, modified) = doc
             .with_layer_mut(|layer| {
-                counterpunch_core::recomposition::recompose_for_kerning_group_membership(
-                    layer, &names,
+                counterpunch_core::recomposition::recompose_for_kerning_group_membership_with_maps(
+                    layer, &names, &maps,
                 )
             })
             .map_err(err_to_js)?;
@@ -1267,11 +1340,11 @@ pub fn doc_collect_component_dependents(
         return Ok("[]".to_string());
     }
     with_doc_mut_result(handle, || "[]".to_string(), |doc| {
-        let deps = doc
-            .with_layer(|layer| {
-                counterpunch_core::recomposition::collect_component_dependent_glyphs(layer, &seeds)
-            })
-            .map_err(err_to_js)?;
+        let maps = doc.dependency_maps().map_err(err_to_js)?;
+        let deps =
+            counterpunch_core::recomposition::collect_component_dependent_glyphs_with_maps(
+                &maps, &seeds,
+            );
         let out: Vec<&str> = deps.iter().map(|s| s.as_str()).collect();
         serde_json::to_string(&out).map_err(err_to_js)
     })
@@ -1290,42 +1363,16 @@ pub fn doc_move_anchor_and_cascade(
     y: f64,
     publish_mode: u8,
 ) -> Result<String, JsValue> {
-    with_doc_mut_result(handle, || "[]".to_string(), |doc| {
-        let Some(glyph_name) = doc.glyphs.get(glyph_idx).and_then(|s| s.name()).map(SmolStr::new)
-        else {
-            return Ok("[]".to_string());
-        };
-        let maps = doc.dependency_maps().map_err(err_to_js)?;
-        let (cascaded, modified) = doc
-            .with_layer_mut(|layer| {
-                let mut station_id: Option<String> = None;
-                if let Some(g) = layer.get_glyph_mut(glyph_name.as_str()) {
-                    if let Some(d) = g.layers.get_mut(layer_idx) {
-                        station_id = counterpunch_core::metrics::drawing_station_id(d)
-                            .map(str::to_string);
-                        if let Some(a) = d.anchors.get_mut(anchor_idx) {
-                            a.x = x;
-                            a.y = y;
-                        }
-                    }
-                }
-                counterpunch_core::recomposition::recompose_cascade_with_maps(
-                    layer,
-                    &[glyph_name.clone()],
-                    station_id.as_deref(),
-                    &maps,
-                )
-            })
-            .map_err(err_to_js)?;
-        publish_modified_glyphs_from_doc(doc, &modified, publish_mode);
-        let mut out: Vec<&str> = Vec::with_capacity(cascaded.len() + 1);
-        out.push(glyph_name.as_str());
-        for s in &cascaded {
-            if s != &glyph_name {
-                out.push(s.as_str());
+    edit_drawing_and_cascade(handle, glyph_idx, layer_idx, false, publish_mode, |layer, glyph_name, l_idx| {
+        let mut station_id = None;
+        if let Some(d) = layer.get_glyph_mut(glyph_name.as_str()).and_then(|g| g.layers.get_mut(l_idx)) {
+            station_id = counterpunch_core::metrics::drawing_station_id(d).map(str::to_string);
+            if let Some(a) = d.anchors.get_mut(anchor_idx) {
+                a.x = x;
+                a.y = y;
             }
         }
-        serde_json::to_string(&out).map_err(err_to_js)
+        (station_id, true)
     })
 }
 
@@ -1338,68 +1385,30 @@ pub fn doc_set_lsb_and_cascade(
     target_lsb: f64,
     publish_mode: u8,
 ) -> Result<String, JsValue> {
-    with_doc_mut_result(handle, || "[]".to_string(), |doc| {
-        let Some(glyph_name) = doc.glyphs.get(glyph_idx).and_then(|s| s.name()).map(SmolStr::new)
-        else {
-            return Ok("[]".to_string());
-        };
-        let maps = doc.dependency_maps().map_err(err_to_js)?;
-        let (cascaded, modified) = doc
-            .with_layer_mut(|layer| {
-                let read_snap = layer.clone();
-                let mut station_id: Option<String> = None;
-                let mut changed = false;
-                let mut bg_shift: Option<(String, f64)> = None;
-                if let Some(g) = layer.get_glyph_mut(glyph_name.as_str()) {
-                    if let Some(d) = g.layers.get_mut(layer_idx) {
-                        station_id = counterpunch_core::metrics::drawing_station_id(d)
-                            .map(str::to_string);
-                        if let Some(dx) = counterpunch_core::metrics::apply_direct_lsb_at_y_delta(
-                            &read_snap, d, target_lsb, None,
-                        ) {
-                            changed = true;
-                            if let Some(ref bg_id) = d.background_layer_id {
-                                bg_shift = Some((bg_id.clone(), dx));
-                            }
-                        }
-                    }
-                    if let Some((bg_id, dx)) = bg_shift {
-                        if let Some(bg_d) = g
-                            .layers
-                            .iter_mut()
-                            .find(|l| l.id.as_deref() == Some(bg_id.as_str()))
-                        {
-                            counterpunch_core::metrics::translate_drawing_contents_x(bg_d, dx);
-                        }
+    edit_drawing_and_cascade(handle, glyph_idx, layer_idx, true, publish_mode, |layer, glyph_name, l_idx| {
+        let read_snap = layer.clone();
+        let mut station_id = None;
+        let mut changed = false;
+        let mut bg_shift: Option<(String, f64)> = None;
+        if let Some(g) = layer.get_glyph_mut(glyph_name.as_str()) {
+            if let Some(d) = g.layers.get_mut(l_idx) {
+                station_id = counterpunch_core::metrics::drawing_station_id(d).map(str::to_string);
+                if let Some(dx) = counterpunch_core::metrics::apply_direct_lsb_at_y_delta(
+                    &read_snap, d, target_lsb, None,
+                ) {
+                    changed = true;
+                    if let Some(ref bg_id) = d.background_layer_id {
+                        bg_shift = Some((bg_id.clone(), dx));
                     }
                 }
-                if !changed {
-                    return std::collections::BTreeSet::new();
+            }
+            if let Some((bg_id, dx)) = bg_shift {
+                if let Some(bg_d) = g.layers.iter_mut().find(|l| l.id.as_deref() == Some(bg_id.as_str())) {
+                    counterpunch_core::metrics::translate_drawing_contents_x(bg_d, dx);
                 }
-                let mut preserve = HashSet::with_capacity(1);
-                preserve.insert(glyph_name.clone());
-                let opts = counterpunch_core::recomposition::RecomposeOptions {
-                    preserve_glyphs: Some(&preserve),
-                    ..Default::default()
-                };
-                counterpunch_core::recomposition::recompose_cascade_with_options(
-                    layer,
-                    &[glyph_name.clone()],
-                    station_id.as_deref(),
-                    &maps,
-                    &opts,
-                )
-            })
-            .map_err(err_to_js)?;
-        publish_modified_glyphs_from_doc(doc, &modified, publish_mode);
-        let mut out: Vec<&str> = Vec::with_capacity(cascaded.len() + 1);
-        out.push(glyph_name.as_str());
-        for s in &cascaded {
-            if s != &glyph_name {
-                out.push(s.as_str());
             }
         }
-        serde_json::to_string(&out).map_err(err_to_js)
+        (station_id, changed)
     })
 }
 
@@ -1412,53 +1421,15 @@ pub fn doc_set_rsb_and_cascade(
     target_rsb: f64,
     publish_mode: u8,
 ) -> Result<String, JsValue> {
-    with_doc_mut_result(handle, || "[]".to_string(), |doc| {
-        let Some(glyph_name) = doc.glyphs.get(glyph_idx).and_then(|s| s.name()).map(SmolStr::new)
-        else {
-            return Ok("[]".to_string());
-        };
-        let maps = doc.dependency_maps().map_err(err_to_js)?;
-        let (cascaded, modified) = doc
-            .with_layer_mut(|layer| {
-                let read_snap = layer.clone();
-                let mut station_id: Option<String> = None;
-                let mut changed = false;
-                if let Some(g) = layer.get_glyph_mut(glyph_name.as_str()) {
-                    if let Some(d) = g.layers.get_mut(layer_idx) {
-                        station_id = counterpunch_core::metrics::drawing_station_id(d)
-                            .map(str::to_string);
-                        changed = counterpunch_core::metrics::apply_direct_rsb(
-                            &read_snap, d, target_rsb,
-                        );
-                    }
-                }
-                if !changed {
-                    return std::collections::BTreeSet::new();
-                }
-                let mut preserve = HashSet::with_capacity(1);
-                preserve.insert(glyph_name.clone());
-                let opts = counterpunch_core::recomposition::RecomposeOptions {
-                    preserve_glyphs: Some(&preserve),
-                    ..Default::default()
-                };
-                counterpunch_core::recomposition::recompose_cascade_with_options(
-                    layer,
-                    &[glyph_name.clone()],
-                    station_id.as_deref(),
-                    &maps,
-                    &opts,
-                )
-            })
-            .map_err(err_to_js)?;
-        publish_modified_glyphs_from_doc(doc, &modified, publish_mode);
-        let mut out: Vec<&str> = Vec::with_capacity(cascaded.len() + 1);
-        out.push(glyph_name.as_str());
-        for s in &cascaded {
-            if s != &glyph_name {
-                out.push(s.as_str());
-            }
+    edit_drawing_and_cascade(handle, glyph_idx, layer_idx, true, publish_mode, |layer, glyph_name, l_idx| {
+        let read_snap = layer.clone();
+        let mut station_id = None;
+        let mut changed = false;
+        if let Some(d) = layer.get_glyph_mut(glyph_name.as_str()).and_then(|g| g.layers.get_mut(l_idx)) {
+            station_id = counterpunch_core::metrics::drawing_station_id(d).map(str::to_string);
+            changed = counterpunch_core::metrics::apply_direct_rsb(&read_snap, d, target_rsb);
         }
-        serde_json::to_string(&out).map_err(err_to_js)
+        (station_id, changed)
     })
 }
 
@@ -1471,46 +1442,13 @@ pub fn doc_set_width_and_cascade(
     width: f64,
     publish_mode: u8,
 ) -> Result<String, JsValue> {
-    with_doc_mut_result(handle, || "[]".to_string(), |doc| {
-        let Some(glyph_name) = doc.glyphs.get(glyph_idx).and_then(|s| s.name()).map(SmolStr::new)
-        else {
-            return Ok("[]".to_string());
-        };
-        let maps = doc.dependency_maps().map_err(err_to_js)?;
-        let (cascaded, modified) = doc
-            .with_layer_mut(|layer| {
-                let mut station_id: Option<String> = None;
-                if let Some(g) = layer.get_glyph_mut(glyph_name.as_str()) {
-                    if let Some(d) = g.layers.get_mut(layer_idx) {
-                        station_id = counterpunch_core::metrics::drawing_station_id(d)
-                            .map(str::to_string);
-                        d.width = width as f32;
-                    }
-                }
-                let mut preserve = HashSet::with_capacity(1);
-                preserve.insert(glyph_name.clone());
-                let opts = counterpunch_core::recomposition::RecomposeOptions {
-                    preserve_glyphs: Some(&preserve),
-                    ..Default::default()
-                };
-                counterpunch_core::recomposition::recompose_cascade_with_options(
-                    layer,
-                    &[glyph_name.clone()],
-                    station_id.as_deref(),
-                    &maps,
-                    &opts,
-                )
-            })
-            .map_err(err_to_js)?;
-        publish_modified_glyphs_from_doc(doc, &modified, publish_mode);
-        let mut out: Vec<&str> = Vec::with_capacity(cascaded.len() + 1);
-        out.push(glyph_name.as_str());
-        for s in &cascaded {
-            if s != &glyph_name {
-                out.push(s.as_str());
-            }
+    edit_drawing_and_cascade(handle, glyph_idx, layer_idx, true, publish_mode, |layer, glyph_name, l_idx| {
+        let mut station_id = None;
+        if let Some(d) = layer.get_glyph_mut(glyph_name.as_str()).and_then(|g| g.layers.get_mut(l_idx)) {
+            station_id = counterpunch_core::metrics::drawing_station_id(d).map(str::to_string);
+            d.width = width as f32;
         }
-        serde_json::to_string(&out).map_err(err_to_js)
+        (station_id, true)
     })
 }
 
@@ -1526,44 +1464,18 @@ pub fn doc_move_node_and_cascade(
     y: f64,
     publish_mode: u8,
 ) -> Result<String, JsValue> {
-    with_doc_mut_result(handle, || "[]".to_string(), |doc| {
-        let Some(glyph_name) = doc.glyphs.get(glyph_idx).and_then(|s| s.name()).map(SmolStr::new)
-        else {
-            return Ok("[]".to_string());
-        };
-        let maps = doc.dependency_maps().map_err(err_to_js)?;
-        let (cascaded, modified) = doc
-            .with_layer_mut(|layer| {
-                let mut station_id: Option<String> = None;
-                if let Some(g) = layer.get_glyph_mut(glyph_name.as_str()) {
-                    if let Some(d) = g.layers.get_mut(layer_idx) {
-                        station_id = counterpunch_core::metrics::drawing_station_id(d)
-                            .map(str::to_string);
-                        if let Some(babelfont::Shape::Path(p)) = d.shapes.get_mut(shape_idx) {
-                            if let Some(n) = p.nodes.get_mut(node_idx) {
-                                n.x = x;
-                                n.y = y;
-                            }
-                        }
-                    }
+    edit_drawing_and_cascade(handle, glyph_idx, layer_idx, false, publish_mode, |layer, glyph_name, l_idx| {
+        let mut station_id = None;
+        if let Some(d) = layer.get_glyph_mut(glyph_name.as_str()).and_then(|g| g.layers.get_mut(l_idx)) {
+            station_id = counterpunch_core::metrics::drawing_station_id(d).map(str::to_string);
+            if let Some(babelfont::Shape::Path(p)) = d.shapes.get_mut(shape_idx) {
+                if let Some(n) = p.nodes.get_mut(node_idx) {
+                    n.x = x;
+                    n.y = y;
                 }
-                counterpunch_core::recomposition::recompose_cascade_with_maps(
-                    layer,
-                    &[glyph_name.clone()],
-                    station_id.as_deref(),
-                    &maps,
-                )
-            })
-            .map_err(err_to_js)?;
-        publish_modified_glyphs_from_doc(doc, &modified, publish_mode);
-        let mut out: Vec<&str> = Vec::with_capacity(cascaded.len() + 1);
-        out.push(glyph_name.as_str());
-        for s in &cascaded {
-            if s != &glyph_name {
-                out.push(s.as_str());
             }
         }
-        serde_json::to_string(&out).map_err(err_to_js)
+        (station_id, true)
     })
 }
 
@@ -1773,6 +1685,47 @@ pub fn doc_convert_matching_manual_components(
     })
 }
 
+fn parse_optional_smolstr_set(raw: Option<String>) -> Result<Option<HashSet<SmolStr>>, JsValue> {
+    match raw {
+        Some(ref j) if !j.is_empty() => Ok(Some(
+            parse_string_list_json(j)?
+                .into_iter()
+                .map(SmolStr::from)
+                .collect(),
+        )),
+        _ => Ok(None),
+    }
+}
+
+fn recompose_with_diff(
+    handle: u32,
+    publish_mode: u8,
+    run: impl FnOnce(
+        &mut counterpunch_core::FontLayer,
+        &counterpunch_core::recomposition::DependencyMaps,
+    ) -> std::collections::BTreeSet<SmolStr>,
+) -> Result<String, JsValue> {
+    with_doc_mut_result(
+        handle,
+        || r#"{"mutated":[],"diffs":[]}"#.to_string(),
+        |doc| {
+            let prev_shared = doc.to_shared_unified_arc().map_err(err_to_js)?;
+            let maps = doc.dependency_maps().map_err(err_to_js)?;
+            let (cascaded, modified) = doc
+                .with_layer_mut(|layer| run(layer, &maps))
+                .map_err(err_to_js)?;
+            publish_modified_glyphs_from_doc(doc, &modified, publish_mode);
+            let diffs = collect_cascade_layer_diffs(doc, &prev_shared, &cascaded);
+            let mutated: Vec<&str> = cascaded.iter().map(|s| s.as_str()).collect();
+            serde_json::to_string(&serde_json::json!({
+                "mutated": mutated,
+                "diffs": diffs,
+            }))
+            .map_err(err_to_js)
+        },
+    )
+}
+
 /// Scoped cascading recomposition supporting `allowed_glyphs`, `preserve_glyphs`,
 /// `skip_self_glyphs`, and `skip_composites` (so live drags with visible-scope
 /// filtering run 100% in Rust).
@@ -1794,33 +1747,9 @@ pub fn doc_recompose_cascade_ex(
     if seeds.is_empty() {
         return Ok("[]".to_string());
     }
-    let allowed: Option<HashSet<SmolStr>> = match allowed_glyphs_json {
-        Some(ref j) if !j.is_empty() => Some(
-            parse_string_list_json(j)?
-                .into_iter()
-                .map(SmolStr::from)
-                .collect(),
-        ),
-        _ => None,
-    };
-    let preserve: Option<HashSet<SmolStr>> = match preserve_glyphs_json {
-        Some(ref j) if !j.is_empty() => Some(
-            parse_string_list_json(j)?
-                .into_iter()
-                .map(SmolStr::from)
-                .collect(),
-        ),
-        _ => None,
-    };
-    let skip_self: Option<HashSet<SmolStr>> = match skip_self_glyphs_json {
-        Some(ref j) if !j.is_empty() => Some(
-            parse_string_list_json(j)?
-                .into_iter()
-                .map(SmolStr::from)
-                .collect(),
-        ),
-        _ => None,
-    };
+    let allowed = parse_optional_smolstr_set(allowed_glyphs_json)?;
+    let preserve = parse_optional_smolstr_set(preserve_glyphs_json)?;
+    let skip_self = parse_optional_smolstr_set(skip_self_glyphs_json)?;
     with_doc_mut_result(handle, || "[]".to_string(), |doc| {
         let maps = doc.dependency_maps().map_err(err_to_js)?;
         let opts = counterpunch_core::recomposition::RecomposeOptions {
@@ -1968,67 +1897,24 @@ pub fn doc_recompose_cascade_with_diff(
     if seeds.is_empty() {
         return Ok(r#"{"mutated":[],"diffs":[]}"#.to_string());
     }
-    let allowed: Option<HashSet<SmolStr>> = match allowed_glyphs_json {
-        Some(ref j) if !j.is_empty() => Some(
-            parse_string_list_json(j)?
-                .into_iter()
-                .map(SmolStr::from)
-                .collect(),
-        ),
-        _ => None,
-    };
-    let preserve: Option<HashSet<SmolStr>> = match preserve_glyphs_json {
-        Some(ref j) if !j.is_empty() => Some(
-            parse_string_list_json(j)?
-                .into_iter()
-                .map(SmolStr::from)
-                .collect(),
-        ),
-        _ => None,
-    };
-    let skip_self: Option<HashSet<SmolStr>> = match skip_self_glyphs_json {
-        Some(ref j) if !j.is_empty() => Some(
-            parse_string_list_json(j)?
-                .into_iter()
-                .map(SmolStr::from)
-                .collect(),
-        ),
-        _ => None,
-    };
-    with_doc_mut_result(
-        handle,
-        || r#"{"mutated":[],"diffs":[]}"#.to_string(),
-        |doc| {
-            let prev_shared = doc.to_shared_unified_arc().map_err(err_to_js)?;
-            let maps = doc.dependency_maps().map_err(err_to_js)?;
-            let opts = counterpunch_core::recomposition::RecomposeOptions {
-                allowed_glyphs: allowed.as_ref(),
-                preserve_glyphs: preserve.as_ref(),
-                skip_self_glyphs: skip_self.as_ref(),
-                skip_composites,
-            };
-            let (cascaded, modified) = doc
-                .with_layer_mut(|layer| {
-                    counterpunch_core::recomposition::recompose_cascade_with_options(
-                        layer,
-                        &seeds,
-                        station_id.as_deref(),
-                        &maps,
-                        &opts,
-                    )
-                })
-                .map_err(err_to_js)?;
-            publish_modified_glyphs_from_doc(doc, &modified, publish_mode);
-
-            let diffs = collect_cascade_layer_diffs(doc, &prev_shared, &cascaded);
-            let mutated: Vec<&str> = cascaded.iter().map(|s| s.as_str()).collect();
-            serde_json::to_string(&serde_json::json!({
-                "mutated": mutated,
-                "diffs": diffs,
-            }))
-            .map_err(err_to_js)
-        },
-    )
+    let allowed = parse_optional_smolstr_set(allowed_glyphs_json)?;
+    let preserve = parse_optional_smolstr_set(preserve_glyphs_json)?;
+    let skip_self = parse_optional_smolstr_set(skip_self_glyphs_json)?;
+    recompose_with_diff(handle, publish_mode, |layer, maps| {
+        let opts = counterpunch_core::recomposition::RecomposeOptions {
+            allowed_glyphs: allowed.as_ref(),
+            preserve_glyphs: preserve.as_ref(),
+            skip_self_glyphs: skip_self.as_ref(),
+            skip_composites,
+        };
+        counterpunch_core::recomposition::recompose_cascade_with_options(
+            layer,
+            &seeds,
+            station_id.as_deref(),
+            maps,
+            &opts,
+        )
+    })
 }
 
 /// Same as `doc_recompose_for_kerning_pair`, returning compact per-layer diffs
@@ -2041,31 +1927,15 @@ pub fn doc_recompose_for_kerning_pair_with_diff(
     station_id: Option<String>,
     publish_mode: u8,
 ) -> Result<String, JsValue> {
-    with_doc_mut_result(
-        handle,
-        || r#"{"mutated":[],"diffs":[]}"#.to_string(),
-        |doc| {
-            let prev_shared = doc.to_shared_unified_arc().map_err(err_to_js)?;
-            let (cascaded, modified) = doc
-                .with_layer_mut(|layer| {
-                    counterpunch_core::recomposition::recompose_for_kerning_pair(
-                        layer,
-                        first_key,
-                        second_key,
-                        station_id.as_deref(),
-                    )
-                })
-                .map_err(err_to_js)?;
-            publish_modified_glyphs_from_doc(doc, &modified, publish_mode);
-            let diffs = collect_cascade_layer_diffs(doc, &prev_shared, &cascaded);
-            let mutated: Vec<&str> = cascaded.iter().map(|s| s.as_str()).collect();
-            serde_json::to_string(&serde_json::json!({
-                "mutated": mutated,
-                "diffs": diffs,
-            }))
-            .map_err(err_to_js)
-        },
-    )
+    recompose_with_diff(handle, publish_mode, |layer, maps| {
+        counterpunch_core::recomposition::recompose_for_kerning_pair_with_maps(
+            layer,
+            first_key,
+            second_key,
+            station_id.as_deref(),
+            maps,
+        )
+    })
 }
 
 /// Same as `doc_recompose_for_kerning_group_membership`, returning compact per-layer diffs
@@ -2083,28 +1953,71 @@ pub fn doc_recompose_for_kerning_group_membership_with_diff(
     if names.is_empty() {
         return Ok(r#"{"mutated":[],"diffs":[]}"#.to_string());
     }
-    with_doc_mut_result(
-        handle,
-        || r#"{"mutated":[],"diffs":[]}"#.to_string(),
-        |doc| {
-            let prev_shared = doc.to_shared_unified_arc().map_err(err_to_js)?;
-            let (cascaded, modified) = doc
-                .with_layer_mut(|layer| {
-                    counterpunch_core::recomposition::recompose_for_kerning_group_membership(
-                        layer, &names,
-                    )
-                })
-                .map_err(err_to_js)?;
-            publish_modified_glyphs_from_doc(doc, &modified, publish_mode);
-            let diffs = collect_cascade_layer_diffs(doc, &prev_shared, &cascaded);
-            let mutated: Vec<&str> = cascaded.iter().map(|s| s.as_str()).collect();
-            serde_json::to_string(&serde_json::json!({
-                "mutated": mutated,
-                "diffs": diffs,
-            }))
-            .map_err(err_to_js)
-        },
-    )
+    recompose_with_diff(handle, publish_mode, |layer, maps| {
+        counterpunch_core::recomposition::recompose_for_kerning_group_membership_with_maps(
+            layer, &names, maps,
+        )
+    })
+}
+
+fn with_doc_drawing<R>(
+    handle: u32,
+    glyph_idx: usize,
+    layer_idx: usize,
+    default: impl FnOnce() -> R,
+    f: impl FnOnce(&counterpunch_core::FontLayer, &babelfont::Glyph, &babelfont::Layer) -> R,
+) -> Result<R, JsValue> {
+    let out = with_doc_mut_result(handle, || None, |doc| {
+        let Some(glyph_name) = doc
+            .glyphs
+            .get(glyph_idx)
+            .and_then(|s| s.name())
+            .map(SmolStr::new)
+        else {
+            return Ok(None);
+        };
+        doc.with_layer(|layer| {
+            layer
+                .get_glyph(glyph_name.as_str())
+                .and_then(|g| g.layers.get(layer_idx).map(|d| f(layer, g, d)))
+        })
+        .map_err(err_to_js)
+    })?;
+    Ok(out.unwrap_or_else(default))
+}
+
+fn with_doc_path_mut<R>(
+    handle: u32,
+    glyph_idx: usize,
+    layer_idx: usize,
+    shape_idx: usize,
+    default: impl FnOnce() -> R,
+    f: impl FnOnce(&mut babelfont::Path) -> R,
+) -> Result<R, JsValue> {
+    let out = with_doc_mut_result(handle, || None, |doc| {
+        let Some(glyph_name) = doc
+            .glyphs
+            .get(glyph_idx)
+            .and_then(|s| s.name())
+            .map(SmolStr::new)
+        else {
+            return Ok(None);
+        };
+        let (res, _) = doc
+            .with_layer_mut(|layer| {
+                let Some(babelfont::Shape::Path(p)) = layer
+                    .get_glyph_mut(glyph_name.as_str())
+                    .and_then(|g| g.layers.get_mut(layer_idx))
+                    .and_then(|d| d.shapes.get_mut(shape_idx))
+                else {
+                    return None;
+                };
+                Some(f(p))
+            })
+            .map_err(err_to_js)?;
+        Ok(res)
+    })?;
+    Ok(out.unwrap_or_else(default))
 }
 
 /// Compute canonical automatic composition layout for a single drawing in Rust.
@@ -2115,57 +2028,46 @@ pub fn doc_get_automatic_composition_layout(
     layer_idx: usize,
     allow_manual: bool,
 ) -> Result<String, JsValue> {
-    with_doc_mut_result(handle, || "null".to_string(), |doc| {
-        let Some(glyph_name) = doc.glyphs.get(glyph_idx).and_then(|s| s.name()).map(SmolStr::new)
-        else {
-            return Ok("null".to_string());
-        };
-        let layout = doc
-            .with_layer(|layer| {
-                let g = layer.get_glyph(glyph_name.as_str())?;
-                let d = g.layers.get(layer_idx)?;
-                if !allow_manual && !counterpunch_core::recomposition::is_automatic_aligned_drawing(d)
-                {
-                    return None;
-                }
-                counterpunch_core::recomposition::compute_automatic_layout(layer, g, d)
-            })
-            .map_err(err_to_js)?;
-        match layout {
-            Some(l) => {
-                let placements: Vec<serde_json::Value> = l
-                    .placements
-                    .iter()
-                    .map(|p| {
-                        serde_json::json!({
-                            "translationX": p.tx,
-                            "translationY": p.ty,
-                            "attached": p.attached,
-                            "hasAttachment": p.has_attachment,
-                        })
-                    })
-                    .collect();
-                let base_bounds = l.base_bounds.map(|[x0, y0, x1, y1]| {
-                    serde_json::json!({
-                        "minX": x0,
-                        "minY": y0,
-                        "maxX": x1,
-                        "maxY": y1,
-                        "width": x1 - x0,
-                        "height": y1 - y0,
-                    })
-                });
-                serde_json::to_string(&serde_json::json!({
-                    "placements": placements,
-                    "baseBounds": base_bounds,
-                    "baseAdvanceWidth": l.base_advance_width,
-                    "derivedWidth": l.derived_width,
-                }))
-                .map_err(err_to_js)
-            }
-            None => Ok("null".to_string()),
+    let layout = with_doc_drawing(handle, glyph_idx, layer_idx, || None, |layer, g, d| {
+        if !allow_manual && !counterpunch_core::recomposition::is_automatic_aligned_drawing(d) {
+            return None;
         }
-    })
+        counterpunch_core::recomposition::compute_automatic_layout(layer, g, d)
+    })?;
+    match layout {
+        Some(l) => {
+            let placements: Vec<serde_json::Value> = l
+                .placements
+                .iter()
+                .map(|p| {
+                    serde_json::json!({
+                        "translationX": p.tx,
+                        "translationY": p.ty,
+                        "attached": p.attached,
+                        "hasAttachment": p.has_attachment,
+                    })
+                })
+                .collect();
+            let base_bounds = l.base_bounds.map(|[x0, y0, x1, y1]| {
+                serde_json::json!({
+                    "minX": x0,
+                    "minY": y0,
+                    "maxX": x1,
+                    "maxY": y1,
+                    "width": x1 - x0,
+                    "height": y1 - y0,
+                })
+            });
+            serde_json::to_string(&serde_json::json!({
+                "placements": placements,
+                "baseBounds": base_bounds,
+                "baseAdvanceWidth": l.base_advance_width,
+                "derivedWidth": l.derived_width,
+            }))
+            .map_err(err_to_js)
+        }
+        None => Ok("null".to_string()),
+    }
 }
 
 /// Return ordered candidate target anchor names for component `comp_idx` in an
@@ -2177,26 +2079,12 @@ pub fn doc_get_automatic_component_target_anchor_options(
     layer_idx: usize,
     comp_idx: usize,
 ) -> Result<String, JsValue> {
-    with_doc_mut_result(handle, || "[]".to_string(), |doc| {
-        let Some(glyph_name) = doc.glyphs.get(glyph_idx).and_then(|s| s.name()).map(SmolStr::new)
-        else {
-            return Ok("[]".to_string());
-        };
-        let options = doc
-            .with_layer(|layer| {
-                let Some(g) = layer.get_glyph(glyph_name.as_str()) else {
-                    return Vec::new();
-                };
-                let Some(d) = g.layers.get(layer_idx) else {
-                    return Vec::new();
-                };
-                counterpunch_core::recomposition::automatic_component_target_anchor_options(
-                    layer, g, d, comp_idx,
-                )
-            })
-            .map_err(err_to_js)?;
-        serde_json::to_string(&options).map_err(err_to_js)
-    })
+    let options = with_doc_drawing(handle, glyph_idx, layer_idx, Vec::new, |layer, g, d| {
+        counterpunch_core::recomposition::automatic_component_target_anchor_options(
+            layer, g, d, comp_idx,
+        )
+    })?;
+    serde_json::to_string(&options).map_err(err_to_js)
 }
 
 /// Delete nodes from a path in Rust using canonical `babelfont::Path::delete_keeping_shape`
@@ -2214,31 +2102,13 @@ pub fn doc_path_delete_keeping_shape(
     if indices.is_empty() {
         return Ok(false);
     }
-    with_doc_mut_result(handle, || false, |doc| {
-        let Some(glyph_name) = doc.glyphs.get(glyph_idx).and_then(|s| s.name()).map(SmolStr::new)
-        else {
-            return Ok(false);
-        };
-        let (changed, _) = doc
-            .with_layer_mut(|layer| {
-                let Some(g) = layer.get_glyph_mut(glyph_name.as_str()) else {
-                    return false;
-                };
-                let Some(d) = g.layers.get_mut(layer_idx) else {
-                    return false;
-                };
-                let Some(babelfont::Shape::Path(p)) = d.shapes.get_mut(shape_idx) else {
-                    return false;
-                };
-                let tol = if tolerance.is_finite() && tolerance > 0.0 {
-                    tolerance
-                } else {
-                    1000.0
-                };
-                p.delete_keeping_shape(&indices, tol).is_ok()
-            })
-            .map_err(err_to_js)?;
-        Ok(changed)
+    let tol = if tolerance.is_finite() && tolerance > 0.0 {
+        tolerance
+    } else {
+        1000.0
+    };
+    with_doc_path_mut(handle, glyph_idx, layer_idx, shape_idx, || false, |p| {
+        p.delete_keeping_shape(&indices, tol).is_ok()
     })
 }
 
@@ -2250,27 +2120,9 @@ pub fn doc_path_reverse(
     layer_idx: usize,
     shape_idx: usize,
 ) -> Result<bool, JsValue> {
-    with_doc_mut_result(handle, || false, |doc| {
-        let Some(glyph_name) = doc.glyphs.get(glyph_idx).and_then(|s| s.name()).map(SmolStr::new)
-        else {
-            return Ok(false);
-        };
-        let (changed, _) = doc
-            .with_layer_mut(|layer| {
-                let Some(g) = layer.get_glyph_mut(glyph_name.as_str()) else {
-                    return false;
-                };
-                let Some(d) = g.layers.get_mut(layer_idx) else {
-                    return false;
-                };
-                let Some(babelfont::Shape::Path(p)) = d.shapes.get_mut(shape_idx) else {
-                    return false;
-                };
-                p.reverse();
-                true
-            })
-            .map_err(err_to_js)?;
-        Ok(changed)
+    with_doc_path_mut(handle, glyph_idx, layer_idx, shape_idx, || false, |p| {
+        p.reverse();
+        true
     })
 }
 
@@ -2285,26 +2137,10 @@ pub fn doc_path_insert_node(
     segment_idx: usize,
     t: f64,
 ) -> Result<i32, JsValue> {
-    with_doc_mut_result(handle, || -1, |doc| {
-        let Some(glyph_name) = doc.glyphs.get(glyph_idx).and_then(|s| s.name()).map(SmolStr::new)
-        else {
-            return Ok(-1);
-        };
-        let (inserted, _) = doc
-            .with_layer_mut(|layer| {
-                let Some(g) = layer.get_glyph_mut(glyph_name.as_str()) else {
-                    return None;
-                };
-                let Some(d) = g.layers.get_mut(layer_idx) else {
-                    return None;
-                };
-                let Some(babelfont::Shape::Path(p)) = d.shapes.get_mut(shape_idx) else {
-                    return None;
-                };
-                counterpunch_core::path_ops::insert_node_on_segment(p, segment_idx, t)
-            })
-            .map_err(err_to_js)?;
-        Ok(inserted.map(|i| i as i32).unwrap_or(-1))
+    with_doc_path_mut(handle, glyph_idx, layer_idx, shape_idx, || -1, |p| {
+        counterpunch_core::path_ops::insert_node_on_segment(p, segment_idx, t)
+            .map(|i| i as i32)
+            .unwrap_or(-1)
     })
 }
 
@@ -2317,26 +2153,8 @@ pub fn doc_path_curve_segment(
     shape_idx: usize,
     segment_idx: usize,
 ) -> Result<bool, JsValue> {
-    with_doc_mut_result(handle, || false, |doc| {
-        let Some(glyph_name) = doc.glyphs.get(glyph_idx).and_then(|s| s.name()).map(SmolStr::new)
-        else {
-            return Ok(false);
-        };
-        let (changed, _) = doc
-            .with_layer_mut(|layer| {
-                let Some(g) = layer.get_glyph_mut(glyph_name.as_str()) else {
-                    return false;
-                };
-                let Some(d) = g.layers.get_mut(layer_idx) else {
-                    return false;
-                };
-                let Some(babelfont::Shape::Path(p)) = d.shapes.get_mut(shape_idx) else {
-                    return false;
-                };
-                counterpunch_core::path_ops::curve_line_segment(p, segment_idx)
-            })
-            .map_err(err_to_js)?;
-        Ok(changed)
+    with_doc_path_mut(handle, glyph_idx, layer_idx, shape_idx, || false, |p| {
+        counterpunch_core::path_ops::curve_line_segment(p, segment_idx)
     })
 }
 
@@ -2349,26 +2167,8 @@ pub fn doc_path_collapse_segment(
     shape_idx: usize,
     segment_idx: usize,
 ) -> Result<bool, JsValue> {
-    with_doc_mut_result(handle, || false, |doc| {
-        let Some(glyph_name) = doc.glyphs.get(glyph_idx).and_then(|s| s.name()).map(SmolStr::new)
-        else {
-            return Ok(false);
-        };
-        let (changed, _) = doc
-            .with_layer_mut(|layer| {
-                let Some(g) = layer.get_glyph_mut(glyph_name.as_str()) else {
-                    return false;
-                };
-                let Some(d) = g.layers.get_mut(layer_idx) else {
-                    return false;
-                };
-                let Some(babelfont::Shape::Path(p)) = d.shapes.get_mut(shape_idx) else {
-                    return false;
-                };
-                counterpunch_core::path_ops::collapse_segment_to_line(p, segment_idx)
-            })
-            .map_err(err_to_js)?;
-        Ok(changed)
+    with_doc_path_mut(handle, glyph_idx, layer_idx, shape_idx, || false, |p| {
+        counterpunch_core::path_ops::collapse_segment_to_line(p, segment_idx)
     })
 }
 

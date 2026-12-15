@@ -454,15 +454,32 @@ pub fn layer_is_automatic_aligned(layer: &babelfont::Layer) -> bool {
     saw_component
 }
 
+fn local_metrics_key_to_public(raw: Option<String>) -> Option<String> {
+    let trimmed = raw?.trim().to_string();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("==") {
+        Some(trimmed)
+    } else if trimmed.starts_with('=') {
+        Some(format!("={trimmed}"))
+    } else {
+        Some(format!("=={trimmed}"))
+    }
+}
+
 pub fn automatic_left_sidebearing_delta(
     layer: &babelfont::Layer,
     glyph_left_key: &Option<String>,
 ) -> f64 {
-    format_specific_string(&layer.format_specific, GLYPHS_LAYER_METRIC_LEFT_KEY)
-        .or_else(|| glyph_left_key.clone())
-        .as_deref()
-        .and_then(parse_automatic_sidebearing_delta)
-        .unwrap_or(0.0)
+    local_metrics_key_to_public(format_specific_string(
+        &layer.format_specific,
+        GLYPHS_LAYER_METRIC_LEFT_KEY,
+    ))
+    .or_else(|| glyph_left_key.clone())
+    .as_deref()
+    .and_then(parse_automatic_sidebearing_delta)
+    .unwrap_or(0.0)
 }
 
 pub fn bake_automatic_sidebearing_offset_on_layer(
@@ -769,6 +786,39 @@ mod tests {
             compiled_glyph.x_min(),
             75,
             "CW-4: automatic left offset must be baked once (+25 -> x_min 75), not twice (+50 -> 100)"
+        );
+    }
+
+    #[test]
+    fn cw14_automatic_left_sidebearing_delta_normalizes_bare_layer_metrics_keys() {
+        let mut layer = babelfont::Layer::new(500.0);
+        layer.format_specific.insert(
+            GLYPHS_LAYER_METRIC_LEFT_KEY.to_string(),
+            serde_json::json!("+20"),
+        );
+        assert_eq!(automatic_left_sidebearing_delta(&layer, &None), 20.0);
+
+        layer.format_specific.insert(
+            GLYPHS_LAYER_METRIC_LEFT_KEY.to_string(),
+            serde_json::json!("-15"),
+        );
+        assert_eq!(automatic_left_sidebearing_delta(&layer, &None), -15.0);
+
+        layer.format_specific.insert(
+            GLYPHS_LAYER_METRIC_LEFT_KEY.to_string(),
+            serde_json::json!("=+30"),
+        );
+        assert_eq!(automatic_left_sidebearing_delta(&layer, &None), 30.0);
+
+        // Glyph-level key still requires leading `=` / `==` (bare "+20" is ignored).
+        layer.format_specific.remove(GLYPHS_LAYER_METRIC_LEFT_KEY);
+        assert_eq!(
+            automatic_left_sidebearing_delta(&layer, &Some("+20".to_string())),
+            0.0
+        );
+        assert_eq!(
+            automatic_left_sidebearing_delta(&layer, &Some("=+25".to_string())),
+            25.0
         );
     }
 }

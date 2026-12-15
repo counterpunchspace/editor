@@ -101,7 +101,6 @@ import {
 } from './kerning-utils';
 import { listOverviewGlyphRecords } from './filesystem-plugins/cloud-glyph-catalog';
 import { getPreviewArea } from './window-ui-state';
-import tippy from 'tippy.js';
 import {
     applyPasteGlyphsDocument,
     buildGlyphsClipboardDocument,
@@ -123,7 +122,7 @@ import {
     type ParsedClipboard,
     type PasteGlyphsDocument
 } from './clipboard';
-import { attachCursorContextMenu, getTheme } from './tippy-utils';
+import { attachCursorContextMenu } from './tippy-utils';
 import { syncModelSidebearingEditToCanvas } from './sidebearing-utils';
 import { getUndoRedoContext } from './undo-redo-context';
 import { mountModalOverlay } from './ui/confirm-dialog';
@@ -3488,6 +3487,10 @@ class GlyphCanvas {
             this.mouseY
         );
         const metricsBand = this.getTextModeVerticalMetricsBand();
+        const hitTolerance =
+            APP_SETTINGS.OUTLINE_EDITOR.HIT_TOLERANCE /
+            this.viewportManager!.scale;
+        const transform = this.viewportManager!.getTransformMatrix();
         // Pass 1: drawable outline / explicit-outline path hits (ink wins).
         for (let i = 0; i < this.textRunEditor!.shapedGlyphs.length; i++) {
             const glyph = this.textRunEditor!.shapedGlyphs[i];
@@ -3506,9 +3509,6 @@ class GlyphCanvas {
                             ? new Path2D(cached.pathData)
                             : null);
                     if (path) {
-                        const hitTolerance =
-                            APP_SETTINGS.OUTLINE_EDITOR.HIT_TOLERANCE /
-                            this.viewportManager!.scale;
                         const bounds = cached?.bounds;
                         if (bounds) {
                             const localX = fontSpace.x - x;
@@ -3523,8 +3523,6 @@ class GlyphCanvas {
                             }
                         }
                         this.ctx!.save();
-                        const transform =
-                            this.viewportManager!.getTransformMatrix();
                         this.ctx!.setTransform(
                             transform.a,
                             transform.b,
@@ -8101,8 +8099,8 @@ class GlyphCanvas {
             !!this.textModeKerningHandleDrag
         );
     }
-    flushLiveKerningPreview(): void {
-        this.commitLiveKerningPreview();
+    flushLiveKerningPreview(): Promise<void> | void {
+        return this.commitLiveKerningPreview();
     }
     cancelLiveKerningPreview(options?: { clearOverlay?: boolean }): void {
         const state = this._liveKerningPreview;
@@ -8114,10 +8112,14 @@ class GlyphCanvas {
         if (options?.clearOverlay !== false)
             fontManager.clearLiveDragPreview?.({ notifyPeers: false });
     }
-    private commitLiveKerningPreview(): void {
+    private commitLiveKerningPreview(): Promise<void> | void {
         const state = this._liveKerningPreview;
         if (state.kind === 'idle') return;
         const { session } = state;
+        const expectedFontModel =
+            window.fontManager?.currentFont?.fontModel ??
+            window.currentFontModel ??
+            null;
         this.cancelLiveKerningPreview({ clearOverlay: false });
         const finalValue = session.targetValue;
         const storedKerning = (
@@ -8188,8 +8190,33 @@ class GlyphCanvas {
             blockers.length > 0 &&
             window.fontManager?.ensureLocalGlyphsHydrated
         ) {
-            void window.fontManager.ensureLocalGlyphsHydrated(blockers).then(
+            return window.fontManager.ensureLocalGlyphsHydrated(blockers).then(
                 () => {
+                    const activeFontModel =
+                        window.fontManager?.currentFont?.fontModel ??
+                        window.currentFontModel ??
+                        null;
+                    if (
+                        expectedFontModel &&
+                        activeFontModel !== expectedFontModel
+                    ) {
+                        return;
+                    }
+                    const activeStation =
+                        activeFontModel && session.station.id
+                            ? activeFontModel.findStation?.(session.station.id)
+                            : null;
+                    if (
+                        activeFontModel &&
+                        ((activeStation && activeStation !== session.station) ||
+                            (!activeStation &&
+                                Array.isArray(activeFontModel.stations) &&
+                                !activeFontModel.stations.includes(
+                                    session.station
+                                )))
+                    ) {
+                        return;
+                    }
                     commitWrite();
                 },
                 (error: unknown) => {
@@ -8200,7 +8227,6 @@ class GlyphCanvas {
                     );
                 }
             );
-            return;
         }
         commitWrite();
     }

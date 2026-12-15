@@ -134,7 +134,7 @@ export type ResizeFocusAnchor =
           glyphId: string;
       };
 
-const SHARED_OUTLINE_GLYPH_LIMIT = 800;
+const SHARED_OUTLINE_GLYPH_LIMIT = 300;
 let sharedOutlineFont = '';
 let sharedOutlineLocation = '';
 const sharedOutlines = new Map<string, CompiledTileGlyph>();
@@ -2296,6 +2296,7 @@ export class GlyphOverviewView {
         }
         const totalGlyphs = glyphs.length;
         if (totalGlyphs === 0) {
+            clearSharedGlyphOutlines();
             finishBuild();
             return this.tileBuildPromise;
         }
@@ -2575,7 +2576,6 @@ export class GlyphOverviewView {
     ): Promise<void> {
         if (!glyphNames.length) return;
         const startReleaseGeneration = this.tileCacheReleaseGeneration;
-        const startOutlineRenderGeneration = this.outlineRenderGeneration;
         const startFontKey = this.overviewFontIdentityKey();
         const refreshGeneration = ++this.tileRefreshGeneration;
         const glyphNameToTile: Map<string, GlyphTile> = new Map();
@@ -2871,7 +2871,15 @@ export class GlyphOverviewView {
             return;
         }
         const fontKey = this.overviewFontIdentityKey();
+        const releaseGeneration = this.tileCacheReleaseGeneration;
         const locationKey = sharedOutlineLocationKey(batchLocation);
+        const batchGlyphGenerations = new Map<string, number>();
+        for (const name of glyphNames) {
+            batchGlyphGenerations.set(
+                name,
+                this.latestGlyphRefreshGeneration.get(name) ?? 0
+            );
+        }
         const sharedHits: unknown[] = [];
         const fetchNames: string[] = [];
         for (const glyphName of glyphNames) {
@@ -2879,9 +2887,13 @@ export class GlyphOverviewView {
             if (shared !== undefined) sharedHits.push(shared);
             else fetchNames.push(glyphName);
         }
+        const staleDroppedNames = new Set<string>();
+        const isGlyphGenerationCurrent = (name: string): boolean =>
+            (this.latestGlyphRefreshGeneration.get(name) ?? 0) ===
+            (batchGlyphGenerations.get(name) ?? 0);
         const fontComp = window.fontCompilation;
         try {
-            let fetched: unknown = [];
+            let fetched: unknown[] = [];
             if (fetchNames.length > 0) {
                 if (!fontComp)
                     throw new Error('fontCompilation not available on window');
@@ -2890,20 +2902,18 @@ export class GlyphOverviewView {
                 // pre-update outlines and writes them into `sharedOutlines`.
                 await window.fontManager?.awaitWorkerCacheUpdate?.();
                 await fontComp.awaitWorkerDocumentReadyForCompile?.();
-                if (renderGeneration !== this.outlineRenderGeneration) return;
+                if (
+                    renderGeneration !== this.outlineRenderGeneration ||
+                    releaseGeneration !== this.tileCacheReleaseGeneration ||
+                    fontKey !== this.overviewFontIdentityKey()
+                )
+                    return;
                 const fetchBatchSpanId = timelineSpanStart(
                     'overview.outlines.fetchBatch',
                     {
                         glyphCount: fetchNames.length
                     }
                 );
-                const batchGlyphGenerations = new Map<string, number>();
-                for (const name of fetchNames) {
-                    batchGlyphGenerations.set(
-                        name,
-                        this.latestGlyphRefreshGeneration.get(name) ?? 0
-                    );
-                }
                 let response;
                 try {
                     response = await requestWorkerOutlines(
@@ -2925,33 +2935,52 @@ export class GlyphOverviewView {
                 } finally {
                     timelineSpanEnd(fetchBatchSpanId);
                 }
-                if (renderGeneration !== this.outlineRenderGeneration) return;
+                if (
+                    renderGeneration !== this.outlineRenderGeneration ||
+                    releaseGeneration !== this.tileCacheReleaseGeneration ||
+                    fontKey !== this.overviewFontIdentityKey()
+                )
+                    return;
                 if (response.error) throw new Error(response.error);
                 const decoded = decodeWorkerOutlines(
                     response,
                     fetchNames.length,
                     true
                 );
-                // PM-5: Drop outlines for glyphs that received a `glyphChanged`
-                // invalidation while this batch request was in flight so stale
-                // pre-edit outlines cannot overwrite `sharedOutlines` or tiles.
+                // PM-5 / PM-13: Drop outlines for glyphs that received a
+                // `glyphChanged` invalidation while this batch request was in
+                // flight so stale pre-edit outlines cannot overwrite
+                // `sharedOutlines` or tiles, and exclude dropped glyphs from
+                // the single-glyph fallback.
                 fetched = Array.isArray(decoded)
                     ? decoded.filter((outline: unknown) => {
                           const name = sharedOutlineName(outline);
                           if (!name) return false;
-                          return (
-                              (this.latestGlyphRefreshGeneration.get(name) ??
-                                  0) === (batchGlyphGenerations.get(name) ?? 0)
-                          );
+                          if (!isGlyphGenerationCurrent(name)) {
+                              staleDroppedNames.add(name);
+                              return false;
+                          }
+                          return true;
                       })
                     : [];
                 storeSharedOutlines(fontKey, locationKey, fetched);
             }
-            const outlines = [
-                ...sharedHits,
-                ...(Array.isArray(fetched) ? fetched : [])
-            ];
-            if (renderGeneration !== this.outlineRenderGeneration) return;
+            const freshSharedHits = sharedHits.filter((outline: unknown) => {
+                const name = sharedOutlineName(outline);
+                if (!name) return false;
+                if (!isGlyphGenerationCurrent(name)) {
+                    staleDroppedNames.add(name);
+                    return false;
+                }
+                return true;
+            });
+            const outlines = [...freshSharedHits, ...fetched];
+            if (
+                renderGeneration !== this.outlineRenderGeneration ||
+                releaseGeneration !== this.tileCacheReleaseGeneration ||
+                fontKey !== this.overviewFontIdentityKey()
+            )
+                return;
             // Paint immediately (no extra rAF hop after async worker response)
             const dims = this.getTileDimensions();
             let renderDurationMs = 0;
@@ -2983,21 +3012,33 @@ export class GlyphOverviewView {
             this.enforceTileCacheBudget();
             this.paintViewportCanvas();
             timelineSpanEnd(renderBatchSpanId);
-            if (renderGeneration !== this.outlineRenderGeneration) return;
+            if (
+                renderGeneration !== this.outlineRenderGeneration ||
+                releaseGeneration !== this.tileCacheReleaseGeneration ||
+                fontKey !== this.overviewFontIdentityKey()
+            )
+                return;
             const returnedNames = new Set(
-                (Array.isArray(outlines) ? outlines : []).map(
-                    (glyphData: { name?: string }) => glyphData?.name
+                outlines.map((glyphData: unknown) =>
+                    sharedOutlineName(glyphData)
                 )
             );
             const omitted = glyphNames.filter(
-                (glyphName) => !returnedNames.has(glyphName)
+                (glyphName) =>
+                    !returnedNames.has(glyphName) &&
+                    !staleDroppedNames.has(glyphName) &&
+                    isGlyphGenerationCurrent(glyphName)
             );
             if (omitted.length && fontComp) {
                 await this.renderFallbackSingleGlyphTiles(
                     fontComp,
                     omitted,
                     glyphNameToTile,
-                    batchLocation
+                    batchLocation,
+                    renderGeneration,
+                    fontKey,
+                    releaseGeneration,
+                    batchGlyphGenerations
                 );
             }
             if (renderDurationMs > 18) {
@@ -3017,9 +3058,17 @@ export class GlyphOverviewView {
             if (glyphNames.length > 1 && fontComp) {
                 await this.renderFallbackSingleGlyphTiles(
                     fontComp,
-                    glyphNames,
+                    glyphNames.filter(
+                        (glyphName) =>
+                            !staleDroppedNames.has(glyphName) &&
+                            isGlyphGenerationCurrent(glyphName)
+                    ),
                     glyphNameToTile,
-                    batchLocation
+                    batchLocation,
+                    renderGeneration,
+                    fontKey,
+                    releaseGeneration,
+                    batchGlyphGenerations
                 );
             }
         } finally {
@@ -3037,9 +3086,23 @@ export class GlyphOverviewView {
         fontComp: NonNullable<typeof window.fontCompilation>,
         glyphNames: string[],
         glyphNameToTile: Map<string, GlyphTile>,
-        batchLocation: Record<string, number>
+        batchLocation: Record<string, number>,
+        renderGeneration: number,
+        fontKey: string,
+        releaseGeneration: number,
+        batchGlyphGenerations: Map<string, number>
     ): Promise<void> {
+        const isBatchStillValid = (): boolean =>
+            renderGeneration === this.outlineRenderGeneration &&
+            releaseGeneration === this.tileCacheReleaseGeneration &&
+            fontKey === this.overviewFontIdentityKey();
         for (const glyphName of glyphNames) {
+            if (!isBatchStillValid()) return;
+            if (
+                (this.latestGlyphRefreshGeneration.get(glyphName) ?? 0) !==
+                (batchGlyphGenerations.get(glyphName) ?? 0)
+            )
+                continue;
             const tile = glyphNameToTile.get(glyphName);
             if (!tile || this.isTileOutlineFresh(tile)) continue;
             try {
@@ -3049,6 +3112,12 @@ export class GlyphOverviewView {
                     location: batchLocation,
                     flattenComponents: false
                 });
+                if (!isBatchStillValid()) return;
+                if (
+                    (this.latestGlyphRefreshGeneration.get(glyphName) ?? 0) !==
+                    (batchGlyphGenerations.get(glyphName) ?? 0)
+                )
+                    continue;
                 if (single?.error) {
                     console.warn(
                         `[GlyphOverview] Failed to render tile ${glyphName}: ${single.error}`
