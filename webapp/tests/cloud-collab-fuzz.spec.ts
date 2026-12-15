@@ -15484,7 +15484,7 @@ test.describe('cloud collaboration fuzz', () => {
                     .toEqual({
                         status: 'connected',
                         readyBarrier: 'idle',
-                        offlineLimit: 'online'
+                        offlineLimit: 'none'
                     });
                 await waitForCloudLiveIdle(o2Page, 120000);
                 await o2Page.evaluate(() => {
