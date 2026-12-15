@@ -8282,8 +8282,8 @@ describe('automatic composite recomposition on removeShape and component.referen
         expect(drawing.data.shapes).toBeUndefined();
 
         drawing.rsb = 320;
-        expect(drawing.width).toBe(570);
-        expect(drawing.data.width).toBe(570);
+        expect(drawing.width).toBe(320);
+        expect(drawing.data.width).toBe(320);
 
         drawing.lsb = 100;
         expect(drawing.data.width).toBe(drawing.width);

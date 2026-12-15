@@ -5540,14 +5540,17 @@ export class Drawing extends ArrayElementBase {
             Record<string, Unsafe> | undefined;
         const glyphFormatSpecific = glyph?.format_specific as
             Record<string, Unsafe> | undefined;
-        const key = normalizeMetricsKeyValue(
-            (drawingFormatSpecific?.[
-                getDrawingMetricFormatSpecificKey(side)
-            ] as string | undefined) ??
-                (glyphFormatSpecific?.[
-                    getGlyphMetricFormatSpecificKey(side)
-                ] as string | undefined)
-        );
+        const drawingRawKey = drawingFormatSpecific?.[
+            getDrawingMetricFormatSpecificKey(side)
+        ] as string | undefined;
+        const key =
+            (drawingRawKey !== undefined
+                ? localMetricsKeyStorageToPublic(drawingRawKey)
+                : undefined) ??
+            normalizeMetricsKeyValue(
+                glyphFormatSpecific?.[getGlyphMetricFormatSpecificKey(side)] as
+                    string | undefined
+            );
         const font = this.getFont();
         if (!key || !font || !isAutomaticSidebearingOverrideKey(key)) return 0;
         const parsed = parseMetricsKey(font, key);
