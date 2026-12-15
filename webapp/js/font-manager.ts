@@ -6387,7 +6387,7 @@ class FontManager {
                     return !isSupersededSession();
                 const metaChanged =
                     invalidateLayoutClosure ||
-                    nonGlyphChangeHints.length > 0 ||
+                    nonGlyphChangeHints.some((h) => h !== 'cache-neutral') ||
                     glyphRenames.length > 0 ||
                     !documentId ||
                     !documentId.startsWith('glyph:');
@@ -6799,6 +6799,14 @@ class FontManager {
             (changedGlyphs.length === 0 &&
                 !!options?.nonGlyphChangeHints?.length &&
                 options.nonGlyphChangeHints.every((h) => h === 'cache-neutral'));
+        if (
+            isCacheNeutralDoc &&
+            fontCompilation?.isSharedMemoryUnifiedMode?.() === true &&
+            this._workerMirrorState.kind === 'synced' &&
+            !options?.glyphRenames?.length &&
+            !options?.invalidateLayoutClosure
+        )
+            return true;
         if (!isCacheNeutralDoc) {
             const isKerningDoc =
                 !options?.documentId ||

@@ -3650,6 +3650,14 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
             smooth
         );
     }
+    private _findSegmentDescriptor(segmentId: number) {
+        const nodeArray = this.getMutableNodeArray();
+        const descriptor = buildPathSegmentDescriptors({
+            nodes: nodeArray,
+            closed: this.closed
+        }).find((candidate) => candidate.segmentId === segmentId);
+        return descriptor ? { nodeArray, descriptor } : null;
+    }
     _addPoint(
         segmentId: number,
         t: number,
@@ -3657,15 +3665,9 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
     ): number | null {
         return this.withDrawingFingerprintChangeEvent(() => {
             assertModelMutationAllowed();
-            const nodeArray = this.getMutableNodeArray();
-            const descriptors = buildPathSegmentDescriptors({
-                nodes: nodeArray,
-                closed: this.closed
-            });
-            const descriptor = descriptors.find(
-                (candidate) => candidate.segmentId === segmentId
-            );
-            if (!descriptor) return null;
+            const found = this._findSegmentDescriptor(segmentId);
+            if (!found) return null;
+            const { nodeArray, descriptor } = found;
             const oldNodes = nodeArray.map((node) => cloneNodeData(node));
             const mutation = buildInsertedSegmentNodeArray(
                 nodeArray,
@@ -3967,15 +3969,9 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
     _convertLineSegmentToCurve(segmentId: number): boolean {
         return this.withDrawingFingerprintChangeEvent(() => {
             assertModelMutationAllowed();
-            const nodeArray = this.getMutableNodeArray();
-            const descriptors = buildPathSegmentDescriptors({
-                nodes: nodeArray,
-                closed: this.closed
-            });
-            const descriptor = descriptors.find(
-                (candidate) => candidate.segmentId === segmentId
-            );
-            if (!descriptor || descriptor.type !== 'line') return false;
+            const found = this._findSegmentDescriptor(segmentId);
+            if (!found || found.descriptor.type !== 'line') return false;
+            const { nodeArray, descriptor } = found;
             const nextNodes = buildLineCurvedSegmentNodeArray(
                 nodeArray,
                 descriptor,
@@ -10424,6 +10420,21 @@ export class Font extends ModelBase {
         }
         return result;
     }
+    private _forEachRawGlyph(
+        visitor: (rawGlyph: Record<string, Unsafe>, index: number) => void
+    ): void {
+        const glyphsData = this._doc().glyphs;
+        const glyphCount = Array.isArray(glyphsData) ? glyphsData.length : 0;
+        for (let i = 0; i < glyphCount; i++) {
+            const rawGlyphEntry = glyphsData[i];
+            const rawGlyph =
+                typeof rawGlyphEntry?.toJSON === 'function'
+                    ? rawGlyphEntry.toJSON()
+                    : rawGlyphEntry;
+            if (!rawGlyph || typeof rawGlyph !== 'object') continue;
+            visitor(rawGlyph as Record<string, Unsafe>, i);
+        }
+    }
     renameGlyphs(
         renameMap: GlyphRenameMap,
         options?: GlyphRenameOptions
@@ -10513,17 +10524,7 @@ export class Font extends ModelBase {
                         }
                     }
                 }
-                const glyphsData = this._doc().glyphs;
-                const glyphCount = Array.isArray(glyphsData)
-                    ? glyphsData.length
-                    : 0;
-                for (let i = 0; i < glyphCount; i++) {
-                    const rawGlyphEntry = glyphsData[i];
-                    const rawGlyph =
-                        typeof rawGlyphEntry?.toJSON === 'function'
-                            ? rawGlyphEntry.toJSON()
-                            : rawGlyphEntry;
-                    if (!rawGlyph || typeof rawGlyph !== 'object') continue;
+                this._forEachRawGlyph((rawGlyph, i) => {
                     const glyphName =
                         typeof rawGlyph.name === 'string' ? rawGlyph.name : '';
                     const rewire = renames.has(glyphName)
@@ -10546,9 +10547,9 @@ export class Font extends ModelBase {
                         hits.glyphLeftHit || hits.glyphRightHit;
                     const drawingNeedsRewrite =
                         hits.drawingMetricsKeyHit || hits.componentRefHit;
-                    if (!glyphMetricsChanged && !drawingNeedsRewrite) continue;
+                    if (!glyphMetricsChanged && !drawingNeedsRewrite) return;
                     const glyph = this._getGlyphWrapperAtIndex(i);
-                    if (!glyph) continue;
+                    if (!glyph) return;
                     if (glyphMetricsChanged) {
                         const currentLeftKey = glyph.leftMetricsKey;
                         const leftMetricsKey =
@@ -10569,7 +10570,7 @@ export class Font extends ModelBase {
                             replaceGlyphMetricsKey
                         );
                     }
-                }
+                });
                 for (const station of this.stations || []) {
                     const currentKerning = station.kerning;
                     const nextKerning = remapFlatKerningPairKeys(
@@ -12213,22 +12214,12 @@ export class Font extends ModelBase {
             null,
             () => {
                 assertModelMutationAllowed();
-                const glyphsData = this._doc().glyphs;
-                const glyphCount = Array.isArray(glyphsData)
-                    ? glyphsData.length
-                    : 0;
-                for (let i = 0; i < glyphCount; i++) {
-                    const rawGlyphEntry = glyphsData[i];
-                    const rawGlyph =
-                        typeof rawGlyphEntry?.toJSON === 'function'
-                            ? rawGlyphEntry.toJSON()
-                            : rawGlyphEntry;
-                    if (!rawGlyph || typeof rawGlyph !== 'object') continue;
+                this._forEachRawGlyph((rawGlyph, i) => {
                     if (
                         typeof rawGlyph.name === 'string' &&
                         deletedNames.has(rawGlyph.name)
                     )
-                        continue;
+                        return;
                     const hits = scanRawGlyphForReferenceHits(
                         rawGlyph,
                         shouldClearMetricsKey,
@@ -12240,9 +12231,9 @@ export class Font extends ModelBase {
                         !hits.drawingMetricsKeyHit &&
                         !hits.componentRefHit
                     )
-                        continue;
+                        return;
                     const glyph = this._getGlyphWrapperAtIndex(i);
-                    if (!glyph) continue;
+                    if (!glyph) return;
                     if (hits.glyphLeftHit) glyph.leftMetricsKey = undefined;
                     if (hits.glyphRightHit) glyph.rightMetricsKey = undefined;
                     if (hits.drawingMetricsKeyHit) {
@@ -12256,7 +12247,7 @@ export class Font extends ModelBase {
                             deletedNames
                         );
                     }
-                }
+                });
                 const { removedLeftKeys, removedRightKeys } =
                     buildAffectedKerningKeys(
                         deletedNames,

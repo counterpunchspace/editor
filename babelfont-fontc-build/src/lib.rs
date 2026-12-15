@@ -2520,6 +2520,17 @@ pub fn sync_shared_font_on_worker(
                     }
                     patches.push(new_glyph);
                 }
+                // CW-77: If the cached subset key is empty (full-font) or explicitly
+                // includes any newly present glyph, clear `SUBSET_FONT_CACHE` right away.
+                if !must_clear
+                    && !newly_present.is_empty()
+                    && (subset_key.is_empty()
+                        || subset_key
+                            .split('\u{1F}')
+                            .any(|name| newly_present.contains(name)))
+                {
+                    must_clear = true;
+                }
                 // CW-68: If any newly added/hydrated glyph in `changed_glyphs` is
                 // referenced as a component by an existing glyph in `subset_font`,
                 // clear `SUBSET_FONT_CACHE` so the component target is pulled in.
@@ -6793,19 +6804,28 @@ fn ydoc_to_babelfont_json_with_txn<T: ReadTxn>(txn: &T) -> Result<serde_json::Va
     Ok(json)
 }
 
+/// Core-only glyph lookup helper (never locks shard caches).
+fn ydoc_glyph_map_from_core_txn<T: ReadTxn>(
+    glyph_name: &str,
+    txn: &T,
+) -> Option<yrs::MapRef> {
+    let font_map = txn.get_map("font")?;
+    let Some(yrs::types::Value::YMap(glyphs_map)) = font_map.get(txn, "glyphs") else {
+        return None;
+    };
+    let Some(yrs::types::Value::YMap(glyph_map)) = glyphs_map.get(txn, glyph_name) else {
+        return None;
+    };
+    Some(glyph_map)
+}
+
 /// Core-only glyph extraction (never locks `GLYPH_ID_BY_NAME` / `GLYPH_DOCS` /
 /// `DORMANT_GLYPH_STATES` / `BROKEN_DOCUMENTS`).
 fn ydoc_get_glyph_json_from_core_txn<T: ReadTxn>(
     glyph_name: &str,
     txn: &T,
 ) -> Result<Option<serde_json::Value>, String> {
-    let Some(font_map) = txn.get_map("font") else {
-        return Ok(None);
-    };
-    let Some(yrs::types::Value::YMap(glyphs_map)) = font_map.get(txn, "glyphs") else {
-        return Ok(None);
-    };
-    let Some(yrs::types::Value::YMap(glyph_map)) = glyphs_map.get(txn, glyph_name) else {
+    let Some(glyph_map) = ydoc_glyph_map_from_core_txn(glyph_name, txn) else {
         return Ok(None);
     };
     ydoc_glyph_to_json(glyph_name, &glyph_map, txn).map(Some)
@@ -6816,13 +6836,7 @@ fn ydoc_get_layer_json_from_core_txn<T: ReadTxn>(
     layer_id: &str,
     txn: &T,
 ) -> Result<Option<serde_json::Value>, String> {
-    let Some(font_map) = txn.get_map("font") else {
-        return Ok(None);
-    };
-    let Some(yrs::types::Value::YMap(glyphs_map)) = font_map.get(txn, "glyphs") else {
-        return Ok(None);
-    };
-    let Some(yrs::types::Value::YMap(glyph_map)) = glyphs_map.get(txn, glyph_name) else {
+    let Some(glyph_map) = ydoc_glyph_map_from_core_txn(glyph_name, txn) else {
         return Ok(None);
     };
     let Some(yrs::types::Value::YMap(layers_map)) = glyph_map.get(txn, "layers") else {
@@ -7660,20 +7674,8 @@ fn stream_native_font_from_ydoc_set() -> Result<babelfont::Font, JsValue> {
     stream_native_font_from_core_json(core_json)
 }
 
-fn stream_native_font_from_core_json(
-    mut core_json: serde_json::Value,
-) -> Result<babelfont::Font, JsValue> {
-    if !has_any_glyph_shards() {
-        if core_json.get("glyphs").is_none() {
-            core_json["glyphs"] = serde_json::Value::Array(Vec::new());
-        }
-        if let Some(features) = core_json.get_mut("features") {
-            normalize_babelfont_feature_code(features);
-        }
-        return deserialize_font_from_value(&core_json);
-    }
-
-    let order: Vec<String> = core_json
+fn extract_glyph_order_from_core_json(core_json: &serde_json::Value) -> Option<Vec<String>> {
+    core_json
         .get("glyphOrder")
         .and_then(|value| value.as_array())
         .map(|items| {
@@ -7682,14 +7684,31 @@ fn stream_native_font_from_core_json(
                 .filter_map(|item| item.as_str().map(str::to_string))
                 .collect()
         })
+}
+
+fn prepare_core_json_for_font_deserialize(core_json: &mut serde_json::Value, reset_glyphs: bool) {
+    if reset_glyphs || core_json.get("glyphs").is_none() {
+        core_json["glyphs"] = serde_json::Value::Array(Vec::new());
+    }
+    if let Some(features) = core_json.get_mut("features") {
+        normalize_babelfont_feature_code(features);
+    }
+}
+
+fn stream_native_font_from_core_json(
+    mut core_json: serde_json::Value,
+) -> Result<babelfont::Font, JsValue> {
+    if !has_any_glyph_shards() {
+        prepare_core_json_for_font_deserialize(&mut core_json, false);
+        return deserialize_font_from_value(&core_json);
+    }
+
+    let order = extract_glyph_order_from_core_json(&core_json)
         .unwrap_or_else(|| lock_unpoisoned(&GLYPH_ID_BY_NAME).keys().cloned().collect());
     let id_by_name = lock_unpoisoned(&GLYPH_ID_BY_NAME).clone();
     let order = complete_glyph_order(order, &id_by_name);
 
-    core_json["glyphs"] = serde_json::Value::Array(Vec::new());
-    if let Some(features) = core_json.get_mut("features") {
-        normalize_babelfont_feature_code(features);
-    }
+    prepare_core_json_for_font_deserialize(&mut core_json, true);
     let mut font = deserialize_font_from_value(&core_json)?;
     drop(core_json);
 
@@ -7805,21 +7824,9 @@ fn merge_ydoc_set_into_font_cache_str() -> Result<(), String> {
         .filter(|name| !live_catalog_names.contains(*name) && !id_by_name.contains_key(*name))
         .cloned()
         .collect();
-    let mut order: Vec<String> = core_json
-        .get("glyphOrder")
-        .and_then(|value| value.as_array())
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| item.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut order = extract_glyph_order_from_core_json(&core_json).unwrap_or_default();
 
-    core_json["glyphs"] = serde_json::Value::Array(Vec::new());
-    if let Some(features) = core_json.get_mut("features") {
-        normalize_babelfont_feature_code(features);
-    }
+    prepare_core_json_for_font_deserialize(&mut core_json, true);
     let mut merged_font: babelfont::Font =
         deserialize_json(&core_json).map_err(|e| format!("Failed to deserialize font: {}", e))?;
     drop(core_json);
@@ -8531,35 +8538,23 @@ fn prune_master_kerning_for_subset(
     has_first_group: impl Fn(&str) -> bool,
     has_second_group: impl Fn(&str) -> bool,
 ) {
+    let filter_entry = |is_rtl: bool| {
+        let has_first = &has_first_group;
+        let has_second = &has_second_group;
+        move |((left, right), &val): (&(SmolStr, SmolStr), &i16)| {
+            kerning_pair_retained(is_rtl, left, right, retained, has_first, has_second)
+                .then(|| ((left.clone(), right.clone()), val))
+        }
+    };
     target_master.kerning = src_master
         .kerning
         .iter()
-        .filter(|((left, right), _)| {
-            kerning_pair_retained(
-                false,
-                left,
-                right,
-                retained,
-                &has_first_group,
-                &has_second_group,
-            )
-        })
-        .map(|(pair, &val)| (pair.clone(), val))
+        .filter_map(filter_entry(false))
         .collect();
     target_master.kerning_rtl = src_master
         .kerning_rtl
         .iter()
-        .filter(|((left, right), _)| {
-            kerning_pair_retained(
-                true,
-                left,
-                right,
-                retained,
-                &has_first_group,
-                &has_second_group,
-            )
-        })
-        .map(|(pair, &val)| (pair.clone(), val))
+        .filter_map(filter_entry(true))
         .collect();
 }
 
@@ -12724,38 +12719,44 @@ fn try_fast_patch_anchor_gpos(
                         (anchors, width, comps)
                     }
                 };
-                if let Some(glyph) = gpos_font.glyphs.get_mut(&target.glyph_name) {
-                    for layer in &mut glyph.layers {
-                        if layer.id.as_deref() == Some(target.layer_id.as_str()) {
-                            if let Some(ref anchors) = parsed_anchors {
-                                layer.anchors = anchors.clone();
+                let Some(glyph) = gpos_font.glyphs.get_mut(&target.glyph_name) else {
+                    return None;
+                };
+                let mut matched_layer = false;
+                for layer in &mut glyph.layers {
+                    if layer.id.as_deref() == Some(target.layer_id.as_str()) {
+                        matched_layer = true;
+                        if let Some(ref anchors) = parsed_anchors {
+                            layer.anchors = anchors.clone();
+                        }
+                        if let Some(w) = parsed_width {
+                            layer.width = w;
+                        }
+                        if let Some(ref ov_comps) = overlay_comps {
+                            let mut existing_comps: Vec<&mut babelfont::Component> = layer
+                                .shapes
+                                .iter_mut()
+                                .filter_map(|s| match s {
+                                    babelfont::Shape::Component(c) => Some(c),
+                                    _ => None,
+                                })
+                                .collect();
+                            if ov_comps.len() != existing_comps.len()
+                                || ov_comps
+                                    .iter()
+                                    .zip(existing_comps.iter())
+                                    .any(|(ov, ex)| ov.reference != ex.reference)
+                            {
+                                return None;
                             }
-                            if let Some(w) = parsed_width {
-                                layer.width = w;
-                            }
-                            if let Some(ref ov_comps) = overlay_comps {
-                                let mut existing_comps: Vec<&mut babelfont::Component> = layer
-                                    .shapes
-                                    .iter_mut()
-                                    .filter_map(|s| match s {
-                                        babelfont::Shape::Component(c) => Some(c),
-                                        _ => None,
-                                    })
-                                    .collect();
-                                if ov_comps.len() != existing_comps.len()
-                                    || ov_comps
-                                        .iter()
-                                        .zip(existing_comps.iter())
-                                        .any(|(ov, ex)| ov.reference != ex.reference)
-                                {
-                                    return None;
-                                }
-                                for (ov, ex) in ov_comps.iter().zip(existing_comps.iter_mut()) {
-                                    ex.transform = ov.transform.clone();
-                                }
+                            for (ov, ex) in ov_comps.iter().zip(existing_comps.iter_mut()) {
+                                ex.transform = ov.transform.clone();
                             }
                         }
                     }
+                }
+                if !matched_layer {
+                    return None;
                 }
             }
             Some(())
@@ -32516,6 +32517,118 @@ mod tests {
         assert!(
             filtered_font_options_compatible(&entry, &req_varc_on),
             "CW-69: varc_rewritten entry must satisfy produce_varc_table=true request"
+        );
+    }
+
+    #[test]
+    fn cw77_newly_present_glyph_in_subset_key_or_empty_key_clears_subset_font_cache() {
+        for subset_key in ["", "B\u{1F}A"] {
+            let _guard = clear_font_cache();
+            let mut font = babelfont::Font::new();
+            let mut m = babelfont::Master::new("Regular", "M1", babelfont::DesignLocation::new());
+            m.id = "M1".to_string();
+            font.masters.push(m);
+
+            // Subset currently holds only `B` (does NOT reference `A` as a component).
+            let mut g_b = babelfont::Glyph::new("B");
+            let mut l_b = babelfont::Layer::new(500.0);
+            l_b.id = Some("M1".to_string());
+            l_b.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+            g_b.layers.push(l_b);
+            font.glyphs.push(g_b.clone());
+
+            let subset_epoch = SUBSET_CACHE_EPOCH.load(Ordering::Relaxed);
+            *lock_unpoisoned(&SUBSET_FONT_CACHE) = Some((
+                subset_key.to_string(),
+                subset_epoch,
+                Arc::new(font.clone()),
+            ));
+
+            // Now `A` arrives in `SHARED_ACTIVE_FONT` and is reported in `changed_glyphs`.
+            let mut g_a = babelfont::Glyph::new("A");
+            let mut l_a = babelfont::Layer::new(500.0);
+            l_a.id = Some("M1".to_string());
+            l_a.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+            g_a.layers.push(l_a);
+
+            let mut header = font;
+            header.glyphs = babelfont::GlyphList::default();
+            let mut g_idx = HashMap::new();
+            g_idx.insert(SmolStr::new("B"), 0);
+            g_idx.insert(SmolStr::new("A"), 1);
+            let shared = counterpunch_core::doc_store::SharedUnifiedFont {
+                header: Arc::new(header),
+                glyphs: vec![Arc::new(g_b), Arc::new(g_a)],
+                glyph_index: Arc::new(g_idx),
+                glyph_universe: Arc::new(vec![SmolStr::new("B"), SmolStr::new("A")]),
+                revision: 2,
+            };
+            crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(shared)));
+            let _ = sync_shared_font_on_worker(r#"["A"]"#, false);
+            crate::model_bridge::SHARED_ACTIVE_FONT.store(None);
+            assert!(
+                lock_unpoisoned(&SUBSET_FONT_CACHE).is_none(),
+                "CW-77: newly present glyph `A` must clear SUBSET_FONT_CACHE for subset_key={subset_key:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cw78_fast_patch_anchor_gpos_returns_none_when_target_glyph_or_layer_missing() {
+        let mut base = babelfont::Font::new();
+        let mut m = babelfont::Master::new("Regular", "M1", babelfont::DesignLocation::new());
+        m.id = "M1".to_string();
+        base.masters.push(m);
+        let mut g_a = babelfont::Glyph::new("A");
+        let mut l_a = babelfont::Layer::new(500.0);
+        l_a.id = Some("M1".to_string());
+        l_a.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        g_a.layers.push(l_a);
+        base.glyphs.push(g_a);
+
+        let opts = CompilationOptions::default();
+        let glyph_order = vec![SmolStr::new("A")];
+
+        // Case 1: target glyph missing from base_filtered
+        let missing_glyph_ov = vec![(
+            LayerTarget {
+                glyph_name: "MissingGlyph".to_string(),
+                layer_id: "M1".to_string(),
+            },
+            PreviewOverlayLayer::Json(serde_json::json!({ "width": 600 })),
+        )];
+        let res_missing_glyph = try_fast_patch_anchor_gpos(
+            &base,
+            &missing_glyph_ov,
+            &[],
+            &opts,
+            &[],
+            &glyph_order,
+        );
+        assert!(
+            res_missing_glyph.is_none(),
+            "CW-78: missing target glyph must return None"
+        );
+
+        // Case 2: target glyph exists, but target layer_id is missing
+        let missing_layer_ov = vec![(
+            LayerTarget {
+                glyph_name: "A".to_string(),
+                layer_id: "M_MISSING".to_string(),
+            },
+            PreviewOverlayLayer::Json(serde_json::json!({ "width": 600 })),
+        )];
+        let res_missing_layer = try_fast_patch_anchor_gpos(
+            &base,
+            &missing_layer_ov,
+            &[],
+            &opts,
+            &[],
+            &glyph_order,
+        );
+        assert!(
+            res_missing_layer.is_none(),
+            "CW-78: missing target layer_id must return None"
         );
     }
 }

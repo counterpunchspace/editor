@@ -4216,6 +4216,12 @@ export class CloudPlugin extends FilesystemPlugin {
                 // must not hide a glyph socket that is already open.
                 this._liveSession = session;
                 this._cloudAdapter = session.coreAdapter;
+            },
+            onDroppedLiveGlyphsStale: (glyphIds) => {
+                if (!isCurrentSession() || !glyphIds.length) return;
+                this._enqueueGlyphCatchUp(glyphIds, {
+                    includeUnloaded: false
+                });
             }
         });
         this._attachingSession = session;

@@ -390,7 +390,11 @@ pub fn doc_publish_shared_active_font_delta(
         for name in &changed {
             if let Some(&idx) = doc.glyph_index.get(name.as_str()) {
                 if let Some(g_arc) = doc.glyphs[idx].to_babelfont_glyph_arc() {
-                    updated_arcs.push(g_arc);
+                    updated_arcs.push(
+                        counterpunch_core::doc_store::strip_non_compile_format_specific_glyph_arc(
+                            &g_arc,
+                        ),
+                    );
                     continue;
                 }
             }
@@ -2603,9 +2607,10 @@ pub fn yrs_doc_has_deleted_map_key(handle: u32, root_name: &str, key: &str) -> b
     })
 }
 
-/// CW-51: Convert the `"glyph"` root `Y.Map` in `YRS_DOC_ARENA[yrs_handle]`
+/// CW-51 / CW-74: Convert the `"glyph"` root `Y.Map` in `YRS_DOC_ARENA[yrs_handle]`
 /// directly into `serde_json::Value` and replace `glyphs[glyph_idx]` inside
-/// `DOC_STORE[doc_handle]` in Rust without crossing the JS JSON boundary.
+/// `DOC_STORE[doc_handle]` in Rust without crossing the JS JSON boundary,
+/// releasing the old glyph `Arc` before allocating the replacement.
 #[wasm_bindgen]
 pub fn yrs_glyph_doc_to_rust_doc(
     yrs_handle: u32,
@@ -2613,29 +2618,42 @@ pub fn yrs_glyph_doc_to_rust_doc(
     glyph_idx: usize,
 ) -> Result<bool, JsValue> {
     use yrs::{Map, Transact};
-    let glyph_val = YRS_DOC_ARENA.with(|arena| -> Result<Option<serde_json::Value>, JsValue> {
+    let is_empty = YRS_DOC_ARENA.with(|arena| -> Result<bool, JsValue> {
         let borrow = arena.borrow();
         let entry = borrow
             .get(&yrs_handle)
             .ok_or_else(|| JsValue::from_str(&format!("Invalid YrsDoc handle: {yrs_handle}")))?;
         let glyph_map = entry.doc.get_or_insert_map("glyph");
         let txn = entry.doc.transact();
-        if glyph_map.len(&txn) == 0 {
-            return Ok(None);
-        }
-        let mut traces = Vec::new();
-        let val = counterpunch_core::ydoc_read::from_yglyph_map(&txn, &glyph_map, &mut traces)
-            .map_err(|e| JsValue::from_str(&format!("{e:?}")))?;
-        Ok(Some(val))
+        Ok(glyph_map.len(&txn) == 0)
     })?;
-    let Some(glyph_val) = glyph_val else {
+    if is_empty {
+        return Ok(false);
+    }
+    let prepared = with_doc_mut_result(
+        doc_handle,
+        || None,
+        |doc| Ok(doc.prepare_glyph_slot_replace(glyph_idx)),
+    )?;
+    let Some((prev_rev, old_name)) = prepared else {
         return Ok(false);
     };
-    let segs = [
-        PathSeg::Key("glyphs".to_string()),
-        PathSeg::Index(glyph_idx),
-    ];
-    with_doc_mut_result(doc_handle, || false, |doc| Ok(doc.set_path(&segs, glyph_val)))
+    let glyph_val = YRS_DOC_ARENA.with(|arena| -> Result<serde_json::Value, JsValue> {
+        let borrow = arena.borrow();
+        let entry = borrow
+            .get(&yrs_handle)
+            .ok_or_else(|| JsValue::from_str(&format!("Invalid YrsDoc handle: {yrs_handle}")))?;
+        let glyph_map = entry.doc.get_or_insert_map("glyph");
+        let txn = entry.doc.transact();
+        let mut traces = Vec::new();
+        counterpunch_core::ydoc_read::from_yglyph_map(&txn, &glyph_map, &mut traces)
+            .map_err(|e| JsValue::from_str(&format!("{e:?}")))
+    })?;
+    with_doc_mut_result(
+        doc_handle,
+        || false,
+        |doc| Ok(doc.finish_glyph_slot_replace(glyph_idx, prev_rev, old_name, glyph_val)),
+    )
 }
 
 #[wasm_bindgen]
@@ -2649,7 +2667,10 @@ pub fn yrs_doc_encode_state_v1(handle: u32) -> Result<Vec<u8>, JsValue> {
     use yrs::{ReadTxn, StateVector, Transact};
     with_yrs_doc(handle, |doc| {
         let txn = doc.transact();
-        let base = txn.encode_state_as_update_v1(&StateVector::default());
+        let base = counterpunch_core::yjs_utils::encode_state_as_update_v1_presized(
+            &txn,
+            &StateVector::default(),
+        );
         if let Some(pending) = txn.store().pending_update() {
             let pending_bytes = pending.update.encode_v1();
             if base.len() <= 2 {
@@ -2665,9 +2686,14 @@ pub fn yrs_doc_encode_state_v1(handle: u32) -> Result<Vec<u8>, JsValue> {
 #[wasm_bindgen]
 pub fn yrs_doc_encode_diff_v1(handle: u32, state_vector: &[u8]) -> Result<Vec<u8>, JsValue> {
     use yrs::updates::decoder::Decode;
-    use yrs::{ReadTxn, StateVector, Transact};
+    use yrs::{StateVector, Transact};
     let sv = StateVector::decode_v1(state_vector).map_err(err_to_js)?;
-    with_yrs_doc(handle, |doc| Ok(doc.transact().encode_state_as_update_v1(&sv)))
+    with_yrs_doc(handle, |doc| {
+        Ok(counterpunch_core::yjs_utils::encode_state_as_update_v1_presized(
+            &doc.transact(),
+            &sv,
+        ))
+    })
 }
 
 #[wasm_bindgen]
@@ -3144,7 +3170,7 @@ pub fn yrs_map_clear(handle: u32, map_id: u32) -> Result<(), JsValue> {
 #[wasm_bindgen]
 pub fn yrs_ref_map_to_json(handle: u32, map_id: u32) -> Result<String, JsValue> {
     with_yrs_map(handle, map_id, |txn, m| {
-        to_json_js(&counterpunch_core::ydoc::ymap_to_json(txn, m))
+        counterpunch_core::ydoc::ymap_to_json_string(txn, m).map_err(err_to_js)
     })
 }
 
@@ -3227,7 +3253,7 @@ pub fn yrs_array_delete(handle: u32, arr_id: u32, index: u32, len: u32) -> Resul
 #[wasm_bindgen]
 pub fn yrs_ref_array_to_json(handle: u32, arr_id: u32) -> Result<String, JsValue> {
     with_yrs_array(handle, arr_id, |txn, a| {
-        to_json_js(&counterpunch_core::ydoc::yarray_to_json(txn, a))
+        counterpunch_core::ydoc::yarray_to_json_string(txn, a).map_err(err_to_js)
     })
 }
 

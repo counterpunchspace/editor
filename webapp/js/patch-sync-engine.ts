@@ -2955,7 +2955,7 @@ export class PatchSyncEngine {
      * of keys written.
      */
     forwardRetiredLayoutEdits(): number {
-        if (this._destroyed || this._readOnlyReason !== null) return 0;
+        if (this._destroyed) return 0;
         const retiredDocs = this._retiredLayoutDocs;
         if (!retiredDocs) return 0;
         if (!this._retiredLayoutForwarding) {
@@ -2963,6 +2963,7 @@ export class PatchSyncEngine {
             this._retiredLayoutForwardScheduled = false;
             this._retiredLayoutForwardGeneration += 1;
         }
+        if (this._readOnlyReason !== null) return 0;
         const layout = this.roomLayout;
         if (!layout || !retiredDocs.size) return 0;
         const movedFrom = this.yDoc.getMap(LAYOUT_MOVED_FROM_KEY);

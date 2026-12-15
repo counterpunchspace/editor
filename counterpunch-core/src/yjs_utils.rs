@@ -31,6 +31,120 @@ pub fn empty_doc_state_v1() -> Vec<u8> {
     txn.encode_state_as_update_v1(&StateVector::default())
 }
 
+/// CW-72: Zero-allocation byte-counting Yjs v1 encoder.
+struct CountingEncoderV1(usize);
+
+impl yrs::encoding::write::Write for CountingEncoderV1 {
+    #[inline]
+    fn write_all(&mut self, buf: &[u8]) {
+        self.0 += buf.len();
+    }
+
+    #[inline]
+    fn write_u8(&mut self, _value: u8) {
+        self.0 += 1;
+    }
+}
+
+/// CW-72: Exact-capacity Yjs v1 encoder (avoids `Vec` doubling reallocs).
+struct PreSizedEncoderV1(Vec<u8>);
+
+impl PreSizedEncoderV1 {
+    fn with_capacity(cap: usize) -> Self {
+        Self(Vec::with_capacity(cap))
+    }
+}
+
+impl yrs::encoding::write::Write for PreSizedEncoderV1 {
+    #[inline]
+    fn write_all(&mut self, buf: &[u8]) {
+        self.0.extend_from_slice(buf);
+    }
+
+    #[inline]
+    fn write_u8(&mut self, value: u8) {
+        self.0.push(value);
+    }
+}
+
+macro_rules! impl_v1_encoder {
+    ($ty:ty, $to_vec:expr) => {
+        impl yrs::updates::encoder::Encoder for $ty {
+            #[inline]
+            fn to_vec(self) -> Vec<u8> {
+                ($to_vec)(self)
+            }
+            #[inline]
+            fn reset_ds_cur_val(&mut self) {}
+            #[inline]
+            fn write_ds_clock(&mut self, clock: u32) {
+                yrs::encoding::write::Write::write_var(self, clock);
+            }
+            #[inline]
+            fn write_ds_len(&mut self, len: u32) {
+                yrs::encoding::write::Write::write_var(self, len);
+            }
+            #[inline]
+            fn write_left_id(&mut self, id: &yrs::block::ID) {
+                yrs::encoding::write::Write::write_var(self, id.client);
+                yrs::encoding::write::Write::write_var(self, id.clock);
+            }
+            #[inline]
+            fn write_right_id(&mut self, id: &yrs::block::ID) {
+                yrs::encoding::write::Write::write_var(self, id.client);
+                yrs::encoding::write::Write::write_var(self, id.clock);
+            }
+            #[inline]
+            fn write_client(&mut self, client: ClientID) {
+                yrs::encoding::write::Write::write_var(self, client);
+            }
+            #[inline]
+            fn write_info(&mut self, info: u8) {
+                yrs::encoding::write::Write::write_u8(self, info);
+            }
+            #[inline]
+            fn write_parent_info(&mut self, is_y_key: bool) {
+                yrs::encoding::write::Write::write_var(self, u32::from(is_y_key));
+            }
+            #[inline]
+            fn write_type_ref(&mut self, info: u8) {
+                yrs::encoding::write::Write::write_u8(self, info);
+            }
+            #[inline]
+            fn write_len(&mut self, len: u32) {
+                yrs::encoding::write::Write::write_var(self, len);
+            }
+            #[inline]
+            fn write_any(&mut self, any: &yrs::Any) {
+                any.encode(self);
+            }
+            fn write_json(&mut self, any: &yrs::Any) {
+                let mut buf = String::new();
+                any.to_json(&mut buf);
+                yrs::encoding::write::Write::write_string(self, buf.as_str());
+            }
+            #[inline]
+            fn write_key(&mut self, key: &str) {
+                yrs::encoding::write::Write::write_string(self, key);
+            }
+        }
+    };
+}
+
+impl_v1_encoder!(CountingEncoderV1, |_: CountingEncoderV1| Vec::new());
+impl_v1_encoder!(PreSizedEncoderV1, |enc: PreSizedEncoderV1| enc.0);
+
+/// CW-72: Encode `txn` state diff relative to `sv` into an exact-capacity `Vec<u8>`
+/// using a zero-alloc counting pass followed by a single pre-sized encoding pass.
+pub fn encode_state_as_update_v1_presized<T: ReadTxn>(txn: &T, sv: &StateVector) -> Vec<u8> {
+    use yrs::updates::encoder::Encoder;
+    let mut counter = CountingEncoderV1(0);
+    txn.encode_state_as_update(sv, &mut counter);
+    let mut encoder = PreSizedEncoderV1::with_capacity(counter.0);
+    txn.encode_state_as_update(sv, &mut encoder);
+    encoder.to_vec()
+}
+
 /// Merge multiple Yjs v1 updates into a single compressed v1 update.
 pub fn merge_updates_v1(updates: &[&[u8]]) -> Result<Vec<u8>, String> {
     if updates.is_empty() {
@@ -188,6 +302,43 @@ fn skip_item_content_and_len<D: Decoder>(decoder: &mut D, info: u8) -> Result<u3
     }
 }
 
+/// Read an item's origin/right_origin and optional parent header without allocating.
+/// Calls `on_sub` if `parent_sub` is present; returns `true` iff both `expected_parent`
+/// and `expected_sub` (when `Some`) matched.
+fn read_item_parent_header(
+    decoder: &mut DecoderV1<'_>,
+    info: u8,
+    expected_parent: Option<&str>,
+    expected_sub: Option<&str>,
+    mut on_sub: impl FnMut(&str),
+) -> Result<bool, ReadError> {
+    let cant_copy_parent_info = (info & (HAS_ORIGIN | HAS_RIGHT_ORIGIN)) == 0;
+    if info & HAS_ORIGIN != 0 {
+        let _ = decoder.read_left_id()?;
+    }
+    if info & HAS_RIGHT_ORIGIN != 0 {
+        let _ = decoder.read_right_id()?;
+    }
+    if !cant_copy_parent_info {
+        return Ok(false);
+    }
+    let parent_matches = if decoder.read_parent_info()? {
+        let name = decoder.read_string()?;
+        expected_parent == Some(name)
+    } else {
+        let _ = decoder.read_left_id()?;
+        false
+    };
+    let sub_matches = if info & HAS_PARENT_SUB != 0 {
+        let sub = decoder.read_string()?;
+        on_sub(sub);
+        expected_sub == Some(sub)
+    } else {
+        false
+    };
+    Ok(parent_matches && sub_matches)
+}
+
 /// Inspect a Yjs v1 binary update without constructing a `Doc`.
 pub fn inspect_update_v1(update: &[u8]) -> Result<UpdateInspection, String> {
     if update.is_empty() {
@@ -244,37 +395,10 @@ pub fn inspect_update_v1(update: &[u8]) -> Result<UpdateInspection, String> {
                             .read_len()
                             .map_err(|e| format!("inspect_update_v1: {e:?}"))?
                     } else {
-                        let cant_copy_parent_info = (info & (HAS_ORIGIN | HAS_RIGHT_ORIGIN)) == 0;
-                        if info & HAS_ORIGIN != 0 {
-                            let _ = decoder
-                                .read_left_id()
-                                .map_err(|e| format!("inspect_update_v1: {e:?}"))?;
-                        }
-                        if info & HAS_RIGHT_ORIGIN != 0 {
-                            let _ = decoder
-                                .read_right_id()
-                                .map_err(|e| format!("inspect_update_v1: {e:?}"))?;
-                        }
-                        if cant_copy_parent_info {
-                            if decoder
-                                .read_parent_info()
-                                .map_err(|e| format!("inspect_update_v1: {e:?}"))?
-                            {
-                                let _ = decoder
-                                    .read_string()
-                                    .map_err(|e| format!("inspect_update_v1: {e:?}"))?;
-                            } else {
-                                let _ = decoder
-                                    .read_left_id()
-                                    .map_err(|e| format!("inspect_update_v1: {e:?}"))?;
-                            }
-                            if info & HAS_PARENT_SUB != 0 {
-                                let sub = decoder
-                                    .read_string()
-                                    .map_err(|e| format!("inspect_update_v1: {e:?}"))?;
-                                parent_subs_set.insert(sub.to_string());
-                            }
-                        }
+                        let _ = read_item_parent_header(&mut decoder, info, None, None, |sub| {
+                            parent_subs_set.insert(sub.to_string());
+                        })
+                        .map_err(|e| format!("inspect_update_v1: {e:?}"))?;
                         skip_item_content_and_len(&mut decoder, info)
                             .map_err(|e| format!("inspect_update_v1: {e:?}"))?
                     };
@@ -640,42 +764,14 @@ pub fn extract_root_map_string_values_v1(
                         .map_err(|e| format!("extract_root_map_string_values_v1: {e:?}"))?;
                 }
                 _ => {
-                    let cant_copy_parent_info = (info & (HAS_ORIGIN | HAS_RIGHT_ORIGIN)) == 0;
-                    if info & HAS_ORIGIN != 0 {
-                        let _ = decoder
-                            .read_left_id()
-                            .map_err(|e| format!("extract_root_map_string_values_v1: {e:?}"))?;
-                    }
-                    if info & HAS_RIGHT_ORIGIN != 0 {
-                        let _ = decoder
-                            .read_right_id()
-                            .map_err(|e| format!("extract_root_map_string_values_v1: {e:?}"))?;
-                    }
-                    let mut matches_target = false;
-                    if cant_copy_parent_info {
-                        let is_named = decoder
-                            .read_parent_info()
-                            .map_err(|e| format!("extract_root_map_string_values_v1: {e:?}"))?;
-                        let parent_matches = if is_named {
-                            let name = decoder
-                                .read_string()
-                                .map_err(|e| format!("extract_root_map_string_values_v1: {e:?}"))?;
-                            name == map_name
-                        } else {
-                            let _ = decoder
-                                .read_left_id()
-                                .map_err(|e| format!("extract_root_map_string_values_v1: {e:?}"))?;
-                            false
-                        };
-                        if info & HAS_PARENT_SUB != 0 {
-                            let sub = decoder
-                                .read_string()
-                                .map_err(|e| format!("extract_root_map_string_values_v1: {e:?}"))?;
-                            if parent_matches && sub == key_name {
-                                matches_target = true;
-                            }
-                        }
-                    }
+                    let matches_target = read_item_parent_header(
+                        &mut decoder,
+                        info,
+                        Some(map_name),
+                        Some(key_name),
+                        |_| {},
+                    )
+                    .map_err(|e| format!("extract_root_map_string_values_v1: {e:?}"))?;
                     let tag = info & 0b0001_1111;
                     if matches_target && tag == BLOCK_ITEM_ANY_REF_NUMBER {
                         let len = decoder
@@ -752,6 +848,46 @@ mod tests {
             }
             other => panic!("expected Waiting with ClockGapError, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn cw72_encode_state_as_update_v1_presized_matches_yrs_byte_for_byte() {
+        use yrs::{Array, ArrayPrelim, MapPrelim, TextPrelim};
+        let doc = Doc::with_client_id(77);
+        {
+            let mut txn = doc.transact_mut();
+            let root = txn.get_or_insert_map("font");
+            root.insert(&mut txn, "name", "Counterpunch");
+            let glyphs = root.insert(&mut txn, "glyphs", MapPrelim::<yrs::Any>::new());
+            let g = glyphs.insert(&mut txn, "a", MapPrelim::<yrs::Any>::new());
+            g.insert(&mut txn, "width", 500.0);
+            let arr = g.insert(
+                &mut txn,
+                "nodes",
+                ArrayPrelim::<Vec<yrs::Any>, yrs::Any>::from(vec![
+                    yrs::Any::Number(10.0),
+                    yrs::Any::Number(20.0),
+                    yrs::Any::Bool(true),
+                ]),
+            );
+            arr.remove(&mut txn, 1);
+            let _text = root.insert(&mut txn, "features", TextPrelim::new("feature kern {}"));
+        }
+        let sv_after_first = doc.transact().state_vector();
+        {
+            let mut txn = doc.transact_mut();
+            let root = txn.get_or_insert_map("font");
+            root.insert(&mut txn, "extra", "second-txn");
+            root.remove(&mut txn, "name");
+        }
+        let txn = doc.transact();
+        let expected_full = txn.encode_state_as_update_v1(&StateVector::default());
+        let actual_full = encode_state_as_update_v1_presized(&txn, &StateVector::default());
+        assert_eq!(actual_full, expected_full);
+
+        let expected_diff = txn.encode_state_as_update_v1(&sv_after_first);
+        let actual_diff = encode_state_as_update_v1_presized(&txn, &sv_after_first);
+        assert_eq!(actual_diff, expected_diff);
     }
 }
 
@@ -868,7 +1004,7 @@ pub mod update_split {
 use std::collections::BTreeMap;
 
 use yrs::block::{
-    ClientID, ItemContent, BLOCK_GC_REF_NUMBER, BLOCK_ITEM_ANY_REF_NUMBER,
+    ClientID, BLOCK_GC_REF_NUMBER, BLOCK_ITEM_ANY_REF_NUMBER,
     BLOCK_ITEM_DELETED_REF_NUMBER, BLOCK_ITEM_JSON_REF_NUMBER, BLOCK_ITEM_STRING_REF_NUMBER,
     BLOCK_SKIP_REF_NUMBER, HAS_ORIGIN, HAS_PARENT_SUB, HAS_RIGHT_ORIGIN,
 };
@@ -876,7 +1012,7 @@ use yrs::encoding::read::{Cursor, Error as ReadError, Read};
 use yrs::encoding::write::Write;
 use yrs::updates::decoder::{Decode, Decoder, DecoderV1};
 use yrs::updates::encoder::{Encoder, EncoderV1};
-use yrs::{Any, DeleteSet, OffsetKind, ID};
+use yrs::{Any, DeleteSet, ID};
 
 const PART_HEADER_RESERVE: usize = 32;
 
@@ -909,15 +1045,15 @@ struct ItemMeta {
 }
 
 #[derive(Clone)]
-struct ParsedStruct {
+struct ParsedStruct<'a> {
     client: ClientID,
     clock: u32,
     len: u32,
-    raw_bytes: Vec<u8>,
+    raw_bytes: &'a [u8],
     splittable: Option<ItemMeta>,
 }
 
-impl ParsedStruct {
+impl<'a> ParsedStruct<'a> {
     fn is_splittable(&self) -> bool {
         self.len > 1 && self.splittable.is_some()
     }
@@ -941,7 +1077,7 @@ impl ParsedStruct {
 
     fn encode_piece(&self, start: u32, end: u32) -> Vec<u8> {
         if start == 0 && end == self.len {
-            return self.raw_bytes.clone();
+            return self.raw_bytes.to_vec();
         }
         let meta = self
             .splittable
@@ -1128,7 +1264,7 @@ fn client_header_bytes(struct_count: usize, client: ClientID, clock: u32) -> usi
 }
 
 fn largest_piece_that_fits(
-    parsed: &ParsedStruct,
+    parsed: &ParsedStruct<'_>,
     start: u32,
     room: usize,
 ) -> Option<StructPiece> {
@@ -1164,7 +1300,10 @@ fn largest_piece_that_fits(
     best
 }
 
-fn parse_update_for_split(update: &[u8]) -> Result<(Vec<ParsedStruct>, Vec<DeleteRange>), ReadError> {
+fn parse_update_for_split<'a>(
+    update: &'a [u8],
+    target_bytes: usize,
+) -> Result<(Vec<ParsedStruct<'a>>, Vec<DeleteRange>), ReadError> {
     let mut decoder = DecoderV1::new(Cursor::new(update));
     let client_count: u32 = decoder.read_var()?;
     let mut structs = Vec::new();
@@ -1185,83 +1324,99 @@ fn parse_update_for_split(update: &[u8]) -> Result<(Vec<ParsedStruct>, Vec<Delet
                         client,
                         clock,
                         len,
-                        raw_bytes: update[start_pos..end_pos].to_vec(),
+                        raw_bytes: &update[start_pos..end_pos],
                         splittable: None,
                     });
                     clock = clock.checked_add(len).ok_or(ReadError::UnexpectedValue)?;
                 }
                 _ => {
-                    let cant_copy_parent_info = (info & (HAS_ORIGIN | HAS_RIGHT_ORIGIN)) == 0;
-                    let origin = if info & HAS_ORIGIN != 0 {
-                        Some(decoder.read_left_id()?)
-                    } else {
-                        None
-                    };
-                    let right_origin = if info & HAS_RIGHT_ORIGIN != 0 {
-                        Some(decoder.read_right_id()?)
-                    } else {
-                        None
-                    };
-                    let mut parent = None;
-                    let mut parent_sub = None;
-                    if cant_copy_parent_info {
-                        if decoder.read_parent_info()? {
-                            parent = Some(ParentRef::Named(decoder.read_string()?.to_string()));
-                        } else {
-                            parent = Some(ParentRef::Id(decoder.read_left_id()?));
-                        }
-                        if info & HAS_PARENT_SUB != 0 {
-                            parent_sub = Some(decoder.read_string()?.to_string());
-                        }
-                    }
+                    let _ = super::read_item_parent_header(&mut decoder, info, None, None, |_| {})?;
+                    let len = super::skip_item_content_and_len(&mut decoder, info)?;
+                    let end_pos = decoder.pos();
 
                     let tag = info & 0b0001_1111;
-                    let (len, payload) = match tag {
-                        BLOCK_ITEM_STRING_REF_NUMBER => {
-                            let s = decoder.read_string()?;
-                            let units: Vec<u16> = s.encode_utf16().collect();
-                            let len = units.len() as u32;
-                            (len, Some(SplittablePayload::Utf16String(units)))
-                        }
-                        BLOCK_ITEM_ANY_REF_NUMBER => {
-                            let len = decoder.read_len()?;
-                            let mut vals = Vec::with_capacity(len as usize);
-                            for _ in 0..len {
-                                vals.push(decoder.read_any()?);
+                    // CW-75: Only decode ItemMeta + SplittablePayload when the struct is large
+                    // enough that it could need splitting across parts.
+                    let needs_split_decode = len > 1
+                        && end_pos - start_pos + PART_HEADER_RESERVE + 32 > target_bytes
+                        && matches!(
+                            tag,
+                            BLOCK_ITEM_STRING_REF_NUMBER
+                                | BLOCK_ITEM_ANY_REF_NUMBER
+                                | BLOCK_ITEM_JSON_REF_NUMBER
+                                | BLOCK_ITEM_DELETED_REF_NUMBER
+                        );
+                    let splittable = if needs_split_decode {
+                        let mut sub_dec =
+                            DecoderV1::new(Cursor::new(&update[start_pos..end_pos]));
+                        let _info = sub_dec.read_info()?;
+                        let cant_copy_parent_info = (info & (HAS_ORIGIN | HAS_RIGHT_ORIGIN)) == 0;
+                        let origin = if info & HAS_ORIGIN != 0 {
+                            Some(sub_dec.read_left_id()?)
+                        } else {
+                            None
+                        };
+                        let right_origin = if info & HAS_RIGHT_ORIGIN != 0 {
+                            Some(sub_dec.read_right_id()?)
+                        } else {
+                            None
+                        };
+                        let mut parent = None;
+                        let mut parent_sub = None;
+                        if cant_copy_parent_info {
+                            if sub_dec.read_parent_info()? {
+                                parent = Some(ParentRef::Named(sub_dec.read_string()?.to_string()));
+                            } else {
+                                parent = Some(ParentRef::Id(sub_dec.read_left_id()?));
                             }
-                            (len, Some(SplittablePayload::Any(vals)))
-                        }
-                        BLOCK_ITEM_JSON_REF_NUMBER => {
-                            let len = decoder.read_len()?;
-                            let mut vals = Vec::with_capacity(len as usize);
-                            for _ in 0..len {
-                                vals.push(decoder.read_string()?.to_string());
+                            if info & HAS_PARENT_SUB != 0 {
+                                parent_sub = Some(sub_dec.read_string()?.to_string());
                             }
-                            (len, Some(SplittablePayload::Json(vals)))
                         }
-                        BLOCK_ITEM_DELETED_REF_NUMBER => {
-                            let len = decoder.read_len()?;
-                            (len, Some(SplittablePayload::Deleted))
-                        }
-                        _ => {
-                            let content = ItemContent::decode(&mut decoder, info)?;
-                            (content.len(OffsetKind::Utf16), None)
-                        }
+                        let payload = match tag {
+                            BLOCK_ITEM_STRING_REF_NUMBER => {
+                                let s = sub_dec.read_string()?;
+                                let units: Vec<u16> = s.encode_utf16().collect();
+                                SplittablePayload::Utf16String(units)
+                            }
+                            BLOCK_ITEM_ANY_REF_NUMBER => {
+                                let count = sub_dec.read_len()?;
+                                let mut vals = Vec::with_capacity(count as usize);
+                                for _ in 0..count {
+                                    vals.push(sub_dec.read_any()?);
+                                }
+                                SplittablePayload::Any(vals)
+                            }
+                            BLOCK_ITEM_JSON_REF_NUMBER => {
+                                let count = sub_dec.read_len()?;
+                                let mut vals = Vec::with_capacity(count as usize);
+                                for _ in 0..count {
+                                    vals.push(sub_dec.read_string()?.to_string());
+                                }
+                                SplittablePayload::Json(vals)
+                            }
+                            BLOCK_ITEM_DELETED_REF_NUMBER => {
+                                let _ = sub_dec.read_len()?;
+                                SplittablePayload::Deleted
+                            }
+                            _ => unreachable!(),
+                        };
+                        Some(ItemMeta {
+                            info,
+                            origin,
+                            right_origin,
+                            parent,
+                            parent_sub,
+                            payload,
+                        })
+                    } else {
+                        None
                     };
-                    let end_pos = decoder.pos();
-                    let splittable = payload.map(|p| ItemMeta {
-                        info,
-                        origin,
-                        right_origin,
-                        parent,
-                        parent_sub,
-                        payload: p,
-                    });
                     structs.push(ParsedStruct {
                         client,
                         clock,
                         len,
-                        raw_bytes: update[start_pos..end_pos].to_vec(),
+                        raw_bytes: &update[start_pos..end_pos],
                         splittable,
                     });
                     clock = clock.checked_add(len).ok_or(ReadError::UnexpectedValue)?;
@@ -1300,7 +1455,7 @@ pub fn split_yjs_update_v1(
     if update.len() <= max_bytes {
         return Some(vec![update.to_vec()]);
     }
-    let (structs, delete_ranges) = parse_update_for_split(update).ok()?;
+    let (structs, delete_ranges) = parse_update_for_split(update, target_bytes).ok()?;
 
     let mut parts: Vec<PartBuilder> = Vec::new();
     let mut part = PartBuilder::new();
@@ -1313,7 +1468,7 @@ pub fn split_yjs_update_v1(
         }
     };
 
-    for parsed in &structs {
+    for parsed in structs {
         let mut start: u32 = 0;
         let mut cached_whole: Option<(u32, Vec<u8>)> = None;
         while start < parsed.len {
@@ -1332,21 +1487,21 @@ pub fn split_yjs_update_v1(
                 start_new_part(&mut parts, &mut part);
                 continue;
             }
-            let whole = if let Some((cs, bytes)) = &cached_whole {
-                if *cs == start {
-                    bytes.clone()
-                } else {
-                    let b = parsed.encode_piece(start, parsed.len);
-                    cached_whole = Some((start, b.clone()));
-                    b
-                }
+            let whole_len = if start == 0 {
+                parsed.raw_bytes.len()
             } else {
-                let b = parsed.encode_piece(start, parsed.len);
-                cached_whole = Some((start, b.clone()));
-                b
+                if !matches!(cached_whole, Some((cs, _)) if cs == start) {
+                    cached_whole = Some((start, parsed.encode_piece(start, parsed.len)));
+                }
+                cached_whole.as_ref().unwrap().1.len()
             };
 
-            if whole.len() <= room {
+            if whole_len <= room {
+                let whole = if start == 0 {
+                    parsed.raw_bytes.to_vec()
+                } else {
+                    cached_whole.take().unwrap().1
+                };
                 part.append_piece(StructPiece {
                     client: parsed.client,
                     clock: parsed.clock + start,
@@ -1359,7 +1514,7 @@ pub fn split_yjs_update_v1(
 
             if parsed.is_splittable() {
                 if room > 0 {
-                    if let Some(piece) = largest_piece_that_fits(parsed, start, room) {
+                    if let Some(piece) = largest_piece_that_fits(&parsed, start, room) {
                         let next_start = piece.end_offset;
                         part.append_piece(piece);
                         start = next_start;
@@ -1372,7 +1527,7 @@ pub fn split_yjs_update_v1(
                     continue;
                 }
                 let hard_room = max_bytes.saturating_sub(PART_HEADER_RESERVE + header);
-                let unit = largest_piece_that_fits(parsed, start, hard_room)?;
+                let unit = largest_piece_that_fits(&parsed, start, hard_room)?;
                 let next_start = unit.end_offset;
                 part.append_piece(unit);
                 start = next_start;
@@ -1384,9 +1539,14 @@ pub fn split_yjs_update_v1(
                 start_new_part(&mut parts, &mut part);
                 continue;
             }
-            if whole.len() + PART_HEADER_RESERVE + header > max_bytes {
+            if whole_len + PART_HEADER_RESERVE + header > max_bytes {
                 return None;
             }
+            let whole = if start == 0 {
+                parsed.raw_bytes.to_vec()
+            } else {
+                cached_whole.take().unwrap().1
+            };
             part.append_piece(StructPiece {
                 client: parsed.client,
                 clock: parsed.clock + start,

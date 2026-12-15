@@ -2576,6 +2576,7 @@ export class GlyphOverviewView {
     ): Promise<void> {
         if (!glyphNames.length) return;
         const startReleaseGeneration = this.tileCacheReleaseGeneration;
+        const startOutlineRenderGeneration = this.outlineRenderGeneration;
         const startFontKey = this.overviewFontIdentityKey();
         const refreshGeneration = ++this.tileRefreshGeneration;
         const glyphNameToTile: Map<string, GlyphTile> = new Map();
@@ -2598,7 +2599,8 @@ export class GlyphOverviewView {
             await fontComp.awaitWorkerDocumentReadyForCompile?.();
             if (
                 this.overviewFontIdentityKey() !== startFontKey ||
-                this.tileCacheReleaseGeneration !== startReleaseGeneration
+                this.tileCacheReleaseGeneration !== startReleaseGeneration ||
+                this.outlineRenderGeneration !== startOutlineRenderGeneration
             )
                 return;
             // The location can change while the worker answers (opening a
@@ -2612,7 +2614,8 @@ export class GlyphOverviewView {
             );
             if (
                 this.overviewFontIdentityKey() !== startFontKey ||
-                this.tileCacheReleaseGeneration !== startReleaseGeneration
+                this.tileCacheReleaseGeneration !== startReleaseGeneration ||
+                this.outlineRenderGeneration !== startOutlineRenderGeneration
             )
                 return;
             if (

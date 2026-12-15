@@ -35,6 +35,44 @@ const FLAG_EMIT_EXPORTED_TRUE: u8 = 1 << 3;
 const FLAG_EMIT_EMPTY_GLYPH_FORMAT_SPECIFIC: u8 = 1 << 4;
 const FLAG_EMIT_EMPTY_LAYER_FORMAT_SPECIFIC: u8 = 1 << 5;
 
+struct CountingWriter(usize);
+
+impl std::io::Write for CountingWriter {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// CW-73: Serialize `val` into an exact-capacity JSON `String` using a zero-alloc
+/// counting pass followed by a single pre-sized write pass.
+fn to_json_string_presized<T: Serialize + ?Sized>(val: &T) -> Result<String, serde_json::Error> {
+    let mut counter = CountingWriter(0);
+    serde_json::to_writer(&mut counter, val)?;
+    let mut buf = Vec::with_capacity(counter.0);
+    serde_json::to_writer(&mut buf, val)?;
+    Ok(String::from_utf8(buf).expect("serde_json produces valid UTF-8"))
+}
+
+struct StringDesignLocSer<'a>(&'a indexmap::IndexMap<String, fontdrasil::coords::DesignCoord>);
+
+impl<'a> Serialize for StringDesignLocSer<'a> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut m = s.serialize_map(Some(self.0.len()))?;
+        for (k, coord) in self.0.iter() {
+            m.serialize_entry(k, &coord.to_f64())?;
+        }
+        m.end()
+    }
+}
+
 /// A typed Babelfont glyph stored in `RustDoc` with lossless preservation of
 /// editor-only fields (`id` and any rare extra top-level keys).
 #[derive(Debug, Clone)]
@@ -162,23 +200,7 @@ impl<'a> Serialize for TypedShapeSer<'a> {
                 map.serialize_entry("reference", &c.reference)?;
                 map.serialize_entry("transform", &TypedDecomposedAffineSer(&c.transform))?;
                 if !c.location.is_empty() {
-                    struct CompLocSer<'b>(
-                        &'b indexmap::IndexMap<String, fontdrasil::coords::DesignCoord>,
-                    );
-                    impl<'b> Serialize for CompLocSer<'b> {
-                        fn serialize<S2: serde::Serializer>(
-                            &self,
-                            s: S2,
-                        ) -> Result<S2::Ok, S2::Error> {
-                            use serde::ser::SerializeMap;
-                            let mut m = s.serialize_map(Some(self.0.len()))?;
-                            for (k, coord) in self.0.iter() {
-                                m.serialize_entry(k, &coord.to_f64())?;
-                            }
-                            m.end()
-                        }
-                    }
-                    map.serialize_entry("location", &CompLocSer(&c.location))?;
+                    map.serialize_entry("location", &StringDesignLocSer(&c.location))?;
                 }
                 if !babelfont::FormatSpecific::is_empty(&c.format_specific) {
                     map.serialize_entry("format_specific", &c.format_specific)?;
@@ -376,18 +398,10 @@ impl<'a> Serialize for TypedLayerSer<'a> {
             map.serialize_entry("location", &DesignLocSer(loc))?;
         }
         if !l.smart_component_location.is_empty() {
-            struct SmartLocSer<'b>(&'b indexmap::IndexMap<String, fontdrasil::coords::DesignCoord>);
-            impl<'b> Serialize for SmartLocSer<'b> {
-                fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-                    use serde::ser::SerializeMap;
-                    let mut m = s.serialize_map(Some(self.0.len()))?;
-                    for (k, coord) in self.0.iter() {
-                        m.serialize_entry(k, &coord.to_f64())?;
-                    }
-                    m.end()
-                }
-            }
-            map.serialize_entry("smart_component_location", &SmartLocSer(&l.smart_component_location))?;
+            map.serialize_entry(
+                "smart_component_location",
+                &StringDesignLocSer(&l.smart_component_location),
+            )?;
         }
         if emit_fs {
             map.serialize_entry("format_specific", &l.format_specific)?;
@@ -1011,6 +1025,18 @@ fn clone_glyph_without_non_compile_format_specific(g: &babelfont::Glyph) -> babe
     }
 }
 
+/// CW-76: Strip non-compile `format_specific` keys from a single `Arc<babelfont::Glyph>`
+/// for `SHARED_ACTIVE_FONT` delta publishes, returning a zero-copy `Arc::clone` when
+/// no non-compile keys are present.
+pub fn strip_non_compile_format_specific_glyph_arc(
+    g_arc: &Arc<babelfont::Glyph>,
+) -> Arc<babelfont::Glyph> {
+    if !glyph_has_non_compile_format_specific(g_arc) {
+        return Arc::clone(g_arc);
+    }
+    Arc::new(clone_glyph_without_non_compile_format_specific(g_arc))
+}
+
 fn strip_non_compile_format_specific_for_shared(
     shared: &Arc<SharedUnifiedFont>,
 ) -> Arc<SharedUnifiedFont> {
@@ -1026,7 +1052,7 @@ fn strip_non_compile_format_specific_for_shared(
         if glyph_has_non_compile_format_specific(g_arc) {
             // CW-66: Construct the pruned Glyph/Layers directly without cloning
             // non-compile `format_specific` blobs first.
-            *g_arc = Arc::new(clone_glyph_without_non_compile_format_specific(g_arc));
+            *g_arc = strip_non_compile_format_specific_glyph_arc(g_arc);
         }
     }
     Arc::new(next)
@@ -1139,6 +1165,58 @@ impl RustDoc {
     pub fn to_shared_active_font_arc(&mut self) -> Result<Arc<SharedUnifiedFont>, String> {
         let shared = self.to_shared_unified_arc()?;
         Ok(strip_non_compile_format_specific_for_shared(&shared))
+    }
+
+    /// CW-74: Release the old `Arc<babelfont::Glyph>` from both `self.glyphs[i]`
+    /// and `self.cached_shared` (when uniquely owned) BEFORE allocating a replacement
+    /// glyph, returning `(prev_rev, old_name)` so `finish_glyph_slot_replace` can
+    /// swap the new `Arc` back in and preserve `CW-50` O(1) warmth.
+    pub fn prepare_glyph_slot_replace(&mut self, i: usize) -> Option<(u64, Option<SmolStr>)> {
+        if i >= self.glyphs.len() {
+            return None;
+        }
+        let prev_rev = self.revision;
+        let old_name = self.glyphs[i].name().map(SmolStr::new);
+        if let (Some(name), Some((crev, cached))) =
+            (old_name.as_deref(), self.cached_shared.as_mut())
+        {
+            if *crev == prev_rev {
+                if let Some(&s_idx) = cached.glyph_index.get(name) {
+                    if let Some(shared_mut) = Arc::get_mut(cached) {
+                        shared_mut.glyphs[s_idx] = Arc::new(babelfont::Glyph::new(""));
+                    }
+                }
+            }
+        }
+        self.glyphs[i] = GlyphSlot::Raw(Arc::new(Value::Null));
+        Some((prev_rev, old_name))
+    }
+
+    /// CW-74: Complete a glyph slot replacement prepared by `prepare_glyph_slot_replace`.
+    pub fn finish_glyph_slot_replace(
+        &mut self,
+        i: usize,
+        prev_rev: u64,
+        old_name: Option<SmolStr>,
+        value: Value,
+    ) -> bool {
+        if i >= self.glyphs.len() {
+            return false;
+        }
+        let slot = GlyphSlot::from_value(value);
+        let new_name = slot.name().map(SmolStr::new);
+        self.glyphs[i] = slot;
+        let renamed = old_name != new_name;
+        if renamed {
+            self.rebuild_glyph_index();
+            self.cached_shared = None;
+        }
+        self.revision += 1;
+        if !renamed {
+            self.update_cached_shared_glyph(prev_rev, i);
+        }
+        self.bump_topology_revision();
+        true
     }
 
     /// CW-50: Update a single glyph slot in `self.cached_shared` in place when
@@ -1955,16 +2033,16 @@ impl RustDoc {
                 if path.len() == 2 {
                     match &path[1] {
                         PathSeg::Index(i) if *i < self.glyphs.len() => {
-                            let prev_rev = self.revision;
-                            let old_name = self.glyphs[*i].name().map(SmolStr::new);
-                            // CW-60: Free the old glyph slot BEFORE allocating the new one.
-                            self.glyphs[*i] = GlyphSlot::Raw(Arc::new(Value::Null));
+                            // CW-60 / CW-74: Release old glyph Arc from both `self.glyphs[*i]`
+                            // and uniquely-owned `self.cached_shared` BEFORE allocating the new one.
+                            let (prev_rev, old_name) = self.prepare_glyph_slot_replace(*i).unwrap();
                             let slot = GlyphSlot::from_value(value);
                             let new_name = slot.name().map(SmolStr::new);
                             self.glyphs[*i] = slot;
                             let renamed = old_name != new_name;
                             if renamed {
                                 self.rebuild_glyph_index();
+                                self.cached_shared = None;
                             }
                             self.revision += 1;
                             if !renamed {
@@ -2665,17 +2743,15 @@ impl RustDoc {
                         .as_ref()
                         .map(|loc| loc.iter().next().is_some())
                         .unwrap_or(false);
-                    if !is_default && !(is_associated && has_brace_loc) {
-                        continue;
-                    }
-                    let Some(sid) = sid.or(layer.id.as_deref()) else {
-                        continue;
-                    };
-                    let Some(&pos) = station_index_by_id.get(sid) else {
-                        continue;
-                    };
-                    let rank = if is_default { 0u8 } else { 1u8 };
-                    filtered.push((i, pos, rank));
+                    push_station_drawing_if_eligible(
+                        &mut filtered,
+                        &station_index_by_id,
+                        i,
+                        is_default,
+                        is_associated,
+                        has_brace_loc,
+                        sid.or(layer.id.as_deref()),
+                    );
                 }
             }
             GlyphSlot::Raw(g) => {
@@ -2708,22 +2784,20 @@ impl RustDoc {
                         .and_then(Value::as_object)
                         .map(|o| !o.is_empty())
                         .unwrap_or(false);
-                    if !is_default && !(is_associated && has_brace_loc) {
-                        continue;
-                    }
-                    let Some(sid) = master_obj
+                    let sid = master_obj
                         .and_then(|m| m.get("master"))
                         .and_then(Value::as_str)
                         .or_else(|| layer.get("_station").and_then(Value::as_str))
-                        .or_else(|| layer.get("id").and_then(Value::as_str))
-                    else {
-                        continue;
-                    };
-                    let Some(&pos) = station_index_by_id.get(sid) else {
-                        continue;
-                    };
-                    let rank = if is_default { 0u8 } else { 1u8 };
-                    filtered.push((i, pos, rank));
+                        .or_else(|| layer.get("id").and_then(Value::as_str));
+                    push_station_drawing_if_eligible(
+                        &mut filtered,
+                        &station_index_by_id,
+                        i,
+                        is_default,
+                        is_associated,
+                        has_brace_loc,
+                        sid,
+                    );
                 }
             }
         }
@@ -2947,6 +3021,27 @@ impl RustDoc {
     }
 }
 
+fn push_station_drawing_if_eligible(
+    filtered: &mut Vec<(usize, usize, u8)>,
+    station_index_by_id: &HashMap<&str, usize>,
+    idx: usize,
+    is_default: bool,
+    is_associated: bool,
+    has_brace_loc: bool,
+    sid: Option<&str>,
+) {
+    if !is_default && !(is_associated && has_brace_loc) {
+        return;
+    }
+    let Some(sid) = sid else {
+        return;
+    };
+    let Some(&pos) = station_index_by_id.get(sid) else {
+        return;
+    };
+    filtered.push((idx, pos, if is_default { 0 } else { 1 }));
+}
+
 // ============================================================================
 // TypedGlyph fast path helpers for generic path reads/writes
 // ============================================================================
@@ -2971,13 +3066,24 @@ fn get_typed_glyph_path_json_string(
     let g = t.glyph.as_ref();
     let emit_smooth = (t.json_flags & FLAG_EMIT_SMOOTH_FALSE) != 0;
     match sub {
-        [] => Some(serde_json::to_string(t).map(Some)),
+        [] => Some(to_json_string_presized(t).map(Some)),
+        [PathSeg::Key(k)] if k == "format_specific" => {
+            if babelfont::FormatSpecific::is_empty(&g.format_specific) {
+                if (t.json_flags & FLAG_EMIT_EMPTY_GLYPH_FORMAT_SPECIFIC) != 0 {
+                    Some(Ok(Some("{}".to_string())))
+                } else {
+                    Some(Ok(None))
+                }
+            } else {
+                Some(to_json_string_presized(&g.format_specific).map(Some))
+            }
+        }
         [PathSeg::Key(k)] if k == "layers" => {
-            Some(serde_json::to_string(&TypedLayerSliceSer(&g.layers, t.json_flags)).map(Some))
+            Some(to_json_string_presized(&TypedLayerSliceSer(&g.layers, t.json_flags)).map(Some))
         }
         [PathSeg::Key(k), PathSeg::Index(l)] if k == "layers" => match g.layers.get(*l) {
             Some(layer) => {
-                Some(serde_json::to_string(&TypedLayerSer(layer, t.json_flags)).map(Some))
+                Some(to_json_string_presized(&TypedLayerSer(layer, t.json_flags)).map(Some))
             }
             None => Some(Ok(None)),
         },
@@ -3001,6 +3107,17 @@ fn get_typed_glyph_path_json_string(
                         Some(Ok(None))
                     } else {
                         Some(serde_json::to_string(&layer.anchors).map(Some))
+                    }
+                }
+                "format_specific" => {
+                    if babelfont::FormatSpecific::is_empty(&layer.format_specific) {
+                        if (t.json_flags & FLAG_EMIT_EMPTY_LAYER_FORMAT_SPECIFIC) != 0 {
+                            Some(Ok(Some("{}".to_string())))
+                        } else {
+                            Some(Ok(None))
+                        }
+                    } else {
+                        Some(to_json_string_presized(&layer.format_specific).map(Some))
                     }
                 }
                 _ => None,
@@ -3635,75 +3752,68 @@ fn set_glyph_slot_path(slot: &mut GlyphSlot, sub: &[PathSeg], value: Value) -> b
                     }
                 }
                 [PathSeg::Key(k), PathSeg::Index(l), PathSeg::Key(f)]
-                    if k == "layers" && f == "width" =>
+                    if k == "layers" && *l < t.glyph.layers.len() =>
                 {
-                    if let Some(w) = value.as_f64() {
-                        if *l < t.glyph.layers.len() {
-                            Arc::make_mut(&mut t.glyph).layers[*l].width = w as f32;
-                            return true;
-                        }
-                    }
-                }
-                [PathSeg::Key(k), PathSeg::Index(l), PathSeg::Key(f)]
-                    if k == "layers" && f == "shapes" =>
-                {
-                    if *l < t.glyph.layers.len() {
-                        if let Some(arr) = value.as_array() {
-                            if let Ok(shapes) =
-                                serde_json::from_value::<Vec<babelfont::Shape>>(value.clone())
-                            {
-                                if shapes.iter().all(is_non_opaque_shape) {
-                                    if shapes_have_explicit_smooth(arr).1 {
-                                        t.json_flags |= FLAG_EMIT_SMOOTH_FALSE;
-                                    }
-                                    Arc::make_mut(&mut t.glyph).layers[*l].shapes = shapes;
-                                    return true;
-                                }
+                    match f.as_str() {
+                        "width" => {
+                            if let Some(w) = value.as_f64() {
+                                Arc::make_mut(&mut t.glyph).layers[*l].width = w as f32;
+                                return true;
                             }
                         }
-                    }
-                }
-                [PathSeg::Key(k), PathSeg::Index(l), PathSeg::Key(f)]
-                    if k == "layers" && f == "anchors" =>
-                {
-                    if *l < t.glyph.layers.len() && value.is_array() {
-                        if let Ok(anchors) =
-                            serde_json::from_value::<Vec<babelfont::Anchor>>(value.clone())
-                        {
-                            t.json_flags |= FLAG_EMIT_EMPTY_ANCHORS;
-                            Arc::make_mut(&mut t.glyph).layers[*l].anchors = anchors;
-                            return true;
-                        }
-                    }
-                }
-                [PathSeg::Key(k), PathSeg::Index(l), PathSeg::Key(f)]
-                    if k == "layers" && f == "guides" =>
-                {
-                    if *l < t.glyph.layers.len() {
-                        if let Some(arr) = value.as_array() {
-                            if !guides_array_has_legacy_shape(arr) {
-                                if let Ok(guides) =
-                                    serde_json::from_value::<Vec<babelfont::Guide>>(value.clone())
+                        "shapes" => {
+                            if let Some(arr) = value.as_array() {
+                                if let Ok(shapes) =
+                                    serde_json::from_value::<Vec<babelfont::Shape>>(value.clone())
                                 {
-                                    t.json_flags |= FLAG_EMIT_EMPTY_GUIDES;
-                                    Arc::make_mut(&mut t.glyph).layers[*l].guides = guides;
+                                    if shapes.iter().all(is_non_opaque_shape) {
+                                        if shapes_have_explicit_smooth(arr).1 {
+                                            t.json_flags |= FLAG_EMIT_SMOOTH_FALSE;
+                                        }
+                                        Arc::make_mut(&mut t.glyph).layers[*l].shapes = shapes;
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                        "anchors" => {
+                            if value.is_array() {
+                                if let Ok(anchors) =
+                                    serde_json::from_value::<Vec<babelfont::Anchor>>(value.clone())
+                                {
+                                    t.json_flags |= FLAG_EMIT_EMPTY_ANCHORS;
+                                    Arc::make_mut(&mut t.glyph).layers[*l].anchors = anchors;
                                     return true;
                                 }
                             }
                         }
-                    }
-                }
-                [PathSeg::Key(k), PathSeg::Index(l), PathSeg::Key(f)]
-                    if k == "layers" && f == "format_specific" =>
-                {
-                    if *l < t.glyph.layers.len() && value.is_object() {
-                        if let Ok(fs) =
-                            serde_json::from_value::<babelfont::FormatSpecific>(value.clone())
-                        {
-                            t.json_flags |= FLAG_EMIT_EMPTY_LAYER_FORMAT_SPECIFIC;
-                            Arc::make_mut(&mut t.glyph).layers[*l].format_specific = fs;
-                            return true;
+                        "guides" => {
+                            if let Some(arr) = value.as_array() {
+                                if !guides_array_has_legacy_shape(arr) {
+                                    if let Ok(guides) =
+                                        serde_json::from_value::<Vec<babelfont::Guide>>(
+                                            value.clone(),
+                                        )
+                                    {
+                                        t.json_flags |= FLAG_EMIT_EMPTY_GUIDES;
+                                        Arc::make_mut(&mut t.glyph).layers[*l].guides = guides;
+                                        return true;
+                                    }
+                                }
+                            }
                         }
+                        "format_specific" => {
+                            if value.is_object() {
+                                if let Ok(fs) = serde_json::from_value::<babelfont::FormatSpecific>(
+                                    value.clone(),
+                                ) {
+                                    t.json_flags |= FLAG_EMIT_EMPTY_LAYER_FORMAT_SPECIFIC;
+                                    Arc::make_mut(&mut t.glyph).layers[*l].format_specific = fs;
+                                    return true;
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 [PathSeg::Key(k), PathSeg::Index(l), PathSeg::Key(f), PathSeg::Key(fk)]
@@ -5398,5 +5508,225 @@ mod tests {
         assert!(!pruned.layers[0]
             .format_specific
             .contains_key("fuzz.layerBlob"));
+    }
+
+    #[test]
+    fn cw73_format_specific_and_presized_typed_glyph_json_parity() {
+        let mut doc = RustDoc::from_value(serde_json::json!({
+            "upm": 1000,
+            "masters": [{"id": "M1", "name": {"dflt": "Regular"}, "location": {}}],
+            "glyphs": [
+                {
+                    "name": "A",
+                    "category": "Base",
+                    "format_specific": {"fuzz.blob": "hello", "metric_left": "=H"},
+                    "layers": [
+                        {
+                            "id": "M1",
+                            "width": 600,
+                            "master": {"type": "DefaultForMaster", "master": "M1"},
+                            "shapes": [],
+                            "format_specific": {"com.schriftgestalt.Glyphs.alignment": 1}
+                        },
+                        {
+                            "id": "M2",
+                            "width": 500,
+                            "master": {"type": "DefaultForMaster", "master": "M1"},
+                            "shapes": []
+                        }
+                    ]
+                },
+                {
+                    "name": "B",
+                    "category": "Base",
+                    "format_specific": {},
+                    "layers": [
+                        {
+                            "id": "M1",
+                            "width": 500,
+                            "master": {"type": "DefaultForMaster", "master": "M1"},
+                            "shapes": [],
+                            "format_specific": {}
+                        }
+                    ]
+                },
+                {
+                    "name": "C",
+                    "category": "Base",
+                    "layers": [
+                        {
+                            "id": "M1",
+                            "width": 500,
+                            "master": {"type": "DefaultForMaster", "master": "M1"},
+                            "shapes": []
+                        }
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+
+        let paths: Vec<Vec<PathSeg>> = vec![
+            vec![PathSeg::Key("glyphs".into()), PathSeg::Index(0)],
+            vec![
+                PathSeg::Key("glyphs".into()),
+                PathSeg::Index(0),
+                PathSeg::Key("format_specific".into()),
+            ],
+            vec![
+                PathSeg::Key("glyphs".into()),
+                PathSeg::Index(0),
+                PathSeg::Key("layers".into()),
+            ],
+            vec![
+                PathSeg::Key("glyphs".into()),
+                PathSeg::Index(0),
+                PathSeg::Key("layers".into()),
+                PathSeg::Index(0),
+            ],
+            vec![
+                PathSeg::Key("glyphs".into()),
+                PathSeg::Index(0),
+                PathSeg::Key("layers".into()),
+                PathSeg::Index(0),
+                PathSeg::Key("format_specific".into()),
+            ],
+            vec![
+                PathSeg::Key("glyphs".into()),
+                PathSeg::Index(1),
+                PathSeg::Key("format_specific".into()),
+            ],
+            vec![
+                PathSeg::Key("glyphs".into()),
+                PathSeg::Index(1),
+                PathSeg::Key("layers".into()),
+                PathSeg::Index(0),
+                PathSeg::Key("format_specific".into()),
+            ],
+            vec![
+                PathSeg::Key("glyphs".into()),
+                PathSeg::Index(2),
+                PathSeg::Key("format_specific".into()),
+            ],
+            vec![
+                PathSeg::Key("glyphs".into()),
+                PathSeg::Index(2),
+                PathSeg::Key("layers".into()),
+                PathSeg::Index(0),
+                PathSeg::Key("format_specific".into()),
+            ],
+        ];
+        for path in &paths {
+            let expected = doc.get_path(path).map(|v| v.into_owned());
+            let actual = doc
+                .get_path_json_string(path)
+                .unwrap()
+                .map(|s| serde_json::from_str::<Value>(&s).unwrap());
+            assert_eq!(actual, expected, "mismatch for path {path:?}");
+        }
+        // Verify presized matches serde_json::to_string byte-for-byte on TypedGlyph
+        if let GlyphSlot::Typed(ref t) = doc.glyphs[0] {
+            assert_eq!(
+                doc.get_path_json_string(&paths[0]).unwrap().unwrap(),
+                serde_json::to_string(t).unwrap()
+            );
+            assert_eq!(
+                doc.get_path_json_string(&paths[1]).unwrap().unwrap(),
+                serde_json::to_string(&t.glyph.format_specific).unwrap()
+            );
+            assert_eq!(
+                doc.get_path_json_string(&paths[4]).unwrap().unwrap(),
+                serde_json::to_string(&t.glyph.layers[0].format_specific).unwrap()
+            );
+        } else {
+            panic!("expected TypedGlyph");
+        }
+        // Verify empty format_specific with flag emits "{}"
+        assert_eq!(
+            doc.get_path_json_string(&paths[5]).unwrap().as_deref(),
+            Some("{}")
+        );
+        assert_eq!(
+            doc.get_path_json_string(&paths[6]).unwrap().as_deref(),
+            Some("{}")
+        );
+        // Verify omitted empty format_specific without flag returns None
+        assert_eq!(doc.get_path_json_string(&paths[7]).unwrap(), None);
+        assert_eq!(doc.get_path_json_string(&paths[8]).unwrap(), None);
+        let _ = &mut doc;
+    }
+
+    #[test]
+    fn cw74_prepare_glyph_slot_replace_releases_old_arc_and_keeps_cached_shared_warm() {
+        let mut doc = RustDoc::from_value(serde_json::json!({
+            "upm": 1000,
+            "masters": [{"id": "M1", "name": {"dflt": "Regular"}, "location": {}}],
+            "glyphs": [{
+                "name": "A",
+                "category": "Base",
+                "layers": [{
+                    "id": "M1",
+                    "width": 600,
+                    "master": {"type": "DefaultForMaster", "master": "M1"},
+                    "shapes": []
+                }]
+            }]
+        }))
+        .unwrap();
+
+        // Warm cached_shared, then drop our local Arc so cached_shared is uniquely owned.
+        let weak_old = {
+            let shared = doc.to_shared_unified_arc().unwrap();
+            assert_eq!(shared.glyphs[0].layers[0].width, 600.0);
+            Arc::downgrade(&shared.glyphs[0])
+        };
+        assert!(weak_old.upgrade().is_some());
+
+        let (prev_rev, old_name) = doc.prepare_glyph_slot_replace(0).unwrap();
+        // Old Arc<Glyph> must ALREADY be freed before the replacement is allocated.
+        assert!(
+            weak_old.upgrade().is_none(),
+            "old glyph Arc should be released before allocating replacement"
+        );
+
+        assert!(doc.finish_glyph_slot_replace(
+            0,
+            prev_rev,
+            old_name,
+            serde_json::json!({
+                "name": "A",
+                "category": "Base",
+                "layers": [{
+                    "id": "M1",
+                    "width": 750,
+                    "master": {"type": "DefaultForMaster", "master": "M1"},
+                    "shapes": []
+                }]
+            })
+        ));
+        // cached_shared must still be warm at doc.revision!
+        assert_eq!(doc.cached_shared.as_ref().map(|(r, _)| *r), Some(doc.revision));
+        let shared2 = doc.to_shared_unified_arc().unwrap();
+        assert_eq!(shared2.glyphs[0].layers[0].width, 750.0);
+    }
+
+    #[test]
+    fn cw76_strip_non_compile_format_specific_glyph_arc_zero_copy_when_clean() {
+        let clean = Arc::new(babelfont::Glyph::new("A"));
+        let res_clean = strip_non_compile_format_specific_glyph_arc(&clean);
+        assert!(Arc::ptr_eq(&clean, &res_clean));
+
+        let mut dirty_g = babelfont::Glyph::new("B");
+        dirty_g
+            .format_specific
+            .insert("fuzz.blob".to_string(), serde_json::json!("x".repeat(512)));
+        dirty_g
+            .format_specific
+            .insert("metric_left".to_string(), serde_json::json!("=A"));
+        let dirty = Arc::new(dirty_g);
+        let res_dirty = strip_non_compile_format_specific_glyph_arc(&dirty);
+        assert!(!Arc::ptr_eq(&dirty, &res_dirty));
+        assert!(!res_dirty.format_specific.contains_key("fuzz.blob"));
+        assert!(res_dirty.format_specific.contains_key("metric_left"));
     }
 }

@@ -1317,16 +1317,17 @@ export class CloudAdapter {
         roomUrl: string,
         mode: 'required' | 'if-present' | 'skip',
         generation: number
-    ): Promise<void> {
-        if (mode === 'skip') return;
+    ): Promise<boolean> {
+        if (mode === 'skip') return false;
         try {
-            await this._bootstrapFromR2(token, roomUrl, generation);
+            return await this._bootstrapFromR2(token, roomUrl, generation);
         } catch (error) {
             const msg = toError(error).message;
             if (mode !== 'if-present' || !/no checkpoint available/.test(msg))
                 throw error;
             this._checkpointLogId = null;
             this._appliedLogId = null;
+            return false;
         }
     }
     private _handleConnectFailure(
@@ -1386,13 +1387,14 @@ export class CloudAdapter {
             : null;
         const bootstrapMode = options?.bootstrapMode ?? 'required';
         if (bootstrapMode !== 'skip') {
-            await this._bootstrapFromR2IfNeeded(
+            const bootstrapped = await this._bootstrapFromR2IfNeeded(
                 token,
                 roomUrl,
                 bootstrapMode,
                 generation
             );
-            this._bootstrappedRoomState = true;
+            if (!this._isStaleConnectGeneration(generation))
+                this._bootstrappedRoomState = bootstrapped;
         }
         if (this._isStaleConnectGeneration(generation)) return;
         if (this._isBrowserOffline()) {
@@ -2513,7 +2515,7 @@ export class CloudAdapter {
         token: string,
         roomUrl: string,
         generation = this._connectGenerationCounter
-    ): Promise<void> {
+    ): Promise<boolean> {
         const isStale = (): boolean =>
             this._isStaleConnectGeneration(generation);
         const httpUrl = this._shardHttpUrl(roomUrl);
@@ -2530,10 +2532,10 @@ export class CloudAdapter {
                 ...(signal ? { signal } : {})
             });
         } catch (error) {
-            if (isStale()) return;
+            if (isStale()) return false;
             throw error;
         }
-        if (isStale()) return;
+        if (isStale()) return false;
         if (!fetched.found)
             throw new Error('no checkpoint available (room may be new)');
         const parsedCheckpointLogId = fetched.logId;
@@ -2550,7 +2552,7 @@ export class CloudAdapter {
         const expectedSha = responseHeaders.get('X-Snapshot-Sha256');
         if (expectedSha) {
             const actualSha = await sha256Hex(stateBytes);
-            if (isStale()) return;
+            if (isStale()) return false;
             if (actualSha !== expectedSha.toLowerCase())
                 throw new Error('checkpoint digest mismatch');
         }
@@ -2566,7 +2568,7 @@ export class CloudAdapter {
                 await this._reseedEditingWorkerFromBridgeAfterCheckpoint(
                     'R2 checkpoint bootstrap'
                 );
-                if (isStale()) return;
+                if (isStale()) return false;
             }
         }
         this._checkpointLogId = parsedCheckpointLogId;
@@ -2586,6 +2588,7 @@ export class CloudAdapter {
         console.log(
             `CloudAdapter: R2 bootstrap applied ${stateBytes.length} bytes (checkpointLogId=${this._checkpointLogId})`
         );
+        return true;
     }
     /**
      * Upload the bridge state to R2 via HTTP to seed an empty room.

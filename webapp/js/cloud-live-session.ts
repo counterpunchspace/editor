@@ -265,6 +265,8 @@ export type CloudLiveSessionOptions = {
     keepRequestedGlyphSockets?: boolean;
     /** Fired once the shard sockets exist, before the ready barrier. */
     onSocketsReady?: () => void;
+    /** Fired when a dropped live glyph socket leaves a resident glyph behind its announced feed revision. */
+    onDroppedLiveGlyphsStale?: (glyphIds: string[]) => void;
     onWriteAccessLost?: (kept: number) => void;
     onReadOnly?: () => void;
 };
@@ -2342,6 +2344,7 @@ export class CloudLiveSession {
                     closingGlyphUnacked.get(documentId)
                 );
             }
+            this._recheckDroppedLiveGlyphs(droppedGlyphIds);
         }
         this._notifyTransportSyncWaiters();
         if (!!!this._liveAdapter(FONT_CORE_DOCUMENT_ID)) {
@@ -4316,8 +4319,42 @@ export class CloudLiveSession {
         }
         if (outcome === 'timeout' || this._walWriteChains.has(documentId))
             this._handOffClosingGlyphPackets(documentId, unacked);
+        this._recheckDroppedLiveGlyphs([documentId]);
         this._emitPendingSyncCount();
         this._emitTransferActivity();
+    }
+    /**
+     * If a glyph socket closed before an announced feed revision arrived on it
+     * and the glyph is still resident locally, trigger catch-up so the shard
+     * does not remain stale without a socket (CT-35).
+     */
+    private _recheckDroppedLiveGlyphs(
+        droppedDocumentIds: Iterable<string>
+    ): void {
+        if (this._isDisconnected()) return;
+        const bridge = this._options.bridge;
+        if (!bridge || typeof bridge.glyphHasCatchUpRevision !== 'function')
+            return;
+        const droppedResidentIds = new Set<string>();
+        for (const docId of droppedDocumentIds) {
+            if (!docId.startsWith('glyph:')) continue;
+            if (this._liveAdapter(docId)) continue;
+            if (bridge.hasResidentGlyphDocument?.(docId) !== true) continue;
+            const glyphId = docId.slice('glyph:'.length);
+            if (glyphId) droppedResidentIds.add(glyphId);
+        }
+        if (!droppedResidentIds.size) return;
+        const staleGlyphIds = collectStaleResidentGlyphIds(bridge, {
+            residentOnly: true
+        }).filter((glyphId) => droppedResidentIds.has(glyphId));
+        if (!staleGlyphIds.length) return;
+        if (this._options.onDroppedLiveGlyphsStale) {
+            this._options.onDroppedLiveGlyphsStale(staleGlyphIds);
+        } else {
+            void this.catchUpDocuments(
+                staleGlyphIds.map(glyphDocumentId)
+            ).catch(() => undefined);
+        }
     }
     /**
      * Hand over any unacknowledged socket packets (whose WAL append may still
@@ -4829,13 +4866,13 @@ export class CloudLiveSession {
                 // Reconnect must pull the room's glyph bytes. A matching
                 // local revision token can still sit on a stale outline
                 // when the peer missed the live update while offline.
-                await this.catchUpDocuments(glyphTargets, {
+                const succeeded = await this.catchUpDocuments(glyphTargets, {
                     includeLiveDocuments: true,
                     matchCoreRevision: false
                 });
-                for (const target of glyphTargets) {
+                for (const documentId of succeeded) {
                     this._httpPublishedGlyphIdsNeedingCatchUp.delete(
-                        target.documentId
+                        documentId
                     );
                 }
             }

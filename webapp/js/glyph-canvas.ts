@@ -42,7 +42,10 @@ import { StackPreviewAnimator } from './glyph-canvas/stack-preview-animator';
 import { get_glyph_name } from './opentype-table-reader';
 import { adoptTransferredUint8Array } from './font-compilation';
 import fontManager from './font-manager';
-import { OutlineEditor } from './glyph-canvas/outline-editor';
+import {
+    OutlineEditor,
+    notifyGuidePositionCommitted
+} from './glyph-canvas/outline-editor';
 import { transformBoundsWithAffine } from './glyph-path-geometry';
 import { shortcutKeyToStickyEditTool } from './glyph-canvas/edit-tools';
 import {
@@ -50,9 +53,9 @@ import {
     platformUsesCommandKey
 } from './keyboard-shortcut-display';
 import {
-    applyKerningGroupMembership,
     buildEditViewKerningGroupSide,
     collectKerningGroupMemberships,
+    commitKerningGroupMembershipEdit,
     formatKerningGroupKindLabel,
     formatKerningOperandLabel,
     formatTextModeKerningSideTitle,
@@ -6349,22 +6352,11 @@ class GlyphCanvas {
             );
         }
         this.refreshAfterPropertyPanelEdit();
-        const handle = this.outlineEditor.selectedGuideHandle;
-        const guide = this.getSelectedGuideModel();
-        const station = this.getCurrentEditingStationModel();
-        if (guide && handle && window.compileFilterHost) {
-            void window.compileFilterHost.onGuideCommitted({
-                kind: 'position',
-                scope: handle.scope === 'drawing' ? 'drawing' : 'station',
-                stationId: station?.id,
-                name: guide.name,
-                pos: {
-                    x: guide.pos?.x,
-                    y: guide.pos?.y,
-                    angle: guide.pos?.angle
-                }
-            });
-        }
+        notifyGuidePositionCommitted(
+            this.getSelectedGuideModel(),
+            this.outlineEditor.selectedGuideHandle,
+            this.getCurrentEditingStationModel()?.id
+        );
     }
     private async commitGuidePropertyPanelEdit(
         label: string,
@@ -7672,36 +7664,15 @@ class GlyphCanvas {
         groupName: string,
         include: boolean
     ): void {
-        const normalizedGroupName = groupName.trim().replace(/^@+/, '');
-        if (!normalizedGroupName) return;
-        const fontModel = fontManager.currentFont?.fontModel;
-        if (!fontModel) return;
-        try {
-            const changed = runBridgeTransaction(
-                window.patchSyncEngine,
-                include
-                    ? 'Add kern group membership'
-                    : 'Remove kern group membership',
-                null,
-                {
-                    compileChangeSource: 'keyboard-kerning-groups',
-                    compileEditType: 'kerning-groups'
-                },
-                () =>
-                    applyKerningGroupMembership(
-                        fontModel,
-                        side,
-                        [glyphName],
-                        normalizedGroupName,
-                        include
-                    )
-            );
-            if (!changed) return;
-        } catch (error) {
-            reportRefusedEdit(error);
-            this.updatePropertyPanel();
-            return;
-        }
+        const changed = commitKerningGroupMembershipEdit(
+            fontManager.currentFont?.fontModel,
+            side,
+            [glyphName],
+            groupName,
+            include,
+            () => this.updatePropertyPanel()
+        );
+        if (!changed) return;
         this.scheduleTextModeKerningCompile('kerning-group-membership');
         this.invalidateTextModeKerningOverlayCache();
         this.updatePropertyPanel();

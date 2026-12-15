@@ -166,6 +166,28 @@ import {
 
 let console: Logger = new Logger('OutlineEditor');
 
+export function notifyGuidePositionCommitted(
+    guide:
+        | { name?: string; pos?: { x?: number; y?: number; angle?: number } }
+        | null
+        | undefined,
+    handle: { scope?: string } | null | undefined,
+    stationId: string | undefined
+): void {
+    if (!guide || !handle || !window.compileFilterHost) return;
+    void window.compileFilterHost.onGuideCommitted({
+        kind: 'position',
+        scope: handle.scope === 'drawing' ? 'drawing' : 'station',
+        stationId,
+        name: guide.name,
+        pos: {
+            x: guide.pos?.x,
+            y: guide.pos?.y,
+            angle: guide.pos?.angle
+        }
+    });
+}
+
 function drawingStationRef(drawing: unknown): Babelfont.LayerType | undefined {
     if (!drawing || typeof drawing !== 'object') return undefined;
     const record = drawing as {
@@ -13917,22 +13939,7 @@ export class OutlineEditor {
                                 ? station?.guides?.[handle.index]
                                 : drawingModel?.guides?.[handle.index]
                             : undefined;
-                        if (guide && handle && window.compileFilterHost) {
-                            void window.compileFilterHost.onGuideCommitted({
-                                kind: 'position',
-                                scope:
-                                    handle.scope === 'drawing'
-                                        ? 'drawing'
-                                        : 'station',
-                                stationId: station?.id,
-                                name: guide.name,
-                                pos: {
-                                    x: guide.pos?.x,
-                                    y: guide.pos?.y,
-                                    angle: guide.pos?.angle
-                                }
-                            });
-                        }
+                        notifyGuidePositionCommitted(guide, handle, station?.id);
                     } else if (dragType === 'slide-point') {
                         const currentGlyphModel = this.getCurrentGlyphModel();
                         this.dispatchStandaloneGlyphChanged(

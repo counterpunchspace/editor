@@ -1,4 +1,6 @@
 import { collectKerningGroupMemberships } from '../kerning-utils';
+import { runBridgeTransaction } from '../bridge-transaction';
+import { reportRefusedEdit } from './edit-refusal-notice';
 
 export type KerningPairSide = 'first' | 'second';
 
@@ -388,4 +390,42 @@ export function renderKerningGroupWidget(
     content.appendChild(shell);
     parent.appendChild(content);
     return content;
+}
+
+export function commitKerningGroupMembershipEdit(
+    fontModel: KerningGroupsHost | null | undefined,
+    pairSide: KerningPairSide,
+    glyphNames: string[],
+    groupName: string,
+    include: boolean,
+    onRefused?: () => void
+): boolean {
+    const normalizedGroupName = groupName.trim().replace(/^@+/, '');
+    if (!fontModel || !normalizedGroupName || glyphNames.length === 0)
+        return false;
+    try {
+        return runBridgeTransaction(
+            window.patchSyncEngine,
+            include
+                ? 'Add kern group membership'
+                : 'Remove kern group membership',
+            null,
+            {
+                compileChangeSource: 'keyboard-kerning-groups',
+                compileEditType: 'kerning-groups'
+            },
+            () =>
+                applyKerningGroupMembership(
+                    fontModel,
+                    pairSide,
+                    glyphNames,
+                    normalizedGroupName,
+                    include
+                )
+        );
+    } catch (error) {
+        reportRefusedEdit(error);
+        onRefused?.();
+        return false;
+    }
 }

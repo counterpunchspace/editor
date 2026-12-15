@@ -1463,25 +1463,16 @@ impl SessionArena {
         drawing_id: &str,
         closed: bool,
     ) -> CoreResult<String> {
-        let slot = self.slot_mut_writable(handle, "add_path")?;
         let path_id = generate_stable_id();
-        {
-            let glyph = slot
-                .layer
-                .get_glyph_mut(glyph_name)
-                .ok_or_else(|| CoreError::GlyphNotFound(glyph_name.to_string()))?;
-            let drawing = glyph
-                .layers
-                .iter_mut()
-                .find(|d| d.id.as_deref() == Some(drawing_id))
-                .ok_or_else(|| CoreError::DrawingNotFound(drawing_id.to_string()))?;
+        self.mutate_drawing(handle, "add_path", glyph_name, drawing_id, false, |drawing| {
             drawing.shapes.push(Shape::Path(Path {
                 id: Some(path_id.clone()),
                 nodes: Vec::new(),
                 closed,
                 format_specific: Default::default(),
             }));
-        }
+            Ok(())
+        })?;
         Ok(path_id)
     }
 
@@ -1596,7 +1587,6 @@ impl SessionArena {
         drawing_id: &str,
         location: Vec<(String, f64)>,
     ) -> CoreResult<()> {
-        let slot = self.slot_mut_writable(handle, "set_drawing_location")?;
         let mut design_loc = DesignLocation::new();
         for (tag_str, val) in location {
             let tag: fontdrasil::types::Tag = tag_str
@@ -1604,19 +1594,17 @@ impl SessionArena {
                 .map_err(|_| CoreError::InvalidArgument(format!("Invalid axis tag '{tag_str}'")))?;
             design_loc.insert(tag, DesignCoord::new(val));
         }
-        {
-            let glyph = slot
-                .layer
-                .get_glyph_mut(glyph_name)
-                .ok_or_else(|| CoreError::GlyphNotFound(glyph_name.to_string()))?;
-            let drawing = glyph
-                .layers
-                .iter_mut()
-                .find(|d| d.id.as_deref() == Some(drawing_id))
-                .ok_or_else(|| CoreError::DrawingNotFound(drawing_id.to_string()))?;
-            drawing.location = Some(design_loc);
-        }
-        Ok(())
+        self.mutate_drawing(
+            handle,
+            "set_drawing_location",
+            glyph_name,
+            drawing_id,
+            false,
+            |drawing| {
+                drawing.location = Some(design_loc);
+                Ok(())
+            },
+        )
     }
 
     /// Create a feature-variation (bracket) drawing family on `glyph_name`.

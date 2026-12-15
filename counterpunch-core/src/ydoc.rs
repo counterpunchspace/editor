@@ -2085,6 +2085,214 @@ fn any_to_json(any: Any) -> JsonValue {
     }
 }
 
+/// Zero-allocation byte-counting `io::Write` sink for exact-capacity JSON encoding.
+struct CountingWriter(usize);
+
+impl std::io::Write for CountingWriter {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Serialize `val` into an exact-capacity `String` using a zero-alloc counting pass
+/// followed by a single pre-sized write pass (eliminates `Vec` doubling reallocs).
+pub fn to_json_string_presized<T: serde::Serialize + ?Sized>(
+    val: &T,
+) -> Result<String, serde_json::Error> {
+    let mut counter = CountingWriter(0);
+    serde_json::to_writer(&mut counter, val)?;
+    let mut buf = Vec::with_capacity(counter.0);
+    serde_json::to_writer(&mut buf, val)?;
+    Ok(String::from_utf8(buf).expect("serde_json produces valid UTF-8"))
+}
+
+/// CW-71: Zero-DOM streaming `serde::Serialize` wrapper over a `yrs::MapRef`.
+pub struct YMapJsonSer<'a, T: ReadTxn> {
+    pub txn: &'a T,
+    pub map: &'a MapRef,
+}
+
+impl<'a, T: ReadTxn> serde::Serialize for YMapJsonSer<'a, T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut entries: Vec<(&str, Value)> = self.map.iter(self.txn).collect();
+        entries.sort_unstable_by_key(|(k, _)| *k);
+        let mut out = serializer.serialize_map(Some(entries.len()))?;
+        for (k, v) in entries {
+            out.serialize_entry(k, &YValJsonSer { txn: self.txn, val: &v })?;
+        }
+        out.end()
+    }
+}
+
+/// CW-71: Zero-DOM streaming `serde::Serialize` wrapper over a `yrs::ArrayRef`.
+pub struct YArrayJsonSer<'a, T: ReadTxn> {
+    pub txn: &'a T,
+    pub arr: &'a yrs::ArrayRef,
+}
+
+impl<'a, T: ReadTxn> serde::Serialize for YArrayJsonSer<'a, T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut out = serializer.serialize_seq(Some(self.arr.len(self.txn) as usize))?;
+        for v in self.arr.iter(self.txn) {
+            out.serialize_element(&YValJsonSer { txn: self.txn, val: &v })?;
+        }
+        out.end()
+    }
+}
+
+/// CW-71: Zero-DOM streaming `serde::Serialize` wrapper over a `yrs::types::Value`.
+pub struct YValJsonSer<'a, T: ReadTxn> {
+    pub txn: &'a T,
+    pub val: &'a Value,
+}
+
+impl<'a, T: ReadTxn> serde::Serialize for YValJsonSer<'a, T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.val {
+            Value::Any(any) => YAnyJsonSer(any).serialize(serializer),
+            Value::YMap(m) => YMapJsonSer { txn: self.txn, map: m }.serialize(serializer),
+            Value::YArray(a) => YArrayJsonSer { txn: self.txn, arr: a }.serialize(serializer),
+            Value::YText(t) => {
+                use yrs::GetString;
+                serializer.serialize_str(&t.get_string(self.txn))
+            }
+            _ => serializer.serialize_unit(),
+        }
+    }
+}
+
+/// CW-71: Zero-DOM streaming `serde::Serialize` wrapper over a `yrs::Any`.
+pub struct YAnyJsonSer<'a>(pub &'a Any);
+
+impl<'a> serde::Serialize for YAnyJsonSer<'a> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeMap, SerializeSeq};
+        match self.0 {
+            Any::Null | Any::Undefined => serializer.serialize_unit(),
+            Any::Bool(b) => serializer.serialize_bool(*b),
+            Any::Number(n) => {
+                if n.is_finite()
+                    && n.fract() == 0.0
+                    && *n >= (i64::MIN as f64)
+                    && *n <= (i64::MAX as f64)
+                {
+                    serializer.serialize_i64(*n as i64)
+                } else if let Some(num) = serde_json::Number::from_f64(*n) {
+                    num.serialize(serializer)
+                } else {
+                    serializer.serialize_unit()
+                }
+            }
+            Any::BigInt(i) => serializer.serialize_i64(*i),
+            Any::String(s) => serializer.serialize_str(s.as_ref()),
+            Any::Array(arr) => {
+                let mut out = serializer.serialize_seq(Some(arr.len()))?;
+                for item in arr.iter() {
+                    out.serialize_element(&YAnyJsonSer(item))?;
+                }
+                out.end()
+            }
+            Any::Map(map) => {
+                let mut entries: Vec<(&str, &Any)> =
+                    map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+                entries.sort_unstable_by_key(|(k, _)| *k);
+                let mut out = serializer.serialize_map(Some(entries.len()))?;
+                for (k, v) in entries {
+                    out.serialize_entry(k, &YAnyJsonSer(v))?;
+                }
+                out.end()
+            }
+            Any::Buffer(buf) => {
+                let mut out = serializer.serialize_seq(Some(buf.len()))?;
+                for &b in buf.iter() {
+                    out.serialize_element(&b)?;
+                }
+                out.end()
+            }
+        }
+    }
+}
+
+/// CW-71: Stream a `yrs::MapRef` directly to an exact-sized JSON `String` without
+/// allocating an intermediate `serde_json::Value` DOM.
+pub fn ymap_to_json_string<T: ReadTxn>(
+    txn: &T,
+    map: &MapRef,
+) -> Result<String, serde_json::Error> {
+    to_json_string_presized(&YMapJsonSer { txn, map })
+}
+
+/// CW-71: Stream a `yrs::ArrayRef` directly to an exact-sized JSON `String` without
+/// allocating an intermediate `serde_json::Value` DOM.
+pub fn yarray_to_json_string<T: ReadTxn>(
+    txn: &T,
+    arr: &yrs::ArrayRef,
+) -> Result<String, serde_json::Error> {
+    to_json_string_presized(&YArrayJsonSer { txn, arr })
+}
+
+#[cfg(test)]
+mod cw71_streaming_json_tests {
+    use super::*;
+    use yrs::{Array, ArrayPrelim, Doc, Map, MapPrelim, TextPrelim, Transact};
+
+    #[test]
+    fn cw71_streaming_ymap_and_yarray_match_dom_byte_for_byte() {
+        let doc = Doc::with_client_id(1);
+        let map = doc.get_or_insert_map("root");
+        let arr = doc.get_or_insert_array("list");
+        {
+            let mut txn = doc.transact_mut();
+            map.insert(&mut txn, "z_null", Any::Null);
+            map.insert(&mut txn, "a_bool", Any::Bool(true));
+            map.insert(&mut txn, "int_float", Any::Number(42.0));
+            map.insert(&mut txn, "frac_float", Any::Number(3.25));
+            map.insert(&mut txn, "nan_float", Any::Number(f64::NAN));
+            map.insert(&mut txn, "bigint", Any::BigInt(-9007199254740993));
+            map.insert(&mut txn, "str", Any::String("hello \"world\"\n".into()));
+            map.insert(&mut txn, "buf", Any::Buffer(vec![1u8, 2, 255].into()));
+            let mut nested_any_map = HashMap::new();
+            nested_any_map.insert("b".to_string(), Any::Number(2.0));
+            nested_any_map.insert("a".to_string(), Any::String("x".into()));
+            map.insert(&mut txn, "any_map", Any::Map(std::sync::Arc::new(nested_any_map)));
+            map.insert(
+                &mut txn,
+                "any_arr",
+                Any::Array(vec![Any::Undefined, Any::Bool(false), Any::Number(1.5)].into()),
+            );
+            let sub_map = map.insert(&mut txn, "sub_map", MapPrelim::<Any>::new());
+            sub_map.insert(&mut txn, "k2", Any::Number(2.0));
+            sub_map.insert(&mut txn, "k1", Any::String("v1".into()));
+            let sub_arr = map.insert(&mut txn, "sub_arr", ArrayPrelim::<Vec<Any>, Any>::from(vec![]));
+            sub_arr.push_back(&mut txn, Any::Number(10.0));
+            let sub_text = map.insert(&mut txn, "sub_text", TextPrelim::new("feature liga {}"));
+            let _ = sub_text;
+
+            arr.push_back(&mut txn, Any::String("first".into()));
+            let elem_map = arr.push_back(&mut txn, MapPrelim::<Any>::new());
+            elem_map.insert(&mut txn, "zeta", Any::Number(9.0));
+            elem_map.insert(&mut txn, "alpha", Any::Bool(false));
+        }
+        let txn = doc.transact();
+        let expected_map = serde_json::to_string(&ymap_to_json(&txn, &map)).unwrap();
+        let actual_map = ymap_to_json_string(&txn, &map).unwrap();
+        assert_eq!(actual_map, expected_map);
+
+        let expected_arr = serde_json::to_string(&yarray_to_json(&txn, &arr)).unwrap();
+        let actual_arr = yarray_to_json_string(&txn, &arr).unwrap();
+        assert_eq!(actual_arr, expected_arr);
+    }
+}
+
 // ── Exact `change-bridge-ydoc.ts`-compatible Glyph Shard Encoder (Stage 4b) ─
 
 pub fn insert_json_as_ytype(

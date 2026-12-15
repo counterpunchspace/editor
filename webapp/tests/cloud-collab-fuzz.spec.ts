@@ -1126,7 +1126,9 @@ test.describe('cloud collaboration fuzz', () => {
                     `[fuzz-app-memory] heapMb=${end.heapMb.toFixed(1)} endHeapMb=${end.heapMb.toFixed(1)} peakHeapMb=${appMemory.peakHeapMb.toFixed(1)} wasmMb=${end.wasmMb.toFixed(1)} memGrowthMb=${growth.toFixed(1)} wasmGrowthMb=${wasmGrowth.toFixed(1)}${perWin ? ` windows=[${perWin}]` : ''}`
                 );
             };
-            const logWasmPhase = async (phaseLabel: string) => {
+            const logWasmPhase = async (
+                phaseLabel: string
+            ): Promise<{ mMb: number; l1Mb: number }> => {
                 const readMb = (page: Page) =>
                     page
                         .evaluate(() => {
@@ -1142,6 +1144,7 @@ test.describe('cloud collaboration fuzz', () => {
                 console.log(
                     `[fuzz-wasm-phase] ${phaseLabel}: M=${mMb.toFixed(1)}MB L1=${l1Mb.toFixed(1)}MB`
                 );
+                return { mMb, l1Mb };
             };
             let lastConvergedAt = 0;
             let lastConvergedPolls = 0;
@@ -4530,6 +4533,22 @@ test.describe('cloud collaboration fuzz', () => {
                         ));
                     }
                 } else {
+                    const fallbackScoped = baseline
+                        ? (() => {
+                              const {
+                                  touchedDocIds,
+                                  allUrlsMapped: allPrepUrlsMapped
+                              } = extractTouchedRoomDocs(
+                                  prepCountsBefore,
+                                  new Set(roomDocs)
+                              );
+                              return allPrepUrlsMapped
+                                  ? Array.from(
+                                        new Set(['font-core', ...touchedDocIds])
+                                    )
+                                  : null;
+                          })()
+                        : null;
                     ({ rooms, mark } = await settledRoomTrafficStart(
                         mainPage,
                         roomDocs,
@@ -4537,7 +4556,10 @@ test.describe('cloud collaboration fuzz', () => {
                         {
                             quietMs: 150,
                             eventDriven: true,
-                            session: cachedMainRoomSession
+                            session: cachedMainRoomSession,
+                            ...(fallbackScoped
+                                ? { scopedDocIds: fallbackScoped }
+                                : {})
                         }
                     ));
                 }
@@ -5016,30 +5038,39 @@ test.describe('cloud collaboration fuzz', () => {
                         nextLiveByWindow = measured.live;
                     } else if (
                         namesUnchanged &&
-                        socketsOpenedIndices.length === 1
+                        socketsOpenedIndices.length >= 1
                     ) {
-                        // FH-15 / FH-30: When only a single browser context
-                        // opened a socket, map roomTraffic index [0,1,2] to
-                        // [M, O2, I] and refresh only that window's live glyph
-                        // list via liveGlyphNames() so the next step keeps
-                        // targeted prep enabled.
+                        // FH-15 / FH-30 / FH-35: When one or more browser
+                        // contexts opened a socket, map roomTraffic indices
+                        // [0,1,2] to [M, O2, I] and refresh only those
+                        // windows' live glyph lists in parallel via
+                        // liveGlyphNames() so the next step keeps targeted
+                        // prep enabled.
                         const trafficWindows = [
                             windows.find((w) => w.name === 'M')!,
                             windows.find((w) => w.name === 'O2')!,
                             windows.find((w) => w.name === 'I')!
                         ];
-                        const openedWin =
-                            trafficWindows[socketsOpenedIndices[0]];
-                        const refreshedLive = openedWin
-                            ? await liveGlyphNames(openedWin.page)
-                                  .then((list) => [...list].sort())
-                                  .catch(() => null)
-                            : null;
-                        if (refreshedLive) {
-                            nextLiveByWindow = {
-                                ...measured.live,
-                                [openedWin.name]: refreshedLive
-                            };
+                        const refreshedEntries = await Promise.all(
+                            socketsOpenedIndices.map(async (idx) => {
+                                const openedWin = trafficWindows[idx];
+                                if (!openedWin) return null;
+                                const list = await liveGlyphNames(
+                                    openedWin.page
+                                )
+                                    .then((l) => [...l].sort())
+                                    .catch(() => null);
+                                return list
+                                    ? ([openedWin.name, list] as const)
+                                    : null;
+                            })
+                        );
+                        if (refreshedEntries.every((entry) => entry !== null)) {
+                            nextLiveByWindow = { ...measured.live };
+                            for (const entry of refreshedEntries) {
+                                if (entry)
+                                    nextLiveByWindow[entry[0]] = entry[1];
+                            }
                         }
                     }
                     settledTrafficBaseline = {
@@ -6313,19 +6344,23 @@ test.describe('cloud collaboration fuzz', () => {
                 const unexpHelper = 'fuzz.unexp_helper';
                 const cw54Manual = 'fuzz.cw54_manual';
                 const cw54Leaf = 'fuzz.cw54_leaf';
-                // FH-32 (PM-69): Pre-paint `q` on L2 and delay inviteePage's
-                // first GET /shards/glyph/*/state by 250ms so PM-69's
-                // post-replace overview tile refresh is deterministically
+                // FH-32 (PM-69) / FH-34B (CW-68): Pre-paint `q` on L2 and
+                // delay ALL inviteePage GET /shards/glyph/*/state requests
+                // within a 250ms window (while `q`'s GET /live proceeds
+                // immediately) so both CW-68 and PM-69 are deterministically
                 // exercised on every seed.
                 await paintOverviewTiles(inviteeLinkedPage, ['q']);
-                let delayedGlyphStateOnce = false;
+                let pm69DelayWindowUntil = 0;
                 const pm69DelayHandler = async (route: any) => {
-                    if (
-                        !delayedGlyphStateOnce &&
-                        route.request().method() === 'GET'
-                    ) {
-                        delayedGlyphStateOnce = true;
-                        await new Promise((r) => setTimeout(r, 250));
+                    if (route.request().method() === 'GET') {
+                        const now = Date.now();
+                        if (pm69DelayWindowUntil === 0) {
+                            pm69DelayWindowUntil = now + 250;
+                        }
+                        const remaining = pm69DelayWindowUntil - now;
+                        if (remaining > 0) {
+                            await new Promise((r) => setTimeout(r, remaining));
+                        }
                     }
                     await route.continue();
                 };
@@ -13768,6 +13803,7 @@ test.describe('cloud collaboration fuzz', () => {
                             `multipart split (FG-5/CO-1): ${state.window} converged O2 follower M2 width edit behind mid-part WS drop`
                         ).toBe(initialPartedM2Width + followerM2Delta);
                     }
+                    await logWasmPhase('after-Phase-3b-parted-1-ws');
 
                     // Second >1 MiB multipart update on fuzz.parted (FG-2):
                     // switch O2 and M off fuzz.parted so O2 publishes via HTTP
@@ -14183,6 +14219,7 @@ test.describe('cloud collaboration fuzz', () => {
                         mainPartedAfterDelete.shapes,
                         'multipart split: M contour count matches after multipart delete+add'
                     ).toBe(partedDeleteResult.contours);
+                    await logWasmPhase('after-Phase-3b-parted-2-http');
 
                     // FG-1 (Cycle 93): Partial-ACKed multipart deletion WAL
                     // crash/reload recovery (`isRangeDeletedInStore` +
@@ -14663,6 +14700,7 @@ test.describe('cloud collaboration fuzz', () => {
                             () => {}
                         )
                     ]);
+                    await logWasmPhase('after-Phase-3b-parted-3-wal-reload');
                     record(`multipart split: O2 deletes ${partedGlyph}`);
                     await applyFuzzEdit(windows[2].page, {
                         kind: 'glyph-delete',
@@ -14677,7 +14715,9 @@ test.describe('cloud collaboration fuzz', () => {
                 step++;
             }
 
-            await logWasmPhase('after-Phase-3b-parted');
+            const afterPhase3bPartedWasm = await logWasmPhase(
+                'after-Phase-3b-parted'
+            );
             // ── Phase 3b-paged (FG-2 / Cycle 101): multi-page WS initial sync (`hasMore: true` → follow-up `sync-request` → Page 2 `hasMore: false`) + mid-page buffered live frame + deferred single worker reseed ─
             // Compacts font-core first so O2's appliedLogId matches the current
             // checkpoint with zero uncompacted rows/bytes, takes O2 offline
@@ -19241,6 +19281,152 @@ test.describe('cloud collaboration fuzz', () => {
                         ).toBe(false);
                     } finally {
                         o2Page.off('request', onO2EvictedRequest);
+                    }
+                    // FH-34A (CT-32): While O2 is sparse with `q` resident and
+                    // `dieresiscomb` evicted, briefly take O2 offline
+                    // (disconnecting font-core WS), commit a `q/M1` width edit
+                    // on M, reconnect O2, and assert O2 catches up resident
+                    // `q/M1` while `dieresiscomb` stays non-resident with 0
+                    // /state or /live GETs.
+                    const ct32Pre = await o2Page.evaluate(
+                        ({ markDocId }) => {
+                            const bridge = (window as any).patchSyncEngine;
+                            const font = (window as any).currentFontModel;
+                            const qDocId =
+                                bridge?.glyphDocumentIdForName?.('q') ?? null;
+                            return {
+                                qResident: qDocId
+                                    ? bridge?.hasResidentGlyphDocument?.(
+                                          qDocId
+                                      ) === true
+                                    : false,
+                                markResident:
+                                    bridge?.hasResidentGlyphDocument?.(
+                                        markDocId
+                                    ) === true,
+                                qWidthBefore:
+                                    font
+                                        ?.findGlyph?.('q')
+                                        ?.findDrawingById?.('M1')?.width ?? null
+                            };
+                        },
+                        { markDocId: evictedMarkInfo.docId! }
+                    );
+                    if (
+                        ct32Pre.qResident &&
+                        !ct32Pre.markResident &&
+                        ct32Pre.qWidthBefore !== null
+                    ) {
+                        record(
+                            'FH-34A (CT-32): O2 sparse reconnect catches up resident q/M1 while keeping evicted dieresiscomb untouched'
+                        );
+                        const ct32MarkFetches: string[] = [];
+                        const onCt32O2Req = (req: any) => {
+                            const url = req.url();
+                            if (
+                                req.method() === 'GET' &&
+                                url.includes(
+                                    `/shards/glyph/${evictedMarkInfo.glyphId}/`
+                                ) &&
+                                (url.includes('/state') ||
+                                    url.includes('/live'))
+                            ) {
+                                ct32MarkFetches.push(url);
+                            }
+                        };
+                        o2Page.on('request', onCt32O2Req);
+                        try {
+                            await o2Page.context().setOffline(true);
+                            await o2Page.evaluate(() => {
+                                window.dispatchEvent(new Event('offline'));
+                            });
+                            await expect
+                                .poll(
+                                    () =>
+                                        o2Page.evaluate(() => {
+                                            const ls = (window as any)
+                                                .cloudPlugin?.liveSession;
+                                            const ws =
+                                                ls?.liveSocketForDocument?.(
+                                                    'font-core'
+                                                );
+                                            return (
+                                                !ws ||
+                                                ws.readyState !== WebSocket.OPEN
+                                            );
+                                        }),
+                                    { timeout: 10000, intervals: [50, 100, 200] }
+                                )
+                                .toBe(true);
+                            const ct32ExpectedWidth = ct32Pre.qWidthBefore + 7;
+                            await mainPage.evaluate(async (nextWidth) => {
+                                const w = window as any;
+                                const bridge = w.patchSyncEngine;
+                                bridge.beginTransaction(
+                                    'FH-34A CT-32 q/M1 width edit',
+                                    null,
+                                    {
+                                        compileChangeSource: 'property-panel',
+                                        compileEditType: 'width'
+                                    }
+                                );
+                                try {
+                                    const qM1 = w.currentFontModel
+                                        .findGlyph('q')
+                                        ?.findDrawingById?.('M1');
+                                    if (qM1) qM1.width = nextWidth;
+                                } finally {
+                                    bridge.endTransaction();
+                                }
+                                await bridge.waitForPendingCloudCommits?.();
+                            }, ct32ExpectedWidth);
+                            await o2Page.context().setOffline(false);
+                            await o2Page.evaluate(() => {
+                                window.dispatchEvent(new Event('online'));
+                            });
+                            await expect
+                                .poll(
+                                    () =>
+                                        o2Page.evaluate(
+                                            () =>
+                                                (window as any).currentFontModel
+                                                    ?.findGlyph?.('q')
+                                                    ?.findDrawingById?.('M1')
+                                                    ?.width ?? null
+                                        ),
+                                    {
+                                        timeout: 30000,
+                                        intervals: [50, 100, 250],
+                                        message:
+                                            'FH-34A (CT-32): O2 caught up resident q/M1 width after sparse reconnect'
+                                    }
+                                )
+                                .toBe(ct32ExpectedWidth);
+                            await new Promise<void>((r) => setTimeout(r, 200));
+                            const ct32MarkStillEvicted = await o2Page.evaluate(
+                                (docId) =>
+                                    (
+                                        window as any
+                                    ).patchSyncEngine?.hasResidentGlyphDocument?.(
+                                        docId
+                                    ) === true,
+                                evictedMarkInfo.docId!
+                            );
+                            expect(
+                                ct32MarkFetches,
+                                'FH-34A (CT-32): O2 issued 0 /state or /live GETs for evicted dieresiscomb on reconnect'
+                            ).toEqual([]);
+                            expect(
+                                ct32MarkStillEvicted,
+                                'FH-34A (CT-32): dieresiscomb remained non-resident on O2 after reconnect'
+                            ).toBe(false);
+                        } finally {
+                            await o2Page
+                                .context()
+                                .setOffline(false)
+                                .catch(() => {});
+                            o2Page.off('request', onCt32O2Req);
+                        }
                     }
                     // Cycle 59 FG-1 (P0 sparse Rust FONT_CACHE merge coverage):
                     // while fuzz.sparse_tomb and fuzz.sparse_ren1 are evicted on
@@ -39122,7 +39308,15 @@ test.describe('cloud collaboration fuzz', () => {
             }
             expect(freshErrors).toEqual([]);
             logAppTimings();
-            await logWasmPhase('after-Phase-5');
+            const afterPhase5Wasm = await logWasmPhase('after-Phase-5');
+            expect(
+                afterPhase5Wasm.mMb - afterPhase3bPartedWasm.mMb,
+                'FH-33: M WASM linear memory growth across Phases 3b-paged..5 <= 8 MB'
+            ).toBeLessThanOrEqual(8);
+            expect(
+                afterPhase5Wasm.l1Mb - afterPhase3bPartedWasm.l1Mb,
+                'FH-33: L1 WASM linear memory growth across Phases 3b-paged..5 <= 8 MB'
+            ).toBeLessThanOrEqual(8);
             await logAppMemory();
             record(`done: ${items.length} edits, seed ${SEED}`);
         } catch (error) {

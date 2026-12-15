@@ -45,8 +45,8 @@ import {
 import { getGlyphRenamePreflightErrors } from './rename-glyphs-preflight';
 import { ArrowAdjustableTextInput } from './arrow-adjustable-text-input';
 import {
-    applyKerningGroupMembership,
     buildEditViewKerningGroupSide,
+    commitKerningGroupMembershipEdit,
     formatKerningGroupKindLabel,
     renderKerningGroupWidget,
     type KerningPairSide
@@ -2918,39 +2918,15 @@ class GlyphOverview extends GlyphOverviewView {
         groupName: string,
         include: boolean
     ): void {
-        const fontModel = window.currentFontModel;
-        if (!fontModel || glyphNames.length === 0) {
-            return;
-        }
-
-        try {
-            const bridge = window.patchSyncEngine;
-            const changed = runBridgeTransaction(
-                bridge,
-                include
-                    ? 'Add kern group membership'
-                    : 'Remove kern group membership',
-                null,
-                {
-                    compileChangeSource: 'keyboard-kerning-groups',
-                    compileEditType: 'kerning-groups'
-                },
-                () =>
-                    applyKerningGroupMembership(
-                        fontModel,
-                        pairSide,
-                        glyphNames,
-                        groupName,
-                        include
-                    )
-            );
-            if (!changed) {
-                return;
-            }
-        } catch (error) {
-            reportRefusedEdit(error);
-        }
-
+        const changed = commitKerningGroupMembershipEdit(
+            window.currentFontModel,
+            pairSide,
+            glyphNames,
+            groupName,
+            include,
+            () => this.updatePropertyPanel()
+        );
+        if (!changed) return;
         this.updatePropertyPanel();
     }
 

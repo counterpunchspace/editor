@@ -3002,24 +3002,46 @@ export async function handleCommittedChangeRefresh(
             typeof window.fontCompilation?.isSharedMemoryUnifiedMode ===
                 'function' &&
             window.fontCompilation.isSharedMemoryUnifiedMode() === true;
-        let settledWorkerCachePromise: Promise<void> | null;
-        if (canRefreshBeforeWorkerSync) {
-            const workerSettledPromise =
-                awaitCommittedWorkerCacheSettled(awaitWorkerSync);
-            workerSettledPromise.catch(() => undefined);
-            const canvasRefreshPromise = refreshCanvasFromCommittedModelSync(
+        const refreshOptsWithReplay = {
+            ...refreshOptions,
+            ...(replayTargets.length > 0
+                ? { workerReplayTargets: replayTargets }
+                : {})
+        };
+        const readWorkerCacheUpdatePromise = (): Promise<void> | null =>
+            (
+                window.fontManager as
+                    | { workerCacheUpdatePromise?: Promise<void> | null }
+                    | undefined
+            )?.workerCacheUpdatePromise ?? null;
+        const runCanvasRefresh = (
+            extraOpts?: Parameters<typeof refreshCanvasFromCommittedModelSync>[2]
+        ): Promise<void> =>
+            refreshCanvasFromCommittedModelSync(
                 undefined,
                 undefined,
-                {
-                    ...refreshOptions,
-                    beforeWorkerFetch: () => workerSettledPromise,
-                    ...(replayTargets.length > 0
-                        ? { workerReplayTargets: replayTargets }
-                        : {})
-                }
+                extraOpts
+                    ? { ...refreshOptsWithReplay, ...extraOpts }
+                    : refreshOptsWithReplay
             ).then(() => {
                 reapplyIdleViewLockAfterModelSync(appliedIdleViewLock);
             });
+        const canParallelizeNonExact =
+            isUndoRedoPacket ||
+            (!isRemote &&
+                !requiresBackgroundDrawingRefresh &&
+                workerSyncAllowsPipeline);
+        let settledWorkerCachePromise: Promise<void> | null;
+        let pendingCanvasRefresh: Promise<void> | null = null;
+        if (canRefreshBeforeWorkerSync || (canParallelizeNonExact && canPipelineCompile)) {
+            const workerSettledPromise =
+                awaitCommittedWorkerCacheSettled(awaitWorkerSync);
+            workerSettledPromise.catch(() => undefined);
+            const canvasRefreshPromise = canRefreshBeforeWorkerSync
+                ? runCanvasRefresh({
+                      beforeWorkerFetch: () => workerSettledPromise
+                  })
+                : workerSettledPromise.then(() => runCanvasRefresh());
             if (canPipelineCompile) {
                 await Promise.all([
                     canvasRefreshPromise,
@@ -3031,97 +3053,15 @@ export async function handleCommittedChangeRefresh(
             }
             await canvasRefreshPromise;
             await workerSettledPromise;
-            settledWorkerCachePromise =
-                (
-                    window.fontManager as
-                        | { workerCacheUpdatePromise?: Promise<void> | null }
-                        | undefined
-                )?.workerCacheUpdatePromise ?? null;
-        } else if (
-            isUndoRedoPacket ||
-            (!isRemote &&
-                !requiresBackgroundDrawingRefresh &&
-                workerSyncAllowsPipeline)
-        ) {
-            if (canPipelineCompile) {
-                const workerSettledPromise =
-                    awaitCommittedWorkerCacheSettled(awaitWorkerSync);
-                workerSettledPromise.catch(() => undefined);
-                const canvasRefreshPromise = workerSettledPromise
-                    .then(() =>
-                        refreshCanvasFromCommittedModelSync(
-                            undefined,
-                            undefined,
-                            {
-                                ...refreshOptions,
-                                ...(replayTargets.length > 0
-                                    ? { workerReplayTargets: replayTargets }
-                                    : {})
-                            }
-                        )
-                    )
-                    .then(() => {
-                        reapplyIdleViewLockAfterModelSync(appliedIdleViewLock);
-                    });
-                await Promise.all([
-                    canvasRefreshPromise,
-                    workerSettledPromise,
-                    requestCompile(changeSource, editType)
-                ]);
-                compileCompleted = true;
-                return;
-            }
-            await awaitCommittedWorkerCacheSettled(awaitWorkerSync);
-            settledWorkerCachePromise =
-                (
-                    window.fontManager as
-                        | { workerCacheUpdatePromise?: Promise<void> | null }
-                        | undefined
-                )?.workerCacheUpdatePromise ?? null;
-            const canvasRefreshPromise = refreshCanvasFromCommittedModelSync(
-                undefined,
-                undefined,
-                {
-                    ...refreshOptions,
-                    ...(replayTargets.length > 0
-                        ? { workerReplayTargets: replayTargets }
-                        : {})
-                }
-            ).then(() => {
-                reapplyIdleViewLockAfterModelSync(appliedIdleViewLock);
-            });
-            if (
-                !(await awaitCommittedEditingCompileReady(
-                    isUndoRedoPacket,
-                    awaitWorkerSync,
-                    settledWorkerCachePromise
-                ))
-            ) {
-                await canvasRefreshPromise;
-                window.glyphCanvas?.clearIdleViewLock?.();
-                return;
-            }
-            await Promise.all([
-                canvasRefreshPromise,
-                requestCompile(changeSource, editType)
-            ]);
-            compileCompleted = true;
-            return;
+            settledWorkerCachePromise = readWorkerCacheUpdatePromise();
         } else {
             await awaitCommittedWorkerCacheSettled(awaitWorkerSync);
-            settledWorkerCachePromise =
-                (
-                    window.fontManager as
-                        | { workerCacheUpdatePromise?: Promise<void> | null }
-                        | undefined
-                )?.workerCacheUpdatePromise ?? null;
-            await refreshCanvasFromCommittedModelSync(undefined, undefined, {
-                ...refreshOptions,
-                ...(replayTargets.length > 0
-                    ? { workerReplayTargets: replayTargets }
-                    : {})
-            });
-            reapplyIdleViewLockAfterModelSync(appliedIdleViewLock);
+            settledWorkerCachePromise = readWorkerCacheUpdatePromise();
+            if (canParallelizeNonExact) {
+                pendingCanvasRefresh = runCanvasRefresh();
+            } else {
+                await runCanvasRefresh();
+            }
         }
         if (
             !(await awaitCommittedEditingCompileReady(
@@ -3130,10 +3070,18 @@ export async function handleCommittedChangeRefresh(
                 settledWorkerCachePromise
             ))
         ) {
+            if (pendingCanvasRefresh) await pendingCanvasRefresh;
             window.glyphCanvas?.clearIdleViewLock?.();
             return;
         }
-        await requestCompile(changeSource, editType);
+        if (pendingCanvasRefresh) {
+            await Promise.all([
+                pendingCanvasRefresh,
+                requestCompile(changeSource, editType)
+            ]);
+        } else {
+            await requestCompile(changeSource, editType);
+        }
         compileCompleted = true;
     } finally {
         if (appliedIdleViewLock && !compileCompleted)
