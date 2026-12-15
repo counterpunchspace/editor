@@ -790,21 +790,30 @@ export class RustYrsDoc {
             }
         }
     }
+    private static readonly NETWORK_APPLY_ORIGINS: ReadonlySet<unknown> =
+        new Set<unknown>(['system-remote', 'peer-remote', 'cloud-remote']);
     private _applyImpl = (
         u: Uint8Array,
         orig: unknown,
-        applyFn: () => void
+        applyFn: () => unknown
     ): void => {
         if (!u.byteLength) return;
         const tUpd = this._ls.update.size > 0,
             tAfter = this._ls.afterTransaction.size > 0;
-        const svB = tAfter ? this.encodeStateVector() : null,
-            noop = tAfter ? this.isUpdateNoop(u) : false;
-        const rec = tUpd && !this._txnRec;
+        const svB = tAfter ? this.encodeStateVector() : null;
+        // Network/remote applies never need `observe_update_v1` diff re-encoding
+        // (saves ~1.85 MiB transient WASM buffers per apply, CW-59). Local/worker
+        // applies still diff so over-broad worker state bytes never re-travel.
+        const rec =
+            tUpd &&
+            !this._txnRec &&
+            !RustYrsDoc.NETWORK_APPLY_ORIGINS.has(orig);
         if (rec) b().yrs_doc_begin_txn(this.handle);
         let delta: Uint8Array = u;
+        let didChange = true;
         try {
-            applyFn();
+            const res = applyFn();
+            didChange = res === undefined ? true : Boolean(res);
         } finally {
             if (rec && !this._destroyed) {
                 try {
@@ -814,14 +823,18 @@ export class RustYrsDoc {
                 }
             }
         }
-        if (tUpd && !this._destroyed && (!rec || delta.byteLength > 2))
+        if (
+            tUpd &&
+            !this._destroyed &&
+            (rec ? delta.byteLength > 2 : didChange)
+        )
             for (const l of [...this._ls.update])
                 (l as (u: Uint8Array, o: unknown, d: RustYrsDoc) => void)(
                     rec ? delta : u,
                     orig,
                     this
                 );
-        if (svB) this._emitAfter(orig, svB, noop ? undefined : u);
+        if (svB) this._emitAfter(orig, svB, didChange ? u : undefined);
     };
     encodeState = (sv?: Uint8Array): Uint8Array =>
         sv?.byteLength

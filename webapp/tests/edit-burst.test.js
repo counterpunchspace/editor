@@ -880,4 +880,61 @@ describe('PatchSyncEngine edit bursts', () => {
         await bridge.flushPendingCloudSends();
         expect(receivedDependsOn).toContainEqual(['dep-a', 'dep-b', 'dep-c']);
     });
+
+    it('CT-28: _stageHeldCloudPacket merges and retains dependsOn across staged packets in a run', async () => {
+        const stagedDeps = [];
+        window.cloudPlugin.stageHeldCloudUpdate = jest.fn(
+            async (_u, _e, _d, _r, deps) => {
+                stagedDeps.push(deps);
+                return true;
+            }
+        );
+        const docId = 'glyph:id-a';
+        const makeMsg = (seq) => ({
+            schemaVersion: 1,
+            transactionId: `tx-stage-${seq}`,
+            localSequence: seq,
+            roomSequence: null,
+            baseRevision: null,
+            changes: [{ op: 'set', path: 'glyphs.A:layers.layer-1:width' }],
+            metadata: {
+                editType: 'outline',
+                changedGlyphNames: ['A'],
+                changedLayerIds: ['layer-1'],
+                workerReplayTargets: [],
+                historyItemId: `h-stage-${seq}`,
+                historyAction: 'change',
+                undoScope: 'layer'
+            },
+            source: 'test',
+            label: 'Nudge',
+            summary: 'Nudge',
+            windowId: 'burst-test',
+            timestamp: 2000 + seq
+        });
+        const ydoc = new Y.Doc();
+        ydoc.getMap('m').set('k', 1);
+        const update = Y.encodeStateAsUpdate(ydoc);
+
+        bridge._stageHeldCloudPacket({
+            kind: 'local',
+            documentId: docId,
+            update,
+            envelope: makeMsg(1),
+            entries: [],
+            dependsOn: ['dep-1']
+        });
+        bridge._stageHeldCloudPacket({
+            kind: 'local',
+            documentId: docId,
+            update,
+            envelope: makeMsg(2),
+            entries: [],
+            dependsOn: ['dep-1', 'dep-2']
+        });
+        const entry = [...bridge._stagedHeld.values()][0];
+        await entry.written;
+        expect(entry.dependsOn).toEqual(['dep-1', 'dep-2']);
+        expect(stagedDeps).toEqual([['dep-1'], ['dep-1', 'dep-2']]);
+    });
 });

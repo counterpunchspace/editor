@@ -27,7 +27,7 @@ export interface CollabTraceState {
     sequence?: number;
 }
 
-const MAX_ENTRIES = 5000;
+const MAX_ENTRIES = 1000;
 
 function traceState(): CollabTraceState | null {
     const state =

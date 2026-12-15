@@ -12,6 +12,7 @@ use smol_str::SmolStr;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Deref;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use wasm_bindgen::prelude::*;
 
@@ -35,6 +36,10 @@ static LAYER_CACHE: Mutex<Option<LayerCache>> = Mutex::new(None);
 // Reverse component map: base glyph name -> set of composite glyph names that reference it.
 // Built lazily from OUTLINE_CACHE results (which contain flattened shapes).
 static COMPONENT_DEPENDENTS: Mutex<Option<HashMap<String, HashSet<String>>>> = Mutex::new(None);
+
+// CW-53: Monotonic epoch bumped on every cache invalidation so in-flight
+// outline/overview computations never persist stale results over newer data.
+static OUTLINE_CACHE_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 const MAX_OUTLINE_CACHE_ENTRIES: usize = 150;
 const MAX_OVERVIEW_BINARY_CACHE_ENTRIES: usize = 150;
@@ -128,15 +133,19 @@ fn ensure_layer_cache_for_key(cache_key: &str) -> RefCell<HashMap<String, Arc<La
 
 fn persist_layer_cache(
     cache_key: &str,
+    start_epoch: u64,
     initial_len: usize,
     layer_cache: &RefCell<HashMap<String, Arc<Layer>>>,
 ) {
     let incoming = std::mem::take(&mut *layer_cache.borrow_mut());
-    if incoming.is_empty() {
+    if incoming.is_empty() || OUTLINE_CACHE_EPOCH.load(Ordering::Acquire) != start_epoch {
         return;
     }
 
     let mut cache_guard = crate::lock_unpoisoned(&LAYER_CACHE);
+    if OUTLINE_CACHE_EPOCH.load(Ordering::Acquire) != start_epoch {
+        return;
+    }
     if cache_guard
         .as_ref()
         .map_or(true, |cache| cache.cache_key != cache_key)
@@ -324,6 +333,7 @@ pub fn outline_cache_memory_stats() -> (u64, usize, u64, usize) {
 
 /// Clear all caches (call when font changes)
 pub fn clear_outline_cache() {
+    OUTLINE_CACHE_EPOCH.fetch_add(1, Ordering::AcqRel);
     {
         let mut cache = crate::lock_unpoisoned(&OUTLINE_CACHE);
         *cache = None;
@@ -359,6 +369,7 @@ pub fn clear_outline_cache_for_glyphs<'a>(glyph_names: impl IntoIterator<Item = 
     if to_invalidate.is_empty() {
         return;
     }
+    OUTLINE_CACHE_EPOCH.fetch_add(1, Ordering::AcqRel);
 
     {
         let mut deps = crate::lock_unpoisoned(&COMPONENT_DEPENDENTS);
@@ -466,16 +477,22 @@ fn invalidate_layer_cache_if_key_changed(current_key: &str) {
 
 struct LayerCacheGuard<'a> {
     cache_key: &'a str,
+    start_epoch: u64,
     initial_len: usize,
     layers: RefCell<HashMap<String, Arc<Layer>>>,
 }
 
 impl<'a> LayerCacheGuard<'a> {
     fn take(cache_key: &'a str) -> Self {
+        Self::take_with_epoch(cache_key, OUTLINE_CACHE_EPOCH.load(Ordering::Acquire))
+    }
+
+    fn take_with_epoch(cache_key: &'a str, start_epoch: u64) -> Self {
         let layers = ensure_layer_cache_for_key(cache_key);
         let initial_len = layers.borrow().len();
         Self {
             cache_key,
+            start_epoch,
             initial_len,
             layers,
         }
@@ -484,7 +501,12 @@ impl<'a> LayerCacheGuard<'a> {
 
 impl Drop for LayerCacheGuard<'_> {
     fn drop(&mut self) {
-        persist_layer_cache(self.cache_key, self.initial_len, &self.layers);
+        persist_layer_cache(
+            self.cache_key,
+            self.start_epoch,
+            self.initial_len,
+            &self.layers,
+        );
     }
 }
 
@@ -629,6 +651,7 @@ where
     if glyph_names.is_empty() {
         return Ok(empty_output());
     }
+    let start_epoch = OUTLINE_CACHE_EPOCH.load(Ordering::Acquire);
     let normalized_location = normalize_location_json(location_json);
     let current_layer_cache_key = layer_cache_key(normalized_location, false, "");
 
@@ -661,8 +684,8 @@ where
         let font: &babelfont::Font = &font_ref;
         let (_, design_location) =
             parse_userspace_location(font, normalized_location).map_err(|e| JsValue::from_str(&e))?;
-        // Wrap persistent layer cache in RAII guard so early `?` errors never drop it (CW-36).
-        let layer_cache_guard = LayerCacheGuard::take(&current_layer_cache_key);
+        // Wrap persistent layer cache in RAII guard so early `?` errors never drop it (CW-36, CW-53).
+        let layer_cache_guard = LayerCacheGuard::take_with_epoch(&current_layer_cache_key, start_epoch);
         let layer_cache = &layer_cache_guard.layers;
         new_results.reserve(glyphs_to_process.len());
         let mut composite_dep_entries: Vec<(&str, Arc<Layer>)> = Vec::new();
@@ -708,7 +731,9 @@ where
 
         // CW-05: drop LAYER_CACHE guard before locking COMPONENT_DEPENDENTS / result cache.
         drop(layer_cache_guard);
-        if !composite_dep_entries.is_empty() {
+        if !composite_dep_entries.is_empty()
+            && OUTLINE_CACHE_EPOCH.load(Ordering::Acquire) == start_epoch
+        {
             let dep_refs: Vec<(&str, &Layer)> = composite_dep_entries
                 .iter()
                 .map(|(name, layer)| (*name, layer.as_ref()))
@@ -717,9 +742,21 @@ where
         }
     }
 
-    // Insert newly computed results, assemble output from borrowed slices, and
-    // evict LRU overflow afterward so a batch never drops its own results.
+    // CW-53: If an invalidation or location switch occurred while computing,
+    // skip persisting stale entries into `cache_mutex` while still returning
+    // the freshly computed results to the caller.
     let mut cache_guard = crate::lock_unpoisoned(cache_mutex);
+    let cache_stale = OUTLINE_CACHE_EPOCH.load(Ordering::Acquire) != start_epoch
+        || cache_guard
+            .as_ref()
+            .is_some_and(|c| !cache_matches(c, normalized_location));
+    if cache_stale {
+        let mut temp_map: HashMap<String, V> = HashMap::with_capacity(new_results.len());
+        for (name, value) in new_results {
+            temp_map.insert(name, value);
+        }
+        return Ok(assemble(glyph_names, &temp_map));
+    }
     let cache = cache_guard.get_or_insert_with(|| new_cache(normalized_location));
     let (entries, order) = cache.entries_mut();
     for (name, value) in new_results {
@@ -2299,6 +2336,39 @@ mod tests {
         let (outline_bytes, outline_entries, _, _) = outline_cache_memory_stats();
         assert_eq!(outline_entries, 1);
         assert!(outline_bytes > 0);
+        clear_outline_cache();
+    }
+
+    #[test]
+    fn cw53_in_flight_invalidation_skips_persisting_stale_outline_and_layer_cache() {
+        clear_outline_cache();
+        let mut font = babelfont::Font::new();
+        let mut master = babelfont::Master::new("Regular", "M1", DesignLocation::new());
+        master.metrics.insert(babelfont::MetricType::Ascender, 800);
+        font.masters.push(master);
+        let mut glyph = babelfont::Glyph::new("A");
+        let mut layer = Layer::new(600.0);
+        layer.id = Some("M1".to_string());
+        layer.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        glyph.layers.push(layer);
+        font.glyphs.push(glyph);
+
+        let names = vec!["A".to_string()];
+        // Simulate a concurrent invalidation occurring while `load_font` is running.
+        let font_arc = Arc::new(font);
+        let json = get_glyphs_outlines_lazy(&names, "{}", true, |_| {
+            clear_outline_cache();
+            Ok(Arc::clone(&font_arc))
+        })
+        .expect("caller still receives computed results");
+        let parsed: Vec<JsonValue> = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0]["name"], "A");
+
+        // Stale results must NOT have been persisted into OUTLINE_CACHE or LAYER_CACHE.
+        let (_, outline_entries, _, layer_entries) = outline_cache_memory_stats();
+        assert_eq!(outline_entries, 0, "CW-53: stale outline must not be persisted");
+        assert_eq!(layer_entries, 0, "CW-53: stale layer must not be persisted");
         clear_outline_cache();
     }
 }

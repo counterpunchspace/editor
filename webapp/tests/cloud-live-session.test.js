@@ -2181,7 +2181,11 @@ describe('CloudLiveSession', () => {
             )
         ).toThrow('read-only');
         await session._replayPendingHttpWal();
-        expect([...session._iterHttpOutboxes()].length).toBe(0);
+        expect(
+            [...session._transportStates.values()].filter((s) =>
+                session._outboxOfState(s)
+            ).length
+        ).toBe(0);
         expect(kept).toEqual([3]);
         session.disconnect();
     });

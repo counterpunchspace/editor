@@ -8800,4 +8800,148 @@ describe('automatic composite recomposition on removeShape and component.referen
         expect(font.findGlyph('B').drawings[0].width).toBe(777);
         expect(font.findGlyph('A').drawings[0].width).toBe(555);
     });
+
+    test('PM-57: Path._splitOpenPathAtNode mints fresh id on split path and duplicated boundary node', () => {
+        const font = Font.fromData({
+            upm: 1000,
+            axes: [],
+            masters: [
+                {
+                    id: 'm1',
+                    name: { en: 'Regular' },
+                    location: {},
+                    metrics: {},
+                    kerning: {},
+                    guides: []
+                }
+            ],
+            instances: [],
+            glyphs: [
+                {
+                    name: 'A',
+                    category: 'Base',
+                    exported: true,
+                    codepoints: [65],
+                    layers: [
+                        {
+                            id: 'l1',
+                            width: 500,
+                            master: { type: 'DefaultForMaster', master: 'm1' },
+                            shapes: [
+                                {
+                                    id: 'path-orig',
+                                    closed: false,
+                                    nodes: [
+                                        { id: 'n0', x: 0, y: 0, nodetype: 'Move' },
+                                        { id: 'n1', x: 100, y: 0, nodetype: 'Line' },
+                                        { id: 'n2', x: 200, y: 0, nodetype: 'Line' }
+                                    ]
+                                }
+                            ],
+                            anchors: []
+                        }
+                    ]
+                }
+            ],
+            names: { family_name: { en: 'PM-57 Test' } },
+            note: '',
+            date: '2026-04-12',
+            features: {},
+            first_kern_groups: {},
+            second_kern_groups: {},
+            custom_ot_values: [],
+            variation_sequences: [],
+            format_specific: {}
+        });
+
+        const path = font.findGlyph('A').drawings[0].paths[0];
+        const second = path._splitOpenPathAtNode(1);
+        expect(second).not.toBeNull();
+        expect(second.id).toBeTruthy();
+        expect(second.id).not.toBe('path-orig');
+        expect(second.closed).toBe(false);
+        expect(second.nodes).toHaveLength(2);
+        expect(second.nodes[0].id).toBeTruthy();
+        expect(second.nodes[0].id).not.toBe('n1');
+        expect(second.nodes[1].id).toBeTruthy();
+    });
+
+    test('PM-58: deleting a glyph or array item clears/evicts stale read-window entries', () => {
+        const font = Font.fromData({
+            upm: 1000,
+            axes: [],
+            masters: [
+                {
+                    id: 'm1',
+                    name: { en: 'Regular' },
+                    location: {},
+                    metrics: {},
+                    kerning: {},
+                    guides: []
+                }
+            ],
+            instances: [],
+            glyphs: [
+                {
+                    name: 'A',
+                    category: 'Base',
+                    exported: true,
+                    codepoints: [65],
+                    layers: [
+                        {
+                            id: 'l1',
+                            width: 500,
+                            master: { type: 'DefaultForMaster', master: 'm1' },
+                            shapes: [],
+                            anchors: [
+                                { id: 'a0', name: 'top', x: 100, y: 700 },
+                                { id: 'a1', name: 'bottom', x: 100, y: 0 }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    name: 'B',
+                    category: 'Base',
+                    exported: true,
+                    codepoints: [66],
+                    layers: [
+                        {
+                            id: 'l1',
+                            width: 600,
+                            master: { type: 'DefaultForMaster', master: 'm1' },
+                            shapes: [],
+                            anchors: []
+                        }
+                    ]
+                }
+            ],
+            names: { family_name: { en: 'PM-58 Test' } },
+            note: '',
+            date: '2026-04-12',
+            features: {},
+            first_kern_groups: {},
+            second_kern_groups: {},
+            custom_ot_values: [],
+            variation_sequences: [],
+            format_specific: {}
+        });
+
+        // Warm read window for both glyphs.
+        expect(font.findGlyph('A').drawings[0].width).toBe(500);
+        expect(font.findGlyph('B').drawings[0].width).toBe(600);
+        expect(font.findGlyph('A').drawings[0].anchors).toHaveLength(2);
+
+        // Delete anchor via array proxy writeValueAtPath(undefined) -> must not leave sparse hole.
+        const docView = font.getRustDocView();
+        docView.glyphs[0].layers[0].anchors[0] = undefined;
+        expect(docView.glyphs[0].layers[0].anchors.length).toBe(1);
+        expect(docView.glyphs[0].layers[0].anchors[0].name).toBe('bottom');
+
+        // Delete glyph 0 via writeValueAtPath(undefined) -> must clear shifted glyph read window.
+        docView.glyphs[0] = undefined;
+        expect(docView.glyphs.length).toBe(1);
+        expect(docView.glyphs[0].name).toBe('B');
+        expect(docView.glyphs[0].layers[0].width).toBe(600);
+    });
 });

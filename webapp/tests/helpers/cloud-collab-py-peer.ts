@@ -105,6 +105,7 @@ export type PyPeerFaultReport = {
         network_error?: boolean | string | null;
         clientTransactionId?: string | null;
     }>;
+    postLiveTxnIds?: string[];
     roomTokenRequests: number;
     remainingRules: number;
 };
@@ -716,6 +717,17 @@ export class CloudCollabPyPeer {
         await this.sendCommand<{ ok: true }>({
             cmd: 'set_faults',
             rules
+        });
+    }
+
+    async setPartLimits(
+        maxPartBytes: number | null,
+        targetPartBytes: number | null
+    ): Promise<void> {
+        await this.sendCommand<{ ok: true }>({
+            cmd: 'set_part_limits',
+            max_part_bytes: maxPartBytes,
+            target_part_bytes: targetPartBytes
         });
     }
 

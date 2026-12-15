@@ -608,14 +608,6 @@ export class CloudLiveSession {
             if (adapter) yield [documentId, adapter];
         }
     }
-    private *_iterHttpOutboxes(): IterableIterator<
-        [string, HttpDocumentOutbox]
-    > {
-        for (const [documentId, state] of this._transportStates) {
-            const outbox = this._outboxOfState(state);
-            if (outbox) yield [documentId, outbox];
-        }
-    }
     private _outboxOfState(
         state: GlyphTransportState | undefined
     ): HttpDocumentOutbox | undefined {

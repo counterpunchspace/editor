@@ -303,11 +303,9 @@ describe('Mega-Round 36 sync/model audit fixes', () => {
             expect(s1).not.toBe(cached1);
 
             const s2 = engine.encodeDocumentState();
-            const s3 = engine.encodeStateDiff(new Uint8Array());
-            expect(cacheSpy).toHaveBeenCalledTimes(3);
+            expect(cacheSpy).toHaveBeenCalledTimes(2);
             expect(engine._encodedDocCache.get(engine.yDoc)).toBe(cached1);
             expect(Array.from(s2)).toEqual(Array.from(s1));
-            expect(Array.from(s3)).toEqual(Array.from(s1));
 
             // Mutating a returned copy must not corrupt the cached bytes.
             const originalFirstByte = s1[0];

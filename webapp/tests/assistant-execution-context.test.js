@@ -1,5 +1,4 @@
 const {
-    assertAssistantFontEditAllowed,
     getActiveAssistantPythonExecution,
     isAssistantPythonExecutionActive,
     runAssistantPythonExecution,
@@ -9,7 +8,7 @@ const {
 describe('assistant execution context', () => {
     afterEach(() => setActiveAssistantPythonExecution(null));
 
-    test('rejects persistent font edits during a frozen read-only prompt', () => {
+    test('tracks active read-only prompt metadata', () => {
         setActiveAssistantPythonExecution({
             id: 'prompt-1',
             allowFontEdits: false,
@@ -18,19 +17,17 @@ describe('assistant execution context', () => {
 
         expect(isAssistantPythonExecutionActive()).toBe(true);
         expect(getActiveAssistantPythonExecution()?.id).toBe('prompt-1');
-        expect(assertAssistantFontEditAllowed).toThrow(
-            'Assistant font editing is disabled for this prompt'
-        );
+        expect(getActiveAssistantPythonExecution()?.allowFontEdits).toBe(false);
     });
 
-    test('allows persistent font edits only when the frozen prompt permits them', () => {
+    test('tracks editable prompt metadata', () => {
         setActiveAssistantPythonExecution({
             id: 'prompt-2',
             allowFontEdits: true,
             historySummary: 'Adjust the width'
         });
 
-        expect(assertAssistantFontEditAllowed).not.toThrow();
+        expect(getActiveAssistantPythonExecution()?.allowFontEdits).toBe(true);
     });
 
     test('serializes assistant Python executions and clears their active context', async () => {

@@ -289,7 +289,7 @@ describe('GitHub adapter', () => {
         expect(commitCall.body.message).toBe('Update Font');
         expect(commitCall.body.parents).toEqual(['head-1']);
 
-        expect(github.hasPendingChanges()).toBe(false);
+        expect(github.pendingTargets()).toHaveLength(0);
     });
 
     test('never commits without a target branch', async () => {

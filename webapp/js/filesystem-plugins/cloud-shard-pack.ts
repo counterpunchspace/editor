@@ -9,7 +9,8 @@ import {
     SEED_PACK_MAX_BYTES,
     LARGE_SHARD_BYTES,
     PACK_FRAME_TYPE,
-    encodePackFrame
+    encodePackFrame,
+    partitionPackItems as generatedPartitionPackItems
 } from '../generated/collab-protocol-pack';
 
 export {
@@ -78,35 +79,12 @@ export function partitionPackItems<T>(
     maxItems: number,
     maxBytes: number
 ): T[][] {
-    const itemCap = Math.min(maxItems, PACK_MAX_SHARDS);
-    const batches: T[][] = [];
-    let current: T[] = [];
-    let bytes = 0;
-    const flush = () => {
-        if (current.length) {
-            batches.push(current);
-            current = [];
-            bytes = 0;
-        }
-    };
-    for (const item of items) {
-        const size = byteLengthOf(item);
-        if (size >= LARGE_SHARD_BYTES) {
-            flush();
-            batches.push([item]);
-            continue;
-        }
-        if (
-            current.length &&
-            (current.length >= itemCap || bytes + size > maxBytes)
-        ) {
-            flush();
-        }
-        current.push(item);
-        bytes += size;
-    }
-    flush();
-    return batches;
+    return generatedPartitionPackItems(
+        items,
+        byteLengthOf,
+        Math.min(maxItems, PACK_MAX_SHARDS),
+        maxBytes
+    ) as T[][];
 }
 
 /**

@@ -812,21 +812,6 @@ export function isCatalogTombstone(
     return catalog?.[glyphId]?.deleted === true;
 }
 
-export function catalogAcceptsGlyphWrite(
-    catalog: Record<string, GlyphCatalogEntry> | undefined,
-    glyphId: string,
-    generation?: number
-): boolean {
-    const entry = catalog?.[glyphId];
-    if (!entry || entry.deleted === true) {
-        return false;
-    }
-    if (generation == null) {
-        return true;
-    }
-    return (entry.generation || 0) === generation;
-}
-
 export function incompleteCloudSeedReason(
     fontJson: Record<string, unknown>
 ): string | null {

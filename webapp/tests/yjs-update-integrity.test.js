@@ -5,9 +5,9 @@ const {
     ClockGapError,
     isDocumentBroken,
     assertDocumentWritable,
-    BrokenDocumentError,
-    isCompleteDocumentState
+    BrokenDocumentError
 } = require('../js/yjs-update-integrity');
+const { isCompleteDocumentStateV1 } = require('../js/rust-yrs');
 
 function docWithClient(clientID) {
     const doc = new Y.Doc();
@@ -128,7 +128,7 @@ describe('assertUpdateIntegrates', () => {
     });
 });
 
-describe('isCompleteDocumentState', () => {
+describe('isCompleteDocumentStateV1', () => {
     function newGlyph(clientID) {
         const doc = docWithClient(clientID);
         doc.transact(() => {
@@ -143,7 +143,7 @@ describe('isCompleteDocumentState', () => {
     test('a new glyph’s first packet is its complete state', () => {
         const doc = newGlyph(1);
         expect(
-            isCompleteDocumentState(Y.encodeStateAsUpdate(doc), 'glyph:g')
+            isCompleteDocumentStateV1(Y.encodeStateAsUpdate(doc), 'glyph:g')
         ).toBe(true);
     });
 
@@ -153,12 +153,12 @@ describe('isCompleteDocumentState', () => {
         Y.applyUpdate(other, Y.encodeStateAsUpdate(doc));
         const updates = captureUpdates(other);
         other.getMap('glyph').set('category', 'Mark');
-        expect(isCompleteDocumentState(updates[0], 'glyph:g')).toBe(false);
+        expect(isCompleteDocumentStateV1(updates[0], 'glyph:g')).toBe(false);
     });
 
     test('bytes that do not decode are not a complete state', () => {
         expect(
-            isCompleteDocumentState(new Uint8Array([1, 2, 3]), 'glyph:g')
+            isCompleteDocumentStateV1(new Uint8Array([1, 2, 3]), 'glyph:g')
         ).toBe(false);
     });
 });

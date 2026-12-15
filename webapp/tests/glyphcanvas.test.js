@@ -5646,63 +5646,6 @@ describe('GlyphCanvas property panel metrics edits', () => {
         }
     });
 
-    test('reapplyActiveEditedGlyphAdvanceAfterShape preserves HarfBuzz advances', () => {
-        const drawing = { width: 494 };
-
-        canvas.outlineEditor.active = true;
-        canvas.outlineEditor.selectedDrawingId = 'layer-1';
-        canvas.outlineEditor.parseGlyphStack = jest.fn(() => [
-            { glyphName: 'a' }
-        ]);
-        canvas.getCurrentDrawingModel = jest.fn(() => drawing);
-        canvas.getCurrentGlyphName = jest.fn(() => 'a');
-        canvas.textRunEditor.intrinsicGlyphAdvances = new Map(
-            canvas.textRunEditor.glyphNameBuffer.map((visibleGlyphName) => [
-                visibleGlyphName,
-                font
-                    .findGlyph(visibleGlyphName)
-                    .findDrawingByStationId(masterId).width
-            ])
-        );
-        canvas.textRunEditor.refreshGlyphAdvanceDeltasLive = jest.fn(
-            () => true
-        );
-
-        expect(canvas.reapplyActiveEditedGlyphAdvanceAfterShape()).toBe(false);
-        expect(
-            canvas.textRunEditor.refreshGlyphAdvanceDeltasLive
-        ).not.toHaveBeenCalled();
-    });
-
-    test('reapplyActiveEditedGlyphAdvanceAfterShape preserves HarfBuzz advances for anchor edits', () => {
-        const originalLastEditType = fontManager.lastEditType;
-
-        try {
-            canvas.outlineEditor.active = true;
-            canvas.outlineEditor.selectedDrawingId = 'layer-1';
-            canvas.outlineEditor.parseGlyphStack = jest.fn(() => [
-                { glyphName: 'a' }
-            ]);
-            canvas.getCurrentDrawingModel = jest.fn(() => ({
-                width: 494,
-                master: { master: 'M0' }
-            }));
-            canvas.getCurrentGlyphName = jest.fn(() => 'a');
-            canvas.textRunEditor.refreshGlyphAdvancesLive = jest.fn(() => true);
-
-            fontManager.lastEditType = 'anchor';
-
-            expect(canvas.reapplyActiveEditedGlyphAdvanceAfterShape()).toBe(
-                false
-            );
-            expect(
-                canvas.textRunEditor.refreshGlyphAdvancesLive
-            ).not.toHaveBeenCalled();
-        } finally {
-            fontManager.lastEditType = originalLastEditType;
-        }
-    });
-
     test('feature toggles in edit mode fetch layer data for the reshaped active glyph', async () => {
         const currentFontSpy = jest
             .spyOn(fontManager, 'currentFont', 'get')
@@ -6860,7 +6803,6 @@ describe('GlyphCanvas property panel metrics edits', () => {
         canvas.textRunEditor.rebuildEditingFontNameToGid = jest.fn();
         canvas.textRunEditor.shapeText = jest.fn();
         canvas.axesManager.updateAxesUI = jest.fn().mockResolvedValue();
-        canvas.reapplyActiveEditedGlyphAdvanceAfterShape = jest.fn();
         canvas.updatePropertiesUI = jest.fn().mockResolvedValue();
 
         await canvas.setFont(new Uint8Array([1, 2, 3]).buffer, {
@@ -6871,9 +6813,6 @@ describe('GlyphCanvas property panel metrics edits', () => {
         expect(canvas.textRunEditor.setFont).toHaveBeenCalledTimes(1);
         expect(canvas.axesManager.updateAxesUI).toHaveBeenCalledTimes(1);
         expect(canvas.textRunEditor.shapeText).toHaveBeenCalledWith(true);
-        expect(
-            canvas.reapplyActiveEditedGlyphAdvanceAfterShape
-        ).not.toHaveBeenCalled();
         expect(canvas.updatePropertiesUI).not.toHaveBeenCalled();
     });
 
@@ -17783,7 +17722,6 @@ describe('Text-mode kerning property panel', () => {
             canvas.viewportManager.panX = 100;
 
             canvas.textRunEditor.updateCursorVisualPosition();
-            expect(canvas.getTextModeKerningPanAnchorFontX()).toBe(120);
 
             const beforeRightScreenX =
                 canvas.viewportManager.fontToScreenCoordinates(120, 0).x;
@@ -17888,7 +17826,6 @@ describe('Text-mode kerning property panel', () => {
             canvas.viewportManager.panX = 100;
 
             canvas.textRunEditor.updateCursorVisualPosition();
-            expect(canvas.getTextModeKerningPanAnchorFontX()).toBe(0);
 
             const beforeLeftScreenX =
                 canvas.viewportManager.fontToScreenCoordinates(0, 0).x;
@@ -20368,8 +20305,11 @@ describe('OutlineEditor exact selected layers', () => {
         stationToggle.click();
 
         expect(selectDrawingSpy).not.toHaveBeenCalled();
-        expect(canvas.outlineEditor.getUnlinkedDrawingIdsForGlyph('A')).toEqual(
-            new Set(['master-layer'])
+        expect(
+            canvas.outlineEditor.isDrawingLinked('master-layer', 'A')
+        ).toBe(false);
+        expect(canvas.outlineEditor.isDrawingLinked('brace-layer', 'A')).toBe(
+            true
         );
         expect(summaryToggle.getAttribute('data-linked')).toBe('false');
         expect(stationToggle.getAttribute('data-linked')).toBe('false');
@@ -20377,17 +20317,23 @@ describe('OutlineEditor exact selected layers', () => {
 
         summaryToggle.click();
 
-        expect(canvas.outlineEditor.getUnlinkedDrawingIdsForGlyph('A')).toEqual(
-            new Set()
-        );
+        expect(
+            canvas.outlineEditor.areAllDrawingsLinked(
+                ['master-layer', 'brace-layer'],
+                'A'
+            )
+        ).toBe(true);
         expect(summaryToggle.getAttribute('data-linked')).toBe('true');
         expect(stationToggle.getAttribute('data-linked')).toBe('true');
         expect(braceToggle.getAttribute('data-linked')).toBe('true');
 
         summaryToggle.click();
 
-        expect(canvas.outlineEditor.getUnlinkedDrawingIdsForGlyph('A')).toEqual(
-            new Set(['master-layer', 'brace-layer'])
+        expect(
+            canvas.outlineEditor.isDrawingLinked('master-layer', 'A')
+        ).toBe(false);
+        expect(canvas.outlineEditor.isDrawingLinked('brace-layer', 'A')).toBe(
+            false
         );
         expect(summaryToggle.getAttribute('data-linked')).toBe('false');
         expect(stationToggle.getAttribute('data-linked')).toBe('false');
@@ -22482,18 +22428,13 @@ describe('OutlineEditor per-layer selection memory', () => {
             false
         );
         expect(canvas.outlineEditor.isDrawingLinked('layer-2', 'A')).toBe(true);
-        expect(canvas.outlineEditor.getUnlinkedDrawingIdsForGlyph('A')).toEqual(
-            new Set(['layer-1'])
-        );
-        expect(canvas.outlineEditor.getUnlinkedDrawingIdsForGlyph('B')).toEqual(
-            new Set(['layer-2'])
+        expect(canvas.outlineEditor.isDrawingLinked('layer-2', 'B')).toBe(
+            false
         );
 
         canvas.outlineEditor.setDrawingLinked('layer-1', true, 'A');
 
-        expect(canvas.outlineEditor.getUnlinkedDrawingIdsForGlyph('A')).toEqual(
-            new Set()
-        );
+        expect(canvas.outlineEditor.isDrawingLinked('layer-1', 'A')).toBe(true);
         expect(canvas.outlineEditor.isDrawingLinked('layer-3', 'A')).toBe(true);
     });
 

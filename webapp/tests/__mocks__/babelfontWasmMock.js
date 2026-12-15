@@ -214,11 +214,6 @@ initBabelfontWasm.init_ydoc_from_state = jest.fn((stateUpdate) => {
     Y.applyUpdate(storedYDoc, new Uint8Array(stateUpdate));
     updateStoredFontJsonFromYDoc();
 });
-initBabelfontWasm.seed_ydoc = jest.fn((stateUpdate) => {
-    storedYDoc = new Y.Doc();
-    Y.applyUpdate(storedYDoc, new Uint8Array(stateUpdate));
-    updateStoredFontJsonFromYDoc();
-});
 initBabelfontWasm.store_font = jest.fn((json) => {
     storedFontJson = json;
     storedYDoc = null;

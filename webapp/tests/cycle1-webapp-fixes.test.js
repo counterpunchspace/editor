@@ -93,40 +93,6 @@ function makeSimpleFontData() {
 }
 
 describe('Cycle 1 Webapp Fixes', () => {
-    describe('PM-2: Font.applyDelta post-deletion glyph indexing', () => {
-        test('removing the first glyph in trial updates remaining glyphs at their shifted indices without corruption', () => {
-            const font = new Font(makeSimpleFontData());
-            try {
-                const trial = font.copy();
-                try {
-                    trial.removeGlyph('A');
-                    const trialB = trial.findGlyph('B');
-                    const trialC = trial.findGlyph('C');
-                    expect(trialB).toBeTruthy();
-                    expect(trialC).toBeTruthy();
-                    trialB.drawings[0].width = 777;
-                    trialC.drawings[0].width = 888;
-                    trial.addGlyph('D');
-                    trial.findGlyph('D').drawings[0].width = 555;
-
-                    const changed = font.applyDelta(trial, 'Test trial delta');
-                    expect(changed).toEqual(
-                        expect.arrayContaining(['A', 'B', 'C', 'D'])
-                    );
-                } finally {
-                    trial.close();
-                }
-
-                expect(font.glyphs.map((g) => g.name)).toEqual(['B', 'C', 'D']);
-                expect(font.findGlyph('A')).toBeUndefined();
-                expect(font.findGlyph('B').drawings[0].width).toBe(777);
-                expect(font.findGlyph('C').drawings[0].width).toBe(888);
-                expect(font.findGlyph('D').drawings[0].width).toBe(555);
-            } finally {
-                font.close();
-            }
-        });
-    });
 
     describe('CT-6: PatchSyncEngine detached RustDoc handle lifecycle', () => {
         test('prepareDetachedSeedShards closes its detached RustDoc handle on completion and on error without closing live Font handle', () => {

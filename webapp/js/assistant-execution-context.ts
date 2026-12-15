@@ -67,11 +67,3 @@ export function awaitActiveAssistantPythonExecutionSettled(): Promise<void> {
 export function isAssistantPythonExecutionActive(): boolean {
     return activeAssistantPythonExecution !== null;
 }
-
-export function assertAssistantFontEditAllowed(): void {
-    if (activeAssistantPythonExecution?.allowFontEdits === false) {
-        throw new Error(
-            'Assistant font editing is disabled for this prompt. You may inspect font data or change editor UI state, but you cannot modify the font.'
-        );
-    }
-}

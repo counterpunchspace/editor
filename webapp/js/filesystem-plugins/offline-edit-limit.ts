@@ -52,13 +52,6 @@ export class OfflineEditLimit {
         return this._level;
     }
 
-    /** Time since the connection dropped, or null while connected. */
-    get disconnectedForMs(): number | null {
-        return this._disconnectedSince === null
-            ? null
-            : this._now() - this._disconnectedSince;
-    }
-
     noteStatus(status: string): void {
         if (status === 'connected') {
             this._noteConnected();

@@ -95,8 +95,7 @@ const {
     GLYPH_SYNC_MAP_KEY,
     GLYPH_SYNC_REVISION_KEY,
     glyphDocumentId,
-    hydrateSparseGlyphsToFixedPoint,
-    routePathToDocumentId
+    hydrateSparseGlyphsToFixedPoint
 } = require('../js/filesystem-plugins/cloud-document-set');
 const Y = require('yjs');
 const {
@@ -2389,7 +2388,6 @@ describe('cloud document set', () => {
         expect(
             encoded.some((shard) => shard.documentId.startsWith('glyph:'))
         ).toBe(true);
-        expect(routePathToDocumentId(['upm'])).toBe(FONT_CORE_DOCUMENT_ID);
         const assembled = set.assembleFontJson();
         expect(assembled.glyphs[0].name).toBe('A');
         expect(assembled.glyphs[0].id).toBeTruthy();
@@ -3826,8 +3824,7 @@ describe('catalog tombstones and published hydrate pair', () => {
     const {
         liveCatalogGlyphIds,
         listOverviewGlyphRecords,
-        isCatalogTombstone,
-        catalogAcceptsGlyphWrite
+        isCatalogTombstone
     } = require('../js/filesystem-plugins/cloud-glyph-catalog');
     // Published-pair / migration helpers removed in Phase 2.
 
@@ -3854,9 +3851,6 @@ describe('catalog tombstones and published hydrate pair', () => {
         expect(owned.glyphCatalog['id-b'].generation).toBe(1);
         expect(liveCatalogGlyphIds(owned.glyphCatalog)).toEqual(['id-a']);
         expect(isCatalogTombstone(owned.glyphCatalog, 'id-b')).toBe(true);
-        expect(catalogAcceptsGlyphWrite(owned.glyphCatalog, 'id-b', 0)).toBe(
-            false
-        );
     });
 
     it('does not tombstone a live catalog glyph a single-glyph patch cannot see yet', () => {

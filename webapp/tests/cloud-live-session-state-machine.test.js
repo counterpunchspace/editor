@@ -298,7 +298,11 @@ describe('CloudLiveSession GlyphTransportState state machine', () => {
             holdHandoffPublish(true);
             await session.flushPendingHttpPublishes();
             expect(session.getGlyphTransportState('glyph:g1')).toBeUndefined();
-            expect([...session._iterHttpOutboxes()].length).toBe(0);
+            expect(
+                [...session._transportStates.values()].filter((s) =>
+                    session._outboxOfState(s)
+                ).length
+            ).toBe(0);
         } finally {
             session.disconnect();
         }
@@ -554,7 +558,11 @@ describe('CloudLiveSession GlyphTransportState state machine', () => {
                 'font-deps'
             ]);
             expect(session.liveDocumentIds().length).toBe(2);
-            expect([...session._iterHttpOutboxes()].length).toBe(0);
+            expect(
+                [...session._transportStates.values()].filter((s) =>
+                    session._outboxOfState(s)
+                ).length
+            ).toBe(0);
 
             // Dropping the errored glyph clears its state and error projection.
             await session.syncLiveDocumentIds([]);

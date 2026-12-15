@@ -43,6 +43,8 @@ PACK_BATCH_SIZE = 256
 ROOM_TOKEN_REFRESH_AGE_SECONDS = 12 * 60.0
 TRANSIENT_HTTP_STATUS_CODES = (429, 500, 502, 503, 504)
 TRANSIENT_RETRY_DELAYS = (0.15, 0.35, 0.75, 1.5)
+_MAX_PART_BYTES = 1048576 - 1024
+_TARGET_PART_BYTES = 1048576 // 2
 
 
 def decode_collab_live_frames(data: bytes) -> list[bytes]:
@@ -410,8 +412,8 @@ class CloudSession:
         using canonical Rust `counterpunch_core::update_split::split_yjs_update_v1`
         so the Durable Object validator/compactor memory cap is never exceeded.
         """
-        max_part_bytes = 1048576 - 1024
-        target_part_bytes = 1048576 // 2
+        max_part_bytes = _MAX_PART_BYTES
+        target_part_bytes = _TARGET_PART_BYTES
         if len(update_bytes) > max_part_bytes:
             parts = _core.split_yjs_update(update_bytes, target_part_bytes, max_part_bytes)
             if not parts:
@@ -427,6 +429,11 @@ class CloudSession:
             if mp_cached is not None and mp_cached[1] == part_hashes:
                 base_txn_id, _cached_hashes, start_index = mp_cached
             else:
+                # CT-27: Purge any stale multipart/per-part state for this shard before starting a new batch.
+                for key in [k for k in self._inflight_multipart if k[0] == shard_id]:
+                    self._inflight_multipart.pop(key, None)
+                for key in [k for k in self._inflight_push_seq if k[0] == shard_id]:
+                    self._inflight_push_seq.pop(key, None)
                 base_txn_id = f"{self.client_id}:{self.seq + 1}:{uuid.uuid4().hex[:8]}"
                 start_index = 0
                 self._inflight_multipart[mp_key] = (base_txn_id, part_hashes, 0)
@@ -442,6 +449,11 @@ class CloudSession:
                 self._inflight_multipart[mp_key] = (base_txn_id, part_hashes, part_index + 1)
             self._inflight_multipart.pop(mp_key, None)
             return last_res
+        # CT-27: Single-part push purges any stale multipart state for this shard.
+        for key in [k for k in self._inflight_multipart if k[0] == shard_id]:
+            self._inflight_multipart.pop(key, None)
+        for key in [k for k in self._inflight_push_seq if k[0] == shard_id and k[2] > 1]:
+            self._inflight_push_seq.pop(key, None)
         return self._push_single_shard_update(shard_id, update_bytes)
 
     def _push_single_shard_update(
@@ -459,7 +471,7 @@ class CloudSession:
         inflight_key = (shard_id, part_index, part_total)
         update_sha256 = hashlib.sha256(update_bytes).hexdigest()
         cached = self._inflight_push_seq.get(inflight_key)
-        if cached is not None:
+        if cached is not None and (base_txn_id is None or cached[1] == base_txn_id):
             assigned_seq, cached_txn_id, cached_sha256 = cached
             if cached_sha256 == update_sha256:
                 root_txn_id = cached_txn_id

@@ -213,9 +213,10 @@ describe('Sidebearing center anchoring matrix', () => {
     });
 
     test('mouse sidebearing drag clears a preview anchor from an earlier interaction', () => {
-        expect(
-            canvas.outlineEditor.capturePendingSidebearingBboxCenterAnchor()
-        ).toBe(true);
+        canvas.outlineEditor._pendingSidebearingBboxCenterAnchorScreen = {
+            x: 100,
+            y: 100
+        };
 
         canvas.outlineEditor.hoveredSidebearingHandle = {
             side: 'left',

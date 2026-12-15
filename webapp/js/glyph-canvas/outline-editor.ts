@@ -1943,15 +1943,6 @@ export class OutlineEditor {
             .get(resolvedGlyphName)
             ?.has(drawingId);
     }
-    getUnlinkedDrawingIdsForGlyph(
-        glyphName: string | null = null
-    ): Set<string> {
-        const resolvedGlyphName = this.resolveDrawingLinkGlyphName(glyphName);
-        if (!resolvedGlyphName) return new Set<string>();
-        return new Set(
-            this.unlinkedDrawingIdsByGlyphName.get(resolvedGlyphName) || []
-        );
-    }
     areAllDrawingsLinked(
         drawingIds: string[],
         glyphName: string | null = null
@@ -6269,12 +6260,6 @@ export class OutlineEditor {
     clearIdleLiveSidebearingPreview(): void {
         if (this.isLiveSidebearingInteractionActive()) return;
         this.resetLiveSidebearingRefreshState();
-    }
-    capturePendingSidebearingBboxCenterAnchor(): boolean {
-        const anchor = this.getBoundingBoxCenterScreenPosition();
-        if (!anchor) return false;
-        this._pendingSidebearingBboxCenterAnchorScreen = anchor;
-        return true;
     }
     clearPendingSidebearingBboxCenterAnchor(): void {
         this._pendingSidebearingBboxCenterAnchorScreen = null;
@@ -13336,24 +13321,6 @@ export class OutlineEditor {
         const first = contour.nodes[0];
         const last = contour.nodes[lastIndex];
         return first.x === last.x && first.y === last.y;
-    }
-    /**
-     * While dragging a single endpoint of an open path, snap it onto
-     * the opposite endpoint when close enough to allow closing on mouseup.
-     * Skipped when the endpoints were already coincident at drag start.
-     */
-    _checkOpenPathEndpointSnap(): void {
-        this.isSnappedToCloseOpenPath = false;
-        this._snappedOpenPathEndpointTarget = null;
-        const primaryPos = this._getPrimaryDragNodePos();
-        if (!primaryPos) return;
-        const bestTarget = this.findOpenPathEndpointSnapTarget(
-            primaryPos.x,
-            primaryPos.y
-        );
-        if (!bestTarget) return;
-        this.isSnappedToCloseOpenPath = true;
-        this._snappedOpenPathEndpointTarget = bestTarget;
     }
     _updateDraggedTransientAnchor(deltaX: number, deltaY: number): void {
         if (!this.isDraggingTransientAnchor || !this._transientDrag) return;

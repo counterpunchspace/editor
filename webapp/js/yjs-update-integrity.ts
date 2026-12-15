@@ -239,14 +239,6 @@ export function assertCompleteGlyphState(
     }
 }
 
-export function isCompleteDocumentState(
-    update: Uint8Array,
-    documentId: string
-): boolean {
-    clearBrokenDocumentRust(documentId);
-    return isCompleteDocumentStateV1(update, documentId);
-}
-
 if (typeof window !== 'undefined') {
     (
         window as Window & {

@@ -508,7 +508,11 @@ describe('Mega-Round 40 cloud-collab audit fixes', () => {
 
                 expect(onReadOnly).toHaveBeenCalled();
                 expect(onWriteAccessLost).toHaveBeenCalledWith(1);
-                expect([...session._iterHttpOutboxes()].length).toBe(0);
+                expect(
+                    [...session._transportStates.values()].filter((s) =>
+                        session._outboxOfState(s)
+                    ).length
+                ).toBe(0);
                 expect(session.readOnly).toBe(true);
             } finally {
                 global.fetch = originalFetch;

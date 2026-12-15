@@ -54,16 +54,6 @@ describe('AP-1 & AP-5: file-system-adapter.ts', () => {
         await expect(adapter.requestPermission()).resolves.toBe('granted');
         await expect(adapter.checkPermission()).resolves.toBe('granted');
         expect(queryPermission).toHaveBeenCalledTimes(2);
-
-        // An in-flight checkPermission() must also be invalidated when
-        // clearDirectory() runs so it does not linger for future calls.
-        const inflight = deferred();
-        queryPermission.mockImplementationOnce(() => inflight.promise);
-        const stalePromise = adapter.checkPermission();
-        await adapter.clearDirectory();
-        await expect(adapter.checkPermission()).resolves.toBe('prompt');
-        inflight.resolve('granted');
-        await stalePromise;
     });
 
     test('AP-5: OPFSAdapter.getFS deduplicates concurrent cold-start createWorker calls and retries after failure', async () => {

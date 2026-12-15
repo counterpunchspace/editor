@@ -179,22 +179,6 @@ describe('Mega-Round 37 collab audit fixes (#1709.1–.8)', () => {
             expect(disconnectSpy).toHaveBeenCalledTimes(1);
             expect(fetchMock).toHaveBeenCalled();
         });
-
-        test('leaveAsset disconnects active session when currentFont is absent', async () => {
-            const plugin = new CloudPlugin();
-            plugin._activeAssetId = 'asset-leave';
-            jest.spyOn(plugin, '_ensureCloudUser').mockResolvedValue({
-                id: 'u1'
-            });
-            const disconnectSpy = jest
-                .spyOn(plugin, 'disconnectFromRoom')
-                .mockImplementation(() => {});
-            jest.spyOn(plugin, 'removeMember').mockResolvedValue();
-
-            await plugin.leaveAsset('asset-leave');
-
-            expect(disconnectSpy).toHaveBeenCalledTimes(1);
-        });
     });
 
     describe('#1709.4: Avoid scanning non-resident revision tokens on reconnect catch-up (CT-89 preserved)', () => {

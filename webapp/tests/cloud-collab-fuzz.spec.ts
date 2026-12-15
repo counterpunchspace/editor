@@ -6277,12 +6277,20 @@ test.describe('cloud collaboration fuzz', () => {
                 record(
                     `glyph lifecycle: M adds ${referencing} referencing ${added}`
                 );
+                // FH-23 (CW-46/CW-47): Add a temporary unexported helper
+                // (`exported = false`, component `a`) referenced by `q` and
+                // nudge `a/M1`, letting the existing Phase 2c `checkAll()`
+                // verify `editing === fresh` + `compareBinaryWithModel`.
+                const unexpHelper = 'fuzz.unexp_helper';
                 await mainPage.evaluate(
-                    async ({ target, comp }) => {
+                    async ({ target, comp, helper }) => {
                         const w = window as any;
                         const font = w.currentFontModel;
                         const bridge = w.patchSyncEngine;
                         font.addGlyph(comp, 'Base');
+                        if (!font.findGlyph(helper)) {
+                            font.addGlyph(helper, 'Base');
+                        }
                         bridge.beginTransaction(
                             'Add referenced glyph links',
                             null,
@@ -6292,6 +6300,37 @@ test.describe('cloud collaboration fuzz', () => {
                             }
                         );
                         try {
+                            const helperGlyph = font.findGlyph(helper);
+                            if (helperGlyph) {
+                                helperGlyph.exported = false;
+                                for (const drawing of helperGlyph.drawings ??
+                                    []) {
+                                    drawing.addComponent('a', {
+                                        translation: [0, 0],
+                                        scale: [1, 1],
+                                        rotation: 0,
+                                        skew: [0, 0]
+                                    });
+                                }
+                            }
+                            const qGlyph = font.findGlyph('q');
+                            for (const drawing of qGlyph?.drawings ?? []) {
+                                if (!drawing.isBackground) {
+                                    drawing.addComponent(helper, {
+                                        translation: [0, 0],
+                                        scale: [1, 1],
+                                        rotation: 0,
+                                        skew: [0, 0]
+                                    });
+                                }
+                            }
+                            const aM1 = font
+                                .findGlyph('a')
+                                ?.findDrawingById?.('M1');
+                            const aNode = aM1?.shapes?.[0]?.asPath?.()?.nodes?.[0];
+                            if (aNode) {
+                                aNode.x = Number(aNode.x) + 1;
+                            }
                             const compGlyph = font.findGlyph(comp);
                             for (const drawing of compGlyph.drawings ?? []) {
                                 drawing.addComponent(target, {
@@ -6344,7 +6383,7 @@ test.describe('cloud collaboration fuzz', () => {
                         }
                         await bridge.waitForPendingCloudCommits?.();
                     },
-                    { target: added, comp: referencing }
+                    { target: added, comp: referencing, helper: unexpHelper }
                 );
                 await expectPresence(
                     'referencing added',
@@ -6355,6 +6394,38 @@ test.describe('cloud collaboration fuzz', () => {
                     expectChange: true
                 });
                 expect(snapshot.deps[referencing]?.[added]).toBe('both');
+                // Clean up FH-23 temporary unexported helper before rename.
+                await mainPage.evaluate(async (helper) => {
+                    const w = window as any;
+                    const font = w.currentFontModel;
+                    const bridge = w.patchSyncEngine;
+                    bridge.beginTransaction(
+                        'Remove temporary unexported helper reference',
+                        null,
+                        {
+                            compileChangeSource: 'component-property',
+                            compileEditType: null
+                        }
+                    );
+                    try {
+                        const qGlyph = font.findGlyph('q');
+                        for (const drawing of qGlyph?.drawings ?? []) {
+                            const shapes = drawing.shapes ?? [];
+                            for (let i = shapes.length - 1; i >= 0; i--) {
+                                const comp = shapes[i]?.asComponent?.();
+                                if (comp?.reference === helper) {
+                                    drawing.removeShape(i);
+                                }
+                            }
+                        }
+                    } finally {
+                        bridge.endTransaction();
+                    }
+                    if (font.findGlyph(helper)) {
+                        font.deleteGlyphs([helper]);
+                    }
+                    await bridge.waitForPendingCloudCommits?.();
+                }, unexpHelper);
                 // Another browser renames it while the adding window has it.
                 record(`glyph lifecycle: O2 renames ${added} to ${renamed}`);
                 await ownerSecondPage.evaluate(
@@ -16449,6 +16520,81 @@ test.describe('cloud collaboration fuzz', () => {
                                 [...a2PostTxnIds][0],
                                 'FH-11 (a2) FH-18a: mutated-payload retry minted a fresh clientTransactionId !== a1TxnId'
                             ).not.toBe(a1TxnId);
+
+                            // FH-22 (CT-26): Multi-part push retry — force 2+
+                            // parts on o/M1, inject one 503 on part 2 (skipping
+                            // part 1), and verify part 1 is sent only once while
+                            // part 2's retry reuses the same base_txn_id prefix.
+                            record(
+                                'FH-11 (a3) FH-22: Py multi-part push retry on part 2 preserves base_txn_id without resending part 1'
+                            );
+                            await pyPeer.setPartLimits(120, 80);
+                            try {
+                                await pyPeer.setFaults([
+                                    {
+                                        method: 'POST',
+                                        url_contains: '/live',
+                                        status: 503,
+                                        body: {
+                                            code: 'temporarily_unavailable',
+                                            retryable: true
+                                        },
+                                        headers: { 'Retry-After': '0.05' },
+                                        skip_first: 1,
+                                        remaining: 1
+                                    }
+                                ]);
+                                const a3Res =
+                                    await pyPeer.applyBidirectionalEdit(
+                                        'concurrent_anchor_only',
+                                        {
+                                            glyph: 'o',
+                                            drawing: 'M1',
+                                            anchor: 'fuzz_py_ct26_part',
+                                            x: 280,
+                                            y: 520
+                                        }
+                                    );
+                                expect(
+                                    a3Res.push.pushed_shards.length,
+                                    'FH-11 (a3) FH-22: multi-part retry pushed shard'
+                                ).toBeGreaterThan(0);
+                                const a3Report = await pyPeer.getFaultReport({
+                                    clear: true
+                                });
+                                expect(
+                                    a3Report.remainingRules,
+                                    'FH-11 (a3) FH-22: part-2 503 fault consumed'
+                                ).toBe(0);
+                                const a3Txns = a3Report.postLiveTxnIds ?? [];
+                                const part1Txns = a3Txns.filter((id) =>
+                                    id.includes('#part-1/')
+                                );
+                                expect(
+                                    part1Txns.length,
+                                    'FH-11 (a3) FH-22: #part-1/ was sent only once'
+                                ).toBe(1);
+                                const basePrefix = part1Txns[0].split('#part-')[0];
+                                const a3InjectedPost = a3Report.injected.find(
+                                    (f) => f.method === 'POST'
+                                );
+                                expect(
+                                    a3InjectedPost?.clientTransactionId?.startsWith(
+                                        basePrefix
+                                    ),
+                                    'FH-11 (a3) FH-22: failed part-2 retry reused the same base_txn_id prefix'
+                                ).toBe(true);
+                                expect(
+                                    a3Txns.every((id) =>
+                                        id.startsWith(basePrefix)
+                                    ),
+                                    'FH-11 (a3) FH-22: all parts + retry share the same base_txn_id prefix'
+                                ).toBe(true);
+                            } finally {
+                                await pyPeer
+                                    .setPartLimits(null, null)
+                                    .catch(() => {});
+                            }
                         } finally {
                             await pyPeer.clearFaults().catch(() => {});
                         }
@@ -30416,9 +30562,45 @@ test.describe('cloud collaboration fuzz', () => {
                                     const holdPending =
                                         w.patchSyncEngine?._cloudHold?.hasPending?.() ===
                                         true;
+                                    // FH-21 (CT-24): Verify held font-core
+                                    // packet / staged WAL row preserves
+                                    // non-empty dependsOn.
+                                    const heldFontCoreDeps = (() => {
+                                        const heldMap =
+                                            w.patchSyncEngine?._cloudHold
+                                                ?._pendingByKey;
+                                        if (heldMap instanceof Map) {
+                                            for (const entry of heldMap.values()) {
+                                                const packets =
+                                                    entry?.packets ?? [];
+                                                for (const pkt of packets) {
+                                                    if (
+                                                        pkt?.documentId ===
+                                                            'font-core' &&
+                                                        Array.isArray(
+                                                            pkt?.dependsOn
+                                                        ) &&
+                                                        pkt.dependsOn.length > 0
+                                                    ) {
+                                                        return true;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        const walRows =
+                                            w.cloudPlugin?._liveSession?._wal?.recordsFor?.(
+                                                'font-core'
+                                            ) ?? [];
+                                        return walRows.some(
+                                            (r: any) =>
+                                                Array.isArray(r?.dependsOn) &&
+                                                r.dependsOn.length > 0
+                                        );
+                                    })();
                                     return {
                                         matchedWidth: width === expectedWidth,
-                                        holdPending
+                                        holdPending,
+                                        heldFontCoreDeps
                                     };
                                 },
                                 {
@@ -30430,39 +30612,102 @@ test.describe('cloud collaboration fuzz', () => {
                             timeout: 5000,
                             intervals: [5, 10, 15, 25],
                             message:
-                                'edit burst (FG-1): M received all 3 relayed burst ticks and held them in _cloudHold'
+                                'edit burst (FG-1 / FH-21): M received all 3 relayed burst ticks and held them in _cloudHold with dependsOn preserved'
                         }
                     )
-                    .toEqual({ matchedWidth: true, holdPending: true });
+                    .toEqual({
+                        matchedWidth: true,
+                        holdPending: true,
+                        heldFontCoreDeps: true
+                    });
 
                 // 3. M commits an unrelated non-burst edit on a different glyph
                 //    (`o/M1` width +7), flushing L1's held burst ahead of M's
                 //    edit in arrival order without shadowing L1's `beh-ar/M1`
                 //    canvas undo stack.
-                await mainPage.evaluate(
-                    async ({ glyphName, nextWidth }) => {
-                        const w = window as any;
-                        const bridge = w.patchSyncEngine;
-                        const drawing = w.currentFontModel
-                            ?.findGlyph?.(glyphName)
-                            ?.findDrawingById?.('M1');
-                        bridge.beginTransaction(
-                            'Fuzz burst flush glyph width',
-                            null,
-                            {
-                                compileChangeSource: 'sidebearing',
-                                compileEditType: 'sidebearing'
-                            }
-                        );
-                        try {
-                            drawing.width = nextWidth;
-                        } finally {
-                            bridge.endTransaction();
+                //    FH-21 (CT-23): Briefly hold POST /live for behDocId during
+                //    the flush to verify the persisted WAL row has
+                //    isHeldStaged === false and non-empty flushed updateBytes.
+                const behLiveShardPath = (behDocId as string).replace(':', '/');
+                let releaseBehLive: (() => void) | null = null;
+                let behLiveHeld = false;
+                const behLiveHoldRoute = async (route: any) => {
+                    try {
+                        if (
+                            !behLiveHeld &&
+                            route.request().method() === 'POST' &&
+                            route.request().url().includes(behLiveShardPath)
+                        ) {
+                            behLiveHeld = true;
+                            await new Promise<void>((resolve) => {
+                                releaseBehLive = resolve;
+                            });
                         }
-                        await bridge.waitForPendingCloudCommits?.();
-                    },
-                    { glyphName: flushGlyph, nextWidth: beforeFlushWidth + 7 }
-                );
+                        await route.fallback();
+                    } catch {
+                        // Route may close if page settles
+                    }
+                };
+                await mainPage.route('**/live*', behLiveHoldRoute);
+                try {
+                    const flushPromise = mainPage.evaluate(
+                        async ({ glyphName, nextWidth }) => {
+                            const w = window as any;
+                            const bridge = w.patchSyncEngine;
+                            const drawing = w.currentFontModel
+                                ?.findGlyph?.(glyphName)
+                                ?.findDrawingById?.('M1');
+                            bridge.beginTransaction(
+                                'Fuzz burst flush glyph width',
+                                null,
+                                {
+                                    compileChangeSource: 'sidebearing',
+                                    compileEditType: 'sidebearing'
+                                }
+                            );
+                            try {
+                                drawing.width = nextWidth;
+                            } finally {
+                                bridge.endTransaction();
+                            }
+                            await bridge.waitForPendingCloudCommits?.();
+                        },
+                        {
+                            glyphName: flushGlyph,
+                            nextWidth: beforeFlushWidth + 7
+                        }
+                    );
+                    await expect
+                        .poll(
+                            () =>
+                                mainPage.evaluate((docId) => {
+                                    const wal = (window as any).cloudPlugin
+                                        ?._liveSession?._wal;
+                                    const rows = wal?.recordsFor?.(docId) ?? [];
+                                    return rows.some(
+                                        (r: any) =>
+                                            r?.isHeldStaged === false &&
+                                            (r?.updateBytes?.byteLength ??
+                                                r?.update?.byteLength ??
+                                                0) > 2
+                                    );
+                                }, behDocId as string),
+                            {
+                                timeout: 10000,
+                                intervals: [10, 25, 50],
+                                message:
+                                    'edit burst (FH-21 / CT-23): flushed beh-ar WAL row has isHeldStaged=false and non-empty updateBytes'
+                            }
+                        )
+                        .toBe(true);
+                    releaseBehLive?.();
+                    await flushPromise;
+                } finally {
+                    releaseBehLive?.();
+                    await mainPage
+                        .unroute('**/live*', behLiveHoldRoute)
+                        .catch(() => {});
+                }
 
                 snapshot = await checkAll(
                     'after linked 3-tick edit burst + M flush',
@@ -36482,9 +36727,16 @@ test.describe('cloud collaboration fuzz', () => {
                         .catch(() => {});
                 };
 
+                const pairC = 'n:a';
                 record(
-                    `room layout rebase (FG-1 / Cycle 99): O2 offline ${pairA}=${vLate}, ${pairB}=${vStale} on kerning:0..2; M rebases to kerning:3..8; I sets ${pairB}=${vNewer}`
+                    `room layout rebase (FG-1 / Cycle 99 / FH-20): seeding ${pairC}=-47 pre-rebase; O2 offline ${pairA}=${vLate}, ${pairB}=${vStale}, ${pairC}=-53 on kerning:0..2; M rebases to kerning:3..8 & deletes ${pairC}; I sets ${pairB}=${vNewer}`
                 );
+                await applyFuzzEdit(mainPage, {
+                    kind: 'kern',
+                    master: 'M1',
+                    pair: pairC,
+                    value: -47
+                });
                 await Promise.all([
                     waitForCloudLiveIdle(mainPage, 60000),
                     waitForCloudLiveIdle(o2Page, 60000),
@@ -36492,8 +36744,8 @@ test.describe('cloud collaboration fuzz', () => {
                 ]);
 
                 try {
-                    // 1. Take O2 offline and write Pair A = V_late, Pair B = V_stale
-                    //    targeting retired kerning:0..2 shards.
+                    // 1. Take O2 offline and write Pair A = V_late, Pair B = V_stale,
+                    //    Pair C = -53 targeting retired kerning:0..2 shards.
                     await ownerSecondContext.setOffline(true);
                     await applyFuzzEdit(
                         o2Page,
@@ -36512,6 +36764,16 @@ test.describe('cloud collaboration fuzz', () => {
                             master: 'M1',
                             pair: pairB,
                             value: vStale
+                        },
+                        { awaitCloud: false }
+                    );
+                    await applyFuzzEdit(
+                        o2Page,
+                        {
+                            kind: 'kern',
+                            master: 'M1',
+                            pair: pairC,
+                            value: -53
                         },
                         { awaitCloud: false }
                     );
@@ -36667,7 +36929,27 @@ test.describe('cloud collaboration fuzz', () => {
                     ]);
 
                     // 4. Invitee I sets Pair B = V_newer on the new kerning:3..8
-                    //    shards; poll M until V_newer lands in kerning:3..8.
+                    //    shards; M deletes Pair C on the rebased kerning:3..8
+                    //    shards (FH-20); poll M until V_newer lands in kerning:3..8.
+                    await mainPage.evaluate((targetPair) => {
+                        const w = window as any;
+                        const bridge = w.patchSyncEngine;
+                        const station = w.currentFontModel?.stations?.find(
+                            (s: any) => s.id === 'M1'
+                        );
+                        if (!station || !bridge) return;
+                        bridge.beginTransaction('Delete kerning pair', null, {
+                            compileChangeSource: 'kerning-edit',
+                            compileEditType: 'kerning'
+                        });
+                        try {
+                            const next = { ...(station.kerning ?? {}) };
+                            delete next[targetPair];
+                            station.kerning = next;
+                        } finally {
+                            bridge.endTransaction();
+                        }
+                    }, pairC);
                     await applyFuzzEdit(inviteePage, {
                         kind: 'kern',
                         master: 'M1',
@@ -36918,6 +37200,10 @@ test.describe('cloud collaboration fuzz', () => {
                         snapshot.kerning.M1?.[pairB],
                         `room layout rebase (FG-1): converged snapshot preserves newer ${pairB}=${vNewer} over stale ${vStale}`
                     ).toBe(vNewer);
+                    expect(
+                        snapshot.kerning.M1?.[pairC],
+                        `room layout rebase (FH-20): deleted ${pairC} stays deleted after retired kerning:0..2 edit forwards`
+                    ).toBeUndefined();
                 } finally {
                     await ownerSecondContext.setOffline(false).catch(() => {});
                     await mainPage
@@ -38140,16 +38426,25 @@ test.describe('cloud collaboration fuzz', () => {
             const exportCheckPromise = mainPage.evaluate(
                 async ({ text, location }) => {
                     const w = window as any;
+                    const wasmBytesBefore =
+                        w.__wasmMemory?.buffer?.byteLength ?? 0;
                     const documents =
                         w.fontManager.buildWorkerSeedDocumentSet();
-                    await w.fullFontCompilation.seedWorkerDocumentSet(
-                        documents
-                    );
-                    w.fullFontCompilation.setCompileFeatureOverlay('');
-                    const compiled = await w.fullFontCompilation.compileCached(
-                        'user',
-                        'fuzz-export.ttf'
-                    );
+                    let compiled: any;
+                    try {
+                        await w.fullFontCompilation.seedWorkerDocumentSet(
+                            documents
+                        );
+                        w.fullFontCompilation.setCompileFeatureOverlay('');
+                        compiled = await w.fullFontCompilation.compileCached(
+                            'user',
+                            'fuzz-export.ttf'
+                        );
+                    } finally {
+                        w.fullFontCompilation.releaseIsolatedWorker?.();
+                    }
+                    const wasmBytesAfter =
+                        w.__wasmMemory?.buffer?.byteLength ?? 0;
                     const bytes = new Uint8Array(compiled.result);
                     const view = new DataView(
                         bytes.buffer,
@@ -38185,7 +38480,9 @@ test.describe('cloud collaboration fuzz', () => {
                             sfntVersion === 0x00010000 ||
                             sfntVersion === 0x4f54544f ||
                             sfntVersion === 0x74727565,
-                        outlines
+                        outlines,
+                        wasmBytesBefore,
+                        wasmBytesAfter
                     };
                 },
                 { text: FUZZ_TEXT, location: FUZZ_COMPARE_LOCATION }
@@ -38298,6 +38595,10 @@ test.describe('cloud collaboration fuzz', () => {
                 exportCheck.validSfnt && exportCheck.byteLength > 0,
                 'binary export: valid non-empty SFNT compiled'
             ).toBe(true);
+            expect(
+                exportCheck.wasmBytesAfter,
+                'binary export (FH-24 / PM-54): shared editing WebAssembly.Memory did not grow across isolated fullFontCompilation export'
+            ).toBeLessThanOrEqual(exportCheck.wasmBytesBefore);
             expect(
                 JSON.stringify(exportCheck.outlines),
                 'binary export: exported TTF outlines match M editing compile'

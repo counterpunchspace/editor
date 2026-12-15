@@ -688,7 +688,7 @@ fn subset_font_has_fip001_boolean(subset_key: &str) -> bool {
 /// Because `RetainGlyphs` decomposes & drops unexported glyphs from `FILTERED_FONT_CACHE`,
 /// an in-place patch to `A` would leave `D`'s baked contours stale.
 fn font_has_unexported_component_dep(font: &babelfont::Font, dirty_names: &[&str]) -> bool {
-    if dirty_names.is_empty() {
+    if dirty_names.is_empty() || !font.glyphs.iter().any(|g| !g.exported) {
         return false;
     }
     let mut reverse_deps: HashMap<&str, Vec<&babelfont::Glyph>> = HashMap::new();
@@ -9263,7 +9263,7 @@ pub fn store_font(babelfont_json: &str) -> Result<(), JsValue> {
 /// subsequent `apply_yjs_update` calls have a baseline Y.Doc, while the
 /// heavy `store_font` cache population (FeatureFile, FONT_CACHE, …) already
 /// happened in the `openFont` worker handler.
-#[wasm_bindgen]
+#[cfg(test)]
 pub fn seed_ydoc(state_update: &[u8]) -> Result<(), JsValue> {
     let _span = PerfSpan::start("seed_ydoc.total");
     let doc = yrs::Doc::new();
@@ -12634,12 +12634,12 @@ fn try_fast_patch_anchor_gpos(
         |gpos_font| {
             for (target, overlay_layer) in overlay_layers {
                 let (parsed_anchors, parsed_width, overlay_comps): (
-                    Vec<babelfont::Anchor>,
+                    Option<Vec<babelfont::Anchor>>,
                     Option<f32>,
                     Option<Vec<babelfont::Component>>,
                 ) = match overlay_layer {
                     PreviewOverlayLayer::Typed(typed_layer) => (
-                        typed_layer.anchors.clone(),
+                        Some(typed_layer.anchors.clone()),
                         Some(typed_layer.width),
                         Some(
                             typed_layer
@@ -12654,8 +12654,8 @@ fn try_fast_patch_anchor_gpos(
                     ),
                     PreviewOverlayLayer::Json(layer_json) => {
                         let anchors = match layer_json.get("anchors") {
-                            Some(v) => serde_json::from_value(v.clone()).ok()?,
-                            None => Vec::new(),
+                            Some(v) => Some(serde_json::from_value(v.clone()).ok()?),
+                            None => None,
                         };
                         let width = layer_json
                             .get("width")
@@ -12682,7 +12682,9 @@ fn try_fast_patch_anchor_gpos(
                 if let Some(glyph) = gpos_font.glyphs.get_mut(&target.glyph_name) {
                     for layer in &mut glyph.layers {
                         if layer.id.as_deref() == Some(target.layer_id.as_str()) {
-                            layer.anchors = parsed_anchors.clone();
+                            if let Some(ref anchors) = parsed_anchors {
+                                layer.anchors = anchors.clone();
+                            }
                             if let Some(w) = parsed_width {
                                 layer.width = w;
                             }
@@ -32106,6 +32108,91 @@ mod tests {
         assert!(
             lock_unpoisoned(&FILTERED_FONT_CACHE).is_none(),
             "CW-41: smartComponentAxes change must invalidate FILTERED_FONT_CACHE"
+        );
+    }
+
+    #[test]
+    fn cw55_try_fast_patch_anchor_gpos_preserves_anchors_when_json_overlay_omits_anchors() {
+        let mut font = babelfont::Font::new();
+        font.upm = 1000;
+        let mut m = babelfont::Master::new("Regular", "M1", babelfont::DesignLocation::new());
+        m.id = "M1".to_string();
+        font.masters.push(m);
+
+        let mut g_base = babelfont::Glyph::new("A");
+        g_base.exported = true;
+        g_base.category = babelfont::GlyphCategory::Base;
+        let mut l_base = babelfont::Layer::new(500.0);
+        l_base.id = Some("M1".to_string());
+        l_base.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        l_base.anchors.push(babelfont::Anchor {
+            x: 250.0,
+            y: 700.0,
+            name: "top".to_string(),
+            id: None,
+            format_specific: Default::default(),
+        });
+        g_base.layers.push(l_base);
+
+        let mut g_mark = babelfont::Glyph::new("acutecomb");
+        g_mark.exported = true;
+        g_mark.category = babelfont::GlyphCategory::Mark;
+        let mut l_mark = babelfont::Layer::new(0.0);
+        l_mark.id = Some("M1".to_string());
+        l_mark.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        l_mark.anchors.push(babelfont::Anchor {
+            x: 0.0,
+            y: 500.0,
+            name: "_top".to_string(),
+            id: None,
+            format_specific: Default::default(),
+        });
+        g_mark.layers.push(l_mark);
+
+        font.glyphs.push(g_base);
+        font.glyphs.push(g_mark);
+
+        let opts = CompilationOptions::default();
+        let base_ttf = BabelfontIrSource::compile(font.clone(), opts.clone()).expect("base ttf");
+        let base_order: Vec<SmolStr> = vec![
+            SmolStr::new(".notdef"),
+            SmolStr::new("A"),
+            SmolStr::new("acutecomb"),
+        ];
+
+        // Sparse JSON overlay omitting `"anchors"` (only changing width) must NOT wipe `top` anchor!
+        let target = LayerTarget {
+            glyph_name: "A".to_string(),
+            layer_id: "M1".to_string(),
+        };
+        let sparse_json = json!({ "width": 520.0 });
+        let patched_ttf = try_fast_patch_anchor_gpos(
+            &font,
+            &[(target, PreviewOverlayLayer::Json(sparse_json))],
+            &[],
+            &opts,
+            &base_ttf,
+            &base_order,
+        )
+        .expect("CW-55: sparse width-only JSON overlay should splice GPOS");
+
+        // Compare GPOS bytes against compiling with intact anchors (width=520, anchor top=(250,700)).
+        let mut expected_font = font.clone();
+        expected_font.glyphs.get_mut("A").unwrap().layers[0].width = 520.0;
+        let expected_ttf =
+            BabelfontIrSource::compile(expected_font, opts).expect("expected ttf");
+        let patched_fr = read_fonts::FontRef::new(&patched_ttf).unwrap();
+        let expected_fr = read_fonts::FontRef::new(&expected_ttf).unwrap();
+        let patched_gpos = patched_fr
+            .table_data(read_fonts::types::Tag::new(b"GPOS"))
+            .expect("patched GPOS");
+        let expected_gpos = expected_fr
+            .table_data(read_fonts::types::Tag::new(b"GPOS"))
+            .expect("expected GPOS");
+        assert_eq!(
+            patched_gpos.as_bytes(),
+            expected_gpos.as_bytes(),
+            "CW-55: omitting `anchors` in sparse JSON overlay must preserve existing anchors in GPOS"
         );
     }
 }

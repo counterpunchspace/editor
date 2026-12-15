@@ -736,6 +736,7 @@ pub fn recompose_cascade_with_options(
 
     let max_iterations = layer.glyph_order().len().saturating_mul(8).max(64);
     let mut steps = 0usize;
+    let mut propagated: HashSet<SmolStr> = HashSet::new();
 
     while let Some(source) = queue.pop_front() {
         queued.remove(&source);
@@ -749,34 +750,28 @@ pub fn recompose_cascade_with_options(
                 && !options.preserve_glyphs.is_some_and(|set| set.contains(dep))
         };
 
-        // 1. Automatic composite dependents of `source`
+        // 1. Component dependents of `source` (automatic, manual, or mixed-alignment).
+        // CW-54: Always run BOTH automatic-drawing recomposition AND metrics-key
+        // recomposition on every allowed component dependent, and pass-through
+        // propagate once via `propagated` so `A -> A.manual -> B` cascades cleanly
+        // without spinning on cyclic manual components.
         if !options.skip_composites {
             if let Some(comp_deps) = comp_rev.get(&source) {
                 for dep in comp_deps.iter().filter(|d| dep_allowed(d)) {
-                    let is_auto = layer.get_glyph(dep).is_some_and(|g| {
-                        g.layers.iter().any(|d| {
-                            station_filter.map_or(true, |sid| drawing_station_id(d) == Some(sid))
-                                && is_automatic_aligned_drawing(d)
-                        })
-                    });
-                    if !is_auto {
-                        if recompute_single_glyph_metrics_keys(
-                            layer,
-                            dep,
-                            station_filter,
-                            options.preserve_glyphs,
-                        ) {
-                            mutated.insert(dep.clone());
-                            if queued.insert(dep.clone()) {
-                                queue.push_back(dep.clone());
-                            }
-                        }
-                        continue;
-                    }
-                    if recompute_single_glyph_automatic_drawings(layer, dep, station_filter) {
+                    let auto_changed =
+                        recompute_single_glyph_automatic_drawings(layer, dep, station_filter);
+                    let metrics_changed = recompute_single_glyph_metrics_keys(
+                        layer,
+                        dep,
+                        station_filter,
+                        options.preserve_glyphs,
+                    );
+                    if auto_changed || metrics_changed {
                         mutated.insert(dep.clone());
-                    }
-                    if queued.insert(dep.clone()) {
+                        if queued.insert(dep.clone()) {
+                            queue.push_back(dep.clone());
+                        }
+                    } else if propagated.insert(dep.clone()) && queued.insert(dep.clone()) {
                         queue.push_back(dep.clone());
                     }
                 }
@@ -1549,5 +1544,106 @@ mod tests {
             "CW-29: =A.comp must read automatic composite's direct LSB ({comp_lsb}), not recurse into its =+20 relative offset (20)"
         );
         assert_ne!(b_lsb, 20.0);
+    }
+
+    #[test]
+    fn cw54_manual_component_passthrough_and_mixed_alignment_cascade() {
+        use babelfont::{Node, NodeType, Path};
+        let mut font = babelfont::Font::new();
+        let mut m1 = babelfont::Master::new("Regular", "m1", babelfont::DesignLocation::new());
+        m1.id = "m1".to_string();
+        let mut m2 = babelfont::Master::new("Bold", "m2", babelfont::DesignLocation::new());
+        m2.id = "m2".to_string();
+        font.masters.push(m1);
+        font.masters.push(m2);
+
+        let rect_layer = |id: &str, x0: f64, x1: f64, width: f32| {
+            let mut l = Layer::new(width);
+            l.id = Some(id.to_string());
+            l.master = LayerType::DefaultForMaster(id.to_string());
+            l.shapes.push(Shape::Path(Path {
+                nodes: vec![
+                    Node { x: x0, y: 0.0, nodetype: NodeType::Line, smooth: false, ..Default::default() },
+                    Node { x: x1, y: 0.0, nodetype: NodeType::Line, smooth: false, ..Default::default() },
+                    Node { x: x1, y: 500.0, nodetype: NodeType::Line, smooth: false, ..Default::default() },
+                    Node { x: x0, y: 500.0, nodetype: NodeType::Line, smooth: false, ..Default::default() },
+                ],
+                closed: true,
+                ..Default::default()
+            }));
+            l
+        };
+
+        // Base glyph A: LSB = 120 in m1, LSB = 80 in m2.
+        let mut g_a = babelfont::Glyph::new("A");
+        g_a.layers.push(rect_layer("m1", 120.0, 320.0, 440.0));
+        g_a.layers.push(rect_layer("m2", 80.0, 280.0, 360.0));
+        font.glyphs.push(g_a);
+
+        // Manual composite A.manual referencing A (no metrics keys of its own, NOT auto-aligned).
+        let mut g_manual = babelfont::Glyph::new("A.manual");
+        let mut d_man_m1 = Layer::new(440.0);
+        d_man_m1.id = Some("m1".to_string());
+        d_man_m1.master = LayerType::DefaultForMaster("m1".to_string());
+        d_man_m1.shapes.push(Shape::Component(babelfont::Component {
+            reference: SmolStr::new("A"),
+            transform: Default::default(),
+            location: Default::default(),
+            id: None,
+            format_specific: Default::default(),
+        }));
+        g_manual.layers.push(d_man_m1);
+        font.glyphs.push(g_manual);
+
+        // Glyph B with metric_left = "=A.manual" (starts with LSB = 10; should cascade to 120 via A -> A.manual -> B).
+        let mut g_b = babelfont::Glyph::new("B");
+        g_b.format_specific
+            .insert("metric_left".to_string(), serde_json::json!("=A.manual"));
+        g_b.layers.push(rect_layer("m1", 10.0, 210.0, 400.0));
+        font.glyphs.push(g_b);
+
+        // Mixed-alignment composite C: m1 is auto-aligned, m2 is manual with metric_left = "=A".
+        let mut g_c = babelfont::Glyph::new("C");
+        g_c.format_specific.insert(
+            crate::metrics::GLYPH_METRIC_LEFT_KEY.to_string(),
+            serde_json::json!("=A"),
+        );
+        let mut d_c_m1 = Layer::new(200.0);
+        d_c_m1.id = Some("m1".to_string());
+        d_c_m1.master = LayerType::DefaultForMaster("m1".to_string());
+        let mut auto_comp = Component {
+            reference: SmolStr::new("A"),
+            ..Default::default()
+        };
+        set_component_automatic(&mut auto_comp, true);
+        d_c_m1.shapes.push(Shape::Component(auto_comp));
+        let mut d_c_m2 = Layer::new(360.0);
+        d_c_m2.id = Some("m2".to_string());
+        d_c_m2.master = LayerType::DefaultForMaster("m2".to_string());
+        let mut tf = babelfont::DecomposedAffine::default();
+        tf.translation = (15.0, 0.0);
+        d_c_m2.shapes.push(Shape::Component(babelfont::Component {
+            reference: SmolStr::new("A"),
+            transform: tf,
+            location: Default::default(),
+            id: None,
+            format_specific: Default::default(),
+        }));
+        g_c.layers.push(d_c_m1);
+        g_c.layers.push(d_c_m2);
+        font.glyphs.push(g_c);
+
+        let mut layer = FontLayer::from_base(Arc::new(font));
+        recompose_cascade(&mut layer, &[SmolStr::new("A")], None);
+
+        // Pass-through: A -> A.manual -> B updated B's LSB from 10 to 120.
+        let b_lsb = drawing_lsb(&layer, &layer.get_glyph("B").unwrap().layers[0]);
+        assert_eq!(b_lsb, 120.0, "CW-54: B must cascade through manual composite A.manual");
+
+        // Mixed-alignment C: m1 auto-aligned width updated to 440 AND m2 manual LSB updated to 80!
+        let c_glyph = layer.get_glyph("C").unwrap();
+        assert_eq!(c_glyph.layers[0].width, 440.0, "CW-54: C/m1 auto-aligned width must update");
+        let c_m2_lsb = drawing_lsb(&layer, &c_glyph.layers[1]);
+        assert_eq!(c_m2_lsb, 80.0, "CW-54: C/m2 manual drawing must still apply metric_left =A");
     }
 }

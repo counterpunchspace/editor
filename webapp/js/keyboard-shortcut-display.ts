@@ -37,13 +37,6 @@ export function isPointerCommandModifier(e: {
     return e.metaKey || e.ctrlKey;
 }
 
-export function commandModifierIconName():
-    'keyboard_command_key' | 'keyboard_control_key' {
-    return platformUsesCommandKey()
-        ? 'keyboard_command_key'
-        : 'keyboard_control_key';
-}
-
 function materialIcon(name: string, extraClass = ''): string {
     const cls = extraClass
         ? `material-symbols-outlined ${extraClass}`

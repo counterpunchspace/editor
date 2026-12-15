@@ -1124,9 +1124,13 @@ function patchReadWindowAfterGlyphWrite(
                     typeof parent === 'object'
                 ) {
                     if (isDelete) {
-                        delete (parent as Record<string | number, unknown>)[
-                            lastKey
-                        ];
+                        if (Array.isArray(parent)) {
+                            win.glyphs.delete(gIdx);
+                        } else {
+                            delete (parent as Record<string | number, unknown>)[
+                                lastKey
+                            ];
+                        }
                     } else if (value === null || typeof value !== 'object') {
                         (parent as Record<string | number, unknown>)[lastKey] =
                             value;
@@ -1167,19 +1171,26 @@ function patchReadWindowAfterGlyphWrite(
             typeof path[1] === 'number'
         ) {
             const gIdx = path[1];
-            win.glyphs.delete(gIdx);
-            win.glyphCodepoints.delete(gIdx);
-            if (win.glyphNames) {
-                const newName =
-                    !isDelete &&
-                    value &&
-                    typeof value === 'object' &&
-                    typeof (value as Record<string, unknown>).name === 'string'
-                        ? ((value as Record<string, unknown>).name as string)
-                        : null;
-                if (newName !== null && gIdx < win.glyphNames.length)
-                    win.glyphNames[gIdx] = newName;
-                else win.glyphNames = null;
+            if (isDelete) {
+                win.glyphs.clear();
+                win.glyphCodepoints.clear();
+                win.glyphNames = null;
+            } else {
+                win.glyphs.delete(gIdx);
+                win.glyphCodepoints.delete(gIdx);
+                if (win.glyphNames) {
+                    const newName =
+                        value &&
+                        typeof value === 'object' &&
+                        typeof (value as Record<string, unknown>).name ===
+                            'string'
+                            ? ((value as Record<string, unknown>)
+                                  .name as string)
+                            : null;
+                    if (newName !== null && gIdx < win.glyphNames.length)
+                        win.glyphNames[gIdx] = newName;
+                    else win.glyphNames = null;
+                }
             }
             win.rev = nextRev;
         } else if (

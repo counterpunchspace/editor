@@ -504,7 +504,7 @@ impl CloudRoomState {
                 }
             }
         }
-        if !layout2_kern.is_empty() || !layout2_kern_rtl.is_empty() {
+        if self.room_layout.is_some() {
             if let Some(JsonValue::Array(masters)) = font_obj.get_mut("masters") {
                 for m in masters.iter_mut() {
                     if let Some(mobj) = m.as_object_mut() {
@@ -513,26 +513,10 @@ impl CloudRoomState {
                             .and_then(|v| v.as_str())
                             .unwrap_or("")
                             .to_string();
-                        if let Some(km) = layout2_kern.remove(&mid) {
-                            let entry = mobj
-                                .entry("kerning".to_string())
-                                .or_insert_with(|| JsonValue::Object(JsonMap::new()));
-                            if let Some(dest) = entry.as_object_mut() {
-                                for (k, v) in km {
-                                    dest.insert(k, v);
-                                }
-                            }
-                        }
-                        if let Some(km) = layout2_kern_rtl.remove(&mid) {
-                            let entry = mobj
-                                .entry("kerning_rtl".to_string())
-                                .or_insert_with(|| JsonValue::Object(JsonMap::new()));
-                            if let Some(dest) = entry.as_object_mut() {
-                                for (k, v) in km {
-                                    dest.insert(k, v);
-                                }
-                            }
-                        }
+                        let km = layout2_kern.remove(&mid).unwrap_or_default();
+                        mobj.insert("kerning".to_string(), JsonValue::Object(km));
+                        let km_rtl = layout2_kern_rtl.remove(&mid).unwrap_or_default();
+                        mobj.insert("kerning_rtl".to_string(), JsonValue::Object(km_rtl));
                     }
                 }
             }
@@ -4077,6 +4061,56 @@ mod stage4b_tests {
             merged_font.masters[0].kerning.get(&("A".into(), "W".into())).copied(),
             Some(-90),
             "CT-15: historical deletion of A:W on kerning:0 must NOT clobber remote A:W=-90 on kerning:1"
+        );
+    }
+
+    #[test]
+    fn ct29_layout2_hydrate_replaces_legacy_font_core_kerning_even_when_empty() {
+        let core_doc = Doc::with_client_id(2901);
+        {
+            let mut txn = core_doc.transact_mut();
+            let font_map = txn.get_or_insert_map("font");
+            insert_json_as_ytype(&mut txn, &font_map, "upm", &serde_json::json!(1000));
+            insert_json_as_ytype(&mut txn, &font_map, "version", &serde_json::json!([1, 0]));
+            insert_json_as_ytype(
+                &mut txn,
+                &font_map,
+                "date",
+                &serde_json::json!("2026-01-01 00:00:00 +00:00"),
+            );
+            insert_json_as_ytype(&mut txn, &font_map, "names", &serde_json::json!({}));
+            insert_json_as_ytype(
+                &mut txn,
+                &font_map,
+                "masters",
+                &serde_json::json!([{
+                    "id": "m1",
+                    "name": {"dflt": "Regular"},
+                    "location": {},
+                    "metrics": {},
+                    "kerning": { "A\x1fV": -70 },
+                    "guides": []
+                }]),
+            );
+            let layout_map = txn.get_or_insert_map("layout");
+            layout_map.insert(&mut txn, "version", Any::Number(2.0));
+            layout_map.insert(&mut txn, "catalogBuckets", Any::Number(1.0));
+            layout_map.insert(&mut txn, "kerningBuckets", Any::Number(1.0));
+            layout_map.insert(&mut txn, "catalogBase", Any::Number(0.0));
+            layout_map.insert(&mut txn, "kerningBase", Any::Number(0.0));
+        }
+        let core_bytes = encode_ydoc_state(&core_doc);
+        let kern_doc = Doc::with_client_id(2902);
+        let kern_bytes = encode_ydoc_state(&kern_doc);
+
+        let (_state, font) = CloudRoomState::from_document_set(&[
+            ("font-core", &core_bytes),
+            ("kerning:0", &kern_bytes),
+        ])
+        .expect("hydrate Layout 2 room");
+        assert!(
+            font.masters[0].kerning.is_empty(),
+            "CT-29: Layout 2 empty kerning:0 must replace legacy font-core kerning, not merge onto it"
         );
     }
 }

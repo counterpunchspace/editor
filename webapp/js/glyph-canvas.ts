@@ -6760,12 +6760,6 @@ class GlyphCanvas {
             hasGuide === (kind === 'guide')
         );
     }
-    reapplyActiveEditedGlyphAdvanceAfterShape(): boolean {
-        // A completed shape is authoritative for kerning, features, variation,
-        // and anchor positioning. Live width deltas belong to the pre-shape
-        // interaction frame and must never overwrite that result.
-        return false;
-    }
     private hasInspectableSelection(): boolean {
         return (
             this.outlineEditor.selectedPoints.length > 0 ||
@@ -10723,13 +10717,6 @@ class GlyphCanvas {
         const glyph =
             this.textRunEditor?.shapedGlyphs?.[cluster.glyphIndex] ?? null;
         return cluster.x + (glyph?.dx || 0);
-    }
-    /** Anchored pair glyph visual X (firstCluster — left in LTR, right in RTL). */
-    getTextModeKerningPanAnchorFontX(): number | null {
-        const context = this.getCurrentTextModeKerningContext();
-        if (context.status === 'ready' && context.firstCluster)
-            return this.getTextModeClusterVisualFontX(context.firstCluster);
-        return null;
     }
     captureTextModeKerningPanAnchor(): void {
         const context = this.getCurrentTextModeKerningContext();

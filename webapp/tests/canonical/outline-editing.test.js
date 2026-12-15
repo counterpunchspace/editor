@@ -3573,8 +3573,21 @@ describe('Outline Editing canonical behavior', () => {
         canvas.outlineEditor.drawingData.shapes[0].nodes[0].x = 40;
         canvas.outlineEditor.drawingData.shapes[0].nodes[0].y = 0;
 
+        const runOpenPathEndpointSnap = (oe) => {
+            oe.isSnappedToCloseOpenPath = false;
+            oe._snappedOpenPathEndpointTarget = null;
+            const primaryPos = oe._getPrimaryDragNodePos();
+            if (!primaryPos) return;
+            const bestTarget = oe.findOpenPathEndpointSnapTarget(
+                primaryPos.x,
+                primaryPos.y
+            );
+            if (!bestTarget) return;
+            oe.isSnappedToCloseOpenPath = true;
+            oe._snappedOpenPathEndpointTarget = bestTarget;
+        };
         try {
-            canvas.outlineEditor._checkOpenPathEndpointSnap();
+            runOpenPathEndpointSnap(canvas.outlineEditor);
             canvas.outlineEditor.onMouseUp({});
 
             expect(drawing.shapes).toHaveLength(1);
@@ -3627,8 +3640,21 @@ describe('Outline Editing canonical behavior', () => {
         canvas.outlineEditor.drawingData.shapes[0].nodes[3].x = 100;
         canvas.outlineEditor.drawingData.shapes[0].nodes[3].y = 0;
 
+        const runOpenPathEndpointSnap = (oe) => {
+            oe.isSnappedToCloseOpenPath = false;
+            oe._snappedOpenPathEndpointTarget = null;
+            const primaryPos = oe._getPrimaryDragNodePos();
+            if (!primaryPos) return;
+            const bestTarget = oe.findOpenPathEndpointSnapTarget(
+                primaryPos.x,
+                primaryPos.y
+            );
+            if (!bestTarget) return;
+            oe.isSnappedToCloseOpenPath = true;
+            oe._snappedOpenPathEndpointTarget = bestTarget;
+        };
         try {
-            canvas.outlineEditor._checkOpenPathEndpointSnap();
+            runOpenPathEndpointSnap(canvas.outlineEditor);
             canvas.outlineEditor.onMouseUp({});
 
             expect(drawing.shapes).toHaveLength(1);
@@ -3679,8 +3705,21 @@ describe('Outline Editing canonical behavior', () => {
         canvas.outlineEditor.drawingData.shapes[0].nodes[0].x = 40;
         canvas.outlineEditor.drawingData.shapes[0].nodes[0].y = 0;
 
+        const runOpenPathEndpointSnap = (oe) => {
+            oe.isSnappedToCloseOpenPath = false;
+            oe._snappedOpenPathEndpointTarget = null;
+            const primaryPos = oe._getPrimaryDragNodePos();
+            if (!primaryPos) return;
+            const bestTarget = oe.findOpenPathEndpointSnapTarget(
+                primaryPos.x,
+                primaryPos.y
+            );
+            if (!bestTarget) return;
+            oe.isSnappedToCloseOpenPath = true;
+            oe._snappedOpenPathEndpointTarget = bestTarget;
+        };
         try {
-            canvas.outlineEditor._checkOpenPathEndpointSnap();
+            runOpenPathEndpointSnap(canvas.outlineEditor);
             canvas.outlineEditor.onMouseUp({});
 
             expect(drawing.shapes).toHaveLength(1);
@@ -3725,15 +3764,28 @@ describe('Outline Editing canonical behavior', () => {
         canvas.outlineEditor._dragStartEndpointsCoincident = true;
         canvas.outlineEditor._dragSeparatedFromCoincidentEndpointPair = false;
 
+        const runOpenPathEndpointSnap = (oe) => {
+            oe.isSnappedToCloseOpenPath = false;
+            oe._snappedOpenPathEndpointTarget = null;
+            const primaryPos = oe._getPrimaryDragNodePos();
+            if (!primaryPos) return;
+            const bestTarget = oe.findOpenPathEndpointSnapTarget(
+                primaryPos.x,
+                primaryPos.y
+            );
+            if (!bestTarget) return;
+            oe.isSnappedToCloseOpenPath = true;
+            oe._snappedOpenPathEndpointTarget = bestTarget;
+        };
         try {
             canvas.outlineEditor.drawingData.shapes[0].nodes[0].x = 200;
             canvas.outlineEditor.drawingData.shapes[0].nodes[0].y = 0;
-            canvas.outlineEditor._checkOpenPathEndpointSnap();
+            runOpenPathEndpointSnap(canvas.outlineEditor);
             expect(canvas.outlineEditor.isSnappedToCloseOpenPath).toBe(false);
 
             canvas.outlineEditor.drawingData.shapes[0].nodes[0].x = 0;
             canvas.outlineEditor.drawingData.shapes[0].nodes[0].y = 0;
-            canvas.outlineEditor._checkOpenPathEndpointSnap();
+            runOpenPathEndpointSnap(canvas.outlineEditor);
             expect(canvas.outlineEditor.isSnappedToCloseOpenPath).toBe(true);
 
             canvas.outlineEditor.onMouseUp({});
@@ -3799,8 +3851,21 @@ describe('Outline Editing canonical behavior', () => {
         canvas.outlineEditor.drawingData.shapes[0].nodes[0].x = 40;
         canvas.outlineEditor.drawingData.shapes[0].nodes[0].y = 0;
 
+        const runOpenPathEndpointSnap = (oe) => {
+            oe.isSnappedToCloseOpenPath = false;
+            oe._snappedOpenPathEndpointTarget = null;
+            const primaryPos = oe._getPrimaryDragNodePos();
+            if (!primaryPos) return;
+            const bestTarget = oe.findOpenPathEndpointSnapTarget(
+                primaryPos.x,
+                primaryPos.y
+            );
+            if (!bestTarget) return;
+            oe.isSnappedToCloseOpenPath = true;
+            oe._snappedOpenPathEndpointTarget = bestTarget;
+        };
         try {
-            canvas.outlineEditor._checkOpenPathEndpointSnap();
+            runOpenPathEndpointSnap(canvas.outlineEditor);
             canvas.outlineEditor.onMouseUp({});
 
             expect(drawing.shapes).toHaveLength(2);

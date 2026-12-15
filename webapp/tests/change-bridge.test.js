@@ -2797,28 +2797,6 @@ describe('ChangeBridge', () => {
         expect(log[0].glyphName).toBe('A');
     });
 
-    test('getChangeLogForGlyph returns only entries for that glyph', () => {
-        const { bridge } = createTestBridge('test-1');
-        bridge.recordChange(
-            ['glyphs', 'A', 'layers', 'layer-1'],
-            'width',
-            600,
-            700
-        );
-        bridge.recordChange(
-            ['glyphs', 'B', 'layers', 'layer-2'],
-            'width',
-            650,
-            750
-        );
-        bridge.recordChange([], 'upm', 1000, 1100);
-
-        const glyphAEntries = bridge.getChangeLogForGlyph('A');
-        expect(glyphAEntries).toHaveLength(1);
-        expect(glyphAEntries[0].glyphName).toBe('A');
-        expect(bridge.getChangeLogForGlyph(null)).toHaveLength(3);
-    });
-
     test('recordAdd stores new value in Y.Doc', () => {
         const { bridge } = createTestBridge('test-1');
         bridge.recordAdd(['glyphs', 'C'], {
@@ -3090,51 +3068,6 @@ describe('ChangeBridge', () => {
 
         bridge.destroy();
         window.changeBridge = undefined;
-    });
-
-    test('applySyntheticChangeSet notifies change-log listeners once for a multi-operation batch', () => {
-        const { bridge } = createTestBridge('test-1');
-        const listener = jest.fn();
-        const unsubscribe = bridge.onChangeLogUpdate(listener);
-
-        listener.mockClear();
-
-        try {
-            bridge.beginTransaction('Batch sidebearing edit', null, {
-                compileChangeSource: 'test-sync',
-                compileEditType: null
-            });
-            bridge.applySyntheticChangeSet(
-                'Batch sidebearing edit',
-                [
-                    {
-                        op: 'set',
-                        path: ['glyphs', 'A', 'layers', 'layer-1', 'width'],
-                        oldValue: 600,
-                        newValue: 650
-                    },
-                    {
-                        op: 'set',
-                        path: ['glyphs', 'A', 'layers', 'layer-1', 'name'],
-                        oldValue: 'Regular',
-                        newValue: 'Regular Updated'
-                    }
-                ],
-                { compileChangeSource: 'test-sync', compileEditType: null }
-            );
-            bridge.endTransaction();
-        } finally {
-            unsubscribe();
-            bridge.destroy();
-            window.changeBridge = undefined;
-        }
-
-        expect(listener).toHaveBeenCalledTimes(1);
-        expect(listener.mock.calls[0][0]).toHaveLength(2);
-        expect(listener.mock.calls[0][0].map((entry) => entry.path)).toEqual([
-            'glyphs.A:layers.layer-1:width',
-            'glyphs.A:layers.layer-1:name'
-        ]);
     });
 
     test('transaction finalizer appends derived operations before mutation packaging', () => {

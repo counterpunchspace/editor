@@ -110,25 +110,6 @@ export const filterKerningMap = (
 
 const w = () => getRustDocBackend();
 const dj = (s: ReadonlySet<string>) => JSON.stringify([...s]);
-export const countDeletedGlyphTokensInFeatureCode = (
-    c: string,
-    d: ReadonlySet<string>
-): number =>
-    !c || !d.size
-        ? 0
-        : w().core_count_deleted_glyph_tokens_in_feature_code!(c, dj(d));
-export const collectFeatureLinesReferencingDeletedGlyphs = (
-    c: string,
-    d: ReadonlySet<string>
-): GlyphDeleteFeatureLine[] =>
-    !c || !d.size
-        ? []
-        : JSON.parse(
-              w().core_collect_feature_lines_referencing_deleted_glyphs!(
-                  c,
-                  dj(d)
-              )
-          );
 export const stripDeletedGlyphTokensFromClassCode = (
     c: string,
     d: ReadonlySet<string>

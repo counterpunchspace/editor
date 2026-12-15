@@ -427,23 +427,6 @@ describe('CloudPlugin.openAsset', () => {
         mockHydrateCache = null;
     });
 
-    test('a collaborator can leave a shared font', async () => {
-        const roles = new Map([
-            ['asset-shared', 'editor'],
-            ['asset-own', 'owner']
-        ]);
-        plugin.getCachedAssetRole = (id) => roles.get(id) ?? null;
-        plugin._cacheAssetRole = (id, role) => roles.set(id, role ?? null);
-        plugin._ensureCloudUser = jest.fn(async () => ({ id: 'user-7' }));
-        plugin.removeMember = jest.fn(async () => {});
-        await plugin.leaveAsset('asset-shared');
-        expect(plugin.removeMember).toHaveBeenCalledWith(
-            'user-7',
-            'asset-shared'
-        );
-        expect(plugin.getCachedAssetRole('asset-shared')).toBeNull();
-    });
-
     test('a lapsed owner subscription shows the website’s message and stops with a coded error', async () => {
         const originalFetch = global.fetch;
         const message =

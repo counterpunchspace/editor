@@ -3746,25 +3746,6 @@ export class CloudPlugin extends FilesystemPlugin {
         }, 500);
     }
     // ── Asset listing ────────────────────────────────────────────
-    /**
-     * List all cloud assets accessible to the current user.
-     */
-    async getAssets(): Promise<CloudAsset[]> {
-        const user = await this._ensureCloudUser({
-            allowSignInPrompt: true
-        });
-        if (!user) return [];
-        const resp = await fetchCloudWebsite(
-            this._websiteBaseUrl,
-            '/api/cloud/assets'
-        );
-        if (!resp.ok)
-            throw new Error(`Failed to list cloud assets: ${resp.status}`);
-        const data = (await resp.json()) as { assets: CloudAsset[] };
-        for (const asset of data.assets ?? [])
-            this._cacheAssetRole(asset.id, asset.role);
-        return data.assets;
-    }
     getCurrentAssetIdForSharing(): string | null {
         const currentFont = (window as any).fontManager?.currentFont;
         const currentPlugin = currentFont?.sourcePlugin;
@@ -3787,21 +3768,6 @@ export class CloudPlugin extends FilesystemPlugin {
         )
             return;
         this._postCatalogGlyphCount(assetId);
-    }
-    /** A collaborator removes a shared font from their own list. */
-    async leaveAsset(assetId: string): Promise<void> {
-        const user = await this._ensureCloudUser({
-            allowSignInPrompt: true
-        });
-        const userId = typeof user?.id === 'string' ? user.id : '';
-        if (!userId) throw new Error('Authentication required');
-        if (
-            this.getCurrentAssetIdForSharing() === assetId ||
-            this._activeAssetId === assetId
-        )
-            this.disconnectFromRoom();
-        await this.removeMember(userId, assetId);
-        this._cacheAssetRole(assetId, null);
     }
     async deleteAsset(assetId?: string): Promise<void> {
         const user = await this._ensureCloudUser({

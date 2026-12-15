@@ -59,12 +59,14 @@ class _FaultInjector:
         with self._lock:
             self._rules = normalized
             self._injected = []
+            self._post_live_txn_ids: list[str] = []
             self._room_token_requests = 0
 
     def get_report(self, *, clear: bool = False) -> dict[str, Any]:
         with self._lock:
             report = {
                 "injected": list(self._injected),
+                "postLiveTxnIds": list(self._post_live_txn_ids),
                 "roomTokenRequests": self._room_token_requests,
                 "remainingRules": sum(
                     max(0, int(r.get("remaining", 0))) for r in self._rules
@@ -72,6 +74,7 @@ class _FaultInjector:
             }
             if clear:
                 self._injected = []
+                self._post_live_txn_ids = []
                 self._room_token_requests = 0
             return report
 
@@ -106,6 +109,8 @@ class _FaultInjector:
 
         matched_rule: dict[str, Any] | None = None
         with self._lock:
+            if req_method == "POST" and "/live" in req_url and client_txn_id:
+                self._post_live_txn_ids.append(client_txn_id)
             if req_method == "POST" and "/room-token" in req_url:
                 self._room_token_requests += 1
             for rule in self._rules:
@@ -963,6 +968,24 @@ def main() -> int:
                     )
                 elif cmd == "set_faults":
                     fault_injector.set_rules(list(req.get("rules") or []))
+                    resp = {"ok": True}
+                elif cmd == "set_part_limits":
+                    import counterpunch.cloud as _cp_cloud
+                    if not hasattr(_cp_cloud, "_ORIG_MAX_PART_BYTES"):
+                        _cp_cloud._ORIG_MAX_PART_BYTES = _cp_cloud._MAX_PART_BYTES
+                        _cp_cloud._ORIG_TARGET_PART_BYTES = _cp_cloud._TARGET_PART_BYTES
+                    max_b = req.get("max_part_bytes")
+                    target_b = req.get("target_part_bytes")
+                    _cp_cloud._MAX_PART_BYTES = (
+                        int(max_b)
+                        if max_b is not None
+                        else _cp_cloud._ORIG_MAX_PART_BYTES
+                    )
+                    _cp_cloud._TARGET_PART_BYTES = (
+                        int(target_b)
+                        if target_b is not None
+                        else _cp_cloud._ORIG_TARGET_PART_BYTES
+                    )
                     resp = {"ok": True}
                 elif cmd == "get_fault_report":
                     report = fault_injector.get_report(

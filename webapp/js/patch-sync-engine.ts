@@ -1927,20 +1927,29 @@ export class PatchSyncEngine {
     private static readonly INITIAL_LIVE_GLYPH_DOCS = 16;
     /** The name each deleted glyph had, to describe its document's last packet. */
     private static readonly MAX_REMOVED_GLYPH_NAMES = 256;
+    private static readonly MAX_RETIRED_OR_RENAMED_GLYPHS = 1024;
     private _removedGlyphNameById = new Map<string, string>();
-    private _rememberRemovedGlyphName(glyphId: string, glyphName: string): void {
-        this._removedGlyphNameById.delete(glyphId);
-        this._removedGlyphNameById.set(glyphId, glyphName);
-        while (
-            this._removedGlyphNameById.size >
-            PatchSyncEngine.MAX_REMOVED_GLYPH_NAMES
-        ) {
-            const oldest = this._removedGlyphNameById.keys().next().value as
-                | string
-                | undefined;
+    private _setBoundedMapEntry<K, V>(
+        map: Map<K, V>,
+        key: K,
+        value: V,
+        limit: number
+    ): void {
+        map.delete(key);
+        map.set(key, value);
+        while (map.size > limit) {
+            const oldest = map.keys().next().value as K | undefined;
             if (oldest === undefined) break;
-            this._removedGlyphNameById.delete(oldest);
+            map.delete(oldest);
         }
+    }
+    private _rememberRemovedGlyphName(glyphId: string, glyphName: string): void {
+        this._setBoundedMapEntry(
+            this._removedGlyphNameById,
+            glyphId,
+            glyphName,
+            PatchSyncEngine.MAX_REMOVED_GLYPH_NAMES
+        );
     }
     private _recentShardRenames = new Map<string, string>();
     private _blockedShardPreviousName = new Map<string, string>();
@@ -2285,10 +2294,6 @@ export class PatchSyncEngine {
     private _glyphRevisionClock = 0;
     /** Monotonic local sequence for emitted collaboration messages */
     private _nextCollaborationMessageSequence = 1;
-    /** Subscribers for same-tab history UI updates */
-    private _changeLogListeners = new Set<
-        (entries: ChangeLogEntry[]) => void
-    >();
     /** Subscribers for the flat collaboration message inspector */
     private _collaborationLogListeners = new Set<
         (items: CollaborationLogItem[]) => void
@@ -2538,13 +2543,15 @@ export class PatchSyncEngine {
         const wrappedHandler = (update: Uint8Array, origin: unknown) => {
             if (glyphId && update?.byteLength) {
                 try {
-                    const revisions = extractRootMapStringValuesV1(
-                        update,
-                        GLYPH_SYNC_MAP_KEY,
-                        GLYPH_SYNC_REVISION_KEY
-                    );
-                    for (const value of revisions)
-                        this._recordAppliedGlyphRevision(glyphId, value);
+                    if (!NETWORK_ORIGINS.has(origin)) {
+                        const revisions = extractRootMapStringValuesV1(
+                            update,
+                            GLYPH_SYNC_MAP_KEY,
+                            GLYPH_SYNC_REVISION_KEY
+                        );
+                        for (const value of revisions)
+                            this._recordAppliedGlyphRevision(glyphId, value);
+                    }
                     for (const value of doc.takeLastSyncRevisions())
                         this._recordAppliedGlyphRevision(glyphId, value);
                 } catch {
@@ -7518,7 +7525,12 @@ export class PatchSyncEngine {
                 effectivePrev !== name &&
                 effectivePrev !== glyphId
             )
-                this._recentShardRenames.set(effectivePrev, name);
+                this._setBoundedMapEntry(
+                    this._recentShardRenames,
+                    effectivePrev,
+                    name,
+                    PatchSyncEngine.MAX_RETIRED_OR_RENAMED_GLYPHS
+                );
         } else if (
             previousName &&
             previousName !== name &&
@@ -7553,7 +7565,12 @@ export class PatchSyncEngine {
                         candidatePrev !== freedName &&
                         candidatePrev !== candidateId
                     )
-                        this._recentShardRenames.set(candidatePrev, freedName);
+                        this._setBoundedMapEntry(
+                            this._recentShardRenames,
+                            candidatePrev,
+                            freedName,
+                            PatchSyncEngine.MAX_RETIRED_OR_RENAMED_GLYPHS
+                        );
                     unblockedNames.push(freedName);
                     break;
                 }
@@ -7893,7 +7910,12 @@ export class PatchSyncEngine {
         if (glyphsMap instanceof Y.Map && glyphsMap.has(glyphName))
             glyphsMap.delete(glyphName);
         if (!glyphId) return;
-        this._retiredGlyphIdByName.set(glyphName, glyphId);
+        this._setBoundedMapEntry(
+            this._retiredGlyphIdByName,
+            glyphName,
+            glyphId,
+            PatchSyncEngine.MAX_RETIRED_OR_RENAMED_GLYPHS
+        );
         this._pendingDestroyedGlyphIds.add(glyphId);
         this._glyphRevisionsAwaitingFetch.delete(glyphId);
     }
@@ -9254,6 +9276,7 @@ export class PatchSyncEngine {
             update: Uint8Array;
             envelope: CollaborationMessageEnvelope;
             stagedId: string | null;
+            dependsOn?: string[];
             written: Promise<unknown>;
         }
     >();
@@ -9330,6 +9353,15 @@ export class PatchSyncEngine {
               )
             : packet.envelope;
         const stagedId = collaborationMessageKey(envelope);
+        const mergedDependsOn = [
+            ...new Set([
+                ...(previous?.dependsOn ?? []),
+                ...(packet.dependsOn ?? [])
+            ])
+        ];
+        const stagedDependsOn = mergedDependsOn.length
+            ? mergedDependsOn
+            : undefined;
         const replaced =
             previous?.stagedId && previous.stagedId !== stagedId
                 ? previous.stagedId
@@ -9368,7 +9400,7 @@ export class PatchSyncEngine {
                     envelope,
                     packet.documentId,
                     replaced,
-                    packet.dependsOn
+                    stagedDependsOn
                 )
             )
             .catch((error: unknown) => {
@@ -9392,6 +9424,7 @@ export class PatchSyncEngine {
             update,
             envelope,
             stagedId,
+            ...(stagedDependsOn ? { dependsOn: stagedDependsOn } : {}),
             written
         });
         this._heldStageChains.set(packet.documentId, written);
@@ -10182,19 +10215,11 @@ export class PatchSyncEngine {
         this._clearSparseWorkingSet();
         this._onDirty = null;
         this._onAfterSync = null;
-        this._changeLogListeners.clear();
         this._collaborationLogListeners.clear();
         this._transactionFinalizer = null;
         this._tx = { kind: 'idle' };
         this._outbox.clear();
         this._layoutCoreOutbox = null;
-    }
-    onChangeLogUpdate(cb: (entries: ChangeLogEntry[]) => void): () => void {
-        this._changeLogListeners.add(cb);
-        cb(this.getChangeLog());
-        return () => {
-            this._changeLogListeners.delete(cb);
-        };
     }
     private _stabilizeRecordedPath(
         path: (string | number)[]
@@ -10742,21 +10767,6 @@ export class PatchSyncEngine {
             bufferedOperations: [],
             afterOutermostCommit: []
         };
-    }
-    /** Update presentation metadata for the current outermost transaction. */
-    updateTransactionMetadata(
-        promptGroupId: string,
-        label: string,
-        historySummary: string
-    ): boolean {
-        if (
-            this._tx.kind !== 'open' ||
-            this._tx.promptGroupId !== promptGroupId
-        )
-            return false;
-        this._tx.label = label;
-        this._tx.historySummary = historySummary;
-        return true;
     }
     /**
      * End the current batch transaction.
@@ -14697,19 +14707,6 @@ export class PatchSyncEngine {
         return this.encodeDocumentStateVector(FONT_CORE_DOCUMENT_ID);
     }
     /**
-     * Encode the minimal update diff that a peer (described by peerStateVector)
-     * is missing. Returns an empty update if we have nothing new to share.
-     */
-    encodeStateDiff(
-        peerStateVector: YjsUpdate,
-        documentId: string = FONT_CORE_DOCUMENT_ID
-    ): YjsUpdate {
-        const doc = this._requireDocForId(documentId);
-        if (!peerStateVector?.byteLength)
-            return this._encodeDocCached(doc).slice();
-        return Y.encodeStateAsUpdate(doc, peerStateVector);
-    }
-    /**
      * Register a callback that will be called with every binary Yjs update
      * (both local edits and remote/undo changes) and the accompanying
      * ChangeLogEntry list. Pass `null` to unregister.
@@ -15177,12 +15174,6 @@ export class PatchSyncEngine {
     getCollaborationLog(): CollaborationLogItem[] {
         return this._collaborationLog;
     }
-    getChangeLogForGlyph(glyphName?: string | null): ChangeLogEntry[] {
-        if (!glyphName) return this._changeLog;
-        return this._changeLog.filter(
-            (entry) => this._deriveGlyphNameFromPath(entry.path) === glyphName
-        );
-    }
     /** Import change log entries (e.g. from another window). */
     importChangeLog(entries: ChangeLogEntry[]): void {
         this._changeLog = entries.map((entry) =>
@@ -15196,7 +15187,6 @@ export class PatchSyncEngine {
         invalidateHistoryStateCache(this._changeLog);
         this._historyGlyphNames = null;
         this._trimChangeLogIfNeeded();
-        this._notifyChangeLogListeners();
     }
     /**
      * Export collaborator-touch and station-id history metadata shifted to a
@@ -15361,7 +15351,6 @@ export class PatchSyncEngine {
         this._nextHistoryItemId = 1;
         this._nextCollaborationMessageSequence = 1;
         resetLogCounter();
-        this._notifyChangeLogListeners();
         this._notifyCollaborationLogListeners();
     }
     // ── Internal ─────────────────────────────────────────────────
@@ -16022,7 +16011,6 @@ export class PatchSyncEngine {
         this._droppedCollaboratorTouchMaxSeq = null;
         this._historyGlyphNames = null;
         this._lastLocalUpdateLogIndex = 0;
-        this._notifyChangeLogListeners();
     }
     mergeRemoteUpdates(updates: Uint8Array[]): void {
         if (!updates.length) return;
@@ -18444,7 +18432,6 @@ export class PatchSyncEngine {
         }
         invalidateHistoryStateCache(this._changeLog);
         this._historyGlyphNames = null;
-        this._notifyChangeLogListeners();
     }
     /**
      * Another window's undo or redo failed and was taken back there; take
@@ -20611,7 +20598,6 @@ export class PatchSyncEngine {
         this._changeLog.push(normalized);
         this._changeLogApproxBytes += getChangeLogEntryApproxBytes(normalized);
         this._trimChangeLogIfNeeded();
-        this._notifyChangeLogListeners();
     }
     private _appendChangeLogEntries(entries: ChangeLogEntry[]): void {
         if (!entries.length) return;
@@ -20624,7 +20610,6 @@ export class PatchSyncEngine {
         });
         this._changeLog.push(...normalizedEntries);
         this._trimChangeLogIfNeeded();
-        this._notifyChangeLogListeners();
     }
     private _deriveForwardChangesFromChangeLogEntries(
         entries: ChangeLogEntry[]
@@ -20737,10 +20722,6 @@ export class PatchSyncEngine {
             binary += String.fromCharCode(update[index]);
         const base64 = btoa(binary);
         return update.length > previewLength ? `${base64}...` : base64;
-    }
-    private _notifyChangeLogListeners(): void {
-        const entries = this.getChangeLog();
-        for (const listener of this._changeLogListeners) listener(entries);
     }
 }
 

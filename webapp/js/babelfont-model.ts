@@ -3851,7 +3851,15 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
             if (!splitNodes) return null;
             const oldNodes = nodeArray.map((node) => cloneNodeData(node));
             this._commitNodes(oldNodes, splitNodes.firstNodes);
+            if (splitNodes.secondNodes.length > 0) {
+                splitNodes.secondNodes[0] = cloneNodeData(
+                    splitNodes.secondNodes[0],
+                    { id: generateStableId() }
+                );
+            }
+            for (const node of splitNodes.secondNodes) ensureNodeId(node);
             return {
+                id: generateStableId(),
                 nodes: splitNodes.secondNodes,
                 closed: false
             };
@@ -12709,72 +12717,6 @@ export class Font extends ModelBase {
         return { hasGSUB: false, hasGPOS: false };
     }
     _trackChanges = true;
-    applyDelta(trial: Font, label = 'Apply trial changes'): string[] {
-        assertModelMutationAllowed();
-        const changedGlyphs: string[] = [];
-        const liveDoc = this._doc();
-        const trialDoc = trial._doc();
-        withBridgeTransaction(
-            label,
-            'apply-delta',
-            null,
-            () => {
-                const trialGlyphs = new Map<string, Babelfont.Glyph>();
-                for (const g of trialDoc.glyphs || []) {
-                    if (g?.name) trialGlyphs.set(g.name, g);
-                }
-                // Remove glyphs deleted in trial first so indices are final before updates
-                for (let i = (liveDoc.glyphs || []).length - 1; i >= 0; i--) {
-                    const name = liveDoc.glyphs[i]?.name;
-                    if (name && !trialGlyphs.has(name)) {
-                        this.removeGlyph(name);
-                        changedGlyphs.push(name);
-                    }
-                }
-                const liveByName = new Map<string, number>();
-                for (let i = 0; i < (liveDoc.glyphs || []).length; i++) {
-                    const name = liveDoc.glyphs[i]?.name;
-                    if (name) liveByName.set(name, i);
-                }
-                // Update modified glyphs and add new glyphs
-                for (const [name, trialGlyph] of trialGlyphs) {
-                    const trialJson = JSON.stringify(trialGlyph);
-                    const liveIdx = liveByName.get(name);
-                    if (liveIdx === undefined) {
-                        const cloned = JSON.parse(trialJson) as Babelfont.Glyph;
-                        liveDoc.glyphs.push(cloned);
-                        this._glyphWrappers = null;
-                        this.invalidateGlyphNameIndex();
-                        this.invalidateReverseComponentIndex();
-                        recordAddAndMarkDirty(['glyphs', name], cloned, this);
-                        changedGlyphs.push(name);
-                    } else {
-                        const liveGlyph = liveDoc.glyphs[liveIdx];
-                        if (JSON.stringify(liveGlyph) !== trialJson) {
-                            const cloned = JSON.parse(
-                                trialJson
-                            ) as Babelfont.Glyph;
-                            const prev = JSON.parse(
-                                JSON.stringify(liveGlyph)
-                            ) as Babelfont.Glyph;
-                            liveDoc.glyphs[liveIdx] = cloned;
-                            this._glyphWrappers = null;
-                            this.invalidateReverseComponentIndex();
-                            recordPathChangeAndMarkDirty(
-                                ['glyphs', name],
-                                prev,
-                                cloned,
-                                this
-                            );
-                            changedGlyphs.push(name);
-                        }
-                    }
-                }
-            },
-            this
-        );
-        return changedGlyphs;
-    }
     copy(): Font {
         const clonedHandle = copyRustDoc(this._docHandle);
         const clone = new Font(clonedHandle);

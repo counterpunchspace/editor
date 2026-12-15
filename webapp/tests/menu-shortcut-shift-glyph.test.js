@@ -1,7 +1,6 @@
 const fs = require('fs');
 const path = require('path');
 const {
-    commandModifierIconName,
     formatMenuShortcut,
     formatPlainShortcut,
     formatShortcutHtml,
@@ -129,7 +128,6 @@ describe('command modifier glyph', () => {
             configurable: true,
             value: 'Win32'
         });
-        expect(commandModifierIconName()).toBe('keyboard_control_key');
         expect(formatPlainShortcut(`${MENU_COMMAND_SYMBOL}S`)).toBe('\u2303S');
     });
 
@@ -138,7 +136,6 @@ describe('command modifier glyph', () => {
             configurable: true,
             value: 'MacIntel'
         });
-        expect(commandModifierIconName()).toBe('keyboard_command_key');
         expect(formatPlainShortcut(`${MENU_COMMAND_SYMBOL}S`)).toBe(
             `${MENU_COMMAND_SYMBOL}S`
         );

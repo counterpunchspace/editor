@@ -382,9 +382,6 @@ describe('per-document outbox', () => {
                 'glyph:not-here'
             )
         ).toThrow(/not loaded/);
-        expect(() =>
-            bridge.encodeStateDiff(new Uint8Array(), 'glyph:not-here')
-        ).toThrow(/not loaded/);
         expect(Y.encodeStateVector(bridge.yDoc)).toEqual(vector);
         bridge.destroy();
     });

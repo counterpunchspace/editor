@@ -2488,14 +2488,23 @@ pub fn yjs_empty_doc_state() -> Vec<u8> {
 
 #[wasm_bindgen]
 pub fn yjs_merge_updates(updates: &js_sys::Array) -> Result<Vec<u8>, JsValue> {
-    let mut bufs: Vec<Vec<u8>> = Vec::with_capacity(updates.length() as usize);
+    use yrs::updates::decoder::Decode;
+    use yrs::updates::encoder::Encode;
+    use yrs::Update;
+    let len = updates.length() as usize;
+    let mut decoded: Vec<Update> = Vec::with_capacity(len);
     for i in 0..updates.length() {
         let val = updates.get(i);
-        let arr = js_sys::Uint8Array::new(&val);
-        bufs.push(arr.to_vec());
+        let buf = js_sys::Uint8Array::new(&val).to_vec();
+        if !buf.is_empty() {
+            decoded.push(Update::decode_v1(&buf).map_err(err_to_js)?);
+        }
+        // `buf` drops immediately here before copying the next JS Uint8Array (CW-58).
     }
-    let slices: Vec<&[u8]> = bufs.iter().map(|b| b.as_slice()).collect();
-    counterpunch_core::yjs_utils::merge_updates_v1(&slices).map_err(err_to_js)
+    if decoded.is_empty() {
+        return Ok(counterpunch_core::yjs_utils::empty_doc_state_v1());
+    }
+    Ok(Update::merge_updates(decoded).encode_v1())
 }
 
 #[wasm_bindgen]
@@ -2761,23 +2770,26 @@ pub fn yrs_map_item_id_json(
 }
 
 #[wasm_bindgen]
-pub fn yrs_doc_apply_update_v1(handle: u32, update: &[u8]) -> Result<(), JsValue> {
+pub fn yrs_doc_apply_update_v1(handle: u32, update: &[u8]) -> Result<bool, JsValue> {
     use yrs::updates::decoder::Decode;
     use yrs::{ReadTxn, Transact, Update};
     if update.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let decoded = Update::decode_v1(update).map_err(err_to_js)?;
     with_yrs_entry_mut(handle, |entry| {
-        let revs = {
+        let (did_change, revs) = {
             let mut txn = entry.doc.transact_mut();
             let before_sv = txn.state_vector();
             txn.apply_update(decoded);
-            txn.store()
-                .extract_root_map_string_values_since("sync", "revision", &before_sv)
+            let did_change = txn.state_vector() != before_sv || !txn.delete_set().is_empty();
+            let revs = txn
+                .store()
+                .extract_root_map_string_values_since("sync", "revision", &before_sv);
+            (did_change, revs)
         };
         entry.last_sync_revisions = revs;
-        Ok(())
+        Ok(did_change)
     })
 }
 
@@ -2786,15 +2798,15 @@ pub fn yrs_doc_apply_update_with_integrity(
     handle: u32,
     update: &[u8],
     document_id: &str,
-) -> Result<(), JsValue> {
+) -> Result<bool, JsValue> {
     use yrs::{ReadTxn, Transact};
     if update.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let prepared = counterpunch_core::update_integrity::prepare_update_for_apply(update, document_id)
         .map_err(err_to_js)?;
-    let res = with_yrs_entry_mut(handle, |entry| {
-        let (apply_res, revs) = {
+    let (res, did_change) = with_yrs_entry_mut(handle, |entry| {
+        let (apply_res, did_change, revs) = {
             let mut txn = entry.doc.transact_mut();
             let before_sv = txn.state_vector();
             let r = counterpunch_core::update_integrity::apply_prepared_update_in_txn(
@@ -2802,15 +2814,79 @@ pub fn yrs_doc_apply_update_with_integrity(
                 prepared,
                 document_id,
             );
+            let did_change = txn.state_vector() != before_sv || !txn.delete_set().is_empty();
             let revs = txn
                 .store()
                 .extract_root_map_string_values_since("sync", "revision", &before_sv);
-            (r, revs)
+            (r, did_change, revs)
         };
         entry.last_sync_revisions = revs;
-        Ok(apply_res)
+        Ok((apply_res, did_change))
     })?;
-    counterpunch_core::update_integrity::finish_prepared_apply(document_id, res).map_err(err_to_js)
+    counterpunch_core::update_integrity::finish_prepared_apply(document_id, res)
+        .map_err(err_to_js)?;
+    Ok(did_change)
+}
+
+/// CW-58: Apply an array of JS `Uint8Array` Yjs updates sequentially inside a
+/// single `yrs` transaction, decoding and immediately dropping each raw `Vec<u8>`
+/// buffer before copying the next one, and returning `did_change: bool`.
+#[wasm_bindgen]
+pub fn yrs_doc_apply_updates_with_integrity(
+    handle: u32,
+    updates: &js_sys::Array,
+    document_id: &str,
+) -> Result<bool, JsValue> {
+    use yrs::{ReadTxn, Transact};
+    if updates.length() == 0 {
+        return Ok(false);
+    }
+    counterpunch_core::update_integrity::assert_document_not_broken(document_id)
+        .map_err(err_to_js)?;
+    let (res, did_change) = with_yrs_entry_mut(handle, |entry| {
+        let (apply_res, did_change, revs) = {
+            let mut txn = entry.doc.transact_mut();
+            let before_sv = txn.state_vector();
+            let mut outcome: Result<Result<(), counterpunch_core::update_integrity::PreparedApplyError>, String> = Ok(Ok(()));
+            for i in 0..updates.length() {
+                let val = updates.get(i);
+                let buf = js_sys::Uint8Array::new(&val).to_vec();
+                if buf.is_empty() {
+                    continue;
+                }
+                let prepared = match counterpunch_core::update_integrity::prepare_update_for_apply(
+                    &buf,
+                    document_id,
+                ) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        outcome = Err(e);
+                        break;
+                    }
+                };
+                drop(buf);
+                if let Err(e) = counterpunch_core::update_integrity::apply_prepared_update_in_txn(
+                    &mut txn,
+                    prepared,
+                    document_id,
+                ) {
+                    outcome = Ok(Err(e));
+                    break;
+                }
+            }
+            let did_change = txn.state_vector() != before_sv || !txn.delete_set().is_empty();
+            let revs = txn
+                .store()
+                .extract_root_map_string_values_since("sync", "revision", &before_sv);
+            (outcome, did_change, revs)
+        };
+        entry.last_sync_revisions = revs;
+        let inner_res = apply_res.map_err(err_to_js)?;
+        Ok((inner_res, did_change))
+    })?;
+    counterpunch_core::update_integrity::finish_prepared_apply(document_id, res)
+        .map_err(err_to_js)?;
+    Ok(did_change)
 }
 
 #[wasm_bindgen]
@@ -3265,27 +3341,6 @@ pub fn core_extend_axes_for_designspace_location(
 pub fn core_analyze_opentype_code(code: &str) -> Result<String, JsValue> {
     let res = counterpunch_core::preflight::analyze_opentype_code(code);
     serde_json::to_string(&res).map_err(err_to_js)
-}
-
-#[wasm_bindgen]
-pub fn core_count_deleted_glyph_tokens_in_feature_code(
-    code: &str,
-    deleted_json: &str,
-) -> Result<usize, JsValue> {
-    with_deleted_glyph_set(deleted_json, |set| {
-        counterpunch_core::preflight::count_deleted_glyph_tokens_in_feature_code(code, set)
-    })
-}
-
-#[wasm_bindgen]
-pub fn core_collect_feature_lines_referencing_deleted_glyphs(
-    code: &str,
-    deleted_json: &str,
-) -> Result<String, JsValue> {
-    let lines = with_deleted_glyph_set(deleted_json, |set| {
-        counterpunch_core::preflight::collect_feature_lines_referencing_deleted_glyphs(code, set)
-    })?;
-    to_json_js(&lines)
 }
 
 #[wasm_bindgen]
@@ -3879,5 +3934,37 @@ mod ct4_yrs_ref_tests {
 
         assert!(yrs_doc_destroy(yrs_handle));
         assert!(doc_close(doc_handle));
+    }
+
+    #[test]
+    fn cw59_apply_update_returns_exact_did_change_for_add_delete_and_noop() {
+        let src = yrs_doc_create(Some(5901.0), false);
+        let dst = yrs_doc_create(Some(5902.0), false);
+        let src_map = yrs_doc_get_map_ref(src, "root").expect("src map");
+
+        // 1. Add update -> true on first apply, false on noop re-apply.
+        yrs_doc_begin_txn(src).unwrap();
+        yrs_map_set_json(src, src_map, "k", "42").unwrap();
+        let add_update = yrs_doc_end_txn(src).unwrap();
+
+        assert!(yrs_doc_apply_update_v1(dst, &add_update).unwrap());
+        assert!(!yrs_doc_apply_update_v1(dst, &add_update).unwrap());
+
+        // 2. Pure-delete update -> true on first apply (delete set grew!), false on noop re-apply.
+        yrs_doc_begin_txn(src).unwrap();
+        yrs_map_delete(src, src_map, "k").unwrap();
+        let del_update = yrs_doc_end_txn(src).unwrap();
+
+        assert!(
+            yrs_doc_apply_update_with_integrity(dst, &del_update, "cw59-doc").unwrap(),
+            "CW-59: pure-delete update must return true"
+        );
+        assert!(
+            !yrs_doc_apply_update_with_integrity(dst, &del_update, "cw59-doc").unwrap(),
+            "CW-59: re-applying already-applied pure-delete update must return false"
+        );
+
+        assert!(yrs_doc_destroy(src));
+        assert!(yrs_doc_destroy(dst));
     }
 }

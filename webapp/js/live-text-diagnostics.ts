@@ -29,7 +29,7 @@ interface TextRunSnapshotSource {
     glyphNameBuffer?: string[];
 }
 
-const MAX_ENTRIES = 2000;
+const MAX_ENTRIES = 500;
 
 /** Capture the caller stack, excluding this recorder's implementation frames. */
 function captureDiagnosticTrace(): string | null {

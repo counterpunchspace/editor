@@ -188,13 +188,3 @@ export class CloudDocumentSet {
         return d;
     }
 }
-
-export const routePathToDocumentId = (
-    p: Array<string | number>,
-    idByName?: Map<string, string>
-): string =>
-    p[0] === 'glyphs' && p.length >= 2
-        ? glyphDocumentId(idByName?.get(String(p[1])) || String(p[1]))
-        : p[0] === 'fontDeps' || p[0] === 'deps'
-          ? FONT_DEPS_DOCUMENT_ID
-          : FONT_CORE_DOCUMENT_ID;

@@ -25,8 +25,7 @@ const {
     labelsForGlyph,
     formatQaLabel,
     invalidateQaMatchCache,
-    markQaGlyphsChanged,
-    matchObservations
+    markQaGlyphsChanged
 } = require('../../js/auto-qa/auto-qa-matcher.ts');
 const {
     buildAutoQaPopup,
@@ -922,8 +921,10 @@ describe('incremental observation refresh', () => {
                 .toString('utf8')
         );
     // What a full pass over the font's current data gives, without the cache.
-    const fullPass = (font, table) =>
-        matchObservations(font, observeFont(font), table);
+    const fullPass = (font, table) => {
+        invalidateQaMatchCache();
+        return matchOpenFont(font, table);
+    };
 
     test('labels after edited glyphs match a full pass', () => {
         if (!fs.existsSync(corpusPath)) {
@@ -934,7 +935,7 @@ describe('incremental observation refresh', () => {
         const font = Font.fromData(data);
         const glyph = (name) => data.glyphs.find((g) => g.name === name);
         invalidateQaMatchCache();
-        expect(matchOpenFont(font, table)).toEqual(fullPass(font, table));
+        const initialIncremental = matchOpenFont(font, table);
 
         const edits = [
             ['A', (g) => (g.layers[0].anchors = [])],
@@ -943,11 +944,22 @@ describe('incremental observation refresh', () => {
             // A codepoint change alters identities: falls back to a full pass.
             ['Aacute', (g) => (g.codepoints = [0x00c2])]
         ];
+        const incrementalResults = [initialIncremental];
         for (const [name, edit] of edits) {
             edit(glyph(name));
             markQaGlyphsChanged([name]);
-            expect(matchOpenFont(font, table)).toEqual(fullPass(font, table));
+            incrementalResults.push(matchOpenFont(font, table));
         }
+
+        const refData = JSON.parse(JSON.stringify(WORK_SANS_FIXTURE));
+        const refFont = Font.fromData(refData);
+        const refGlyph = (name) => refData.glyphs.find((g) => g.name === name);
+        const expectedResults = [fullPass(refFont, table)];
+        for (const [name, edit] of edits) {
+            edit(refGlyph(name));
+            expectedResults.push(fullPass(refFont, table));
+        }
+        expect(incrementalResults).toEqual(expectedResults);
         invalidateQaMatchCache();
     });
 

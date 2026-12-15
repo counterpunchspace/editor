@@ -224,12 +224,6 @@ export class GitHubAdapter implements FileSystemAdapter {
         }
     }
 
-    hasPendingChanges(): boolean {
-        return [...this.pending.values()].some(
-            (entry) => entry.writes.size > 0 || entry.deletes.size > 0
-        );
-    }
-
     /** Repositories (and refs) with writes or deletes waiting for `commit`. */
     pendingTargets(): Array<{
         spec: GitHubRepositorySpec;

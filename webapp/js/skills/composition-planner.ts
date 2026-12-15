@@ -216,16 +216,6 @@ export function planExistingConversion(
     return plan;
 }
 
-export async function planRebuild(
-    records: readonly GlyphRecord[],
-    output: CompositionOutput,
-    font: PlanFont,
-    provider: CompositionProvider,
-    managedInputs: readonly string[]
-): Promise<CompositionPlan> {
-    return planRecords(records, output, font, provider, managedInputs, true);
-}
-
 async function planRecords(
     records: readonly GlyphRecord[],
     output: CompositionOutput,

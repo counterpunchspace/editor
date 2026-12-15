@@ -239,27 +239,6 @@ export function invalidateQaMatchCache(): void {
     pendingChangedGlyphs = new Set();
 }
 
-export function matchObservations(
-    font: Font,
-    observations: QaGlyphObservation[],
-    table: QaCorpusLookup,
-    options: QaMatchOptions = {}
-): QaLabel[] {
-    const resolved = resolveOptions(options);
-    const context = buildContextFromObservations(
-        font,
-        table,
-        resolved,
-        glyphsByNameMap(font),
-        observations
-    );
-    const labels: QaLabel[] = [];
-    for (const observation of observations) {
-        labels.push(...labelsForObservation(observation, context));
-    }
-    return sortLabels(labels);
-}
-
 function getMatchContext(
     font: Font,
     table: QaCorpusLookup | null,

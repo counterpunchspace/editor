@@ -866,10 +866,10 @@ def test_ct21_inflight_push_seq_reuses_txn_id_on_same_payload_and_mints_fresh_on
             session._push_single_shard_update("glyph:g-1", b"payload-A", base_txn_id="txn-orig")
     assert seen == [(1, "txn-orig")]
 
-    # 2. Retry with SAME payload A and a DIFFERENT base_txn_id -> must keep cached txn-orig & seq=1!
+    # 2. Retry with SAME payload A (base_txn_id=None) -> must keep cached txn-orig & seq=1!
     with patch("urllib.request.urlopen", side_effect=fail_once_perm):
         with pytest.raises(RuntimeError, match="clock_gap"):
-            session._push_single_shard_update("glyph:g-1", b"payload-A", base_txn_id="txn-ignored")
+            session._push_single_shard_update("glyph:g-1", b"payload-A")
     assert seen[-1] == (1, "txn-orig")
 
     # 3. Retry with DIFFERENT payload B -> must reuse seq=1, mint fresh txn_id, and clear on ack.
@@ -988,3 +988,87 @@ def test_ct26_multipart_retry_skips_acked_parts_and_reuses_base_txn_id() -> None
     new_txn = posted[0]["collaborationMessages"][0]["part"]["of"]
     assert new_txn != old_txn
     assert not session._inflight_multipart
+
+
+def test_ct27_module_part_constants_and_stale_inflight_purge() -> None:
+    """CT-27: Hoisted part constants, stale multipart purge on single-part/mismatch, and base_txn_id guard."""
+    import io
+    import time
+    import urllib.error
+    from unittest.mock import patch
+
+    from counterpunch import _core, cloud
+    from counterpunch.cloud import CloudSession
+
+    assert cloud._MAX_PART_BYTES == 1048576 - 1024
+    assert cloud._TARGET_PART_BYTES == 1048576 // 2
+
+    session = CloudSession(
+        asset_id="asset-ct27",
+        api_token="api-tok",
+        api_url="https://counterpunch.space",
+        read_only=False,
+        room_token="tok",
+        room_url="https://rooms.counterpunch.space/r/asset-ct27",
+        room_token_acquired_at=time.monotonic(),
+    )
+
+    class FakeResp:
+        headers: dict[str, str] = {}
+
+        def read(self) -> bytes:
+            return b'{"ok":true}'
+
+        def __enter__(self) -> FakeResp:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            pass
+
+    posted: list[dict[str, Any]] = []
+    should_fail = True
+
+    def fake_urlopen(req: Any, **kwargs: Any) -> FakeResp:
+        body = json.loads(req.data.decode("utf-8"))
+        posted.append(body)
+        if should_fail:
+            raise urllib.error.HTTPError(
+                req.full_url,
+                409,
+                "Conflict",
+                {},
+                io.BytesIO(b'{"code":"clock_gap","retryable":false}'),
+            )
+        return FakeResp()
+
+    # 1. Overriding _MAX_PART_BYTES triggers split on small payload and leaves stale multipart state on failure.
+    with (
+        patch.object(cloud, "_MAX_PART_BYTES", 8),
+        patch.object(cloud, "_TARGET_PART_BYTES", 4),
+        patch.object(_core, "split_yjs_update", return_value=[b"aaaa", b"bbbb"]),
+        patch("urllib.request.urlopen", side_effect=fake_urlopen),
+    ):
+        with pytest.raises(RuntimeError, match="clock_gap"):
+            session.push_shard_update("glyph:g-27", b"1234567890")
+    assert ("glyph:g-27", 2) in session._inflight_multipart
+    assert ("glyph:g-27", 0, 2) in session._inflight_push_seq
+
+    # 2. Subsequent single-part push on same shard purges stale multipart entries cleanly.
+    should_fail = False
+    with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        session.push_shard_update("glyph:g-27", b"small")
+    assert not session._inflight_multipart
+    assert not any(k[0] == "glyph:g-27" and k[2] > 1 for k in session._inflight_push_seq)
+
+    # 3. Different explicit base_txn_id does NOT reuse stale cached txn_id.
+    should_fail = True
+    posted.clear()
+    with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        with pytest.raises(RuntimeError, match="clock_gap"):
+            session._push_single_shard_update("glyph:g-27", b"same", base_txn_id="txn-1")
+    should_fail = False
+    with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        session._push_single_shard_update("glyph:g-27", b"same", base_txn_id="txn-2")
+    assert posted[0]["clientTransactionId"] == "txn-1"
+    assert posted[1]["clientTransactionId"] == "txn-2"
+    assert posted[1]["seq"] == posted[0]["seq"] + 1

@@ -3,7 +3,7 @@
 // the renamed one is loaded.
 
 const { Font } = require('../js/babelfont-model');
-const { loadSparseRenameDependents } = require('../js/sparse-rename');
+const { loadSparseGlyphsAndDependents } = require('../js/sparse-rename');
 
 function fontData() {
     const drawing = (shapes = []) => ({
@@ -77,7 +77,7 @@ describe('rename in a partially loaded font', () => {
                 loaded = true;
             })
         };
-        expect(await loadSparseRenameDependents(['a'])).toEqual([]);
+        expect((await loadSparseGlyphsAndDependents(['a'])).blockers).toEqual([]);
         expect(window.cloudPlugin.ensureSparseHydration).toHaveBeenCalledWith({
             glyphNames: ['a'],
             purpose: 'ui'
@@ -85,6 +85,8 @@ describe('rename in a partially loaded font', () => {
         // Still missing after loading: the rename stays blocked.
         loaded = false;
         window.cloudPlugin.ensureSparseHydration = jest.fn(async () => {});
-        expect(await loadSparseRenameDependents(['a'])).toEqual(['aring']);
+        expect((await loadSparseGlyphsAndDependents(['a'])).blockers).toEqual([
+            'aring'
+        ]);
     });
 });

@@ -1,8 +1,6 @@
 const {
-    countDeletedGlyphTokensInFeatureCode,
     stripDeletedGlyphTokensFromClassCode,
     commentOutFeatureLinesReferencingDeletedGlyphs,
-    collectFeatureLinesReferencingDeletedGlyphs,
     buildAffectedKerningKeys,
     filterKerningMap,
     flattenKerningMap
@@ -16,12 +14,6 @@ const { highlightFeaSource } = require('../js/delete-glyphs-dialog');
 describe('delete glyphs helpers', () => {
     test('strips class tokens and comments out feature lines', () => {
         const deleted = new Set(['A']);
-        expect(
-            countDeletedGlyphTokensInFeatureCode(
-                '# A stays\n@letters A B;\nsub A by B;',
-                deleted
-            )
-        ).toBe(2);
         expect(
             stripDeletedGlyphTokensFromClassCode('@letters A B;', deleted)
         ).toBe('@letters B;');
@@ -82,7 +74,6 @@ describe('delete glyphs helpers', () => {
             '  sub a by a.ss01;',
             '} ss01;'
         ].join('\n');
-        expect(countDeletedGlyphTokensInFeatureCode(code, deleted)).toBe(1);
         expect(
             commentOutFeatureLinesReferencingDeletedGlyphs(code, deleted)
         ).toBe(
@@ -95,16 +86,6 @@ describe('delete glyphs helpers', () => {
                 '} ss01;'
             ].join('\n')
         );
-    });
-
-    test('collects affected feature lines with numbers', () => {
-        const deleted = new Set(['a']);
-        expect(
-            collectFeatureLinesReferencingDeletedGlyphs(
-                'feature liga {\n  sub a by b;\n  sub f f by f_f;\n} liga;',
-                deleted
-            )
-        ).toEqual([{ lineNumber: 2, text: '  sub a by b;' }]);
     });
 
     test('highlights FEA tokens for preview panels', () => {

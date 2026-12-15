@@ -80,11 +80,6 @@ describe('Cycle 70 CC-1: applyLocalGeneratedYjsUpdate history atomicity', () => 
         );
 
         const logLengthBefore = engine.getChangeLog().length;
-        let listenerCalls = 0;
-        engine.onChangeLogUpdate(() => {
-            listenerCalls += 1;
-        });
-        const listenerCallsBefore = listenerCalls;
 
         expect(() =>
             engine.applyLocalGeneratedYjsUpdate(
@@ -110,7 +105,6 @@ describe('Cycle 70 CC-1: applyLocalGeneratedYjsUpdate history atomicity', () => 
         expect(isDocumentBroken('font-core')).toBe(false);
         expect(engine.getChangeLog().length).toBe(logLengthBefore);
         expect(engine.canUndo(null, null, null, 'font')).toBe(false);
-        expect(listenerCalls).toBe(listenerCallsBefore);
         expect(engine.getFontJsonSnapshot().masters.map((m) => m.id)).toEqual([
             'm1',
             'm2'

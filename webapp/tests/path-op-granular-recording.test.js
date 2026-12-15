@@ -562,51 +562,6 @@ describe('Assistant prompt transaction metadata', () => {
         receiverBridge.destroy();
     });
 
-    test('upgrades the default prompt summary before one buffered commit', () => {
-        const fontJson = makeTestFont();
-        const bridge = new PatchSyncEngine('assistant-prompt-metadata');
-        bridge.initFromJson(fontJson);
-
-        bridge.beginTransaction('Assistant changes', null, {
-            promptGroupId: 'assistant-prompt-1',
-            historySummary: 'Assistant changes',
-            compileChangeSource: 'test-sync',
-            compileEditType: null
-        });
-        bridge.applySyntheticChangeSet(
-            'Assistant changes',
-            [
-                {
-                    op: 'set',
-                    path: ['format_specific', 'source'],
-                    oldValue: undefined,
-                    newValue: 'assistant'
-                }
-            ],
-            { compileChangeSource: 'test-sync', compileEditType: null }
-        );
-
-        expect(
-            bridge.updateTransactionMetadata(
-                'assistant-prompt-1',
-                'Add source metadata (interrupted)',
-                'Add source metadata (interrupted)'
-            )
-        ).toBe(true);
-        bridge.endTransaction();
-
-        const entry = bridge
-            .getChangeLog()
-            .find((item) => item.path === 'format_specific.source');
-        expect(entry).toEqual(
-            expect.objectContaining({
-                promptGroupId: 'assistant-prompt-1',
-                transactionLabel: 'Add source metadata (interrupted)',
-                historySummary: 'Add source metadata (interrupted)'
-            })
-        );
-    });
-
     test('commits direct and synthetic prompt edits as one labeled update', () => {
         const fontJson = makeTestFont();
         const bridge = new PatchSyncEngine('assistant-prompt-aggregation');
@@ -614,9 +569,9 @@ describe('Assistant prompt transaction metadata', () => {
         const localUpdates = jest.fn();
         bridge.onLocalUpdate(localUpdates);
 
-        bridge.beginTransaction('Assistant changes', null, {
+        bridge.beginTransaction('Edit font data', null, {
             promptGroupId: 'assistant-prompt-2',
-            historySummary: 'Assistant changes',
+            historySummary: 'Edit font data',
             compileChangeSource: 'test-sync',
             compileEditType: null
         });
@@ -633,13 +588,6 @@ describe('Assistant prompt transaction metadata', () => {
             ],
             { compileChangeSource: 'test-sync', compileEditType: null }
         );
-        expect(
-            bridge.updateTransactionMetadata(
-                'assistant-prompt-2',
-                'Edit font data',
-                'Edit font data'
-            )
-        ).toBe(true);
         bridge.endTransaction();
 
         const entries = bridge.getChangeLog();

@@ -1411,6 +1411,7 @@ impl SessionArena {
     }
 
     /// Helper: look up the drawing ID of a glyph at a station.
+    #[cfg(test)]
     pub fn find_station_drawing_id(
         &self,
         handle: FontHandle,
@@ -1801,6 +1802,7 @@ impl SessionArena {
 
     /// Upsert a glyph from remote Y.Doc sync or sparse hydration (does not
     /// trigger undo or outbound collab ops).
+    #[cfg(test)]
     pub fn upsert_glyph_from_remote(
         &mut self,
         handle: FontHandle,

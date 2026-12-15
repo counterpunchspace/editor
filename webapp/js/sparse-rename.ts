@@ -78,16 +78,4 @@ export async function loadSparseGlyphsAndDependents(
     };
 }
 
-/**
- * Load every glyph that uses `oldNames`, then return the ones still missing
- * (empty when the rename can go ahead).
- */
-export async function loadSparseRenameDependents(
-    oldNames: string[]
-): Promise<string[]> {
-    if (!sparseRenameBlockers(oldNames).length) {
-        return [];
-    }
-    const { blockers } = await loadSparseGlyphsAndDependents(oldNames);
-    return blockers;
-}
+

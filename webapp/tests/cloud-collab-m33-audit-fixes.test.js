@@ -177,7 +177,6 @@ describe('Mega-Round 33 cloud collab audit fixes', () => {
             plugin._ensureCloudUser = jest.fn(async () => ({ id: 'u1' }));
 
             await plugin.checkEligibility({ fresh: true });
-            await plugin.getAssets();
             await createPendingCloudAsset({
                 websiteBaseUrl: 'https://site.example.test',
                 name: 'NewFont',
@@ -185,7 +184,7 @@ describe('Mega-Round 33 cloud collab audit fixes', () => {
                 estimatedGlyphCount: 1
             });
 
-            expect(captured).toHaveLength(3);
+            expect(captured).toHaveLength(2);
             for (const entry of captured) {
                 expect(entry.signal).toBeDefined();
                 expect(entry.signal.aborted).toBe(false);

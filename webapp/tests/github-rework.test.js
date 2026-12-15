@@ -651,7 +651,7 @@ describe('interactive save workflows (on-demand auth, direct branch, draft PR, F
         await expect(plugin.afterSave(SUMMARY)).rejects.toMatchObject({
             name: 'AbortError'
         });
-        expect(plugin.getGitHubAdapter().hasPendingChanges()).toBe(false);
+        expect(plugin.getGitHubAdapter().pendingTargets()).toHaveLength(0);
     });
 
     test('supports Fork & Draft PR when the account lacks push access (server-side fork + merge-upstream)', async () => {
@@ -1080,7 +1080,7 @@ describe('commit and read edge cases (binary blobs, >5 MiB chunking, raw fallbac
         expect(signIn.mock.calls[0][0].reason).toMatch(
             /expired or was revoked/i
         );
-        expect(plugin.getGitHubAdapter().hasPendingChanges()).toBe(false);
+        expect(plugin.getGitHubAdapter().pendingTargets()).toHaveLength(0);
     });
 
     test('commits directly to an open fork PR head branch when user can push to the fork', async () => {

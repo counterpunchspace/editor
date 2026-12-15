@@ -291,17 +291,6 @@ export class NativeAdapter implements FileSystemAdapter {
         throw error;
     }
 
-    async clearDirectory(): Promise<void> {
-        await del(this.storageKey);
-        this.directoryHandle = null;
-        this.rootPath = '';
-        this.resetPermissionCheckState();
-        console.log(
-            '[NativeAdapter]',
-            `Directory handle cleared (${this.storageKey})`
-        );
-    }
-
     hasDirectory(): boolean {
         return this.directoryHandle !== null;
     }

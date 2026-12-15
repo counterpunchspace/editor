@@ -56,7 +56,6 @@ describe('Mega-Round 9 cloud collab audit fixes', () => {
         jest.advanceTimersByTime(10_000);
 
         expect(plugin._offlineEditLimit.level).toBe('none');
-        expect(plugin._offlineEditLimit.disconnectedForMs).toBeNull();
     });
 
     test('Item 1b: Save As attach seeds OfflineEditLimit after _startTrackingActiveAssetSize', () => {
