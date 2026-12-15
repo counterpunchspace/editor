@@ -114,4 +114,35 @@ describe('a late older collaborator revision', () => {
         jest.advanceTimersByTime(GLYPH_REVISION_COMMIT_HOLD_MS);
         expect(revisionFor(receiver, 'id-b')).toBe('writer:8/7-8');
     });
+
+    test('CT-7: completing a newer multi-glyph commit from the same author immediately releases an earlier held commit whose sibling was overwritten', () => {
+        jest.useFakeTimers();
+        const receiver = new PatchSyncEngine('receiver');
+        receiver.initFromJson(makeFont());
+        const events = [];
+        receiver.onGlyphRevisionFeed((glyphIds) => events.push(glyphIds));
+
+        // Commit 1 (24-26): id-a (24) and id-c (26) arrive, while id-b (25) was
+        // overwritten by commit 2 (27-29) before receiver saw it.
+        receiver.applyGlyphRevisionFeed([
+            { glyphId: 'id-a', revision: 'writer:24/24-26' },
+            { glyphId: 'id-c', revision: 'writer:26/24-26' }
+        ]);
+        expect(events).toEqual([]);
+
+        // Commit 2 (27-29) completes (including id-b at 29).
+        receiver.applyGlyphRevisionFeed([
+            { glyphId: 'id-d', revision: 'writer:27/27-29' },
+            { glyphId: 'id-e', revision: 'writer:28/27-29' },
+            { glyphId: 'id-b', revision: 'writer:29/27-29' }
+        ]);
+
+        // Both commits must release immediately in causal order without waiting
+        // 10s for GLYPH_REVISION_COMMIT_HOLD_MS.
+        expect(revisionFor(receiver, 'id-a')).toBe('writer:24/24-26');
+        expect(revisionFor(receiver, 'id-c')).toBe('writer:26/24-26');
+        expect(revisionFor(receiver, 'id-b')).toBe('writer:29/27-29');
+        expect(events).toHaveLength(1);
+        expect(events[0]).toEqual(['id-a', 'id-c', 'id-d', 'id-e', 'id-b']);
+    });
 });

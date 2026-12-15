@@ -591,16 +591,26 @@ export const GLYPH_REVISION_COMMIT_HOLD_MS = 10_000;
  * glyphs gives them consecutive clocks and names the range in each token:
  * `<windowId>:<clock>/<first>-<last>`. Null for a single-glyph commit.
  */
-function glyphRevisionCommit(
-    revision: string
-): { key: string; size: number } | null {
+function glyphRevisionCommit(revision: string): {
+    key: string;
+    author: string;
+    first: number;
+    last: number;
+    size: number;
+} | null {
     const match = /^(.+):(\d+)\/(\d+)-(\d+)$/.exec(revision);
     if (!match) return null;
     const first = Number(match[3]);
     const last = Number(match[4]);
     const size = last - first + 1;
     if (!(size > 1) || size > 100_000) return null;
-    return { key: `${match[1]}:${first}-${last}`, size };
+    return {
+        key: `${match[1]}:${first}-${last}`,
+        author: match[1],
+        first,
+        last,
+        size
+    };
 }
 
 /** A feed revision and when it arrived, for ordering late releases. */
@@ -2081,6 +2091,9 @@ export class PatchSyncEngine {
     private _heldGlyphRevisions = new Map<
         string,
         {
+            author: string;
+            first: number;
+            last: number;
             size: number;
             arrived: Set<string>;
             entries: Map<string, HeldGlyphRevision>;
@@ -6217,6 +6230,9 @@ export class PatchSyncEngine {
         if (!held) {
             const key = commit.key;
             held = {
+                author: commit.author,
+                first: commit.first,
+                last: commit.last,
                 size: commit.size,
                 arrived: new Set(),
                 entries: new Map(),
@@ -6232,9 +6248,30 @@ export class PatchSyncEngine {
         }
         held.arrived.add(entry.revision);
         held.entries.set(entry.glyphId, entry);
-        return held.arrived.size < held.size
-            ? []
-            : this._takeHeldGlyphRevisions(commit.key);
+        if (held.arrived.size < held.size) return [];
+        const released = this._takeHeldGlyphRevisions(commit.key);
+        // CT-7: When a newer multi-glyph commit from the same author completes,
+        // any earlier held commit from that author whose missing sibling was
+        // overwritten by a newer write can never complete on its own. Release
+        // those earlier held entries immediately in causal order alongside this
+        // commit so renames/cascades don't sit torn for GLYPH_REVISION_COMMIT_HOLD_MS.
+        const olderKeys: Array<{ key: string; first: number }> = [];
+        for (const [olderKey, olderHeld] of this._heldGlyphRevisions) {
+            if (
+                olderHeld.author === commit.author &&
+                olderHeld.last < commit.first
+            ) {
+                olderKeys.push({ key: olderKey, first: olderHeld.first });
+            }
+        }
+        if (olderKeys.length === 0) return released;
+        olderKeys.sort((a, b) => a.first - b.first);
+        const combined: HeldGlyphRevision[] = [];
+        for (const { key } of olderKeys) {
+            combined.push(...this._takeHeldGlyphRevisions(key));
+        }
+        combined.push(...released);
+        return combined;
     }
     private _takeHeldGlyphRevisions(key: string): HeldGlyphRevision[] {
         const held = this._heldGlyphRevisions.get(key);

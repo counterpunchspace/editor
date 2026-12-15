@@ -60,6 +60,28 @@ impl RoomLayout {
         }
         out
     }
+
+    pub fn is_active_catalog_shard(&self, doc_id: &str) -> bool {
+        let Some(rest) = doc_id.strip_prefix("catalog:") else {
+            return false;
+        };
+        let Ok(bucket) = rest.parse::<u32>() else {
+            return false;
+        };
+        bucket >= self.catalog_base
+            && bucket < self.catalog_base.saturating_add(self.catalog_buckets)
+    }
+
+    pub fn is_active_kerning_shard(&self, doc_id: &str) -> bool {
+        let Some(rest) = doc_id.strip_prefix("kerning:") else {
+            return false;
+        };
+        let Ok(bucket) = rest.parse::<u32>() else {
+            return false;
+        };
+        bucket >= self.kerning_base
+            && bucket < self.kerning_base.saturating_add(self.kerning_buckets)
+    }
 }
 
 /// FNV-1a 32-bit over UTF-8 bytes — exact match with `layoutHash` in `cloud-room-layout.ts`.
@@ -264,6 +286,24 @@ impl CloudRoomState {
         if let Some(core_doc) = self.docs.get("font-core") {
             self.room_layout = parse_room_layout_from_doc(&core_doc.transact());
         }
+        // CT-8: Prune retired Layout 2 `kerning:*` and `catalog:*` shards after a
+        // rebase so stale pre-rebase pairs/tombstones cannot overwrite active shards
+        // or leak memory across layout generations.
+        if let Some(layout) = self.room_layout.clone() {
+            let pending = &self.pending_base_sv;
+            self.docs.retain(|doc_id, _| {
+                if pending.contains_key(doc_id) {
+                    return true;
+                }
+                if doc_id.starts_with("kerning:") {
+                    return layout.is_active_kerning_shard(doc_id);
+                }
+                if doc_id.starts_with("catalog:") {
+                    return layout.is_active_catalog_shard(doc_id);
+                }
+                true
+            });
+        }
         self.hydrate_font()
     }
 
@@ -319,13 +359,25 @@ impl CloudRoomState {
             }
         }
 
-        // Room Layout 2: overlay `kerning:<n>` shards into `masters[i].kerning` / `kerning_rtl`
+        // Room Layout 2: overlay active `kerning:<n>` shards into `masters[i].kerning` / `kerning_rtl`
         let mut layout2_kern: HashMap<String, JsonMap<String, JsonValue>> = HashMap::new();
         let mut layout2_kern_rtl: HashMap<String, JsonMap<String, JsonValue>> = HashMap::new();
-        for (doc_id, doc) in &self.docs {
-            if !doc_id.starts_with("kerning:") {
+        let mut kerning_doc_ids: Vec<&String> = self
+            .docs
+            .keys()
+            .filter(|doc_id| {
+                doc_id.starts_with("kerning:")
+                    && self
+                        .room_layout
+                        .as_ref()
+                        .map_or(true, |layout| layout.is_active_kerning_shard(doc_id))
+            })
+            .collect();
+        kerning_doc_ids.sort();
+        for doc_id in kerning_doc_ids {
+            let Some(doc) = self.docs.get(doc_id) else {
                 continue;
-            }
+            };
             let txn = doc.transact();
             if let Some(kmap) = txn.get_map("kerning") {
                 for (raw_key, val) in kmap.iter(&txn) {
@@ -405,6 +457,11 @@ impl CloudRoomState {
         for (doc_id, doc) in &self.docs {
             if !doc_id.starts_with("catalog:") {
                 continue;
+            }
+            if let Some(layout) = self.room_layout.as_ref() {
+                if !layout.is_active_catalog_shard(doc_id) {
+                    continue;
+                }
             }
             let txn = doc.transact();
             if let Some(cat_map) = txn.get_map("catalog") {
@@ -3046,6 +3103,96 @@ mod stage4b_tests {
         assert_eq!(e3["exported"], false);
         assert_eq!(e3["deleted"], false);
         assert!(e3.get("productionName").is_none());
+    }
+
+    #[test]
+    fn ct8_kerning_rebase_ignores_and_prunes_retired_shards() {
+        let initial_masters = serde_json::json!([
+            {
+                "id": "M1",
+                "name": {"dflt": "Light"},
+                "location": {"wght": 100},
+                "metrics": {},
+                "guides": [],
+                "format_specific": {}
+            }
+        ]);
+        let core_doc = Doc::with_options(yrs::Options::with_client_id(1));
+        {
+            let mut txn = core_doc.transact_mut();
+            let font_map = txn.get_or_insert_map("font");
+            font_map.insert(&mut txn, "upm", Any::Number(1000.0));
+            font_map.insert(
+                &mut txn,
+                "version",
+                ArrayPrelim::from([Any::Number(1.0), Any::Number(0.0)]),
+            );
+            font_map.insert(&mut txn, "axes", ArrayPrelim::from(Vec::<Any>::new()));
+            font_map.insert(&mut txn, "instances", ArrayPrelim::from(Vec::<Any>::new()));
+            insert_json_as_ytype(&mut txn, &font_map, "masters", &initial_masters);
+            font_map.insert(&mut txn, "glyphOrder", ArrayPrelim::from(Vec::<Any>::new()));
+            let room_layout = txn.get_or_insert_map("layout");
+            room_layout.insert(&mut txn, "version", Any::Number(2.0));
+            room_layout.insert(&mut txn, "catalogBuckets", Any::Number(3.0));
+            room_layout.insert(&mut txn, "kerningBuckets", Any::Number(3.0));
+            room_layout.insert(&mut txn, "catalogBase", Any::Number(0.0));
+            room_layout.insert(&mut txn, "kerningBase", Any::Number(0.0));
+        }
+        let old_kern_doc = Doc::with_options(yrs::Options::with_client_id(2));
+        {
+            let mut txn = old_kern_doc.transact_mut();
+            let kmap = txn.get_or_insert_map("kerning");
+            kmap.insert(&mut txn, "M1|l|a:l", Any::Number(-61.0));
+        }
+        let core_bytes = encode_ydoc_state(&core_doc);
+        let old_kern_bytes = encode_ydoc_state(&old_kern_doc);
+        let (mut state, font_before) = CloudRoomState::from_document_set(&[
+            ("font-core", &core_bytes),
+            ("kerning:0", &old_kern_bytes),
+        ])
+        .unwrap();
+        assert_eq!(
+            font_before.masters[0]
+                .kerning
+                .get(&(babelfont::SmolStr::from("a"), babelfont::SmolStr::from("l"))),
+            Some(&-61)
+        );
+
+        // Rebase kerningBase 0 -> 3 with 6 buckets (kerning:3..8) and write -91 on kerning:3.
+        let core_rebased = Doc::with_options(yrs::Options::with_client_id(3));
+        {
+            let mut txn = core_rebased.transact_mut();
+            let u = Update::decode_v1(&core_bytes).unwrap();
+            txn.apply_update(u);
+            let room_layout = txn.get_or_insert_map("layout");
+            room_layout.insert(&mut txn, "kerningBuckets", Any::Number(6.0));
+            room_layout.insert(&mut txn, "kerningBase", Any::Number(3.0));
+        }
+        let new_kern_doc = Doc::with_options(yrs::Options::with_client_id(4));
+        {
+            let mut txn = new_kern_doc.transact_mut();
+            let kmap = txn.get_or_insert_map("kerning");
+            kmap.insert(&mut txn, "M1|l|a:l", Any::Number(-91.0));
+        }
+        let core_rebased_bytes = encode_ydoc_state(&core_rebased);
+        let new_kern_bytes = encode_ydoc_state(&new_kern_doc);
+        let font_after = state
+            .apply_remote_updates(&[
+                ("font-core", &core_rebased_bytes),
+                ("kerning:3", &new_kern_bytes),
+            ])
+            .unwrap();
+        assert_eq!(
+            font_after.masters[0]
+                .kerning
+                .get(&(babelfont::SmolStr::from("a"), babelfont::SmolStr::from("l"))),
+            Some(&-91),
+            "CT-8: active kerning:3..8 must win over retired kerning:0"
+        );
+        assert!(
+            !state.docs.contains_key("kerning:0"),
+            "CT-8: retired kerning:0 shard must be pruned after kerningBase rebase"
+        );
     }
 
     #[test]
