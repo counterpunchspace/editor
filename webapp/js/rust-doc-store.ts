@@ -789,10 +789,10 @@ function isArrayIndexKey(prop: string | symbol): number | null {
 
 /**
  * Revision-gated read-through window (at most 48 glyphs per handle).
- * Glyph entries are keyed on `doc_revision(handle)`, while metadata fields,
- * `glyphNames`, and `catalogCodepointsByName` are keyed on
- * `doc_meta_revision(handle)` (when exported by WASM) so glyph-only edits
- * never discard and re-parse `masters`/`features`/`glyphCatalog`.
+ * Glyph entries, `glyphNames`, and `glyphCodepoints` are keyed on
+ * `doc_revision(handle)`, while metadata fields and `catalogCodepointsByName`
+ * are keyed on `doc_meta_revision(handle)` (when exported by WASM) so
+ * glyph-only edits never discard and re-parse `masters`/`features`/`glyphCatalog`.
  */
 const MAX_GLYPH_READ_WINDOW = 48;
 const glyphReadWindows = new Map<
@@ -864,12 +864,12 @@ function getDocReadWindow(backend: RustDocBackend, handle: number) {
     if (win.rev !== rev) {
         win.rev = rev;
         win.glyphs.clear();
+        win.glyphNames = null;
         win.glyphCodepoints.clear();
     }
     if (win.metaRev !== metaRev) {
         win.metaRev = metaRev;
         win.metaFields.clear();
-        win.glyphNames = null;
         win.catalogCodepointsByName = undefined;
     }
     return win;
