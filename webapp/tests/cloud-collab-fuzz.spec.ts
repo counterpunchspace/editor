@@ -24852,11 +24852,16 @@ test.describe('cloud collaboration fuzz', () => {
                 };
                 const o2Live403Handler = async (route: any) => {
                     try {
+                        // FH-29: Keep returning 403 until /room-token has
+                        // actually delivered the viewer token, so a transient
+                        // local-Wrangler 500 on the first /room-token fetch
+                        // does not let the 500ms retry POST /live slip through
+                        // with the old editor token.
                         if (
                             route.request().method() === 'POST' &&
-                            live403Left > 0
+                            (live403Left > 0 || !viewerTokenIntercepted)
                         ) {
-                            live403Left -= 1;
+                            if (live403Left > 0) live403Left -= 1;
                             live403Hit = true;
                             await wait403;
                             await route.fulfill({
