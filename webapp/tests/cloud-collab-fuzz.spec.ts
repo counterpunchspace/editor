@@ -6388,62 +6388,66 @@ test.describe('cloud collaboration fuzz', () => {
                             if (aNode) {
                                 aNode.x = Number(aNode.x) + 1;
                             }
-                            // FH-27 (PM-57): Open-path split + same-txn nudge on fuzz.new/M1.
-                            const addedM1 = font
-                                .findGlyph(target)
-                                ?.findDrawingById?.('M1');
-                            if (addedM1) {
-                                const openPath = addedM1.addPath(false);
+                            // FH-27 (PM-57): Open-path split + same-txn nudge on all
+                            // station drawings of fuzz.new so M1 & M2 stay compatible.
+                            for (const addedDrawing of font.findGlyph(target)
+                                ?.drawings ?? []) {
+                                if (addedDrawing.isBackground) continue;
+                                const openPath = addedDrawing.addPath(false);
                                 openPath.appendNode(40, 60, 'Line');
                                 openPath.appendNode(140, 180, 'Line');
                                 openPath.appendNode(240, 90, 'Line');
                                 openPath.appendNode(340, 210, 'Line');
                                 openPath.appendNode(420, 120, 'Line');
-                                const splitRes = addedM1.splitOpenPathAtNode(
-                                    0,
-                                    2
-                                );
+                                const splitRes =
+                                    addedDrawing.splitOpenPathAtNode(0, 2);
                                 if (splitRes) {
                                     const firstPath =
-                                        addedM1.shapes?.[
+                                        addedDrawing.shapes?.[
                                             splitRes.shapeIndex
                                         ]?.asPath?.();
                                     const secondPath =
-                                        addedM1.shapes?.[
+                                        addedDrawing.shapes?.[
                                             splitRes.insertedShapeIndex
                                         ]?.asPath?.();
                                     if (secondPath?.nodes?.[0]) {
                                         secondPath.nodes[0].x =
                                             Number(secondPath.nodes[0].x) + 5;
                                     }
-                                    const firstNodes = firstPath?.nodes ?? [];
-                                    const secondNodes = secondPath?.nodes ?? [];
-                                    const allNodes = [
-                                        ...firstNodes,
-                                        ...secondNodes
-                                    ];
-                                    splitCheck = {
-                                        firstPathId: String(
-                                            firstPath?.id ?? ''
-                                        ),
-                                        secondPathId: String(
-                                            secondPath?.id ?? ''
-                                        ),
-                                        firstTailNodeId: String(
-                                            firstNodes[firstNodes.length - 1]
-                                                ?.id ?? ''
-                                        ),
-                                        secondHeadNodeId: String(
-                                            secondNodes[0]?.id ?? ''
-                                        ),
-                                        allNodeIdsNonEmpty:
-                                            allNodes.length === 6 &&
-                                            allNodes.every(
-                                                (n: any) =>
-                                                    typeof n?.id === 'string' &&
-                                                    n.id.length > 0
-                                            )
-                                    };
+                                    if (addedDrawing.id === 'M1') {
+                                        const firstNodes =
+                                            firstPath?.nodes ?? [];
+                                        const secondNodes =
+                                            secondPath?.nodes ?? [];
+                                        const allNodes = [
+                                            ...firstNodes,
+                                            ...secondNodes
+                                        ];
+                                        splitCheck = {
+                                            firstPathId: String(
+                                                firstPath?.id ?? ''
+                                            ),
+                                            secondPathId: String(
+                                                secondPath?.id ?? ''
+                                            ),
+                                            firstTailNodeId: String(
+                                                firstNodes[
+                                                    firstNodes.length - 1
+                                                ]?.id ?? ''
+                                            ),
+                                            secondHeadNodeId: String(
+                                                secondNodes[0]?.id ?? ''
+                                            ),
+                                            allNodeIdsNonEmpty:
+                                                allNodes.length === 6 &&
+                                                allNodes.every(
+                                                    (n: any) =>
+                                                        typeof n?.id ===
+                                                            'string' &&
+                                                        n.id.length > 0
+                                                )
+                                        };
+                                    }
                                 }
                             }
                             const compGlyph = font.findGlyph(comp);
