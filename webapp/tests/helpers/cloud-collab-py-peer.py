@@ -674,7 +674,18 @@ def _apply_edit(
             gname = str(first_kern_group.get("name", ""))
             gmembers = [str(m) for m in (first_kern_group.get("members") or [])]
             if gname:
-                groups = dict(font.first_kern_groups)
+                member_set = set(gmembers)
+                groups = {}
+                for existing_name, existing_members in dict(
+                    font.first_kern_groups
+                ).items():
+                    if existing_name == gname:
+                        continue
+                    filtered = [
+                        m for m in existing_members if m not in member_set
+                    ]
+                    if filtered:
+                        groups[existing_name] = filtered
                 groups[gname] = gmembers
                 font.first_kern_groups = groups
                 detail["first_kern_group"] = {gname: gmembers}
