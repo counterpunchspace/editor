@@ -3517,28 +3517,118 @@ export async function collectBinaryFacts(
                         paths = plain(drawing.getAllPaths?.() ?? []);
                     }
                     // FH-11: Match compile-time automatic left sidebearing
-                    // offset baking (`compile.rs:bake_automatic_sidebearing_offset_on_layer`
-                    // & `Drawing.toCompileJSON()`). Resting model shapes stay
-                    // unshifted while compiled binaries shift by `leftDelta`.
-                    if (
-                        Array.isArray(paths) &&
-                        drawing.isAutomaticAlignedDrawing?.()
-                    ) {
-                        const leftDelta = Number(
-                            drawing.getAutomaticSidebearingAdjustment?.(
+                    // offset baking (`compile.rs:bake_automatic_sidebearing_offsets_in_font`
+                    // & `Drawing.toCompileJSON()`), including nested composites
+                    // (e.g. `adieresis.ss01` referencing `adieresis` with `==+15`).
+                    const ownAutoLeftDelta = (target: any): number => {
+                        if (!target?.isAutomaticAlignedDrawing?.()) return 0;
+                        const d = Number(
+                            target.getAutomaticSidebearingAdjustment?.(
                                 'left'
                             ) ?? 0
                         );
-                        if (Number.isFinite(leftDelta) && leftDelta !== 0) {
-                            for (const p of paths) {
+                        return Number.isFinite(d) ? d : 0;
+                    };
+                    const resolveCompDrawing = (
+                        parentDrawing: any,
+                        refName: string
+                    ): any => {
+                        const refGlyph = font.findGlyph?.(refName);
+                        if (!refGlyph) return null;
+                        const stationId =
+                            parentDrawing?.station?.master ??
+                            parentDrawing?.master?.master ??
+                            null;
+                        if (stationId) {
+                            const byStation =
+                                refGlyph.findDrawingByStationId?.(stationId);
+                            if (byStation) return byStation;
+                        }
+                        if (parentDrawing?.id) {
+                            const byId = refGlyph.findDrawingById?.(
+                                parentDrawing.id
+                            );
+                            if (byId) return byId;
+                        }
+                        return refGlyph.drawings?.[0] ?? null;
+                    };
+                    const collectDeltaShift = (
+                        target: any,
+                        visited: Set<string>
+                    ): number => {
+                        let total = ownAutoLeftDelta(target);
+                        for (const comp of target?.components ?? []) {
+                            const ref = String(comp?.reference ?? '');
+                            if (!ref || visited.has(ref)) continue;
+                            const child = resolveCompDrawing(target, ref);
+                            if (!child) continue;
+                            visited.add(ref);
+                            total += collectDeltaShift(child, visited);
+                            visited.delete(ref);
+                        }
+                        return total;
+                    };
+                    const hasNestedAutoDelta =
+                        components.length > 0 &&
+                        collectDeltaShift(drawing, new Set()) !== 0;
+                    if (Array.isArray(paths) && hasNestedAutoDelta) {
+                        const shiftPaths = (
+                            list: any[],
+                            dx: number,
+                            dy: number
+                        ) => {
+                            if (dx === 0 && dy === 0) return;
+                            for (const p of list) {
                                 if (!Array.isArray(p?.nodes)) continue;
                                 for (const node of p.nodes) {
                                     if (node && typeof node.x === 'number') {
-                                        node.x += leftDelta;
+                                        node.x += dx;
+                                        node.y += dy;
                                     }
                                 }
                             }
+                        };
+                        const directPaths: any[] = plain(drawing.paths ?? []);
+                        const rebuilt: any[] = [...directPaths];
+                        const ownDelta = ownAutoLeftDelta(drawing);
+                        for (const comp of components) {
+                            const det = transformDet(plain(comp?.transform));
+                            const compPaths: any[] = plain(
+                                comp?.getTransformedPaths?.() ?? []
+                            );
+                            if (decomposeComponents && det < 0) {
+                                for (const compPath of compPaths) {
+                                    if (
+                                        compPath &&
+                                        typeof compPath === 'object'
+                                    ) {
+                                        compPath.decomposedNegativeDet = true;
+                                    }
+                                }
+                            }
+                            const ref = String(comp?.reference ?? '');
+                            const child = ref
+                                ? resolveCompDrawing(drawing, ref)
+                                : null;
+                            const childDelta = child
+                                ? collectDeltaShift(child, new Set([ref]))
+                                : 0;
+                            if (childDelta !== 0) {
+                                const [a, b] = linear2x2(
+                                    plain(comp?.transform)
+                                );
+                                shiftPaths(
+                                    compPaths,
+                                    childDelta * a,
+                                    childDelta * b
+                                );
+                            }
+                            if (ownDelta !== 0) {
+                                shiftPaths(compPaths, ownDelta, 0);
+                            }
+                            rebuilt.push(...compPaths);
                         }
+                        paths = rebuilt;
                     }
                 } catch {
                     paths = null;
