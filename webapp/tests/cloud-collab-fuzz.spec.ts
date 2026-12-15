@@ -15452,6 +15452,40 @@ test.describe('cloud collaboration fuzz', () => {
                 record(
                     'peer-tab WAL (FG-1): O2 unblocked, awaiting reconnect & committing follow-up beh-ar/M1 edit'
                 );
+                // FH-16: After unblocking O2's room traffic, wait for O2's
+                // reconnect session-ready-barrier to finish (not just HTTP
+                // outbox idle) before committing the follow-up edit so a slow
+                // reconnect backoff cannot spill into checkAll()'s 15s
+                // state-machine settle window.
+                await expect
+                    .poll(
+                        async () =>
+                            o2Page.evaluate(() => {
+                                const w = window as any;
+                                const session = w.cloudPlugin?._liveSession;
+                                return {
+                                    status:
+                                        w.cloudPlugin?.connectionStatus ?? null,
+                                    readyBarrier:
+                                        session?._readyBarrierState?.kind ??
+                                        null,
+                                    offlineLimit:
+                                        w.cloudPlugin?._offlineEditLimit
+                                            ?.level ?? null
+                                };
+                            }),
+                        {
+                            timeout: 120000,
+                            intervals: [100, 250, 500],
+                            message:
+                                'peer-tab WAL (FH-16): O2 finished reconnect ready-barrier after unblock'
+                        }
+                    )
+                    .toEqual({
+                        status: 'connected',
+                        readyBarrier: 'idle',
+                        offlineLimit: 'online'
+                    });
                 await waitForCloudLiveIdle(o2Page, 120000);
                 await o2Page.evaluate(() => {
                     const w = window as any;
