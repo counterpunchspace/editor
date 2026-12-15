@@ -5,9 +5,10 @@ temp/
 CLAUDE.md
 .opencode/
 
-# WASM distribution files (optional - uncomment if you don't want to commit these)
-# webapp/wasm-dist/
+# WASM distribution files (built locally via ./build-fontc-wasm.sh and cached in CI)
+webapp/wasm-dist/
 webapp/wasm-dist-node/
+babelfont-fontc-build/pkg/
 babelfont-fontc-build/pkg-node/
 
 # Python cache

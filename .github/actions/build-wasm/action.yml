@@ -1,0 +1,76 @@
+name: Build or restore fontc WASM bundle
+description: Restore webapp/wasm-dist from GitHub Actions cache or build it via build-fontc-wasm.sh on cache miss.
+
+runs:
+    using: composite
+    steps:
+        - name: Cache webapp/wasm-dist
+          id: wasm-cache
+          uses: actions/cache@v4
+          with:
+              path: webapp/wasm-dist
+              key: wasm-dist-${{ runner.os }}-${{ hashFiles('babelfont-fontc-build/**', 'counterpunch-core/**', 'Cargo.toml', 'Cargo.lock', 'build-fontc-wasm.sh') }}
+
+        - name: Set up Rust nightly with WASM target and rust-src
+          if: steps.wasm-cache.outputs.cache-hit != 'true'
+          uses: dtolnay/rust-toolchain@nightly
+          with:
+              targets: wasm32-unknown-unknown
+              components: rust-src
+
+        - name: Cache Cargo build artifacts
+          if: steps.wasm-cache.outputs.cache-hit != 'true'
+          uses: Swatinem/rust-cache@v2
+
+        # jetli/wasm-pack-action renames from /tmp onto ~/.cargo, which is a
+        # different filesystem on the Ubuntu 26 runners.
+        - name: Install wasm-pack, wasm-bindgen-cli, and binaryen
+          if: steps.wasm-cache.outputs.cache-hit != 'true'
+          shell: bash
+          run: |
+              set -euo pipefail
+              mkdir -p "$HOME/.cargo/bin"
+              export PATH="$HOME/.cargo/bin:$PATH"
+
+              if ! command -v wasm-pack >/dev/null 2>&1; then
+                  version=0.13.1
+                  archive="wasm-pack-v${version}-x86_64-unknown-linux-musl"
+                  curl -fsSL "https://github.com/rustwasm/wasm-pack/releases/download/v${version}/${archive}.tar.gz" -o "/tmp/${archive}.tar.gz"
+                  tar -xzf "/tmp/${archive}.tar.gz" -C /tmp
+                  cp "/tmp/${archive}/wasm-pack" "$HOME/.cargo/bin/wasm-pack"
+              fi
+              wasm-pack --version
+
+              if ! command -v wasm-bindgen >/dev/null 2>&1; then
+                  wb_version=0.2.112
+                  wb_archive="wasm-bindgen-${wb_version}-x86_64-unknown-linux-musl"
+                  if curl -fsSL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${wb_version}/${wb_archive}.tar.gz" -o "/tmp/${wb_archive}.tar.gz"; then
+                      tar -xzf "/tmp/${wb_archive}.tar.gz" -C /tmp
+                      cp "/tmp/${wb_archive}/wasm-bindgen" "$HOME/.cargo/bin/wasm-bindgen"
+                  else
+                      cargo install wasm-bindgen-cli --version "${wb_version}" --locked
+                  fi
+              fi
+              wasm-bindgen --version
+
+              if ! command -v wasm-opt >/dev/null 2>&1; then
+                  sudo apt-get update
+                  sudo apt-get install -y binaryen
+              fi
+              wasm-opt --version
+
+        - name: Build fontc WASM bundle
+          if: steps.wasm-cache.outputs.cache-hit != 'true'
+          shell: bash
+          run: |
+              export PATH="$HOME/.cargo/bin:$PATH"
+              ./build-fontc-wasm.sh
+
+        - name: Verify webapp/wasm-dist artifacts
+          shell: bash
+          run: |
+              set -euo pipefail
+              test -s webapp/wasm-dist/babelfont_fontc_web_bg.wasm
+              test -s webapp/wasm-dist/babelfont_fontc_web.js
+              test -s webapp/wasm-dist/babelfont_fontc_web.d.ts
+              ls -lh webapp/wasm-dist/

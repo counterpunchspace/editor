@@ -44,6 +44,9 @@ jobs:
               working-directory: webapp
               run: npm ci
 
+            - name: Build or restore fontc WASM
+              uses: ./.github/actions/build-wasm
+
             - name: Install Chromium
               working-directory: webapp
               run: npx playwright install --with-deps chromium

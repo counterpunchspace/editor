@@ -340,6 +340,9 @@ jobs:
             - name: Install editor webapp dependencies
               run: npm install --prefix webapp
 
+            - name: Build or restore fontc WASM
+              uses: ./.github/actions/build-wasm
+
             - name: Build editor
               run: npm run build --prefix webapp
               env:
@@ -611,6 +614,10 @@ jobs:
             - name: Install editor webapp dependencies
               if: ${{ !inputs.services_only }}
               run: npm install --prefix webapp
+
+            - name: Build or restore fontc WASM
+              if: ${{ !inputs.services_only }}
+              uses: ./.github/actions/build-wasm
 
             - name: Build editor
               if: ${{ !inputs.services_only }}

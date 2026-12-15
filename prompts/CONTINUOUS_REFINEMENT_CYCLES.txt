@@ -52,9 +52,14 @@ So the user can work normally on `main` in `/Users/yanone/Code/Counterpunch/edit
 - **Automatic clean-tree two-way sync at every cycle boundary:**
   1. **Start of every cycle (`main` → `refinement/continuous` — always safe):** Run `git merge --no-edit main` inside `editor-refinement` to absorb any new commits on `main` (git only reads `main`’s committed `HEAD`, never uncommitted WIP in `editor/`).
   2. **Hot-file avoidance:** Read `git -C /Users/yanone/Code/Counterpunch/editor status --short` (read-only) at cycle start; skip **Gate B** refactors/simplifications on files the user currently has uncommitted edits in on `main` so future merges stay conflict-free.
-  3. **End of every 4/4 × 375 green cycle (`refinement/continuous` → `main` — clean-tree guarded):** Check `git -C /Users/yanone/Code/Counterpunch/editor status --porcelain` (ignoring `webapp/wasm-dist/`).
-     - **If `editor/` is clean:** Automatically run `git -C /Users/yanone/Code/Counterpunch/editor merge --ff-only refinement/continuous`, and if Rust changed, copy `editor-refinement/webapp/wasm-dist/` to `editor/webapp/wasm-dist/` so `main`’s dev server stays in sync.
-     - **If `editor/` is dirty (uncommitted work):** Never touch `editor/` (never `git stash` or `git merge` under live edits); defer the fast-forward and note it in the cycle summary so the next clean boundary fast-forwards automatically.
+  3. **End of every 4/4 × 375 green cycle (`refinement/continuous` → `main` — clean-tree & release-freeze guarded):**
+     - **Release-freeze gate (skip pushing to `main` — stay one-way pull only and queue verified commits on `refinement/continuous` if ANY of these hold):**
+       1. `pgrep -f '(push|previewrelease|release)\.sh'` finds an active push or release script.
+       2. `gh run list --branch main --limit 1 --json status,conclusion` reports `status` in `in_progress`/`queued` **or** `conclusion == "failure"` (so even if a failed `push.sh` exited while the user is investigating, `main` stays untouched until CI on `main` is green again).
+       3. Manual lockfile `/Users/yanone/Code/Counterpunch/editor/.git/refinement-freeze` exists.
+     - **Clean-tree check:** Check `git -C /Users/yanone/Code/Counterpunch/editor status --porcelain` (once `webapp/wasm-dist/` is gitignored, the `':!webapp/wasm-dist'` pathspec workaround is no longer needed, though keeping it is harmless).
+     - **If `editor/` is clean and not release-frozen:** Automatically run `git -C /Users/yanone/Code/Counterpunch/editor merge --ff-only refinement/continuous`, and if Rust changed, copy `editor-refinement/webapp/wasm-dist/` to `editor/webapp/wasm-dist/` so `main`’s dev server stays in sync.
+     - **If `editor/` is dirty (uncommitted work) or release-frozen:** Never touch `editor/` (never `git stash` or `git merge` under live edits or an active/failed push/release); defer the fast-forward and note the reason in the cycle summary so the next clean, unfrozen boundary fast-forwards automatically.
 
 ---
 
