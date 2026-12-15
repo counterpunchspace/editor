@@ -23,6 +23,7 @@ class LatinCompositionProvider:
     provider_id = "space.counterpunch.latin"
     capability = "composition:latin:default"
     claims = {"writing_scripts": ["Latin"]}
+    inherits = ["space.counterpunch.lcg"]
     version = "1.0.0"
 
     def __init__(self) -> None:

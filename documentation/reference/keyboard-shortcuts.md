@@ -21,7 +21,7 @@ Each view title bar shows the same shortcut.
 - `Cmd/Ctrl+O` — open a font
 - `Cmd/Ctrl+S` — save
 - `Cmd/Ctrl+Shift+S` — Save As
-- `Cmd/Ctrl+Shift+G` — Add Glyph(s)
+- `Cmd/Ctrl+Shift+G` — Manage Character Sets
 - `Cmd/Ctrl+Shift+F` — Rename Glyph(s) for the Overview selection
 - `Cmd/Ctrl+D` — Font → Duplicate Glyph(s); the shortcut fires when Overview is focused
 - `Cmd/Ctrl+F` — focus Overview search (when Overview is focused)

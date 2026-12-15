@@ -292,7 +292,7 @@ async function waitForSteps(
     const pending = new Set(Object.keys(steps));
     const timer = window.setTimeout(() => {
         console.warn(
-            `Add Glyphs is still waiting for: ${[...pending].join(', ')}`
+            `Manage Character Sets is still waiting for: ${[...pending].join(', ')}`
         );
     }, SLOW_STEP_MS);
     try {

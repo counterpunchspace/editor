@@ -4,6 +4,14 @@
     "name": "Latin Skill"
   },
   {
+    "pluginId": "space.counterpunch.cyrillic",
+    "name": "Cyrillic Skill"
+  },
+  {
+    "pluginId": "space.counterpunch.greek",
+    "name": "Greek Skill"
+  },
+  {
     "pluginId": "space.counterpunch.arabic",
     "name": "Arabic Skill"
   }

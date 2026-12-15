@@ -5,9 +5,13 @@ from pathlib import Path
 
 EDITOR = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(EDITOR / "plugins" / "skills" / "latin"))
+sys.path.insert(0, str(EDITOR / "plugins" / "skills" / "cyrillic"))
+sys.path.insert(0, str(EDITOR / "plugins" / "skills" / "greek"))
 sys.path.insert(0, str(EDITOR / "plugins" / "skills" / "arabic"))
 
 from counterpunch_arabic.composition import ArabicCompositionProvider
+from counterpunch_cyrillic.composition import CyrillicCompositionProvider
+from counterpunch_greek.composition import GreekCompositionProvider
 from counterpunch_latin.composition import LatinCompositionProvider
 
 PREFLIGHT = runpy.run_path(str(EDITOR / "plugin-contracts" / "preflight.py"))
@@ -23,8 +27,12 @@ def failures(claims):
 
 def test_bundled_skills_claim_their_writing_scripts():
     assert LatinCompositionProvider.claims == {"writing_scripts": ["Latin"]}
+    assert CyrillicCompositionProvider.claims == {"writing_scripts": ["Cyrillic"]}
+    assert GreekCompositionProvider.claims == {"writing_scripts": ["Greek"]}
     assert ArabicCompositionProvider.claims == {"writing_scripts": ["Arabic"]}
     assert failures(LatinCompositionProvider.claims) == []
+    assert failures(CyrillicCompositionProvider.claims) == []
+    assert failures(GreekCompositionProvider.claims) == []
     assert failures(ArabicCompositionProvider.claims) == []
 
 
