@@ -1600,6 +1600,10 @@ class FontManager {
     private _cloudBadgeDelayTimer: number | null = null;
     private _cloudBadgeDelayAssetId: string | null = null;
     private cloudStatusTippy: TippyInstance | null;
+    /** Whether a cloud persist failure is currently latched. */
+    get hasCloudPersistFailure(): boolean {
+        return this._cloudPersistFailure !== null;
+    }
     /**
      * Running counters for traffic across the JS \u2194 Rust/worker boundary.
      * See {@link BoundaryCrossingStats} and {@link getBoundaryCrossingStats}.
