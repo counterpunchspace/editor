@@ -1908,6 +1908,8 @@ function recordGranularNodesChange(
         }
         const drawingPath = basePath.slice(0, shapesIndex);
         const count = Math.min(oldNodes.length, newNodes.length);
+        const changedIndices: number[] = [];
+        let allChangedHaveIds = true;
         for (let i = 0; i < count; i++) {
             const previous = oldNodes[i];
             const next = newNodes[i];
@@ -1917,16 +1919,27 @@ function recordGranularNodesChange(
                 (previous.x === next.x && previous.y === next.y)
             )
                 continue;
-            const nodeId = next.id || previous.id || generateStableId();
-            if (!next.id) next.id = nodeId;
-            recordPathChangeAndMarkDirty(
-                [...drawingPath, 'nodePositionsById', nodeId],
-                `${previous.x} ${previous.y}`,
-                `${next.x} ${next.y}`,
-                owner
-            );
+            changedIndices.push(i);
+            if (!next.id && !previous.id) {
+                allChangedHaveIds = false;
+                break;
+            }
         }
-        return;
+        if (allChangedHaveIds) {
+            for (const i of changedIndices) {
+                const previous = oldNodes[i];
+                const next = newNodes[i];
+                const nodeId = (next.id || previous.id)!;
+                if (!next.id) next.id = nodeId;
+                recordPathChangeAndMarkDirty(
+                    [...drawingPath, 'nodePositionsById', nodeId],
+                    `${previous.x} ${previous.y}`,
+                    `${next.x} ${next.y}`,
+                    owner
+                );
+            }
+            return;
+        }
     }
     recordPathChangeAndMarkDirty(
         [...basePath, 'nodes'],
@@ -3428,6 +3441,9 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
         nextNodes: Babelfont.Node[],
         closedChange?: { oldClosed: boolean; nextClosed: boolean }
     ): void {
+        for (const node of nextNodes) {
+            if (node && typeof node === 'object') ensureNodeId(node);
+        }
         this.data.nodes = nextNodes;
         if (closedChange) this.data.closed = closedChange.nextClosed;
         this._nodeWrappers = null;

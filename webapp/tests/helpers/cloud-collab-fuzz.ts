@@ -4502,6 +4502,9 @@ export async function diagnoseStaleCompile(page: Page): Promise<string> {
                 }>;
             };
             try {
+                if (!w.fullFontCompilation?.isInitialized) {
+                    return ['fullFontCompilation not initialized (lazy)'];
+                }
                 const editing = await outlines(w.fontCompilation);
                 const fresh = await outlines(w.fullFontCompilation);
                 return names.filter((name: string) => {

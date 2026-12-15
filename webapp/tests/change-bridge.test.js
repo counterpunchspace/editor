@@ -15978,4 +15978,131 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
             engine.destroy();
         }
     });
+
+    test('segment-curve + bowing newly inserted OffCurve nodes in the same transaction syncs bowed Y to Y.Doc and peers (seed 6002)', () => {
+        const fontData = makeMinimalFont();
+        fontData.glyphs = [
+            {
+                name: 'p',
+                id: 'glyph-p',
+                category: 'Base',
+                exported: true,
+                codepoints: [112],
+                layers: [
+                    {
+                        id: 'M1',
+                        width: 480,
+                        master: {
+                            type: 'DefaultForMaster',
+                            master: fontData.masters[0].id
+                        },
+                        shapes: [
+                            {
+                                id: 'shape-1',
+                                closed: true,
+                                nodes: [
+                                    {
+                                        id: 'n0',
+                                        x: 160,
+                                        y: 0,
+                                        nodetype: 'Line'
+                                    },
+                                    {
+                                        id: 'n1',
+                                        x: 160,
+                                        y: 500,
+                                        nodetype: 'Line'
+                                    },
+                                    {
+                                        id: 'n2',
+                                        x: 460,
+                                        y: 500,
+                                        nodetype: 'Line'
+                                    },
+                                    {
+                                        id: 'n3',
+                                        x: 460,
+                                        y: 0,
+                                        nodetype: 'Line'
+                                    }
+                                ]
+                            }
+                        ],
+                        anchors: [],
+                        guides: []
+                    }
+                ]
+            }
+        ];
+
+        const sender = new ChangeBridge('L1');
+        const receiver = new ChangeBridge('M');
+        const prevChangeBridge = window.changeBridge;
+        const prevPatchSyncEngine = window.patchSyncEngine;
+        try {
+            sender.initFromJson(JSON.parse(JSON.stringify(fontData)));
+            const senderFont = Font.fromData(sender.getDocView());
+            receiver.applyDocumentSetState(sender.encodeDocumentSet());
+            const receiverFont = Font.fromData(receiver.getDocView());
+
+            const updates = [];
+            sender.onLocalUpdate((update, message, entries, documentId) => {
+                updates.push({ update, message, entries, documentId });
+            });
+
+            window.changeBridge = sender;
+            window.patchSyncEngine = sender;
+            sender.beginTransaction('Convert segment to curve', null, {
+                compileChangeSource: 'keyboard-outline',
+                compileEditType: null
+            });
+            try {
+                const path = senderFont.findGlyph('p').drawings[0].paths[0];
+                expect(path._convertLineSegmentToCurve(1)).toBe(true);
+                const offCurves = path.nodes.filter(
+                    (n) => n.nodetype === 'OffCurve'
+                );
+                expect(offCurves).toHaveLength(2);
+                // Every newly inserted OffCurve node must have a stable id
+                // immediately after _commitNodes.
+                expect(offCurves[0].id).toBeTruthy();
+                expect(offCurves[1].id).toBeTruthy();
+                offCurves[0].y = Math.round(offCurves[0].y + 20);
+                offCurves[1].y = Math.round(offCurves[1].y + 20);
+            } finally {
+                sender.endTransaction();
+            }
+
+            // 1. Local Y.Doc stored drawing must have bowed OffCurve handles (y=520).
+            const storedDrawing = sender.readStoredDrawing('p', 'M1');
+            const storedOffs = storedDrawing.shapes[0].nodes.filter(
+                (n) => n.nodetype === 'OffCurve'
+            );
+            expect(storedOffs.map((n) => n.y)).toEqual([520, 520]);
+
+            // 2. Remote peer applying the update must also converge to y=520.
+            expect(updates.length).toBeGreaterThan(0);
+            window.changeBridge = receiver;
+            window.patchSyncEngine = receiver;
+            for (const pkt of updates) {
+                receiver.applyRemoteUpdate(
+                    pkt.update,
+                    pkt.entries,
+                    pkt.message ? [pkt.message] : [],
+                    pkt.documentId
+                );
+            }
+            const peerOffs = receiverFont
+                .findGlyph('p')
+                .drawings[0].paths[0].nodes.filter(
+                    (n) => n.nodetype === 'OffCurve'
+                );
+            expect(peerOffs.map((n) => n.y)).toEqual([520, 520]);
+        } finally {
+            window.changeBridge = prevChangeBridge;
+            window.patchSyncEngine = prevPatchSyncEngine;
+            sender.destroy();
+            receiver.destroy();
+        }
+    });
 });
