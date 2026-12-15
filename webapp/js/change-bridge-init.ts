@@ -3617,6 +3617,8 @@ function initializeBridge(detail: FontModelReadyDetail): void {
     // order: every packet is forwarded as it comes. Every packet carries
     // entries (the engine describes one without entries of its own as its
     // whole document), so none is held back.
+    const pendingReplacedGlyphDocIds = new Set<string>();
+    let replacedGlyphOverviewRefreshScheduled = false;
     bridge.setWorkerDocumentReplaceCallback((documentId, state) => {
         // Keep JS-side fused preview staging in lockstep with Rust's
         // replaceYdocDocuments rebuild, which clears PREVIEW_OVERLAY.
@@ -3635,6 +3637,50 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                 state.slice(),
                 readCurrent
             );
+        }
+        // PM-69: First-time glyph catch-up hydration (e.g. a newly added
+        // component target such as an unexported helper) skips
+        // `_emitCatchUpCommittedChange` because `describedBefore === null`.
+        // Once the worker replace completes, invalidate overview tiles for the
+        // replaced glyph(s) and their transitive component dependents so
+        // composite tiles rendered before the helper hydrated never stay stale.
+        if (
+            documentId.startsWith('glyph:') &&
+            typeof fontCompilation.awaitWorkerDocumentReadyForCompile ===
+                'function'
+        ) {
+            pendingReplacedGlyphDocIds.add(documentId);
+            if (!replacedGlyphOverviewRefreshScheduled) {
+                replacedGlyphOverviewRefreshScheduled = true;
+                void fontCompilation
+                    .awaitWorkerDocumentReadyForCompile()
+                    .then(() => {
+                        replacedGlyphOverviewRefreshScheduled = false;
+                        if (window.patchSyncEngine !== bridge) {
+                            pendingReplacedGlyphDocIds.clear();
+                            return;
+                        }
+                        const docIds = [...pendingReplacedGlyphDocIds];
+                        pendingReplacedGlyphDocIds.clear();
+                        const glyphNames: string[] = [];
+                        for (const id of docIds) {
+                            const glyphName = bridge.glyphNameForId?.(
+                                id.slice('glyph:'.length)
+                            );
+                            if (glyphName) glyphNames.push(glyphName);
+                        }
+                        if (glyphNames.length > 0) {
+                            void refreshGlyphOverviewFromGlyphNames(
+                                glyphNames,
+                                { fallbackToFullRender: false }
+                            );
+                        }
+                    })
+                    .catch(() => {
+                        replacedGlyphOverviewRefreshScheduled = false;
+                        pendingReplacedGlyphDocIds.clear();
+                    });
+            }
         }
     });
     bridge.setWorkerDocumentUnloadCallback((documentIds) => {
