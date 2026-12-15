@@ -320,19 +320,59 @@ function withoutCompositePlacement(
     });
 }
 
-function compositePlacementKey(value: string | undefined): string | null {
-    if (!value) {
-        return null;
+/**
+ * When redoing an edit that turns an automatic composite non-automatic
+ * (e.g. `automatic-alignment-off`, `component-add` adding a manual component,
+ * or `component-transform` unlocking a component), undo recomposed `width` and
+ * existing component placements against updated bases. Redo freezes that
+ * recomposed `width` and untouched component placements while restoring any
+ * added or explicitly moved component’s exact placement from `goal`.
+ */
+function redoPreservesRecomposedCompositePlacement(
+    beforeValue: string | undefined,
+    afterValue: string | undefined,
+    itemBeforeValue: string | undefined,
+    goalValue: string | undefined
+): boolean {
+    if (!beforeValue || !afterValue || !itemBeforeValue || !goalValue) {
+        return false;
     }
-    const drawing = JSON.parse(value);
-    const shapes = drawing?.shapes ?? [];
-    if (!shapes.length || !shapes.every((shape: any) => shape.reference)) {
-        return null;
+    const before = JSON.parse(beforeValue);
+    const after = JSON.parse(afterValue);
+    const itemBefore = JSON.parse(itemBeforeValue);
+    const goal = JSON.parse(goalValue);
+    const beforeShapes = before?.shapes ?? [];
+    const afterShapes = after?.shapes ?? [];
+    const itemBeforeShapes = itemBefore?.shapes ?? [];
+    const goalShapes = goal?.shapes ?? [];
+    if (
+        !afterShapes.length ||
+        afterShapes.length !== goalShapes.length ||
+        afterShapes.length < beforeShapes.length ||
+        !afterShapes.every((shape: any) => shape.reference)
+    ) {
+        return false;
     }
-    return JSON.stringify({
-        width: drawing.width ?? null,
-        translations: shapes.map((shape: any) => shape.translation ?? null)
-    });
+    if ((after.width ?? null) !== (before.width ?? null)) {
+        return false;
+    }
+    for (let i = 0; i < afterShapes.length; i += 1) {
+        const untouchedByItem =
+            i < beforeShapes.length &&
+            i < itemBeforeShapes.length &&
+            JSON.stringify(itemBeforeShapes[i].translation ?? null) ===
+                JSON.stringify(goalShapes[i].translation ?? null);
+        const expectedTranslation = untouchedByItem
+            ? (beforeShapes[i].translation ?? null)
+            : (goalShapes[i].translation ?? null);
+        if (
+            JSON.stringify(afterShapes[i].translation ?? null) !==
+            JSON.stringify(expectedTranslation)
+        ) {
+            return false;
+        }
+    }
+    return true;
 }
 
 /** Keys whose value changed, appeared or disappeared. */
@@ -5574,11 +5614,13 @@ test.describe('cloud collaboration fuzz', () => {
                                               return true;
                                           }
                                       }
-                                      // Redoing an automatic-alignment-off edit
-                                      // flips `automatic` back to false without
-                                      // reverting derived width/translations
-                                      // that its undo recomposed against
-                                      // updated base glyphs.
+                                      // Redoing an edit that turns an automatic
+                                      // composite non-automatic (alignment-off,
+                                      // adding a manual component, etc.) keeps
+                                      // derived width and untouched component
+                                      // translations that undo recomposed
+                                      // against updated bases while restoring
+                                      // added/moved component placements.
                                       return (
                                           edit.kind === 'redo' &&
                                           isAutomaticComposite(
@@ -5593,8 +5635,12 @@ test.describe('cloud collaboration fuzz', () => {
                                               withoutCompositePlacement(
                                                   goal[key]
                                               ) &&
-                                          compositePlacementKey(after[key]) ===
-                                              compositePlacementKey(before[key])
+                                          redoPreservesRecomposedCompositePlacement(
+                                              before[key],
+                                              after[key],
+                                              item.before[key],
+                                              goal[key]
+                                          )
                                       );
                                   })
                               );

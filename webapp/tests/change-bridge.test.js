@@ -16105,4 +16105,217 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
             receiver.destroy();
         }
     });
+
+    test('redo of manual component-add on an automatic composite preserves undo-recomposed width and base placement (seed 6002 step 310)', () => {
+        const masterId = 'M1';
+        const fontData = {
+            upm: 1000,
+            axes: [],
+            masters: [
+                {
+                    id: masterId,
+                    name: { en: 'Regular' },
+                    location: {},
+                    metrics: {},
+                    kerning: {},
+                    guides: []
+                }
+            ],
+            instances: [],
+            names: { family_name: { en: 'Seed6002' } },
+            note: '',
+            date: '2026-04-12',
+            features: { classes: {}, prefixes: {}, features: [] },
+            first_kern_groups: {},
+            second_kern_groups: {},
+            custom_ot_values: [],
+            variation_sequences: [],
+            format_specific: {},
+            glyphs: [
+            {
+                name: 'l',
+                id: 'glyph-l',
+                category: 'Base',
+                exported: true,
+                codepoints: [108],
+                layers: [
+                    {
+                        id: masterId,
+                        width: 400,
+                        master: {
+                            type: 'DefaultForMaster',
+                            master: masterId
+                        },
+                        shapes: [
+                            {
+                                id: 's-l',
+                                closed: true,
+                                nodes: [
+                                    { id: 'l0', x: 50, y: 0, nodetype: 'Line' },
+                                    {
+                                        id: 'l1',
+                                        x: 50,
+                                        y: 700,
+                                        nodetype: 'Line'
+                                    },
+                                    {
+                                        id: 'l2',
+                                        x: 150,
+                                        y: 700,
+                                        nodetype: 'Line'
+                                    },
+                                    { id: 'l3', x: 150, y: 0, nodetype: 'Line' }
+                                ]
+                            }
+                        ],
+                        anchors: [{ name: 'top', x: 100, y: 700 }],
+                        guides: []
+                    }
+                ]
+            },
+            {
+                name: 'acutecomb',
+                id: 'glyph-acute',
+                category: 'Mark',
+                exported: true,
+                codepoints: [769],
+                layers: [
+                    {
+                        id: masterId,
+                        width: 0,
+                        master: {
+                            type: 'DefaultForMaster',
+                            master: masterId
+                        },
+                        shapes: [
+                            {
+                                id: 's-acute',
+                                closed: true,
+                                nodes: [
+                                    { id: 'a0', x: 0, y: 700, nodetype: 'Line' },
+                                    {
+                                        id: 'a1',
+                                        x: 100,
+                                        y: 700,
+                                        nodetype: 'Line'
+                                    },
+                                    {
+                                        id: 'a2',
+                                        x: 100,
+                                        y: 800,
+                                        nodetype: 'Line'
+                                    },
+                                    { id: 'a3', x: 0, y: 800, nodetype: 'Line' }
+                                ]
+                            }
+                        ],
+                        anchors: [{ name: '_top', x: 50, y: 700 }],
+                        guides: []
+                    }
+                ]
+            },
+            {
+                name: 'q',
+                id: 'glyph-q',
+                category: 'Base',
+                exported: true,
+                codepoints: [113],
+                layers: [
+                    {
+                        id: masterId,
+                        width: 400,
+                        master: {
+                            type: 'DefaultForMaster',
+                            master: masterId
+                        },
+                        shapes: [
+                            {
+                                id: 'c0',
+                                reference: 'l',
+                                transform: [1, 0, 0, 1, 0, 0],
+                                format_specific: {
+                                    'com.schriftgestalt.Glyphs.alignment': 1
+                                }
+                            },
+                            {
+                                id: 'c1',
+                                reference: 'acutecomb',
+                                transform: [1, 0, 0, 1, 50, 0],
+                                format_specific: {
+                                    'com.schriftgestalt.Glyphs.alignment': 1
+                                }
+                            }
+                        ],
+                        anchors: [],
+                        guides: []
+                    }
+                ]
+            }
+        ]
+        };
+
+        const bridge = new ChangeBridge('O2');
+        const prevChangeBridge = window.changeBridge;
+        const prevPatchSyncEngine = window.patchSyncEngine;
+        const prevFontManager = window.fontManager;
+        try {
+            bridge.initFromJson(JSON.parse(JSON.stringify(fontData)));
+            const font = Font.fromData(bridge.getDocView());
+            window.changeBridge = bridge;
+            window.patchSyncEngine = bridge;
+            window.fontManager = { currentFont: { fontModel: font } };
+
+            // Step 286: add manual component `l` at (384, -49) to automatic composite `q`.
+            bridge.beginTransaction('Add component', null, {
+                compileChangeSource: 'component-property',
+                compileEditType: null
+            });
+            try {
+                font.findGlyph('q').drawings[0].addComponent('l', {
+                    translation: [384, -49],
+                    scale: [1, 1],
+                    rotation: 0,
+                    skew: [0, 0]
+                });
+            } finally {
+                bridge.endTransaction();
+            }
+            expect(font.findGlyph('q').drawings[0].width).toBe(400);
+            expect(font.findGlyph('q').drawings[0].components).toHaveLength(3);
+
+            // Step 287: base glyph `l` changes width while `q` has the manual component.
+            bridge.beginTransaction('Set width', null, {
+                compileChangeSource: 'keyboard-sidebearing',
+                compileEditType: null
+            });
+            try {
+                font.findGlyph('l').drawings[0].width = 300;
+            } finally {
+                bridge.endTransaction();
+            }
+            expect(font.findGlyph('q').drawings[0].width).toBe(400);
+
+            // Step 297: undo `Add component` removes the manual component and
+            // recomposes `q` against the updated `l` (width -> 300).
+            expect(bridge.undo('q', masterId)).toBeTruthy();
+            expect(font.findGlyph('q').drawings[0].components).toHaveLength(2);
+            expect(font.findGlyph('q').drawings[0].width).toBe(300);
+
+            // Step 310: redo `Add component` restores the manual component at
+            // (384, -49) while preserving the recomposed width 300.
+            expect(bridge.redo('q', masterId)).toBeTruthy();
+            const qAfterRedo = font.findGlyph('q').drawings[0];
+            expect(qAfterRedo.components).toHaveLength(3);
+            expect(qAfterRedo.width).toBe(300);
+            expect(qAfterRedo.components[2].reference).toBe('l');
+            expect(qAfterRedo.components[2].transform.translation).toEqual([
+                384, -49
+            ]);
+        } finally {
+            window.changeBridge = prevChangeBridge;
+            window.patchSyncEngine = prevPatchSyncEngine;
+            window.fontManager = prevFontManager;
+            bridge.destroy();
+        }
+    });
 });
