@@ -486,4 +486,59 @@ describe('room layout 2 in the engine', () => {
         // No room ids left: stay.
         expect(rebasedRoomLayout(layout(2, 1022), fill(10))).toBeNull();
     });
+
+    test('CT-25: forwardRetiredLayoutEdits skips keys deleted in the target layout doc', () => {
+        const { engine: owner } = adopted({
+            version: 2,
+            catalogBuckets: 1,
+            kerningBuckets: 1
+        });
+
+        // Rebase catalog from 1 bucket (catalog:0) to 2 buckets (catalog:1, catalog:2).
+        const rebased = {
+            version: 2,
+            catalogBuckets: 2,
+            catalogBase: 1,
+            kerningBuckets: 1,
+            kerningBase: 0
+        };
+        const plan = owner.rebaseRoomLayout(rebased);
+        expect(plan).not.toBeNull();
+
+        // Simulate a late edit on the retired catalog:0 doc for glyph A.
+        const retiredDoc = owner._retiredLayoutDocs.get('catalog:0');
+        expect(retiredDoc).toBeDefined();
+        const glyphAId = owner.getFontJsonSnapshot().glyphs[0].id;
+        retiredDoc.transact(() => {
+            retiredDoc.getMap('catalog').set(glyphAId, {
+                name: 'A',
+                codepoints: [999]
+            });
+        }, 'late-peer');
+
+        // Delete glyph A from its target bucket in the new layout, and ensure
+        // hasDeletedMapKey reports true for that key (simulating Rust Yrs tombstone).
+        const {
+            catalogRoomFor
+        } = require('../js/filesystem-plugins/cloud-room-layout');
+        const targetRoom = catalogRoomFor(rebased, glyphAId);
+        const targetDoc = owner._layoutDocs.get(targetRoom);
+        expect(targetDoc).toBeDefined();
+        targetDoc.transact(() => {
+            targetDoc.getMap('catalog').delete(glyphAId);
+        }, 'local-delete');
+        const spy = jest
+            .spyOn(targetDoc, 'hasDeletedMapKey')
+            .mockImplementation((rootName, key) => {
+                return rootName === 'catalog' && key === glyphAId;
+            });
+
+        owner.forwardRetiredLayoutEdits();
+
+        // The deleted key must NOT be resurrected from the retired doc.
+        expect(targetDoc.getMap('catalog').has(glyphAId)).toBe(false);
+        expect(spy).toHaveBeenCalledWith('catalog', glyphAId);
+        spy.mockRestore();
+        owner.destroy();
+    });
 });

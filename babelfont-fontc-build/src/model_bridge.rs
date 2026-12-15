@@ -286,12 +286,12 @@ pub fn doc_publish_shared_active_font(
             return Ok(0.0);
         };
         if !merge_into_existing {
-            let shared = doc.to_shared_unified_arc().map_err(err_to_js)?;
+            let shared = doc.to_shared_active_font_arc().map_err(err_to_js)?;
             let rev = shared.revision as f64;
             SHARED_ACTIVE_FONT.store(Some(shared));
             return Ok(rev);
         }
-        let mut next = doc.to_shared_unified().map_err(err_to_js)?;
+        let mut next = (*doc.to_shared_active_font_arc().map_err(err_to_js)?).clone();
         if let Some(prev) = SHARED_ACTIVE_FONT.load().as_deref() {
                 // CW-3: Determine the authoritative set of live glyph names from
                 // `doc.meta.glyphOrder` / non-tombstoned `doc.meta.glyphCatalog`
@@ -2583,6 +2583,54 @@ pub fn yrs_doc_release_ref(handle: u32, kind: u8, id: u32) -> bool {
     })
 }
 
+/// CW-51 / CT-25: Check whether `root_name[key]` has a deleted tombstone item
+/// in the `YrsDoc` store (used to distinguish deleted glyph shards from empty ones).
+#[wasm_bindgen]
+pub fn yrs_doc_has_deleted_map_key(handle: u32, root_name: &str, key: &str) -> bool {
+    use yrs::{ReadTxn, Transact};
+    YRS_DOC_ARENA.with(|arena| {
+        arena.borrow().get(&handle).is_some_and(|entry| {
+            let txn = entry.doc.transact();
+            txn.store().has_deleted_map_key(root_name, key)
+        })
+    })
+}
+
+/// CW-51: Convert the `"glyph"` root `Y.Map` in `YRS_DOC_ARENA[yrs_handle]`
+/// directly into `serde_json::Value` and replace `glyphs[glyph_idx]` inside
+/// `DOC_STORE[doc_handle]` in Rust without crossing the JS JSON boundary.
+#[wasm_bindgen]
+pub fn yrs_glyph_doc_to_rust_doc(
+    yrs_handle: u32,
+    doc_handle: u32,
+    glyph_idx: usize,
+) -> Result<bool, JsValue> {
+    use yrs::{Map, Transact};
+    let glyph_val = YRS_DOC_ARENA.with(|arena| -> Result<Option<serde_json::Value>, JsValue> {
+        let borrow = arena.borrow();
+        let entry = borrow
+            .get(&yrs_handle)
+            .ok_or_else(|| JsValue::from_str(&format!("Invalid YrsDoc handle: {yrs_handle}")))?;
+        let glyph_map = entry.doc.get_or_insert_map("glyph");
+        let txn = entry.doc.transact();
+        if glyph_map.len(&txn) == 0 {
+            return Ok(None);
+        }
+        let mut traces = Vec::new();
+        let val = counterpunch_core::ydoc_read::from_yglyph_map(&txn, &glyph_map, &mut traces)
+            .map_err(|e| JsValue::from_str(&format!("{e:?}")))?;
+        Ok(Some(val))
+    })?;
+    let Some(glyph_val) = glyph_val else {
+        return Ok(false);
+    };
+    let segs = [
+        PathSeg::Key("glyphs".to_string()),
+        PathSeg::Index(glyph_idx),
+    ];
+    with_doc_mut_result(doc_handle, || false, |doc| Ok(doc.set_path(&segs, glyph_val)))
+}
+
 #[wasm_bindgen]
 pub fn yrs_doc_client_id(handle: u32) -> Result<f64, JsValue> {
     with_yrs_doc(handle, |doc| Ok(doc.client_id() as f64))
@@ -3758,5 +3806,78 @@ mod ct4_yrs_ref_tests {
         assert!(rmap.get(&rtxn, "b").is_some());
 
         assert!(yrs_doc_destroy(handle));
+    }
+
+    #[test]
+    fn cw51_yrs_glyph_doc_to_rust_doc_and_has_deleted_map_key() {
+        let font_json = serde_json::json!({
+            "upm": 1000,
+            "version": [1, 0],
+            "date": "2026-01-01 00:00:00 +00:00",
+            "names": {},
+            "axes": [],
+            "masters": [{
+                "id": "M1",
+                "name": {"dflt": "Regular"},
+                "location": {},
+                "metrics": {},
+                "kerning": {},
+                "guides": []
+            }],
+            "glyphs": [{
+                "name": "A",
+                "category": "Base",
+                "codepoints": [65],
+                "exported": true,
+                "layers": [{
+                    "id": "M1",
+                    "width": 500.0,
+                    "master": {"type": "DefaultForMaster", "master": "M1"},
+                    "shapes": [],
+                    "anchors": [],
+                    "guides": []
+                }]
+            }]
+        })
+        .to_string();
+        let doc_handle = doc_open_json(&font_json).expect("open doc");
+        let yrs_handle = yrs_doc_create(Some(5100.0), false);
+        let gmap = yrs_doc_get_map_ref(yrs_handle, "glyph").expect("glyph map");
+
+        // Empty glyph map returns Ok(false) and has_deleted_map_key is false.
+        assert!(!yrs_doc_has_deleted_map_key(yrs_handle, "glyph", "name"));
+        assert!(!yrs_glyph_doc_to_rust_doc(yrs_handle, doc_handle, 0).expect("empty glyph"));
+
+        // Populate glyph Y.Map with updated width via encode_glyph_json_to_ydoc_v1.
+        let mut updated = serde_json::json!({
+            "name": "A",
+            "category": "Base",
+            "codepoints": [65],
+            "exported": true,
+            "layers": [{
+                "id": "M1",
+                "width": 675.0,
+                "master": {"type": "DefaultForMaster", "master": "M1"},
+                "shapes": [],
+                "anchors": [],
+                "guides": []
+            }]
+        });
+        let update_bytes =
+            counterpunch_core::ydoc::encode_glyph_json_to_ydoc_v1(&mut updated, 5101)
+                .expect("encode glyph ydoc");
+        yrs_doc_apply_update_v1(yrs_handle, &update_bytes).expect("apply update");
+
+        assert!(yrs_glyph_doc_to_rust_doc(yrs_handle, doc_handle, 0).expect("sync to rust doc"));
+        let width_json =
+            doc_get_path_json(doc_handle, r#"["glyphs",0,"layers",0,"width"]"#).expect("width");
+        assert_eq!(width_json.parse::<f64>().unwrap(), 675.0);
+
+        // Delete "name" key and verify yrs_doc_has_deleted_map_key detects the tombstone.
+        yrs_map_delete(yrs_handle, gmap, "name").expect("delete name");
+        assert!(yrs_doc_has_deleted_map_key(yrs_handle, "glyph", "name"));
+
+        assert!(yrs_doc_destroy(yrs_handle));
+        assert!(doc_close(doc_handle));
     }
 }

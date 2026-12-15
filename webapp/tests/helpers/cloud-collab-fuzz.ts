@@ -2224,7 +2224,7 @@ export type ExtendedFuzzEdit =
           kind: 'free-drawing';
           glyph: string;
           master: FuzzStationId;
-          op: 'add' | 'remove' | 'edit';
+          op: 'add' | 'remove' | 'edit' | 'relocate';
           wght: number;
           drawing: string | null;
           dx: number;
@@ -3794,6 +3794,15 @@ async function applyExtendedFuzzEdit(
                         } else if (step.op === 'remove') {
                             outline('Remove free drawing', () => {
                                 glyph.removeDrawingById(step.drawing);
+                            });
+                        } else if (step.op === 'relocate') {
+                            outline('Relocate free drawing', () => {
+                                const target = glyph.findDrawingById(
+                                    step.drawing
+                                );
+                                if (target) {
+                                    target.location = { wght: step.wght };
+                                }
                             });
                         } else {
                             outline('Move point', () => {

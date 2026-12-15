@@ -1,8 +1,5 @@
 const { createUiSlider, updateUiSliderFill } = require('../js/ui/slider');
 const {
-    createPropertySliderWidget
-} = require('../js/ui/property-slider-widget');
-const {
     createPathFillOpacityMenuControl
 } = require('../js/path-fill-opacity-pref');
 
@@ -29,26 +26,6 @@ describe('ui slider', () => {
         expect(slider.element.style.getPropertyValue('--value-percent')).toBe(
             '70%'
         );
-    });
-
-    test('createPropertySliderWidget uses the property-panel frame', () => {
-        const widget = createPropertySliderWidget({
-            label: 'Opacity',
-            title: 'Example slider',
-            propertyField: 'example-opacity',
-            min: 0,
-            max: 0.12,
-            step: 0.001,
-            value: 0.02
-        });
-
-        expect(widget.className).toContain('glyph-property-control');
-        expect(widget.className).toContain('glyph-property-slider-widget');
-        expect(widget.dataset.propertyField).toBe('example-opacity');
-        expect(
-            widget.querySelector('.glyph-property-control-label').textContent
-        ).toBe('Opacity');
-        expect(widget.querySelector('input.ui-slider')).not.toBeNull();
     });
 
     test('createPathFillOpacityMenuControl is a View-menu Fill slider', () => {

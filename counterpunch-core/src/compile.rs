@@ -65,6 +65,7 @@ pub fn materialize_for_compile(
 }
 
 /// Compile a live font or speculative `FontDelta` clone directly to binary TTF bytes.
+#[cfg(test)]
 pub fn compile_font_handle(
     arena: &SessionArena,
     handle: FontHandle,

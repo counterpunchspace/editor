@@ -131,19 +131,6 @@ function getHost(): FolderPermissionsHost {
 
 let infoTippyInstances: TippyInstance[] = [];
 
-export function classifyFolderAccess(
-    hasHandle: boolean,
-    permission: PermissionState | null
-): FolderAccessState {
-    if (!hasHandle) {
-        return 'missing';
-    }
-    if (permission === 'granted') {
-        return 'ready';
-    }
-    return 'needsRenewal';
-}
-
 export function isFolderSetupComplete(status: FolderSetupStatus): boolean {
     return status.settings.state === 'ready';
 }

@@ -6,8 +6,7 @@
 const {
     collectOperandKerningGroupMemberships,
     kerningGroupListSide,
-    resolvePreferredKerningPairValue,
-    resolveKerningValueForGlyphPair
+    resolvePreferredKerningPairValue
 } = require('../js/kerning-utils');
 const {
     formatKerningGroupKindLabel
@@ -20,13 +19,7 @@ describe('resolvePreferredKerningPairValue', () => {
             resolvePreferredKerningPairValue(kerning, ['o'], ['a', '@A'])
         ).toBe(0);
         expect(
-            resolveKerningValueForGlyphPair(
-                kerning,
-                'o',
-                'n',
-                {},
-                { A: ['a', 'n'] }
-            )
+            resolvePreferredKerningPairValue(kerning, ['o'], ['n', '@A'])
         ).toBe(-40);
     });
 

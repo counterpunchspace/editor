@@ -47,8 +47,7 @@ const {
     deriveObjectInfoFromPath,
     joinPathWithGlyphSeparator,
     normalizeChangeLogEntry,
-    normalizeWorkerReplayTargets,
-    resolveHistoryTargetItemId
+    normalizeWorkerReplayTargets
 } = require('../js/change-log');
 const babelfontModel = require('../js/babelfont-model');
 const { Font, withSuppressedModelRecording } = babelfontModel;
@@ -2010,56 +2009,6 @@ describe('change-log', () => {
         ]);
         expect(items).toHaveLength(1);
         expect(items[0].lastAction).toBe('redo');
-    });
-
-    test('resolveHistoryTargetItemId returns latest active or undone item for scope', () => {
-        resetLogCounter();
-        const changeEntry = createLogEntry({
-            timestamp: 1,
-            windowId: 'w',
-            windowRoleLabel: 'Main',
-            historyItemId: 'history-item-1',
-            historyAction: 'change',
-            transactionLabel: 'Drag',
-            transactionId: 1,
-            op: 'set',
-            objectType: 'glyph',
-            objectId: 'A',
-            glyphName: 'A',
-            property: 'width',
-            path: 'glyphs.A:layers.layer-1:width',
-            oldValue: 600,
-            newValue: 700
-        });
-        const undoEntry = createLogEntry({
-            timestamp: 2,
-            windowId: 'w',
-            windowRoleLabel: 'Main',
-            historyAction: 'undo',
-            targetHistoryItemId: 'history-item-1',
-            transactionLabel: 'Undo',
-            transactionId: null,
-            op: 'set',
-            objectType: 'glyph',
-            objectId: 'A',
-            glyphName: 'A',
-            property: '',
-            path: 'glyphs.A',
-            oldValue: undefined,
-            newValue: 'undo'
-        });
-
-        expect(
-            resolveHistoryTargetItemId([changeEntry], 'A', 'undo', 'layer-1')
-        ).toBe('history-item-1');
-        expect(
-            resolveHistoryTargetItemId(
-                [changeEntry, undoEntry],
-                'A',
-                'redo',
-                'layer-1'
-            )
-        ).toBe('history-item-1');
     });
 
     test('buildHistoryStackItems uses originating layer for canvas filtering', () => {

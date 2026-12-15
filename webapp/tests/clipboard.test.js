@@ -660,8 +660,7 @@ describe('applyPasteFragment', () => {
 
 describe('applyReplaceSelectedPaths', () => {
     const {
-        applyReplaceSelectedPaths,
-        arePastePathsStructurallyCompatible
+        applyReplaceSelectedPaths
     } = require('../js/clipboard');
 
     function makeMutablePath(closed, nodes) {
@@ -784,18 +783,6 @@ describe('applyReplaceSelectedPaths', () => {
             { x: 10, y: 0, nodetype: 'Line' }
         ]);
         const active = makeDrawingWithAnchors([]);
-
-        expect(
-            arePastePathsStructurallyCompatible(path, {
-                closed: true,
-                nodes: [
-                    { nodetype: 'Line' },
-                    { nodetype: 'OffCurve' },
-                    { nodetype: 'OffCurve' },
-                    { nodetype: 'Curve' }
-                ]
-            })
-        ).toBe(false);
 
         const badStructure = applyReplaceSelectedPaths({
             activeDrawing: active,

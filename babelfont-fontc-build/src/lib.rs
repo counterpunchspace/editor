@@ -683,6 +683,67 @@ fn subset_font_has_fip001_boolean(subset_key: &str) -> bool {
     guard.as_deref().is_some_and(font_has_fip001_boolean)
 }
 
+/// CW-47: Return `true` when any unexported glyph (`!g.exported`) in `font`
+/// transitively references one of `dirty_names` (e.g. `A -> _mid (unexported) -> D`).
+/// Because `RetainGlyphs` decomposes & drops unexported glyphs from `FILTERED_FONT_CACHE`,
+/// an in-place patch to `A` would leave `D`'s baked contours stale.
+fn font_has_unexported_component_dep(font: &babelfont::Font, dirty_names: &[&str]) -> bool {
+    if dirty_names.is_empty() {
+        return false;
+    }
+    let mut reverse_deps: HashMap<&str, Vec<&babelfont::Glyph>> = HashMap::new();
+    for glyph in font.glyphs.iter() {
+        for layer in &glyph.layers {
+            if layer.is_background {
+                continue;
+            }
+            for shape in &layer.shapes {
+                if let babelfont::Shape::Component(comp) = shape {
+                    reverse_deps
+                        .entry(comp.reference.as_str())
+                        .or_default()
+                        .push(glyph);
+                }
+            }
+        }
+    }
+    let mut visited: HashSet<&str> = dirty_names.iter().copied().collect();
+    let mut queue: Vec<&str> = dirty_names.to_vec();
+    let mut idx = 0;
+    while idx < queue.len() {
+        let cur = queue[idx];
+        idx += 1;
+        if let Some(deps) = reverse_deps.get(cur) {
+            for &dep in deps {
+                if !dep.exported {
+                    return true;
+                }
+                if visited.insert(dep.name.as_str()) {
+                    queue.push(dep.name.as_str());
+                }
+            }
+        }
+    }
+    false
+}
+
+/// CW-47: Acquire `SUBSET_FONT_CACHE` (with `FONT_CACHE` fallback) sequentially
+/// BEFORE `FILTERED_FONT_CACHE` (preserving CW-05 non-nested mutex discipline).
+fn subset_font_has_unexported_component_dep(subset_key: &str, dirty_names: &[&str]) -> bool {
+    if dirty_names.is_empty() {
+        return false;
+    }
+    if let Some(has_dep) = with_fresh_subset_font_cache(subset_key, |font| {
+        font_has_unexported_component_dep(font, dirty_names)
+    }) {
+        return has_dep;
+    }
+    let guard = lock_unpoisoned(&FONT_CACHE);
+    guard
+        .as_deref()
+        .is_some_and(|font| font_has_unexported_component_dep(font, dirty_names))
+}
+
 fn layer_shape_topology_matches(existing: &babelfont::Layer, incoming: &babelfont::Layer) -> bool {
     if existing.is_background != incoming.is_background
         || existing.shapes.len() != incoming.shapes.len()
@@ -790,11 +851,12 @@ where
                 layer
             }
         };
-        // CW-39: Master or location changes invalidate FILTERED_FONT_CACHE.
+        // CW-39 / CW-48: Master, location, or smart_component_location changes invalidate FILTERED_FONT_CACHE.
         if incoming_layer.is_background
             || incoming_layer.is_feature_variation()
             || existing_layer.master != incoming_layer.master
             || existing_layer.location != incoming_layer.location
+            || existing_layer.smart_component_location != incoming_layer.smart_component_location
         {
             return Ok(None);
         }
@@ -892,6 +954,7 @@ where
         if existing_layer.is_background
             || existing_layer.master != layer.master
             || existing_layer.location != layer.location
+            || existing_layer.smart_component_location != layer.smart_component_location
         {
             return None;
         }
@@ -947,6 +1010,7 @@ fn collect_in_subset_layer_updates<'a, V>(
 /// `FILTERED_FONT_CACHE` in place without nested locks or full-font clones.
 fn try_commit_filtered_font_cache_patch<T, E, F>(
     subset_key: &str,
+    dirty_names: &[&str],
     expected_cache_epoch: Option<u64>,
     next_cache_epoch: Option<u64>,
     build_patches: F,
@@ -957,7 +1021,9 @@ where
 {
     // Check before locking FILTERED_FONT_CACHE to avoid nested mutex locks
     // (SUBSET_FONT_CACHE / FONT_CACHE / CANONICAL_JSON_CACHE) while holding FILTERED_FONT_CACHE.
-    if subset_font_has_fip001_boolean(subset_key) {
+    if subset_font_has_fip001_boolean(subset_key)
+        || subset_font_has_unexported_component_dep(subset_key, dirty_names)
+    {
         return Ok(false);
     }
 
@@ -1043,7 +1109,8 @@ fn patch_filtered_font_cache_for_visual_commit_for_subset(
     // absent from the filtered subset and must not force a full filter rebuild.
     // In-subset unexported/decomposed glyphs remain in `subset_glyph_set` and
     // still bail cleanly via `base_arc.glyphs.get(...) == None`.
-    try_commit_filtered_font_cache_patch(subset_key, None, None, |base_arc| {
+    let dirty_names: Vec<&str> = layer_target_glyphs.iter().copied().collect();
+    try_commit_filtered_font_cache_patch(subset_key, &dirty_names, None, None, |base_arc| {
         if let Some(validated_layers) = validated_layer_snapshots {
             let Some(layer_updates) = collect_in_subset_layer_updates(
                 validated_layers,
@@ -2215,8 +2282,10 @@ fn try_patch_filtered_font_cache_from_shared(
     let patched_subset_set: HashSet<&str> =
         patched_subset_names.iter().map(String::as_str).collect();
 
+    let dirty_names: Vec<&str> = changed_glyphs.iter().map(String::as_str).collect();
     try_commit_filtered_font_cache_patch(
         expected_subset_key,
+        &dirty_names,
         Some(prev_epoch),
         Some(next_epoch),
         |base_arc| {
@@ -2406,7 +2475,11 @@ pub fn sync_shared_font_on_worker(
                             .layers
                             .iter()
                             .find(|sl| sl.id.is_some() && sl.id == nl.id)
-                            .is_some_and(|sl| sl.master != nl.master || sl.location != nl.location)
+                            .is_some_and(|sl| {
+                                sl.master != nl.master
+                                    || sl.location != nl.location
+                                    || sl.smart_component_location != nl.smart_component_location
+                            })
                     });
                     if subset_glyph.category != new_glyph.category
                         || subset_glyph.codepoints != new_glyph.codepoints
@@ -4597,7 +4670,13 @@ fn try_build_filtered_preview_from_cache(
     overlay_layers: &[(LayerTarget, PreviewOverlayLayer)],
     skip_layers: &HashSet<LayerTarget>,
 ) -> Result<Option<babelfont::Font>, JsValue> {
-    if subset_font_has_fip001_boolean(prepared_subset_key) {
+    let overlay_dirty_names: Vec<&str> = overlay_layers
+        .iter()
+        .map(|(target, _)| target.glyph_name.as_str())
+        .collect();
+    if subset_font_has_fip001_boolean(prepared_subset_key)
+        || subset_font_has_unexported_component_dep(prepared_subset_key, &overlay_dirty_names)
+    {
         return Ok(None);
     }
     if overlay_layers
@@ -4929,9 +5008,6 @@ fn collect_fast_patch_mini_font_from_source(
     // changed), avoiding repeated full-subset scans on every 60 fps drag frame.
     let mut reverse_component_deps: HashMap<&str, Vec<&SmolStr>> = HashMap::new();
     for glyph in subset_font.glyphs.iter() {
-        if !glyph.exported {
-            continue;
-        }
         for layer in &glyph.layers {
             if layer.is_background {
                 continue;
@@ -31870,6 +31946,166 @@ mod tests {
             .expect("overlay validation should not error")
             .is_none(),
             "CW-39: location change must bail out of overlay layer patch"
+        );
+    }
+
+    #[test]
+    fn cw46_and_cw47_unexported_intermediate_component_bails_fast_patch_and_filtered_cache() {
+        let mut font = babelfont::Font::new();
+        let mut m = babelfont::Master::new("Regular", "M1", babelfont::DesignLocation::new());
+        m.id = "M1".to_string();
+        font.masters.push(m);
+
+        // A (exported) -> _mid (unexported) -> D (exported)
+        let mut g_a = babelfont::Glyph::new("A");
+        g_a.exported = true;
+        let mut l_a = babelfont::Layer::new(500.0);
+        l_a.id = Some("M1".to_string());
+        l_a.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        g_a.layers.push(l_a);
+
+        let mut g_mid = babelfont::Glyph::new("_mid");
+        g_mid.exported = false;
+        let mut l_mid = babelfont::Layer::new(500.0);
+        l_mid.id = Some("M1".to_string());
+        l_mid.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        l_mid.shapes.push(babelfont::Shape::Component(babelfont::Component {
+            reference: SmolStr::new("A"),
+            transform: Default::default(),
+            location: Default::default(),
+            id: None,
+            format_specific: Default::default(),
+        }));
+        g_mid.layers.push(l_mid);
+
+        let mut g_d = babelfont::Glyph::new("D");
+        g_d.exported = true;
+        let mut l_d = babelfont::Layer::new(500.0);
+        l_d.id = Some("M1".to_string());
+        l_d.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        l_d.shapes.push(babelfont::Shape::Component(babelfont::Component {
+            reference: SmolStr::new("_mid"),
+            transform: Default::default(),
+            location: Default::default(),
+            id: None,
+            format_specific: Default::default(),
+        }));
+        g_d.layers.push(l_d);
+
+        font.glyphs.push(g_a);
+        font.glyphs.push(g_mid);
+        font.glyphs.push(g_d);
+
+        // CW-46: Editing A must traverse through unexported `_mid` and bail out of fast-patch.
+        assert!(
+            collect_fast_patch_mini_font_from_source(
+                &font,
+                &[SmolStr::new("A")],
+                &CompilationOptions::default(),
+                None,
+                &[],
+            )
+            .is_none(),
+            "CW-46: unexported intermediate component `_mid` must bail out of fast-patch"
+        );
+
+        // CW-47: `font_has_unexported_component_dep` detects A -> _mid -> D, while D alone has none.
+        assert!(
+            font_has_unexported_component_dep(&font, &["A"]),
+            "CW-47: editing A must detect unexported dependent `_mid`"
+        );
+        assert!(
+            !font_has_unexported_component_dep(&font, &["D"]),
+            "CW-47: editing D has no unexported dependents"
+        );
+    }
+
+    #[test]
+    fn cw48_and_cw41_smart_component_location_and_axes_invalidate_filtered_cache() {
+        let mut font = babelfont::Font::new();
+        let mut glyph = babelfont::Glyph::new("A");
+        let mut layer = babelfont::Layer::new(500.0);
+        layer.id = Some("M1".to_string());
+        layer.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        glyph.layers.push(layer.clone());
+        font.glyphs.push(glyph.clone());
+        let base_arc = Arc::new(font.clone());
+
+        let target = LayerTarget {
+            glyph_name: "A".to_string(),
+            layer_id: "M1".to_string(),
+        };
+
+        // CW-48: Changing smart_component_location must bail out of both resting & overlay patches.
+        let mut smart_layer = layer;
+        smart_layer.smart_component_location.insert(
+            "width".to_string(),
+            fontdrasil::coords::DesignCoord::new(100.0),
+        );
+        assert!(
+            validate_parsed_resting_layer_patches(&base_arc, [(&target, &smart_layer)]).is_none(),
+            "CW-48: smart_component_location change must bail out of resting layer patch"
+        );
+        let smart_overlay = PreviewOverlayLayer::Typed(Arc::new(smart_layer));
+        assert!(
+            parse_and_validate_filtered_overlay_patches(
+                &base_arc,
+                [(&target, &smart_overlay)],
+                None,
+            )
+            .expect("overlay validation should not error")
+            .is_none(),
+            "CW-48: smart_component_location change must bail out of overlay layer patch"
+        );
+
+        // CW-41: Changing `com.schriftgestalt.Glyphs.smartComponentAxes` in sync_shared_font_on_worker
+        // must drop FILTERED_FONT_CACHE instead of patching it in place.
+        let _guard = clear_font_cache();
+        let mut font_for_cache = font.clone();
+        let mut m = babelfont::Master::new("Regular", "M1", babelfont::DesignLocation::new());
+        m.id = "M1".to_string();
+        font_for_cache.masters.push(m);
+        let subset_key = "cw41-subset".to_string();
+        let subset_epoch = SUBSET_CACHE_EPOCH.load(Ordering::Relaxed);
+        let base_epoch = FONT_CACHE_EPOCH.load(Ordering::Relaxed);
+        let filter_epoch = FILTER_EPOCH.load(Ordering::Relaxed);
+        *lock_unpoisoned(&SUBSET_FONT_CACHE) = Some((
+            subset_key.clone(),
+            subset_epoch,
+            Arc::new(font_for_cache.clone()),
+        ));
+        *lock_unpoisoned(&FILTERED_FONT_CACHE) = Some(FilteredFontCacheEntry {
+            subset_key: subset_key.clone(),
+            filter_epoch,
+            cache_epoch: base_epoch,
+            options_fingerprint: 0,
+            skip_features: false,
+            produce_varc_table: false,
+            font: Arc::new(font_for_cache.clone()),
+        });
+
+        let mut updated_glyph = glyph;
+        updated_glyph.format_specific.insert(
+            "com.schriftgestalt.Glyphs.smartComponentAxes".to_string(),
+            json!([{"name": "width", "bottomValue": 0, "topValue": 100}]),
+        );
+        let mut header = font_for_cache.clone();
+        header.glyphs = babelfont::GlyphList::default();
+        let mut g_idx = HashMap::new();
+        g_idx.insert(SmolStr::new("A"), 0);
+        let shared = counterpunch_core::doc_store::SharedUnifiedFont {
+            header: Arc::new(header),
+            glyphs: vec![Arc::new(updated_glyph)],
+            glyph_index: Arc::new(g_idx),
+            glyph_universe: Arc::new(vec![SmolStr::new("A")]),
+            revision: 2,
+        };
+        crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(shared)));
+        let _ = sync_shared_font_on_worker(r#"["A"]"#, false);
+        crate::model_bridge::SHARED_ACTIVE_FONT.store(None);
+        assert!(
+            lock_unpoisoned(&FILTERED_FONT_CACHE).is_none(),
+            "CW-41: smartComponentAxes change must invalidate FILTERED_FONT_CACHE"
         );
     }
 }

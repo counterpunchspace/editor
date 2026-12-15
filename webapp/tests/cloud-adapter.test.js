@@ -64,7 +64,6 @@ function encodeTestReceiptFrame(receipt) {
 }
 const { createLogEntry } = require('../js/change-log');
 const {
-    createCollaborationMessageEnvelopesFromChangeLogEntries,
     createCollaborationMessageEnvelopeFromChangeLogEntries,
     createCollaborationMessageEnvelope,
     collaborationMessageKey

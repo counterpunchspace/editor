@@ -93,7 +93,8 @@ import {
     getRustDocPath,
     hydrateLocalGlyphsBatchInRust,
     hydrateLocalGlyphsFromSharedWorkerInRust,
-    openRustDoc
+    openRustDoc,
+    syncReadWindowAfterDirectGlyphWrite
 } from './rust-doc-store';
 import {
     canonicalDrawing,
@@ -1925,7 +1926,22 @@ export class PatchSyncEngine {
     private static readonly MAX_LIVE_GLYPH_DOCS = 64;
     private static readonly INITIAL_LIVE_GLYPH_DOCS = 16;
     /** The name each deleted glyph had, to describe its document's last packet. */
+    private static readonly MAX_REMOVED_GLYPH_NAMES = 256;
     private _removedGlyphNameById = new Map<string, string>();
+    private _rememberRemovedGlyphName(glyphId: string, glyphName: string): void {
+        this._removedGlyphNameById.delete(glyphId);
+        this._removedGlyphNameById.set(glyphId, glyphName);
+        while (
+            this._removedGlyphNameById.size >
+            PatchSyncEngine.MAX_REMOVED_GLYPH_NAMES
+        ) {
+            const oldest = this._removedGlyphNameById.keys().next().value as
+                | string
+                | undefined;
+            if (oldest === undefined) break;
+            this._removedGlyphNameById.delete(oldest);
+        }
+    }
     private _recentShardRenames = new Map<string, string>();
     private _blockedShardPreviousName = new Map<string, string>();
     private _glyphIdByName = new Map<string, string>();
@@ -2631,7 +2647,7 @@ export class PatchSyncEngine {
      */
     private _forgetGlyphNameForId(glyphId: string): void {
         const glyphName = this._glyphNameById.get(glyphId);
-        if (glyphName) this._removedGlyphNameById.set(glyphId, glyphName);
+        if (glyphName) this._rememberRemovedGlyphName(glyphId, glyphName);
         this._glyphNameById.delete(glyphId);
     }
     /**
@@ -2972,11 +2988,11 @@ export class PatchSyncEngine {
         const touchedKeys = new Set<string>();
         for (const [target, entries] of byTarget) {
             const doc = this._ensureLayoutDoc(target);
-            const map = doc.getMap(
+            const rootName =
                 layoutDocumentKind(target) === 'catalog'
                     ? CATALOG_ROOT_KEY
-                    : KERNING_ROOT_KEY
-            );
+                    : KERNING_ROOT_KEY;
+            const map = doc.getMap(rootName);
             const forwarded = doc.getMap(FORWARDED_ROOT_KEY);
             const seed = seeds.get(target) as SeededRoomRecord | undefined;
             const writes: Array<[string, unknown]> = [];
@@ -2984,7 +3000,9 @@ export class PatchSyncEngine {
                 const now = yValueJson(map.get(key));
                 if (stableJson(now) === stableJson(value)) continue;
                 const untouched =
-                    !map.has(key) ||
+                    (!map.has(key) &&
+                        !forwarded.has(key) &&
+                        !doc.hasDeletedMapKey(rootName, key)) ||
                     (seed ? isUntouchedSeedEntry(doc, map, key, seed) : false);
                 if (untouched || forwardedValueMatches(forwarded.get(key), now))
                     writes.push([key, value]);
@@ -7866,7 +7884,7 @@ export class PatchSyncEngine {
     private _retiredGlyphIdByName = new Map<string, string>();
     private _removeGlyphDoc(glyphName: string): void {
         const glyphId = this._glyphIdByName.get(glyphName);
-        if (glyphId) this._removedGlyphNameById.set(glyphId, glyphName);
+        if (glyphId) this._rememberRemovedGlyphName(glyphId, glyphName);
         const glyphMap = this._glyphMapForName(glyphName);
         if (glyphMap instanceof Y.Map) {
             for (const key of [...glyphMap.keys()]) glyphMap.delete(key);
@@ -8401,7 +8419,10 @@ export class PatchSyncEngine {
                     documentId,
                     update,
                     envelope: collaborationMessage,
-                    entries: describedEntries
+                    entries: describedEntries,
+                    ...(options?.dependsOn?.length
+                        ? { dependsOn: options.dependsOn }
+                        : {})
                 },
                 this._currentCloudCommitId()
             );
@@ -9192,7 +9213,8 @@ export class PatchSyncEngine {
                 documentId: documentId || FONT_CORE_DOCUMENT_ID,
                 update,
                 envelope: collaborationMessage,
-                entries: []
+                entries: [],
+                ...(dependsOn?.length ? { dependsOn } : {})
             },
             this._currentCloudCommitId()
         );
@@ -9331,11 +9353,22 @@ export class PatchSyncEngine {
                 : Promise.all(predecessors);
         const written = chained
             .then(() =>
-                plugin.stageHeldCloudUpdate?.(
+                (
+                    plugin.stageHeldCloudUpdate as
+                        | ((
+                              u: Uint8Array,
+                              e: CollaborationMessageEnvelope,
+                              d: string,
+                              r?: string | null,
+                              deps?: string[]
+                          ) => Promise<boolean>)
+                        | undefined
+                )?.(
                     update,
                     envelope,
                     packet.documentId,
-                    replaced
+                    replaced,
+                    packet.dependsOn
                 )
             )
             .catch((error: unknown) => {
@@ -9449,9 +9482,14 @@ export class PatchSyncEngine {
                     : (envelopes[0] ?? null);
             const staged = this._takeStagedHeldGroup(groupKey, envelope);
             const isGlyphDocument = documentId.startsWith('glyph:');
+            const explicitDependsOn = group.flatMap(
+                (packet) => packet.dependsOn ?? []
+            );
             const packetDependsOn = isGlyphDocument
-                ? undefined
-                : [...dependsOn];
+                ? explicitDependsOn.length > 0
+                    ? [...new Set(explicitDependsOn)]
+                    : undefined
+                : [...new Set([...dependsOn, ...explicitDependsOn])];
             if (group[0].kind === 'relay') {
                 recordCollabTrace('relay-flush', [], {
                     document: documentId,
@@ -14411,6 +14449,54 @@ export class PatchSyncEngine {
             this._invalidateFontJsonGlyphIndex();
         }
         let glyphIndex = this._findFontJsonGlyphIndexByName(glyphs, glyphName);
+        // CW-51: Direct Rust YrsDoc -> RustDocStore glyph sync (avoids JS
+        // fromYType -> JSON.stringify -> doc_set_path double roundtrip).
+        const directDocHandle =
+            glyphIndex >= 0 ? getRustDocHandle(glyphs) : null;
+        if (directDocHandle !== null && glyphIndex >= 0) {
+            const directGlyphId = this._glyphIdByName.get(glyphName);
+            const liveGlyphDoc = directGlyphId
+                ? this._liveGlyphDoc(directGlyphId)
+                : null;
+            const directBackend = getRustDocBackend() as unknown as {
+                yrs_glyph_doc_to_rust_doc?: (
+                    yrsHandle: number,
+                    docHandle: number,
+                    glyphIdx: number
+                ) => boolean;
+                doc_revision(handle: number): number;
+            };
+            if (
+                directGlyphId &&
+                liveGlyphDoc &&
+                !liveGlyphDoc._isDestroyed &&
+                glyphs[glyphIndex]?.id === directGlyphId &&
+                !this._docGlyphDuplicateIds?.has(directGlyphId) &&
+                typeof directBackend.yrs_glyph_doc_to_rust_doc === 'function'
+            ) {
+                const prevRev = directBackend.doc_revision(directDocHandle);
+                if (
+                    directBackend.yrs_glyph_doc_to_rust_doc(
+                        liveGlyphDoc.handle,
+                        directDocHandle,
+                        glyphIndex
+                    )
+                ) {
+                    syncReadWindowAfterDirectGlyphWrite(
+                        directDocHandle,
+                        glyphIndex,
+                        prevRev
+                    );
+                    if (
+                        glyphs[glyphIndex]?.name !== glyphName ||
+                        glyphs[glyphIndex]?.id !== directGlyphId
+                    ) {
+                        this._invalidateFontJsonGlyphIndex();
+                    }
+                    return true;
+                }
+            }
+        }
         const glyphSnapshot = this._readNormalizedGlyphSnapshotFromYDoc(
             glyphName,
             { ignoreExisting: true }

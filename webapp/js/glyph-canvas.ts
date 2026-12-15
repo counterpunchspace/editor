@@ -3217,7 +3217,13 @@ class GlyphCanvas {
             this.beginTextModeKerningHandleDrag(e)
         )
             return;
+        const releaseGenHolder = this.outlineEditor as unknown as {
+            _pointerReleaseGeneration?: number;
+        };
+        const releaseGen = releaseGenHolder._pointerReleaseGeneration ?? 0;
         await this.outlineEditor.onSingleClick(e);
+        if ((releaseGenHolder._pointerReleaseGeneration ?? 0) !== releaseGen)
+            return;
         if (this.outlineEditor.draggingSomething) {
             this.isDraggingCanvas = false;
             return;
@@ -11088,8 +11094,6 @@ function setupFontLoadingListener() {
                     const fontBytesArray = adoptOwnedFontBytes(
                         detail.fontBytes
                     );
-                    const arrayBuffer =
-                        arrayBufferFromOwnedBytes(fontBytesArray);
                     const gc = window.glyphCanvas;
                     const isSidebearingSession =
                         isLivePreview &&
@@ -11362,7 +11366,9 @@ function setupFontLoadingListener() {
                                 gc.textRunEditor.editingFontNameToGid.size > 0
                         });
                     } else {
-                        await window.glyphCanvas.setFont(arrayBuffer, {
+                        await window.glyphCanvas.setFont(
+                            arrayBufferFromOwnedBytes(fontBytesArray),
+                            {
                             skipInitialShape: true,
                             skipInitialShapeRender: true,
                             skipAxesUIUpdate,

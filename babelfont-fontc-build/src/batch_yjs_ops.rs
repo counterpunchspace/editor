@@ -768,12 +768,35 @@ mod tests {
     use crate::interpolation::interpolate_glyph_layer;
     use babelfont::{Layer, LayerType, Master};
     use counterpunch_core::batch_ops::{
-        background_action, clone_font_without_target_layer, former_free_drawing, layer_copy_edits,
-        layers_for_new_master, merge_reinterpolated_layer, moved_background, owners_link,
-        relinked_background, restore_free_drawing,
+        background_action, former_free_drawing, layer_copy_edits,
+        merge_reinterpolated_layer, moved_background, owners_link,
+        relinked_background, restore_free_drawing, single_glyph_interpolation_font,
         target_location_for_layer, write_moved_background, BackgroundAction, BackgroundEntry,
         LayerEdit, FORMER_FREE_DRAWING_KEY,
     };
+
+    fn clone_font_without_target_layer(
+        font: &babelfont::Font,
+        glyph_name: &str,
+        layer_id: &str,
+    ) -> babelfont::Font {
+        let glyph = font.glyphs.get(glyph_name).cloned().map(|mut g| {
+            g.layers
+                .retain(|candidate| candidate.id.as_deref() != Some(layer_id));
+            g
+        });
+        single_glyph_interpolation_font(font, glyph)
+    }
+
+    fn layers_for_new_master(
+        font: &babelfont::Font,
+        glyph: &babelfont::Glyph,
+        new_master: &Master,
+        forced_location: fontdrasil::coords::DesignLocation,
+    ) -> Result<Vec<(String, serde_json::Value)>, String> {
+        let mut stub = interpolation_stub_font(font, None)?;
+        layers_for_new_master_with_stub(&mut stub, glyph, new_master, forced_location)
+    }
     use std::collections::HashMap;
     use counterpunch_core::drawing_geometry::{
         DRAWING_NODE_POSITIONS_KEY, DRAWING_SHAPE_DATA_KEY,

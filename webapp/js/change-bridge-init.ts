@@ -2996,14 +2996,19 @@ export async function handleCommittedChangeRefresh(
             ).then(() => {
                 reapplyIdleViewLockAfterModelSync(appliedIdleViewLock);
             });
+            const fm = window.fontManager as
+                | {
+                      workerCacheUpdatePromise?: Promise<void> | null;
+                      canPipelineBehindSyncSharedFont?: () => boolean;
+                  }
+                | undefined;
+            const workerCacheAllowsPipeline =
+                !fm?.workerCacheUpdatePromise ||
+                fm.canPipelineBehindSyncSharedFont?.() === true;
             const canPipelineCompile =
                 !dependencies?.awaitWorkerSync &&
                 (activePendingUnifiedWorkerBatches?.size ?? 0) === 0 &&
-                !(
-                    window.fontManager as
-                        | { workerCacheUpdatePromise?: Promise<void> | null }
-                        | undefined
-                )?.workerCacheUpdatePromise &&
+                workerCacheAllowsPipeline &&
                 window.fontCompilation?.hasWorkerCacheDocument?.() === true &&
                 typeof window.fontCompilation?.isSharedMemoryUnifiedMode ===
                     'function' &&
@@ -3025,7 +3030,12 @@ export async function handleCommittedChangeRefresh(
                         | { workerCacheUpdatePromise?: Promise<void> | null }
                         | undefined
                 )?.workerCacheUpdatePromise ?? null;
-        } else if (isUndoRedoPacket) {
+        } else if (
+            isUndoRedoPacket ||
+            (!isRemote &&
+                !requiresBackgroundDrawingRefresh &&
+                !dependencies?.awaitWorkerSync)
+        ) {
             await awaitCommittedWorkerCacheSettled(awaitWorkerSync);
             settledWorkerCachePromise =
                 (

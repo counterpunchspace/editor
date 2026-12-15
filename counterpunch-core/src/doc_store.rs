@@ -868,6 +868,83 @@ fn is_known_babelfont_layer_key(key: &str) -> bool {
 
 pub use crate::layer::{FontDelta, FontLayer, SharedUnifiedFont};
 
+/// CW-51: Keys in glyph/layer `format_specific` that are read by `counterpunch-core`,
+/// `babelfont-rs`, or `babelfont-fontc-build` during compilation, recomposition, or
+/// outline rendering. Unknown/arbitrary blobs (e.g. `fuzz.*` or non-compile user data)
+/// are stripped ONLY when projecting into `SHARED_ACTIVE_FONT`, while `DOC_STORE`
+/// remains 100% lossless.
+pub fn is_compile_relevant_format_specific_key(key: &str) -> bool {
+    key.starts_with("com.schriftgestalt.")
+        || key.starts_with("public.")
+        || key.starts_with("com.counterpunch.")
+        || key.starts_with("com.google.")
+        || key.starts_with("com.typemytype.")
+        || key.starts_with("org.")
+        || key.starts_with("babelfont.")
+        || key.starts_with("fonttools.")
+        || key.starts_with("com.github.")
+        || key.starts_with("com.fontlab.")
+        || matches!(
+            key,
+            "metric_left"
+                | "metric_right"
+                | "metric_width"
+                | "metric_vert_width"
+                | "kerningRTL"
+                | "note"
+                | "color"
+                | "axisRules"
+                | "attributes"
+        )
+}
+
+fn glyph_has_non_compile_format_specific(glyph: &babelfont::Glyph) -> bool {
+    glyph
+        .format_specific
+        .iter()
+        .any(|(k, _)| !is_compile_relevant_format_specific_key(k))
+        || glyph.layers.iter().any(|l| {
+            l.format_specific
+                .iter()
+                .any(|(k, _)| !is_compile_relevant_format_specific_key(k))
+        })
+}
+
+fn retain_compile_relevant_format_specific(fs: &mut babelfont::FormatSpecific) {
+    let drop_keys: Vec<String> = fs
+        .iter()
+        .filter(|(k, _)| !is_compile_relevant_format_specific_key(k))
+        .map(|(k, _)| k.clone())
+        .collect();
+    for k in drop_keys {
+        fs.remove(&k);
+    }
+}
+
+fn strip_non_compile_format_specific_for_shared(
+    shared: &Arc<SharedUnifiedFont>,
+) -> Arc<SharedUnifiedFont> {
+    if !shared
+        .glyphs
+        .iter()
+        .any(|g| glyph_has_non_compile_format_specific(g))
+    {
+        return Arc::clone(shared);
+    }
+    let mut next = (**shared).clone();
+    for g_arc in &mut next.glyphs {
+        if glyph_has_non_compile_format_specific(g_arc) {
+            let mut g = (**g_arc).clone();
+            retain_compile_relevant_format_specific(&mut g.format_specific);
+            for layer in &mut g.layers {
+                retain_compile_relevant_format_specific(&mut layer.format_specific);
+            }
+            *g_arc = Arc::new(g);
+        }
+    }
+    Arc::new(next)
+}
+
 #[derive(Debug, Clone)]
 pub struct RustDoc {
     /// All top-level fields EXCEPT `"glyphs"`.
@@ -966,6 +1043,43 @@ impl RustDoc {
         let unified = Arc::new(self.to_shared_unified()?);
         self.cached_shared = Some((self.revision, Arc::clone(&unified)));
         Ok(unified)
+    }
+
+    /// CW-51: Build a `SharedUnifiedFont` view for `SHARED_ACTIVE_FONT` with
+    /// arbitrary non-compile `format_specific` blobs stripped from glyphs/layers,
+    /// while `DOC_STORE` (`self.glyphs` & `self.cached_shared`) remains 100% lossless.
+    /// Zero-copy (`Arc::clone`) when no glyph carries non-compile `format_specific` keys.
+    pub fn to_shared_active_font_arc(&mut self) -> Result<Arc<SharedUnifiedFont>, String> {
+        let shared = self.to_shared_unified_arc()?;
+        Ok(strip_non_compile_format_specific_for_shared(&shared))
+    }
+
+    /// CW-50: Update a single glyph slot in `self.cached_shared` in place when
+    /// `cached_shared` was built for `prev_rev` and the glyph's name did not change,
+    /// keeping `to_shared_unified_arc()` O(1) across single-glyph path mutations.
+    fn update_cached_shared_glyph(&mut self, prev_rev: u64, g_idx: usize) {
+        let Some((crev, cached)) = self.cached_shared.take() else {
+            return;
+        };
+        if crev != prev_rev {
+            return;
+        }
+        let Some(slot) = self.glyphs.get(g_idx) else {
+            return;
+        };
+        let Some(name) = slot.name() else {
+            return;
+        };
+        let Some(&s_idx) = cached.glyph_index.get(name) else {
+            return;
+        };
+        let Some(arc) = slot.to_babelfont_glyph_arc() else {
+            return;
+        };
+        let mut next = (*cached).clone();
+        next.glyphs[s_idx] = arc;
+        next.revision = self.revision;
+        self.cached_shared = Some((self.revision, Arc::new(next)));
     }
 
     /// Execute a read-only `counterpunch-core` domain query directly against a
@@ -1478,16 +1592,7 @@ impl RustDoc {
             if let Some(&idx) = self.glyph_index.get(name.as_str()) {
                 self.glyphs[idx] = slot;
                 self.revision += 1;
-                if let (Some(arc), Some((crev, cached))) = (g_arc, self.cached_shared.take()) {
-                    if crev == prev_rev {
-                        let mut next = (*cached).clone();
-                        if let Some(&s_idx) = next.glyph_index.get(name.as_str()) {
-                            next.glyphs[s_idx] = arc;
-                            next.revision = self.revision;
-                            self.cached_shared = Some((self.revision, Arc::new(next)));
-                        }
-                    }
-                }
+                self.update_cached_shared_glyph(prev_rev, idx);
                 return;
             }
             let idx = self.glyphs.len();
@@ -1761,14 +1866,19 @@ impl RustDoc {
                 if path.len() == 2 {
                     match &path[1] {
                         PathSeg::Index(i) if *i < self.glyphs.len() => {
+                            let prev_rev = self.revision;
                             let old_name = self.glyphs[*i].name().map(SmolStr::new);
                             let slot = GlyphSlot::from_value(value);
                             let new_name = slot.name().map(SmolStr::new);
                             self.glyphs[*i] = slot;
-                            if old_name != new_name {
+                            let renamed = old_name != new_name;
+                            if renamed {
                                 self.rebuild_glyph_index();
                             }
                             self.revision += 1;
+                            if !renamed {
+                                self.update_cached_shared_glyph(prev_rev, *i);
+                            }
                             return true;
                         }
                         PathSeg::Key(name) => {
@@ -1798,16 +1908,22 @@ impl RustDoc {
                 let Some(g_idx) = self.resolve_glyph_index(&path[1]) else {
                     return false;
                 };
+                let prev_rev = self.revision;
                 let ok = set_glyph_slot_path(&mut self.glyphs[g_idx], &path[2..], value);
                 if ok {
+                    let mut renamed = false;
                     if path.len() == 3 {
                         if let PathSeg::Key(field) = &path[2] {
                             if field == "name" {
                                 self.rebuild_glyph_index();
+                                renamed = true;
                             }
                         }
                     }
                     self.revision += 1;
+                    if !renamed {
+                        self.update_cached_shared_glyph(prev_rev, g_idx);
+                    }
                 }
                 return ok;
             }
@@ -1864,9 +1980,11 @@ impl RustDoc {
                 let Some(g_idx) = self.resolve_glyph_index(&path[1]) else {
                     return false;
                 };
+                let prev_rev = self.revision;
                 let ok = delete_glyph_slot_path(&mut self.glyphs[g_idx], &path[2..]);
                 if ok {
                     self.revision += 1;
+                    self.update_cached_shared_glyph(prev_rev, g_idx);
                 }
                 return ok;
             }
@@ -1938,9 +2056,11 @@ impl RustDoc {
                 let Some(g_idx) = self.resolve_glyph_index(&path[1]) else {
                     return -1;
                 };
+                let prev_rev = self.revision;
                 let len = push_glyph_slot_array(&mut self.glyphs[g_idx], &path[2..], value);
                 if len >= 0 {
                     self.revision += 1;
+                    self.update_cached_shared_glyph(prev_rev, g_idx);
                 }
                 return len;
             }
@@ -1993,6 +2113,7 @@ impl RustDoc {
                     return Some(removed);
                 }
                 let g_idx = self.resolve_glyph_index(&path[1])?;
+                let prev_rev = self.revision;
                 let removed = splice_glyph_slot_array(
                     &mut self.glyphs[g_idx],
                     &path[2..],
@@ -2001,6 +2122,7 @@ impl RustDoc {
                     items,
                 )?;
                 self.revision += 1;
+                self.update_cached_shared_glyph(prev_rev, g_idx);
                 return Some(removed);
             }
         }
@@ -4962,5 +5084,106 @@ mod tests {
         assert_eq!(header2.features.features.len(), 2);
         assert_eq!(header2.features.features[0].1.code, "");
         assert_eq!(header2.features.features[1].1.code, "");
+    }
+
+    #[test]
+    fn cw50_and_cw51_single_glyph_path_updates_cached_shared_and_strips_non_compile_blobs_only_in_shared_active_font() {
+        let font_json = serde_json::json!({
+            "upm": 1000,
+            "version": [1, 0],
+            "date": "2026-01-01 00:00:00 +00:00",
+            "names": {},
+            "axes": [],
+            "masters": [{
+                "id": "M1",
+                "name": {"dflt": "Regular"},
+                "location": {},
+                "metrics": {},
+                "kerning": {},
+                "guides": []
+            }],
+            "glyphs": [{
+                "name": "A",
+                "category": "Base",
+                "codepoints": [65],
+                "exported": true,
+                "format_specific": {
+                    "com.schriftgestalt.Glyphs.glyph.leftMetricsKey": "=H",
+                    "metric_left": "=H",
+                    "fuzz.hugeBlob": "x".repeat(4096)
+                },
+                "layers": [{
+                    "id": "M1",
+                    "width": 500.0,
+                    "master": {"type": "DefaultForMaster", "master": "M1"},
+                    "shapes": [],
+                    "anchors": [],
+                    "guides": [],
+                    "format_specific": {
+                        "com.schriftgestalt.Glyphs.alignment": 1,
+                        "fuzz.layerPayload": [1, 2, 3, 4]
+                    }
+                }]
+            }]
+        });
+        let mut doc = RustDoc::from_value(font_json).expect("open doc");
+        let s1 = doc.to_shared_unified_arc().expect("warm cached_shared");
+        assert_eq!(s1.revision, doc.revision);
+
+        // CW-50: Single-glyph width mutation keeps cached_shared updated in place at new revision.
+        assert!(doc.set_path(
+            &[
+                PathSeg::Key("glyphs".to_string()),
+                PathSeg::Index(0),
+                PathSeg::Key("layers".to_string()),
+                PathSeg::Index(0),
+                PathSeg::Key("width".to_string()),
+            ],
+            serde_json::json!(620.0),
+        ));
+        assert_eq!(
+            doc.cached_shared.as_ref().map(|(rev, _)| *rev),
+            Some(doc.revision),
+            "CW-50: set_path on single glyph must keep cached_shared warm"
+        );
+        let s2 = doc.to_shared_unified_arc().expect("O(1) cached_shared hit");
+        assert_eq!(s2.glyphs[0].layers[0].width, 620.0);
+
+        // CW-51: SHARED_ACTIVE_FONT view strips arbitrary non-compile blobs while keeping
+        // compile-relevant keys, and DOC_STORE itself remains 100% lossless!
+        let active = doc.to_shared_active_font_arc().expect("shared active font");
+        let active_g = &active.glyphs[0];
+        assert!(active_g.format_specific.contains_key("metric_left"));
+        assert!(active_g
+            .format_specific
+            .contains_key("com.schriftgestalt.Glyphs.glyph.leftMetricsKey"));
+        assert!(!active_g.format_specific.contains_key("fuzz.hugeBlob"));
+        assert!(active_g.layers[0]
+            .format_specific
+            .contains_key("com.schriftgestalt.Glyphs.alignment"));
+        assert!(!active_g.layers[0]
+            .format_specific
+            .contains_key("fuzz.layerPayload"));
+
+        // DOC_STORE still has the full lossless blobs!
+        let stored_blob = doc.get_path(&[
+            PathSeg::Key("glyphs".to_string()),
+            PathSeg::Index(0),
+            PathSeg::Key("format_specific".to_string()),
+            PathSeg::Key("fuzz.hugeBlob".to_string()),
+        ]);
+        assert!(stored_blob.is_some(), "CW-51: DOC_STORE must remain lossless");
+        let stored_layer_blob = doc.get_path(&[
+            PathSeg::Key("glyphs".to_string()),
+            PathSeg::Index(0),
+            PathSeg::Key("layers".to_string()),
+            PathSeg::Index(0),
+            PathSeg::Key("format_specific".to_string()),
+            PathSeg::Key("fuzz.layerPayload".to_string()),
+        ]);
+        assert!(
+            stored_layer_blob.is_some(),
+            "CW-51: DOC_STORE layer format_specific must remain lossless"
+        );
     }
 }

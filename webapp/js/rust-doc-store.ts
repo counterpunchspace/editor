@@ -292,16 +292,34 @@ export function publishSharedPreviewGlyphs(
 
 function syncReadWindowAfterRustMutation(
     handle: number,
-    mutatedGlyphNames: readonly string[]
+    mutatedGlyphNames: readonly string[],
+    prevRev: number
 ): void {
     const win = glyphReadWindows.get(handle);
-    if (!win) return;
+    if (!win || win.rev !== prevRev) return;
     const backend = getRustDocBackend();
     for (const name of mutatedGlyphNames) {
         const idx = backend.doc_glyph_index_by_name(handle, name);
-        if (idx >= 0) win.glyphs.delete(idx);
+        if (idx >= 0) {
+            win.glyphs.delete(idx);
+            win.glyphCodepoints.delete(idx);
+        }
     }
     win.rev = backend.doc_revision(handle);
+}
+
+export function syncReadWindowAfterDirectGlyphWrite(
+    handle: number,
+    glyphIdx: number,
+    prevRev: number
+): void {
+    invalidateProxySubtree(handle, ['glyphs', glyphIdx], false);
+    const win = glyphReadWindows.get(handle);
+    if (!win || win.rev !== prevRev) return;
+    win.glyphs.delete(glyphIdx);
+    win.glyphCodepoints.delete(glyphIdx);
+    win.glyphNames = null;
+    win.rev = getRustDocBackend().doc_revision(handle);
 }
 
 interface RecomposeCascadeOptions {
@@ -393,6 +411,7 @@ function runRustCascadeWithDiff(
 ): { mutated: string[]; diffs: RustCascadeLayerDiff[] } | null {
     const backend = getRustDocBackend();
     try {
+        const prevRev = backend.doc_revision(handle);
         const raw = invoke(backend);
         if (raw === undefined) return null;
         const parsed = JSON.parse(raw) as {
@@ -400,7 +419,7 @@ function runRustCascadeWithDiff(
             diffs: RustCascadeLayerDiff[];
         };
         if (parsed.mutated.length > 0)
-            syncReadWindowAfterRustMutation(handle, parsed.mutated);
+            syncReadWindowAfterRustMutation(handle, parsed.mutated, prevRev);
         return parsed;
     } catch {
         return null;
@@ -637,11 +656,12 @@ function runRustMutatedGlyphs(
 ): string[] | null {
     const backend = getRustDocBackend();
     try {
+        const prevRev = backend.doc_revision(handle);
         const raw = invoke(backend);
         if (raw === undefined) return null;
         const mutated = raw ? (JSON.parse(raw) as string[]) : [];
         if (mutated.length > 0)
-            syncReadWindowAfterRustMutation(handle, mutated);
+            syncReadWindowAfterRustMutation(handle, mutated, prevRev);
         return mutated;
     } catch {
         return null;

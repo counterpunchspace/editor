@@ -5,8 +5,7 @@
 import {
     calculateGlyphShapeBounds,
     multiplyAffineTransforms,
-    normalizeAffineTransform,
-    transformBoundsWithAffine
+    normalizeAffineTransform
 } from './glyph-path-geometry';
 import {
     viewportFrameBottom,
@@ -325,44 +324,6 @@ function fallbackComponentBounds(
         minY: ty,
         maxY: ty + Math.max(width, 500)
     };
-}
-
-function applyAffineToRect(rect: FontRect, transform: number[]): FontRect {
-    const bounds = transformBoundsWithAffine(rect, transform);
-    return {
-        minX: bounds.minX,
-        maxX: bounds.maxX,
-        minY: bounds.minY,
-        maxY: bounds.maxY
-    };
-}
-
-export function getTourCurrentEditingGlyphCutout(): TourCutoutRect | null {
-    const canvas = window.glyphCanvas;
-    const editor = canvas?.outlineEditor;
-    const bbox = editor?.calculateGlyphBoundingBox?.();
-    if (!bbox) {
-        return null;
-    }
-    let rect: FontRect = {
-        minX: bbox.minX,
-        maxX: bbox.maxX,
-        minY: bbox.minY,
-        maxY: bbox.maxY
-    };
-    if (
-        editor.isEditingComponent?.() &&
-        typeof editor.getAccumulatedTransform === 'function'
-    ) {
-        rect = applyAffineToRect(rect, editor.getAccumulatedTransform());
-    }
-    const origin = getSelectedGlyphWorldOrigin();
-    return fontRectToCutout({
-        minX: origin.x + rect.minX,
-        maxX: origin.x + rect.maxX,
-        minY: origin.y + rect.minY,
-        maxY: origin.y + rect.maxY
-    });
 }
 
 export function getTourComponentDepth(): number {

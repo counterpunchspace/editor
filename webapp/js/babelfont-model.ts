@@ -4627,7 +4627,7 @@ export class Shape extends ArrayElementBase {
 
 const drawingLayoutCache = new WeakMap<
     object,
-    AutomaticCompositionLayout | null
+    { docRev: number; layout: AutomaticCompositionLayout | null }
 >();
 
 export class Drawing extends ArrayElementBase {
@@ -5448,20 +5448,21 @@ export class Drawing extends ArrayElementBase {
         options?: { allowManualComponents?: boolean }
     ): AutomaticCompositionLayout | null {
         const allowManualComponents = options?.allowManualComponents === true;
+        const addr = this._getRustDocAddress();
+        if (!addr) return null;
+        const docRev = getRustDocBackend().doc_revision(addr.handle);
         const cacheKey =
             this.data && typeof this.data === 'object'
                 ? (this.data as object)
                 : null;
         if (!allowManualComponents && cacheKey) {
-            if (drawingLayoutCache.has(cacheKey))
-                return drawingLayoutCache.get(cacheKey) ?? null;
+            const cached = drawingLayoutCache.get(cacheKey);
+            if (cached && cached.docRev === docRev) return cached.layout;
             if (!this.isAutomaticAlignedDrawing()) {
-                drawingLayoutCache.set(cacheKey, null);
+                drawingLayoutCache.set(cacheKey, { docRev, layout: null });
                 return null;
             }
         }
-        const addr = this._getRustDocAddress();
-        if (!addr) return null;
         const rustLayout = runRustGetAutomaticCompositionLayout(
             addr.handle,
             addr.glyphIdx,
@@ -5476,7 +5477,7 @@ export class Drawing extends ArrayElementBase {
               }
             : null;
         if (!allowManualComponents && cacheKey)
-            drawingLayoutCache.set(cacheKey, layout);
+            drawingLayoutCache.set(cacheKey, { docRev, layout });
         return layout;
     }
     private getAutomaticSidebearingAdjustment(side: SidebearingSide): number {

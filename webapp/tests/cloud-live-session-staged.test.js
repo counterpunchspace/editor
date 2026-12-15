@@ -23,7 +23,9 @@ function session() {
             for (const id of ids) rows.delete(id);
         }),
         holdStaged: jest.fn(),
-        releaseStaged: jest.fn()
+        releaseStaged: jest.fn(),
+        isHeldStaged: jest.fn(() => false),
+        health: 'ready'
     };
     live._transitionWalLoad({
         kind: 'loading',
@@ -133,5 +135,109 @@ describe('an envelope too large for the room', () => {
         } finally {
             global.fetch = previousFetch;
         }
+    });
+});
+
+describe('CT-23: _writeHttpOutboxRow staged / mismatched byte handling', () => {
+    function makeOutboxPacket(id, bytes, seq = 1) {
+        return {
+            clientTransactionId: id,
+            update: new Uint8Array(bytes),
+            collaborationMessage: envelope(seq),
+            seq,
+            walRecord: null,
+            written: false
+        };
+    }
+
+    test('re-appends and preserves metadata when existing row is held-staged', async () => {
+        const { live, rows } = session();
+        const existingRecord = {
+            assetId: 'asset-1',
+            documentId: 'glyph:a',
+            clientTransactionId: 'tx-1',
+            updateBytes: new Uint8Array([1, 2, 3]),
+            collaborationMessage: envelope(1),
+            createdAt: 12345,
+            attempts: 3,
+            state: 'applied',
+            dependsOn: ['dep-a'],
+            revisionObligations: [{ glyphId: 'a', revision: 'w:1' }]
+        };
+        rows.set('tx-1', existingRecord);
+        live._wal.isHeldStaged.mockReturnValue(true);
+
+        const packet = makeOutboxPacket('tx-1', [1, 2, 3], 1);
+        const outbox = { packets: [packet], attempts: 0 };
+        live._transportStates.set('glyph:a', { kind: 'http', outbox });
+
+        await live._writeHttpOutboxRow('glyph:a', packet);
+
+        expect(live._wal.append).toHaveBeenCalledTimes(1);
+        const written = live._wal.append.mock.calls[0][0];
+        expect(written.createdAt).toBe(12345);
+        expect(written.attempts).toBe(3);
+        expect(written.dependsOn).toEqual(['dep-a']);
+        expect(written.revisionObligations).toEqual([
+            { glyphId: 'a', revision: 'w:1' }
+        ]);
+        expect(live._wal.releaseStaged).toHaveBeenCalledTimes(1);
+        expect(packet.written).toBe(true);
+    });
+
+    test('re-appends when existing row bytes differ from packet.update', async () => {
+        const { live, rows } = session();
+        rows.set('tx-2', {
+            assetId: 'asset-1',
+            documentId: 'glyph:a',
+            clientTransactionId: 'tx-2',
+            updateBytes: new Uint8Array([1, 2, 3]),
+            collaborationMessage: envelope(2),
+            createdAt: 54321,
+            attempts: 1,
+            state: 'applied',
+            dependsOn: ['dep-b']
+        });
+        live._wal.isHeldStaged.mockReturnValue(false);
+
+        const packet = makeOutboxPacket('tx-2', [1, 2, 9], 2);
+        const outbox = { packets: [packet], attempts: 0 };
+        live._transportStates.set('glyph:a', { kind: 'http', outbox });
+
+        await live._writeHttpOutboxRow('glyph:a', packet);
+
+        expect(live._wal.append).toHaveBeenCalledTimes(1);
+        const written = live._wal.append.mock.calls[0][0];
+        expect(Array.from(written.updateBytes)).toEqual([1, 2, 9]);
+        expect(written.dependsOn).toEqual(['dep-b']);
+        expect(written.createdAt).toBe(54321);
+        expect(written.attempts).toBe(1);
+        expect(live._wal.releaseStaged).toHaveBeenCalledTimes(1);
+    });
+
+    test('reuses existing row without re-appending when not held-staged and bytes match', async () => {
+        const { live, rows } = session();
+        const existingRecord = {
+            assetId: 'asset-1',
+            documentId: 'glyph:a',
+            clientTransactionId: 'tx-3',
+            updateBytes: new Uint8Array([7, 8, 9]),
+            collaborationMessage: envelope(3),
+            createdAt: 99999,
+            attempts: 0,
+            state: 'applied'
+        };
+        rows.set('tx-3', existingRecord);
+        live._wal.isHeldStaged.mockReturnValue(false);
+
+        const packet = makeOutboxPacket('tx-3', [7, 8, 9], 3);
+        const outbox = { packets: [packet], attempts: 0 };
+        live._transportStates.set('glyph:a', { kind: 'http', outbox });
+
+        await live._writeHttpOutboxRow('glyph:a', packet);
+
+        expect(live._wal.append).not.toHaveBeenCalled();
+        expect(packet.walRecord).toBe(existingRecord);
+        expect(packet.written).toBe(true);
     });
 });

@@ -256,19 +256,6 @@ pub fn single_glyph_interpolation_font(
     stub
 }
 
-pub fn clone_font_without_target_layer(
-    font: &babelfont::Font,
-    glyph_name: &str,
-    layer_id: &str,
-) -> babelfont::Font {
-    let glyph = font.glyphs.get(glyph_name).cloned().map(|mut g| {
-        g.layers
-            .retain(|candidate| candidate.id.as_deref() != Some(layer_id));
-        g
-    });
-    single_glyph_interpolation_font(font, glyph)
-}
-
 pub fn variation_families(glyph: &babelfont::Glyph) -> Vec<Vec<&Layer>> {
     let mut families: Vec<(&Vec<JsonValue>, Vec<&Layer>)> = Vec::new();
     for layer in &glyph.layers {
@@ -329,16 +316,6 @@ pub fn unused_layer_id(glyph: &babelfont::Glyph, base: &str) -> String {
         suffix += 1;
     }
     candidate
-}
-
-pub fn layers_for_new_master(
-    font: &babelfont::Font,
-    glyph: &babelfont::Glyph,
-    new_master: &Master,
-    forced_location: fontdrasil::coords::DesignLocation,
-) -> Result<Vec<(String, JsonValue)>, String> {
-    let mut stub = interpolation_stub_font(font, None)?;
-    layers_for_new_master_with_stub(&mut stub, glyph, new_master, forced_location)
 }
 
 pub fn layers_for_new_master_with_stub(

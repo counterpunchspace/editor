@@ -25,9 +25,6 @@ const {
     refreshEditorAfterGlyphDocumentCatchUp
 } = require('../js/cloud-adapter');
 const {
-    createCollaborationMessageEnvelopesFromChangeLogEntries
-} = require('../js/collaboration-message');
-const {
     FONT_CORE_DOCUMENT_ID,
     glyphDocumentId,
     glyphIdsFromCatalogEntries,

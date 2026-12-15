@@ -103,6 +103,7 @@ export type PyPeerFaultReport = {
         url: string;
         status?: number | null;
         network_error?: boolean | string | null;
+        clientTransactionId?: string | null;
     }>;
     roomTokenRequests: number;
     remainingRules: number;

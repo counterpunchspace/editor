@@ -8576,4 +8576,228 @@ describe('automatic composite recomposition on removeShape and component.referen
             deleteFont.stations[0].kerning['target:untouched']
         ).toBeUndefined();
     });
+
+    test('PM-50: drawingLayoutCache invalidates automatically when Rust doc_revision advances', () => {
+        const {
+            getRustDocHandle,
+            getRustDocBackend
+        } = require('../js/rust-doc-store');
+        const font = Font.fromData({
+            upm: 1000,
+            axes: [],
+            masters: [
+                {
+                    id: 'm1',
+                    name: { en: 'Regular' },
+                    location: {},
+                    metrics: {},
+                    kerning: {},
+                    guides: []
+                }
+            ],
+            instances: [],
+            glyphs: [
+                {
+                    name: 'base',
+                    category: 'Base',
+                    exported: true,
+                    codepoints: [65],
+                    layers: [
+                        {
+                            id: 'l1',
+                            width: 500,
+                            master: { type: 'DefaultForMaster', master: 'm1' },
+                            shapes: [
+                                {
+                                    nodes: [
+                                        { x: 0, y: 0, nodetype: 'Line' },
+                                        { x: 400, y: 0, nodetype: 'Line' },
+                                        { x: 400, y: 600, nodetype: 'Line' },
+                                        { x: 0, y: 600, nodetype: 'Line' }
+                                    ],
+                                    closed: true
+                                }
+                            ],
+                            anchors: [{ name: 'top', x: 250, y: 700 }]
+                        }
+                    ]
+                },
+                {
+                    name: 'mark',
+                    category: 'Mark',
+                    exported: true,
+                    codepoints: [769],
+                    layers: [
+                        {
+                            id: 'l1',
+                            width: 0,
+                            master: { type: 'DefaultForMaster', master: 'm1' },
+                            shapes: [
+                                {
+                                    nodes: [
+                                        { x: 0, y: 700, nodetype: 'Line' },
+                                        { x: 100, y: 700, nodetype: 'Line' },
+                                        { x: 100, y: 800, nodetype: 'Line' },
+                                        { x: 0, y: 800, nodetype: 'Line' }
+                                    ],
+                                    closed: true
+                                }
+                            ],
+                            anchors: [{ name: '_top', x: 100, y: 700 }]
+                        }
+                    ]
+                },
+                {
+                    name: 'comp',
+                    category: 'Base',
+                    exported: true,
+                    codepoints: [193],
+                    layers: [
+                        {
+                            id: 'l1',
+                            width: 500,
+                            master: { type: 'DefaultForMaster', master: 'm1' },
+                            shapes: [
+                                {
+                                    reference: 'base',
+                                    transform: [1, 0, 0, 1, 0, 0],
+                                    format_specific: {
+                                        'com.schriftgestalt.Glyphs.alignment': 1
+                                    }
+                                },
+                                {
+                                    reference: 'mark',
+                                    transform: [1, 0, 0, 1, 0, 0],
+                                    format_specific: {
+                                        'com.schriftgestalt.Glyphs.alignment': 1
+                                    }
+                                }
+                            ],
+                            anchors: []
+                        }
+                    ]
+                }
+            ],
+            names: { family_name: { en: 'PM-50 Test' } },
+            note: '',
+            date: '2026-04-12',
+            features: {},
+            first_kern_groups: {},
+            second_kern_groups: {},
+            custom_ot_values: [],
+            variation_sequences: [],
+            format_specific: {}
+        });
+
+        const compDrawing = font.findGlyph('comp').drawings[0];
+        const firstLayout = compDrawing.getAutomaticCompositionLayout();
+        expect(firstLayout).not.toBeNull();
+        // Same doc_revision hits the WeakMap cache.
+        expect(compDrawing.getAutomaticCompositionLayout()).toBe(firstLayout);
+
+        // Mutate the base anchor directly in the Rust DocStore so doc_revision
+        // advances without calling drawing.invalidateLayoutCache().
+        const handle = compDrawing._getRustDocAddress().handle;
+        const backend = getRustDocBackend();
+        expect(handle).not.toBeNull();
+        expect(backend.doc_anchor_set_xy(handle, 0, 0, 0, 310, 700)).toBe(true);
+        const secondLayout = compDrawing.getAutomaticCompositionLayout();
+        expect(secondLayout).not.toBe(firstLayout);
+    });
+
+    test('PM-51: syncReadWindowAfterDirectGlyphWrite refuses to stamp win.rev when stale', () => {
+        const {
+            getRustDocHandle,
+            getRustDocBackend,
+            syncReadWindowAfterDirectGlyphWrite
+        } = require('../js/rust-doc-store');
+        const font = Font.fromData({
+            upm: 1000,
+            axes: [],
+            masters: [
+                {
+                    id: 'm1',
+                    name: { en: 'Regular' },
+                    location: {},
+                    metrics: {},
+                    kerning: {},
+                    guides: []
+                }
+            ],
+            instances: [],
+            glyphs: [
+                {
+                    name: 'A',
+                    category: 'Base',
+                    exported: true,
+                    codepoints: [65],
+                    layers: [
+                        {
+                            id: 'l1',
+                            width: 500,
+                            master: { type: 'DefaultForMaster', master: 'm1' },
+                            shapes: [],
+                            anchors: []
+                        }
+                    ]
+                },
+                {
+                    name: 'B',
+                    category: 'Base',
+                    exported: true,
+                    codepoints: [66],
+                    layers: [
+                        {
+                            id: 'l1',
+                            width: 600,
+                            master: { type: 'DefaultForMaster', master: 'm1' },
+                            shapes: [],
+                            anchors: []
+                        }
+                    ]
+                }
+            ],
+            names: { family_name: { en: 'PM-51 Test' } },
+            note: '',
+            date: '2026-04-12',
+            features: {},
+            first_kern_groups: {},
+            second_kern_groups: {},
+            custom_ot_values: [],
+            variation_sequences: [],
+            format_specific: {}
+        });
+
+        // Populate the read window with glyph A and glyph B at rev R0.
+        expect(font.findGlyph('A').drawings[0].width).toBe(500);
+        expect(font.findGlyph('B').drawings[0].width).toBe(600);
+
+        const handle =
+            font.findGlyph('A').drawings[0]._getRustDocAddress().handle;
+        const backend = getRustDocBackend();
+        expect(handle).not.toBeNull();
+        // Mutate glyph B directly in Rust (R0 -> R1) without touching read window.
+        expect(
+            backend.doc_set_path_json(
+                handle,
+                JSON.stringify(['glyphs', 1, 'layers', 0, 'width']),
+                '777'
+            )
+        ).toBe(true);
+        const revAfterB = backend.doc_revision(handle);
+        // Mutate glyph A (R1 -> R2) and pass prevRev = revAfterB (which != win.rev = R0).
+        expect(
+            backend.doc_set_path_json(
+                handle,
+                JSON.stringify(['glyphs', 0, 'layers', 0, 'width']),
+                '555'
+            )
+        ).toBe(true);
+        syncReadWindowAfterDirectGlyphWrite(handle, 0, revAfterB);
+
+        // Because win.rev was R0 !== revAfterB, win.rev was NOT stamped to R2,
+        // so reading glyph B sees the fresh Rust value 777 instead of stale 600!
+        expect(font.findGlyph('B').drawings[0].width).toBe(777);
+        expect(font.findGlyph('A').drawings[0].width).toBe(555);
+    });
 });

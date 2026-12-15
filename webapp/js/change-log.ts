@@ -1348,21 +1348,6 @@ function computeHistoryState(entries: ChangeLogEntry[]): HistoryState {
     return cached.state;
 }
 
-export function resolveHistoryTargetItemId(
-    entries: ChangeLogEntry[],
-    glyphName: string | null | undefined,
-    historyAction: 'undo' | 'redo',
-    drawingId?: string | null
-): string | null {
-    return (
-        resolveHistoryTargetItem(entries, {
-            glyphName,
-            layerId: drawingId,
-            historyAction
-        })?.id ?? null
-    );
-}
-
 type HistorySurfaceFilterOptions = {
     glyphName?: string | null;
     layerId?: string | null;

@@ -457,34 +457,6 @@ export class TextRunEditor {
         return { start, end };
     }
 
-    private findPreferredInsertedGlyphIndex(
-        insertStart: number,
-        insertEnd: number
-    ): number {
-        let fallbackIndex = -1;
-        let explicitGlyphIndex = -1;
-
-        for (let i = 0; i < this.shapedGlyphs.length; i++) {
-            const glyph = this.shapedGlyphs[i];
-            const glyphStart = glyph.explicitTokenStart ?? glyph.cl ?? -1;
-
-            if (glyphStart < insertStart || glyphStart >= insertEnd) {
-                continue;
-            }
-
-            fallbackIndex = i;
-            if (glyph.explicitGlyphName) {
-                explicitGlyphIndex = i;
-            }
-        }
-
-        if (explicitGlyphIndex >= 0) {
-            return explicitGlyphIndex;
-        }
-
-        return fallbackIndex;
-    }
-
     private syncTextBufferToStateManager() {
         if (!window.stateManager) {
             return;
@@ -1353,33 +1325,6 @@ export class TextRunEditor {
         this.cursorPosition += inserted.length;
 
         this.reshapeAndRender();
-    }
-
-    async insertTextAfterSelectedGlyph(text: string) {
-        if (!this.hasValidSelectedGlyph()) {
-            this.insertText(text);
-            return;
-        }
-
-        const clusterRange = this.getClusterRangeForGlyphIndex(
-            this.selectedGlyphIndex
-        );
-        if (!clusterRange) {
-            this.insertText(text);
-            return;
-        }
-
-        const insertionStart = clusterRange.end;
-        this.cursorPosition = insertionStart;
-        this.insertText(text);
-
-        const insertedGlyphIndex = this.findPreferredInsertedGlyphIndex(
-            insertionStart,
-            insertionStart + text.length
-        );
-        if (insertedGlyphIndex >= 0) {
-            await this.selectGlyphByIndex(insertedGlyphIndex);
-        }
     }
 
     /**

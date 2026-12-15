@@ -822,4 +822,62 @@ describe('PatchSyncEngine edit bursts', () => {
         // afterEach destroys it again; a fresh one keeps that harmless.
         bridge = new PatchSyncEngine('burst-test-after');
     });
+
+    it('CT-24: preserves and deduplicates dependsOn across held cloud packets', async () => {
+        const receivedDependsOn = [];
+        window.cloudPlugin.persistOutgoingCloudUpdate = jest.fn(
+            async (_update, _message, _documentId, dependsOn) => {
+                receivedDependsOn.push(dependsOn);
+                return true;
+            }
+        );
+        const docId = 'glyph:id-a';
+        const makeMsg = (seq) => ({
+            schemaVersion: 1,
+            transactionId: `tx-${seq}`,
+            localSequence: seq,
+            roomSequence: null,
+            baseRevision: null,
+            changes: [{ op: 'set', path: 'glyphs.A:layers.layer-1:width' }],
+            metadata: {
+                editType: 'outline',
+                changedGlyphNames: ['A'],
+                changedLayerIds: ['layer-1'],
+                workerReplayTargets: [],
+                historyItemId: `h-${seq}`,
+                historyAction: 'change',
+                undoScope: 'layer'
+            },
+            source: 'test',
+            label: 'Nudge',
+            summary: 'Nudge',
+            windowId: 'burst-test',
+            timestamp: 1000 + seq
+        });
+        const Y = require('yjs');
+        const ydoc = new Y.Doc();
+        ydoc.getMap('m').set('k', 1);
+        const update = Y.encodeStateAsUpdate(ydoc);
+        // Submit two packets with overlapping dependsOn into _flushHeldCloudPackets.
+        bridge._flushHeldCloudPackets([
+            {
+                kind: 'local',
+                documentId: docId,
+                update,
+                envelope: makeMsg(1),
+                entries: [],
+                dependsOn: ['dep-a', 'dep-b']
+            },
+            {
+                kind: 'local',
+                documentId: docId,
+                update,
+                envelope: makeMsg(2),
+                entries: [],
+                dependsOn: ['dep-b', 'dep-c']
+            }
+        ]);
+        await bridge.flushPendingCloudSends();
+        expect(receivedDependsOn).toContainEqual(['dep-a', 'dep-b', 'dep-c']);
+    });
 });

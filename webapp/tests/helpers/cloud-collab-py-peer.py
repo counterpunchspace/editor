@@ -80,11 +80,29 @@ class _FaultInjector:
             req_url = url.full_url
             req_method = (url.get_method() or "GET").upper()
             req_auth = url.get_header("Authorization")
+            req_body = url.data
         else:
             req_url = str(url)
             data_arg = args[0] if args else kwargs.get("data")
             req_method = "POST" if data_arg is not None else "GET"
             req_auth = None
+            req_body = data_arg
+
+        client_txn_id: str | None = None
+        if req_method == "POST" and "/live" in req_url and req_body:
+            try:
+                raw_body = (
+                    req_body.decode("utf-8")
+                    if isinstance(req_body, (bytes, bytearray))
+                    else str(req_body)
+                )
+                parsed_body = json.loads(raw_body)
+                if isinstance(parsed_body, dict) and isinstance(
+                    parsed_body.get("clientTransactionId"), str
+                ):
+                    client_txn_id = parsed_body["clientTransactionId"]
+            except Exception:
+                client_txn_id = None
 
         matched_rule: dict[str, Any] | None = None
         with self._lock:
@@ -119,6 +137,7 @@ class _FaultInjector:
                         "url": req_url,
                         "status": matched_rule.get("status"),
                         "network_error": matched_rule.get("network_error"),
+                        "clientTransactionId": client_txn_id,
                     }
                 )
                 break

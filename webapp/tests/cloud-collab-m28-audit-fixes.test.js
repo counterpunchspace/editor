@@ -4,7 +4,6 @@ const { CloudDurableWal, recordKey } = require('../js/cloud-durable-wal.ts');
 const { CloudLiveSession } = require('../js/cloud-live-session.ts');
 const { CLOUD_SIGNED_OUT_MESSAGE } = require('../js/cloud-adapter-support.ts');
 const {
-    catalogNameIndexCacheKeyFromEntries,
     catalogNameIndexFromEntries
 } = require('../js/filesystem-plugins/cloud-font-deps.ts');
 const {
@@ -321,11 +320,6 @@ describe('Mega-Round 28 collab audit fixes (#1374)', () => {
         const third = catalogNameIndexFromEntries(updated);
         expect(third).not.toBe(first);
         expect(third.idByName.get('longname')).toBe('id-long');
-
-        // Exported key helper remains functional
-        expect(catalogNameIndexCacheKeyFromEntries(catalog)).toBe(
-            'id-a\x00a\x001\nid-long\x00longname\x001'
-        );
     });
 
     test('#1374.8: _finishGlyphCatchUpSettle deduplicates retryIds and _clearPartedOutbound clears retry timer', async () => {

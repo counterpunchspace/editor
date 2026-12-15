@@ -1592,6 +1592,9 @@ class FontManager {
     private _nonFusedPreviewGeneration = 0;
     private workerYjsSendQueue: Promise<unknown>;
     private workerPreviewSendQueue: Promise<unknown>;
+    private _workerYjsSendInFlight = 0;
+    private _workerPreviewSendInFlight = 0;
+    private _nonPipelineableWorkerCacheUpdates = 0;
     private pendingCloudBadgeVisibleAtByAssetId: Map<string, number>;
     private _cloudPersistFailure: {
         assetId: string | null;
@@ -5525,8 +5528,12 @@ class FontManager {
         const isSupersededSession = this.createSessionFence();
         // Multi-drawing structural edits can enqueue an explicit worker cache
         // refresh before requesting recompilation. Wait for that refresh so the
-        // editing-font compile never races against stale Rust cache contents.
-        await this.awaitWorkerCacheUpdate();
+        // editing-font compile never races against stale Rust cache contents,
+        // unless the only in-flight update is an already-posted syncSharedFont
+        // (PM-53: strictly FIFO on the worker message queue).
+        if (!this.canPipelineBehindSyncSharedFont()) {
+            await this.awaitWorkerCacheUpdate();
+        }
         if (isSupersededSession())
             return Boolean(this.currentFont?.needsRecompile);
         // Capture change version at start of compilation
@@ -6208,14 +6215,23 @@ class FontManager {
         skipRestingCheck: boolean = false
     ): Promise<boolean> {
         const isSupersededSession = this.createSessionFence();
+        const canRunSynchronously =
+            this._workerYjsSendInFlight === 0 &&
+            this._workerPreviewSendInFlight === 0 &&
+            this._workerMirrorState.kind === 'synced' &&
+            fontCompilation?.isSharedMemoryUnifiedMode?.() === true &&
+            fontCompilation?.isWorkerDocReadySynchronously?.() === true;
         const runSend = async (): Promise<boolean> => {
             if (isSupersededSession() || !fontCompilation) return false;
             // Bridge initialization starts the authoritative worker seed
             // asynchronously. A commit can arrive while that seed is in
             // flight; queue its incremental delta behind the seed rather than
-            // dropping it before Rust has a compatible Y.Doc. This promise is
-            // already settled for the steady-state hot path.
-            await fontCompilation.awaitWorkerDocumentSync();
+            // dropping it before Rust has a compatible Y.Doc. Skip awaiting
+            // on the PM-53 shared-memory synchronous fast path so publish +
+            // postMessage('syncSharedFont') fire synchronously.
+            if (!canRunSynchronously) {
+                await fontCompilation.awaitWorkerDocumentSync();
+            }
             if (isSupersededSession() || !fontCompilation?.isInitialized)
                 return false;
             // A document the worker lost an update for stays refused: its
@@ -6426,12 +6442,24 @@ class FontManager {
                 throw error;
             }
         };
-        const queuedSend = this.workerYjsSendQueue
-            .catch(() => undefined)
-            .then(async () => {
-                await this.workerPreviewSendQueue.catch(() => undefined);
-                return runSend();
-            });
+        this._workerYjsSendInFlight += 1;
+        const queuedSend = (
+            canRunSynchronously
+                ? runSend()
+                : this.workerYjsSendQueue
+                      .catch(() => undefined)
+                      .then(async () => {
+                          await this.workerPreviewSendQueue.catch(
+                              () => undefined
+                          );
+                          return runSend();
+                      })
+        ).finally(() => {
+            this._workerYjsSendInFlight = Math.max(
+                0,
+                this._workerYjsSendInFlight - 1
+            );
+        });
         this.workerYjsSendQueue = queuedSend.catch(() => undefined);
         return queuedSend;
     }
@@ -6444,6 +6472,7 @@ class FontManager {
         this._fusedPreviewOverlay = null;
         this.clearStagedNonFusedPreviewOverlay();
         window.fullFontCompilation?.resetWorkerDocumentTracking?.();
+        this._workerYjsSendInFlight += 1;
         const queuedReseed = this.workerYjsSendQueue
             .catch(() => undefined)
             .then(async () => {
@@ -6460,12 +6489,32 @@ class FontManager {
                 return this.recoverWorkerCacheFromAuthoritativeState(reason, {
                     quiet: true
                 });
+            })
+            .finally(() => {
+                this._workerYjsSendInFlight = Math.max(
+                    0,
+                    this._workerYjsSendInFlight - 1
+                );
             });
         this.workerYjsSendQueue = queuedReseed.catch(() => undefined);
         this.trackWorkerCacheUpdate(queuedReseed);
         return queuedReseed;
     }
-    private trackWorkerCacheUpdate(work: Promise<unknown>): Promise<void> {
+    canPipelineBehindSyncSharedFont(): boolean {
+        return (
+            this._nonPipelineableWorkerCacheUpdates === 0 &&
+            this._workerPreviewSendInFlight === 0 &&
+            (fontCompilation?.canPipelineBehindPostedSyncSharedFont?.() ===
+                true ||
+                fontCompilation?.isWorkerDocReadySynchronously?.() === true)
+        );
+    }
+    private trackWorkerCacheUpdate(
+        work: Promise<unknown>,
+        options?: { isPostedSyncSharedFont?: boolean }
+    ): Promise<void> {
+        const isPipelineable = options?.isPostedSyncSharedFont === true;
+        if (!isPipelineable) this._nonPipelineableWorkerCacheUpdates += 1;
         const previous = this.workerCacheUpdatePromise;
         const tracked = (
             previous ? previous.catch(() => undefined).then(() => work) : work
@@ -6475,6 +6524,12 @@ class FontManager {
         // only clears the tail slot when no newer update has chained behind it.
         void tracked
             .finally(() => {
+                if (!isPipelineable) {
+                    this._nonPipelineableWorkerCacheUpdates = Math.max(
+                        0,
+                        this._nonPipelineableWorkerCacheUpdates - 1
+                    );
+                }
                 if (this.workerCacheUpdatePromise === tracked)
                     this.workerCacheUpdatePromise = null;
             })
@@ -6493,13 +6548,20 @@ class FontManager {
         supersededValue: T
     ): Promise<T> {
         const isSupersededSession = this.createSessionFence();
+        this._workerPreviewSendInFlight += 1;
         const queuedSend = this.workerPreviewSendQueue
             .catch(() => undefined)
             .then(() =>
                 isSupersededSession()
                     ? supersededValue
                     : runSend(isSupersededSession)
-            );
+            )
+            .finally(() => {
+                this._workerPreviewSendInFlight = Math.max(
+                    0,
+                    this._workerPreviewSendInFlight - 1
+                );
+            });
         this.workerPreviewSendQueue = queuedSend.catch(() => undefined);
         return queuedSend;
     }
@@ -6682,7 +6744,11 @@ class FontManager {
             changedGlyphs,
             options
         );
-        this.trackWorkerCacheUpdate(forwardedUpdatePromise);
+        const isPostedSyncSharedFont =
+            fontCompilation?.canPipelineBehindPostedSyncSharedFont?.() === true;
+        this.trackWorkerCacheUpdate(forwardedUpdatePromise, {
+            isPostedSyncSharedFont
+        });
         return await forwardedUpdatePromise;
     }
     private async forwardWorkerYjsUpdateInternal(

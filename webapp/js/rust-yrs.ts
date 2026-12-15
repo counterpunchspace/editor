@@ -580,6 +580,19 @@ export class RustYrsDoc {
     get _currentHandle(): number {
         return this._handle;
     }
+    hasDeletedMapKey(rootName: string, key: string): boolean {
+        return (
+            (
+                b() as unknown as {
+                    yrs_doc_has_deleted_map_key?: (
+                        handle: number,
+                        rootName: string,
+                        key: string
+                    ) => boolean;
+                }
+            ).yrs_doc_has_deleted_map_key?.(this.handle, rootName, key) === true
+        );
+    }
     _getWeakRef = (key: string): WeakRef<YrsAbstractType> | undefined =>
         this._refs.get(key);
     _deleteWeakRef = (key: string): void => {

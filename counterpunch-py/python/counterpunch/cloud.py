@@ -100,6 +100,9 @@ class CloudSession:
     _inflight_push_seq: dict[tuple[str, int, int], tuple[int, str, str]] = field(
         default_factory=dict, init=False, repr=False, compare=False
     )
+    _inflight_multipart: dict[tuple[str, int], tuple[str, tuple[str, ...], int]] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
 
     def _ensure_fresh_room_token(self) -> None:
         with self._token_lock:
@@ -417,22 +420,27 @@ class CloudSession:
                     f"the cloud packet limit ({max_part_bytes} bytes) and cannot be split."
                 )
             part_total = len(parts)
-            first_part_bytes = bytes(parts[0])
-            first_cached = self._inflight_push_seq.get((shard_id, 0, part_total))
-            first_sha = hashlib.sha256(first_part_bytes).hexdigest()
-            if first_cached is not None and first_cached[2] == first_sha:
-                base_txn_id = first_cached[1]
+            part_bytes = [bytes(part) for part in parts]
+            part_hashes = tuple(hashlib.sha256(p).hexdigest() for p in part_bytes)
+            mp_key = (shard_id, part_total)
+            mp_cached = self._inflight_multipart.get(mp_key)
+            if mp_cached is not None and mp_cached[1] == part_hashes:
+                base_txn_id, _cached_hashes, start_index = mp_cached
             else:
                 base_txn_id = f"{self.client_id}:{self.seq + 1}:{uuid.uuid4().hex[:8]}"
+                start_index = 0
+                self._inflight_multipart[mp_key] = (base_txn_id, part_hashes, 0)
             last_res: dict[str, object] = {"ok": True}
-            for part_index, part in enumerate(parts):
+            for part_index in range(start_index, part_total):
                 last_res = self._push_single_shard_update(
                     shard_id,
-                    bytes(part),
+                    part_bytes[part_index],
                     part_index=part_index,
                     part_total=part_total,
                     base_txn_id=base_txn_id,
                 )
+                self._inflight_multipart[mp_key] = (base_txn_id, part_hashes, part_index + 1)
+            self._inflight_multipart.pop(mp_key, None)
             return last_res
         return self._push_single_shard_update(shard_id, update_bytes)
 

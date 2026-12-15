@@ -1967,7 +1967,8 @@ export class CloudLiveSession {
         update: Uint8Array,
         collaborationMessage: CollaborationMessageEnvelope,
         documentId: string,
-        replaceId?: string | null
+        replaceId?: string | null,
+        dependsOn?: string[]
     ): Promise<boolean> {
         return this._inWalOrder(documentId, undefined, async () => {
             try {
@@ -1975,7 +1976,7 @@ export class CloudLiveSession {
                     update,
                     collaborationMessage,
                     documentId,
-                    undefined,
+                    dependsOn,
                     { staged: true }
                 );
                 if (ok && replaceId)
@@ -2899,16 +2900,27 @@ export class CloudLiveSession {
                 }
                 return true;
             }
+            const walKey = {
+                assetId: this._options.assetId,
+                documentId,
+                clientTransactionId: packet.clientTransactionId
+            };
             const existing = this._findWalRecord(
                 documentId,
                 packet.clientTransactionId
             );
-            if (existing) {
-                this._wal.releaseStaged({
-                    assetId: this._options.assetId,
-                    documentId,
-                    clientTransactionId: packet.clientTransactionId
-                });
+            const existingBytesMatch =
+                existing !== undefined &&
+                existing.updateBytes.byteLength === packet.update.byteLength &&
+                existing.updateBytes.every(
+                    (byte, index) => byte === packet.update[index]
+                );
+            if (
+                existing &&
+                !this._wal.isHeldStaged(walKey) &&
+                existingBytesMatch
+            ) {
+                this._wal.releaseStaged(walKey);
                 packet.walRecord = existing;
                 packet.written = true;
                 this._notifyHttpFlushWaiters();
@@ -2930,9 +2942,15 @@ export class CloudLiveSession {
                 // Oversized envelopes keep their row as they came; the
                 // publish refuses them and halts this document's outbox.
                 collaborationMessage: fittedMessage,
-                createdAt: Date.now(),
-                attempts: 0,
-                state: 'applied'
+                createdAt: existing?.createdAt ?? Date.now(),
+                attempts: existing?.attempts ?? 0,
+                state: 'applied',
+                ...(existing?.dependsOn
+                    ? { dependsOn: existing.dependsOn }
+                    : {}),
+                ...(existing?.revisionObligations
+                    ? { revisionObligations: existing.revisionObligations }
+                    : {})
             };
             let durable = true;
             try {
@@ -2945,6 +2963,7 @@ export class CloudLiveSession {
                 );
                 durable = false;
             }
+            if (existing) this._wal.releaseStaged(walKey);
             packet.walRecord = record;
             packet.written = true;
             this._notifyHttpFlushWaiters();

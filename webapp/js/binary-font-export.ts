@@ -267,74 +267,84 @@ async function compileFullFont(): Promise<{
     };
 
     const MAX_RESET_RETRIES = 3;
-    for (let attempt = 0; attempt < MAX_RESET_RETRIES; attempt++) {
-        await seedCompilerFromCommittedFont(
-            fontManager,
-            fullFontCompilation,
-            seedMessages
-        );
-        const compileFilters = await prepareCompileFilters(null);
-        const hasFilterDrawingUpdates =
-            compileFilters.drawingUpdates.length > 0;
-        let overlayApplied = false;
-        try {
-            // CW-230: A concurrent CT-186 reset during `prepareCompileFilters`
-            // leaves `fullFontCompilation` cleanly `'unseeded'`. Re-seed from
-            // the post-rebaseline state before applying overlays / compiling;
-            // never retry `'poisoned'`.
-            if (
-                fullFontCompilation.workerDocCacheState?.kind === 'unseeded' &&
-                attempt + 1 < MAX_RESET_RETRIES
-            ) {
-                continue;
-            }
-            if (hasFilterDrawingUpdates) {
-                await fullFontCompilation.sendMessage({
-                    type: 'applyPreviewDrawingOverlay',
-                    layerUpdates: compileFilters.drawingUpdates,
-                    changedGlyphs: compileFilters.drawingUpdates.map(
-                        (update) => update.glyphName
-                    ),
-                    nonGlyphChangeHints: [],
-                    invalidateLayoutClosure: true
-                });
-                overlayApplied = true;
-            }
-            fullFontCompilation.setCompileFeatureOverlay(
-                compileFilters.features || ''
+    try {
+        for (let attempt = 0; attempt < MAX_RESET_RETRIES; attempt++) {
+            await seedCompilerFromCommittedFont(
+                fontManager,
+                fullFontCompilation,
+                seedMessages
             );
+            const compileFilters = await prepareCompileFilters(null);
+            const hasFilterDrawingUpdates =
+                compileFilters.drawingUpdates.length > 0;
+            let overlayApplied = false;
+            try {
+                // CW-230: A concurrent CT-186 reset during `prepareCompileFilters`
+                // leaves `fullFontCompilation` cleanly `'unseeded'`. Re-seed from
+                // the post-rebaseline state before applying overlays / compiling;
+                // never retry `'poisoned'`.
+                if (
+                    fullFontCompilation.workerDocCacheState?.kind ===
+                        'unseeded' &&
+                    attempt + 1 < MAX_RESET_RETRIES
+                ) {
+                    continue;
+                }
+                if (hasFilterDrawingUpdates) {
+                    await fullFontCompilation.sendMessage({
+                        type: 'applyPreviewDrawingOverlay',
+                        layerUpdates: compileFilters.drawingUpdates,
+                        changedGlyphs: compileFilters.drawingUpdates.map(
+                            (update) => update.glyphName
+                        ),
+                        nonGlyphChangeHints: [],
+                        invalidateLayoutClosure: true
+                    });
+                    overlayApplied = true;
+                }
+                fullFontCompilation.setCompileFeatureOverlay(
+                    compileFilters.features || ''
+                );
 
-            const compiled = hasFilterDrawingUpdates
-                ? await fullFontCompilation.compileCached('user', filename, {
-                      applyPreviewOverlay: true
-                  })
-                : await fullFontCompilation.compileCached('user', filename);
-            return {
-                bytes: compiled.result,
-                changeVersion,
-                filename: compiled.filename || filename,
-                timeTakenMs: compiled.time_taken
-            };
-        } catch (error) {
-            if (
-                fullFontCompilation.workerDocCacheState?.kind === 'unseeded' &&
-                attempt + 1 < MAX_RESET_RETRIES
-            ) {
-                continue;
-            }
-            throw error;
-        } finally {
-            fullFontCompilation.setCompileFeatureOverlay('');
-            if (overlayApplied) {
-                await fullFontCompilation
-                    .sendMessage({ type: 'clearPreviewDrawingOverlay' })
-                    .catch(() => undefined);
+                const compiled = hasFilterDrawingUpdates
+                    ? await fullFontCompilation.compileCached(
+                          'user',
+                          filename,
+                          {
+                              applyPreviewOverlay: true
+                          }
+                      )
+                    : await fullFontCompilation.compileCached('user', filename);
+                return {
+                    bytes: compiled.result,
+                    changeVersion,
+                    filename: compiled.filename || filename,
+                    timeTakenMs: compiled.time_taken
+                };
+            } catch (error) {
+                if (
+                    fullFontCompilation.workerDocCacheState?.kind ===
+                        'unseeded' &&
+                    attempt + 1 < MAX_RESET_RETRIES
+                ) {
+                    continue;
+                }
+                throw error;
+            } finally {
+                fullFontCompilation.setCompileFeatureOverlay('');
+                if (overlayApplied) {
+                    await fullFontCompilation
+                        .sendMessage({ type: 'clearPreviewDrawingOverlay' })
+                        .catch(() => undefined);
+                }
             }
         }
+        throw new Error(
+            'Binary font export could not keep the compiler worker seeded across concurrent room rebaselines. Retry after syncing settles.'
+        );
+    } finally {
+        fullFontCompilation.releaseIsolatedWorker?.();
     }
-    throw new Error(
-        'Binary font export could not keep the compiler worker seeded across concurrent room rebaselines. Retry after syncing settles.'
-    );
 }
 
 function getErrorMessage(error: unknown): string {

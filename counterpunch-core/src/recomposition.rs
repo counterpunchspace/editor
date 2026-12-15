@@ -809,40 +809,42 @@ fn recompute_single_glyph_automatic_drawings(
     glyph_name: &str,
     station_filter: Option<&str>,
 ) -> bool {
-    let Some(glyph_snapshot) = layer.get_glyph(glyph_name).cloned() else {
-        return false;
-    };
-
-    let mut updates: Vec<(usize, AutomaticLayout)> = Vec::new();
-    for (idx, drawing) in glyph_snapshot.layers.iter().enumerate() {
-        if let Some(sid) = station_filter {
-            if drawing_station_id(drawing) != Some(sid) {
+    let updates: Vec<(usize, AutomaticLayout)> = {
+        let Some(glyph_ref) = layer.get_glyph(glyph_name) else {
+            return false;
+        };
+        let mut updates = Vec::new();
+        for (idx, drawing) in glyph_ref.layers.iter().enumerate() {
+            if let Some(sid) = station_filter {
+                if drawing_station_id(drawing) != Some(sid) {
+                    continue;
+                }
+            }
+            if !is_automatic_aligned_drawing(drawing) {
                 continue;
             }
-        }
-        if !is_automatic_aligned_drawing(drawing) {
-            continue;
-        }
-        if let Some(layout) = compute_automatic_layout(layer, &glyph_snapshot, drawing) {
-            let mut needs_update =
-                (drawing.width as f64 - layout.derived_width).abs() > METRIC_EPSILON;
-            if !needs_update {
-                for (s, p) in drawing.shapes.iter().zip(layout.placements.iter()) {
-                    if let Shape::Component(c) = s {
-                        if (c.transform.translation.0 - p.tx).abs() > METRIC_EPSILON
-                            || (c.transform.translation.1 - p.ty).abs() > METRIC_EPSILON
-                        {
-                            needs_update = true;
-                            break;
+            if let Some(layout) = compute_automatic_layout(layer, glyph_ref, drawing) {
+                let mut needs_update =
+                    (drawing.width as f64 - layout.derived_width).abs() > METRIC_EPSILON;
+                if !needs_update {
+                    for (s, p) in drawing.shapes.iter().zip(layout.placements.iter()) {
+                        if let Shape::Component(c) = s {
+                            if (c.transform.translation.0 - p.tx).abs() > METRIC_EPSILON
+                                || (c.transform.translation.1 - p.ty).abs() > METRIC_EPSILON
+                            {
+                                needs_update = true;
+                                break;
+                            }
                         }
                     }
                 }
-            }
-            if needs_update {
-                updates.push((idx, layout));
+                if needs_update {
+                    updates.push((idx, layout));
+                }
             }
         }
-    }
+        updates
+    };
 
     if updates.is_empty() {
         return false;
@@ -871,64 +873,69 @@ fn recompute_single_glyph_metrics_keys(
     station_filter: Option<&str>,
     preserve_glyphs: Option<&HashSet<SmolStr>>,
 ) -> bool {
-    let Some(glyph_snapshot) = layer.get_glyph(glyph_name).cloned() else {
-        return false;
-    };
-
-    let mut target_updates: Vec<(usize, Option<(f64, Option<f64>)>, Option<(f64, Option<f64>)>)> =
-        Vec::new();
-    for (idx, drawing) in glyph_snapshot.layers.iter().enumerate() {
-        if drawing.is_background || is_automatic_aligned_drawing(drawing) {
-            continue;
-        }
-        let is_default_station = matches!(&drawing.master, babelfont::LayerType::DefaultForMaster(_));
-        let is_brace_drawing = matches!(&drawing.master, babelfont::LayerType::AssociatedWithMaster(_))
-            && drawing
-                .location
-                .as_ref()
-                .is_some_and(|loc| loc.iter().next().is_some());
-        if !is_default_station && !is_brace_drawing {
-            continue;
-        }
-        let sid = drawing_station_id(drawing);
-        if let Some(filter_sid) = station_filter {
-            let matches_default_station = matches!(
-                &drawing.master,
-                babelfont::LayerType::DefaultForMaster(id) if id == filter_sid
-            );
-            if !matches_default_station {
+    let target_updates: Vec<(usize, Option<(f64, Option<f64>)>, Option<(f64, Option<f64>)>)> = {
+        let Some(glyph_ref) = layer.get_glyph(glyph_name) else {
+            return false;
+        };
+        let mut target_updates = Vec::new();
+        for (idx, drawing) in glyph_ref.layers.iter().enumerate() {
+            if drawing.is_background || is_automatic_aligned_drawing(drawing) {
                 continue;
             }
-        }
+            let is_default_station =
+                matches!(&drawing.master, babelfont::LayerType::DefaultForMaster(_));
+            let is_brace_drawing =
+                matches!(&drawing.master, babelfont::LayerType::AssociatedWithMaster(_))
+                    && drawing
+                        .location
+                        .as_ref()
+                        .is_some_and(|loc| loc.iter().next().is_some());
+            if !is_default_station && !is_brace_drawing {
+                continue;
+            }
+            let sid = drawing_station_id(drawing);
+            if let Some(filter_sid) = station_filter {
+                let matches_default_station = matches!(
+                    &drawing.master,
+                    babelfont::LayerType::DefaultForMaster(id) if id == filter_sid
+                );
+                if !matches_default_station {
+                    continue;
+                }
+            }
 
-        let target_lsb = resolve_metrics_key_value(
-            layer,
-            &glyph_snapshot,
-            drawing,
-            sid,
-            SidebearingSide::Left,
-            preserve_glyphs,
-        );
-        let target_rsb = resolve_metrics_key_value(
-            layer,
-            &glyph_snapshot,
-            drawing,
-            sid,
-            SidebearingSide::Right,
-            preserve_glyphs,
-        );
-        if target_lsb.is_some() || target_rsb.is_some() {
-            target_updates.push((idx, target_lsb, target_rsb));
+            let target_lsb = resolve_metrics_key_value(
+                layer,
+                glyph_ref,
+                drawing,
+                sid,
+                SidebearingSide::Left,
+                preserve_glyphs,
+            );
+            let target_rsb = resolve_metrics_key_value(
+                layer,
+                glyph_ref,
+                drawing,
+                sid,
+                SidebearingSide::Right,
+                preserve_glyphs,
+            );
+            if target_lsb.is_some() || target_rsb.is_some() {
+                target_updates.push((idx, target_lsb, target_rsb));
+            }
         }
-    }
+        target_updates
+    };
 
     if target_updates.is_empty() {
         return false;
     }
 
-    // CW-25: Apply updates onto a clone of the single target glyph while reading
-    // component bounds directly from immutable `layer` (avoiding `layer.clone()`).
-    let mut edited_glyph = glyph_snapshot.clone();
+    // CW-25 / CW-49: Clone the single target glyph only when updates exist while
+    // reading component bounds directly from immutable `layer`.
+    let Some(mut edited_glyph) = layer.get_glyph(glyph_name).cloned() else {
+        return false;
+    };
     let mut any_changed = false;
     let mut bg_shifts: Vec<(String, f64)> = Vec::new();
     for (idx, target_lsb, target_rsb) in target_updates {

@@ -21,6 +21,9 @@ describe('binary font export', () => {
         await Promise.resolve();
         await Promise.resolve();
         await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
     }
 
     beforeEach(() => {

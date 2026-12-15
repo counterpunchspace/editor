@@ -991,6 +991,8 @@ async function initializeWasm(
             if (typeof set_shared_memory_unified_mode === 'function') {
                 set_shared_memory_unified_mode(true);
             }
+        } else if (sharedInit?.module) {
+            await init({ module_or_path: sharedInit.module });
         } else {
             await init();
         }

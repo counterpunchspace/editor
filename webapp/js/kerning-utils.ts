@@ -210,26 +210,6 @@ export function resolvePreferredKerningPairValue(
     return null;
 }
 
-/**
- * Overlay kerning for two glyph names: glyph keys first, then `@group`
- * memberships, using the same preference as text-mode overlays.
- */
-export function resolveKerningValueForGlyphPair(
-    kerning: KerningContainer | undefined,
-    firstGlyphName: string,
-    secondGlyphName: string,
-    firstGroups: Record<string, string[]> | undefined,
-    secondGroups: Record<string, string[]> | undefined
-): number {
-    return (
-        resolvePreferredKerningPairValue(
-            kerning,
-            getKerningOperandKeys(firstGlyphName, firstGroups),
-            getKerningOperandKeys(secondGlyphName, secondGroups)
-        ) ?? 0
-    );
-}
-
 type KerningLigatureRebuildHost = {
     parent?: () => unknown;
     rebuildAutomaticCompositesForKerningPair?: (

@@ -1538,8 +1538,37 @@ export class FontCompilation {
         await seedWork;
     }
     /** Return whether main thread and compile worker share 1 unified Rust font in SharedArrayBuffer memory. */
+    isWorkerDocReadySynchronously(): boolean {
+        return (
+            this._workerDocCacheState.kind === 'ready' &&
+            this._docSyncTail === null &&
+            this._docSyncPendingCount === 0 &&
+            this._queuedWorkerDocumentReplaces.size === 0 &&
+            this.getCurrentEpochReplaceFlush() === null
+        );
+    }
+    canPipelineBehindPostedSyncSharedFont(): boolean {
+        return (
+            this.isSharedMemoryUnifiedMode() &&
+            this.isInitialized &&
+            this.worker !== null &&
+            this._workerDocCacheState.kind === 'mutating' &&
+            this._workerDocCacheState.seeded &&
+            this._workerDocCacheState.queuedMirrors === 0 &&
+            this._inFlightSyncSharedFontCount > 0 &&
+            this._inFlightSyncSharedFontCount ===
+                this._workerDocCacheState.inFlight &&
+            this._docSyncPendingCount === this._inFlightSyncSharedFontCount &&
+            this._queuedWorkerDocumentReplaces.size === 0 &&
+            this.getCurrentEpochReplaceFlush() === null
+        );
+    }
     isSharedMemoryUnifiedMode(): boolean {
-        return Boolean(this.worker) && isWasmSharedMemoryUnifiedMode();
+        return (
+            this.connectInterpolation &&
+            Boolean(this.worker) &&
+            isWasmSharedMemoryUnifiedMode()
+        );
     }
     private getActiveRustDocHandle(): number | null {
         if (typeof window === 'undefined') return null;
@@ -2160,10 +2189,16 @@ export class FontCompilation {
                 );
                 ensureRustKernelReady()
                     .then((kernel) => {
-                        activeWorker.postMessage({
-                            module: kernel.module,
-                            memory: kernel.memory
-                        });
+                        activeWorker.postMessage(
+                            this.connectInterpolation
+                                ? {
+                                      module: kernel.module,
+                                      memory: kernel.memory
+                                  }
+                                : {
+                                      module: kernel.module
+                                  }
+                        );
                     })
                     .catch(() => {
                         activeWorker.postMessage({});
@@ -2390,6 +2425,23 @@ export class FontCompilation {
                 }
             }
         }
+    }
+    /**
+     * Terminate an isolated non-shared-memory worker (such as
+     * `fullFontCompilation` after a binary export) so the OS reclaims its
+     * dedicated WebAssembly.Memory. The next call to `ensureInitialized()`
+     * re-spawns it from the cached `WebAssembly.Module` in <10 ms.
+     */
+    releaseIsolatedWorker(): void {
+        if (this.connectInterpolation) return;
+        if (this.pendingCompilations.size > 0) return;
+        if (this.worker) {
+            this.terminateWorker(this.worker);
+        }
+        this._workerRuntimeState = { kind: 'uninitialized' };
+        this.resetWorkerDocumentTracking();
+        this.resetStoreFontJsonState();
+        this.lastEditingSubsetKey = null;
     }
     /** Clear JS-side tracking of worker documents and any queued shard replaces. */
     resetWorkerDocumentTracking(): void {
@@ -3098,34 +3150,14 @@ export class FontCompilation {
             // UI-toggled `selectedFeatures`; keep the trailing separator format
             // without poisoning the closure key on feature toggles.
             const layoutClosureKey = `${subsetKey}\u001e`;
-            const workerDocReadySynchronously =
-                this._workerDocCacheState.kind === 'ready' &&
-                this._docSyncTail === null &&
-                this._docSyncPendingCount === 0 &&
-                this._queuedWorkerDocumentReplaces.size === 0 &&
-                this.getCurrentEpochReplaceFlush() === null;
-            // PM-38: Worker.postMessage is strictly FIFO. When the only
+            // PM-38 / PM-53: Worker.postMessage is strictly FIFO. When the only
             // pending worker mutation is an already-posted `syncSharedFont`
             // (after synchronous `publishRustDocToSharedActiveFont`), we can
             // pipeline `compileEditingCached` directly behind it without
             // waiting for `syncSharedFont`'s reply on the main thread.
-            const canPipelineBehindPostedSyncSharedFont =
-                this.isSharedMemoryUnifiedMode() &&
-                this.isInitialized &&
-                this.worker !== null &&
-                this._workerDocCacheState.kind === 'mutating' &&
-                this._workerDocCacheState.seeded &&
-                this._workerDocCacheState.queuedMirrors === 0 &&
-                this._inFlightSyncSharedFontCount > 0 &&
-                this._inFlightSyncSharedFontCount ===
-                    this._workerDocCacheState.inFlight &&
-                this._docSyncPendingCount ===
-                    this._inFlightSyncSharedFontCount &&
-                this._queuedWorkerDocumentReplaces.size === 0 &&
-                this.getCurrentEpochReplaceFlush() === null;
             if (
-                !workerDocReadySynchronously &&
-                !canPipelineBehindPostedSyncSharedFont
+                !this.isWorkerDocReadySynchronously() &&
+                !this.canPipelineBehindPostedSyncSharedFont()
             ) {
                 await this.requireWorkerDocumentReadyForCompile(
                     'Editing compile requires a ready worker Yjs document; full babelfont JSON fallback is disabled'

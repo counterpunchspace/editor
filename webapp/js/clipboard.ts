@@ -557,23 +557,6 @@ export function getPastePathNormalizedNodeTypes(path: {
 }
 
 /**
- * True when closed flag and node-type sequence match (coordinates ignored).
- * Closed paths may start at a different node; types are compared cyclically.
- * Callers must pass path geometry only — ignore anchors/components/guides.
- */
-export function arePastePathsStructurallyCompatible(
-    a: { closed?: boolean; nodes: Array<{ nodetype?: string }> },
-    b: { closed?: boolean; nodes: Array<{ nodetype?: string }> }
-): boolean {
-    const aClosed = a.closed !== false;
-    const bClosed = b.closed !== false;
-    if (aClosed !== bClosed) {
-        return false;
-    }
-    return findPastePathTypeAlignmentOffset(a, b) !== null;
-}
-
-/**
  * Offset to rotate `source` node types so they match `target`.
  * Open paths only succeed at offset 0. Closed paths allow any start node.
  * When several type alignments exist (repeating segments), pick the offset

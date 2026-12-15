@@ -131,18 +131,6 @@ let catalogNameIndexCacheEntries: Array<{
 }> | null = null;
 let catalogNameIndexCache: CatalogNameIndex | null = null;
 
-export function catalogNameIndexCacheKeyFromEntries(
-    catalog: Array<{ glyphId: string; name: string; generation?: number }>
-): string {
-    return catalog
-        .map(
-            (entry) =>
-                `${entry.glyphId}\0${entry.name}\0${Number(entry.generation || 0)}`
-        )
-        .sort()
-        .join('\n');
-}
-
 export function catalogNameIndexFromEntries(
     catalog: Array<{ glyphId: string; name: string; generation?: number }>
 ): CatalogNameIndex {

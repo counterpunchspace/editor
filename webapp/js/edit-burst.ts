@@ -221,6 +221,7 @@ export type HeldCloudPacket = {
     update: Uint8Array;
     envelope: CollaborationMessageEnvelope | null;
     entries: ChangeLogEntry[];
+    dependsOn?: string[];
 };
 
 export type CloudSendHoldOptions = {

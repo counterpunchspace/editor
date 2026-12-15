@@ -878,3 +878,113 @@ def test_ct21_inflight_push_seq_reuses_txn_id_on_same_payload_and_mints_fresh_on
     assert seen[-1][0] == 1
     assert seen[-1][1] != "txn-orig"
     assert not session._inflight_push_seq
+
+
+def test_ct26_multipart_retry_skips_acked_parts_and_reuses_base_txn_id() -> None:
+    """CT-26: Multipart retry skips already-acked leading parts, reuses base_txn_id, and resets on changed hashes."""
+    import io
+    import time
+    import urllib.error
+    from unittest.mock import patch
+
+    from counterpunch import _core
+    from counterpunch.cloud import CloudSession
+
+    session = CloudSession(
+        asset_id="asset-ct26",
+        api_token="api-tok",
+        api_url="https://counterpunch.space",
+        read_only=False,
+        room_token="tok",
+        room_url="https://rooms.counterpunch.space/r/asset-ct26",
+        room_token_acquired_at=time.monotonic(),
+    )
+
+    class FakeResp:
+        headers: dict[str, str] = {}
+
+        def read(self) -> bytes:
+            return b'{"ok":true}'
+
+        def __enter__(self) -> FakeResp:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            pass
+
+    posted: list[dict[str, Any]] = []
+    fail_on_call = {2}  # Fail part 1 (second HTTP call) on first attempt.
+    call_count = 0
+
+    def fake_urlopen(req: Any, **kwargs: Any) -> FakeResp:
+        nonlocal call_count
+        call_count += 1
+        body = json.loads(req.data.decode("utf-8"))
+        posted.append(body)
+        if call_count in fail_on_call:
+            raise urllib.error.HTTPError(
+                req.full_url,
+                409,
+                "Conflict",
+                {},
+                io.BytesIO(b'{"code":"clock_gap","retryable":false}'),
+            )
+        return FakeResp()
+
+    oversized = b"\x02" * (1048576 + 10)
+    parts_v1 = [b"p0", b"p1", b"p2"]
+
+    # Attempt 1: part 0 acks, part 1 fails with non-retryable 409.
+    with (
+        patch.object(_core, "split_yjs_update", return_value=parts_v1),
+        patch("urllib.request.urlopen", side_effect=fake_urlopen),
+    ):
+        with pytest.raises(RuntimeError, match="clock_gap"):
+            session.push_shard_update("glyph:g-mp", oversized)
+
+    assert len(posted) == 2
+    base_txn_id = posted[0]["collaborationMessages"][0]["part"]["of"]
+    assert posted[0]["seq"] == 1
+    assert posted[1]["seq"] == 2
+
+    # Attempt 2 (same parts): must skip part 0, resume at part 1 with SAME seq=2 and SAME base_txn_id, then send part 2.
+    with (
+        patch.object(_core, "split_yjs_update", return_value=parts_v1),
+        patch("urllib.request.urlopen", side_effect=fake_urlopen),
+    ):
+        session.push_shard_update("glyph:g-mp", oversized)
+
+    assert len(posted) == 4  # Only part 1 retry + part 2 sent (part 0 skipped!)
+    assert posted[2]["seq"] == 2
+    assert posted[2]["collaborationMessages"][0]["part"] == {
+        "index": 1,
+        "total": 3,
+        "of": base_txn_id,
+    }
+    assert posted[3]["seq"] == 3
+    assert posted[3]["clientTransactionId"] == base_txn_id
+    assert posted[3]["collaborationMessages"][0]["glyphRevision"] == base_txn_id
+    assert not session._inflight_multipart
+
+    # Attempt 3: fail part 1 of a new multipart batch, then change payload hashes -> must restart at part 0 with fresh base_txn_id.
+    posted.clear()
+    call_count = 0
+    with (
+        patch.object(_core, "split_yjs_update", return_value=[b"q0", b"q1"]),
+        patch("urllib.request.urlopen", side_effect=fake_urlopen),
+    ):
+        with pytest.raises(RuntimeError, match="clock_gap"):
+            session.push_shard_update("glyph:g-mp", oversized)
+    old_txn = posted[0]["collaborationMessages"][0]["part"]["of"]
+
+    posted.clear()
+    fail_on_call.clear()
+    with (
+        patch.object(_core, "split_yjs_update", return_value=[b"r0", b"r1"]),
+        patch("urllib.request.urlopen", side_effect=fake_urlopen),
+    ):
+        session.push_shard_update("glyph:g-mp", oversized)
+    assert len(posted) == 2  # Restarted at part 0!
+    new_txn = posted[0]["collaborationMessages"][0]["part"]["of"]
+    assert new_txn != old_txn
+    assert not session._inflight_multipart

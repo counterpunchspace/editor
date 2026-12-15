@@ -1790,43 +1790,6 @@ describe('tour intro', () => {
         expect(cutout.width).toBe(40);
     });
 
-    test('spotlights the nested glyph using the component bounding box', () => {
-        const {
-            getTourCurrentEditingGlyphCutout
-        } = require('../js/tour-components');
-        window.glyphCanvas.outlineEditor = {
-            active: true,
-            isEditingComponent: () => true,
-            getAccumulatedTransform: () => [1, 0, 0, 1, 10, 20],
-            calculateGlyphBoundingBox: () => ({
-                minX: 0,
-                minY: 0,
-                maxX: 80,
-                maxY: 120,
-                width: 80,
-                height: 120
-            })
-        };
-        window.glyphCanvas.textRunEditor.selectedGlyphIndex = 0;
-        window.glyphCanvas.canvas.getBoundingClientRect = () => ({
-            x: 0,
-            y: 0,
-            left: 0,
-            top: 0,
-            right: 800,
-            bottom: 600,
-            width: 800,
-            height: 600,
-            toJSON() {}
-        });
-        const cutout = getTourCurrentEditingGlyphCutout();
-        expect(cutout).not.toBeNull();
-        expect(cutout.left).toBe(10);
-        expect(cutout.top).toBe(20);
-        expect(cutout.width).toBe(80);
-        expect(cutout.height).toBe(120);
-    });
-
     test('?tour=1 starts the tour without the intro and saves no flags', async () => {
         window.history.replaceState(
             null,

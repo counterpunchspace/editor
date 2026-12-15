@@ -203,20 +203,6 @@
             return results;
         }
 
-        async clearAndReload(): Promise<void> {
-            console.log(
-                '[CacheManager]',
-                '🔄 Clearing all caches and reloading...'
-            );
-            await this.clearAll();
-
-            // Wait a moment for cleanup to complete
-            setTimeout(() => {
-                console.log('[CacheManager]', '🔄 Reloading page...');
-                window.location.reload(); // Force reload from server
-            }, 500);
-        }
-
         getCacheStats(): Record<string, unknown> {
             const stats = {
                 serviceWorkerSupported: 'serviceWorker' in navigator,

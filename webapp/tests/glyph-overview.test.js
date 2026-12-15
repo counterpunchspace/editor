@@ -1571,7 +1571,6 @@ describe('GlyphOverview double-click insertion', () => {
     let overview;
     let parent;
     let insertText;
-    let insertTextAfterSelectedGlyph;
 
     beforeEach(() => {
         jest.resetModules();
@@ -1584,14 +1583,12 @@ describe('GlyphOverview double-click insertion', () => {
         document.body.appendChild(parent);
 
         insertText = jest.fn();
-        insertTextAfterSelectedGlyph = jest.fn();
         window.glyphCanvas = {
             outlineEditor: {
                 active: false
             },
             textRunEditor: {
-                insertText,
-                insertTextAfterSelectedGlyph
+                insertText
             }
         };
 
@@ -1638,7 +1635,6 @@ describe('GlyphOverview double-click insertion', () => {
         );
 
         expect(insertText).toHaveBeenCalledWith('/B ');
-        expect(insertTextAfterSelectedGlyph).not.toHaveBeenCalled();
     });
 
     test('Alt-double-click inserts an encoded glyph as Unicode', () => {

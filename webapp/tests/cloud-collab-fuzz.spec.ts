@@ -1887,7 +1887,6 @@ test.describe('cloud collaboration fuzz', () => {
                                             glyphNames: FUZZ_GLYPHS,
                                             fixedLocation:
                                                 FUZZ_COMPARE_LOCATION,
-                                            deferFixedOutlinesUntilClean: true,
                                             awaitCleanMs: 1200
                                         },
                                         checkStateMachines: { expectLinked }
@@ -1920,7 +1919,6 @@ test.describe('cloud collaboration fuzz', () => {
                                             glyphNames: FUZZ_GLYPHS,
                                             fixedLocation:
                                                 FUZZ_COMPARE_LOCATION,
-                                            deferFixedOutlinesUntilClean: true,
                                             awaitCleanMs: 1200
                                         },
                                         checkStateMachines: { expectLinked }
@@ -1958,7 +1956,6 @@ test.describe('cloud collaboration fuzz', () => {
                                                 glyphNames: FUZZ_GLYPHS,
                                                 fixedLocation:
                                                     FUZZ_COMPARE_LOCATION,
-                                                deferFixedOutlinesUntilClean: true,
                                                 awaitCleanMs: 1200
                                             },
                                             checkStateMachines: { expectLinked }
@@ -1990,7 +1987,6 @@ test.describe('cloud collaboration fuzz', () => {
                                                     glyphNames: FUZZ_GLYPHS,
                                                     fixedLocation:
                                                         FUZZ_COMPARE_LOCATION,
-                                                    deferFixedOutlinesUntilClean: true,
                                                     awaitCleanMs: 1200
                                                 },
                                                 checkStateMachines: {
@@ -2013,7 +2009,6 @@ test.describe('cloud collaboration fuzz', () => {
                                                 glyphNames: FUZZ_GLYPHS,
                                                 fixedLocation:
                                                     FUZZ_COMPARE_LOCATION,
-                                                deferFixedOutlinesUntilClean: true,
                                                 awaitCleanMs: 1200
                                             },
                                             checkStateMachines: { expectLinked }
@@ -2346,25 +2341,29 @@ test.describe('cloud collaboration fuzz', () => {
                         // model (saving a Playwright IPC + buildWorkerSeedDocumentSet
                         // + SHA-256), or compute it once if the initial read
                         // skipped it because compileReady was false.
-                        const seedHash =
-                            prevSeedHash ??
-                            (await withinTime(
-                                readWorkerSeedHash(entry.window.page),
-                                60000,
-                                `${entry.window.name}: reading its worker seed hash`
-                            ));
+                        const [seedHash, refreshedTiles] = await Promise.all([
+                            prevSeedHash !== null && prevSeedHash !== undefined
+                                ? Promise.resolve(prevSeedHash)
+                                : withinTime(
+                                      readWorkerSeedHash(entry.window.page),
+                                      60000,
+                                      `${entry.window.name}: reading its worker seed hash`
+                                  ),
+                            entry.outlinesHash !== referenceTilesHash
+                                ? withinTime(
+                                      overviewTileDigest(
+                                          entry.window.page,
+                                          FUZZ_GLYPHS,
+                                          FUZZ_COMPARE_LOCATION,
+                                          { onlyFixedOutlines: true }
+                                      ),
+                                      60000,
+                                      `${entry.window.name}: refreshing its overview tile digest`
+                                  )
+                                : Promise.resolve(null)
+                        ]);
                         entry.compiled = { ...entry.compiled, seedHash };
-                        if (entry.outlinesHash !== referenceTilesHash) {
-                            const refreshedTiles = await withinTime(
-                                overviewTileDigest(
-                                    entry.window.page,
-                                    FUZZ_GLYPHS,
-                                    FUZZ_COMPARE_LOCATION,
-                                    { onlyFixedOutlines: true }
-                                ),
-                                60000,
-                                `${entry.window.name}: refreshing its overview tile digest`
-                            );
+                        if (refreshedTiles) {
                             entry.outlinesHash = refreshedTiles.outlinesHash;
                         }
                     })
@@ -3344,7 +3343,13 @@ test.describe('cloud collaboration fuzz', () => {
                     ? 'add'
                     : pick(
                           open.length
-                              ? (['add', 'remove', 'edit', 'edit'] as const)
+                              ? ([
+                                    'add',
+                                    'remove',
+                                    'edit',
+                                    'edit',
+                                    'relocate'
+                                ] as const)
                               : (['remove', 'edit', 'edit'] as const)
                       );
                 const chosen = op === 'add' ? null : pick(free);
@@ -3353,7 +3358,10 @@ test.describe('cloud collaboration fuzz', () => {
                     glyph: P,
                     master: FUZZ_STATIONS[0].id,
                     op,
-                    wght: op === 'add' ? pick(open) : chosen!.wght,
+                    wght:
+                        op === 'add' || op === 'relocate'
+                            ? pick(open)
+                            : chosen!.wght,
                     drawing: chosen?.id ?? null,
                     dx: delta(30),
                     dy: delta(30)
@@ -16288,7 +16296,7 @@ test.describe('cloud collaboration fuzz', () => {
                                         glyph: 'o',
                                         drawing: 'M1',
                                         anchor: 'fuzz_py_ct3_retry',
-                                        x: 275,
+                                        x: 274,
                                         y: 515
                                     },
                                     { expectPushError: true }
@@ -16304,9 +16312,19 @@ test.describe('cloud collaboration fuzz', () => {
                                 a1Report.injected.length,
                                 'FH-11 (a1): all 5 POST /live 503 faults injected'
                             ).toBe(5);
+                            const a1TxnIds = new Set(
+                                a1Report.injected
+                                    .map((f) => f.clientTransactionId)
+                                    .filter(Boolean)
+                            );
+                            expect(
+                                a1TxnIds.size,
+                                'FH-11 (a1) FH-18a: matching-payload retries share 1 clientTransactionId'
+                            ).toBe(1);
+                            const a1TxnId = [...a1TxnIds][0]!;
 
                             record(
-                                'FH-11 (a2): Py retryPush() through 503/429/GET-503/network-reset'
+                                'FH-11 (a2): Py mutated-payload retry through 503/429/GET-503/network-reset'
                             );
                             await pyPeer.setFaults([
                                 {
@@ -16349,10 +16367,20 @@ test.describe('cloud collaboration fuzz', () => {
                                     remaining: 1
                                 }
                             ]);
-                            const retryRes = await pyPeer.retryPush();
+                            const retryRes =
+                                await pyPeer.applyBidirectionalEdit(
+                                    'concurrent_anchor_only',
+                                    {
+                                        glyph: 'o',
+                                        drawing: 'M1',
+                                        anchor: 'fuzz_py_ct3_retry',
+                                        x: 275,
+                                        y: 515
+                                    }
+                                );
                             expect(
                                 retryRes.push.pushed_shards.length,
-                                'FH-11 (a2): retryPush() recovered pending_base_sv and pushed shard'
+                                'FH-11 (a2): mutated retry recovered pending_base_sv and pushed shard'
                             ).toBeGreaterThan(0);
                             const a2Report = await pyPeer.getFaultReport({
                                 clear: true
@@ -16361,6 +16389,20 @@ test.describe('cloud collaboration fuzz', () => {
                                 a2Report.remainingRules,
                                 'FH-11 (a2): all transient 503/429 faults consumed'
                             ).toBe(0);
+                            const a2PostTxnIds = new Set(
+                                a2Report.injected
+                                    .filter((f) => f.method === 'POST')
+                                    .map((f) => f.clientTransactionId)
+                                    .filter(Boolean)
+                            );
+                            expect(
+                                a2PostTxnIds.size,
+                                'FH-11 (a2) FH-18a: mutated-payload retries share 1 clientTransactionId'
+                            ).toBe(1);
+                            expect(
+                                [...a2PostTxnIds][0],
+                                'FH-11 (a2) FH-18a: mutated-payload retry minted a fresh clientTransactionId !== a1TxnId'
+                            ).not.toBe(a1TxnId);
                         } finally {
                             await pyPeer.clearFaults().catch(() => {});
                         }

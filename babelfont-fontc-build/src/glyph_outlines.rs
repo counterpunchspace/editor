@@ -37,7 +37,7 @@ static LAYER_CACHE: Mutex<Option<LayerCache>> = Mutex::new(None);
 static COMPONENT_DEPENDENTS: Mutex<Option<HashMap<String, HashSet<String>>>> = Mutex::new(None);
 
 const MAX_OUTLINE_CACHE_ENTRIES: usize = 150;
-const MAX_OVERVIEW_BINARY_CACHE_ENTRIES: usize = 600;
+const MAX_OVERVIEW_BINARY_CACHE_ENTRIES: usize = 150;
 const MAX_LAYER_CACHE_ENTRIES: usize = 150;
 
 struct OutlineCache {

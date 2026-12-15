@@ -134,7 +134,7 @@ export type ResizeFocusAnchor =
           glyphId: string;
       };
 
-const SHARED_OUTLINE_GLYPH_LIMIT = 300;
+const SHARED_OUTLINE_GLYPH_LIMIT = 150;
 let sharedOutlineFont = '';
 let sharedOutlineLocation = '';
 const sharedOutlines = new Map<string, CompiledTileGlyph>();
