@@ -2563,6 +2563,13 @@ export class GlyphOverviewView {
     ): void {
         this.renderTileCanvas(tile, glyphData, width, height);
     }
+    protected bumpGlyphRefreshGeneration(glyphNames: Iterable<string>): number {
+        const gen = ++this.tileRefreshGeneration;
+        for (const name of glyphNames) {
+            if (name) this.latestGlyphRefreshGeneration.set(name, gen);
+        }
+        return gen;
+    }
     protected async refreshChangedGlyphTiles(
         glyphNames: string[]
     ): Promise<void> {
@@ -2890,6 +2897,13 @@ export class GlyphOverviewView {
                         glyphCount: fetchNames.length
                     }
                 );
+                const batchGlyphGenerations = new Map<string, number>();
+                for (const name of fetchNames) {
+                    batchGlyphGenerations.set(
+                        name,
+                        this.latestGlyphRefreshGeneration.get(name) ?? 0
+                    );
+                }
                 let response;
                 try {
                     response = await requestWorkerOutlines(
@@ -2913,11 +2927,24 @@ export class GlyphOverviewView {
                 }
                 if (renderGeneration !== this.outlineRenderGeneration) return;
                 if (response.error) throw new Error(response.error);
-                fetched = decodeWorkerOutlines(
+                const decoded = decodeWorkerOutlines(
                     response,
                     fetchNames.length,
                     true
                 );
+                // PM-5: Drop outlines for glyphs that received a `glyphChanged`
+                // invalidation while this batch request was in flight so stale
+                // pre-edit outlines cannot overwrite `sharedOutlines` or tiles.
+                fetched = Array.isArray(decoded)
+                    ? decoded.filter((outline: unknown) => {
+                          const name = sharedOutlineName(outline);
+                          if (!name) return false;
+                          return (
+                              (this.latestGlyphRefreshGeneration.get(name) ??
+                                  0) === (batchGlyphGenerations.get(name) ?? 0)
+                          );
+                      })
+                    : [];
                 storeSharedOutlines(fontKey, locationKey, fetched);
             }
             const outlines = [

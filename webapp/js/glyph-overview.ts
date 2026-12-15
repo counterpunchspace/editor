@@ -723,8 +723,11 @@ class GlyphOverview extends GlyphOverviewView {
         }
 
         // Every overview widget shares outline data; drop the stale copies
-        // even for glyphs this overview has no tile for.
+        // even for glyphs this overview has no tile for, and bump per-glyph
+        // refresh generation synchronously so any in-flight full-batch render
+        // started before this event cannot overwrite the tiles with stale data.
         invalidateSharedGlyphOutlines(glyphNames);
+        this.bumpGlyphRefreshGeneration(glyphNames);
 
         let queuedAnyGlyph = false;
         const immediateGlyphNames = new Set<string>();
