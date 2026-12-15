@@ -1515,50 +1515,50 @@ export class OutlineEditor {
     get isDraggingPoint(): boolean {
         return this._interactionState?.kind === 'dragging-point';
     }
-    set isDraggingPoint(value: boolean) {
-        this.setInteractionFlag('dragging-point', value);
+    set isDraggingPoint(v: boolean) {
+        this.setInteractionFlag('dragging-point', v);
     }
     get isDraggingComponent(): boolean {
         return this._interactionState?.kind === 'dragging-component';
     }
-    set isDraggingComponent(value: boolean) {
-        this.setInteractionFlag('dragging-component', value);
+    set isDraggingComponent(v: boolean) {
+        this.setInteractionFlag('dragging-component', v);
     }
     get isDraggingAnchor(): boolean {
         return this._interactionState?.kind === 'dragging-anchor';
     }
-    set isDraggingAnchor(value: boolean) {
-        this.setInteractionFlag('dragging-anchor', value);
+    set isDraggingAnchor(v: boolean) {
+        this.setInteractionFlag('dragging-anchor', v);
     }
     get isDraggingSidebearing(): boolean {
         return this._interactionState?.kind === 'dragging-sidebearing';
     }
-    set isDraggingSidebearing(value: boolean) {
-        this.setInteractionFlag('dragging-sidebearing', value);
+    set isDraggingSidebearing(v: boolean) {
+        this.setInteractionFlag('dragging-sidebearing', v);
     }
     get isDraggingGuide(): boolean {
         return this._interactionState?.kind === 'dragging-guide';
     }
-    set isDraggingGuide(value: boolean) {
-        this.setInteractionFlag('dragging-guide', value);
+    set isDraggingGuide(v: boolean) {
+        this.setInteractionFlag('dragging-guide', v);
     }
     get isDraggingTransientAnchor(): boolean {
         return this._interactionState?.kind === 'dragging-transient-anchor';
     }
-    set isDraggingTransientAnchor(value: boolean) {
-        this.setInteractionFlag('dragging-transient-anchor', value);
+    set isDraggingTransientAnchor(v: boolean) {
+        this.setInteractionFlag('dragging-transient-anchor', v);
     }
     get isResizingSelection(): boolean {
         return this._interactionState?.kind === 'resizing-selection';
     }
-    set isResizingSelection(value: boolean) {
-        this.setInteractionFlag('resizing-selection', value);
+    set isResizingSelection(v: boolean) {
+        this.setInteractionFlag('resizing-selection', v);
     }
     get isMarqueeSelecting(): boolean {
         return this._interactionState?.kind === 'marquee-selecting';
     }
-    set isMarqueeSelecting(value: boolean) {
-        this.setInteractionFlag('marquee-selecting', value);
+    set isMarqueeSelecting(v: boolean) {
+        this.setInteractionFlag('marquee-selecting', v);
     }
     _preDragDesc: string | null = null;
     _metricsKeyEditedSide: SidebearingSide | null = null;
@@ -5263,14 +5263,31 @@ export class OutlineEditor {
         this.requestEditedDrawingReload();
     }
     public async flushPendingKeyboardPreviewCommit(): Promise<void> {
-        if (this._activeDragCommitPromise) await this._activeDragCommitPromise;
-        const inFlight = this._keyboardPreviewInFlightPromise();
-        if (inFlight) {
-            await inFlight;
-            return;
+        // PM-36: Loop until active drag commit, in-flight keyboard preview,
+        // and any newly queued pending keyboard preview commit have all drained.
+        for (let guard = 0; guard < 16; guard++) {
+            let waited = false;
+            if (this._activeDragCommitPromise) {
+                waited = true;
+                await this._activeDragCommitPromise;
+            }
+            const inFlight = this._keyboardPreviewInFlightPromise();
+            if (inFlight) {
+                waited = true;
+                await inFlight;
+            }
+            if (this.hasPendingKeyboardPreviewCommit()) {
+                waited = true;
+                await this.keyboardPreviewEditFunnel.flushPendingCommit();
+            }
+            if (
+                !waited ||
+                (!this._activeDragCommitPromise &&
+                    !this._keyboardPreviewInFlightPromise() &&
+                    !this.hasPendingKeyboardPreviewCommit())
+            )
+                return;
         }
-        if (!this.hasPendingKeyboardPreviewCommit()) return;
-        await this.keyboardPreviewEditFunnel.flushPendingCommit();
     }
     private armPendingKeyboardPreviewCommit(
         preMoveDesc?: string,
@@ -10002,6 +10019,36 @@ export class OutlineEditor {
         if (featureVariationIndex < 0)
             this.rootFeatureVariationSelection = null;
     }
+    private clearSnapDragState(): void {
+        this.activeSnapTarget = null;
+        this.snapDraggedNaturalPos = null;
+        this._snapDragStartMouseX = null;
+        this._snapDragStartMouseY = null;
+        this._snapDragStartNodePos = null;
+        this._snapCandidateCache = null;
+    }
+    private clearHoverState(includeIndices: boolean = false): void {
+        this.hoveredPointIndex = null;
+        this.hoveredPathSegment = null;
+        this.hoveredAddPointPreview = null;
+        this.hoveredCommandCurvePreview = null;
+        this.hoveredSidebearingHandle = null;
+        this.hoveredGuideHandle = null;
+        if (includeIndices) {
+            this.hoveredAnchorIndex = null;
+            this.hoveredComponentIndex = null;
+            this.hoveredResizeHandle = null;
+            this.hoveredGlyphIndex = -1;
+        }
+    }
+    private resetDragTeardownFlags(): void {
+        this.isSlidingSmoothPointAlongCurve = false;
+        this.isSnappedToCloseOpenPath = false;
+        this._snappedOpenPathEndpointTarget = null;
+        this._dragConnectionSourcePoint = null;
+        this._dragStartPointPosition = null;
+        this._dragSeparatedFromCoincidentEndpointPair = false;
+    }
     clearState() {
         this._pointerReleaseGeneration =
             (this._pointerReleaseGeneration ?? 0) + 1;
@@ -10025,24 +10072,14 @@ export class OutlineEditor {
         this.drawingData = null;
         this.selectedPoints = [];
         this.selectedSidebearingHandle = null;
-        this.hoveredPointIndex = null;
-        this.hoveredPathSegment = null;
-        this.hoveredAddPointPreview = null;
-        this.hoveredCommandCurvePreview = null;
+        this.clearHoverState();
         this.altKeyPressed = false;
         this.cmdKeyPressed = false;
-        this.hoveredSidebearingHandle = null;
         this.resetInteractionState();
         this.isSlidingSmoothPointAlongCurve = false;
         this.isSnappedToCloseOpenPath = false;
         this.selectedGuideHandle = null;
-        this.hoveredGuideHandle = null;
-        this.activeSnapTarget = null;
-        this.snapDraggedNaturalPos = null;
-        this._snapDragStartMouseX = null;
-        this._snapDragStartMouseY = null;
-        this._snapDragStartNodePos = null;
-        this._snapCandidateCache = null;
+        this.clearSnapDragState();
         this._lastDragSaveTime = 0;
         this._lastPropertyPanelUpdateTime = 0;
         this.cancelPendingDragMetricsUpdate();
@@ -10309,17 +10346,9 @@ export class OutlineEditor {
         this.selectedSidebearingHandle = null;
         this.selectedGuideHandle = null;
         this.hoveredPointIndex = null;
-        this.hoveredPathSegment = null;
-        this.hoveredAnchorIndex = null;
-        this.hoveredComponentIndex = null;
-        this.hoveredSidebearingHandle = null;
-        this.hoveredGuideHandle = null;
-        this.hoveredResizeHandle = null;
+        this.clearHoverState(true);
         this.flushTransientAnchorKeyboardCommit();
         this.selectedTransientAnchor = null;
-        this.hoveredAddPointPreview = null;
-        this.hoveredCommandCurvePreview = null;
-        this.hoveredGlyphIndex = -1;
         this.selectionResizeSnapshot = null;
         this.isResizingSelection = false;
         this.glyphCanvas.updatePropertyPanel();
@@ -12770,12 +12799,7 @@ export class OutlineEditor {
         this.lastGlyphY = null;
         this._shiftDragOriginX = null;
         this._shiftDragOriginY = null;
-        this.activeSnapTarget = null;
-        this.snapDraggedNaturalPos = null;
-        this._snapDragStartMouseX = null;
-        this._snapDragStartMouseY = null;
-        this._snapDragStartNodePos = null;
-        this._snapCandidateCache = null;
+        this.clearSnapDragState();
     }
     /**
      * The first pointer sample of a drag is the selection's origin. Shift
@@ -13077,12 +13101,7 @@ export class OutlineEditor {
         this._hasMoved = false;
         this._preDragDesc = null;
         this.selectionResizeSnapshot = null;
-        this.isSlidingSmoothPointAlongCurve = false;
-        this.isSnappedToCloseOpenPath = false;
-        this._snappedOpenPathEndpointTarget = null;
-        this._dragConnectionSourcePoint = null;
-        this._dragStartPointPosition = null;
-        this._dragSeparatedFromCoincidentEndpointPair = false;
+        this.resetDragTeardownFlags();
         this._pointDragDeltaX = 0;
         this._componentDragDeltaX = 0;
         this._pendingSidebearingBackgroundDeltaX = 0;
@@ -13492,12 +13511,7 @@ export class OutlineEditor {
         };
         if (!endingAnchorDrag && !endingSidebearingDrag)
             this.resetInteractionState();
-        this.isSlidingSmoothPointAlongCurve = false;
-        this.isSnappedToCloseOpenPath = false;
-        this._snappedOpenPathEndpointTarget = null;
-        this._dragConnectionSourcePoint = null;
-        this._dragStartPointPosition = null;
-        this._dragSeparatedFromCoincidentEndpointPair = false;
+        this.resetDragTeardownFlags();
         this.lastPointDragShiftKey = null;
         this._pointDragPreserveHandlePositions = false;
         this._offCurveAltDragConstraint = null;

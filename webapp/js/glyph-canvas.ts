@@ -1662,6 +1662,7 @@ class GlyphCanvas {
     }
     private _fontModelSyncRafId: number | null = null;
     _lastCompiledAxesSignature: string | null = null;
+    _lastCompiledSubsetKey: string | null = null;
     private handleFontModelSync = (): void => {
         this.invalidateTextModeKerningOverlayCache();
         this.scheduleSparseTextCompileIfNeeded();
@@ -4058,6 +4059,7 @@ class GlyphCanvas {
     resetForOpenedFontReplacement(): void {
         this.initialFontLoaded = false;
         this._lastCompiledAxesSignature = null;
+        this._lastCompiledSubsetKey = null;
         this.glyphSelectionSequence++;
         this.textChangeLastSubsetKey = '';
         latestAppliedEditingRevision = -1;
@@ -6175,8 +6177,32 @@ class GlyphCanvas {
             options.drawingId
         );
     }
+    private async commitAddDrawingItem(options: {
+        activeDrawing: Drawing;
+        glyphName: string;
+        targetDrawings: Drawing[];
+        label: string;
+        compileChangeSource: string;
+        kind: 'component' | 'anchor';
+        mutate: () => void;
+        beforeFinalize: () => void;
+    }): Promise<void> {
+        await this.commitAndFinalizeDrawingMutation({
+            label: options.label,
+            compileChangeSource: options.compileChangeSource,
+            kind: options.kind,
+            drawingId: options.activeDrawing.id ?? null,
+            recomputeGlyphName: options.glyphName,
+            structuralTargets: this.buildStructuralDrawingTargets(
+                options.glyphName,
+                options.targetDrawings
+            ),
+            mutate: options.mutate,
+            beforeFinalize: options.beforeFinalize
+        });
+    }
     /**
-     * Insert a component at the origin and select it.
+     * Insert a component and select it.
      */
     private async addComponentToDrawing(
         drawing: Drawing,
@@ -6189,16 +6215,13 @@ class GlyphCanvas {
             activeDrawing,
             ...(activeDrawing._getLinkedDrawings?.() || [])
         ];
-        await this.commitAndFinalizeDrawingMutation({
+        await this.commitAddDrawingItem({
+            activeDrawing,
+            glyphName,
+            targetDrawings,
             label: 'Add component',
             compileChangeSource: 'keyboard-outline',
             kind: 'component',
-            drawingId: activeDrawing.id ?? null,
-            recomputeGlyphName: glyphName,
-            structuralTargets: this.buildStructuralDrawingTargets(
-                glyphName,
-                targetDrawings
-            ),
             mutate: () => {
                 for (const targetDrawing of targetDrawings)
                     targetDrawing.addComponent(reference);
@@ -6241,16 +6264,13 @@ class GlyphCanvas {
         const targetDrawings = [activeDrawing, ...linkedDrawings];
         const roundedX = Math.round(position.x);
         const roundedY = Math.round(position.y);
-        await this.commitAndFinalizeDrawingMutation({
+        await this.commitAddDrawingItem({
+            activeDrawing,
+            glyphName,
+            targetDrawings,
             label: 'Add anchor',
             compileChangeSource: 'keyboard-anchor',
             kind: 'anchor',
-            drawingId: activeDrawing.id ?? null,
-            recomputeGlyphName: glyphName,
-            structuralTargets: this.buildStructuralDrawingTargets(
-                glyphName,
-                targetDrawings
-            ),
             mutate: () => {
                 for (const targetDrawing of targetDrawings)
                     targetDrawing.addAnchor(roundedX, roundedY, name);
@@ -7223,41 +7243,29 @@ class GlyphCanvas {
                 removable: true
             }))
         ];
+        const readSideKerningValue = (
+            optionKey: string,
+            otherKey: string
+        ): number | null =>
+            side === 'first'
+                ? getKerningPairValue(kerning!, optionKey, otherKey)
+                : getKerningPairValue(kerning!, otherKey, optionKey);
         return options.map((option) => {
             let participates = false;
             let compatible = false;
             if (kerning) {
                 for (const oppositeKey of oppositeKeys) {
-                    const value =
-                        side === 'first'
-                            ? getKerningPairValue(
-                                  kerning,
-                                  option.key,
-                                  oppositeKey
-                              )
-                            : getKerningPairValue(
-                                  kerning,
-                                  oppositeKey,
-                                  option.key
-                              );
+                    const value = readSideKerningValue(option.key, oppositeKey);
                     if (value !== null && value !== 0) {
                         participates = true;
                         break;
                     }
                 }
                 if (selectedOppositeKey) {
-                    const selectedValue =
-                        side === 'first'
-                            ? getKerningPairValue(
-                                  kerning,
-                                  option.key,
-                                  selectedOppositeKey
-                              )
-                            : getKerningPairValue(
-                                  kerning,
-                                  selectedOppositeKey,
-                                  option.key
-                              );
+                    const selectedValue = readSideKerningValue(
+                        option.key,
+                        selectedOppositeKey
+                    );
                     compatible = selectedValue !== null && selectedValue !== 0;
                 }
             }
@@ -11040,20 +11048,21 @@ function setupFontLoadingListener() {
                     Number.isFinite(latestRequestedRevision) &&
                     incomingRevision < latestRequestedRevision
                 ) {
+                    // PM-27: A newer compile is already in flight and owns
+                    // the idle view lock; do not clear it prematurely.
                     timelineMark(
                         'canvas.editingFontCompiled.skippedSupersededRevision'
                     );
-                    clearStuckIdleViewLock();
                     return;
                 }
                 if (
                     Number.isFinite(incomingRevision) &&
                     incomingRevision < latestAppliedEditingRevision
                 ) {
+                    // PM-27: Do not clear idle view lock on out-of-order result.
                     timelineMark(
                         'canvas.editingFontCompiled.skippedOutOfOrderRevision'
                     );
-                    clearStuckIdleViewLock();
                     return;
                 }
                 console.log(
@@ -11297,23 +11306,51 @@ function setupFontLoadingListener() {
                         gc._lastCompiledAxesSignature !== null &&
                         gc._lastCompiledAxesSignature === currentAxesSignature;
                     gc._lastCompiledAxesSignature = currentAxesSignature;
+                    const currentSubsetKey =
+                        typeof detail?.subsetKey === 'string'
+                            ? detail.subsetKey
+                            : Array.isArray(detail?.subsetGlyphs)
+                              ? detail.subsetGlyphs.join('\u001f')
+                              : null;
+                    const subsetKeyUnchanged =
+                        currentSubsetKey !== null &&
+                        gc._lastCompiledSubsetKey === currentSubsetKey;
+                    gc._lastCompiledSubsetKey = currentSubsetKey;
                     const setFontSpanId = timelineSpanStart(
                         'canvas.editingFontCompiled.setFont'
                     );
-                    await window.glyphCanvas.setFont(arrayBuffer, {
-                        skipInitialShape: true,
-                        skipInitialShapeRender: true,
-                        skipAxesUIUpdate,
-                        // The deferred sidebearing path owns the one final
-                        // anchored render after recomposition, and post-load
-                        // full compiles defer properties UI until post-paint
-                        // rAF so shaping and painting land first.
-                        skipPropertiesUIUpdate:
-                            isDragActive ||
-                            deferredCommittedSidebearingRender ||
-                            deferredIdleViewLock ||
-                            deferPropertiesUiUpdate
-                    });
+                    // PM-39: Steady-state full compiles with unchanged axes can
+                    // swap HarfBuzz bytes synchronously without awaiting
+                    // setFont() or re-parsing the TTF `post` table when the
+                    // subset is unchanged.
+                    if (
+                        gc.initialFontLoaded &&
+                        skipAxesUIUpdate &&
+                        gc.textRunEditor?.hb &&
+                        isStartupStateReady()
+                    ) {
+                        gc.textChangeLastSubsetKey = '';
+                        swapCompiledFontBytes(fontBytesArray, {
+                            skipRebuildNameToGid:
+                                subsetKeyUnchanged &&
+                                gc.textRunEditor.editingFontNameToGid.size > 0
+                        });
+                    } else {
+                        await window.glyphCanvas.setFont(arrayBuffer, {
+                            skipInitialShape: true,
+                            skipInitialShapeRender: true,
+                            skipAxesUIUpdate,
+                            // The deferred sidebearing path owns the one final
+                            // anchored render after recomposition, and post-load
+                            // full compiles defer properties UI until post-paint
+                            // rAF so shaping and painting land first.
+                            skipPropertiesUIUpdate:
+                                isDragActive ||
+                                deferredCommittedSidebearingRender ||
+                                deferredIdleViewLock ||
+                                deferPropertiesUiUpdate
+                        });
+                    }
                     timelineSpanEnd(setFontSpanId);
                     timelineMark('canvas.editingFontCompiled.fontApplied');
                     console.log(
@@ -11332,15 +11369,21 @@ function setupFontLoadingListener() {
                         if (deferredIdleViewLock)
                             gc.consumeIdleViewLockAfterReshape();
                         gc.render();
-                        if (deferredCommittedSidebearingRender)
+                        if (deferredCommittedSidebearingRender) {
                             gc.outlineEditor.clearPendingSidebearingBboxCenterAnchor();
-                        void gc.updatePropertiesUI({
-                            skipAutoSelectMatchingDrawing: true
-                        });
+                            void gc.updatePropertiesUI({
+                                skipAutoSelectMatchingDrawing: true
+                            });
+                        } else {
+                            scheduleDeferredPropertiesUiUpdate();
+                        }
                         timelineMark(
                             'canvas.editingFontCompiled.committedSidebearingRenderCompleted'
                         );
-                    } else gc.requestRepaintAfterCompile();
+                    } else
+                        gc.requestRepaintAfterCompile({
+                            immediate: !gc.shouldDeferCanvasPaint()
+                        });
                     if (!isSidebearingSession && gc.hasPendingIdleViewLock())
                         gc.consumeIdleViewLockAfterReshape();
                     gc.renderSuppressed = false;

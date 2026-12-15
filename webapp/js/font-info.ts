@@ -1119,9 +1119,7 @@ function cloneStationRecord(station: Babelfont.Master): Babelfont.Master {
             ? cloneJsonValue(station.guides)
             : undefined,
         custom_ot_values: station.custom_ot_values
-            ? ({
-                  ...station.custom_ot_values
-              } as Babelfont.CustomOTValues)
+            ? cloneJsonValue(station.custom_ot_values)
             : undefined,
         format_specific: station.format_specific
             ? cloneJsonValue(station.format_specific)
@@ -1136,9 +1134,9 @@ function cloneAxisRecord(axis: Babelfont.Axis): Babelfont.Axis {
         map: axis.map
             ? axis.map.map(([u, d]) => [u, d] as [number, number])
             : undefined,
-        values: axis.values ? [...axis.values] : undefined,
+        values: axis.values ? cloneJsonValue(axis.values) : undefined,
         format_specific: axis.format_specific
-            ? { ...axis.format_specific }
+            ? cloneJsonValue(axis.format_specific)
             : undefined
     };
 }
@@ -1150,7 +1148,10 @@ function cloneInstanceRecord(instance: Babelfont.Instance): Babelfont.Instance {
         location: cloneNumericRecord(
             instance.location as Record<string, number> | undefined
         ),
-        custom_names: { ...(instance.custom_names ?? {}) }
+        custom_names: { ...(instance.custom_names ?? {}) },
+        format_specific: instance.format_specific
+            ? cloneJsonValue(instance.format_specific)
+            : undefined
     };
 }
 

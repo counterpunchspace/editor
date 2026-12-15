@@ -78,6 +78,7 @@ declare global {
                       | null
               ) => Promise<void>)
             | undefined;
+        getCommittedChangeRefreshPromise?: () => Promise<void>;
         getHistoryUndoContext:
             | (() => {
                   scope:

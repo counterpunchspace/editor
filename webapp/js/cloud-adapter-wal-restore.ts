@@ -12,6 +12,7 @@
  * does not fit once the room’s complete state is in is a real gap.
  */
 import * as Y from './rust-yrs';
+import { isCompleteDocumentStateV1 } from './rust-yrs';
 import { recordCollabTrace } from './collab-trace';
 import { ClockGapError, assertUpdateIntegrates } from './yjs-update-integrity';
 
@@ -60,9 +61,17 @@ export function classifyUnsentRow(
     doc: Y.Doc | null,
     update: Uint8Array,
     documentId: string,
-    _docState?: Map<number, number>
+    _docState?: Map<number, number>,
+    options?: { final?: boolean }
 ): { verdict: UnsentRowVerdict; gap?: ClockGapError } {
     if (!doc) {
+        if (
+            options?.final === true &&
+            update?.byteLength &&
+            isCompleteDocumentStateV1(update, documentId)
+        ) {
+            return { verdict: 'applicable' };
+        }
         return { verdict: 'waiting' };
     }
     if (!update?.byteLength) {
@@ -108,6 +117,7 @@ export function applyUnsentRowsInOrder<T>(
          * applies in order and the engine's own gate decides.
          */
         inspectable?: boolean;
+        final?: boolean;
         update: (row: T) => Uint8Array;
         apply: (row: T, update: Uint8Array) => void;
     }
@@ -133,7 +143,9 @@ export function applyUnsentRowsInOrder<T>(
         const { verdict, gap } = classifyUnsentRow(
             currentDoc,
             update,
-            options.documentId
+            options.documentId,
+            undefined,
+            { final: options.final }
         );
         if (verdict === 'integrated') {
             result.skipped.push(row);

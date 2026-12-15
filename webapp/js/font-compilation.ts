@@ -1555,6 +1555,7 @@ export class FontCompilation {
      * invalidate derived caches — zero Yjs bytes sent, zero worker Y.Doc or
      * `FONT_CACHE` allocation.
      */
+    private _inFlightSyncSharedFontCount = 0;
     async syncSharedFont(options?: {
         changedGlyphs?: string[];
         metaChanged?: boolean;
@@ -1577,20 +1578,30 @@ export class FontCompilation {
         }
         const { epoch, replaceEpoch: rep } = this._workerDocCacheState;
         const syncWork = (async () => {
-            await this.ensureInitialized();
+            if (!this.isInitialized || !this.worker) {
+                await this.ensureInitialized();
+            }
             if (!this.isWorkerDocCacheEpochCurrent(epoch, rep)) return;
-            const result = await this.sendMessage(
-                {
-                    type: 'syncSharedFont',
-                    changedGlyphs: options?.changedGlyphs ?? [],
-                    metaChanged: options?.metaChanged ?? false
-                },
-                undefined,
-                { skipSyncTracking: true }
-            );
-            if (result?.error) {
-                throw new Error(
-                    `Failed to sync shared font on worker: ${result.error}`
+            this._inFlightSyncSharedFontCount += 1;
+            try {
+                const result = await this.sendMessage(
+                    {
+                        type: 'syncSharedFont',
+                        changedGlyphs: options?.changedGlyphs ?? [],
+                        metaChanged: options?.metaChanged ?? false
+                    },
+                    undefined,
+                    { skipSyncTracking: true }
+                );
+                if (result?.error) {
+                    throw new Error(
+                        `Failed to sync shared font on worker: ${result.error}`
+                    );
+                }
+            } finally {
+                this._inFlightSyncSharedFontCount = Math.max(
+                    0,
+                    this._inFlightSyncSharedFontCount - 1
                 );
             }
         })();
@@ -2444,6 +2455,7 @@ export class FontCompilation {
         options?: {
             skipSyncTracking?: boolean;
             mutationStarted?: boolean;
+            skipStateMachine?: boolean;
             timeoutMs?: number;
             timeoutMessage?: string;
         }
@@ -2471,7 +2483,7 @@ export class FontCompilation {
                         preserveLocalFont: true
                     }),
                     undefined,
-                    { skipSyncTracking: true, mutationStarted: true }
+                    { skipSyncTracking: true, skipStateMachine: true }
                 );
                 try {
                     return await this.sendMessage(data, transfer, {
@@ -2564,14 +2576,16 @@ export class FontCompilation {
             }
         }
         const documentMutationType: WorkerDocumentMutationType | null =
-            messageType === 'storeFontJson' ||
-            messageType === 'seedYdoc' ||
-            messageType === 'syncSharedFont' ||
-            messageType === 'replaceYdocDocuments' ||
-            messageType === 'unloadYdocDocuments' ||
-            messageType === 'applyYjsUpdate'
-                ? messageType
-                : null;
+            options?.skipStateMachine === true
+                ? null
+                : messageType === 'storeFontJson' ||
+                    messageType === 'seedYdoc' ||
+                    messageType === 'syncSharedFont' ||
+                    messageType === 'replaceYdocDocuments' ||
+                    messageType === 'unloadYdocDocuments' ||
+                    messageType === 'applyYjsUpdate'
+                  ? messageType
+                  : null;
         const isDocumentMutation = documentMutationType !== null;
         if (documentMutationType) {
             // These messages mutate the Rust worker's document/cache state and
@@ -3087,7 +3101,29 @@ export class FontCompilation {
                 this._docSyncPendingCount === 0 &&
                 this._queuedWorkerDocumentReplaces.size === 0 &&
                 this.getCurrentEpochReplaceFlush() === null;
-            if (!workerDocReadySynchronously) {
+            // PM-38: Worker.postMessage is strictly FIFO. When the only
+            // pending worker mutation is an already-posted `syncSharedFont`
+            // (after synchronous `publishRustDocToSharedActiveFont`), we can
+            // pipeline `compileEditingCached` directly behind it without
+            // waiting for `syncSharedFont`'s reply on the main thread.
+            const canPipelineBehindPostedSyncSharedFont =
+                this.isSharedMemoryUnifiedMode() &&
+                this.isInitialized &&
+                this.worker !== null &&
+                this._workerDocCacheState.kind === 'mutating' &&
+                this._workerDocCacheState.seeded &&
+                this._workerDocCacheState.queuedMirrors === 0 &&
+                this._inFlightSyncSharedFontCount > 0 &&
+                this._inFlightSyncSharedFontCount ===
+                    this._workerDocCacheState.inFlight &&
+                this._docSyncPendingCount ===
+                    this._inFlightSyncSharedFontCount &&
+                this._queuedWorkerDocumentReplaces.size === 0 &&
+                this.getCurrentEpochReplaceFlush() === null;
+            if (
+                !workerDocReadySynchronously &&
+                !canPipelineBehindPostedSyncSharedFont
+            ) {
                 await this.requireWorkerDocumentReadyForCompile(
                     'Editing compile requires a ready worker Yjs document; full babelfont JSON fallback is disabled'
                 );

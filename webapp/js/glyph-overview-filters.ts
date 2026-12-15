@@ -757,9 +757,16 @@ export class GlyphOverviewFilterManager {
     ): Promise<void> {
         if (batch.changes.length === 0 || !window.currentFontModel) return;
         this.glyphDataCache = null;
+        const changedEventTypes = new Set(batch.changes.map((c) => c.type));
+        const subscribedPlugins = this.getAllLoadedPlugins().filter((plugin) =>
+            plugin.eventTypes.some((eventType) =>
+                changedEventTypes.has(eventType)
+            )
+        );
+        if (subscribedPlugins.length === 0) return;
         const generation = this.openGeneration;
         let sliceStart = performance.now();
-        for (const plugin of this.getAllLoadedPlugins()) {
+        for (const plugin of subscribedPlugins) {
             if (generation !== this.openGeneration) return;
             const changed = await this.applyCommittedChanges(
                 plugin,
@@ -845,11 +852,17 @@ export class GlyphOverviewFilterManager {
         }
         return changes;
     }
+    private hasCompatibilitySubscriber(): boolean {
+        return this.getAllLoadedPlugins().some((p) =>
+            p.eventTypes.includes('glyph.compatibility.changed')
+        );
+    }
     /** Recheck outline compatibility and emit `glyph.compatibility.changed` on toggles. */
     private collectCompatibilityToggleChanges(
         glyphNames: Iterable<string>,
         recheckAllGlyphs: boolean
     ): GlyphFilterChange[] {
+        if (!this.hasCompatibilitySubscriber()) return [];
         return this.collectGlyphBooleanToggles(
             recheckAllGlyphs ? 'all' : glyphNames,
             this.glyphCompatibilityByName,

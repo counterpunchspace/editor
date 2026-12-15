@@ -2603,7 +2603,7 @@ export class WindowSync {
                 const packet = kept[index];
                 const update = toUint8Array(packet.update);
                 const doc = documentInstanceOf(this._bridge, documentId);
-                if (!doc) {
+                if (!doc && !isCompleteDocumentStateV1(update, documentId)) {
                     // Document was unloaded while read-only: prepend remaining
                     // kept packets ahead of any newer deltas already waiting in
                     // `_heldUntilLoaded` so hydration applies them in arrival order.
@@ -2621,7 +2621,7 @@ export class WindowSync {
                     }
                     return;
                 }
-                if (unsentRowIsIntegrated(doc, update)) skipped += 1;
+                if (doc && unsentRowIsIntegrated(doc, update)) skipped += 1;
                 else {
                     this._bridge.applyRemoteUpdate(
                         update,

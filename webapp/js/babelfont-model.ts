@@ -356,12 +356,6 @@ const METRIC_UPDATE_EPSILON = 0.01;
 let suppressModelRecordingDepth = 0;
 let suppressMetricsKeyRecomputeDepth = 0;
 
-type AutomaticCompositionAnchorPoint = {
-    name: string;
-    x: number;
-    y: number;
-};
-
 type AutomaticCompositionSourceAnchor = {
     name: string;
     x: number;
@@ -1869,17 +1863,20 @@ function runDirectRustCascadeOnDrawing(
     return true;
 }
 
+function isModelRecordingSuppressed(owner?: ModelBase): boolean {
+    return (
+        suppressModelRecordingDepth > 0 ||
+        Boolean(owner && !isModelTrackChangesEnabled(owner))
+    );
+}
+
 function recordPathChangeAndMarkDirty(
     path: (string | number)[],
     oldVal: unknown,
     newVal: unknown,
     owner?: ModelBase
 ): void {
-    if (
-        suppressModelRecordingDepth > 0 ||
-        (owner && !isModelTrackChangesEnabled(owner))
-    )
-        return;
+    if (isModelRecordingSuppressed(owner)) return;
     const bridge = getPatchSyncEngine();
     if (bridgeHasRecording(bridge) && path.length > 0) {
         const last = path[path.length - 1];
@@ -1895,11 +1892,7 @@ function recordGranularNodesChange(
     newNodes: Babelfont.Node[],
     owner?: ModelBase
 ): void {
-    if (
-        suppressModelRecordingDepth > 0 ||
-        (owner && !isModelTrackChangesEnabled(owner))
-    )
-        return;
+    if (isModelRecordingSuppressed(owner)) return;
     const bridge = getPatchSyncEngine();
     if (!bridgeHasRecording(bridge)) {
         markFontDirty();
@@ -2065,11 +2058,7 @@ function recordMutationAndMarkDirty(
     value: unknown,
     owner?: ModelBase
 ): void {
-    if (
-        suppressModelRecordingDepth > 0 ||
-        (owner && !isModelTrackChangesEnabled(owner))
-    )
-        return;
+    if (isModelRecordingSuppressed(owner)) return;
     const bridge = getPatchSyncEngine();
     const method = kind === 'add' ? 'recordAdd' : 'recordRemove';
     if (bridge && typeof (bridge as any)[method] === 'function') {
@@ -2957,6 +2946,21 @@ abstract class ModelBase<TData = Unsafe, TParent = Unsafe> {
         segments.reverse();
         return segments.flat();
     }
+    getPluginSetting(pluginId: string, settingId: string): unknown {
+        return readPluginSettingValue(this, pluginId, settingId);
+    }
+    setPluginSetting(
+        pluginId: string,
+        settingId: string,
+        value: unknown
+    ): void {
+        writePluginSettingInTransaction(
+            this as unknown as Font | Drawing,
+            pluginId,
+            settingId,
+            value
+        );
+    }
 }
 
 abstract class ArrayElementBase<
@@ -2996,14 +3000,30 @@ abstract class ArrayElementBase<
     }
 }
 
-export class Node extends ArrayElementBase<Babelfont.Node, Path> {
+abstract class SelectableArrayElementBase<
+    TData extends { id?: string } = Unsafe,
+    TParent = Unsafe
+> extends ArrayElementBase<TData, TParent> {
     get id(): string | undefined {
         return this.data.id;
     }
+    protected abstract _isSelected(): boolean;
+    get selected(): boolean {
+        return this._isSelected();
+    }
+    set selected(value: boolean) {
+        setSelectableObjectSelected(
+            this as unknown as Node | Component | Anchor,
+            value
+        );
+    }
+}
+
+export class Node extends SelectableArrayElementBase<Babelfont.Node, Path> {
     getPathSegment(): (string | number)[] {
         return ['nodes', this._index];
     }
-    get selected(): boolean {
+    protected _isSelected(): boolean {
         const contourIndex = getPathIndex(this, 'shapes');
         const nodeIndex = getPathIndex(this, 'nodes');
         if (contourIndex === null || nodeIndex === null) return false;
@@ -3014,9 +3034,6 @@ export class Node extends ArrayElementBase<Babelfont.Node, Path> {
                     point.nodeIndex === nodeIndex
             )
         );
-    }
-    set selected(value: boolean) {
-        setSelectableObjectSelected(this, value);
     }
     private _setCoordinate(axis: 'x' | 'y', value: number): void {
         assertModelMutationAllowed();
@@ -4121,24 +4138,21 @@ function componentShapeResolver(
     };
 }
 
-export class Component extends ArrayElementBase<ComponentData, Shape> {
-    get id(): string | undefined {
-        return this.data.id;
-    }
+export class Component extends SelectableArrayElementBase<
+    ComponentData,
+    Shape
+> {
     getPathSegment(): (string | number)[] {
         // When wrapped by Shape.asComponent(), Shape already provides ['shapes', idx]
         if (this._parentObject instanceof Shape) return [];
         return ['shapes', this._index];
     }
-    get selected(): boolean {
+    protected _isSelected(): boolean {
         const shapeIndex = getPathIndex(this, 'shapes');
         if (shapeIndex === null) return false;
         return getSelectableObjectSelected(this, (outlineEditor) =>
             (outlineEditor.selectedComponents || []).includes(shapeIndex)
         );
-    }
-    set selected(value: boolean) {
-        setSelectableObjectSelected(this, value);
     }
     get reference(): string {
         return this.data.reference;
@@ -4295,22 +4309,16 @@ export class Component extends ArrayElementBase<ComponentData, Shape> {
     }
 }
 
-export class Anchor extends ArrayElementBase<AnchorData, Drawing> {
-    get id(): string | undefined {
-        return this.data.id;
-    }
+export class Anchor extends SelectableArrayElementBase<AnchorData, Drawing> {
     getPathSegment(): (string | number)[] {
         return ['anchors', this._index];
     }
-    get selected(): boolean {
+    protected _isSelected(): boolean {
         const anchorIndex = getPathIndex(this, 'anchors');
         if (anchorIndex === null) return false;
         return getSelectableObjectSelected(this, (outlineEditor) =>
             (outlineEditor.selectedAnchors || []).includes(anchorIndex)
         );
-    }
-    set selected(value: boolean) {
-        setSelectableObjectSelected(this, value);
     }
     private _setCoord(axis: 'x' | 'y', value: number): void {
         assertModelMutationAllowed();
@@ -4446,14 +4454,14 @@ function removeGuideFromOwner(
     }
 }
 
-export class Guide extends ArrayElementBase<GuideData, Drawing | Station> {
-    get id(): string | undefined {
-        return this.data.id;
-    }
+export class Guide extends SelectableArrayElementBase<
+    GuideData,
+    Drawing | Station
+> {
     getPathSegment(): (string | number)[] {
         return ['guides', this._index];
     }
-    get selected(): boolean {
+    protected _isSelected(): boolean {
         const outlineEditor = getOutlineEditorSelectionController();
         const guideIndex = getPathIndex(this, 'guides');
         const parent = this.parent();
@@ -4475,6 +4483,9 @@ export class Guide extends ArrayElementBase<GuideData, Drawing | Station> {
             );
         }
         return false;
+    }
+    get selected(): boolean {
+        return this._isSelected();
     }
     set selected(value: boolean) {
         assertModelMutationAllowed();
@@ -6478,16 +6489,6 @@ export class Drawing extends ArrayElementBase {
     set location(value: DesignspaceLocation | undefined) {
         this._setDataProp('location', value);
     }
-    getPluginSetting(pluginId: string, settingId: string): unknown {
-        return readPluginSettingValue(this, pluginId, settingId);
-    }
-    setPluginSetting(
-        pluginId: string,
-        settingId: string,
-        value: unknown
-    ): void {
-        writePluginSettingInTransaction(this, pluginId, settingId, value);
-    }
     addShape(shape: Babelfont.Shape): Shape {
         assertModelMutationAllowed();
         return this.withFingerprintChangeEvent(() => {
@@ -7570,6 +7571,14 @@ export class Glyph extends ArrayElementBase {
     private _drawingWrappersLayersRef: Unsafe[] | null = null;
     private _drawingWrappersSignature: string | null = null;
     private _drawingWrappersDocRev: number = -1;
+    /** Evict cached Drawing/Shape/Node wrappers when evicted from Font's LRU. */
+    _evictDrawingWrappersCache(): void {
+        this._drawingWrappers = null;
+        this._drawingWrappersReadOnly = null;
+        this._drawingWrappersLayersRef = null;
+        this._drawingWrappersSignature = null;
+        this._drawingWrappersDocRev = -1;
+    }
     private getGlobalSidebearingKey(side: SidebearingSide): string | undefined {
         return normalizeMetricsKeyValue(
             getModelFormatSpecific(this)?.[
@@ -8019,6 +8028,9 @@ export class Glyph extends ArrayElementBase {
                 this._drawingWrappersLayersRef = layersProxy;
                 this._drawingWrappersSignature = null;
                 this._drawingWrappersDocRev = rev;
+                (
+                    this.parent() as Font | undefined
+                )?._noteGlyphDrawingWrappersHydrated?.(this);
                 return readOnly;
             }
         }
@@ -8052,6 +8064,7 @@ export class Glyph extends ArrayElementBase {
                 );
                 this._drawingWrappersLayersRef = drawingsData;
                 this._drawingWrappersSignature = null;
+                font?._noteGlyphDrawingWrappersHydrated?.(this);
             }
             return this._drawingWrappersReadOnly!;
         }
@@ -8192,6 +8205,7 @@ export class Glyph extends ArrayElementBase {
         this._drawingWrappersReadOnly = readOnly;
         this._drawingWrappersLayersRef = drawingsData;
         this._drawingWrappersSignature = sig;
+        font?._noteGlyphDrawingWrappersHydrated?.(this);
         return readOnly;
     }
     get exported(): boolean | undefined {
@@ -9278,6 +9292,8 @@ type GlyphCodepointIndexEntry = {
 const glyphCodepointIndexCache = new WeakMap<Font, GlyphCodepointIndexEntry>();
 
 export class Font extends ModelBase {
+    private static readonly MAX_HYDRATED_DRAWING_WRAPPER_GLYPHS = 32;
+    private _hydratedDrawingWrapperGlyphs: Set<Glyph> = new Set();
     private _glyphWrappers: Glyph[] | null = null;
     private _glyphsReadOnlySource: Glyph[] | null = null;
     private _glyphsReadOnly: Glyph[] | null = null;
@@ -9322,6 +9338,20 @@ export class Font extends ModelBase {
     }
     get docHandle(): number {
         return this._docHandle;
+    }
+    _noteGlyphDrawingWrappersHydrated(glyph: Glyph): void {
+        this._hydratedDrawingWrapperGlyphs.delete(glyph);
+        this._hydratedDrawingWrapperGlyphs.add(glyph);
+        while (
+            this._hydratedDrawingWrapperGlyphs.size >
+            Font.MAX_HYDRATED_DRAWING_WRAPPER_GLYPHS
+        ) {
+            const oldest = this._hydratedDrawingWrapperGlyphs.values().next()
+                .value as Glyph | undefined;
+            if (!oldest) break;
+            this._hydratedDrawingWrapperGlyphs.delete(oldest);
+            oldest._evictDrawingWrappersCache();
+        }
     }
     getRustDocView(): Babelfont.Font {
         return createRustDocRootView<Babelfont.Font>(this._docHandle);
@@ -10171,16 +10201,6 @@ export class Font extends ModelBase {
     }
     set second_kern_groups(value: Record<string, string[]> | undefined) {
         this._setKernGroups('second', value);
-    }
-    getPluginSetting(pluginId: string, settingId: string): unknown {
-        return readPluginSettingValue(this, pluginId, settingId);
-    }
-    setPluginSetting(
-        pluginId: string,
-        settingId: string,
-        value: unknown
-    ): void {
-        writePluginSettingInTransaction(this, pluginId, settingId, value);
     }
     get counterpunchManagesFeatures(): boolean {
         const stored = this._doc().format_specific?.[AUTOMATIC_FEATURES_KEY];

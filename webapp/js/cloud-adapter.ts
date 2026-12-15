@@ -673,17 +673,24 @@ export class CloudAdapter {
         }
         state.needsVisibleRebaseline = needed;
     }
+    private _clearTransitionTimer<
+        T extends Record<K, ReturnType<typeof setTimeout> | null>,
+        K extends keyof T
+    >(holder: T, key: K, keep?: ReturnType<typeof setTimeout> | null): void {
+        if (clearTimerUnlessKept(holder[key], keep)) {
+            holder[key] = null as T[K];
+        }
+    }
     private _transitionTransferActivity(next: TransferActivityState): void {
         const prev = this._transferActivityState;
         if (prev === next) return;
-        if (
-            prev.kind === 'active' &&
-            clearTimerUnlessKept(
-                prev.timer,
+        if (prev.kind === 'active') {
+            this._clearTransitionTimer(
+                prev,
+                'timer',
                 next.kind === 'active' ? next.timer : null
-            )
-        )
-            prev.timer = null;
+            );
+        }
         this._transferActivityState = next;
     }
     get glyphRevisionFeedState(): GlyphRevisionFeedState {
@@ -692,17 +699,15 @@ export class CloudAdapter {
     private _transitionInitialSync(next: InitialSyncState): void {
         const prev = this._initialSyncState;
         if (prev === next) return;
-        if (
-            (prev.kind === 'awaiting-pages' ||
-                prev.kind === 'receiving-page') &&
-            clearTimerUnlessKept(
-                prev.timer,
+        if (prev.kind === 'awaiting-pages' || prev.kind === 'receiving-page') {
+            this._clearTransitionTimer(
+                prev,
+                'timer',
                 next.kind === 'awaiting-pages' || next.kind === 'receiving-page'
                     ? next.timer
                     : null
-            )
-        )
-            prev.timer = null;
+            );
+        }
         this._initialSyncState = next;
     }
     private _resetInitialSyncToAwaitingPages(): void {
@@ -750,13 +755,10 @@ export class CloudAdapter {
     private _transitionOutboundQueue(next: OutboundQueueState): void {
         const prev = this._outboundQueueState;
         if (prev === next) return;
-        if (prev.kind === 'transient-hold' && clearTimerUnlessKept(prev.timer))
-            prev.timer = null;
-        if (
-            prev.kind === 'sending-parted' &&
-            clearTimerUnlessKept(prev.parted.retryTimer)
-        )
-            prev.parted.retryTimer = null;
+        if (prev.kind === 'transient-hold')
+            this._clearTransitionTimer(prev, 'timer');
+        if (prev.kind === 'sending-parted')
+            this._clearTransitionTimer(prev.parted, 'retryTimer');
         this._outboundQueueState = next;
     }
     private _transitionOutboundToRemaining(
@@ -779,22 +781,20 @@ export class CloudAdapter {
     private _transitionLifecycle(next: ConnectionLifecycleState): void {
         const prev = this._lifecycleState;
         if (prev === next) return;
-        if (
-            prev.kind === 'reconnecting' &&
-            clearTimerUnlessKept(
-                prev.timer,
+        if (prev.kind === 'reconnecting') {
+            this._clearTransitionTimer(
+                prev,
+                'timer',
                 next.kind === 'reconnecting' ? next.timer : null
-            )
-        )
-            prev.timer = null;
-        if (
-            prev.kind === 'authenticating' &&
-            clearTimerUnlessKept(
-                prev.authTimer,
+            );
+        }
+        if (prev.kind === 'authenticating') {
+            this._clearTransitionTimer(
+                prev,
+                'authTimer',
                 next.kind === 'authenticating' ? next.authTimer : null
-            )
-        )
-            prev.authTimer = null;
+            );
+        }
         if (prev.kind !== 'stopped') {
             if (next.kind === 'stopped')
                 prev.abortController?.abort(next.reason);

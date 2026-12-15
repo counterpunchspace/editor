@@ -153,19 +153,8 @@ export interface JsonObject {
     [key: string]: JsonValue;
 }
 
-export type ModelData = Record<string, unknown>;
-
 export type RuntimeNodeData = Babelfont.Node & {
     type?: string;
     nodetype?: string;
     smooth?: boolean;
 };
-
-export type RuntimePathData = Omit<Babelfont.Path, 'nodes'> & {
-    nodes: RuntimeNodeData[];
-};
-
-export type RuntimeComponentData = Babelfont.Component;
-export type RuntimeAnchorData = Babelfont.Anchor;
-export type RuntimeGuideData = Babelfont.Guide;
-export type RuntimeLayerData = Babelfont.Layer;

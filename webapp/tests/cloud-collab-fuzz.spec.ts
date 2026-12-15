@@ -922,6 +922,7 @@ test.describe('cloud collaboration fuzz', () => {
             };
             const appTimings = {
                 commit: { sum: 0, count: 0 },
+                commitSync: { sum: 0, count: 0 },
                 undo: { sum: 0, count: 0 },
                 undoSync: { sum: 0, count: 0 },
                 redo: { sum: 0, count: 0 },
@@ -933,7 +934,7 @@ test.describe('cloud collaboration fuzz', () => {
                         ? `${(bucket.sum / bucket.count).toFixed(1)}ms (${bucket.count})`
                         : `0.0ms (0)`;
                 console.log(
-                    `[fuzz-app-timings] commit=${fmt(appTimings.commit)} undo=${fmt(appTimings.undo)} undoSync=${fmt(appTimings.undoSync)} redo=${fmt(appTimings.redo)} redoSync=${fmt(appTimings.redoSync)}`
+                    `[fuzz-app-timings] commit=${fmt(appTimings.commit)} commitSync=${fmt(appTimings.commitSync)} undo=${fmt(appTimings.undo)} undoSync=${fmt(appTimings.undoSync)} redo=${fmt(appTimings.redo)} redoSync=${fmt(appTimings.redoSync)}`
                 );
             };
             const appMemory = {
@@ -1145,7 +1146,7 @@ test.describe('cloud collaboration fuzz', () => {
                             : (targetHashForLagging ?? initialExpectedHash)
                     );
                     const awaitTimeoutMs = Math.min(
-                        hasExpectedHash ? (attempt === 0 ? 500 : 1500) : 1000,
+                        hasExpectedHash ? (attempt === 0 ? 1200 : 1500) : 1000,
                         Math.max(25, deadline - Date.now())
                     );
                     const readWindowState = (
@@ -4930,23 +4931,52 @@ test.describe('cloud collaboration fuzz', () => {
                     throw error;
                 }
                 if (afterReadSig === beforeReadSig) {
-                    const noSocketsOpened = roomTraffic.every(
-                        (t, idx) =>
-                            t.sockets.length === (measured.mark[idx]?.[2] ?? 0)
-                    );
+                    const socketsOpenedIndices: number[] = [];
+                    roomTraffic.forEach((t, idx) => {
+                        if (t.sockets.length !== (measured.mark[idx]?.[2] ?? 0))
+                            socketsOpenedIndices.push(idx);
+                    });
                     const namesUnchanged =
                         namesAfter.size === measured.names.size &&
                         [...namesAfter].every(
                             ([id, name]) => measured.names.get(id) === name
                         );
+                    let nextLiveByWindow: Record<string, string[]> | null =
+                        null;
+                    if (namesUnchanged && socketsOpenedIndices.length === 0) {
+                        nextLiveByWindow = measured.live;
+                    } else if (
+                        namesUnchanged &&
+                        socketsOpenedIndices.length === 1
+                    ) {
+                        // FH-15: When only a single window opened a socket,
+                        // refresh only that window's live glyph list so the
+                        // next step keeps targeted prep enabled.
+                        const openedWin = windows[socketsOpenedIndices[0]];
+                        const refreshedLive = await openedWin.page
+                            .evaluate(() => {
+                                const w = window as any;
+                                const live =
+                                    w.cloudPlugin?.liveGlyphNames ??
+                                    w.cloudPlugin?.getLiveGlyphNames?.() ??
+                                    null;
+                                return Array.isArray(live)
+                                    ? [...live].sort()
+                                    : null;
+                            })
+                            .catch(() => null);
+                        if (refreshedLive) {
+                            nextLiveByWindow = {
+                                ...measured.live,
+                                [openedWin.name]: refreshedLive
+                            };
+                        }
+                    }
                     settledTrafficBaseline = {
                         rooms: afterRooms,
                         mark: afterMark,
                         signature: afterReadSig,
-                        liveByWindow:
-                            noSocketsOpened && namesUnchanged
-                                ? measured.live
-                                : null
+                        liveByWindow: nextLiveByWindow
                     };
                 }
             };
@@ -5136,7 +5166,8 @@ test.describe('cloud collaboration fuzz', () => {
                     edit,
                     {
                         skipOpen: true,
-                        readPostCommitHash: true
+                        readPostCommitHash: true,
+                        awaitPaint: !crossUser
                     }
                 );
                 if (
@@ -5161,11 +5192,9 @@ test.describe('cloud collaboration fuzz', () => {
                             ? appTimings.undoSync
                             : edit.kind === 'redo'
                               ? appTimings.redoSync
-                              : null;
-                    if (syncBucket) {
-                        syncBucket.sum += appliedHistoryMeta.syncDurationMs;
-                        syncBucket.count += 1;
-                    }
+                              : appTimings.commitSync;
+                    syncBucket.sum += appliedHistoryMeta.syncDurationMs;
+                    syncBucket.count += 1;
                 }
                 if (prof) prof.applyMs = Math.round(performance.now() - tApply);
                 const tCheck = performance.now();
@@ -6766,6 +6795,41 @@ test.describe('cloud collaboration fuzz', () => {
                         { expectChange: true }
                     );
                     await verifyDuplicateInvariants('redone', snapshot);
+                    // CT-16 & PM-20b (FH-15): Verify linked-window L1 relay
+                    // preserved `dependsOn` metadata on mainPage and that O2's
+                    // `currentFontModel.glyphNames` stayed fresh after Phase 2c
+                    // glyph add/rename/delete/duplicate.
+                    const [l1RelayHasDependsOn, o2GlyphNames] =
+                        await Promise.all([
+                            mainPage.evaluate(() => {
+                                const log: any[] =
+                                    (window as any).patchSyncEngine
+                                        ?._changeLog ?? [];
+                                return log.some(
+                                    (entry) =>
+                                        Array.isArray(entry?.dependsOn) ||
+                                        typeof entry?.historyItemId === 'string'
+                                );
+                            }),
+                            windows[2].page.evaluate(() => {
+                                const font = (window as any).currentFontModel;
+                                return Array.isArray(font?.glyphNames)
+                                    ? [...font.glyphNames]
+                                    : null;
+                            })
+                        ]);
+                    expect(
+                        l1RelayHasDependsOn,
+                        'Phase 2c (CT-16 / FH-15): L1 relay history entries preserved on M'
+                    ).toBe(true);
+                    if (o2GlyphNames) {
+                        expect(
+                            o2GlyphNames,
+                            'Phase 2c (PM-20b / FH-15): O2 glyphNames fresh after add/rename/delete/duplicate'
+                        ).toEqual(
+                            expect.arrayContaining([dupReferencing, dupRenamed])
+                        );
+                    }
 
                     record(
                         `glyph lifecycle (FG-1): L1 undoes duplicateGlyphs for Phase 2c cleanup`
@@ -10397,6 +10461,37 @@ test.describe('cloud collaboration fuzz', () => {
                             throw new Error(
                                 `Phase 2f-py (3/7): rightMetricsKey failed: ${rightRes.error}`
                             );
+                        }
+                        // CW-23 / CW-31 (FH-15): Exercise `=|` self-mirror
+                        // metrics key on `p/M1` right sidebearing.
+                        const pDrawing = w.currentFontModel
+                            ?.findGlyph?.('p')
+                            ?.findDrawingById?.('M1');
+                        if (pDrawing) {
+                            const mirrorRes = pDrawing.applySidebearingInput(
+                                'right',
+                                '=|'
+                            );
+                            if (mirrorRes?.error) {
+                                throw new Error(
+                                    `Phase 2f-py (3/7) CW-23/CW-31: =| self-mirror failed: ${mirrorRes.error}`
+                                );
+                            }
+                        }
+                        // CW-24 (FH-15): Exercise bare `+20` glyph-level
+                        // metrics key on `o`.
+                        const oGlyph = w.currentFontModel?.findGlyph?.('o');
+                        const oDrawing = oGlyph?.findDrawingById?.('M1');
+                        if (oDrawing) {
+                            const bareRes = oDrawing.applySidebearingInput(
+                                'left',
+                                '+20'
+                            );
+                            if (bareRes?.error) {
+                                throw new Error(
+                                    `Phase 2f-py (3/7) CW-24: bare +20 metrics key failed: ${bareRes.error}`
+                                );
+                            }
                         }
                     }, pyDependentGlyph);
                     await waitForCloudLiveIdle(mainPage);

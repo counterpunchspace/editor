@@ -31,11 +31,7 @@ const CHAINED_BASE_EXIT_ANCHOR: &str = "#exit";
 
 /// Returns `true` when `component` explicitly carries `com.schriftgestalt.Glyphs.alignment == 1`.
 pub fn is_component_automatic(component: &Component) -> bool {
-    component
-        .format_specific
-        .get(COMPONENT_ALIGNMENT_KEY)
-        .and_then(|v| v.as_i64())
-        == Some(1)
+    crate::metrics::component_has_explicit_automatic_alignment(component)
 }
 
 /// Set or clear explicit automatic alignment on `component`.
@@ -748,22 +744,15 @@ pub fn recompose_cascade_with_options(
             break;
         }
 
+        let dep_allowed = |dep: &SmolStr| {
+            !options.allowed_glyphs.is_some_and(|set| !set.contains(dep))
+                && !options.preserve_glyphs.is_some_and(|set| set.contains(dep))
+        };
+
         // 1. Automatic composite dependents of `source`
         if !options.skip_composites {
             if let Some(comp_deps) = comp_rev.get(&source) {
-                for dep in comp_deps {
-                    if options
-                        .allowed_glyphs
-                        .is_some_and(|set| !set.contains(dep))
-                    {
-                        continue;
-                    }
-                    if options
-                        .preserve_glyphs
-                        .is_some_and(|set| set.contains(dep))
-                    {
-                        continue;
-                    }
+                for dep in comp_deps.iter().filter(|d| dep_allowed(d)) {
                     let is_auto = layer.get_glyph(dep).is_some_and(|g| {
                         g.layers.iter().any(|d| {
                             station_filter.map_or(true, |sid| drawing_station_id(d) == Some(sid))
@@ -771,13 +760,12 @@ pub fn recompose_cascade_with_options(
                         })
                     });
                     if !is_auto {
-                        let metrics_changed = recompute_single_glyph_metrics_keys(
+                        if recompute_single_glyph_metrics_keys(
                             layer,
                             dep,
                             station_filter,
                             options.preserve_glyphs,
-                        );
-                        if metrics_changed {
+                        ) {
                             mutated.insert(dep.clone());
                             if queued.insert(dep.clone()) {
                                 queue.push_back(dep.clone());
@@ -785,9 +773,7 @@ pub fn recompose_cascade_with_options(
                         }
                         continue;
                     }
-                    let changed =
-                        recompute_single_glyph_automatic_drawings(layer, dep, station_filter);
-                    if changed {
+                    if recompute_single_glyph_automatic_drawings(layer, dep, station_filter) {
                         mutated.insert(dep.clone());
                     }
                     if queued.insert(dep.clone()) {
@@ -799,19 +785,7 @@ pub fn recompose_cascade_with_options(
 
         // 2. Metrics-key dependents of `source`
         if let Some(metric_deps) = metrics_rev.get(&source) {
-            for dep in metric_deps {
-                if options
-                    .allowed_glyphs
-                    .is_some_and(|set| !set.contains(dep))
-                {
-                    continue;
-                }
-                if options
-                    .preserve_glyphs
-                    .is_some_and(|set| set.contains(dep))
-                {
-                    continue;
-                }
+            for dep in metric_deps.iter().filter(|d| dep_allowed(d)) {
                 if recompute_single_glyph_metrics_keys(
                     layer,
                     dep,
@@ -1097,6 +1071,10 @@ fn resolve_metrics_key_value_inner(
                 };
                 let ref_preserved =
                     preserve_glyphs.is_some_and(|set| set.contains(ref_glyph.name.as_str()));
+                let direct_sidebearing = || match read_side {
+                    SidebearingSide::Left => drawing_lsb(layer, ref_drawing),
+                    SidebearingSide::Right => drawing_rsb(layer, ref_drawing),
+                };
                 let base_val = if let Some(y) = offset_y {
                     let (min_x, max_x) = drawing_horizontal_slice_bounds(layer, ref_drawing, y)?;
                     match read_side {
@@ -1104,9 +1082,10 @@ fn resolve_metrics_key_value_inner(
                         SidebearingSide::Right => ref_drawing.width as f64 - max_x,
                     }
                 } else if !ref_preserved
+                    && !is_automatic_aligned_drawing(ref_drawing)
                     && effective_metrics_key(ref_glyph, ref_drawing, read_side).is_some()
                 {
-                    resolve_metrics_key_value_inner(
+                    match resolve_metrics_key_value_inner(
                         layer,
                         ref_glyph,
                         ref_drawing,
@@ -1114,13 +1093,12 @@ fn resolve_metrics_key_value_inner(
                         read_side,
                         preserve_glyphs,
                         visited,
-                    )?
-                    .0
-                } else {
-                    match read_side {
-                        SidebearingSide::Left => drawing_lsb(layer, ref_drawing),
-                        SidebearingSide::Right => drawing_rsb(layer, ref_drawing),
+                    )? {
+                        (v, None) => v,
+                        (_, Some(_)) => direct_sidebearing(),
                     }
+                } else {
+                    direct_sidebearing()
                 };
                 let resolved = match op {
                     Some((metrics_op, operand)) => metrics_op.apply(base_val, operand)?,
@@ -1485,5 +1463,84 @@ mod tests {
 
         // Cycle glyph must terminate cleanly without stack overflow.
         let _ = recompose_cascade(&mut layer, &[SmolStr::new("Cycle")], Some("m1"));
+    }
+
+    #[test]
+    fn cw29_metrics_key_referencing_automatic_composite_reads_direct_sidebearing() {
+        use babelfont::{Font, Glyph, Layer, LayerType, Master, Node, NodeType, Path, Shape};
+        use std::sync::Arc;
+
+        let mut font = Font::new();
+        font.masters
+            .push(Master::new("Regular", "m1", Default::default()));
+
+        // Base `A`: LSB=60, width=400 (rect 60..340)
+        let mut g_base = Glyph::new("A");
+        let mut d_base = Layer::new(400.0);
+        d_base.id = Some("m1".to_string());
+        d_base.master = LayerType::DefaultForMaster("m1".to_string());
+        d_base.shapes.push(Shape::Path(Path {
+            nodes: vec![
+                Node { x: 60.0, y: 0.0, nodetype: NodeType::Line, smooth: false, ..Default::default() },
+                Node { x: 340.0, y: 0.0, nodetype: NodeType::Line, smooth: false, ..Default::default() },
+                Node { x: 340.0, y: 500.0, nodetype: NodeType::Line, smooth: false, ..Default::default() },
+                Node { x: 60.0, y: 500.0, nodetype: NodeType::Line, smooth: false, ..Default::default() },
+            ],
+            closed: true,
+            ..Default::default()
+        }));
+        g_base.layers.push(d_base);
+        font.glyphs.push(g_base);
+
+        // Automatic composite `A.comp` with relative offset `=+20` (so actual LSB is 60+20 = 80, not 20!)
+        let mut g_comp = Glyph::new("A.comp");
+        g_comp.format_specific.insert(
+            crate::metrics::GLYPH_METRIC_LEFT_KEY.to_string(),
+            serde_json::json!("=+20"),
+        );
+        let mut d_comp = Layer::new(420.0);
+        d_comp.id = Some("m1".to_string());
+        d_comp.master = LayerType::DefaultForMaster("m1".to_string());
+        let mut comp = Component {
+            reference: SmolStr::new("A"),
+            ..Default::default()
+        };
+        set_component_automatic(&mut comp, true);
+        comp.transform.translation = (20.0, 0.0);
+        d_comp.shapes.push(Shape::Component(comp));
+        g_comp.layers.push(d_comp);
+        font.glyphs.push(g_comp);
+
+        // Dependent `B` has `metric_left = "=A.comp"` — must read A.comp's direct LSB (80), NOT 20!
+        let mut g_dep = Glyph::new("B");
+        g_dep.format_specific.insert(
+            crate::metrics::GLYPH_METRIC_LEFT_KEY.to_string(),
+            serde_json::json!("=A.comp"),
+        );
+        let mut d_dep = Layer::new(400.0);
+        d_dep.id = Some("m1".to_string());
+        d_dep.master = LayerType::DefaultForMaster("m1".to_string());
+        d_dep.shapes.push(Shape::Path(Path {
+            nodes: vec![
+                Node { x: 10.0, y: 0.0, nodetype: NodeType::Line, smooth: false, ..Default::default() },
+                Node { x: 210.0, y: 0.0, nodetype: NodeType::Line, smooth: false, ..Default::default() },
+                Node { x: 210.0, y: 500.0, nodetype: NodeType::Line, smooth: false, ..Default::default() },
+                Node { x: 10.0, y: 500.0, nodetype: NodeType::Line, smooth: false, ..Default::default() },
+            ],
+            closed: true,
+            ..Default::default()
+        }));
+        g_dep.layers.push(d_dep);
+        font.glyphs.push(g_dep);
+
+        let mut layer = FontLayer::from_base(Arc::new(font));
+        recompose_cascade(&mut layer, &[SmolStr::new("A")], Some("m1"));
+        let comp_lsb = drawing_lsb(&layer, &layer.get_glyph("A.comp").unwrap().layers[0]);
+        let b_lsb = drawing_lsb(&layer, &layer.get_glyph("B").unwrap().layers[0]);
+        assert_eq!(
+            b_lsb, comp_lsb,
+            "CW-29: =A.comp must read automatic composite's direct LSB ({comp_lsb}), not recurse into its =+20 relative offset (20)"
+        );
+        assert_ne!(b_lsb, 20.0);
     }
 }

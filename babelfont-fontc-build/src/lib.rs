@@ -43,6 +43,11 @@ fn err_ctx<E: std::fmt::Display>(context: &'static str) -> impl FnOnce(E) -> JsV
     move |err| JsValue::from_str(&format!("{context}: {err}"))
 }
 
+#[inline]
+fn parse_json_js<T: DeserializeOwned>(raw: &str, context: &'static str) -> Result<T, JsValue> {
+    serde_json::from_str(raw).map_err(err_ctx(context))
+}
+
 // Font reading module (using read-fonts/skrifa)
 #[cfg(test)]
 use counterpunch_core::font_reader;
@@ -116,7 +121,7 @@ static LOCAL_SPARSE_BACKED_FONT: std::sync::atomic::AtomicBool =
 /// Subset babelfont::Font — sole native subset cache (SUBSET_JSON_CACHE retired
 /// in steady-state production to eliminate serde_json::Value churn and dlmalloc
 /// heap growth). Keyed by (subset_key, epoch).
-static SUBSET_FONT_CACHE: Mutex<Option<(String, u64, babelfont::Font)>> = Mutex::new(None);
+static SUBSET_FONT_CACHE: Mutex<Option<(String, u64, Arc<babelfont::Font>)>> = Mutex::new(None);
 static SUBSET_FONT_CACHE_BUILT_AT_EPOCH: AtomicU64 = AtomicU64::new(0);
 static SUBSET_CACHE_EPOCH: AtomicU64 = AtomicU64::new(0);
 
@@ -265,7 +270,7 @@ static DORMANT_GLYPH_STATES: LazyLock<Mutex<HashMap<String, Vec<u8>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static GLYPH_DOC_LRU: LazyLock<Mutex<VecDeque<String>>> =
     LazyLock::new(|| Mutex::new(VecDeque::new()));
-const MAX_LIVE_GLYPH_DOCS: usize = 64;
+const MAX_LIVE_GLYPH_DOCS: usize = 32;
 static GLYPH_ID_BY_NAME: LazyLock<Mutex<HashMap<String, String>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 /// Previous glyph name replaced or removed by `seed_ydoc_document` before
@@ -305,10 +310,61 @@ struct PreviewKerningOverlay {
     entries: Vec<PreviewKerningOverlayEntry>,
 }
 
+/// CW-38: Preview overlay layer payload. Shared-memory live drags store a typed
+/// `Arc<babelfont::Layer>` directly (zero JSON roundtrips per frame), while the
+/// legacy sparse JSON overlay path keeps `serde_json::Value` so partial layer
+/// patches without `master` preserve existing `DefaultForMaster` links.
+#[derive(Clone)]
+enum PreviewOverlayLayer {
+    Typed(Arc<babelfont::Layer>),
+    Json(serde_json::Value),
+}
+
+impl PreviewOverlayLayer {
+    fn is_feature_variation(&self) -> bool {
+        match self {
+            Self::Typed(layer) => layer.is_feature_variation(),
+            Self::Json(val) => layer_json_is_feature_variation(val),
+        }
+    }
+
+    fn collect_component_refs(&self, out: &mut Vec<SmolStr>) {
+        match self {
+            Self::Typed(layer) => {
+                for shape in &layer.shapes {
+                    if let babelfont::Shape::Component(comp) = shape {
+                        out.push(comp.reference.clone());
+                    }
+                }
+            }
+            Self::Json(val) => {
+                if let Some(shapes) = val.get("shapes").and_then(|v| v.as_array()) {
+                    for shape in shapes {
+                        if let Some(reference) = shape.get("reference").and_then(|v| v.as_str()) {
+                            out.push(SmolStr::from(reference));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn estimated_bytes(&self) -> u64 {
+        match self {
+            Self::Typed(layer) => {
+                std::mem::size_of::<babelfont::Layer>() as u64
+                    + (layer.shapes.len() as u64) * 128
+                    + (layer.anchors.len() as u64) * 64
+            }
+            Self::Json(val) => estimate_json_value_bytes(val),
+        }
+    }
+}
+
 struct PreviewOverlay {
     base_font_cache_epoch: u64,
     generation: u64,
-    layer_overrides: HashMap<LayerTarget, serde_json::Value>,
+    layer_overrides: HashMap<LayerTarget, PreviewOverlayLayer>,
     /// True when staged by a committed compile-filter pass (e.g. Harakat
     /// `anchorShifts`) rather than a transient live drag.
     is_compile_filter: bool,
@@ -486,7 +542,7 @@ fn clear_preview_overlay_internal() {
 
 fn snapshot_active_preview_layer_overrides_with_flags(
     current_base_epoch: u64,
-) -> (Vec<(LayerTarget, serde_json::Value)>, bool) {
+) -> (Vec<(LayerTarget, PreviewOverlayLayer)>, bool) {
     let mut preview_lock = lock_unpoisoned(&PREVIEW_OVERLAY);
     if preview_lock
         .as_ref()
@@ -501,7 +557,7 @@ fn snapshot_active_preview_layer_overrides_with_flags(
             let layers = overlay
                 .layer_overrides
                 .iter()
-                .map(|(target, layer_json)| (target.clone(), layer_json.clone()))
+                .map(|(target, layer_data)| (target.clone(), layer_data.clone()))
                 .collect();
             (layers, overlay.is_compile_filter)
         })
@@ -510,7 +566,7 @@ fn snapshot_active_preview_layer_overrides_with_flags(
 
 fn snapshot_active_preview_layer_overrides(
     current_base_epoch: u64,
-) -> Vec<(LayerTarget, serde_json::Value)> {
+) -> Vec<(LayerTarget, PreviewOverlayLayer)> {
     snapshot_active_preview_layer_overrides_with_flags(current_base_epoch).0
 }
 
@@ -547,20 +603,40 @@ fn bake_automatic_sidebearing_offsets_in_font(
     core_bake_automatic_sidebearing_offsets(font, &skip_set);
 }
 
+fn replace_preview_overlay_layer_in_font_cache(
+    font: &mut babelfont::Font,
+    glyph_name: &str,
+    layer_id: &str,
+    overlay_layer: &PreviewOverlayLayer,
+) -> Result<bool, JsValue> {
+    match overlay_layer {
+        PreviewOverlayLayer::Typed(typed_layer) => Ok(replace_parsed_layer_in_font_cache_indexed(
+            font,
+            glyph_name,
+            layer_id,
+            Some((**typed_layer).clone()),
+            None,
+        )),
+        PreviewOverlayLayer::Json(layer_json) => {
+            replace_layer_in_font_cache(font, glyph_name, layer_id, Some(layer_json))
+        }
+    }
+}
+
 /// Merge already-physical preview overlay layers, then bake remaining logical
 /// automatic `=+/-=` layers into a local compile clone. Never mutates Y.Doc or
 /// JSON caches.
 fn prepare_compile_facing_font(
     mut font: babelfont::Font,
-    overlay_layers: &[(LayerTarget, serde_json::Value)],
+    overlay_layers: &[(LayerTarget, PreviewOverlayLayer)],
 ) -> Result<babelfont::Font, JsValue> {
     let mut skip_layers = HashSet::new();
-    for (target, layer_json) in overlay_layers {
-        replace_layer_in_font_cache(
+    for (target, overlay_layer) in overlay_layers {
+        replace_preview_overlay_layer_in_font_cache(
             &mut font,
             &target.glyph_name,
             &target.layer_id,
-            Some(layer_json),
+            overlay_layer,
         )?;
         skip_layers.insert(target.clone());
     }
@@ -640,6 +716,72 @@ fn layer_shape_topology_matches(existing: &babelfont::Layer, incoming: &babelfon
 /// sidebearing baking, and post-patch smart-composite/incompatible-component
 /// guards uniformly across both committed visual updates and live preview
 /// overlays. Returns `Ok(None)` whenever a clean filter pass is required.
+fn parse_and_validate_filtered_overlay_patches<'a, I>(
+    base_arc: &Arc<babelfont::Font>,
+    layer_updates: I,
+    skip_bake_targets: Option<&HashSet<LayerTarget>>,
+) -> Result<Option<Vec<(&'a LayerTarget, babelfont::Layer)>>, JsValue>
+where
+    I: IntoIterator<Item = (&'a LayerTarget, &'a PreviewOverlayLayer)>,
+{
+    let mut parsed_layers: Vec<(&'a LayerTarget, babelfont::Layer)> = Vec::new();
+    for (target, overlay_layer) in layer_updates {
+        if overlay_layer.is_feature_variation()
+            || glyph_has_variation_glyphs(base_arc, &target.glyph_name)
+        {
+            return Ok(None);
+        }
+        let Some(glyph) = base_arc.glyphs.get(target.glyph_name.as_str()) else {
+            return Ok(None);
+        };
+        let Some(existing_layer) = glyph
+            .layers
+            .iter()
+            .find(|l| l.id.as_deref() == Some(target.layer_id.as_str()))
+        else {
+            return Ok(None);
+        };
+        if existing_layer.is_background {
+            return Ok(None);
+        }
+        let mut incoming_layer = match overlay_layer {
+            PreviewOverlayLayer::Typed(typed_layer) => (**typed_layer).clone(),
+            PreviewOverlayLayer::Json(layer_json) => {
+                let mut layer = existing_layer.clone();
+                apply_sparse_layer_json_to_cached_layer(
+                    &mut layer,
+                    &target.glyph_name,
+                    &target.layer_id,
+                    layer_json,
+                )?;
+                layer
+            }
+        };
+        if incoming_layer.is_background || incoming_layer.is_feature_variation() {
+            return Ok(None);
+        }
+        if !layer_shape_topology_matches(existing_layer, &incoming_layer) {
+            return Ok(None);
+        }
+        if skip_bake_targets.map_or(true, |skip| !skip.contains(target)) {
+            if let PreviewOverlayLayer::Json(layer_json) = overlay_layer {
+                if layer_is_automatic_aligned(&incoming_layer)
+                    && layer_json
+                        .as_object()
+                        .is_some_and(|fields| !fields.contains_key("shapes"))
+                {
+                    return Ok(None);
+                }
+            }
+            let glyph_left_key =
+                format_specific_string(&glyph.format_specific, GLYPHS_GLYPH_METRIC_LEFT_KEY);
+            bake_automatic_sidebearing_offset_on_layer(&mut incoming_layer, &glyph_left_key);
+        }
+        parsed_layers.push((target, incoming_layer));
+    }
+    Ok(Some(parsed_layers))
+}
+
 /// Parse, validate topology, and bake resting layers against `base_arc` without
 /// mutating `base_arc` or holding `FILTERED_FONT_CACHE` (CW-05).
 /// Returns `Ok(None)` whenever a clean filter pass is required.
@@ -1022,17 +1164,25 @@ fn get_committed_font_fingerprint() -> Result<String, JsValue> {
         .ok_or_else(|| JsValue::from_str("No committed font fingerprint available."))
 }
 
-fn store_subset_font_cache(
+fn store_subset_font_cache_arc(
     subset_key: &str,
-    subset_font: &babelfont::Font,
+    subset_font: Arc<babelfont::Font>,
 ) -> Result<u64, JsValue> {
     let subset_epoch = SUBSET_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
 
     let mut subset_font_cache = lock_unpoisoned(&SUBSET_FONT_CACHE);
-    *subset_font_cache = Some((subset_key.to_string(), subset_epoch, subset_font.clone()));
+    *subset_font_cache = Some((subset_key.to_string(), subset_epoch, subset_font));
     SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(subset_epoch, Ordering::Relaxed);
 
     Ok(subset_epoch)
+}
+
+#[cfg(test)]
+fn store_subset_font_cache(
+    subset_key: &str,
+    subset_font: &babelfont::Font,
+) -> Result<u64, JsValue> {
+    store_subset_font_cache_arc(subset_key, Arc::new(subset_font.clone()))
 }
 
 /// Err unless a drawing carries its identity: a non-empty `id` equal to the
@@ -1206,52 +1356,32 @@ fn apply_sparse_layer_json_to_cached_layer_str(
         format!("Layer deserialization error for {glyph_name}::{layer_id}: {error}")
     })?;
 
-    if let Some(value) = fields.get("width") {
-        layer.width = layer_field_from_json_str(glyph_name, layer_id, "width", value)?;
+    macro_rules! patch_field {
+        ($($field:ident),+ $(,)?) => {
+            $(
+                if let Some(value) = fields.get(stringify!($field)) {
+                    layer.$field =
+                        layer_field_from_json_str(glyph_name, layer_id, stringify!($field), value)?;
+                }
+            )+
+        };
     }
-    if let Some(value) = fields.get("name") {
-        layer.name = layer_field_from_json_str(glyph_name, layer_id, "name", value)?;
-    }
-    if let Some(value) = fields.get("id") {
-        layer.id = layer_field_from_json_str(glyph_name, layer_id, "id", value)?;
-    }
-    if let Some(value) = fields.get("master") {
-        layer.master = layer_field_from_json_str(glyph_name, layer_id, "master", value)?;
-    }
-    if let Some(value) = fields.get("guides") {
-        layer.guides = layer_field_from_json_str(glyph_name, layer_id, "guides", value)?;
-    }
-    if let Some(value) = fields.get("shapes") {
-        layer.shapes = layer_field_from_json_str(glyph_name, layer_id, "shapes", value)?;
-    }
-    if let Some(value) = fields.get("anchors") {
-        layer.anchors = layer_field_from_json_str(glyph_name, layer_id, "anchors", value)?;
-    }
-    if let Some(value) = fields.get("color") {
-        layer.color = layer_field_from_json_str(glyph_name, layer_id, "color", value)?;
-    }
-    if let Some(value) = fields.get("layer_index") {
-        layer.layer_index = layer_field_from_json_str(glyph_name, layer_id, "layer_index", value)?;
-    }
-    if let Some(value) = fields.get("is_background") {
-        layer.is_background =
-            layer_field_from_json_str(glyph_name, layer_id, "is_background", value)?;
-    }
-    if let Some(value) = fields.get("background_layer_id") {
-        layer.background_layer_id =
-            layer_field_from_json_str(glyph_name, layer_id, "background_layer_id", value)?;
-    }
-    if let Some(value) = fields.get("location") {
-        layer.location = layer_field_from_json_str(glyph_name, layer_id, "location", value)?;
-    }
-    if let Some(value) = fields.get("smart_component_location") {
-        layer.smart_component_location =
-            layer_field_from_json_str(glyph_name, layer_id, "smart_component_location", value)?;
-    }
-    if let Some(value) = fields.get("format_specific") {
-        layer.format_specific =
-            layer_field_from_json_str(glyph_name, layer_id, "format_specific", value)?;
-    }
+    patch_field!(
+        width,
+        name,
+        id,
+        master,
+        guides,
+        shapes,
+        anchors,
+        color,
+        layer_index,
+        is_background,
+        background_layer_id,
+        location,
+        smart_component_location,
+        format_specific,
+    );
 
     Ok(())
 }
@@ -2318,8 +2448,9 @@ pub fn sync_shared_font_on_worker(
                     let patched_names: Vec<String> =
                         patches.iter().map(|g| g.name.to_string()).collect();
                     let subset_key_owned = subset_key.clone();
+                    let subset_font_mut = Arc::make_mut(subset_font);
                     for new_glyph in patches {
-                        if let Some(slot) = subset_font.glyphs.get_mut(new_glyph.name.as_str()) {
+                        if let Some(slot) = subset_font_mut.glyphs.get_mut(new_glyph.name.as_str()) {
                             *slot = new_glyph.clone();
                         }
                     }
@@ -3006,16 +3137,15 @@ fn subset_features_from_source(
             .map_err(err_ctx("Subsetting failed"))?;
             if !has_include {
                 let mut recent = lock_unpoisoned(&RECENT_SUBSET_PARSED_FEA);
-                recent.insert(
-                    0,
-                    CachedParsedFeaForSubset {
-                        source: fea_text,
-                        glyph_names: old_glyphs.iter().map(|s| (*s).to_string()).collect(),
-                        project_root: font.source.clone(),
-                        feature_file: ff.clone(),
-                    },
-                );
-                recent.truncate(4);
+                // CW-34: Keep at most 1 parsed FEA AST and drop the previous
+                // entry BEFORE storing the replacement to bound linear memory.
+                recent.clear();
+                recent.push(CachedParsedFeaForSubset {
+                    source: fea_text,
+                    glyph_names: old_glyphs.iter().map(|s| (*s).to_string()).collect(),
+                    project_root: font.source.clone(),
+                    feature_file: ff.clone(),
+                });
             }
             ff
         }
@@ -4249,10 +4379,10 @@ fn component_transforms_differ(
 
 fn overlay_layers_change_anchors(
     base_font: &babelfont::Font,
-    overlay_layers: &[(LayerTarget, serde_json::Value)],
+    overlay_layers: &[(LayerTarget, PreviewOverlayLayer)],
 ) -> bool {
     let mut changed_anchor_names: HashSet<String> = HashSet::new();
-    for (target, layer_json) in overlay_layers {
+    for (target, overlay_layer) in overlay_layers {
         let Some(glyph) = base_font.glyphs.get(target.glyph_name.as_str()) else {
             return true;
         };
@@ -4263,107 +4393,158 @@ fn overlay_layers_change_anchors(
         else {
             return true;
         };
-        // Check whether any component reference or transform changed on this
-        // layer: `fontc` propagates component anchors onto composites using
-        // the composite's component transform, so moving/replacing a component
-        // moves the composite's propagated `GPOS` anchor even when the
-        // composite itself defines zero explicit anchors.
-        if let Some(shapes_arr) = layer_json.get("shapes").and_then(|v| v.as_array()) {
-            let existing_components: Vec<&babelfont::Component> = existing_layer
-                .shapes
-                .iter()
-                .filter_map(|shape| match shape {
-                    babelfont::Shape::Component(comp) => Some(comp),
-                    _ => None,
-                })
-                .collect();
-            let incoming_component_jsons: Vec<&serde_json::Value> = shapes_arr
-                .iter()
-                .filter(|shape| shape.get("reference").and_then(|r| r.as_str()).is_some())
-                .collect();
-            if !existing_components.is_empty() || !incoming_component_jsons.is_empty() {
-                let mut incoming_parsed: Vec<babelfont::Component> =
-                    Vec::with_capacity(incoming_component_jsons.len());
-                let mut parse_failed = false;
-                for shape_json in &incoming_component_jsons {
-                    match serde_json::from_value::<babelfont::Component>((*shape_json).clone()) {
-                        Ok(comp) => incoming_parsed.push(comp),
-                        Err(_) => {
-                            parse_failed = true;
-                            break;
+        let existing_components: Vec<&babelfont::Component> = existing_layer
+            .shapes
+            .iter()
+            .filter_map(|shape| match shape {
+                babelfont::Shape::Component(comp) => Some(comp),
+                _ => None,
+            })
+            .collect();
+        match overlay_layer {
+            PreviewOverlayLayer::Typed(typed_layer) => {
+                let incoming_components: Vec<&babelfont::Component> = typed_layer
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| match shape {
+                        babelfont::Shape::Component(comp) => Some(comp),
+                        _ => None,
+                    })
+                    .collect();
+                if !existing_components.is_empty() || !incoming_components.is_empty() {
+                    let components_changed = existing_components.len() != incoming_components.len()
+                        || existing_components.iter().zip(incoming_components.iter()).any(
+                            |(existing, incoming)| {
+                                existing.reference != incoming.reference
+                                    || component_transforms_differ(existing, incoming)
+                            },
+                        );
+                    if components_changed {
+                        let mut refs: Vec<&str> = existing_components
+                            .iter()
+                            .map(|comp| comp.reference.as_str())
+                            .collect();
+                        for comp in &incoming_components {
+                            refs.push(comp.reference.as_str());
                         }
+                        collect_component_transitive_anchor_names(
+                            base_font,
+                            &refs,
+                            &mut changed_anchor_names,
+                        );
                     }
                 }
-                let components_changed = parse_failed
-                    || existing_components.len() != incoming_parsed.len()
-                    || existing_components.iter().zip(incoming_parsed.iter()).any(
-                        |(existing, incoming)| {
-                            existing.reference != incoming.reference
-                                || component_transforms_differ(existing, incoming)
-                        },
-                    );
-                if components_changed {
-                    let mut refs: Vec<&str> = existing_components
-                        .iter()
-                        .map(|comp| comp.reference.as_str())
-                        .collect();
-                    for comp in &incoming_parsed {
-                        refs.push(comp.reference.as_str());
+                if existing_layer.anchors.len() != typed_layer.anchors.len() {
+                    for existing in &existing_layer.anchors {
+                        changed_anchor_names.insert(existing.name.clone());
                     }
-                    if parse_failed {
+                    for incoming in &typed_layer.anchors {
+                        changed_anchor_names.insert(incoming.name.clone());
+                    }
+                    continue;
+                }
+                for (existing, incoming) in existing_layer
+                    .anchors
+                    .iter()
+                    .zip(typed_layer.anchors.iter())
+                {
+                    if existing.name != incoming.name
+                        || (existing.x - incoming.x).abs() > 1e-6
+                        || (existing.y - incoming.y).abs() > 1e-6
+                    {
+                        changed_anchor_names.insert(existing.name.clone());
+                        changed_anchor_names.insert(incoming.name.clone());
+                    }
+                }
+            }
+            PreviewOverlayLayer::Json(layer_json) => {
+                if let Some(shapes_arr) = layer_json.get("shapes").and_then(|v| v.as_array()) {
+                    let incoming_component_jsons: Vec<&serde_json::Value> = shapes_arr
+                        .iter()
+                        .filter(|shape| shape.get("reference").and_then(|r| r.as_str()).is_some())
+                        .collect();
+                    if !existing_components.is_empty() || !incoming_component_jsons.is_empty() {
+                        let mut incoming_parsed: Vec<babelfont::Component> =
+                            Vec::with_capacity(incoming_component_jsons.len());
+                        let mut parse_failed = false;
                         for shape_json in &incoming_component_jsons {
-                            if let Some(reference) =
-                                shape_json.get("reference").and_then(|r| r.as_str())
-                            {
-                                refs.push(reference);
+                            match serde_json::from_value::<babelfont::Component>((*shape_json).clone()) {
+                                Ok(comp) => incoming_parsed.push(comp),
+                                Err(_) => {
+                                    parse_failed = true;
+                                    break;
+                                }
                             }
                         }
+                        let components_changed = parse_failed
+                            || existing_components.len() != incoming_parsed.len()
+                            || existing_components.iter().zip(incoming_parsed.iter()).any(
+                                |(existing, incoming)| {
+                                    existing.reference != incoming.reference
+                                        || component_transforms_differ(existing, incoming)
+                                },
+                            );
+                        if components_changed {
+                            let mut refs: Vec<&str> = existing_components
+                                .iter()
+                                .map(|comp| comp.reference.as_str())
+                                .collect();
+                            for comp in &incoming_parsed {
+                                refs.push(comp.reference.as_str());
+                            }
+                            if parse_failed {
+                                for shape_json in &incoming_component_jsons {
+                                    if let Some(reference) =
+                                        shape_json.get("reference").and_then(|r| r.as_str())
+                                    {
+                                        refs.push(reference);
+                                    }
+                                }
+                            }
+                            collect_component_transitive_anchor_names(
+                                base_font,
+                                &refs,
+                                &mut changed_anchor_names,
+                            );
+                        }
                     }
-                    collect_component_transitive_anchor_names(
-                        base_font,
-                        &refs,
-                        &mut changed_anchor_names,
-                    );
                 }
-            }
-        }
-        // Sparse overlay snapshots may omit `anchors` when untouched;
-        // `apply_sparse_layer_json_to_cached_layer` preserves `existing_layer.anchors`
-        // in that case, so do not treat omission as deleting every anchor.
-        let Some(anchors_value) = layer_json.get("anchors") else {
-            continue;
-        };
-        let incoming_anchors: Vec<(&str, f64, f64)> = anchors_value
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|a| {
-                        let name = a.get("name").and_then(|n| n.as_str()).unwrap_or("");
-                        let x = a.get("x").and_then(|v| v.as_f64())?;
-                        let y = a.get("y").and_then(|v| v.as_f64())?;
-                        Some((name, x, y))
+                let Some(anchors_value) = layer_json.get("anchors") else {
+                    continue;
+                };
+                let incoming_anchors: Vec<(&str, f64, f64)> = anchors_value
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|a| {
+                                let name = a.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                                let x = a.get("x").and_then(|v| v.as_f64())?;
+                                let y = a.get("y").and_then(|v| v.as_f64())?;
+                                Some((name, x, y))
+                            })
+                            .collect()
                     })
-                    .collect()
-            })
-            .unwrap_or_default();
-        if existing_layer.anchors.len() != incoming_anchors.len() {
-            for existing in &existing_layer.anchors {
-                changed_anchor_names.insert(existing.name.clone());
-            }
-            for &(inc_name, _, _) in &incoming_anchors {
-                changed_anchor_names.insert(inc_name.to_string());
-            }
-            continue;
-        }
-        for (existing, &(inc_name, inc_x, inc_y)) in
-            existing_layer.anchors.iter().zip(incoming_anchors.iter())
-        {
-            if existing.name != inc_name
-                || (existing.x - inc_x).abs() > 1e-6
-                || (existing.y - inc_y).abs() > 1e-6
-            {
-                changed_anchor_names.insert(existing.name.clone());
-                changed_anchor_names.insert(inc_name.to_string());
+                    .unwrap_or_default();
+                if existing_layer.anchors.len() != incoming_anchors.len() {
+                    for existing in &existing_layer.anchors {
+                        changed_anchor_names.insert(existing.name.clone());
+                    }
+                    for &(inc_name, _, _) in &incoming_anchors {
+                        changed_anchor_names.insert(inc_name.to_string());
+                    }
+                    continue;
+                }
+                for (existing, &(inc_name, inc_x, inc_y)) in
+                    existing_layer.anchors.iter().zip(incoming_anchors.iter())
+                {
+                    if existing.name != inc_name
+                        || (existing.x - inc_x).abs() > 1e-6
+                        || (existing.y - inc_y).abs() > 1e-6
+                    {
+                        changed_anchor_names.insert(existing.name.clone());
+                        changed_anchor_names.insert(inc_name.to_string());
+                    }
+                }
             }
         }
     }
@@ -4380,7 +4561,7 @@ fn overlay_layers_change_anchors_in_subset_cache(
     subset_key: &str,
     current_filter_epoch: u64,
     current_base_epoch: u64,
-    overlay_layers: &[(LayerTarget, serde_json::Value)],
+    overlay_layers: &[(LayerTarget, PreviewOverlayLayer)],
 ) -> bool {
     if let Some(changed) = with_fresh_subset_font_cache(subset_key, |font| {
         overlay_layers_change_anchors(font, overlay_layers)
@@ -4424,7 +4605,7 @@ fn try_build_filtered_preview_from_cache(
     current_base_epoch: u64,
     compilation_options: &CompilationOptions,
     closure_subset: &[String],
-    overlay_layers: &[(LayerTarget, serde_json::Value)],
+    overlay_layers: &[(LayerTarget, PreviewOverlayLayer)],
     skip_layers: &HashSet<LayerTarget>,
 ) -> Result<Option<babelfont::Font>, JsValue> {
     if subset_font_has_fip001_boolean(prepared_subset_key) {
@@ -4432,7 +4613,7 @@ fn try_build_filtered_preview_from_cache(
     }
     if overlay_layers
         .iter()
-        .any(|(_, layer_json)| layer_json_is_feature_variation(layer_json))
+        .any(|(_, overlay_layer)| overlay_layer.is_feature_variation())
     {
         return Ok(None);
     }
@@ -4445,11 +4626,11 @@ fn try_build_filtered_preview_from_cache(
         closure_subset,
     )?;
 
-    let Some(parsed_layers) = parse_and_validate_filtered_layer_patches(
+    let Some(parsed_layers) = parse_and_validate_filtered_overlay_patches(
         &base_filtered_arc,
         overlay_layers
             .iter()
-            .map(|(target, layer_json)| (target, layer_json)),
+            .map(|(target, overlay_layer)| (target, overlay_layer)),
         Some(skip_layers),
     )?
     else {
@@ -4463,7 +4644,7 @@ fn try_build_filtered_preview_from_cache(
 }
 
 fn collect_overlay_dirty_glyphs(
-    overlay_layers: &[(LayerTarget, serde_json::Value)],
+    overlay_layers: &[(LayerTarget, PreviewOverlayLayer)],
 ) -> Vec<SmolStr> {
     let mut seen = HashSet::new();
     let mut names = Vec::new();
@@ -4525,9 +4706,20 @@ fn hash_json_value<H: Hasher>(value: &serde_json::Value, hasher: &mut H) {
 }
 
 fn hash_overlay_layers_iter<'a>(
-    overlay_layers: impl IntoIterator<Item = (&'a LayerTarget, &'a serde_json::Value)>,
+    overlay_layers: impl IntoIterator<Item = (&'a LayerTarget, &'a PreviewOverlayLayer)>,
 ) -> u64 {
-    let mut sorted: Vec<(&LayerTarget, &serde_json::Value)> = overlay_layers.into_iter().collect();
+    struct HashWriter<'a, H: Hasher>(&'a mut H);
+    impl<H: Hasher> std::io::Write for HashWriter<'_, H> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.write(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut sorted: Vec<(&LayerTarget, &PreviewOverlayLayer)> =
+        overlay_layers.into_iter().collect();
     if sorted.is_empty() {
         return 0;
     }
@@ -4537,10 +4729,19 @@ fn hash_overlay_layers_iter<'a>(
             .then_with(|| a.layer_id.cmp(&b.layer_id))
     });
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    for (target, layer_json) in sorted {
+    for (target, overlay_layer) in sorted {
         target.glyph_name.hash(&mut hasher);
         target.layer_id.hash(&mut hasher);
-        hash_json_value(layer_json, &mut hasher);
+        match overlay_layer {
+            PreviewOverlayLayer::Typed(layer) => {
+                1u8.hash(&mut hasher);
+                let _ = serde_json::to_writer(HashWriter(&mut hasher), layer.as_ref());
+            }
+            PreviewOverlayLayer::Json(layer_json) => {
+                2u8.hash(&mut hasher);
+                hash_json_value(layer_json, &mut hasher);
+            }
+        }
     }
     hasher.finish().max(1)
 }
@@ -4950,7 +5151,7 @@ fn try_fast_patch_compiled_ttf_from_subset_cache(
     options: &CompilationOptions,
     base_ttf: &[u8],
     base_glyph_order: &[SmolStr],
-    overlay_layers: &[(LayerTarget, serde_json::Value)],
+    overlay_layers: &[(LayerTarget, PreviewOverlayLayer)],
     skip_layers: &HashSet<LayerTarget>,
 ) -> FastPatchFromSubsetCacheOutcome {
     try_fast_patch_compiled_ttf_from_subset_cache_with_gid_map(
@@ -4973,24 +5174,18 @@ fn try_fast_patch_compiled_ttf_from_subset_cache_with_gid_map(
     base_ttf: &[u8],
     base_glyph_order: &[SmolStr],
     base_name_to_gid: Option<&HashMap<SmolStr, u16>>,
-    overlay_layers: &[(LayerTarget, serde_json::Value)],
+    overlay_layers: &[(LayerTarget, PreviewOverlayLayer)],
     skip_layers: &HashSet<LayerTarget>,
 ) -> FastPatchFromSubsetCacheOutcome {
     if options.skip_outlines || dirty_glyph_names.is_empty() || dirty_glyph_names.len() > 32 {
         return FastPatchFromSubsetCacheOutcome::Ineligible;
     }
 
-    // Collect any component references present in incoming overlay layer JSON
+    // Collect any component references present in incoming overlay layers
     // before locking SUBSET_FONT_CACHE so newly added components are included.
     let mut overlay_component_refs: Vec<SmolStr> = Vec::new();
-    for (_, layer_json) in overlay_layers {
-        if let Some(shapes) = layer_json.get("shapes").and_then(|v| v.as_array()) {
-            for shape in shapes {
-                if let Some(reference) = shape.get("reference").and_then(|v| v.as_str()) {
-                    overlay_component_refs.push(SmolStr::from(reference));
-                }
-            }
-        }
+    for (_, overlay_layer) in overlay_layers {
+        overlay_layer.collect_component_refs(&mut overlay_component_refs);
     }
 
     let var_suffix_bases = collect_var_suffix_base_names(base_glyph_order);
@@ -5013,12 +5208,12 @@ fn try_fast_patch_compiled_ttf_from_subset_cache_with_gid_map(
             Some(Some(pair)) => pair,
         };
 
-    for (target, layer_json) in overlay_layers {
-        if replace_layer_in_font_cache(
+    for (target, overlay_layer) in overlay_layers {
+        if replace_preview_overlay_layer_in_font_cache(
             &mut mini_font,
             &target.glyph_name,
             &target.layer_id,
-            Some(layer_json),
+            overlay_layer,
         )
         .is_err()
         {
@@ -7420,6 +7615,7 @@ fn clear_derived_font_caches() {
     SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
     *lock_unpoisoned(&FILTERED_FONT_CACHE) = None;
     *lock_unpoisoned(&GSUB_CLOSURE_GRAPH_CACHE) = None;
+    lock_unpoisoned(&RECENT_SUBSET_PARSED_FEA).clear();
     invalidate_last_compiled_ttf();
     glyph_outlines::clear_outline_cache();
     clear_preview_overlay_internal();
@@ -7930,10 +8126,13 @@ pub fn patch_seeded_glyph_shards_into_font_cache(glyph_ids_json: &str) -> Result
             (true, false)
         } else if let Some((_, ref mut cached_epoch, ref mut subset_font)) = *subset_guard {
             let mut patched_subset = false;
-            for glyph in subset_patches {
-                if let Some(subset_glyph) = subset_font.glyphs.get_mut(glyph.name.as_str()) {
-                    *subset_glyph = glyph;
-                    patched_subset = true;
+            if !subset_patches.is_empty() {
+                let subset_font_mut = Arc::make_mut(subset_font);
+                for glyph in subset_patches {
+                    if let Some(subset_glyph) = subset_font_mut.glyphs.get_mut(glyph.name.as_str()) {
+                        *subset_glyph = glyph;
+                        patched_subset = true;
+                    }
                 }
             }
             if patched_subset {
@@ -8327,7 +8526,8 @@ fn refresh_masters_related_caches_from_json(
                         .zip(masters.iter())
                         .all(|(existing, incoming)| existing.id == incoming.id);
                 if same_station_topology {
-                    subset_font.masters = clone_pruned_masters_for_subset(&masters, subset_font);
+                    let pruned_masters = clone_pruned_masters_for_subset(&masters, subset_font);
+                    Arc::make_mut(subset_font).masters = pruned_masters;
                     let next_epoch = SUBSET_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
                     *cached_epoch = next_epoch;
                     SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(next_epoch, Ordering::Relaxed);
@@ -8544,7 +8744,7 @@ fn refresh_kerning_related_caches_from_json(
             {
                 let mut subset_guard = lock_unpoisoned(&SUBSET_FONT_CACHE);
                 if let Some((_, ref mut sub_epoch, ref mut sub_font)) = *subset_guard {
-                    if apply_to_font(sub_font) {
+                    if apply_to_font(Arc::make_mut(sub_font)) {
                         let next_subset_epoch =
                             SUBSET_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
                         *sub_epoch = next_subset_epoch;
@@ -9066,7 +9266,7 @@ struct PreviewLayerOverlayUpdate {
 }
 
 fn apply_preview_layer_updates_internal(
-    layer_updates: Vec<PreviewLayerOverlayUpdate>,
+    layer_updates: Vec<(String, String, PreviewOverlayLayer)>,
     update_metadata_json: &str,
 ) -> Result<String, String> {
     let (
@@ -9082,36 +9282,34 @@ fn apply_preview_layer_updates_internal(
 
     // Validate and stage all updates before mutating PREVIEW_OVERLAY so an
     // invalid entry never leaves half-applied overlay state behind.
-    let mut next_overrides: HashMap<LayerTarget, serde_json::Value> =
+    let mut next_overrides: HashMap<LayerTarget, PreviewOverlayLayer> =
         HashMap::with_capacity(layer_updates.len());
     let mut changed_glyphs: HashSet<String> = metadata_changed_glyphs.into_iter().collect();
     let mut changed_layer_ids: Vec<String> = Vec::new();
 
-    for update in layer_updates {
-        if update.glyph_name.is_empty() || update.layer_id.is_empty() {
+    for (glyph_name, layer_id, layer_data) in layer_updates {
+        if glyph_name.is_empty() || layer_id.is_empty() {
             return Err(
                 "apply_preview_layer_overlay: glyphName and layerId are required".to_string(),
             );
         }
-        if update
-            .layer_data
-            .get("shapes")
-            .is_some_and(|shapes| !shapes.is_array())
-        {
-            return Err(format!(
-                "apply_preview_layer_overlay: {}::{} shapes must be an array",
-                update.glyph_name, update.layer_id
-            ));
+        if let PreviewOverlayLayer::Json(ref val) = layer_data {
+            if val.get("shapes").is_some_and(|shapes| !shapes.is_array()) {
+                return Err(format!(
+                    "apply_preview_layer_overlay: {}::{} shapes must be an array",
+                    glyph_name, layer_id
+                ));
+            }
         }
 
-        changed_glyphs.insert(update.glyph_name.clone());
-        changed_layer_ids.push(update.layer_id.clone());
+        changed_glyphs.insert(glyph_name.clone());
+        changed_layer_ids.push(layer_id.clone());
         next_overrides.insert(
             LayerTarget {
-                glyph_name: update.glyph_name,
-                layer_id: update.layer_id,
+                glyph_name,
+                layer_id,
             },
-            update.layer_data,
+            layer_data,
         );
     }
 
@@ -9173,7 +9371,11 @@ fn apply_preview_layer_overlay_internal(
 ) -> Result<String, String> {
     let layer_updates: Vec<PreviewLayerOverlayUpdate> = serde_json::from_str(layer_updates_json)
         .map_err(|e| format!("apply_preview_layer_overlay: layer update parse failed: {e}"))?;
-    apply_preview_layer_updates_internal(layer_updates, update_metadata_json)
+    let wrapped = layer_updates
+        .into_iter()
+        .map(|u| (u.glyph_name, u.layer_id, PreviewOverlayLayer::Json(u.layer_data)))
+        .collect();
+    apply_preview_layer_updates_internal(wrapped, update_metadata_json)
 }
 
 /// Apply live-drag layer replacements to a transient preview overlay. This
@@ -9216,7 +9418,8 @@ fn apply_shared_preview_layer_overlay_internal(
     if let Some(snap) = shared_snap {
         LAST_STAGED_SHARED_PREVIEW_GEN.store(snap.generation, Ordering::Release);
     }
-    let mut layer_updates: Vec<PreviewLayerOverlayUpdate> = Vec::with_capacity(targets.len());
+    let mut layer_updates: Vec<(String, String, PreviewOverlayLayer)> =
+        Vec::with_capacity(targets.len());
     for target in targets {
         let glyph = shared_snap
             .and_then(|snap| snap.glyphs.get(&target.glyph_name))
@@ -9243,23 +9446,17 @@ fn apply_shared_preview_layer_overlay_internal(
                 target.glyph_name, target.layer_id
             ));
         };
-        let layer_data = if layer_is_automatic_aligned(layer) {
-            let mut baked = layer.clone();
+        let mut owned_layer = layer.clone();
+        if layer_is_automatic_aligned(&owned_layer) {
             let glyph_left_key =
                 format_specific_string(&glyph.format_specific, GLYPHS_GLYPH_METRIC_LEFT_KEY);
-            bake_automatic_sidebearing_offset_on_layer(&mut baked, &glyph_left_key);
-            serde_json::to_value(&baked)
-        } else {
-            serde_json::to_value(layer)
+            bake_automatic_sidebearing_offset_on_layer(&mut owned_layer, &glyph_left_key);
         }
-        .map_err(|e| {
-            format!("apply_shared_preview_layer_overlay: layer serialize failed: {e}")
-        })?;
-        layer_updates.push(PreviewLayerOverlayUpdate {
-            glyph_name: target.glyph_name,
-            layer_id: target.layer_id,
-            layer_data,
-        });
+        layer_updates.push((
+            target.glyph_name,
+            target.layer_id,
+            PreviewOverlayLayer::Typed(Arc::new(owned_layer)),
+        ));
     }
     apply_preview_layer_updates_internal(layer_updates, update_metadata_json)
 }
@@ -10088,15 +10285,16 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                             )) = *lock_unpoisoned(&SUBSET_FONT_CACHE)
                             {
                                 if cached_key == subset_key {
+                                    let subset_font_mut = Arc::make_mut(subset_font);
                                     let subset_index =
                                         (validated_layer_snapshots.len() + subset_glyphs.len() > 1)
-                                            .then(|| rebuild_glyph_index_map(&subset_font.glyphs));
+                                            .then(|| rebuild_glyph_index_map(&subset_font_mut.glyphs));
                                     for (target, parsed_layer) in &validated_layer_snapshots {
                                         if !subset_glyph_set.contains(target.glyph_name.as_str()) {
                                             continue;
                                         }
                                         replace_parsed_layer_in_font_cache_indexed(
-                                            subset_font,
+                                            subset_font_mut,
                                             &target.glyph_name,
                                             &target.layer_id,
                                             parsed_layer.clone(),
@@ -10115,7 +10313,7 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                                             continue;
                                         };
                                         replace_parsed_glyph_in_font_cache_indexed(
-                                            subset_font,
+                                            subset_font_mut,
                                             glyph_name,
                                             (*parsed_glyph).clone(),
                                             subset_index.as_ref(),
@@ -10797,27 +10995,28 @@ pub fn interpolate_glyph(
 ///
 /// # Returns
 /// * `String` - JSON array of glyph outline data: '[{"name": "A", "width": 600, "shapes": [...], "bounds": {...}}, ...]'
+fn resolve_outline_font_for_missing(missing: &[String]) -> Result<Arc<babelfont::Font>, JsValue> {
+    if crate::model_bridge::SHARED_ACTIVE_FONT.load().is_some()
+        && lock_unpoisoned(&FONT_CACHE).is_none()
+    {
+        generation_font_for_glyphs(missing).map(Arc::new)
+    } else {
+        get_or_rebuild_font_cache()
+    }
+}
+
 #[wasm_bindgen]
 pub fn get_glyphs_outlines(
     glyph_names_json: &str,
     location_json: &str,
     flatten_components: bool,
 ) -> Result<String, JsValue> {
-    let glyph_names: Vec<String> = serde_json::from_str(glyph_names_json)
-        .map_err(|e| JsValue::from_str(&format!("Failed to parse glyph names: {}", e)))?;
+    let glyph_names: Vec<String> = parse_json_js(glyph_names_json, "Failed to parse glyph names")?;
     glyph_outlines::get_glyphs_outlines_lazy(
         &glyph_names,
         location_json,
         flatten_components,
-        |missing| {
-            if crate::model_bridge::SHARED_ACTIVE_FONT.load().is_some()
-                && lock_unpoisoned(&FONT_CACHE).is_none()
-            {
-                generation_font_for_glyphs(missing).map(Arc::new)
-            } else {
-                get_or_rebuild_font_cache()
-            }
-        },
+        resolve_outline_font_for_missing,
     )
 }
 
@@ -10828,17 +11027,12 @@ pub fn get_glyphs_overview_binary(
     glyph_names_json: &str,
     location_json: &str,
 ) -> Result<Vec<u8>, JsValue> {
-    let glyph_names: Vec<String> = serde_json::from_str(glyph_names_json)
-        .map_err(|e| JsValue::from_str(&format!("Failed to parse glyph names: {}", e)))?;
-    glyph_outlines::get_glyphs_overview_binary_lazy(&glyph_names, location_json, |missing| {
-        if crate::model_bridge::SHARED_ACTIVE_FONT.load().is_some()
-            && lock_unpoisoned(&FONT_CACHE).is_none()
-        {
-            generation_font_for_glyphs(missing).map(Arc::new)
-        } else {
-            get_or_rebuild_font_cache()
-        }
-    })
+    let glyph_names: Vec<String> = parse_json_js(glyph_names_json, "Failed to parse glyph names")?;
+    glyph_outlines::get_glyphs_overview_binary_lazy(
+        &glyph_names,
+        location_json,
+        resolve_outline_font_for_missing,
+    )
 }
 
 #[derive(serde::Deserialize)]
@@ -11400,7 +11594,7 @@ pub fn get_cache_memory_stats() -> Result<String, JsValue> {
             Some(overlay) => overlay
                 .layer_overrides
                 .values()
-                .map(estimate_json_value_bytes)
+                .map(PreviewOverlayLayer::estimated_bytes)
                 .sum::<u64>(),
             None => 0,
         }
@@ -11692,8 +11886,12 @@ fn get_or_build_subset_font(
     match get_or_rebuild_subset_font_cache(prepared_subset_key)? {
         Some(cached) => Ok(cached),
         None => {
+            // CW-35: Drop the old SUBSET_FONT_CACHE entry BEFORE building its
+            // replacement so old + new subset fonts never overlap in linear memory.
+            *lock_unpoisoned(&SUBSET_FONT_CACHE) = None;
+            SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
             let built = build_subset_font_from_closure_subset(closure_subset)?;
-            store_subset_font_cache(prepared_subset_key, &built)?;
+            store_subset_font_cache_arc(prepared_subset_key, Arc::new(built.clone()))?;
             Ok(built)
         }
     }
@@ -11706,7 +11904,7 @@ fn build_filtered_overlay_fallback(
     current_base_epoch: u64,
     options: &CompilationOptions,
     closure_subset: &[String],
-    overlay_layers: &[(LayerTarget, serde_json::Value)],
+    overlay_layers: &[(LayerTarget, PreviewOverlayLayer)],
     skip_layers: &HashSet<LayerTarget>,
     materialized_compile_font: Option<babelfont::Font>,
 ) -> Result<babelfont::Font, JsValue> {
@@ -11741,7 +11939,7 @@ fn try_fast_patch_or_build_filtered_overlay(
     current_base_epoch: u64,
     compilation_options: &CompilationOptions,
     closure_subset: &[String],
-    overlay_layers: &[(LayerTarget, serde_json::Value)],
+    overlay_layers: &[(LayerTarget, PreviewOverlayLayer)],
     kerning_overlay_entries: &[PreviewKerningOverlayEntry],
     skip_layers: &HashSet<LayerTarget>,
     anchors_changed_by_overlay: bool,
@@ -11858,7 +12056,7 @@ fn inspect_overlay_layers(
     prepared_subset_key: &str,
     current_filter_epoch: u64,
     current_base_epoch: u64,
-    overlay_layers: &[(LayerTarget, serde_json::Value)],
+    overlay_layers: &[(LayerTarget, PreviewOverlayLayer)],
     has_kerning_overlay: bool,
 ) -> (HashSet<LayerTarget>, bool, bool) {
     let skip_layers: HashSet<LayerTarget> = overlay_layers
@@ -11874,7 +12072,7 @@ fn inspect_overlay_layers(
         );
     let touches_feature_variation = overlay_layers
         .iter()
-        .any(|(_, layer_json)| layer_json_is_feature_variation(layer_json));
+        .any(|(_, overlay_layer)| overlay_layer.is_feature_variation());
     (skip_layers, anchors_changed, touches_feature_variation)
 }
 
@@ -12156,6 +12354,9 @@ fn get_or_populate_filtered_base_font(
             }
         }
     }
+    // CW-35: Drop the old FILTERED_FONT_CACHE entry BEFORE building its
+    // replacement so old + new filtered fonts never overlap in linear memory.
+    *lock_unpoisoned(&FILTERED_FONT_CACHE) = None;
     let base_subset = get_or_build_subset_font(prepared_subset_key, closure_subset)?;
     let base_compile = prepare_compile_facing_font(base_subset, &[])?;
     let filtered = apply_filter_pipeline_owned(base_compile, compilation_options, false)?;
@@ -12342,7 +12543,7 @@ fn compile_and_splice_gpos_font(
 
 fn try_fast_patch_anchor_gpos(
     base_filtered: &babelfont::Font,
-    overlay_layers: &[(LayerTarget, serde_json::Value)],
+    overlay_layers: &[(LayerTarget, PreviewOverlayLayer)],
     kerning_overlay_entries: &[PreviewKerningOverlayEntry],
     compilation_options: &CompilationOptions,
     base_ttf: &[u8],
@@ -12359,39 +12560,53 @@ fn try_fast_patch_anchor_gpos(
         base_ttf,
         base_glyph_order,
         |gpos_font| {
-            for (target, layer_json) in overlay_layers {
-                // Update ONLY anchors (and width) on the already-filtered `gpos_font`
-                // layer — never replace `layer.shapes`, which would undo mixed-glyph
-                // decomposition from `base_filtered` and panic in `fontir`.
-                // CW-31: absent `"anchors"` means empty (omitted by serde), while malformed
-                // `"anchors"` JSON fails fast (`?`) so we fall back to full `fontc`.
-                let parsed_anchors: Vec<babelfont::Anchor> = match layer_json.get("anchors") {
-                    Some(v) => serde_json::from_value(v.clone()).ok()?,
-                    None => Vec::new(),
-                };
-                let parsed_width: Option<f32> = layer_json
-                    .get("width")
-                    .and_then(|v| v.as_f64())
-                    .map(|w| w as f32);
-                // CW-16: Detect component-transform changes in overlay_layers for composite
-                // glyphs; patch matching component transforms onto gpos_font, or return None
-                // to fall back cleanly to build_filtered_overlay_fallback on mismatch.
-                let overlay_comps: Option<Vec<babelfont::Component>> =
-                    if let Some(shapes_val) = layer_json.get("shapes") {
-                        let shapes: Vec<babelfont::Shape> =
-                            serde_json::from_value(shapes_val.clone()).ok()?;
+            for (target, overlay_layer) in overlay_layers {
+                let (parsed_anchors, parsed_width, overlay_comps): (
+                    Vec<babelfont::Anchor>,
+                    Option<f32>,
+                    Option<Vec<babelfont::Component>>,
+                ) = match overlay_layer {
+                    PreviewOverlayLayer::Typed(typed_layer) => (
+                        typed_layer.anchors.clone(),
+                        Some(typed_layer.width),
                         Some(
-                            shapes
-                                .into_iter()
+                            typed_layer
+                                .shapes
+                                .iter()
                                 .filter_map(|s| match s {
-                                    babelfont::Shape::Component(c) => Some(c),
+                                    babelfont::Shape::Component(c) => Some(c.clone()),
                                     _ => None,
                                 })
                                 .collect(),
-                        )
-                    } else {
-                        None
-                    };
+                        ),
+                    ),
+                    PreviewOverlayLayer::Json(layer_json) => {
+                        let anchors = match layer_json.get("anchors") {
+                            Some(v) => serde_json::from_value(v.clone()).ok()?,
+                            None => Vec::new(),
+                        };
+                        let width = layer_json
+                            .get("width")
+                            .and_then(|v| v.as_f64())
+                            .map(|w| w as f32);
+                        let comps = if let Some(shapes_val) = layer_json.get("shapes") {
+                            let shapes: Vec<babelfont::Shape> =
+                                serde_json::from_value(shapes_val.clone()).ok()?;
+                            Some(
+                                shapes
+                                    .into_iter()
+                                    .filter_map(|s| match s {
+                                        babelfont::Shape::Component(c) => Some(c),
+                                        _ => None,
+                                    })
+                                    .collect(),
+                            )
+                        } else {
+                            None
+                        };
+                        (anchors, width, comps)
+                    }
+                };
                 if let Some(glyph) = gpos_font.glyphs.get_mut(&target.glyph_name) {
                     for layer in &mut glyph.layers {
                         if layer.id.as_deref() == Some(target.layer_id.as_str()) {
@@ -12916,19 +13131,17 @@ fn compile_cached_font_inner(
                 (f, Some(h))
             } else {
                 let mut source_subset: Vec<String> = subset.to_vec();
-                let mut seen: HashSet<&str> = subset.iter().map(String::as_str).collect();
-                for (target, layer_json) in &overlay_layers {
-                    if seen.insert(target.glyph_name.as_str()) {
+                let mut seen: HashSet<String> = subset.iter().cloned().collect();
+                for (target, overlay_layer) in &overlay_layers {
+                    if seen.insert(target.glyph_name.clone()) {
                         source_subset.push(target.glyph_name.clone());
                     }
-                    if let Some(shapes) = layer_json.get("shapes").and_then(|v| v.as_array()) {
-                        for shape in shapes {
-                            if let Some(reference) = shape.get("reference").and_then(|v| v.as_str())
-                            {
-                                if seen.insert(reference) {
-                                    source_subset.push(reference.to_string());
-                                }
-                            }
+                    let mut refs = Vec::new();
+                    overlay_layer.collect_component_refs(&mut refs);
+                    for reference in refs {
+                        let ref_str = reference.to_string();
+                        if seen.insert(ref_str.clone()) {
+                            source_subset.push(ref_str);
                         }
                     }
                 }
@@ -14040,13 +14253,13 @@ mod tests {
         let overlay_lock = PREVIEW_OVERLAY.lock().unwrap();
         let overlay = overlay_lock.as_ref().unwrap();
         assert_eq!(overlay.layer_overrides.len(), 1);
-        assert_eq!(
-            overlay.layer_overrides[&LayerTarget {
-                glyph_name: "A".to_string(),
-                layer_id: "layer-1".to_string(),
-            }]["width"],
-            json!(650)
-        );
+        match &overlay.layer_overrides[&LayerTarget {
+            glyph_name: "A".to_string(),
+            layer_id: "layer-1".to_string(),
+        }] {
+            PreviewOverlayLayer::Json(v) => assert_eq!(v["width"], json!(650)),
+            PreviewOverlayLayer::Typed(l) => assert_eq!(l.width, 650.0),
+        }
         drop(overlay_lock);
 
         *FONT_CACHE.lock().unwrap() = previous_font;
@@ -18083,7 +18296,7 @@ mod tests {
 
         let subset_json: serde_json::Value = serde_json::from_str(TEST_FONT_JSON).unwrap();
         let subset_font: babelfont::Font = serde_json::from_value(subset_json).unwrap();
-        *SUBSET_FONT_CACHE.lock().unwrap() = Some(("A".to_string(), 1, subset_font));
+        *SUBSET_FONT_CACHE.lock().unwrap() = Some(("A".to_string(), 1, Arc::new(subset_font)));
         SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(1, Ordering::Relaxed);
 
         let doc = Doc::new();
@@ -18319,7 +18532,7 @@ mod tests {
         alef_layer.id = Some("regular".to_string());
         alef.layers.push(alef_layer);
         subset_font.glyphs.push(alef);
-        *SUBSET_FONT_CACHE.lock().unwrap() = Some(("alef".to_string(), 7, subset_font));
+        *SUBSET_FONT_CACHE.lock().unwrap() = Some(("alef".to_string(), 7, Arc::new(subset_font)));
         SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(7, Ordering::Relaxed);
 
         let doc = Doc::new();
@@ -18382,7 +18595,7 @@ mod tests {
         store_font_from_value(canonical_json.clone()).unwrap();
 
         let subset_font: babelfont::Font = serde_json::from_value(canonical_json.clone()).unwrap();
-        *SUBSET_FONT_CACHE.lock().unwrap() = Some(("A".to_string(), 7, subset_font));
+        *SUBSET_FONT_CACHE.lock().unwrap() = Some(("A".to_string(), 7, Arc::new(subset_font)));
 
         let document_epoch_before = Y_DOC_EPOCH.load(Ordering::Relaxed);
         let font_cache_epoch_before = FONT_CACHE_EPOCH.load(Ordering::Relaxed);
@@ -18414,7 +18627,7 @@ mod tests {
         let canonical_json: serde_json::Value = serde_json::from_str(TEST_FONT_JSON).unwrap();
         let native_font: babelfont::Font = serde_json::from_value(canonical_json.clone()).unwrap();
         store_font_from_value(canonical_json).unwrap();
-        *SUBSET_FONT_CACHE.lock().unwrap() = Some(("A".to_string(), 7, native_font));
+        *SUBSET_FONT_CACHE.lock().unwrap() = Some(("A".to_string(), 7, Arc::new(native_font)));
 
         let document_epoch_before = Y_DOC_EPOCH.load(Ordering::Relaxed);
         let font_cache_epoch_before = FONT_CACHE_EPOCH.load(Ordering::Relaxed);
@@ -20719,7 +20932,8 @@ mod tests {
         install_native_font_cache(full_font);
         let base_epoch = FONT_CACHE_EPOCH.load(Ordering::Relaxed);
         let filter_epoch = FILTER_EPOCH.load(Ordering::Relaxed);
-        *SUBSET_FONT_CACHE.lock().unwrap() = Some(("A\u{1f}V".to_string(), 1, subset_font.clone()));
+        *SUBSET_FONT_CACHE.lock().unwrap() =
+            Some(("A\u{1f}V".to_string(), 1, Arc::new(subset_font.clone())));
         *FILTERED_FONT_CACHE.lock().unwrap() = Some(FilteredFontCacheEntry {
             subset_key: "A\u{1f}V".to_string(),
             filter_epoch,
@@ -20966,7 +21180,7 @@ mod tests {
                 glyph_name: "b".to_string(),
                 layer_id: "M1".to_string(),
             },
-            updated_b_layer,
+            PreviewOverlayLayer::Json(updated_b_layer),
         )];
         let opts = CompilationOptions {
             skip_kerning: false,
@@ -21032,7 +21246,7 @@ mod tests {
                     glyph_name: "b".to_string(),
                     layer_id: "M1".to_string(),
                 },
-                topo_changed_b,
+                PreviewOverlayLayer::Json(topo_changed_b),
             )],
             &skip_layers,
         )
@@ -21183,7 +21397,7 @@ mod tests {
             current_base_epoch,
             &opts,
             &["A".to_string()],
-            &[(target, sparse_layer)],
+            &[(target, PreviewOverlayLayer::Json(sparse_layer))],
             &skip_layers,
         )
         .expect("sparse preview overlay should patch cleanly")
@@ -22147,11 +22361,10 @@ mod tests {
             layer_id: "master-1".to_string(),
         };
         assert_eq!(
-            overlay
-                .layer_overrides
-                .get(&target_a)
-                .and_then(|v| v.get("width"))
-                .and_then(|v| v.as_i64()),
+            overlay.layer_overrides.get(&target_a).and_then(|v| match v {
+                PreviewOverlayLayer::Json(j) => j.get("width").and_then(|w| w.as_i64()),
+                PreviewOverlayLayer::Typed(l) => Some(l.width as i64),
+            }),
             Some(612),
             "prior A override must not be cleared by rejected batch"
         );
@@ -22719,6 +22932,10 @@ mod tests {
         let skip_layers: HashSet<LayerTarget> = [target.clone()].into_iter().collect();
         let dirty = vec![SmolStr::from("A")];
 
+        let overlay_layers_typed: Vec<(LayerTarget, PreviewOverlayLayer)> = overlay_layers
+            .into_iter()
+            .map(|(t, v)| (t, PreviewOverlayLayer::Json(v)))
+            .collect();
         let FastPatchFromSubsetCacheOutcome::Patched(patched_same_width) =
             try_fast_patch_compiled_ttf_from_subset_cache(
                 subset_key,
@@ -22726,7 +22943,7 @@ mod tests {
                 &opts,
                 &base_ttf,
                 &base_order,
-                &overlay_layers,
+                &overlay_layers_typed,
                 &skip_layers,
             )
         else {
@@ -22762,7 +22979,7 @@ mod tests {
                 { "x": 340.0, "y": 700.0, "nodetype": "Line" }
             ]}]
         });
-        let width_overlay = vec![(target_m1.clone(), width_drag_layer)];
+        let width_overlay = vec![(target_m1.clone(), PreviewOverlayLayer::Json(width_drag_layer))];
         let width_skip: HashSet<LayerTarget> = [target_m1].into_iter().collect();
         let FastPatchFromSubsetCacheOutcome::Patched(patched_new_width) =
             try_fast_patch_compiled_ttf_from_subset_cache(
@@ -22808,7 +23025,7 @@ mod tests {
                 "format_specific": { "fip001-boolean": "subtraction" }
             }]
         });
-        let bool_overlay = vec![(target, boolean_comp_layer)];
+        let bool_overlay = vec![(target, PreviewOverlayLayer::Json(boolean_comp_layer))];
         assert!(
             matches!(
                 try_fast_patch_compiled_ttf_from_subset_cache(
@@ -22894,7 +23111,7 @@ mod tests {
                 "A",
                 filter_epoch,
                 base_epoch,
-                &[(target.clone(), no_anchor_change.clone())],
+                &[(target.clone(), PreviewOverlayLayer::Json(no_anchor_change.clone()))],
             ),
             "must return false via fresh FILTERED_FONT_CACHE when SUBSET_FONT_CACHE is cold"
         );
@@ -22905,7 +23122,7 @@ mod tests {
                 "A",
                 filter_epoch + 1,
                 base_epoch,
-                &[(target, no_anchor_change)],
+                &[(target, PreviewOverlayLayer::Json(no_anchor_change))],
             ),
             "must return true when FILTERED_FONT_CACHE epoch is stale and FONT_CACHE is cold"
         );
@@ -23076,7 +23293,8 @@ mod tests {
         g.exported = false;
         subset_font.glyphs.push(g);
         let epoch = SUBSET_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
-        *SUBSET_FONT_CACHE.lock().unwrap() = Some(("m16-subset".to_string(), epoch, subset_font));
+        *SUBSET_FONT_CACHE.lock().unwrap() =
+            Some(("m16-subset".to_string(), epoch, Arc::new(subset_font)));
         SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(epoch, Ordering::Relaxed);
 
         let ineligible = try_fast_patch_compiled_ttf_from_subset_cache(
@@ -23121,7 +23339,7 @@ mod tests {
 
         let subset_epoch = SUBSET_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
         *SUBSET_FONT_CACHE.lock().unwrap() =
-            Some(("m16-vis".to_string(), subset_epoch, font.clone()));
+            Some(("m16-vis".to_string(), subset_epoch, Arc::new(font.clone())));
         SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(subset_epoch, Ordering::Relaxed);
 
         let arc = Arc::new(font);
@@ -23854,7 +24072,10 @@ mod tests {
             "shapes": []
         });
         assert!(
-            !overlay_layers_change_anchors(&font, &[(target.clone(), sparse_without_anchors)]),
+            !overlay_layers_change_anchors(
+                &font,
+                &[(target.clone(), PreviewOverlayLayer::Json(sparse_without_anchors))],
+            ),
             "omitting `anchors` in sparse layer JSON must not flag anchors as changed"
         );
 
@@ -23865,7 +24086,10 @@ mod tests {
             "anchors": []
         });
         assert!(
-            overlay_layers_change_anchors(&font, &[(target.clone(), explicit_empty_anchors)]),
+            overlay_layers_change_anchors(
+                &font,
+                &[(target.clone(), PreviewOverlayLayer::Json(explicit_empty_anchors))],
+            ),
             "explicitly clearing `entry.1` must detect GPOS partner `exit.1`"
         );
 
@@ -23876,7 +24100,10 @@ mod tests {
             "anchors": [{ "name": "entry.1", "x": 150.0, "y": 10.0 }]
         });
         assert!(
-            overlay_layers_change_anchors(&font, &[(target, moved_cursive)]),
+            overlay_layers_change_anchors(
+                &font,
+                &[(target, PreviewOverlayLayer::Json(moved_cursive))],
+            ),
             "moving suffixed cursive anchor `entry.1` must detect GPOS partner `exit.1`"
         );
     }
@@ -25037,10 +25264,10 @@ mod tests {
                 layer_id: first_layer_id,
             };
             assert_eq!(
-                overlay
-                    .layer_overrides
-                    .get(&target)
-                    .and_then(|v| v["width"].as_f64()),
+                overlay.layer_overrides.get(&target).and_then(|v| match v {
+                    PreviewOverlayLayer::Json(j) => j["width"].as_f64(),
+                    PreviewOverlayLayer::Typed(l) => Some(l.width as f64),
+                }),
                 Some(555.0),
                 "failed patch must preserve prior valid layer_overrides"
             );
@@ -25289,7 +25516,7 @@ mod tests {
                     glyph_name: "A".to_string(),
                     layer_id: "var-1".to_string(),
                 },
-                var_layer,
+                PreviewOverlayLayer::Json(var_layer),
             )]),
             is_compile_filter: false,
         });
@@ -25644,9 +25871,9 @@ mod tests {
                 glyph_name: "f_i".to_string(),
                 layer_id: "m1".to_string(),
             },
-            serde_json::json!({
+            PreviewOverlayLayer::Json(serde_json::json!({
                 "anchors": [{ "name": "caret_1", "x": 340.0, "y": 0.0 }]
-            }),
+            })),
         )];
         assert!(
             overlay_layers_change_anchors(&font, &moved_caret),
@@ -25658,12 +25885,12 @@ mod tests {
                 glyph_name: "f_i".to_string(),
                 layer_id: "m1".to_string(),
             },
-            serde_json::json!({
+            PreviewOverlayLayer::Json(serde_json::json!({
                 "anchors": [
                     { "name": "caret_1", "x": 300.0, "y": 0.0 },
                     { "name": "vcaret_1", "x": 0.0, "y": 250.0 }
                 ]
-            }),
+            })),
         )];
         assert!(
             overlay_layers_change_anchors(&font, &moved_vcaret),
@@ -25723,7 +25950,7 @@ mod tests {
         subset
             .masters
             .push(babelfont::Master::new("Regular", "m1", Default::default()));
-        *SUBSET_FONT_CACHE.lock().unwrap() = Some(("a".to_string(), 1, subset));
+        *SUBSET_FONT_CACHE.lock().unwrap() = Some(("a".to_string(), 1, Arc::new(subset)));
         SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(1, Ordering::Relaxed);
 
         let doc = yrs::Doc::new();
@@ -26377,7 +26604,7 @@ mod tests {
         l.id = Some("L1".to_string());
         g.layers.push(l);
         subset_font.glyphs.push(g);
-        *lock_unpoisoned(&SUBSET_FONT_CACHE) = Some(("A".to_string(), 1, subset_font));
+        *lock_unpoisoned(&SUBSET_FONT_CACHE) = Some(("A".to_string(), 1, Arc::new(subset_font)));
 
         let layer_dump_json =
             dump_layer_state_json(r#"[{"glyphName":"A","layerId":"L1"}]"#).unwrap();
@@ -27123,7 +27350,7 @@ mod tests {
         // 1. Unchanged component transform + empty anchors -> stays fast-patch eligible.
         let unchanged_overlay = vec![(
             target.clone(),
-            serde_json::json!({
+            PreviewOverlayLayer::Json(serde_json::json!({
                 "id": "m0",
                 "width": 500.0,
                 "anchors": [],
@@ -27131,7 +27358,7 @@ mod tests {
                     "reference": "a",
                     "transform": { "translation": [0.0, 0.0], "scale": [1.0, 1.0], "rotation": 0.0, "skew": [0.0, 0.0] }
                 }]
-            }),
+            })),
         )];
         assert!(
             !overlay_layers_change_anchors(&font, &unchanged_overlay),
@@ -27141,7 +27368,7 @@ mod tests {
         // 2. Shifted component transform + empty anchors -> must detect propagated `top` anchor!
         let shifted_overlay = vec![(
             target.clone(),
-            serde_json::json!({
+            PreviewOverlayLayer::Json(serde_json::json!({
                 "id": "m0",
                 "width": 540.0,
                 "anchors": [],
@@ -27149,7 +27376,7 @@ mod tests {
                     "reference": "a",
                     "transform": { "translation": [40.0, 0.0], "scale": [1.0, 1.0], "rotation": 0.0, "skew": [0.0, 0.0] }
                 }]
-            }),
+            })),
         )];
         assert!(
             overlay_layers_change_anchors(&font, &shifted_overlay),
@@ -28814,6 +29041,11 @@ mod tests {
             "zero": 0.0
         });
 
+        let v_a = PreviewOverlayLayer::Json(v_a);
+        let v_b = PreviewOverlayLayer::Json(v_b);
+        let v_a_neg_zero = PreviewOverlayLayer::Json(v_a_neg_zero);
+        let v_a_pos_zero = PreviewOverlayLayer::Json(v_a_pos_zero);
+
         assert_eq!(hash_overlay_layers_iter(std::iter::empty()), 0);
         // Order-independent across targets.
         let h1 = hash_overlay_layers_iter([(&t_a, &v_a), (&t_b, &v_b)]);
@@ -28821,12 +29053,12 @@ mod tests {
         assert_ne!(h1, 0);
         assert_eq!(h1, h2);
         // Sensitive to value changes.
-        let v_a_mut = serde_json::json!({
+        let v_a_mut = PreviewOverlayLayer::Json(serde_json::json!({
             "width": 601,
             "anchors": [{ "name": "top", "x": 300.0, "y": 700.0 }],
             "is_background": false,
             "note": null
-        });
+        }));
         let h3 = hash_overlay_layers_iter([(&t_a, &v_a_mut), (&t_b, &v_b)]);
         assert_ne!(h1, h3);
         // Normalizes -0.0 and 0.0 identically.
@@ -30931,7 +31163,7 @@ mod tests {
         // 1. Malformed "anchors" JSON must fail fast (return None) so caller falls back to full fontc.
         let malformed_overlay = vec![(
             target.clone(),
-            serde_json::json!({ "width": 500.0, "anchors": "not-an-array" }),
+            PreviewOverlayLayer::Json(serde_json::json!({ "width": 500.0, "anchors": "not-an-array" })),
         )];
         assert!(
             try_fast_patch_anchor_gpos(
@@ -30948,7 +31180,10 @@ mod tests {
 
         // 2. Absent "anchors" (omitted by serde when empty) must clear anchors cleanly
         //    and produce a valid patched TTF.
-        let cleared_overlay = vec![(target, serde_json::json!({ "width": 500.0 }))];
+        let cleared_overlay = vec![(
+            target,
+            PreviewOverlayLayer::Json(serde_json::json!({ "width": 500.0 })),
+        )];
         let patched = try_fast_patch_anchor_gpos(
             &filtered_base,
             &cleared_overlay,
@@ -31027,7 +31262,8 @@ mod tests {
         let initial_filter_epoch = FILTER_EPOCH.load(Ordering::Relaxed);
         let subset_epoch = SUBSET_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
         SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(subset_epoch, Ordering::Relaxed);
-        *lock_unpoisoned(&SUBSET_FONT_CACHE) = Some((subset_key.clone(), subset_epoch, font.clone()));
+        *lock_unpoisoned(&SUBSET_FONT_CACHE) =
+            Some((subset_key.clone(), subset_epoch, Arc::new(font.clone())));
         *lock_unpoisoned(&FILTERED_FONT_CACHE) = Some(FilteredFontCacheEntry {
             subset_key: subset_key.clone(),
             filter_epoch: initial_filter_epoch,
@@ -31205,7 +31441,7 @@ mod tests {
         let initial_epoch = FONT_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
         FONT_CACHE_BUILT_AT_EPOCH.store(initial_epoch, Ordering::Relaxed);
         *lock_unpoisoned(&SUBSET_FONT_CACHE) =
-            Some(("A".to_string(), 1, subset_font.clone()));
+            Some(("A".to_string(), 1, Arc::new(subset_font.clone())));
         SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(1, Ordering::Relaxed);
         *lock_unpoisoned(&FILTERED_FONT_CACHE) = Some(FilteredFontCacheEntry {
             subset_key: "A".to_string(),
@@ -31322,7 +31558,8 @@ mod tests {
 
         let initial_epoch = FONT_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
         FONT_CACHE_BUILT_AT_EPOCH.store(initial_epoch, Ordering::Relaxed);
-        *lock_unpoisoned(&SUBSET_FONT_CACHE) = Some(("A".to_string(), 1, subset_font.clone()));
+        *lock_unpoisoned(&SUBSET_FONT_CACHE) =
+            Some(("A".to_string(), 1, Arc::new(subset_font.clone())));
         SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(1, Ordering::Relaxed);
         *lock_unpoisoned(&FILTERED_FONT_CACHE) = Some(FilteredFontCacheEntry {
             subset_key: "A".to_string(),
@@ -31450,8 +31687,12 @@ mod tests {
                     layer_id: "m1".to_string(),
                 })
                 .expect("A.comp::m1 should be staged in PREVIEW_OVERLAY");
-            let staged_layer: babelfont::Layer =
-                serde_json::from_value(staged.clone()).expect("valid staged babelfont::Layer");
+            let staged_layer = match staged {
+                PreviewOverlayLayer::Typed(layer) => layer.as_ref().clone(),
+                PreviewOverlayLayer::Json(val) => {
+                    serde_json::from_value(val.clone()).expect("valid staged babelfont::Layer")
+                }
+            };
             let babelfont::Shape::Component(staged_comp) = &staged_layer.shapes[0] else {
                 panic!("expected component shape");
             };

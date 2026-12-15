@@ -159,6 +159,43 @@ describe('classifying unsent rows', () => {
         expect(applied).toEqual([]);
         expect(result.waiting.map((row) => row.id)).toEqual(['later', 'fits']);
     });
+
+    test('CT-18: when final=true and doc is absent, a complete document state for a brand-new offline glyph is classified applicable and applied', () => {
+        const newGlyphDoc = new Y.Doc();
+        newGlyphDoc.clientID = 77;
+        newGlyphDoc.getMap('glyph').set('name', 'newGlyph');
+        const completeState = Y.encodeStateAsUpdate(newGlyphDoc);
+        const docId = 'glyph:new-offline-id';
+
+        // Before final sync, absent doc stays waiting.
+        expect(
+            classifyUnsentRow(null, completeState, docId, undefined, {
+                final: false
+            })
+        ).toEqual({ verdict: 'waiting' });
+
+        // At final sync, a complete document state for a brand-new glyph is applicable.
+        expect(
+            classifyUnsentRow(null, completeState, docId, undefined, {
+                final: true
+            })
+        ).toEqual({ verdict: 'applicable' });
+
+        const applied = [];
+        const result = applyUnsentRowsInOrder(
+            [{ id: 'new-glyph-row', update: completeState }],
+            {
+                documentId: docId,
+                doc: () => null,
+                final: true,
+                update: (row) => row.update,
+                apply: (row) => applied.push(row.id)
+            }
+        );
+        expect(applied).toEqual(['new-glyph-row']);
+        expect(result.waiting).toEqual([]);
+        expect(result.applied.map((row) => row.id)).toEqual(['new-glyph-row']);
+    });
 });
 
 describe('CloudAdapter restores unsent rows after the room state', () => {

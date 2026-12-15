@@ -1143,7 +1143,9 @@ impl RustDoc {
                 } else {
                     let idx = next_shared.glyphs.len();
                     Arc::make_mut(&mut next_shared.glyph_index).insert(g_arc.name.clone(), idx);
-                    Arc::make_mut(&mut next_shared.glyph_universe).push(g_arc.name.clone());
+                    if !next_shared.glyph_universe.iter().any(|n| n == &g_arc.name) {
+                        Arc::make_mut(&mut next_shared.glyph_universe).push(g_arc.name.clone());
+                    }
                     next_shared.glyphs.push(g_arc);
                 }
             }
@@ -1328,21 +1330,35 @@ impl RustDoc {
                 overrides.push(("features", v));
             }
         } else if let Some(features) = meta.get("features") {
+            let entry_needs_norm = |v: &Value| {
+                !matches!(
+                    v.as_object().and_then(|o| o.get("code")),
+                    Some(Value::String(_))
+                )
+            };
             let needs_feat_norm = features.as_object().is_some_and(|fo| {
                 !fo.contains_key("classes")
                     || !fo.contains_key("prefixes")
                     || !fo.contains_key("features")
-                    || fo.get("classes").and_then(Value::as_object).is_some_and(|m| {
-                        m.values().any(|v| !v.is_object())
-                    })
-                    || fo.get("prefixes").and_then(Value::as_object).is_some_and(|m| {
-                        m.values().any(|v| !v.is_object())
-                    })
-                    || fo.get("features").and_then(Value::as_array).is_some_and(|arr| {
-                        arr.iter().any(|entry| {
-                            entry.as_array().and_then(|pair| pair.get(1)).is_some_and(|v| !v.is_object())
+                    || fo
+                        .get("classes")
+                        .and_then(Value::as_object)
+                        .is_some_and(|m| m.values().any(entry_needs_norm))
+                    || fo
+                        .get("prefixes")
+                        .and_then(Value::as_object)
+                        .is_some_and(|m| m.values().any(entry_needs_norm))
+                    || fo
+                        .get("features")
+                        .and_then(Value::as_array)
+                        .is_some_and(|arr| {
+                            arr.iter().any(|entry| {
+                                entry
+                                    .as_array()
+                                    .and_then(|pair| pair.get(1))
+                                    .is_some_and(entry_needs_norm)
+                            })
                         })
-                    })
             });
             if needs_feat_norm {
                 let mut f = features.clone();
@@ -1456,16 +1472,41 @@ impl RustDoc {
     pub fn upsert_glyph(&mut self, value: Value) {
         let slot = GlyphSlot::from_value(value);
         if let Some(name) = slot.name().map(SmolStr::new) {
+            let prev_rev = self.revision;
             self.bump_topology_revision();
+            let g_arc = slot.to_babelfont_glyph_arc();
             if let Some(&idx) = self.glyph_index.get(name.as_str()) {
                 self.glyphs[idx] = slot;
                 self.revision += 1;
+                if let (Some(arc), Some((crev, cached))) = (g_arc, self.cached_shared.take()) {
+                    if crev == prev_rev {
+                        let mut next = (*cached).clone();
+                        if let Some(&s_idx) = next.glyph_index.get(name.as_str()) {
+                            next.glyphs[s_idx] = arc;
+                            next.revision = self.revision;
+                            self.cached_shared = Some((self.revision, Arc::new(next)));
+                        }
+                    }
+                }
                 return;
             }
             let idx = self.glyphs.len();
-            self.glyph_index.insert(name, idx);
+            self.glyph_index.insert(name.clone(), idx);
             self.glyphs.push(slot);
             self.revision += 1;
+            if let (Some(arc), Some((crev, cached))) = (g_arc, self.cached_shared.take()) {
+                if crev == prev_rev {
+                    let mut next = (*cached).clone();
+                    let s_idx = next.glyphs.len();
+                    Arc::make_mut(&mut next.glyph_index).insert(name.clone(), s_idx);
+                    if !next.glyph_universe.iter().any(|n| n == &name) {
+                        Arc::make_mut(&mut next.glyph_universe).push(name);
+                    }
+                    next.glyphs.push(arc);
+                    next.revision = self.revision;
+                    self.cached_shared = Some((self.revision, Arc::new(next)));
+                }
+            }
         }
     }
 
@@ -4898,5 +4939,30 @@ mod tests {
         assert_eq!(header.masters.len(), 1);
         assert_eq!(header.masters[0].name.get_default().map(String::as_str), Some("Regular"));
         assert!(header.glyphs.0.is_empty());
+
+        // CW-30: feature entries with `{}` or `{"code": null}` must trigger normalization to `""`.
+        let feat_null_json = serde_json::json!({
+            "upm": 1000,
+            "version": [1, 0],
+            "date": "2026-01-01 00:00:00 +00:00",
+            "names": {},
+            "axes": [],
+            "masters": [],
+            "features": {
+                "classes": { "empty_cls": {} },
+                "prefixes": { "null_pfx": { "code": null } },
+                "features": [["liga", {}], ["kern", { "code": null }]]
+            },
+            "glyphs": []
+        });
+        let doc2 = RustDoc::from_value(feat_null_json).expect("open doc2");
+        let header2 = doc2
+            .parse_header_font()
+            .expect("CW-30: parse_header_font must normalize {} and {code:null} feature entries");
+        assert_eq!(header2.features.classes.get("empty_cls").map(|c| c.code.as_str()), Some(""));
+        assert_eq!(header2.features.prefixes.get("null_pfx").map(|c| c.code.as_str()), Some(""));
+        assert_eq!(header2.features.features.len(), 2);
+        assert_eq!(header2.features.features[0].1.code, "");
+        assert_eq!(header2.features.features[1].1.code, "");
     }
 }

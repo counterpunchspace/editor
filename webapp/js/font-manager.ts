@@ -1459,6 +1459,12 @@ class FontManager {
     editingSubsetSnapshotGlyphs: string[];
     editingSubsetSnapshotKey: string;
     private _sparseHydrationState: SparseHydrationState = { kind: 'idle' };
+    private _sparseTopologyVersion = 0;
+    private _lastRecompileSparseHydration: {
+        topologyVersion: number;
+        text: string;
+        subsetKey: string;
+    } | null = null;
     private localSparseHydrator: LocalSparseHydrator | null = null;
     private fontSessionEpoch = 0;
     private _editingCompileRunnerState: EditingCompileRunnerState = {
@@ -1503,6 +1509,13 @@ class FontManager {
     private resetSparseHydrationState(): void {
         this._sparseHydrationState = { kind: 'idle' };
         this._sparseHydrationSetVersion += 1;
+        this._sparseTopologyVersion += 1;
+        this._lastRecompileSparseHydration = null;
+    }
+    /** Bump topology version on glyph/component/feature/catalog/closure changes (not visual edits). */
+    bumpSparseTopologyVersion(): void {
+        this._sparseTopologyVersion += 1;
+        this._lastRecompileSparseHydration = null;
     }
     /** Invalidate cached sparse-hydration coverage after glyphs are unloaded. */
     invalidateSparseHydrationCoverage(): void {
@@ -4123,8 +4136,8 @@ class FontManager {
                   ]
                 : liveRequestGlyphNames;
         const sortedGlyphNames = [...requestGlyphNames].sort();
-        const changeVersion = this.currentFont?.changeVersion ?? 0;
-        const coverageKey = `${changeVersion}\0${text}\0${sortedGlyphNames.join(',')}`;
+        const topologyVersion = this._sparseTopologyVersion;
+        const coverageKey = `${topologyVersion}\0${text}\0${sortedGlyphNames.join(',')}`;
         const currentHydrationState =
             this._sparseHydrationState ?? ({ kind: 'idle' } as const);
         const existingCoverage =
@@ -4147,7 +4160,7 @@ class FontManager {
             );
         if (
             existingCoverage &&
-            existingCoverage.version === changeVersion &&
+            existingCoverage.version === topologyVersion &&
             existingCoverage.text === text &&
             sortedGlyphNames.every((name) =>
                 existingCoverage.glyphs.has(name)
@@ -4191,14 +4204,14 @@ class FontManager {
                       : null;
             if (
                 prior &&
-                prior.version === changeVersion &&
+                prior.version === topologyVersion &&
                 prior.text === text
             ) {
                 for (const name of sortedGlyphNames) prior.glyphs.add(name);
                 completedCoverage = prior;
             } else {
                 completedCoverage = {
-                    version: changeVersion,
+                    version: topologyVersion,
                     text,
                     glyphs: new Set(sortedGlyphNames)
                 };
@@ -4775,7 +4788,22 @@ class FontManager {
                     ?.lastTextChangeWasKeystroke === true;
             const isLiveDragPreviewRequest =
                 dataFreshnessModeAtRequest === 'live-drag-worker-preview';
-            if (!isLocalSparseTextInput && !isLiveDragPreviewRequest) {
+            const subsetKeyForSparseCheck = Array.isArray(subsetGlyphs)
+                ? [...subsetGlyphs].sort().join(',')
+                : '';
+            const alreadyCheckedSparseInRecompile =
+                this._lastRecompileSparseHydration !== null &&
+                this._lastRecompileSparseHydration.topologyVersion ===
+                    this._sparseTopologyVersion &&
+                this._lastRecompileSparseHydration.text === resolvedText &&
+                this._lastRecompileSparseHydration.subsetKey ===
+                    subsetKeyForSparseCheck;
+            this._lastRecompileSparseHydration = null;
+            if (
+                !isLocalSparseTextInput &&
+                !isLiveDragPreviewRequest &&
+                !alreadyCheckedSparseInRecompile
+            ) {
                 await this.ensureSparseHydrationForCompile(
                     resolvedText,
                     subsetGlyphs
@@ -5507,10 +5535,19 @@ class FontManager {
             );
         }
         // Compile with current data
+        const finalSubsetForCompile =
+            subsetGlyphs.length > 0 ? subsetGlyphs : undefined;
+        this._lastRecompileSparseHydration = {
+            topologyVersion: this._sparseTopologyVersion,
+            text: textBuffer,
+            subsetKey: finalSubsetForCompile
+                ? [...finalSubsetForCompile].sort().join(',')
+                : ''
+        };
         await this.compileEditingFont(
             this.currentText,
             this.selectedFeatures,
-            subsetGlyphs.length > 0 ? subsetGlyphs : undefined
+            finalSubsetForCompile
         );
         if (isSupersededSession())
             return Boolean(this.currentFont?.needsRecompile);
@@ -5963,8 +6000,12 @@ class FontManager {
                   unknown
               >);
         const yDoc = new Y.Doc();
-        jsonToYDoc(parsed, yDoc.getMap('font'));
-        return Y.encodeStateAsUpdate(yDoc);
+        try {
+            jsonToYDoc(parsed, yDoc.getMap('font'));
+            return Y.encodeStateAsUpdate(yDoc);
+        } finally {
+            yDoc.destroy();
+        }
     }
     /** Public accessor so window-sync can build a Rust-compatible seed state. */
     buildWorkerSeedYjsState(): Uint8Array | null {

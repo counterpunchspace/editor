@@ -397,7 +397,6 @@ pub fn compile_materialized_font(
     }
 }
 
-const GLYPHS_COMPONENT_ALIGNMENT_KEY: &str = "com.schriftgestalt.Glyphs.alignment";
 const GLYPHS_GLYPH_METRIC_LEFT_KEY: &str = "metric_left";
 const GLYPHS_LAYER_METRIC_LEFT_KEY: &str = "com.schriftgestalt.Glyphs.metricLeft";
 
@@ -411,11 +410,7 @@ pub fn format_specific_string(
 }
 
 fn component_has_explicit_automatic_alignment(component: &babelfont::Component) -> bool {
-    match component.format_specific.get(GLYPHS_COMPONENT_ALIGNMENT_KEY) {
-        Some(serde_json::Value::Number(number)) => number.as_i64() == Some(1),
-        Some(serde_json::Value::String(text)) => text.trim() == "1",
-        _ => false,
-    }
+    crate::metrics::component_has_explicit_automatic_alignment(component)
 }
 
 pub fn layer_is_automatic_aligned(layer: &babelfont::Layer) -> bool {
@@ -727,7 +722,7 @@ mod tests {
             ..Default::default()
         };
         comp.format_specific.insert(
-            GLYPHS_COMPONENT_ALIGNMENT_KEY.to_string(),
+            crate::metrics::COMPONENT_ALIGNMENT_KEY.to_string(),
             serde_json::json!(1),
         );
         layer_comp.shapes.push(Shape::Component(comp));

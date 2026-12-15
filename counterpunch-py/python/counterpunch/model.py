@@ -8,6 +8,7 @@ JSON copies are retained in Python memory.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Iterator, MutableMapping, MutableSequence, Sequence
 from dataclasses import dataclass
 import json
@@ -895,7 +896,7 @@ class Font(_HandleProxy):
         self._cloud_context = _cloud_context
         self._cache_rev: int = -1
         self._summary_cache: dict[str, Any] | None = None
-        self._glyph_cache: dict[str, dict[str, Any] | None] = {}
+        self._glyph_cache: OrderedDict[str, dict[str, Any] | None] = OrderedDict()
 
     @classmethod
     def open(cls, path: str | FsPath, *, automatics: bool, read_only: bool = False) -> Font:
@@ -1043,10 +1044,15 @@ class Font(_HandleProxy):
         return self._summary_cache
     def _glyph_json(self, glyph_name: str) -> dict[str, Any] | None:
         self._sync_cache_rev()
-        if glyph_name not in self._glyph_cache:
-            raw = _core.get_glyph_json(self._handle, glyph_name)
-            self._glyph_cache[glyph_name] = json.loads(raw) if raw is not None else None
-        return self._glyph_cache[glyph_name]
+        if glyph_name in self._glyph_cache:
+            self._glyph_cache.move_to_end(glyph_name)
+            return self._glyph_cache[glyph_name]
+        raw = _core.get_glyph_json(self._handle, glyph_name)
+        val = json.loads(raw) if raw is not None else None
+        self._glyph_cache[glyph_name] = val
+        if len(self._glyph_cache) > 256:
+            self._glyph_cache.popitem(last=False)
+        return val
     def _drawing_json(self, glyph_name: str, drawing_id: str) -> dict[str, Any]:
         g = self._glyph_json(glyph_name)
         if g is None: raise KeyError(f"Glyph '{glyph_name}' not found")

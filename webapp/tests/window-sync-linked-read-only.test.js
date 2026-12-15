@@ -294,4 +294,30 @@ describe('a linked-window edit refused while main is read-only', () => {
         expect(sync._heldUntilLoaded.documentIds()).toEqual(['glyph:A']);
         sync.destroy();
     });
+
+    test('CT-19: a complete document state for a brand-new glyph kept while read-only applies directly instead of stranding in heldUntilLoaded', async () => {
+        const main = mainBridge({ notifyReadOnly: true });
+        const newGlyphDoc = new Y.Doc();
+        newGlyphDoc.clientID = 88;
+        newGlyphDoc.getMap('glyph').set('name', 'brandNew');
+        const completeState = Y.encodeStateAsUpdate(newGlyphDoc);
+
+        main.setReadOnly('You can only view this font.');
+        // Main does not yet have a Y.Doc for this brand-new glyph.
+        main.bridge.getDocumentInstance = () => null;
+        const sync = new WindowSync(main.bridge, 'ro-channel-ct19');
+
+        deliver(sync, [completeState]);
+        expect(sync.refusedWhileReadOnlyCount('glyph:A')).toBe(1);
+
+        main.setReadOnly(null);
+        await Promise.resolve();
+
+        expect(main.bridge.markDocumentBroken).not.toHaveBeenCalled();
+        expect(sync._stoppedDocuments.has('glyph:A')).toBe(false);
+        expect(sync.refusedWhileReadOnlyCount('glyph:A')).toBe(0);
+        expect(sync._heldUntilLoaded.documentIds()).toEqual([]);
+        expect(main.applied).toEqual([completeState]);
+        sync.destroy();
+    });
 });

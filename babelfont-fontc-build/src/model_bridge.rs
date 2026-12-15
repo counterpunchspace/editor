@@ -194,7 +194,7 @@ fn merge_glyph_arcs_into_shared_active_font(
         } else {
             let idx = next.glyphs.len();
             Arc::make_mut(&mut next.glyph_index).insert(g_arc.name.clone(), idx);
-            if push_to_universe {
+            if push_to_universe && !next.glyph_universe.iter().any(|n| n == &g_arc.name) {
                 Arc::make_mut(&mut next.glyph_universe).push(g_arc.name.clone());
             }
             next.glyphs.push(g_arc);
@@ -285,9 +285,14 @@ pub fn doc_publish_shared_active_font(
         let Some(doc) = store.get_mut(handle) else {
             return Ok(0.0);
         };
+        if !merge_into_existing {
+            let shared = doc.to_shared_unified_arc().map_err(err_to_js)?;
+            let rev = shared.revision as f64;
+            SHARED_ACTIVE_FONT.store(Some(shared));
+            return Ok(rev);
+        }
         let mut next = doc.to_shared_unified().map_err(err_to_js)?;
-        if merge_into_existing {
-            if let Some(prev) = SHARED_ACTIVE_FONT.load().as_deref() {
+        if let Some(prev) = SHARED_ACTIVE_FONT.load().as_deref() {
                 // CW-3: Determine the authoritative set of live glyph names from
                 // `doc.meta.glyphOrder` / non-tombstoned `doc.meta.glyphCatalog`
                 // so deleted or renamed glyphs are pruned from `prev` instead of
@@ -349,7 +354,6 @@ pub fn doc_publish_shared_active_font(
                 next.glyphs = merged_glyphs;
                 next.glyph_index = Arc::new(merged_index);
             }
-        }
         let rev = next.revision as f64;
         SHARED_ACTIVE_FONT.store(Some(Arc::new(next)));
         Ok(rev)
@@ -838,8 +842,6 @@ pub fn doc_drawing_bounds(
 #[serde(rename_all = "camelCase")]
 struct HydrateGlyphItemJs {
     glyph_id: String,
-    #[allow(dead_code)]
-    glyph_name: String,
     glyph_json: serde_json::Value,
 }
 
@@ -1602,6 +1604,57 @@ fn recompose_with_diff(
     )
 }
 
+struct ParsedCascadeArgs {
+    seeds: Vec<SmolStr>,
+    allowed: Option<HashSet<SmolStr>>,
+    preserve: Option<HashSet<SmolStr>>,
+    skip_self: Option<HashSet<SmolStr>>,
+    skip_composites: bool,
+}
+
+impl ParsedCascadeArgs {
+    fn parse(
+        seed_glyphs_json: &str,
+        allowed_glyphs_json: Option<String>,
+        preserve_glyphs_json: Option<String>,
+        skip_self_glyphs_json: Option<String>,
+        skip_composites: bool,
+    ) -> Result<Option<Self>, JsValue> {
+        let seeds = parse_smolstr_list_json(seed_glyphs_json)?;
+        if seeds.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            seeds,
+            allowed: parse_optional_smolstr_set(allowed_glyphs_json)?,
+            preserve: parse_optional_smolstr_set(preserve_glyphs_json)?,
+            skip_self: parse_optional_smolstr_set(skip_self_glyphs_json)?,
+            skip_composites,
+        }))
+    }
+
+    fn run(
+        &self,
+        layer: &mut counterpunch_core::FontLayer,
+        station_id: Option<&str>,
+        maps: &counterpunch_core::recomposition::DependencyMaps,
+    ) -> std::collections::BTreeSet<SmolStr> {
+        let opts = counterpunch_core::recomposition::RecomposeOptions {
+            allowed_glyphs: self.allowed.as_ref(),
+            preserve_glyphs: self.preserve.as_ref(),
+            skip_self_glyphs: self.skip_self.as_ref(),
+            skip_composites: self.skip_composites,
+        };
+        counterpunch_core::recomposition::recompose_cascade_with_options(
+            layer,
+            &self.seeds,
+            station_id,
+            maps,
+            &opts,
+        )
+    }
+}
+
 /// Scoped cascading recomposition supporting `allowed_glyphs`, `preserve_glyphs`,
 /// `skip_self_glyphs`, and `skip_composites` (so live drags with visible-scope
 /// filtering run 100% in Rust).
@@ -1616,27 +1669,18 @@ pub fn doc_recompose_cascade_ex(
     skip_composites: bool,
     publish_mode: u8,
 ) -> Result<String, JsValue> {
-    let seeds = parse_smolstr_list_json(seed_glyphs_json)?;
-    if seeds.is_empty() {
+    let Some(args) = ParsedCascadeArgs::parse(
+        seed_glyphs_json,
+        allowed_glyphs_json,
+        preserve_glyphs_json,
+        skip_self_glyphs_json,
+        skip_composites,
+    )?
+    else {
         return Ok("[]".to_string());
-    }
-    let allowed = parse_optional_smolstr_set(allowed_glyphs_json)?;
-    let preserve = parse_optional_smolstr_set(preserve_glyphs_json)?;
-    let skip_self = parse_optional_smolstr_set(skip_self_glyphs_json)?;
+    };
     recompose_no_diff(handle, publish_mode, |layer, maps| {
-        let opts = counterpunch_core::recomposition::RecomposeOptions {
-            allowed_glyphs: allowed.as_ref(),
-            preserve_glyphs: preserve.as_ref(),
-            skip_self_glyphs: skip_self.as_ref(),
-            skip_composites,
-        };
-        counterpunch_core::recomposition::recompose_cascade_with_options(
-            layer,
-            &seeds,
-            station_id.as_deref(),
-            maps,
-            &opts,
-        )
+        args.run(layer, station_id.as_deref(), maps)
     })
 }
 
@@ -1755,30 +1799,18 @@ pub fn doc_recompose_cascade_with_diff(
     skip_composites: bool,
     publish_mode: u8,
 ) -> Result<String, JsValue> {
-    let seeds: Vec<SmolStr> = parse_string_list_json(seed_glyphs_json)?
-        .into_iter()
-        .map(SmolStr::from)
-        .collect();
-    if seeds.is_empty() {
+    let Some(args) = ParsedCascadeArgs::parse(
+        seed_glyphs_json,
+        allowed_glyphs_json,
+        preserve_glyphs_json,
+        skip_self_glyphs_json,
+        skip_composites,
+    )?
+    else {
         return Ok(r#"{"mutated":[],"diffs":[]}"#.to_string());
-    }
-    let allowed = parse_optional_smolstr_set(allowed_glyphs_json)?;
-    let preserve = parse_optional_smolstr_set(preserve_glyphs_json)?;
-    let skip_self = parse_optional_smolstr_set(skip_self_glyphs_json)?;
+    };
     recompose_with_diff(handle, publish_mode, |layer, maps| {
-        let opts = counterpunch_core::recomposition::RecomposeOptions {
-            allowed_glyphs: allowed.as_ref(),
-            preserve_glyphs: preserve.as_ref(),
-            skip_self_glyphs: skip_self.as_ref(),
-            skip_composites,
-        };
-        counterpunch_core::recomposition::recompose_cascade_with_options(
-            layer,
-            &seeds,
-            station_id.as_deref(),
-            maps,
-            &opts,
-        )
+        args.run(layer, station_id.as_deref(), maps)
     })
 }
 
@@ -2217,14 +2249,52 @@ pub fn yrs_map_json_to_ydoc(handle: u32, map_id: u32, font_json: &str) -> Result
 // Unified Rust yrs primitives & live yrs::Doc handle arena
 // ---------------------------------------------------------------------------
 
+struct YrsRefTable<T> {
+    by_id: HashMap<u32, T>,
+    ids: HashMap<usize, u32>,
+}
+
+impl<T> YrsRefTable<T> {
+    fn new() -> Self {
+        Self {
+            by_id: HashMap::new(),
+            ids: HashMap::new(),
+        }
+    }
+
+    fn get(&self, id: &u32) -> Option<&T> {
+        self.by_id.get(id)
+    }
+
+    fn intern(&mut self, item: T, key: usize, alloc_id: impl FnOnce() -> u32) -> u32 {
+        if let Some(&id) = self.ids.get(&key) {
+            return id;
+        }
+        let id = alloc_id();
+        self.ids.insert(key, id);
+        self.by_id.insert(id, item);
+        id
+    }
+
+    fn release(&mut self, id: u32, key_of: impl FnOnce(&T) -> usize) -> bool {
+        let Some(item) = self.by_id.remove(&id) else {
+            return false;
+        };
+        let key = key_of(&item);
+        if self.ids.get(&key) == Some(&id) {
+            self.ids.remove(&key);
+        } else {
+            self.ids.retain(|_, v| *v != id);
+        }
+        true
+    }
+}
+
 struct YrsDocEntry {
     doc: yrs::Doc,
-    maps: HashMap<u32, yrs::MapRef>,
-    arrays: HashMap<u32, yrs::ArrayRef>,
-    texts: HashMap<u32, yrs::TextRef>,
-    map_ids: HashMap<usize, u32>,
-    array_ids: HashMap<usize, u32>,
-    text_ids: HashMap<usize, u32>,
+    maps: YrsRefTable<yrs::MapRef>,
+    arrays: YrsRefTable<yrs::ArrayRef>,
+    texts: YrsRefTable<yrs::TextRef>,
     next_ref_id: u32,
     recording_updates: std::sync::Arc<std::sync::atomic::AtomicBool>,
     recorded_updates: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
@@ -2251,12 +2321,9 @@ impl YrsDocEntry {
             .ok();
         Self {
             doc,
-            maps: HashMap::new(),
-            arrays: HashMap::new(),
-            texts: HashMap::new(),
-            map_ids: HashMap::new(),
-            array_ids: HashMap::new(),
-            text_ids: HashMap::new(),
+            maps: YrsRefTable::new(),
+            arrays: YrsRefTable::new(),
+            texts: YrsRefTable::new(),
             next_ref_id: 1,
             recording_updates,
             recorded_updates,
@@ -2265,86 +2332,41 @@ impl YrsDocEntry {
         }
     }
 
-    fn alloc_ref_id(&mut self) -> u32 {
-        let id = self.next_ref_id;
-        self.next_ref_id = id.wrapping_add(1).max(1);
-        id
-    }
-
     fn intern_map(&mut self, m: yrs::MapRef) -> u32 {
         let key = m.as_ref() as *const _ as usize;
-        if let Some(&id) = self.map_ids.get(&key) {
-            return id;
-        }
-        let id = self.alloc_ref_id();
-        self.map_ids.insert(key, id);
-        self.maps.insert(id, m);
-        id
+        let next = &mut self.next_ref_id;
+        self.maps.intern(m, key, || {
+            let id = *next;
+            *next = id.wrapping_add(1).max(1);
+            id
+        })
     }
 
     fn intern_array(&mut self, a: yrs::ArrayRef) -> u32 {
         let key = a.as_ref() as *const _ as usize;
-        if let Some(&id) = self.array_ids.get(&key) {
-            return id;
-        }
-        let id = self.alloc_ref_id();
-        self.array_ids.insert(key, id);
-        self.arrays.insert(id, a);
-        id
+        let next = &mut self.next_ref_id;
+        self.arrays.intern(a, key, || {
+            let id = *next;
+            *next = id.wrapping_add(1).max(1);
+            id
+        })
     }
 
     fn intern_text(&mut self, t: yrs::TextRef) -> u32 {
         let key = t.as_ref() as *const _ as usize;
-        if let Some(&id) = self.text_ids.get(&key) {
-            return id;
-        }
-        let id = self.alloc_ref_id();
-        self.text_ids.insert(key, id);
-        self.texts.insert(id, t);
-        id
+        let next = &mut self.next_ref_id;
+        self.texts.intern(t, key, || {
+            let id = *next;
+            *next = id.wrapping_add(1).max(1);
+            id
+        })
     }
 
     fn release_ref(&mut self, kind: u8, id: u32) -> bool {
         match kind {
-            0 => {
-                if let Some(m) = self.maps.remove(&id) {
-                    let key = m.as_ref() as *const _ as usize;
-                    if self.map_ids.get(&key) == Some(&id) {
-                        self.map_ids.remove(&key);
-                    } else {
-                        self.map_ids.retain(|_, v| *v != id);
-                    }
-                    true
-                } else {
-                    false
-                }
-            }
-            1 => {
-                if let Some(a) = self.arrays.remove(&id) {
-                    let key = a.as_ref() as *const _ as usize;
-                    if self.array_ids.get(&key) == Some(&id) {
-                        self.array_ids.remove(&key);
-                    } else {
-                        self.array_ids.retain(|_, v| *v != id);
-                    }
-                    true
-                } else {
-                    false
-                }
-            }
-            2 => {
-                if let Some(t) = self.texts.remove(&id) {
-                    let key = t.as_ref() as *const _ as usize;
-                    if self.text_ids.get(&key) == Some(&id) {
-                        self.text_ids.remove(&key);
-                    } else {
-                        self.text_ids.retain(|_, v| *v != id);
-                    }
-                    true
-                } else {
-                    false
-                }
-            }
+            0 => self.maps.release(id, |m| m.as_ref() as *const _ as usize),
+            1 => self.arrays.release(id, |a| a.as_ref() as *const _ as usize),
+            2 => self.texts.release(id, |t| t.as_ref() as *const _ as usize),
             _ => false,
         }
     }
@@ -2385,125 +2407,57 @@ fn with_yrs_doc<R>(handle: u32, f: impl FnOnce(&yrs::Doc) -> Result<R, JsValue>)
     with_yrs_entry(handle, |entry| f(&entry.doc))
 }
 
-fn with_yrs_map<R>(
-    handle: u32,
-    map_id: u32,
-    f: impl FnOnce(&yrs::Transaction<'_>, &yrs::MapRef) -> Result<R, JsValue>,
-) -> Result<R, JsValue> {
-    with_yrs_entry(handle, |entry| {
-        let m = entry
-            .maps
-            .get(&map_id)
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
-        let txn = entry.doc.transact();
-        f(&txn, m)
-    })
+macro_rules! define_yrs_ref_accessors {
+    ($fn_ro:ident, $fn_rw:ident, $field:ident, $ref_ty:ty, $label:literal) => {
+        fn $fn_ro<R>(
+            handle: u32,
+            ref_id: u32,
+            f: impl FnOnce(&yrs::Transaction<'_>, &$ref_ty) -> Result<R, JsValue>,
+        ) -> Result<R, JsValue> {
+            with_yrs_entry(handle, |entry| {
+                let r = entry.$field.get(&ref_id).ok_or_else(|| {
+                    JsValue::from_str(&format!("Invalid yrs {} id: {ref_id}", $label))
+                })?;
+                let txn = entry.doc.transact();
+                f(&txn, r)
+            })
+        }
+
+        fn $fn_rw<R>(
+            handle: u32,
+            ref_id: u32,
+            f: impl FnOnce(&mut yrs::TransactionMut<'_>, &$ref_ty) -> Result<R, JsValue>,
+        ) -> Result<R, JsValue> {
+            with_yrs_entry(handle, |entry| {
+                let r = entry.$field.get(&ref_id).ok_or_else(|| {
+                    JsValue::from_str(&format!("Invalid yrs {} id: {ref_id}", $label))
+                })?;
+                let mut txn = entry.doc.transact_mut();
+                f(&mut txn, r)
+            })
+        }
+    };
+    ($fn_ro:ident, $fn_rw:ident, $fn_entry_mut:ident, $field:ident, $ref_ty:ty, $label:literal) => {
+        define_yrs_ref_accessors!($fn_ro, $fn_rw, $field, $ref_ty, $label);
+
+        fn $fn_entry_mut<R>(
+            handle: u32,
+            ref_id: u32,
+            f: impl FnOnce(&mut YrsDocEntry, $ref_ty) -> Result<R, JsValue>,
+        ) -> Result<R, JsValue> {
+            with_yrs_entry_mut(handle, |entry| {
+                let r = entry.$field.get(&ref_id).cloned().ok_or_else(|| {
+                    JsValue::from_str(&format!("Invalid yrs {} id: {ref_id}", $label))
+                })?;
+                f(entry, r)
+            })
+        }
+    };
 }
 
-fn with_yrs_map_mut<R>(
-    handle: u32,
-    map_id: u32,
-    f: impl FnOnce(&mut yrs::TransactionMut<'_>, &yrs::MapRef) -> Result<R, JsValue>,
-) -> Result<R, JsValue> {
-    with_yrs_entry(handle, |entry| {
-        let m = entry
-            .maps
-            .get(&map_id)
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
-        let mut txn = entry.doc.transact_mut();
-        f(&mut txn, m)
-    })
-}
-
-fn with_yrs_map_entry_mut<R>(
-    handle: u32,
-    map_id: u32,
-    f: impl FnOnce(&mut YrsDocEntry, yrs::MapRef) -> Result<R, JsValue>,
-) -> Result<R, JsValue> {
-    with_yrs_entry_mut(handle, |entry| {
-        let m = entry
-            .maps
-            .get(&map_id)
-            .cloned()
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
-        f(entry, m)
-    })
-}
-
-fn with_yrs_array<R>(
-    handle: u32,
-    arr_id: u32,
-    f: impl FnOnce(&yrs::Transaction<'_>, &yrs::ArrayRef) -> Result<R, JsValue>,
-) -> Result<R, JsValue> {
-    with_yrs_entry(handle, |entry| {
-        let a = entry
-            .arrays
-            .get(&arr_id)
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs ArrayRef id: {arr_id}")))?;
-        let txn = entry.doc.transact();
-        f(&txn, a)
-    })
-}
-
-fn with_yrs_array_mut<R>(
-    handle: u32,
-    arr_id: u32,
-    f: impl FnOnce(&mut yrs::TransactionMut<'_>, &yrs::ArrayRef) -> Result<R, JsValue>,
-) -> Result<R, JsValue> {
-    with_yrs_entry(handle, |entry| {
-        let a = entry
-            .arrays
-            .get(&arr_id)
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs ArrayRef id: {arr_id}")))?;
-        let mut txn = entry.doc.transact_mut();
-        f(&mut txn, a)
-    })
-}
-
-fn with_yrs_array_entry_mut<R>(
-    handle: u32,
-    arr_id: u32,
-    f: impl FnOnce(&mut YrsDocEntry, yrs::ArrayRef) -> Result<R, JsValue>,
-) -> Result<R, JsValue> {
-    with_yrs_entry_mut(handle, |entry| {
-        let a = entry
-            .arrays
-            .get(&arr_id)
-            .cloned()
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs ArrayRef id: {arr_id}")))?;
-        f(entry, a)
-    })
-}
-
-fn with_yrs_text<R>(
-    handle: u32,
-    text_id: u32,
-    f: impl FnOnce(&yrs::Transaction<'_>, &yrs::TextRef) -> Result<R, JsValue>,
-) -> Result<R, JsValue> {
-    with_yrs_entry(handle, |entry| {
-        let t = entry
-            .texts
-            .get(&text_id)
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs TextRef id: {text_id}")))?;
-        let txn = entry.doc.transact();
-        f(&txn, t)
-    })
-}
-
-fn with_yrs_text_mut<R>(
-    handle: u32,
-    text_id: u32,
-    f: impl FnOnce(&mut yrs::TransactionMut<'_>, &yrs::TextRef) -> Result<R, JsValue>,
-) -> Result<R, JsValue> {
-    with_yrs_entry(handle, |entry| {
-        let t = entry
-            .texts
-            .get(&text_id)
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs TextRef id: {text_id}")))?;
-        let mut txn = entry.doc.transact_mut();
-        f(&mut txn, t)
-    })
-}
+define_yrs_ref_accessors!(with_yrs_map, with_yrs_map_mut, with_yrs_map_entry_mut, maps, yrs::MapRef, "MapRef");
+define_yrs_ref_accessors!(with_yrs_array, with_yrs_array_mut, with_yrs_array_entry_mut, arrays, yrs::ArrayRef, "ArrayRef");
+define_yrs_ref_accessors!(with_yrs_text, with_yrs_text_mut, texts, yrs::TextRef, "TextRef");
 
 fn make_yrs_ref_js(kind: &str, id: u32) -> JsValue {
     let obj = js_sys::Object::new();
@@ -2896,40 +2850,36 @@ pub fn yrs_doc_get_state_clock(handle: u32, client_id: f64) -> Result<u32, JsVal
     })
 }
 
+fn yrs_doc_intern_root<T>(
+    handle: u32,
+    create: impl FnOnce(&mut yrs::TransactionMut<'_>) -> T,
+    intern: impl FnOnce(&mut YrsDocEntry, T) -> u32,
+) -> Result<u32, JsValue> {
+    with_yrs_entry_mut(handle, |entry| {
+        let child = {
+            let mut txn = entry.doc.transact_mut();
+            create(&mut txn)
+        };
+        Ok(intern(entry, child))
+    })
+}
+
 #[wasm_bindgen]
 pub fn yrs_doc_get_map_ref(handle: u32, name: &str) -> Result<u32, JsValue> {
-    use yrs::{Transact, WriteTxn};
-    with_yrs_entry_mut(handle, |entry| {
-        let m = {
-            let mut txn = entry.doc.transact_mut();
-            txn.get_or_insert_map(name)
-        };
-        Ok(entry.intern_map(m))
-    })
+    use yrs::WriteTxn;
+    yrs_doc_intern_root(handle, |txn| txn.get_or_insert_map(name), YrsDocEntry::intern_map)
 }
 
 #[wasm_bindgen]
 pub fn yrs_doc_get_array_ref(handle: u32, name: &str) -> Result<u32, JsValue> {
-    use yrs::{Transact, WriteTxn};
-    with_yrs_entry_mut(handle, |entry| {
-        let a = {
-            let mut txn = entry.doc.transact_mut();
-            txn.get_or_insert_array(name)
-        };
-        Ok(entry.intern_array(a))
-    })
+    use yrs::WriteTxn;
+    yrs_doc_intern_root(handle, |txn| txn.get_or_insert_array(name), YrsDocEntry::intern_array)
 }
 
 #[wasm_bindgen]
 pub fn yrs_doc_get_text_ref(handle: u32, name: &str) -> Result<u32, JsValue> {
-    use yrs::{Transact, WriteTxn};
-    with_yrs_entry_mut(handle, |entry| {
-        let t = {
-            let mut txn = entry.doc.transact_mut();
-            txn.get_or_insert_text(name)
-        };
-        Ok(entry.intern_text(t))
-    })
+    use yrs::WriteTxn;
+    yrs_doc_intern_root(handle, |txn| txn.get_or_insert_text(name), YrsDocEntry::intern_text)
 }
 
 #[wasm_bindgen]
@@ -3019,49 +2969,33 @@ fn js_value_to_yrs_any(value: &JsValue) -> Result<yrs::Any, JsValue> {
     let json_str = js_sys::JSON::stringify(value)?
         .as_string()
         .unwrap_or_else(|| "null".to_string());
-    let parsed: serde_json::Value = serde_json::from_str(&json_str).map_err(err_to_js)?;
-    Ok(serde_json_to_yrs_any(&parsed))
+    let parsed: serde_json::Value = from_json_js(&json_str)?;
+    Ok(counterpunch_core::ydoc::json_to_any(&parsed))
 }
 
-fn serde_json_to_yrs_any(v: &serde_json::Value) -> yrs::Any {
-    match v {
-        serde_json::Value::Null => yrs::Any::Null,
-        serde_json::Value::Bool(b) => yrs::Any::Bool(*b),
-        serde_json::Value::Number(n) => yrs::Any::Number(n.as_f64().unwrap_or(0.0)),
-        serde_json::Value::String(s) => yrs::Any::String(s.as_str().into()),
-        serde_json::Value::Array(arr) => {
-            yrs::Any::Array(arr.iter().map(serde_json_to_yrs_any).collect::<Vec<_>>().into())
-        }
-        serde_json::Value::Object(obj) => {
-            let map: HashMap<String, yrs::Any> = obj
-                .iter()
-                .map(|(k, v)| (k.clone(), serde_json_to_yrs_any(v)))
-                .collect();
-            yrs::Any::Map(map.into())
-        }
-    }
+fn yrs_map_insert_ref<T>(
+    handle: u32,
+    map_id: u32,
+    insert: impl FnOnce(&mut yrs::TransactionMut<'_>, &yrs::MapRef) -> T,
+    intern: impl FnOnce(&mut YrsDocEntry, T) -> u32,
+) -> Result<u32, JsValue> {
+    with_yrs_map_entry_mut(handle, map_id, |entry, m| {
+        let child = {
+            let mut txn = entry.doc.transact_mut();
+            insert(&mut txn, &m)
+        };
+        Ok(intern(entry, child))
+    })
 }
 
 #[wasm_bindgen]
 pub fn yrs_map_set_new_map(handle: u32, map_id: u32, key: &str) -> Result<u32, JsValue> {
-    with_yrs_map_entry_mut(handle, map_id, |entry, m| {
-        let child = {
-            let mut txn = entry.doc.transact_mut();
-            m.insert(&mut txn, key, MapPrelim::<yrs::Any>::new())
-        };
-        Ok(entry.intern_map(child))
-    })
+    yrs_map_insert_ref(handle, map_id, |txn, m| m.insert(txn, key, MapPrelim::<yrs::Any>::new()), YrsDocEntry::intern_map)
 }
 
 #[wasm_bindgen]
 pub fn yrs_map_set_new_array(handle: u32, map_id: u32, key: &str) -> Result<u32, JsValue> {
-    with_yrs_map_entry_mut(handle, map_id, |entry, m| {
-        let child = {
-            let mut txn = entry.doc.transact_mut();
-            m.insert(&mut txn, key, ArrayPrelim::<Vec<yrs::Any>, yrs::Any>::from(Vec::new()))
-        };
-        Ok(entry.intern_array(child))
-    })
+    yrs_map_insert_ref(handle, map_id, |txn, m| m.insert(txn, key, ArrayPrelim::<Vec<yrs::Any>, yrs::Any>::from(Vec::new())), YrsDocEntry::intern_array)
 }
 
 #[wasm_bindgen]
@@ -3071,13 +3005,7 @@ pub fn yrs_map_set_new_text(
     key: &str,
     initial: &str,
 ) -> Result<u32, JsValue> {
-    with_yrs_map_entry_mut(handle, map_id, |entry, m| {
-        let child = {
-            let mut txn = entry.doc.transact_mut();
-            m.insert(&mut txn, key, TextPrelim::new(initial))
-        };
-        Ok(entry.intern_text(child))
-    })
+    yrs_map_insert_ref(handle, map_id, |txn, m| m.insert(txn, key, TextPrelim::new(initial)), YrsDocEntry::intern_text)
 }
 
 #[wasm_bindgen]
@@ -3136,26 +3064,29 @@ pub fn yrs_array_insert_primitive(
     })
 }
 
-#[wasm_bindgen]
-pub fn yrs_array_insert_new_map(handle: u32, arr_id: u32, index: u32) -> Result<u32, JsValue> {
+fn yrs_array_insert_ref<T>(
+    handle: u32,
+    arr_id: u32,
+    insert: impl FnOnce(&mut yrs::TransactionMut<'_>, &yrs::ArrayRef) -> T,
+    intern: impl FnOnce(&mut YrsDocEntry, T) -> u32,
+) -> Result<u32, JsValue> {
     with_yrs_array_entry_mut(handle, arr_id, |entry, a| {
         let child = {
             let mut txn = entry.doc.transact_mut();
-            a.insert(&mut txn, index, MapPrelim::<yrs::Any>::new())
+            insert(&mut txn, &a)
         };
-        Ok(entry.intern_map(child))
+        Ok(intern(entry, child))
     })
 }
 
 #[wasm_bindgen]
+pub fn yrs_array_insert_new_map(handle: u32, arr_id: u32, index: u32) -> Result<u32, JsValue> {
+    yrs_array_insert_ref(handle, arr_id, |txn, a| a.insert(txn, index, MapPrelim::<yrs::Any>::new()), YrsDocEntry::intern_map)
+}
+
+#[wasm_bindgen]
 pub fn yrs_array_insert_new_array(handle: u32, arr_id: u32, index: u32) -> Result<u32, JsValue> {
-    with_yrs_array_entry_mut(handle, arr_id, |entry, a| {
-        let child = {
-            let mut txn = entry.doc.transact_mut();
-            a.insert(&mut txn, index, ArrayPrelim::<Vec<yrs::Any>, yrs::Any>::from(Vec::new()))
-        };
-        Ok(entry.intern_array(child))
-    })
+    yrs_array_insert_ref(handle, arr_id, |txn, a| a.insert(txn, index, ArrayPrelim::<Vec<yrs::Any>, yrs::Any>::from(Vec::new())), YrsDocEntry::intern_array)
 }
 
 #[wasm_bindgen]
@@ -3165,13 +3096,7 @@ pub fn yrs_array_insert_new_text(
     index: u32,
     initial: &str,
 ) -> Result<u32, JsValue> {
-    with_yrs_array_entry_mut(handle, arr_id, |entry, a| {
-        let child = {
-            let mut txn = entry.doc.transact_mut();
-            a.insert(&mut txn, index, TextPrelim::new(initial))
-        };
-        Ok(entry.intern_text(child))
-    })
+    yrs_array_insert_ref(handle, arr_id, |txn, a| a.insert(txn, index, TextPrelim::new(initial)), YrsDocEntry::intern_text)
 }
 
 #[wasm_bindgen]
@@ -3742,12 +3667,12 @@ mod ct4_yrs_ref_tests {
             let mid = entry.intern_map(child_map);
             let aid = entry.intern_array(child_array);
             let tid = entry.intern_text(child_text);
-            assert_eq!(entry.maps.len(), 1);
-            assert_eq!(entry.map_ids.len(), 1);
-            assert_eq!(entry.arrays.len(), 1);
-            assert_eq!(entry.array_ids.len(), 1);
-            assert_eq!(entry.texts.len(), 1);
-            assert_eq!(entry.text_ids.len(), 1);
+            assert_eq!(entry.maps.by_id.len(), 1);
+            assert_eq!(entry.maps.ids.len(), 1);
+            assert_eq!(entry.arrays.by_id.len(), 1);
+            assert_eq!(entry.arrays.ids.len(), 1);
+            assert_eq!(entry.texts.by_id.len(), 1);
+            assert_eq!(entry.texts.ids.len(), 1);
             (mid, aid, tid)
         });
 
@@ -3761,12 +3686,12 @@ mod ct4_yrs_ref_tests {
         YRS_DOC_ARENA.with(|arena| {
             let borrow = arena.borrow();
             let entry = borrow.get(&handle).expect("doc exists");
-            assert!(entry.maps.is_empty(), "forward maps table must be empty");
-            assert!(entry.map_ids.is_empty(), "reverse map_ids table must be empty");
-            assert!(entry.arrays.is_empty(), "forward arrays table must be empty");
-            assert!(entry.array_ids.is_empty(), "reverse array_ids table must be empty");
-            assert!(entry.texts.is_empty(), "forward texts table must be empty");
-            assert!(entry.text_ids.is_empty(), "reverse text_ids table must be empty");
+            assert!(entry.maps.by_id.is_empty(), "forward maps table must be empty");
+            assert!(entry.maps.ids.is_empty(), "reverse map_ids table must be empty");
+            assert!(entry.arrays.by_id.is_empty(), "forward arrays table must be empty");
+            assert!(entry.arrays.ids.is_empty(), "reverse array_ids table must be empty");
+            assert!(entry.texts.by_id.is_empty(), "forward texts table must be empty");
+            assert!(entry.texts.ids.is_empty(), "reverse text_ids table must be empty");
         });
 
         assert!(yrs_doc_destroy(handle));

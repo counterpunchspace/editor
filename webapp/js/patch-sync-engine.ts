@@ -2763,6 +2763,7 @@ export class PatchSyncEngine {
             this._docUpdateUnsubById.delete(documentId);
             this._outbox.delete(documentId);
             this._deleteResidencyToken(documentId);
+            this._deleteEncodedDocCache(doc);
             doc.destroy();
         }
         const retiredDocs = this._getRetiredLayoutDocs();
@@ -4437,7 +4438,10 @@ export class PatchSyncEngine {
         this._docUpdateUnsubById.get(documentId)?.();
         this._docUpdateUnsubById.delete(documentId);
         const shard = this._glyphShards.get(glyphId);
-        if (shard?.kind === 'live') shard.doc.destroy();
+        if (shard?.kind === 'live') {
+            this._deleteEncodedDocCache(shard.doc);
+            shard.doc.destroy();
+        }
         this._glyphShards.delete(glyphId);
         this._liveGlyphLruOrder.delete(glyphId);
         this._deleteResidencyToken(documentId);
@@ -5240,7 +5244,10 @@ export class PatchSyncEngine {
         const doc = this._layoutDocs.get(documentId);
         this._layoutDocs.delete(documentId);
         this._deleteResidencyToken(documentId);
-        doc?.destroy();
+        if (doc) {
+            this._deleteEncodedDocCache(doc);
+            doc.destroy();
+        }
         this._stateLoadedDocumentIds.delete(documentId);
         this._documentsLoadedPendingNotice.delete(documentId);
     }
@@ -15088,6 +15095,7 @@ export class PatchSyncEngine {
         this._lastLocalUpdateLogIndex = this._changeLog.length;
         invalidateHistoryStateCache(this._changeLog);
         this._historyGlyphNames = null;
+        this._trimChangeLogIfNeeded();
         this._notifyChangeLogListeners();
     }
     /**
@@ -15205,8 +15213,18 @@ export class PatchSyncEngine {
             }
         }
     }
+    private _capCollaborationLog(): void {
+        const MAX_COLLABORATION_LOG_ITEMS = 200;
+        if (this._collaborationLog.length > MAX_COLLABORATION_LOG_ITEMS) {
+            this._collaborationLog.splice(
+                0,
+                this._collaborationLog.length - MAX_COLLABORATION_LOG_ITEMS
+            );
+        }
+    }
     importCollaborationMessages(messages: CollaborationLogItem[]): void {
         this._collaborationLog = [...messages];
+        this._capCollaborationLog();
         this._notifyCollaborationLogListeners();
     }
     mergeImportedCollaborationMessages(messages: CollaborationLogItem[]): void {
@@ -15216,6 +15234,7 @@ export class PatchSyncEngine {
         this._collaborationLog = [...existing.values()].sort(
             (left, right) => left.timestamp - right.timestamp
         );
+        this._capCollaborationLog();
         this._notifyCollaborationLogListeners();
     }
     private _getNewChangeLogEntriesForLocalUpdate(): ChangeLogEntry[] {
@@ -17766,15 +17785,28 @@ export class PatchSyncEngine {
      * the origin drawing's own metrics keys before settling downstream
      * dependents so both the origin drawing and its followers stay consistent.
      */
+    private _prepareMetricsKeyReplay(
+        item: HistoryStackItem
+    ): { fontModel: Unsafe; metadataGlyphNames: Set<string> } | null {
+        if (this._collectGlyphRenamesFromEntries(item.entries).length > 0)
+            return null;
+        const fontModel = this._getResettleFontModel() as Unsafe;
+        if (!fontModel || typeof fontModel.recomputeMetricsKeys !== 'function')
+            return null;
+        return {
+            fontModel,
+            metadataGlyphNames: collectSidebearingKeyMetadataGlyphNames(
+                item.entries
+            )
+        };
+    }
     private _recomputeOriginMetricsKeysAfterReplay(
         item: HistoryStackItem,
         syncedTargets?: Set<string>
     ): WorkerReplayTarget[] {
-        if (this._collectGlyphRenamesFromEntries(item.entries).length > 0)
-            return [];
-        const fontModel = this._getResettleFontModel() as Unsafe;
-        if (!fontModel || typeof fontModel.recomputeMetricsKeys !== 'function')
-            return [];
+        const prepared = this._prepareMetricsKeyReplay(item);
+        if (!prepared) return [];
+        const { fontModel, metadataGlyphNames } = prepared;
         const originEntries = this._getOriginHistoryEntries(item);
         const editKinds = deriveEditKindsFromChangeLogEntries(originEntries);
         if (
@@ -17788,9 +17820,6 @@ export class PatchSyncEngine {
             originEntries
         ).filter((target) => target.glyphName && target.layerId);
         if (!originTargets.length) return [];
-        const metadataGlyphNames = collectSidebearingKeyMetadataGlyphNames(
-            item.entries
-        );
         if (metadataGlyphNames.size > 0) {
             for (const glyphName of metadataGlyphNames)
                 this._patchGlyphFromYDoc(glyphName);
@@ -17883,15 +17912,10 @@ export class PatchSyncEngine {
         item: HistoryStackItem,
         syncedTargets?: Set<string>
     ): WorkerReplayTarget[] {
-        if (this._collectGlyphRenamesFromEntries(item.entries).length > 0)
-            return [];
-        const fontModel = this._getResettleFontModel() as Unsafe;
-        if (!fontModel || typeof fontModel.recomputeMetricsKeys !== 'function')
-            return [];
-        const metricsKeyGlyphNames = collectSidebearingKeyMetadataGlyphNames(
-            item.entries
-        );
-        if (!metricsKeyGlyphNames.size) return [];
+        const prepared = this._prepareMetricsKeyReplay(item);
+        if (!prepared || !prepared.metadataGlyphNames.size) return [];
+        const { fontModel, metadataGlyphNames: metricsKeyGlyphNames } =
+            prepared;
         for (const glyphName of metricsKeyGlyphNames)
             this._patchGlyphFromYDoc(glyphName);
         fontModel.invalidateReverseComponentIndex?.();
@@ -19988,50 +20012,20 @@ export class PatchSyncEngine {
                     master: stationRecord.master
                 };
             }
-            if (
-                typeof stationRecord.master === 'string' &&
-                stationRecord.master.length
-            ) {
-                return {
-                    type: 'DefaultForMaster',
-                    master: stationRecord.master
-                };
-            }
-            if (
-                typeof stationRecord.DefaultForMaster === 'string' &&
-                stationRecord.DefaultForMaster.length
-            ) {
-                return {
-                    type: 'DefaultForMaster',
-                    master: stationRecord.DefaultForMaster
-                };
-            }
-            if (
-                typeof stationRecord.default_for_master === 'string' &&
-                stationRecord.default_for_master.length
-            ) {
-                return {
-                    type: 'DefaultForMaster',
-                    master: stationRecord.default_for_master
-                };
-            }
-            if (
-                typeof stationRecord.AssociatedWithMaster === 'string' &&
-                stationRecord.AssociatedWithMaster.length
-            ) {
-                return {
-                    type: 'AssociatedWithMaster',
-                    master: stationRecord.AssociatedWithMaster
-                };
-            }
-            if (
-                typeof stationRecord.associated_with_master === 'string' &&
-                stationRecord.associated_with_master.length
-            ) {
-                return {
-                    type: 'AssociatedWithMaster',
-                    master: stationRecord.associated_with_master
-                };
+            const stationAliases: ReadonlyArray<
+                readonly [string, 'DefaultForMaster' | 'AssociatedWithMaster']
+            > = [
+                ['master', 'DefaultForMaster'],
+                ['DefaultForMaster', 'DefaultForMaster'],
+                ['default_for_master', 'DefaultForMaster'],
+                ['AssociatedWithMaster', 'AssociatedWithMaster'],
+                ['associated_with_master', 'AssociatedWithMaster']
+            ];
+            for (const [key, type] of stationAliases) {
+                const candidate = stationRecord[key];
+                if (typeof candidate === 'string' && candidate.length) {
+                    return { type, master: candidate };
+                }
             }
             if ('FreeFloating' in stationRecord)
                 return { type: 'FreeFloating' };
@@ -20405,7 +20399,7 @@ export class PatchSyncEngine {
     private _trimChangeLogIfNeeded(): void {
         const MAX_CHANGE_LOG_ITEMS = 2000;
         const MAX_CHANGE_LOG_ENTRIES = 20000;
-        const MAX_CHANGE_LOG_BYTES = 6 * 1024 * 1024;
+        const MAX_CHANGE_LOG_BYTES = 2 * 1024 * 1024;
         if (
             this._changeLog.length <= MAX_CHANGE_LOG_ITEMS &&
             this._changeLogApproxBytes <= MAX_CHANGE_LOG_BYTES
@@ -20661,13 +20655,7 @@ export class PatchSyncEngine {
                 (left, right) => left.timestamp - right.timestamp
             );
         }
-        const MAX_COLLABORATION_LOG_ITEMS = 200;
-        if (this._collaborationLog.length > MAX_COLLABORATION_LOG_ITEMS) {
-            this._collaborationLog.splice(
-                0,
-                this._collaborationLog.length - MAX_COLLABORATION_LOG_ITEMS
-            );
-        }
+        this._capCollaborationLog();
         this._notifyCollaborationLogListeners();
     }
     private _notifyCollaborationLogListeners(): void {

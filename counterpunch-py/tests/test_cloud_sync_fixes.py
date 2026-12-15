@@ -698,3 +698,114 @@ def test_ct12_split_push_shard_update_sets_part_metadata_and_final_glyph_revisio
         }
         assert "transactionId" not in env["part"]
         assert "glyphRevision" not in env
+
+
+def test_ct17_retryable_409_tail_full_reuses_seq_and_permanent_409_or_broken_journal_fails_fast() -> None:
+    """CT-17: Retry 409 tail_full/retryable=true reusing same seq; never retry permanent 409/broken_journal."""
+    import io
+    import time
+    import urllib.error
+    from unittest.mock import patch
+
+    from counterpunch.cloud import CloudSession
+
+    session = CloudSession(
+        asset_id="asset-ct17",
+        api_token="api-tok",
+        api_url="https://counterpunch.space",
+        read_only=False,
+        room_token="tok",
+        room_url="https://rooms.counterpunch.space/r/asset-ct17",
+        room_token_acquired_at=time.monotonic(),
+    )
+
+    class FakeResp:
+        headers: dict[str, str] = {}
+
+        def read(self) -> bytes:
+            return b'{"ok":true}'
+
+        def __enter__(self) -> FakeResp:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            pass
+
+    # 1. Retryable 409 tail_full succeeds on retry and reuses exact same seq.
+    seen_seqs: list[int] = []
+
+    def fake_tail_full(req: Any, **kwargs: Any) -> FakeResp:
+        body = json.loads(req.data.decode("utf-8"))
+        seen_seqs.append(body["seq"])
+        if len(seen_seqs) == 1:
+            raise urllib.error.HTTPError(
+                req.full_url,
+                409,
+                "Conflict",
+                {},
+                io.BytesIO(b'{"code":"tail_full","retryable":true}'),
+            )
+        return FakeResp()
+
+    with (
+        patch("urllib.request.urlopen", side_effect=fake_tail_full),
+        patch("time.sleep", return_value=None),
+    ):
+        session.push_shard_update("glyph:g-1", b"upd")
+    assert seen_seqs == [1, 1]
+    assert not session._inflight_push_seq
+
+    # 2. Permanent 409 (clock_gap) must NOT retry, and subsequent caller retry reuses cached seq=2.
+    calls_perm_409: list[int] = []
+
+    def fake_perm_409(req: Any, **kwargs: Any) -> FakeResp:
+        body = json.loads(req.data.decode("utf-8"))
+        calls_perm_409.append(body["seq"])
+        raise urllib.error.HTTPError(
+            req.full_url,
+            409,
+            "Conflict",
+            {},
+            io.BytesIO(b'{"code":"clock_gap","retryable":false}'),
+        )
+
+    with (
+        patch("urllib.request.urlopen", side_effect=fake_perm_409),
+        patch("time.sleep", return_value=None),
+    ):
+        with pytest.raises(RuntimeError, match="clock_gap"):
+            session.push_shard_update("glyph:g-2", b"upd2")
+    assert calls_perm_409 == [2]
+
+    # Retry on same shard reuses seq=2 until acked.
+    seen_retry: list[int] = []
+
+    def fake_ack(req: Any, **kwargs: Any) -> FakeResp:
+        seen_retry.append(json.loads(req.data.decode("utf-8"))["seq"])
+        return FakeResp()
+
+    with patch("urllib.request.urlopen", side_effect=fake_ack):
+        session.push_shard_update("glyph:g-2", b"upd2")
+    assert seen_retry == [2]
+
+    # 3. 500 broken_journal must NOT retry.
+    broken_calls = 0
+
+    def fake_broken_journal(req: Any, **kwargs: Any) -> FakeResp:
+        nonlocal broken_calls
+        broken_calls += 1
+        raise urllib.error.HTTPError(
+            req.full_url,
+            500,
+            "Internal Server Error",
+            {},
+            io.BytesIO(b'{"code":"broken_journal","retryable":false}'),
+        )
+
+    with (
+        patch("urllib.request.urlopen", side_effect=fake_broken_journal),
+        patch("time.sleep", return_value=None),
+    ):
+        with pytest.raises(RuntimeError, match="broken_journal"):
+            session.push_shard_update("glyph:g-3", b"upd3")
+    assert broken_calls == 1

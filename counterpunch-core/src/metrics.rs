@@ -158,12 +158,21 @@ fn parse_metrics_key_prefix(raw: &str) -> Option<MetricsKeyPrefix<'_>> {
         None => (false, body),
     };
 
-    // Self-mirror: `=|`
+    // Self-mirror: `=|`, or self-mirror with suffix: `=|+10`, `=|-5`, `=|*0.5`, `=|@100`
     if expr.is_empty() {
         return opposite_side.then_some(MetricsKeyPrefix::Resolved(ParsedMetricsKey::GlyphRef {
             glyph_name: None,
             offset_y: None,
             op: None,
+            opposite_side: true,
+        }));
+    }
+    if opposite_side && expr.starts_with(['@', '+', '-', '*', '/']) {
+        let (offset_y, op) = parse_suffix_tail(expr)?;
+        return Some(MetricsKeyPrefix::Resolved(ParsedMetricsKey::GlyphRef {
+            glyph_name: None,
+            offset_y,
+            op,
             opposite_side: true,
         }));
     }
@@ -268,6 +277,18 @@ pub fn parse_metrics_key(raw: &str) -> Option<ParsedMetricsKey> {
         op: None,
         opposite_side,
     })
+}
+
+/// CW-32: Returns `true` when `component` explicitly carries
+/// `com.schriftgestalt.Glyphs.alignment == 1` (integer `1`, float `1.0`, or `"1"`).
+pub fn component_has_explicit_automatic_alignment(component: &babelfont::Component) -> bool {
+    match component.format_specific.get(COMPONENT_ALIGNMENT_KEY) {
+        Some(serde_json::Value::Number(number)) => {
+            number.as_i64() == Some(1) || number.as_f64() == Some(1.0)
+        }
+        Some(serde_json::Value::String(text)) => text.trim() == "1",
+        _ => false,
+    }
 }
 
 /// Extract a non-empty metrics-key string from a `format_specific` map, accepting
@@ -1196,5 +1217,28 @@ mod cw1_tests {
         assert!(round_metric(f64::NAN).is_nan());
         assert_eq!(round_metric(f64::INFINITY), f32::INFINITY);
         assert_eq!(round_metric(f64::NEG_INFINITY), f32::NEG_INFINITY);
+    }
+
+    #[test]
+    fn cw31_self_mirror_with_arithmetic_or_offset_suffix_parses_as_self_ref() {
+        for (raw, exp_y, exp_op) in [
+            ("=|+10", None, Some((MetricsOp::Add, 10.0))),
+            ("=|-5", None, Some((MetricsOp::Sub, 5.0))),
+            ("=|*0.5", None, Some((MetricsOp::Mul, 0.5))),
+            ("=|@100", Some(100.0), None),
+        ] {
+            let expected = Some(ParsedMetricsKey::GlyphRef {
+                glyph_name: None,
+                offset_y: exp_y,
+                op: exp_op,
+                opposite_side: true,
+            });
+            assert_eq!(parse_metrics_key(raw), expected, "parse_metrics_key({raw})");
+            assert_eq!(
+                parse_metrics_key_with_glyphs(raw, |_| false),
+                expected,
+                "parse_metrics_key_with_glyphs({raw})"
+            );
+        }
     }
 }

@@ -2487,7 +2487,6 @@ function applyIdleViewLock(entries: ChangeLogEntry[]): boolean {
 function reapplyIdleViewLockAfterModelSync(applied: boolean): void {
     if (!applied) return;
     window.glyphCanvas?.reapplyIdleViewLock?.();
-    window.glyphCanvas?.updatePropertyPanel?.();
 }
 
 /**
@@ -2985,14 +2984,33 @@ export async function handleCommittedChangeRefresh(
             const workerSettledPromise =
                 awaitCommittedWorkerCacheSettled(awaitWorkerSync);
             workerSettledPromise.catch(() => undefined);
-            await refreshCanvasFromCommittedModelSync(undefined, undefined, {
-                ...refreshOptions,
-                beforeWorkerFetch: () => workerSettledPromise,
-                ...(replayTargets.length > 0
-                    ? { workerReplayTargets: replayTargets }
-                    : {})
+            const canvasRefreshPromise = refreshCanvasFromCommittedModelSync(
+                undefined,
+                undefined,
+                {
+                    ...refreshOptions,
+                    beforeWorkerFetch: () => workerSettledPromise,
+                    ...(replayTargets.length > 0
+                        ? { workerReplayTargets: replayTargets }
+                        : {})
+                }
+            ).then(() => {
+                reapplyIdleViewLockAfterModelSync(appliedIdleViewLock);
             });
-            reapplyIdleViewLockAfterModelSync(appliedIdleViewLock);
+            const canPipelineCompile =
+                typeof window.fontCompilation?.isSharedMemoryUnifiedMode ===
+                    'function' &&
+                window.fontCompilation.isSharedMemoryUnifiedMode() === true;
+            if (canPipelineCompile) {
+                await Promise.all([
+                    canvasRefreshPromise,
+                    workerSettledPromise,
+                    requestCompile(changeSource, editType)
+                ]);
+                compileCompleted = true;
+                return;
+            }
+            await canvasRefreshPromise;
             await workerSettledPromise;
             settledWorkerCachePromise =
                 (
@@ -3260,6 +3278,7 @@ export function runBridgeUndoRedo(
 window.syncRustCacheAndRefreshCanvas =
     syncRustCacheAndRefreshCanvas as Window['syncRustCacheAndRefreshCanvas'];
 window.runBridgeUndoRedo = runBridgeUndoRedo;
+window.getCommittedChangeRefreshPromise = getCommittedChangeRefreshPromise;
 
 function isSyncWindow(): boolean {
     return isLinkedPeerSnapshotSearch(window.location.search);
@@ -3733,6 +3752,13 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                 shouldInvalidateLayoutClosureForCommittedEntries(
                     changeLogEntries
                 );
+            if (
+                invalidateLayoutClosure ||
+                glyphRenames.length > 0 ||
+                nonGlyphChangeHints.length > 0
+            ) {
+                window.fontManager?.bumpSparseTopologyVersion?.();
+            }
             // PM-34: In shared-memory unified mode, the compile workers hold no
             // Y.Docs and read SHARED_ACTIVE_FONT directly. Coalesce multi-shard
             // uiBatch commits into a single worker sync + mirror invalidation.
@@ -3745,11 +3771,15 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                 let batch = pendingUnifiedWorkerBatches.get(uiBatch.id);
                 if (!batch) {
                     let resolveCompletion!: (p: Promise<void>) => void;
-                    const completionPromise = new Promise<void>((resolve) => {
-                        resolveCompletion = (p) => {
-                            void p.then(resolve, resolve);
-                        };
-                    });
+                    const completionPromise = new Promise<void>(
+                        (resolve, reject) => {
+                            resolveCompletion = (p) => {
+                                void p.then(resolve, reject);
+                            };
+                        }
+                    );
+                    // Prevent unhandled rejection when no caller awaits this batch.
+                    completionPromise.catch(() => undefined);
                     batch = {
                         seen: 0,
                         count: uiBatch.count,
@@ -3809,6 +3839,7 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                         batch.microtaskScheduled = true;
                         const batchId = uiBatch.id;
                         queueMicrotask(() => {
+                            if (window.patchSyncEngine !== bridge) return;
                             flushUnifiedWorkerBatch(batchId);
                         });
                     }

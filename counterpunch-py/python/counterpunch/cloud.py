@@ -81,15 +81,6 @@ def parse_cpk1_pack_with_receipts(
     )
 
 
-def parse_cpk1_pack(data: bytes) -> tuple[dict[str, bytes], list[str]]:
-    """Parse a Counterpunch `CPK1` binary shard-pack response.
-
-    Returns `(shards_by_id, deferred_shard_ids)`.
-    """
-    shards, _receipts, deferred = parse_cpk1_pack_with_receipts(data)
-    return shards, deferred
-
-
 @dataclass
 class CloudSession:
     asset_id: str
@@ -104,6 +95,9 @@ class CloudSession:
     room_token_acquired_at: float = 0.0
     _token_lock: threading.Lock = field(
         default_factory=threading.Lock, init=False, repr=False, compare=False
+    )
+    _inflight_push_seq: dict[tuple[str, int, int], tuple[int, str]] = field(
+        default_factory=dict, init=False, repr=False, compare=False
     )
 
     def _ensure_fresh_room_token(self) -> None:
@@ -157,8 +151,26 @@ class CloudSession:
                     raise PermissionError(
                         f"{auth_error_label} ({exc.code}): {err_body}"
                     ) from exc
+                payload: Any = None
+                if exc.code in (409, 500, 503):
+                    try:
+                        payload = json.loads(err_body) if err_body.strip() else None
+                    except ValueError:
+                        payload = None
+                is_retryable_status = False
+                if exc.code == 409:
+                    is_retryable_status = isinstance(payload, dict) and (
+                        payload.get("retryable") is True
+                        or payload.get("code") == "tail_full"
+                    )
+                elif exc.code in TRANSIENT_HTTP_STATUS_CODES:
+                    is_permanent_500 = isinstance(payload, dict) and (
+                        payload.get("retryable") is False
+                        or payload.get("code") == "broken_journal"
+                    )
+                    is_retryable_status = not is_permanent_500
                 if (
-                    exc.code in TRANSIENT_HTTP_STATUS_CODES
+                    is_retryable_status
                     and transient_attempt < len(TRANSIENT_RETRY_DELAYS)
                 ):
                     delay = TRANSIENT_RETRY_DELAYS[transient_attempt]
@@ -429,9 +441,18 @@ class CloudSession:
         """Push one sized Yjs v1 update to `POST /room/:id/shards/:path/live`."""
         self._ensure_fresh_room_token()
 
-        self.seq += 1
+        inflight_key = (shard_id, part_index, part_total)
+        cached = self._inflight_push_seq.get(inflight_key)
+        if cached is not None:
+            assigned_seq, root_txn_id = cached
+            if base_txn_id:
+                root_txn_id = base_txn_id
+        else:
+            self.seq += 1
+            assigned_seq = self.seq
+            root_txn_id = base_txn_id or f"{self.client_id}:{assigned_seq}:{uuid.uuid4().hex[:8]}"
+            self._inflight_push_seq[inflight_key] = (assigned_seq, root_txn_id)
         shard_path = shard_id.replace(":", "/")
-        root_txn_id = base_txn_id or f"{self.client_id}:{self.seq}:{uuid.uuid4().hex[:8]}"
         is_leading_part = part_total > 1 and part_index < part_total - 1
         txn_id = (
             f"{root_txn_id}#part-{part_index + 1}/{part_total}"
@@ -480,7 +501,7 @@ class CloudSession:
         envelope: dict[str, object] = {
             "schemaVersion": 1,
             "transactionId": txn_id,
-            "localSequence": self.seq,
+            "localSequence": assigned_seq,
             "roomSequence": None,
             "baseRevision": None,
             "changes": changes,
@@ -503,7 +524,7 @@ class CloudSession:
         body = json.dumps(
             {
                 "clientId": self.client_id,
-                "seq": self.seq,
+                "seq": assigned_seq,
                 "clientTransactionId": txn_id,
                 "collaborationMessages": [envelope],
                 "update": base64.b64encode(update_bytes).decode("ascii"),
@@ -526,6 +547,7 @@ class CloudSession:
             auth_error_label=f"Counterpunch collab push denied on shard '{shard_id}'",
         )
         assert res is not None
+        self._inflight_push_seq.pop(inflight_key, None)
         raw_bytes, _headers = res
         raw = raw_bytes.decode("utf-8", errors="replace")
         return json.loads(raw) if raw.strip() else {"ok": True}

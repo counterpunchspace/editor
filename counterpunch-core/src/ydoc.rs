@@ -363,7 +363,7 @@ impl CloudRoomState {
                                             );
                                         }
                                     } else {
-                                        insert_json_as_ytype(&mut txn, &root_map, &entry_key, &jv);
+                                        set_if_changed_ytype(&mut txn, &root_map, &entry_key, &jv);
                                     }
                                 }
                                 None => {
@@ -1528,56 +1528,28 @@ fn sync_indexed_items_into_ymap(
 }
 
 fn serialize_font_header_fields(font: &Font) -> CoreResult<JsonMap<String, JsonValue>> {
-    let mut header = JsonMap::with_capacity(10);
+    fn insert_header_field<T: serde::Serialize + ?Sized>(
+        header: &mut JsonMap<String, JsonValue>,
+        key: &str,
+        val: &T,
+    ) -> CoreResult<()> {
+        let jv = serde_json::to_value(val)
+            .map_err(|e| CoreError::Hydration(format!("Failed to serialize font.{key}: {e}")))?;
+        header.insert(key.to_string(), jv);
+        Ok(())
+    }
+
+    let mut header = JsonMap::with_capacity(11);
     header.insert("upm".to_string(), JsonValue::from(font.upm));
-    header.insert(
-        "version".to_string(),
-        serde_json::to_value(font.version)
-            .map_err(|e| CoreError::Hydration(format!("Failed to serialize font.version: {e}")))?,
-    );
-    header.insert(
-        "date".to_string(),
-        serde_json::to_value(font.date)
-            .map_err(|e| CoreError::Hydration(format!("Failed to serialize font.date: {e}")))?,
-    );
-    header.insert(
-        "names".to_string(),
-        serde_json::to_value(&font.names)
-            .map_err(|e| CoreError::Hydration(format!("Failed to serialize font.names: {e}")))?,
-    );
-    header.insert(
-        "axes".to_string(),
-        serde_json::to_value(&font.axes)
-            .map_err(|e| CoreError::Hydration(format!("Failed to serialize font.axes: {e}")))?,
-    );
-    header.insert(
-        "instances".to_string(),
-        serde_json::to_value(&font.instances).map_err(|e| {
-            CoreError::Hydration(format!("Failed to serialize font.instances: {e}"))
-        })?,
-    );
-    header.insert(
-        "masters".to_string(),
-        serde_json::to_value(&font.masters)
-            .map_err(|e| CoreError::Hydration(format!("Failed to serialize font.masters: {e}")))?,
-    );
-    header.insert(
-        "first_kern_groups".to_string(),
-        serde_json::to_value(&font.first_kern_groups).map_err(|e| {
-            CoreError::Hydration(format!("Failed to serialize font.first_kern_groups: {e}"))
-        })?,
-    );
-    header.insert(
-        "second_kern_groups".to_string(),
-        serde_json::to_value(&font.second_kern_groups).map_err(|e| {
-            CoreError::Hydration(format!("Failed to serialize font.second_kern_groups: {e}"))
-        })?,
-    );
-    header.insert(
-        "features".to_string(),
-        serde_json::to_value(&font.features)
-            .map_err(|e| CoreError::Hydration(format!("Failed to serialize font.features: {e}")))?,
-    );
+    insert_header_field(&mut header, "version", &font.version)?;
+    insert_header_field(&mut header, "date", &font.date)?;
+    insert_header_field(&mut header, "names", &font.names)?;
+    insert_header_field(&mut header, "axes", &font.axes)?;
+    insert_header_field(&mut header, "instances", &font.instances)?;
+    insert_header_field(&mut header, "masters", &font.masters)?;
+    insert_header_field(&mut header, "first_kern_groups", &font.first_kern_groups)?;
+    insert_header_field(&mut header, "second_kern_groups", &font.second_kern_groups)?;
+    insert_header_field(&mut header, "features", &font.features)?;
     // CT-19: Serialize `font.format_specific`, excluding `"com.counterpunch.cloud"`
     // (matching `change-bridge-ydoc.ts`).
     let mut fs_val = serde_json::to_value(&font.format_specific).map_err(|e| {
@@ -2052,7 +2024,7 @@ fn set_if_changed_ytype(
     insert_json_as_ytype(txn, map, key, val);
 }
 
-fn json_to_any(val: &JsonValue) -> Any {
+pub fn json_to_any(val: &JsonValue) -> Any {
     match val {
         JsonValue::Null => Any::Null,
         JsonValue::Bool(b) => Any::Bool(*b),

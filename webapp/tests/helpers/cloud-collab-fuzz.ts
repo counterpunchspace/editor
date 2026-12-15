@@ -1811,17 +1811,24 @@ export async function runFuzzWindowPrep(
                 const overview = w.glyphOverviewInstance;
                 const tiles = overview?.tiles;
                 if (tiles) {
-                    const cachedNames = new Set<string>();
-                    for (const tile of tiles.values()) {
-                        if (tile?.glyphName && tile.cachedData) {
-                            cachedNames.add(tile.glyphName);
+                    if (!(
+                        tiles.size >= paintNames.length &&
+                        overview?.hasAnyRenderedTile?.() === true
+                    )) {
+                        const cachedNames = new Set<string>();
+                        for (const tile of tiles.values()) {
+                            if (tile?.glyphName && tile.cachedData) {
+                                cachedNames.add(tile.glyphName);
+                            }
                         }
-                    }
-                    const uncached = paintNames.filter(
-                        (name: string) => !cachedNames.has(name)
-                    );
-                    if (uncached.length) {
-                        await overview?.refreshChangedGlyphTiles?.(uncached);
+                        const uncached = paintNames.filter(
+                            (name: string) => !cachedNames.has(name)
+                        );
+                        if (uncached.length) {
+                            await overview?.refreshChangedGlyphTiles?.(
+                                uncached
+                            );
+                        }
                     }
                 } else {
                     await overview?.refreshChangedGlyphTiles?.(paintNames);
@@ -2452,6 +2459,7 @@ export async function applyFuzzEdit(
         awaitCloud?: boolean;
         skipOpen?: boolean;
         readPostCommitHash?: boolean;
+        awaitPaint?: boolean;
     } = {}
 ): Promise<FuzzEditHistoryMeta> {
     try {
@@ -2511,6 +2519,7 @@ async function applyFuzzEditUnguarded(
         awaitCloud?: boolean;
         skipOpen?: boolean;
         readPostCommitHash?: boolean;
+        awaitPaint?: boolean;
     } = {}
 ): Promise<FuzzEditHistoryMeta> {
     if (options.skipOpen !== true) {
@@ -2521,7 +2530,8 @@ async function applyFuzzEditUnguarded(
             page,
             edit,
             options.awaitCloud !== false,
-            options.readPostCommitHash === true
+            options.readPostCommitHash === true,
+            options.awaitPaint === true
         );
     }
     return page.evaluate(
@@ -2530,6 +2540,50 @@ async function applyFuzzEditUnguarded(
             const bridge = w.patchSyncEngine;
             const font = w.currentFontModel;
             const appOpStart = performance.now();
+            const preCompileVersion = Number(
+                w.fontManager?.currentFont?.compileRequestVersion ?? 0
+            );
+            let latestCompiledRev = -1;
+            let compiledWaiter: ((rev: number) => void) | null = null;
+            const onPaintCompiled = (event: Event) => {
+                const detail = (event as CustomEvent).detail ?? {};
+                const rev = Number(detail.fontRevisionKey);
+                if (Number.isFinite(rev) && rev > latestCompiledRev) {
+                    latestCompiledRev = rev;
+                    compiledWaiter?.(rev);
+                }
+            };
+            if (
+                step.awaitPaint &&
+                step.kind !== 'undo' &&
+                step.kind !== 'redo'
+            ) {
+                window.addEventListener('editingFontCompiled', onPaintCompiled);
+            }
+            let actionStart: number | undefined;
+            let syncDurationMs: number | undefined;
+            const origSyncDrawings = bridge?.syncDrawingsFromJson;
+            const hadOwnSyncDrawings = Boolean(
+                bridge &&
+                Object.prototype.hasOwnProperty.call(
+                    bridge,
+                    'syncDrawingsFromJson'
+                )
+            );
+            if (typeof origSyncDrawings === 'function') {
+                bridge.syncDrawingsFromJson = function (
+                    this: any,
+                    ...args: any[]
+                ) {
+                    const t0 = performance.now();
+                    if (actionStart === undefined) actionStart = t0;
+                    try {
+                        return origSyncDrawings.apply(this, args);
+                    } finally {
+                        syncDurationMs = performance.now() - t0;
+                    }
+                };
+            }
             const transact = (
                 label: string,
                 source: string,
@@ -2543,322 +2597,396 @@ async function applyFuzzEditUnguarded(
                 try {
                     mutate();
                 } finally {
-                    bridge.endTransaction();
+                    const t0 = performance.now();
+                    if (actionStart === undefined) actionStart = t0;
+                    try {
+                        bridge.endTransaction();
+                    } finally {
+                        syncDurationMs = performance.now() - t0;
+                    }
                 }
             };
-            let syncDurationMs: number | undefined;
-            if (step.kind === 'undo' || step.kind === 'redo') {
-                const compiled: string[] = [];
-                const onCompiled = (event: Event) => {
-                    const detail = (event as CustomEvent).detail ?? {};
-                    compiled.push(
-                        `${detail.fontRevisionKey}${detail.error ? ` error ${String(detail.error).slice(0, 120)}` : ''}`
-                    );
-                };
-                window.addEventListener('editingFontCompiled', onCompiled);
-                const methodName = step.kind;
-                const origMethod = bridge?.[methodName];
-                const hadOwn = Boolean(
-                    bridge &&
-                    Object.prototype.hasOwnProperty.call(bridge, methodName)
-                );
-                if (typeof origMethod === 'function') {
-                    bridge[methodName] = function (this: any, ...args: any[]) {
-                        const t0 = performance.now();
-                        try {
-                            return origMethod.apply(this, args);
-                        } finally {
-                            syncDurationMs = performance.now() - t0;
-                        }
-                    };
-                }
-                try {
-                    await w.runBridgeUndoRedo(
-                        step.kind,
-                        step.glyph,
-                        step.glyph,
-                        step.master,
-                        step.historyTargetKey ?? null
-                    );
-                } catch (error) {
-                    await new Promise((resolve) => setTimeout(resolve, 15000));
-                    throw new Error(
-                        `${error instanceof Error ? error.message : String(error)}; requested ${w.fontManager?.currentFont?.compileRequestVersion}; compiles seen: ${compiled.join(', ') || 'none'}; worker mirror ${w.fontManager?.workerMirrorState?.kind ?? 'unknown'}, compile in flight ${!!w.fontManager?.editingCompileInFlight}`
-                    );
-                } finally {
-                    if (typeof origMethod === 'function') {
-                        if (hadOwn) {
-                            bridge[methodName] = origMethod;
-                        } else {
-                            delete bridge[methodName];
-                        }
+            const restoreSyncDrawings = () => {
+                if (typeof origSyncDrawings === 'function') {
+                    if (hadOwnSyncDrawings) {
+                        bridge.syncDrawingsFromJson = origSyncDrawings;
+                    } else {
+                        delete bridge.syncDrawingsFromJson;
                     }
-                    window.removeEventListener(
-                        'editingFontCompiled',
-                        onCompiled
-                    );
                 }
-            } else if (step.kind === 'kern-delete') {
-                const station = font.stations.find(
-                    (item: any) => item.id === step.master
-                );
-                transact(
-                    'Delete kerning pair',
-                    'keyboard-kerning-value',
-                    'kerning-value',
-                    () => {
-                        if (step.rtl) {
-                            const next = { ...station.kerning_rtl };
-                            delete next[step.pair];
-                            station.kerning_rtl = next;
-                        } else {
-                            const next = { ...station.kerning };
-                            delete next[step.pair];
-                            station.kerning = next;
-                        }
+            };
+            const awaitNextFrame = () =>
+                new Promise<void>((resolve) => {
+                    if (typeof requestAnimationFrame === 'function') {
+                        requestAnimationFrame(() => resolve());
+                    } else {
+                        setTimeout(resolve, 0);
                     }
-                );
-            } else if (step.kind === 'kern-group') {
-                // The overview's kerning-group membership commit.
-                transact(
-                    step.include
-                        ? 'Add kern group membership'
-                        : 'Remove kern group membership',
-                    'keyboard-kerning-groups',
-                    'kerning-groups',
-                    () => {
-                        const property =
-                            step.side === 'second'
-                                ? 'second_kern_groups'
-                                : 'first_kern_groups';
-                        const groups: Record<string, string[]> = {};
-                        for (const [name, members] of Object.entries(
-                            font[property] ?? {}
-                        )) {
-                            const list = members as string[];
-                            groups[name] = step.include
-                                ? list.filter((member) => member !== step.glyph)
-                                : [...list];
-                        }
-                        const members = (groups[step.group] ?? []).filter(
-                            (name) => name !== step.glyph
+                });
+            try {
+                if (step.kind === 'undo' || step.kind === 'redo') {
+                    const compiled: string[] = [];
+                    const onCompiled = (event: Event) => {
+                        const detail = (event as CustomEvent).detail ?? {};
+                        compiled.push(
+                            `${detail.fontRevisionKey}${detail.error ? ` error ${String(detail.error).slice(0, 120)}` : ''}`
                         );
-                        groups[step.group] = step.include
-                            ? [...members, step.glyph]
-                            : members;
-                        font[property] = groups;
-                    }
-                );
-            } else if (step.kind === 'feature') {
-                // Font Info's feature-code commit: a synthetic change set on
-                // the feature's history target.
-                const features = font.features.features;
-                const index = features.findIndex(
-                    (entry: any) => entry[0] === step.tag
-                );
-                const codeData = features[index][1];
-                const previous = codeData.code || '';
-                const next = `${step.base}\n# fuzz mark ${step.value}`;
-                const options = {
-                    compileChangeSource: 'feature-code',
-                    compileEditType: 'feature'
-                };
-                bridge.beginTransaction(
-                    'Edit feature code',
-                    {
-                        type: 'feature',
-                        key: `feature:${step.tag}:1`,
-                        label: step.tag
-                    },
-                    options
-                );
-                try {
-                    codeData.code = next;
-                    bridge.applySyntheticChangeSet(
-                        'Edit feature code',
-                        [
-                            {
-                                op: 'set',
-                                path: [
-                                    'features',
-                                    'features',
-                                    index,
-                                    1,
-                                    'code'
-                                ],
-                                oldValue: previous,
-                                newValue: next
+                    };
+                    window.addEventListener('editingFontCompiled', onCompiled);
+                    const methodName = step.kind;
+                    const origMethod = bridge?.[methodName];
+                    const hadOwn = Boolean(
+                        bridge &&
+                        Object.prototype.hasOwnProperty.call(bridge, methodName)
+                    );
+                    if (typeof origMethod === 'function') {
+                        bridge[methodName] = function (
+                            this: any,
+                            ...args: any[]
+                        ) {
+                            const t0 = performance.now();
+                            if (actionStart === undefined) actionStart = t0;
+                            try {
+                                return origMethod.apply(this, args);
+                            } finally {
+                                syncDurationMs = performance.now() - t0;
                             }
-                        ],
+                        };
+                    }
+                    try {
+                        await w.runBridgeUndoRedo(
+                            step.kind,
+                            step.glyph,
+                            step.glyph,
+                            step.master,
+                            step.historyTargetKey ?? null
+                        );
+                    } catch (error) {
+                        await new Promise((resolve) =>
+                            setTimeout(resolve, 15000)
+                        );
+                        throw new Error(
+                            `${error instanceof Error ? error.message : String(error)}; requested ${w.fontManager?.currentFont?.compileRequestVersion}; compiles seen: ${compiled.join(', ') || 'none'}; worker mirror ${w.fontManager?.workerMirrorState?.kind ?? 'unknown'}, compile in flight ${!!w.fontManager?.editingCompileInFlight}`
+                        );
+                    } finally {
+                        if (typeof origMethod === 'function') {
+                            if (hadOwn) {
+                                bridge[methodName] = origMethod;
+                            } else {
+                                delete bridge[methodName];
+                            }
+                        }
+                        window.removeEventListener(
+                            'editingFontCompiled',
+                            onCompiled
+                        );
+                    }
+                } else if (step.kind === 'kern-delete') {
+                    const station = font.stations.find(
+                        (item: any) => item.id === step.master
+                    );
+                    transact(
+                        'Delete kerning pair',
+                        'keyboard-kerning-value',
+                        'kerning-value',
+                        () => {
+                            if (step.rtl) {
+                                const next = { ...station.kerning_rtl };
+                                delete next[step.pair];
+                                station.kerning_rtl = next;
+                            } else {
+                                const next = { ...station.kerning };
+                                delete next[step.pair];
+                                station.kerning = next;
+                            }
+                        }
+                    );
+                } else if (step.kind === 'kern-group') {
+                    // The overview's kerning-group membership commit.
+                    transact(
+                        step.include
+                            ? 'Add kern group membership'
+                            : 'Remove kern group membership',
+                        'keyboard-kerning-groups',
+                        'kerning-groups',
+                        () => {
+                            const property =
+                                step.side === 'second'
+                                    ? 'second_kern_groups'
+                                    : 'first_kern_groups';
+                            const groups: Record<string, string[]> = {};
+                            for (const [name, members] of Object.entries(
+                                font[property] ?? {}
+                            )) {
+                                const list = members as string[];
+                                groups[name] = step.include
+                                    ? list.filter(
+                                          (member) => member !== step.glyph
+                                      )
+                                    : [...list];
+                            }
+                            const members = (groups[step.group] ?? []).filter(
+                                (name) => name !== step.glyph
+                            );
+                            groups[step.group] = step.include
+                                ? [...members, step.glyph]
+                                : members;
+                            font[property] = groups;
+                        }
+                    );
+                } else if (step.kind === 'feature') {
+                    // Font Info's feature-code commit: a synthetic change set on
+                    // the feature's history target.
+                    const features = font.features.features;
+                    const index = features.findIndex(
+                        (entry: any) => entry[0] === step.tag
+                    );
+                    const codeData = features[index][1];
+                    const previous = codeData.code || '';
+                    const next = `${step.base}\n# fuzz mark ${step.value}`;
+                    const options = {
+                        compileChangeSource: 'feature-code',
+                        compileEditType: 'feature'
+                    };
+                    bridge.beginTransaction(
+                        'Edit feature code',
+                        {
+                            type: 'feature',
+                            key: `feature:${step.tag}:1`,
+                            label: step.tag
+                        },
                         options
                     );
-                } finally {
-                    bridge.endTransaction();
-                }
-            } else if (step.kind === 'unicode') {
-                // The overview's Unicode field commit.
-                const glyph = font.findGlyph(step.glyph);
-                const current: number[] = [...(glyph.codepoints ?? [])];
-                const rest = current.filter(
-                    (value) => value !== step.extraCodepoint
-                );
-                transact('Set glyph Unicode', 'font-info', null, () => {
-                    const next = step.add
-                        ? [...rest, step.extraCodepoint]
-                        : rest;
-                    glyph.codepoints = next.length ? next : undefined;
-                });
-            } else if (step.kind === 'kern') {
-                const station = font.stations.find(
-                    (item: any) => item.id === step.master
-                );
-                transact(
-                    'Edit kerning pair',
-                    'keyboard-kerning-value',
-                    'kerning-value',
-                    () => {
-                        if (step.rtl) {
-                            station.kerning_rtl = {
-                                ...station.kerning_rtl,
-                                [step.pair]: step.value
-                            };
-                        } else {
-                            station.kerning = {
-                                ...station.kerning,
-                                [step.pair]: step.value
-                            };
-                        }
+                    try {
+                        codeData.code = next;
+                        bridge.applySyntheticChangeSet(
+                            'Edit feature code',
+                            [
+                                {
+                                    op: 'set',
+                                    path: [
+                                        'features',
+                                        'features',
+                                        index,
+                                        1,
+                                        'code'
+                                    ],
+                                    oldValue: previous,
+                                    newValue: next
+                                }
+                            ],
+                            options
+                        );
+                    } finally {
+                        bridge.endTransaction();
                     }
-                );
-            } else {
-                const drawing = font
-                    .findGlyph(step.glyph)
-                    .findDrawingById(step.master);
-                if (step.kind === 'outline') {
-                    const node = drawing.paths[step.shape].nodes[step.node];
-                    transact('Move point', 'keyboard-outline', null, () => {
-                        node.x = node.x + step.dx;
-                        node.y = node.y + step.dy;
+                } else if (step.kind === 'unicode') {
+                    // The overview's Unicode field commit.
+                    const glyph = font.findGlyph(step.glyph);
+                    const current: number[] = [...(glyph.codepoints ?? [])];
+                    const rest = current.filter(
+                        (value) => value !== step.extraCodepoint
+                    );
+                    transact('Set glyph Unicode', 'font-info', null, () => {
+                        const next = step.add
+                            ? [...rest, step.extraCodepoint]
+                            : rest;
+                        glyph.codepoints = next.length ? next : undefined;
                     });
-                } else if (step.kind === 'width') {
-                    transact('Set width', 'keyboard-sidebearing', null, () => {
-                        drawing.width = drawing.width + step.dw;
-                    });
-                } else if (step.kind === 'align') {
+                } else if (step.kind === 'kern') {
+                    const station = font.stations.find(
+                        (item: any) => item.id === step.master
+                    );
                     transact(
-                        'Automatic alignment',
-                        'component-property',
-                        null,
+                        'Edit kerning pair',
+                        'keyboard-kerning-value',
+                        'kerning-value',
                         () => {
-                            for (const shape of drawing.shapes) {
-                                const component = shape.asComponent?.();
-                                if (component) {
-                                    component.automaticAlignment =
-                                        step.automatic;
+                            if (step.rtl) {
+                                station.kerning_rtl = {
+                                    ...station.kerning_rtl,
+                                    [step.pair]: step.value
+                                };
+                            } else {
+                                station.kerning = {
+                                    ...station.kerning,
+                                    [step.pair]: step.value
+                                };
+                            }
+                        }
+                    );
+                } else {
+                    const drawing = font
+                        .findGlyph(step.glyph)
+                        .findDrawingById(step.master);
+                    if (step.kind === 'outline') {
+                        const node = drawing.paths[step.shape].nodes[step.node];
+                        transact('Move point', 'keyboard-outline', null, () => {
+                            node.x = node.x + step.dx;
+                            node.y = node.y + step.dy;
+                        });
+                    } else if (step.kind === 'width') {
+                        transact(
+                            'Set width',
+                            'keyboard-sidebearing',
+                            null,
+                            () => {
+                                drawing.width = drawing.width + step.dw;
+                            }
+                        );
+                    } else if (step.kind === 'align') {
+                        transact(
+                            'Automatic alignment',
+                            'component-property',
+                            null,
+                            () => {
+                                for (const shape of drawing.shapes) {
+                                    const component = shape.asComponent?.();
+                                    if (component) {
+                                        component.automaticAlignment =
+                                            step.automatic;
+                                    }
+                                }
+                                if (step.automatic) {
+                                    drawing.rebuildAutomaticComposition();
                                 }
                             }
-                            if (step.automatic) {
-                                drawing.rebuildAutomaticComposition();
+                        );
+                    } else if (step.kind === 'anchor') {
+                        // The canvas anchor drag: move, recompose the automatic
+                        // composites built on it, then sync the changed layers.
+                        const anchor = drawing.anchors.find(
+                            (item: any) => item.name === step.anchor
+                        );
+                        const affected = new Set<string>([step.glyph]);
+                        w.changeBridge.runWithoutRecording(() => {
+                            anchor.x = anchor.x + step.dx;
+                            anchor.y = anchor.y + step.dy;
+                            for (const name of font.rebuildAutomaticCompositesForGlyphs(
+                                new Set([step.glyph]),
+                                {
+                                    preferredDrawingId: step.master,
+                                    preferredSourceGlyphName: step.glyph
+                                }
+                            )) {
+                                affected.add(name);
                             }
-                        }
-                    );
-                } else if (step.kind === 'anchor') {
-                    // The canvas anchor drag: move, recompose the automatic
-                    // composites built on it, then sync the changed layers.
-                    const anchor = drawing.anchors.find(
-                        (item: any) => item.name === step.anchor
-                    );
-                    const affected = new Set<string>([step.glyph]);
-                    w.changeBridge.runWithoutRecording(() => {
-                        anchor.x = anchor.x + step.dx;
-                        anchor.y = anchor.y + step.dy;
-                        for (const name of font.rebuildAutomaticCompositesForGlyphs(
-                            new Set([step.glyph]),
-                            {
-                                preferredDrawingId: step.master,
-                                preferredSourceGlyphName: step.glyph
-                            }
-                        )) {
-                            affected.add(name);
-                        }
-                    });
-                    w.fontManager.currentFont.syncJsonFromModel();
-                    const targets = [...affected].map((glyphName) => ({
-                        glyphName,
-                        layerId: step.master
-                    }));
-                    w.changeBridge.syncDrawingsFromJson(
-                        targets,
-                        'Drag anchor',
-                        undefined,
-                        undefined,
-                        undefined,
-                        targets,
-                        'mouse-drag-anchor',
-                        'mouse-drag-anchor',
-                        null
-                    );
+                        });
+                        w.fontManager.currentFont.syncJsonFromModel();
+                        const targets = [...affected].map((glyphName) => ({
+                            glyphName,
+                            layerId: step.master
+                        }));
+                        w.changeBridge.syncDrawingsFromJson(
+                            targets,
+                            'Drag anchor',
+                            undefined,
+                            undefined,
+                            undefined,
+                            targets,
+                            'mouse-drag-anchor',
+                            'mouse-drag-anchor',
+                            null
+                        );
+                    }
                 }
-            }
-            const appDurationMs = performance.now() - appOpStart;
-            if (step.awaitCloud) {
-                await bridge.waitForPendingCloudCommits?.();
-            }
-            const postCommitHash = step.readPostCommitHash
-                ? ((await w.__fuzzConvergeDigestCache
-                      ?.readHash?.()
-                      ?.catch(() => null)) ?? null)
-                : null;
-            if (step.kind === 'undo' || step.kind === 'redo') {
+                if (step.awaitPaint) {
+                    if (step.kind !== 'undo' && step.kind !== 'redo') {
+                        await w.getCommittedChangeRefreshPromise?.();
+                        const targetRev = Number(
+                            w.fontManager?.currentFont?.compileRequestVersion ??
+                                0
+                        );
+                        if (
+                            targetRev > preCompileVersion &&
+                            latestCompiledRev < targetRev
+                        ) {
+                            await new Promise<void>((resolve) => {
+                                const timer = setTimeout(resolve, 15000);
+                                compiledWaiter = (rev) => {
+                                    if (rev >= targetRev) {
+                                        clearTimeout(timer);
+                                        compiledWaiter = null;
+                                        resolve();
+                                    }
+                                };
+                            });
+                        }
+                    }
+                    await awaitNextFrame();
+                }
+                const appDurationMs =
+                    actionStart !== undefined
+                        ? performance.now() - actionStart
+                        : performance.now() - appOpStart;
+                if (step.awaitCloud) {
+                    await bridge.waitForPendingCloudCommits?.();
+                }
+                const postCommitHash = step.readPostCommitHash
+                    ? ((await w.__fuzzConvergeDigestCache
+                          ?.readHash?.()
+                          ?.catch(() => null)) ?? null)
+                    : null;
+                if (step.kind === 'undo' || step.kind === 'redo') {
+                    return {
+                        historyGlyph: null,
+                        fontWide: false,
+                        glyphWide: false,
+                        postCommitHash,
+                        appDurationMs,
+                        syncDurationMs
+                    };
+                }
+                const log: any[] = bridge?._changeLog ?? [];
+                const isUserHistoryEntry = (entry: any) =>
+                    entry.historyAction === 'change' &&
+                    entry.transactionLabel !== 'Glyph revision' &&
+                    entry.transactionLabel !== 'Update cloud catalog' &&
+                    entry.path !== 'fontDeps' &&
+                    !String(entry.path || '').startsWith('glyphRevisions.') &&
+                    !String(entry.path || '').startsWith('glyphCatalog.');
+                const own = log.filter(isUserHistoryEntry);
+                const last = own.at(-1);
+                if (!last) {
+                    return {
+                        historyGlyph: null,
+                        fontWide: false,
+                        glyphWide: false,
+                        postCommitHash,
+                        appDurationMs,
+                        syncDurationMs
+                    };
+                }
+                const lastEntries = own.filter(
+                    (entry) => entry.historyItemId === last.historyItemId
+                );
+                const hasNonGlyphPath = lastEntries.some(
+                    (entry) => !String(entry.path || '').startsWith('glyphs.')
+                );
+                const glyphWide = lastEntries.some(
+                    (entry) => entry.undoScope === 'glyph'
+                );
                 return {
                     historyGlyph: null,
-                    fontWide: false,
-                    glyphWide: false,
+                    fontWide: hasNonGlyphPath,
+                    glyphWide,
                     postCommitHash,
                     appDurationMs,
                     syncDurationMs
                 };
+            } finally {
+                restoreSyncDrawings();
+                window.removeEventListener(
+                    'editingFontCompiled',
+                    onPaintCompiled
+                );
             }
-            const log: any[] = bridge?._changeLog ?? [];
-            const isUserHistoryEntry = (entry: any) =>
-                entry.historyAction === 'change' &&
-                entry.transactionLabel !== 'Glyph revision' &&
-                entry.transactionLabel !== 'Update cloud catalog' &&
-                entry.path !== 'fontDeps' &&
-                !String(entry.path || '').startsWith('glyphRevisions.') &&
-                !String(entry.path || '').startsWith('glyphCatalog.');
-            const own = log.filter(isUserHistoryEntry);
-            const last = own.at(-1);
-            if (!last) {
-                return {
-                    historyGlyph: null,
-                    fontWide: false,
-                    glyphWide: false,
-                    postCommitHash,
-                    appDurationMs
-                };
-            }
-            const lastEntries = own.filter(
-                (entry) => entry.historyItemId === last.historyItemId
-            );
-            const hasNonGlyphPath = lastEntries.some(
-                (entry) => !String(entry.path || '').startsWith('glyphs.')
-            );
-            const glyphWide = lastEntries.some(
-                (entry) => entry.undoScope === 'glyph'
-            );
-            return {
-                historyGlyph: null,
-                fontWide: hasNonGlyphPath,
-                glyphWide,
-                postCommitHash,
-                appDurationMs
-            };
         },
         {
             ...edit,
             awaitCloud: options.awaitCloud !== false,
             readPostCommitHash: options.readPostCommitHash === true,
+            awaitPaint: options.awaitPaint === true,
             tag: FUZZ_FEATURE_TAG,
             base: FUZZ_FEATURE_CODE,
             extraCodepoint: FUZZ_EXTRA_CODEPOINT
@@ -2875,13 +3003,15 @@ async function applyExtendedFuzzEdit(
     page: Page,
     edit: ExtendedFuzzEdit,
     awaitCloud: boolean,
-    readPostCommitHash = false
+    readPostCommitHash = false,
+    awaitPaint = false
 ): Promise<FuzzEditHistoryMeta> {
     return page.evaluate(
         async ({
             step,
             awaitCloud: wait,
             readPostCommitHash: wantPostHash,
+            awaitPaint: wantPaint,
             stationIds,
             extra,
             systems,
@@ -2891,6 +3021,49 @@ async function applyExtendedFuzzEdit(
             const bridge = w.patchSyncEngine;
             const font = w.currentFontModel;
             const appOpStart = performance.now();
+            const preCompileVersion = Number(
+                w.fontManager?.currentFont?.compileRequestVersion ?? 0
+            );
+            let latestCompiledRev = -1;
+            let compiledWaiter: ((rev: number) => void) | null = null;
+            const onPaintCompiled = (event: Event) => {
+                const detail = (event as CustomEvent).detail ?? {};
+                const rev = Number(detail.fontRevisionKey);
+                if (Number.isFinite(rev) && rev > latestCompiledRev) {
+                    latestCompiledRev = rev;
+                    compiledWaiter?.(rev);
+                }
+            };
+            if (wantPaint) {
+                window.addEventListener('editingFontCompiled', onPaintCompiled);
+            }
+            let actionStart: number | undefined;
+            let syncDurationMs: number | undefined;
+            const origEndTx = bridge?.endTransaction;
+            const hadOwnEndTx = Boolean(
+                bridge &&
+                Object.prototype.hasOwnProperty.call(bridge, 'endTransaction')
+            );
+            if (typeof origEndTx === 'function') {
+                bridge.endTransaction = function (this: any, ...args: any[]) {
+                    const t0 = performance.now();
+                    if (actionStart === undefined) actionStart = t0;
+                    try {
+                        return origEndTx.apply(this, args);
+                    } finally {
+                        syncDurationMs = performance.now() - t0;
+                    }
+                };
+            }
+            const restoreEndTx = () => {
+                if (typeof origEndTx === 'function') {
+                    if (hadOwnEndTx) {
+                        bridge.endTransaction = origEndTx;
+                    } else {
+                        delete bridge.endTransaction;
+                    }
+                }
+            };
             const plain = (value: unknown) =>
                 value === undefined
                     ? undefined
@@ -2911,909 +3084,1019 @@ async function applyExtendedFuzzEdit(
                     bridge.endTransaction();
                 }
             };
-            const glyphName = 'glyph' in step && step.glyph ? step.glyph : '';
-            const glyph = glyphName ? font.findGlyph(glyphName) : null;
-            const atStation = (id: string) => {
-                const drawing = glyph.findDrawingById(id);
-                if (!drawing) {
-                    throw new Error(`${glyphName} has no drawing ${id}`);
-                }
-                return drawing;
-            };
-            const rawLayers = (): any[] =>
-                (glyph.toJSON?.() ?? glyph.data)?.layers ?? [];
-            // Every drawing that interpolates with the others: station,
-            // free and variation drawings, not backgrounds.
-            const compatible = () => {
-                // Not by background links: a background links back to its
-                // foreground too.
-                return rawLayers()
-                    .filter((layer) => layer.is_background !== true)
-                    .map((layer) => {
-                        const drawing =
-                            glyph.findDrawingById(layer.id) ??
-                            (glyph.featureVariations ?? [])
-                                .map((variation: any) =>
-                                    variation.findDrawingById?.(layer.id)
-                                )
-                                .find(Boolean);
-                        if (!drawing) {
-                            throw new Error(
-                                `${glyphName} drawing ${layer.id} is not reachable`
-                            );
-                        }
-                        return drawing;
-                    });
-            };
-            const pathAt = (drawing: any, index: number) => {
-                const path = drawing.shapes[index]?.asPath?.();
-                if (!path || drawing.shapes[index]?.isComponent?.()) {
-                    throw new Error(
-                        `${glyphName} shape ${index} is not a contour`
-                    );
-                }
-                return path;
-            };
-            const componentAt = (drawing: any, index: number) => {
-                const shape = drawing.shapes[index];
-                if (!shape?.isComponent?.()) {
-                    throw new Error(
-                        `${glyphName} shape ${index} is not a component`
-                    );
-                }
-                return shape.asComponent();
-            };
-            const appendRect = (path: any, [x0, y0, x1, y1]: number[]) => {
-                path.appendNode(x0, y0, 'Line');
-                path.appendNode(x1, y0, 'Line');
-                path.appendNode(x1, y1, 'Line');
-                path.appendNode(x0, y1, 'Line');
-            };
-            // Copy shapes and anchors into a new drawing, each point mixed
-            // from two drawings (t = 0 copies `from`) and moved by dy.
-            const copyMixed = (
-                target: any,
-                from: any,
-                to: any,
-                t: number,
-                dy = 0
-            ) => {
-                const mix = (a: number, b: number) =>
-                    Math.round(a + (b - a) * t);
-                from.shapes.forEach((shape: any, index: number) => {
-                    const other = to.shapes[index];
-                    if (shape.isComponent?.()) {
-                        const a = shape.asComponent();
-                        const b = other.asComponent();
-                        const [ax, ay] = a.transform?.translation ?? [0, 0];
-                        const [bx, by] = b.transform?.translation ?? [0, 0];
-                        target.addComponent(a.reference, {
-                            translation: [mix(ax, bx), mix(ay, by) + dy],
-                            scale: [1, 1],
-                            rotation: 0,
-                            skew: [0, 0]
-                        });
-                        return;
+            try {
+                const glyphName =
+                    'glyph' in step && step.glyph ? step.glyph : '';
+                const glyph = glyphName ? font.findGlyph(glyphName) : null;
+                const atStation = (id: string) => {
+                    const drawing = glyph.findDrawingById(id);
+                    if (!drawing) {
+                        throw new Error(`${glyphName} has no drawing ${id}`);
                     }
-                    const a = shape.asPath();
-                    const b = other.asPath();
-                    const path = target.addPath(a.closed !== false);
-                    a.nodes.forEach((node: any, nodeIndex: number) => {
-                        const peer = b.nodes[nodeIndex];
-                        path.appendNode(
-                            mix(node.x, peer.x),
-                            mix(node.y, peer.y) + dy,
-                            node.nodetype,
-                            node.smooth
+                    return drawing;
+                };
+                const rawLayers = (): any[] =>
+                    (glyph.toJSON?.() ?? glyph.data)?.layers ?? [];
+                // Every drawing that interpolates with the others: station,
+                // free and variation drawings, not backgrounds.
+                const compatible = () => {
+                    // Not by background links: a background links back to its
+                    // foreground too.
+                    return rawLayers()
+                        .filter((layer) => layer.is_background !== true)
+                        .map((layer) => {
+                            const drawing =
+                                glyph.findDrawingById(layer.id) ??
+                                (glyph.featureVariations ?? [])
+                                    .map((variation: any) =>
+                                        variation.findDrawingById?.(layer.id)
+                                    )
+                                    .find(Boolean);
+                            if (!drawing) {
+                                throw new Error(
+                                    `${glyphName} drawing ${layer.id} is not reachable`
+                                );
+                            }
+                            return drawing;
+                        });
+                };
+                const pathAt = (drawing: any, index: number) => {
+                    const path = drawing.shapes[index]?.asPath?.();
+                    if (!path || drawing.shapes[index]?.isComponent?.()) {
+                        throw new Error(
+                            `${glyphName} shape ${index} is not a contour`
                         );
+                    }
+                    return path;
+                };
+                const componentAt = (drawing: any, index: number) => {
+                    const shape = drawing.shapes[index];
+                    if (!shape?.isComponent?.()) {
+                        throw new Error(
+                            `${glyphName} shape ${index} is not a component`
+                        );
+                    }
+                    return shape.asComponent();
+                };
+                const appendRect = (path: any, [x0, y0, x1, y1]: number[]) => {
+                    path.appendNode(x0, y0, 'Line');
+                    path.appendNode(x1, y0, 'Line');
+                    path.appendNode(x1, y1, 'Line');
+                    path.appendNode(x0, y1, 'Line');
+                };
+                // Copy shapes and anchors into a new drawing, each point mixed
+                // from two drawings (t = 0 copies `from`) and moved by dy.
+                const copyMixed = (
+                    target: any,
+                    from: any,
+                    to: any,
+                    t: number,
+                    dy = 0
+                ) => {
+                    const mix = (a: number, b: number) =>
+                        Math.round(a + (b - a) * t);
+                    from.shapes.forEach((shape: any, index: number) => {
+                        const other = to.shapes[index];
+                        if (shape.isComponent?.()) {
+                            const a = shape.asComponent();
+                            const b = other.asComponent();
+                            const [ax, ay] = a.transform?.translation ?? [0, 0];
+                            const [bx, by] = b.transform?.translation ?? [0, 0];
+                            target.addComponent(a.reference, {
+                                translation: [mix(ax, bx), mix(ay, by) + dy],
+                                scale: [1, 1],
+                                rotation: 0,
+                                skew: [0, 0]
+                            });
+                            return;
+                        }
+                        const a = shape.asPath();
+                        const b = other.asPath();
+                        const path = target.addPath(a.closed !== false);
+                        a.nodes.forEach((node: any, nodeIndex: number) => {
+                            const peer = b.nodes[nodeIndex];
+                            path.appendNode(
+                                mix(node.x, peer.x),
+                                mix(node.y, peer.y) + dy,
+                                node.nodetype,
+                                node.smooth
+                            );
+                        });
                     });
-                });
-                (from.anchors ?? []).forEach((anchor: any, index: number) => {
-                    const peer = to.anchors[index];
-                    target.addAnchor(
-                        mix(anchor.x, peer.x),
-                        mix(anchor.y, peer.y) + dy,
-                        anchor.name
+                    (from.anchors ?? []).forEach(
+                        (anchor: any, index: number) => {
+                            const peer = to.anchors[index];
+                            target.addAnchor(
+                                mix(anchor.x, peer.x),
+                                mix(anchor.y, peer.y) + dy,
+                                anchor.name
+                            );
+                        }
                     );
-                });
-            };
-            const moveFirstNode = (drawing: any, dx: number, dy: number) => {
-                const node = drawing.paths?.[0]?.nodes?.[0];
-                if (!node) {
-                    throw new Error(
-                        `${glyphName} drawing ${drawing.id} has no point`
-                    );
-                }
-                node.x = node.x + dx;
-                node.y = node.y + dy;
-            };
-            const outline = (label: string, mutate: () => void) =>
-                transact(label, 'keyboard-outline', null, mutate);
-            const fontInfo = (label: string, mutate: () => void) =>
-                transact(label, 'font-info', null, mutate);
+                };
+                const moveFirstNode = (
+                    drawing: any,
+                    dx: number,
+                    dy: number
+                ) => {
+                    const node = drawing.paths?.[0]?.nodes?.[0];
+                    if (!node) {
+                        throw new Error(
+                            `${glyphName} drawing ${drawing.id} has no point`
+                        );
+                    }
+                    node.x = node.x + dx;
+                    node.y = node.y + dy;
+                };
+                const outline = (label: string, mutate: () => void) =>
+                    transact(label, 'keyboard-outline', null, mutate);
+                const fontInfo = (label: string, mutate: () => void) =>
+                    transact(label, 'font-info', null, mutate);
 
-            switch (step.kind) {
-                case 'node-insert':
-                    outline('Insert point', () => {
-                        for (const drawing of compatible()) {
-                            const path = pathAt(drawing, step.shape);
-                            const count = path.nodes.length;
-                            const before =
-                                path.nodes[(step.node - 1 + count) % count];
-                            const after = path.nodes[step.node];
-                            path.insertNode(
-                                step.node,
-                                Math.round((before.x + after.x) / 2),
-                                Math.round((before.y + after.y) / 2),
-                                'Line'
-                            );
-                        }
-                    });
-                    break;
-                case 'node-remove':
-                    outline('Delete point', () => {
-                        for (const drawing of compatible()) {
-                            pathAt(drawing, step.shape).removeNode(step.node);
-                        }
-                    });
-                    break;
-                case 'smooth':
-                    // Smoothness is part of a point's type when drawings
-                    // interpolate, so it changes in every drawing alike.
-                    outline('Toggle smooth', () => {
-                        const smooth = !pathAt(
-                            atStation(step.master),
-                            step.shape
-                        ).nodes[step.node].smooth;
-                        for (const drawing of compatible()) {
-                            pathAt(drawing, step.shape).nodes[
-                                step.node
-                            ].smooth = smooth;
-                        }
-                    });
-                    break;
-                case 'segment-curve':
-                    outline('Convert segment to curve', () => {
-                        for (const drawing of compatible()) {
-                            const path = pathAt(drawing, step.shape);
-                            if (
-                                !path._convertLineSegmentToCurve(step.segment)
-                            ) {
-                                continue;
+                switch (step.kind) {
+                    case 'node-insert':
+                        outline('Insert point', () => {
+                            for (const drawing of compatible()) {
+                                const path = pathAt(drawing, step.shape);
+                                const count = path.nodes.length;
+                                const before =
+                                    path.nodes[(step.node - 1 + count) % count];
+                                const after = path.nodes[step.node];
+                                path.insertNode(
+                                    step.node,
+                                    Math.round((before.x + after.x) / 2),
+                                    Math.round((before.y + after.y) / 2),
+                                    'Line'
+                                );
                             }
-                            const nodes = path.nodes;
-                            const total = nodes.length;
-                            // Round inserted handle coordinates to grid, and
-                            // bow the converted segment's two OffCurve handles
-                            // in Y so X-extrema remain unchanged while the
-                            // compiled curve visibly differs from a line.
-                            for (const node of nodes) {
-                                node.x = Math.round(node.x);
-                                node.y = Math.round(node.y);
+                        });
+                        break;
+                    case 'node-remove':
+                        outline('Delete point', () => {
+                            for (const drawing of compatible()) {
+                                pathAt(drawing, step.shape).removeNode(
+                                    step.node
+                                );
                             }
-                            const firstOnCurve = nodes.findIndex(
-                                (n: any) => n.nodetype !== 'OffCurve'
-                            );
-                            if (firstOnCurve >= 0) {
-                                const segCount = path.closed
-                                    ? total
-                                    : total - 1;
-                                let segIdx = 0;
-                                let offs: any[] = [];
-                                for (
-                                    let stepIdx = 1;
-                                    stepIdx <= segCount;
-                                    stepIdx += 1
+                        });
+                        break;
+                    case 'smooth':
+                        // Smoothness is part of a point's type when drawings
+                        // interpolate, so it changes in every drawing alike.
+                        outline('Toggle smooth', () => {
+                            const smooth = !pathAt(
+                                atStation(step.master),
+                                step.shape
+                            ).nodes[step.node].smooth;
+                            for (const drawing of compatible()) {
+                                pathAt(drawing, step.shape).nodes[
+                                    step.node
+                                ].smooth = smooth;
+                            }
+                        });
+                        break;
+                    case 'segment-curve':
+                        outline('Convert segment to curve', () => {
+                            for (const drawing of compatible()) {
+                                const path = pathAt(drawing, step.shape);
+                                if (
+                                    !path._convertLineSegmentToCurve(
+                                        step.segment
+                                    )
                                 ) {
-                                    const idx =
-                                        (firstOnCurve + stepIdx) % total;
-                                    const node = nodes[idx];
-                                    if (node.nodetype === 'OffCurve') {
-                                        offs.push(node);
-                                        continue;
-                                    }
-                                    if (
-                                        segIdx === step.segment &&
-                                        offs.length === 2
+                                    continue;
+                                }
+                                const nodes = path.nodes;
+                                const total = nodes.length;
+                                // Round inserted handle coordinates to grid, and
+                                // bow the converted segment's two OffCurve handles
+                                // in Y so X-extrema remain unchanged while the
+                                // compiled curve visibly differs from a line.
+                                for (const node of nodes) {
+                                    node.x = Math.round(node.x);
+                                    node.y = Math.round(node.y);
+                                }
+                                const firstOnCurve = nodes.findIndex(
+                                    (n: any) => n.nodetype !== 'OffCurve'
+                                );
+                                if (firstOnCurve >= 0) {
+                                    const segCount = path.closed
+                                        ? total
+                                        : total - 1;
+                                    let segIdx = 0;
+                                    let offs: any[] = [];
+                                    for (
+                                        let stepIdx = 1;
+                                        stepIdx <= segCount;
+                                        stepIdx += 1
                                     ) {
-                                        offs[0].y = Math.round(
-                                            offs[0].y + step.bow
-                                        );
-                                        offs[1].y = Math.round(
-                                            offs[1].y + step.bow
-                                        );
-                                        break;
+                                        const idx =
+                                            (firstOnCurve + stepIdx) % total;
+                                        const node = nodes[idx];
+                                        if (node.nodetype === 'OffCurve') {
+                                            offs.push(node);
+                                            continue;
+                                        }
+                                        if (
+                                            segIdx === step.segment &&
+                                            offs.length === 2
+                                        ) {
+                                            offs[0].y = Math.round(
+                                                offs[0].y + step.bow
+                                            );
+                                            offs[1].y = Math.round(
+                                                offs[1].y + step.bow
+                                            );
+                                            break;
+                                        }
+                                        segIdx += 1;
+                                        offs = [];
                                     }
-                                    segIdx += 1;
-                                    offs = [];
                                 }
                             }
-                        }
-                    });
-                    break;
-                case 'contour-add':
-                    outline('Add contour', () => {
-                        for (const drawing of compatible()) {
-                            const newPath = drawing.addPath(true);
-                            if (step.quadratic) {
-                                const [x0, y0, x1, y1] = step.rect;
-                                const mx = Math.round((x0 + x1) / 2);
-                                const my = Math.round((y0 + y1) / 2);
-                                newPath.appendNode(x0, my, 'QCurve', false);
-                                newPath.appendNode(x0, y0, 'OffCurve', false);
-                                newPath.appendNode(mx, y0, 'QCurve', false);
-                                newPath.appendNode(x1, y0, 'OffCurve', false);
-                                newPath.appendNode(x1, my, 'QCurve', false);
-                                newPath.appendNode(x1, y1, 'OffCurve', false);
-                                newPath.appendNode(mx, y1, 'QCurve', false);
-                                newPath.appendNode(x0, y1, 'OffCurve', false);
-                            } else {
-                                appendRect(newPath, step.rect);
-                            }
-                        }
-                    });
-                    break;
-                case 'path-boolean': {
-                    const drawings = compatible();
-                    const rectToJson = ([x0, y0, x1, y1]: [
-                        number,
-                        number,
-                        number,
-                        number
-                    ]) => ({
-                        closed: true,
-                        nodes: [
-                            { x: x0, y: y0, nodetype: 'Line' },
-                            { x: x1, y: y0, nodetype: 'Line' },
-                            { x: x1, y: y1, nodetype: 'Line' },
-                            { x: x0, y: y1, nodetype: 'Line' }
-                        ]
-                    });
-                    const pathSet = [
-                        rectToJson(step.rects[0]),
-                        rectToJson(step.rects[1])
-                    ];
-                    const results =
-                        await w.fontCompilation.requestBooleanOpPaths(
-                            step.op,
-                            drawings.map(() => pathSet)
-                        );
-                    outline(`Path boolean ${step.op}`, () => {
-                        drawings.forEach((drawing: any, idx: number) => {
-                            for (const produced of results[idx] ?? []) {
-                                const newPath = drawing.addPath(
-                                    produced.closed !== false
-                                );
-                                for (const node of produced.nodes ?? []) {
+                        });
+                        break;
+                    case 'contour-add':
+                        outline('Add contour', () => {
+                            for (const drawing of compatible()) {
+                                const newPath = drawing.addPath(true);
+                                if (step.quadratic) {
+                                    const [x0, y0, x1, y1] = step.rect;
+                                    const mx = Math.round((x0 + x1) / 2);
+                                    const my = Math.round((y0 + y1) / 2);
+                                    newPath.appendNode(x0, my, 'QCurve', false);
                                     newPath.appendNode(
-                                        node.x,
-                                        node.y,
-                                        node.nodetype,
+                                        x0,
+                                        y0,
+                                        'OffCurve',
                                         false
+                                    );
+                                    newPath.appendNode(mx, y0, 'QCurve', false);
+                                    newPath.appendNode(
+                                        x1,
+                                        y0,
+                                        'OffCurve',
+                                        false
+                                    );
+                                    newPath.appendNode(x1, my, 'QCurve', false);
+                                    newPath.appendNode(
+                                        x1,
+                                        y1,
+                                        'OffCurve',
+                                        false
+                                    );
+                                    newPath.appendNode(mx, y1, 'QCurve', false);
+                                    newPath.appendNode(
+                                        x0,
+                                        y1,
+                                        'OffCurve',
+                                        false
+                                    );
+                                } else {
+                                    appendRect(newPath, step.rect);
+                                }
+                            }
+                        });
+                        break;
+                    case 'path-boolean': {
+                        const drawings = compatible();
+                        const rectToJson = ([x0, y0, x1, y1]: [
+                            number,
+                            number,
+                            number,
+                            number
+                        ]) => ({
+                            closed: true,
+                            nodes: [
+                                { x: x0, y: y0, nodetype: 'Line' },
+                                { x: x1, y: y0, nodetype: 'Line' },
+                                { x: x1, y: y1, nodetype: 'Line' },
+                                { x: x0, y: y1, nodetype: 'Line' }
+                            ]
+                        });
+                        const pathSet = [
+                            rectToJson(step.rects[0]),
+                            rectToJson(step.rects[1])
+                        ];
+                        const results =
+                            await w.fontCompilation.requestBooleanOpPaths(
+                                step.op,
+                                drawings.map(() => pathSet)
+                            );
+                        outline(`Path boolean ${step.op}`, () => {
+                            drawings.forEach((drawing: any, idx: number) => {
+                                for (const produced of results[idx] ?? []) {
+                                    const newPath = drawing.addPath(
+                                        produced.closed !== false
+                                    );
+                                    for (const node of produced.nodes ?? []) {
+                                        newPath.appendNode(
+                                            node.x,
+                                            node.y,
+                                            node.nodetype,
+                                            false
+                                        );
+                                    }
+                                }
+                            });
+                        });
+                        break;
+                    }
+                    case 'contour-remove':
+                        outline('Delete contour', () => {
+                            for (const drawing of compatible()) {
+                                pathAt(drawing, step.shape);
+                                drawing.removeShape(step.shape);
+                            }
+                        });
+                        break;
+                    case 'contour-reverse':
+                        outline('Reverse contour direction', () => {
+                            for (const drawing of compatible()) {
+                                pathAt(drawing, step.shape)._reverseDirection();
+                            }
+                        });
+                        break;
+                    case 'contour-open':
+                        outline(
+                            step.closed ? 'Close contour' : 'Open contour',
+                            () => {
+                                for (const drawing of compatible()) {
+                                    pathAt(drawing, step.shape).closed =
+                                        step.closed;
+                                }
+                            }
+                        );
+                        break;
+                    case 'transform': {
+                        const drawing = atStation(step.master);
+                        const points = drawing.paths.flatMap(
+                            (path: any) => path.nodes
+                        );
+                        const xs = points.map((node: any) => node.x);
+                        const ys = points.map((node: any) => node.y);
+                        const cx = (Math.min(...xs) + Math.max(...xs)) / 2;
+                        const cy = (Math.min(...ys) + Math.max(...ys)) / 2;
+                        const angle = (10 * Math.PI) / 180;
+                        const map = (
+                            x: number,
+                            y: number
+                        ): [number, number] => {
+                            if (step.op === 'scale') {
+                                return [
+                                    cx + (x - cx) * 1.1,
+                                    cy + (y - cy) * 1.1
+                                ];
+                            }
+                            if (step.op === 'rotate') {
+                                return [
+                                    cx +
+                                        (x - cx) * Math.cos(angle) -
+                                        (y - cy) * Math.sin(angle),
+                                    cy +
+                                        (x - cx) * Math.sin(angle) +
+                                        (y - cy) * Math.cos(angle)
+                                ];
+                            }
+                            return [2 * cx - x, y];
+                        };
+                        outline('Transform', () => {
+                            for (const item of [
+                                ...points,
+                                ...(drawing.anchors ?? [])
+                            ]) {
+                                const [x, y] = map(item.x, item.y);
+                                item.x = Math.round(x);
+                                item.y = Math.round(y);
+                            }
+                        });
+                        break;
+                    }
+                    case 'nudge': {
+                        const editor = w.glyphCanvas.outlineEditor;
+                        const before = JSON.stringify(
+                            atStation(step.master).toJSON()
+                        );
+                        // Read the drawing the model holds now, not one captured
+                        // before the key: the commit may rebuild the glyph, and a
+                        // detached object that moved must not count as a move.
+                        const current = () =>
+                            JSON.stringify(
+                                w.currentFontModel
+                                    ?.findGlyph?.(step.glyph)
+                                    ?.findDrawingById?.(step.master)
+                                    ?.toJSON?.() ?? null
+                            );
+                        editor.selectedPoints =
+                            step.target === 'point'
+                                ? [
+                                      {
+                                          contourIndex: step.shape,
+                                          nodeIndex: step.index
+                                      }
+                                  ]
+                                : [];
+                        editor.selectedAnchors =
+                            step.target === 'anchor' ? [step.index] : [];
+                        editor.selectedComponents =
+                            step.target === 'component' ? [step.shape] : [];
+                        const canvas = w.glyphCanvas.canvas;
+                        const init = {
+                            key: step.key,
+                            code: step.key,
+                            shiftKey: step.shift,
+                            bubbles: true,
+                            cancelable: true
+                        };
+                        canvas.dispatchEvent(
+                            new KeyboardEvent('keydown', init)
+                        );
+                        canvas.dispatchEvent(new KeyboardEvent('keyup', init));
+                        const deadline = Date.now() + 5000;
+                        const nudgeBackoff = [5, 10, 20, 50];
+                        let nudgeAttempt = 0;
+                        while (current() === before && Date.now() < deadline) {
+                            const delay =
+                                nudgeBackoff[
+                                    Math.min(
+                                        nudgeAttempt,
+                                        nudgeBackoff.length - 1
+                                    )
+                                ];
+                            nudgeAttempt += 1;
+                            await new Promise((resolve) =>
+                                setTimeout(resolve, delay)
+                            );
+                        }
+                        await editor.flushPendingKeyboardPreviewCommit?.();
+                        editor.selectedPoints = [];
+                        editor.selectedAnchors = [];
+                        editor.selectedComponents = [];
+                        const after = current();
+                        if (after === 'null') {
+                            throw new Error(
+                                `${step.glyph} has no drawing ${step.master} after the ${step.key} key`
+                            );
+                        }
+                        if (after === before) {
+                            throw new Error(
+                                `the ${step.key} key moved nothing`
+                            );
+                        }
+                        break;
+                    }
+                    case 'component-add':
+                        transact(
+                            'Add component',
+                            'component-property',
+                            null,
+                            () => {
+                                for (const drawing of compatible()) {
+                                    drawing.addComponent(step.reference, {
+                                        translation: [step.x, step.y],
+                                        scale: [1, 1],
+                                        rotation: 0,
+                                        skew: [0, 0]
+                                    });
+                                }
+                            }
+                        );
+                        break;
+                    case 'component-remove':
+                        transact(
+                            'Remove component',
+                            'component-property',
+                            null,
+                            () => {
+                                for (const drawing of compatible()) {
+                                    componentAt(drawing, step.shape);
+                                    drawing.removeShape(step.shape);
+                                }
+                            }
+                        );
+                        break;
+                    case 'component-swap':
+                        transact(
+                            'Change component',
+                            'component-property',
+                            null,
+                            () => {
+                                for (const drawing of compatible()) {
+                                    componentAt(drawing, step.shape).reference =
+                                        step.reference;
+                                }
+                            }
+                        );
+                        break;
+                    case 'component-decompose':
+                        transact(
+                            'Decompose component',
+                            'component-property',
+                            null,
+                            () => {
+                                for (const drawing of compatible()) {
+                                    componentAt(
+                                        drawing,
+                                        step.shape
+                                    ).decompose();
+                                }
+                            }
+                        );
+                        break;
+                    case 'component-transform':
+                        transact(
+                            'Transform component',
+                            'component-property',
+                            null,
+                            () => {
+                                const drawing = atStation(step.master);
+                                const component = componentAt(
+                                    drawing,
+                                    step.shape
+                                );
+                                const transform =
+                                    plain(component.transform) ?? {};
+                                const [x, y] = transform.translation ?? [0, 0];
+                                component.transform = {
+                                    ...transform,
+                                    translation: [x + step.dx, y + step.dy],
+                                    scale: [
+                                        step.scale,
+                                        step.scaleY ?? step.scale
+                                    ],
+                                    ...(step.rotation !== undefined
+                                        ? { rotation: step.rotation }
+                                        : {}),
+                                    ...(step.skew !== undefined
+                                        ? { skew: [...step.skew] }
+                                        : {})
+                                };
+                                // As the editor does: an automatically aligned
+                                // composite keeps the scale and is placed again.
+                                drawing.invalidateContentCaches?.();
+                                drawing.invalidateLayoutCache?.();
+                                drawing.rebuildAutomaticComposition?.();
+                            }
+                        );
+                        break;
+                    case 'shape-reorder':
+                        outline('Reorder shapes', () => {
+                            atStation(step.master).moveShapes(
+                                [step.shape],
+                                step.command
+                            );
+                            for (const variation of glyph.featureVariations ??
+                                []) {
+                                const first = variation.drawings?.[0];
+                                if (first) {
+                                    first.moveShapes(
+                                        [step.shape],
+                                        step.command
                                     );
                                 }
                             }
                         });
-                    });
-                    break;
-                }
-                case 'contour-remove':
-                    outline('Delete contour', () => {
-                        for (const drawing of compatible()) {
-                            pathAt(drawing, step.shape);
-                            drawing.removeShape(step.shape);
-                        }
-                    });
-                    break;
-                case 'contour-reverse':
-                    outline('Reverse contour direction', () => {
-                        for (const drawing of compatible()) {
-                            pathAt(drawing, step.shape)._reverseDirection();
-                        }
-                    });
-                    break;
-                case 'contour-open':
-                    outline(
-                        step.closed ? 'Close contour' : 'Open contour',
-                        () => {
-                            for (const drawing of compatible()) {
-                                pathAt(drawing, step.shape).closed =
-                                    step.closed;
-                            }
-                        }
-                    );
-                    break;
-                case 'transform': {
-                    const drawing = atStation(step.master);
-                    const points = drawing.paths.flatMap(
-                        (path: any) => path.nodes
-                    );
-                    const xs = points.map((node: any) => node.x);
-                    const ys = points.map((node: any) => node.y);
-                    const cx = (Math.min(...xs) + Math.max(...xs)) / 2;
-                    const cy = (Math.min(...ys) + Math.max(...ys)) / 2;
-                    const angle = (10 * Math.PI) / 180;
-                    const map = (x: number, y: number): [number, number] => {
-                        if (step.op === 'scale') {
-                            return [cx + (x - cx) * 1.1, cy + (y - cy) * 1.1];
-                        }
-                        if (step.op === 'rotate') {
-                            return [
-                                cx +
-                                    (x - cx) * Math.cos(angle) -
-                                    (y - cy) * Math.sin(angle),
-                                cy +
-                                    (x - cx) * Math.sin(angle) +
-                                    (y - cy) * Math.cos(angle)
-                            ];
-                        }
-                        return [2 * cx - x, y];
-                    };
-                    outline('Transform', () => {
-                        for (const item of [
-                            ...points,
-                            ...(drawing.anchors ?? [])
-                        ]) {
-                            const [x, y] = map(item.x, item.y);
-                            item.x = Math.round(x);
-                            item.y = Math.round(y);
-                        }
-                    });
-                    break;
-                }
-                case 'nudge': {
-                    const editor = w.glyphCanvas.outlineEditor;
-                    const before = JSON.stringify(
-                        atStation(step.master).toJSON()
-                    );
-                    // Read the drawing the model holds now, not one captured
-                    // before the key: the commit may rebuild the glyph, and a
-                    // detached object that moved must not count as a move.
-                    const current = () =>
-                        JSON.stringify(
-                            w.currentFontModel
-                                ?.findGlyph?.(step.glyph)
-                                ?.findDrawingById?.(step.master)
-                                ?.toJSON?.() ?? null
-                        );
-                    editor.selectedPoints =
-                        step.target === 'point'
-                            ? [
-                                  {
-                                      contourIndex: step.shape,
-                                      nodeIndex: step.index
-                                  }
-                              ]
-                            : [];
-                    editor.selectedAnchors =
-                        step.target === 'anchor' ? [step.index] : [];
-                    editor.selectedComponents =
-                        step.target === 'component' ? [step.shape] : [];
-                    const canvas = w.glyphCanvas.canvas;
-                    const init = {
-                        key: step.key,
-                        code: step.key,
-                        shiftKey: step.shift,
-                        bubbles: true,
-                        cancelable: true
-                    };
-                    canvas.dispatchEvent(new KeyboardEvent('keydown', init));
-                    canvas.dispatchEvent(new KeyboardEvent('keyup', init));
-                    const deadline = Date.now() + 5000;
-                    const nudgeBackoff = [5, 10, 20, 50];
-                    let nudgeAttempt = 0;
-                    while (current() === before && Date.now() < deadline) {
-                        const delay =
-                            nudgeBackoff[
-                                Math.min(nudgeAttempt, nudgeBackoff.length - 1)
-                            ];
-                        nudgeAttempt += 1;
-                        await new Promise((resolve) =>
-                            setTimeout(resolve, delay)
-                        );
-                    }
-                    await editor.flushPendingKeyboardPreviewCommit?.();
-                    editor.selectedPoints = [];
-                    editor.selectedAnchors = [];
-                    editor.selectedComponents = [];
-                    const after = current();
-                    if (after === 'null') {
-                        throw new Error(
-                            `${step.glyph} has no drawing ${step.master} after the ${step.key} key`
-                        );
-                    }
-                    if (after === before) {
-                        throw new Error(`the ${step.key} key moved nothing`);
-                    }
-                    break;
-                }
-                case 'component-add':
-                    transact(
-                        'Add component',
-                        'component-property',
-                        null,
-                        () => {
-                            for (const drawing of compatible()) {
-                                drawing.addComponent(step.reference, {
-                                    translation: [step.x, step.y],
-                                    scale: [1, 1],
-                                    rotation: 0,
-                                    skew: [0, 0]
-                                });
-                            }
-                        }
-                    );
-                    break;
-                case 'component-remove':
-                    transact(
-                        'Remove component',
-                        'component-property',
-                        null,
-                        () => {
-                            for (const drawing of compatible()) {
-                                componentAt(drawing, step.shape);
-                                drawing.removeShape(step.shape);
-                            }
-                        }
-                    );
-                    break;
-                case 'component-swap':
-                    transact(
-                        'Change component',
-                        'component-property',
-                        null,
-                        () => {
-                            for (const drawing of compatible()) {
-                                componentAt(drawing, step.shape).reference =
-                                    step.reference;
-                            }
-                        }
-                    );
-                    break;
-                case 'component-decompose':
-                    transact(
-                        'Decompose component',
-                        'component-property',
-                        null,
-                        () => {
-                            for (const drawing of compatible()) {
-                                componentAt(drawing, step.shape).decompose();
-                            }
-                        }
-                    );
-                    break;
-                case 'component-transform':
-                    transact(
-                        'Transform component',
-                        'component-property',
-                        null,
-                        () => {
-                            const drawing = atStation(step.master);
-                            const component = componentAt(drawing, step.shape);
-                            const transform = plain(component.transform) ?? {};
-                            const [x, y] = transform.translation ?? [0, 0];
-                            component.transform = {
-                                ...transform,
-                                translation: [x + step.dx, y + step.dy],
-                                scale: [step.scale, step.scaleY ?? step.scale],
-                                ...(step.rotation !== undefined
-                                    ? { rotation: step.rotation }
-                                    : {}),
-                                ...(step.skew !== undefined
-                                    ? { skew: [...step.skew] }
-                                    : {})
-                            };
-                            // As the editor does: an automatically aligned
-                            // composite keeps the scale and is placed again.
-                            drawing.invalidateContentCaches?.();
-                            drawing.invalidateLayoutCache?.();
-                            drawing.rebuildAutomaticComposition?.();
-                        }
-                    );
-                    break;
-                case 'shape-reorder':
-                    outline('Reorder shapes', () => {
-                        atStation(step.master).moveShapes(
-                            [step.shape],
-                            step.command
-                        );
-                        for (const variation of glyph.featureVariations ?? []) {
-                            const first = variation.drawings?.[0];
-                            if (first) {
-                                first.moveShapes([step.shape], step.command);
-                            }
-                        }
-                    });
-                    break;
-                case 'guide':
-                    if (step.scope === 'drawing') {
-                        outline('Edit guide', () => {
-                            const drawing = atStation(step.master);
-                            if (step.op === 'add') {
-                                drawing.addGuide(
-                                    {
-                                        x: step.x,
-                                        y: step.y,
-                                        angle: step.angle
-                                    },
-                                    step.name
-                                );
-                            } else if (step.op === 'move') {
-                                const guide = drawing.guides[step.index];
-                                if (guide) {
-                                    guide.pos = {
-                                        x: step.x,
-                                        y: step.y,
-                                        angle: step.angle
-                                    };
+                        break;
+                    case 'guide':
+                        if (step.scope === 'drawing') {
+                            outline('Edit guide', () => {
+                                const drawing = atStation(step.master);
+                                if (step.op === 'add') {
+                                    drawing.addGuide(
+                                        {
+                                            x: step.x,
+                                            y: step.y,
+                                            angle: step.angle
+                                        },
+                                        step.name
+                                    );
+                                } else if (step.op === 'move') {
+                                    const guide = drawing.guides[step.index];
+                                    if (guide) {
+                                        guide.pos = {
+                                            x: step.x,
+                                            y: step.y,
+                                            angle: step.angle
+                                        };
+                                    }
+                                } else {
+                                    drawing.removeGuide(step.index);
                                 }
-                            } else {
-                                drawing.removeGuide(step.index);
+                            });
+                        } else {
+                            fontInfo('Edit station guide', () => {
+                                const station = font.stations.find(
+                                    (item: any) => item.id === step.master
+                                );
+                                if (!station) {
+                                    throw new Error(
+                                        `Station ${step.master} not found`
+                                    );
+                                }
+                                if (step.op === 'add') {
+                                    station.addGuide(
+                                        {
+                                            x: step.x,
+                                            y: step.y,
+                                            angle: step.angle
+                                        },
+                                        step.name
+                                    );
+                                } else if (step.op === 'move') {
+                                    const guide = station.guides[step.index];
+                                    if (guide) {
+                                        guide.pos = {
+                                            x: step.x,
+                                            y: step.y,
+                                            angle: step.angle
+                                        };
+                                    }
+                                } else {
+                                    station.removeGuide(step.index);
+                                }
+                            });
+                        }
+                        break;
+                    case 'anchor-add':
+                        outline('Add anchor', () => {
+                            for (const drawing of compatible()) {
+                                drawing.addAnchor(step.x, step.y, step.name);
                             }
                         });
-                    } else {
-                        fontInfo('Edit station guide', () => {
+                        break;
+                    case 'anchor-remove':
+                        outline('Delete anchor', () => {
+                            for (const drawing of compatible()) {
+                                const index = (drawing.anchors ?? []).findIndex(
+                                    (anchor: any) => anchor.name === step.name
+                                );
+                                if (index >= 0) {
+                                    drawing.removeAnchor(index);
+                                }
+                            }
+                        });
+                        break;
+                    case 'anchor-rename':
+                        outline('Rename anchor', () => {
+                            for (const drawing of compatible()) {
+                                const anchor = (drawing.anchors ?? []).find(
+                                    (item: any) => item.name === step.name
+                                );
+                                if (anchor) {
+                                    anchor.name = step.to;
+                                }
+                            }
+                        });
+                        break;
+                    case 'glyph-property':
+                        fontInfo('Set glyph property', () => {
+                            glyph[step.property] =
+                                step.value === null ? undefined : step.value;
+                        });
+                        break;
+                    case 'metrics-key':
+                        transact(
+                            'Set metrics key',
+                            'keyboard-sidebearing',
+                            null,
+                            () => {
+                                if (step.scope === 'drawing') {
+                                    const drawing = atStation(step.master);
+                                    drawing[`${step.side}MetricsKey`] =
+                                        step.value ?? undefined;
+                                    drawing.recomputeOwnMetricsKeys?.();
+                                } else {
+                                    glyph[`${step.side}MetricsKey`] =
+                                        step.value ?? undefined;
+                                    for (const drawing of glyph.drawings ??
+                                        []) {
+                                        drawing.recomputeOwnMetricsKeys?.();
+                                    }
+                                }
+                            }
+                        );
+                        break;
+                    case 'free-drawing':
+                        if (step.op === 'add') {
+                            outline('Add free drawing', () => {
+                                const from = atStation(stationIds[0]);
+                                const to = atStation(stationIds[1]);
+                                const t = (step.wght - 100) / 800;
+                                const drawing = glyph.addDrawing(
+                                    Math.round(
+                                        from.width + (to.width - from.width) * t
+                                    ),
+                                    { type: 'FreeFloating' }
+                                );
+                                drawing.location = { wght: step.wght };
+                                copyMixed(drawing, from, to, t);
+                            });
+                        } else if (step.op === 'remove') {
+                            outline('Remove free drawing', () => {
+                                glyph.removeDrawingById(step.drawing);
+                            });
+                        } else {
+                            outline('Move point', () => {
+                                moveFirstNode(
+                                    glyph.findDrawingById(step.drawing),
+                                    step.dx,
+                                    step.dy
+                                );
+                            });
+                        }
+                        break;
+                    case 'background': {
+                        const foreground = atStation(step.master);
+                        if (step.op === 'add') {
+                            outline('Add background contour', () => {
+                                const background =
+                                    glyph.addBackgroundDrawing(foreground);
+                                appendRect(
+                                    background.addPath(true),
+                                    [30, -120, 260, 80]
+                                );
+                            });
+                        } else if (step.op === 'edit') {
+                            outline('Move background point', () => {
+                                moveFirstNode(
+                                    foreground.backgroundDrawing,
+                                    step.dx,
+                                    step.dy
+                                );
+                            });
+                        } else {
+                            outline('Clear background', () => {
+                                const background = foreground.backgroundDrawing;
+                                while (background.shapes.length) {
+                                    background.removeShape(0);
+                                }
+                            });
+                        }
+                        break;
+                    }
+                    case 'variation':
+                        if (step.op === 'add') {
+                            // As the editor's Add variation does: it makes the
+                            // variation's drawings, one per station. The range
+                            // stays between the stations: at a station inside it
+                            // the text shows the variation, and the edits that
+                            // open the glyph there would find no base glyph.
+                            outline('Add variation', () => {
+                                glyph.addFeatureVariation([
+                                    { min: step.min, max: step.min + 150 }
+                                ]);
+                            });
+                        } else if (step.op === 'remove') {
+                            outline('Remove variation', () => {
+                                glyph.removeFeatureVariation(
+                                    glyph.featureVariations[0]
+                                );
+                            });
+                        } else {
+                            outline('Move point', () => {
+                                moveFirstNode(
+                                    glyph.featureVariations[0].findDrawingByStationId(
+                                        step.master
+                                    ),
+                                    step.dx,
+                                    step.dy
+                                );
+                            });
+                        }
+                        break;
+                    case 'glyph-add':
+                        font.addGlyph(step.name, 'Base');
+                        break;
+                    case 'glyph-delete':
+                        font.deleteGlyphs([step.name]);
+                        break;
+                    case 'glyph-rename':
+                        font.renameGlyphs(new Map([[step.name, step.to]]));
+                        break;
+                    case 'kern-group-delete':
+                        transact(
+                            'Delete kern group',
+                            'keyboard-kerning-groups',
+                            'kerning-groups',
+                            () => {
+                                const property =
+                                    step.side === 'second'
+                                        ? 'second_kern_groups'
+                                        : 'first_kern_groups';
+                                const groups = plain(font[property]) ?? {};
+                                delete groups[step.group];
+                                font[property] = groups;
+                            }
+                        );
+                        break;
+                    case 'feature-list':
+                    case 'feature-prefix':
+                    case 'feature-class':
+                        transact(
+                            'Edit features',
+                            'feature-code',
+                            'feature',
+                            () => {
+                                const features = plain(font.features);
+                                if (step.kind === 'feature-list') {
+                                    const list: any[] = features.features ?? [];
+                                    if (step.op === 'add') {
+                                        list.push([
+                                            extra[0],
+                                            { code: extra[1] }
+                                        ]);
+                                    } else if (step.op === 'remove') {
+                                        features.features = list.filter(
+                                            (entry) => entry[0] !== extra[0]
+                                        );
+                                    } else {
+                                        features.features = [
+                                            list.at(-1),
+                                            ...list.slice(0, -1)
+                                        ];
+                                    }
+                                } else if (step.kind === 'feature-prefix') {
+                                    features.prefixes = {
+                                        ...features.prefixes,
+                                        languagesystems: {
+                                            code: `${step.value % 2 ? dfltOnly : systems}\n# fuzz ${step.value}`
+                                        }
+                                    };
+                                } else {
+                                    features.classes = {
+                                        ...features.classes,
+                                        fuzz: { code: step.members.join(' ') }
+                                    };
+                                }
+                                font.features = features;
+                            }
+                        );
+                        break;
+                    case 'station-metric':
+                        fontInfo('Edit station metrics', () => {
                             const station = font.stations.find(
                                 (item: any) => item.id === step.master
                             );
-                            if (!station) {
-                                throw new Error(
-                                    `Station ${step.master} not found`
-                                );
-                            }
-                            if (step.op === 'add') {
-                                station.addGuide(
-                                    {
-                                        x: step.x,
-                                        y: step.y,
-                                        angle: step.angle
-                                    },
-                                    step.name
-                                );
-                            } else if (step.op === 'move') {
-                                const guide = station.guides[step.index];
-                                if (guide) {
-                                    guide.pos = {
-                                        x: step.x,
-                                        y: step.y,
-                                        angle: step.angle
-                                    };
-                                }
-                            } else {
-                                station.removeGuide(step.index);
-                            }
-                        });
-                    }
-                    break;
-                case 'anchor-add':
-                    outline('Add anchor', () => {
-                        for (const drawing of compatible()) {
-                            drawing.addAnchor(step.x, step.y, step.name);
-                        }
-                    });
-                    break;
-                case 'anchor-remove':
-                    outline('Delete anchor', () => {
-                        for (const drawing of compatible()) {
-                            const index = (drawing.anchors ?? []).findIndex(
-                                (anchor: any) => anchor.name === step.name
-                            );
-                            if (index >= 0) {
-                                drawing.removeAnchor(index);
-                            }
-                        }
-                    });
-                    break;
-                case 'anchor-rename':
-                    outline('Rename anchor', () => {
-                        for (const drawing of compatible()) {
-                            const anchor = (drawing.anchors ?? []).find(
-                                (item: any) => item.name === step.name
-                            );
-                            if (anchor) {
-                                anchor.name = step.to;
-                            }
-                        }
-                    });
-                    break;
-                case 'glyph-property':
-                    fontInfo('Set glyph property', () => {
-                        glyph[step.property] =
-                            step.value === null ? undefined : step.value;
-                    });
-                    break;
-                case 'metrics-key':
-                    transact(
-                        'Set metrics key',
-                        'keyboard-sidebearing',
-                        null,
-                        () => {
-                            if (step.scope === 'drawing') {
-                                const drawing = atStation(step.master);
-                                drawing[`${step.side}MetricsKey`] =
-                                    step.value ?? undefined;
-                                drawing.recomputeOwnMetricsKeys?.();
-                            } else {
-                                glyph[`${step.side}MetricsKey`] =
-                                    step.value ?? undefined;
-                                for (const drawing of glyph.drawings ?? []) {
-                                    drawing.recomputeOwnMetricsKeys?.();
-                                }
-                            }
-                        }
-                    );
-                    break;
-                case 'free-drawing':
-                    if (step.op === 'add') {
-                        outline('Add free drawing', () => {
-                            const from = atStation(stationIds[0]);
-                            const to = atStation(stationIds[1]);
-                            const t = (step.wght - 100) / 800;
-                            const drawing = glyph.addDrawing(
-                                Math.round(
-                                    from.width + (to.width - from.width) * t
-                                ),
-                                { type: 'FreeFloating' }
-                            );
-                            drawing.location = { wght: step.wght };
-                            copyMixed(drawing, from, to, t);
-                        });
-                    } else if (step.op === 'remove') {
-                        outline('Remove free drawing', () => {
-                            glyph.removeDrawingById(step.drawing);
-                        });
-                    } else {
-                        outline('Move point', () => {
-                            moveFirstNode(
-                                glyph.findDrawingById(step.drawing),
-                                step.dx,
-                                step.dy
-                            );
-                        });
-                    }
-                    break;
-                case 'background': {
-                    const foreground = atStation(step.master);
-                    if (step.op === 'add') {
-                        outline('Add background contour', () => {
-                            const background =
-                                glyph.addBackgroundDrawing(foreground);
-                            appendRect(
-                                background.addPath(true),
-                                [30, -120, 260, 80]
-                            );
-                        });
-                    } else if (step.op === 'edit') {
-                        outline('Move background point', () => {
-                            moveFirstNode(
-                                foreground.backgroundDrawing,
-                                step.dx,
-                                step.dy
-                            );
-                        });
-                    } else {
-                        outline('Clear background', () => {
-                            const background = foreground.backgroundDrawing;
-                            while (background.shapes.length) {
-                                background.removeShape(0);
-                            }
-                        });
-                    }
-                    break;
-                }
-                case 'variation':
-                    if (step.op === 'add') {
-                        // As the editor's Add variation does: it makes the
-                        // variation's drawings, one per station. The range
-                        // stays between the stations: at a station inside it
-                        // the text shows the variation, and the edits that
-                        // open the glyph there would find no base glyph.
-                        outline('Add variation', () => {
-                            glyph.addFeatureVariation([
-                                { min: step.min, max: step.min + 150 }
-                            ]);
-                        });
-                    } else if (step.op === 'remove') {
-                        outline('Remove variation', () => {
-                            glyph.removeFeatureVariation(
-                                glyph.featureVariations[0]
-                            );
-                        });
-                    } else {
-                        outline('Move point', () => {
-                            moveFirstNode(
-                                glyph.featureVariations[0].findDrawingByStationId(
-                                    step.master
-                                ),
-                                step.dx,
-                                step.dy
-                            );
-                        });
-                    }
-                    break;
-                case 'glyph-add':
-                    font.addGlyph(step.name, 'Base');
-                    break;
-                case 'glyph-delete':
-                    font.deleteGlyphs([step.name]);
-                    break;
-                case 'glyph-rename':
-                    font.renameGlyphs(new Map([[step.name, step.to]]));
-                    break;
-                case 'kern-group-delete':
-                    transact(
-                        'Delete kern group',
-                        'keyboard-kerning-groups',
-                        'kerning-groups',
-                        () => {
-                            const property =
-                                step.side === 'second'
-                                    ? 'second_kern_groups'
-                                    : 'first_kern_groups';
-                            const groups = plain(font[property]) ?? {};
-                            delete groups[step.group];
-                            font[property] = groups;
-                        }
-                    );
-                    break;
-                case 'feature-list':
-                case 'feature-prefix':
-                case 'feature-class':
-                    transact('Edit features', 'feature-code', 'feature', () => {
-                        const features = plain(font.features);
-                        if (step.kind === 'feature-list') {
-                            const list: any[] = features.features ?? [];
-                            if (step.op === 'add') {
-                                list.push([extra[0], { code: extra[1] }]);
-                            } else if (step.op === 'remove') {
-                                features.features = list.filter(
-                                    (entry) => entry[0] !== extra[0]
-                                );
-                            } else {
-                                features.features = [
-                                    list.at(-1),
-                                    ...list.slice(0, -1)
-                                ];
-                            }
-                        } else if (step.kind === 'feature-prefix') {
-                            features.prefixes = {
-                                ...features.prefixes,
-                                languagesystems: {
-                                    code: `${step.value % 2 ? dfltOnly : systems}\n# fuzz ${step.value}`
-                                }
+                            station.metrics = {
+                                ...plain(station.metrics),
+                                [step.key]: step.value
                             };
-                        } else {
-                            features.classes = {
-                                ...features.classes,
-                                fuzz: { code: step.members.join(' ') }
-                            };
-                        }
-                        font.features = features;
-                    });
-                    break;
-                case 'station-metric':
-                    fontInfo('Edit station metrics', () => {
-                        const station = font.stations.find(
-                            (item: any) => item.id === step.master
-                        );
-                        station.metrics = {
-                            ...plain(station.metrics),
-                            [step.key]: step.value
-                        };
-                    });
-                    break;
-                case 'instance': {
-                    // Font Info's own commit: the instances setter alone
-                    // records nothing.
-                    let list: any[] = plain(font.instances) ?? [];
-                    if (step.op === 'add') {
-                        list.push({
-                            id: step.id,
-                            name: { dflt: `Fuzz ${step.wght}` },
-                            location: { wght: step.wght },
-                            custom_names: {},
-                            variable: false,
-                            format_specific: {}
                         });
-                    } else if (step.op === 'edit') {
-                        list = list.map((instance) =>
-                            instance.id === step.id
-                                ? {
-                                      ...instance,
-                                      name: { dflt: `Fuzz ${step.wght}` },
-                                      location: {
-                                          ...instance.location,
-                                          wght: step.wght
+                        break;
+                    case 'instance': {
+                        // Font Info's own commit: the instances setter alone
+                        // records nothing.
+                        let list: any[] = plain(font.instances) ?? [];
+                        if (step.op === 'add') {
+                            list.push({
+                                id: step.id,
+                                name: { dflt: `Fuzz ${step.wght}` },
+                                location: { wght: step.wght },
+                                custom_names: {},
+                                variable: false,
+                                format_specific: {}
+                            });
+                        } else if (step.op === 'edit') {
+                            list = list.map((instance) =>
+                                instance.id === step.id
+                                    ? {
+                                          ...instance,
+                                          name: { dflt: `Fuzz ${step.wght}` },
+                                          location: {
+                                              ...instance.location,
+                                              wght: step.wght
+                                          }
                                       }
-                                  }
-                                : instance
-                        );
-                    } else {
-                        list = list.filter(
-                            (instance) => instance.id !== step.id
-                        );
-                    }
-                    w.fontInfoManager.commitInstancesListChange(
-                        'Edit instances',
-                        list
-                    );
-                    break;
-                }
-                case 'font-info':
-                    fontInfo('Edit font info', () => {
-                        if (step.field === 'designer') {
-                            font.names = {
-                                ...plain(font.names),
-                                designer: { dflt: `Fuzz ${step.value}` }
-                            };
-                        } else if (step.field === 'version') {
-                            font.version = [1, step.value % 1000];
+                                    : instance
+                            );
                         } else {
-                            font.custom_ot_values = {
-                                ...plain(font.custom_ot_values),
-                                os2_vendor_id: `FZ${String(step.value % 100).padStart(2, '0')}`
+                            list = list.filter(
+                                (instance) => instance.id !== step.id
+                            );
+                        }
+                        w.fontInfoManager.commitInstancesListChange(
+                            'Edit instances',
+                            list
+                        );
+                        break;
+                    }
+                    case 'font-info':
+                        fontInfo('Edit font info', () => {
+                            if (step.field === 'designer') {
+                                font.names = {
+                                    ...plain(font.names),
+                                    designer: { dflt: `Fuzz ${step.value}` }
+                                };
+                            } else if (step.field === 'version') {
+                                font.version = [1, step.value % 1000];
+                            } else {
+                                font.custom_ot_values = {
+                                    ...plain(font.custom_ot_values),
+                                    os2_vendor_id: `FZ${String(step.value % 100).padStart(2, '0')}`
+                                };
+                            }
+                        });
+                        break;
+                }
+                if (wantPaint) {
+                    await w.getCommittedChangeRefreshPromise?.();
+                    const targetRev = Number(
+                        w.fontManager?.currentFont?.compileRequestVersion ?? 0
+                    );
+                    if (
+                        targetRev > preCompileVersion &&
+                        latestCompiledRev < targetRev
+                    ) {
+                        await new Promise<void>((resolve) => {
+                            const timer = setTimeout(resolve, 15000);
+                            compiledWaiter = (rev) => {
+                                if (rev >= targetRev) {
+                                    clearTimeout(timer);
+                                    compiledWaiter = null;
+                                    resolve();
+                                }
                             };
+                        });
+                    }
+                    await new Promise<void>((resolve) => {
+                        if (typeof requestAnimationFrame === 'function') {
+                            requestAnimationFrame(() => resolve());
+                        } else {
+                            setTimeout(resolve, 0);
                         }
                     });
-                    break;
-            }
-            const appDurationMs = performance.now() - appOpStart;
-            if (wait) {
-                await bridge.waitForPendingCloudCommits?.();
-            }
-            const postCommitHash = wantPostHash
-                ? ((await w.__fuzzConvergeDigestCache
-                      ?.readHash?.()
-                      ?.catch(() => null)) ?? null)
-                : null;
-            const log: any[] = bridge?._changeLog ?? [];
-            const isUserHistoryEntry = (entry: any) =>
-                entry.historyAction === 'change' &&
-                entry.transactionLabel !== 'Glyph revision' &&
-                entry.transactionLabel !== 'Update cloud catalog' &&
-                entry.path !== 'fontDeps' &&
-                !String(entry.path || '').startsWith('glyphRevisions.') &&
-                !String(entry.path || '').startsWith('glyphCatalog.');
-            const own = log.filter(isUserHistoryEntry);
-            const last = own.at(-1);
-            if (!last) {
-                return {
-                    historyGlyph: null,
-                    fontWide: false,
-                    glyphWide: false,
-                    postCommitHash,
-                    appDurationMs
-                };
-            }
-            const lastEntries = own.filter(
-                (entry) => entry.historyItemId === last.historyItemId
-            );
-            const hasNonGlyphPath = lastEntries.some(
-                (entry) => !String(entry.path || '').startsWith('glyphs.')
-            );
-            const glyphWide = lastEntries.some(
-                (entry) => entry.undoScope === 'glyph'
-            );
-            const stepGlyph =
-                'glyph' in step && step.glyph
-                    ? (step as { glyph?: string }).glyph
+                }
+                const appDurationMs =
+                    actionStart !== undefined
+                        ? performance.now() - actionStart
+                        : performance.now() - appOpStart;
+                if (wait) {
+                    await bridge.waitForPendingCloudCommits?.();
+                }
+                const postCommitHash = wantPostHash
+                    ? ((await w.__fuzzConvergeDigestCache
+                          ?.readHash?.()
+                          ?.catch(() => null)) ?? null)
                     : null;
-            const fontScoped =
-                hasNonGlyphPath ||
-                lastEntries.some((entry) => entry.undoScope === 'font');
-            const historyGlyph = !stepGlyph || fontScoped ? null : stepGlyph;
-            return {
-                historyGlyph,
-                fontWide: hasNonGlyphPath,
-                glyphWide,
-                postCommitHash,
-                appDurationMs
-            };
+                const log: any[] = bridge?._changeLog ?? [];
+                const isUserHistoryEntry = (entry: any) =>
+                    entry.historyAction === 'change' &&
+                    entry.transactionLabel !== 'Glyph revision' &&
+                    entry.transactionLabel !== 'Update cloud catalog' &&
+                    entry.path !== 'fontDeps' &&
+                    !String(entry.path || '').startsWith('glyphRevisions.') &&
+                    !String(entry.path || '').startsWith('glyphCatalog.');
+                const own = log.filter(isUserHistoryEntry);
+                const last = own.at(-1);
+                if (!last) {
+                    return {
+                        historyGlyph: null,
+                        fontWide: false,
+                        glyphWide: false,
+                        postCommitHash,
+                        appDurationMs,
+                        syncDurationMs
+                    };
+                }
+                const lastEntries = own.filter(
+                    (entry) => entry.historyItemId === last.historyItemId
+                );
+                const hasNonGlyphPath = lastEntries.some(
+                    (entry) => !String(entry.path || '').startsWith('glyphs.')
+                );
+                const glyphWide = lastEntries.some(
+                    (entry) => entry.undoScope === 'glyph'
+                );
+                const stepGlyph =
+                    'glyph' in step && step.glyph
+                        ? (step as { glyph?: string }).glyph
+                        : null;
+                const fontScoped =
+                    hasNonGlyphPath ||
+                    lastEntries.some((entry) => entry.undoScope === 'font');
+                const historyGlyph =
+                    !stepGlyph || fontScoped ? null : stepGlyph;
+                return {
+                    historyGlyph,
+                    fontWide: hasNonGlyphPath,
+                    glyphWide,
+                    postCommitHash,
+                    appDurationMs,
+                    syncDurationMs
+                };
+            } finally {
+                restoreEndTx();
+                window.removeEventListener(
+                    'editingFontCompiled',
+                    onPaintCompiled
+                );
+            }
         },
         {
             step: edit,
             awaitCloud,
             readPostCommitHash,
+            awaitPaint,
             stationIds: FUZZ_STATIONS.map((station) => station.id),
             extra: FUZZ_EXTRA_FEATURE,
             systems: FUZZ_LANGUAGE_SYSTEMS,
