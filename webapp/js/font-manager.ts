@@ -3861,7 +3861,6 @@ class FontManager {
             !cache ||
             cache.fontRef.deref() !== fontModel ||
             cache.topologyVersion !== tv ||
-            cache.changeVersion !== (this.currentFont?.changeVersion ?? 0) ||
             cache.sparseTopologyVersion !== this._sparseTopologyVersion ||
             cache.sparseHydrationSetVersion !==
                 this._sparseHydrationSetVersion ||
@@ -5447,14 +5446,12 @@ class FontManager {
         const fontModel = this.currentFont?.fontModel;
         if (!fontModel || !text) return [];
         const isSparse = this.isHydrationSparse?.() ?? false;
-        const hydratedCount = isSparse
-            ? this.getHydratedGlyphNames().length
-            : (fontModel.glyphs?.length ?? 0);
+        const glyphCount = fontModel.glyphs?.length ?? 0;
         const cached = this.readSubsetCache?.(
             this._derivedSubsetCache,
             fontModel,
             isSparse,
-            hydratedCount,
+            glyphCount,
             text
         );
         if (cached) return cached;
@@ -5560,7 +5557,7 @@ class FontManager {
                 for (const name of closeReverseComponentNamesFromDeps({
                     edges: readFontDepsIndex(depsDoc.getMap('deps')).edges,
                     seedNames: subset.filter((name) => name !== notdefName),
-                    catalog: catalogEntriesForDepsParse(fontJson)
+                    catalog
                 }))
                     pushGlyph(name);
             }
@@ -5575,7 +5572,7 @@ class FontManager {
         const entry = this.buildSubsetCacheEntry?.(
             fontModel,
             isSparse,
-            hydratedCount,
+            glyphCount,
             text,
             subset
         );
@@ -6379,8 +6376,13 @@ class FontManager {
             // decoding and zero duplicate FONT_CACHE/Y_DOC on the worker.
             if (fontCompilation.isSharedMemoryUnifiedMode?.()) {
                 if (
-                    typeof documentId === 'string' &&
-                    documentId.startsWith('catalog:')
+                    (typeof documentId === 'string' &&
+                        documentId.startsWith('catalog:')) ||
+                    (changedGlyphs.length === 0 &&
+                        glyphRenames.length === 0 &&
+                        !invalidateLayoutClosure &&
+                        nonGlyphChangeHints.length > 0 &&
+                        nonGlyphChangeHints.every((h) => h === 'cache-neutral'))
                 )
                     return !isSupersededSession();
                 const metaChanged =
@@ -6791,7 +6793,12 @@ class FontManager {
         // across non-kerning background updates (e.g. sparse glyph hydration).
         const isCacheNeutralDoc =
             options?.documentId === 'font-deps' ||
-            options?.documentId === 'glyph-catalog';
+            options?.documentId === 'glyph-catalog' ||
+            (typeof options?.documentId === 'string' &&
+                catalogBucketOfDocument(options.documentId) !== null) ||
+            (changedGlyphs.length === 0 &&
+                !!options?.nonGlyphChangeHints?.length &&
+                options.nonGlyphChangeHints.every((h) => h === 'cache-neutral'));
         if (!isCacheNeutralDoc) {
             const isKerningDoc =
                 !options?.documentId ||

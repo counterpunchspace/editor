@@ -1,8 +1,7 @@
-import tippy, { Instance as TippyInstance } from 'tippy.js';
+import type { Instance as TippyInstance } from 'tippy.js';
 import 'tippy.js/dist/tippy.css';
 import {
-    addTippyBackdropSupport,
-    getOrCreateBackdrop,
+    createBackdropTippyMenu,
     getTheme,
     keyboardShortcutHtml,
     setupMenuKeyboardNav
@@ -183,20 +182,12 @@ function initEditorStackPreviewMenu(): void {
 
     updateStackPreviewButtonVisibility(menuButton);
 
-    const backdrop = getOrCreateBackdrop('editor-stack-preview-menu-backdrop');
-
-    const tippyResult = tippy(menuButton, {
+    stackPreviewMenuInstance = createBackdropTippyMenu(menuButton, {
+        backdropClass: 'editor-stack-preview-menu-backdrop',
+        activeClass: 'editor-stack-preview-menu-active',
         content: createStackPreviewMenuHtml(),
-        allowHTML: true,
-        interactive: true,
-        trigger: 'manual',
-        theme: getTheme(),
         placement: 'bottom-end',
-        arrow: false,
         offset: [0, 4],
-        appendTo: document.body,
-        hideOnClick: false,
-        zIndex: 9999,
         onCreate: (instance) => {
             mountViewMenuFillSlider(instance.popper);
             instance.popper.addEventListener('click', (e) => {
@@ -277,15 +268,6 @@ function initEditorStackPreviewMenu(): void {
         onHide: () => {
             window.glyphCanvas?.restoreCanvasKeyboardFocus();
         }
-    });
-
-    stackPreviewMenuInstance = Array.isArray(tippyResult)
-        ? (tippyResult[0] ?? null)
-        : tippyResult;
-
-    addTippyBackdropSupport(stackPreviewMenuInstance, backdrop, {
-        targetElement: menuButton,
-        activeClass: 'editor-stack-preview-menu-active'
     });
 
     menuButton.addEventListener('click', (e: Event) => {

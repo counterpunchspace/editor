@@ -1318,12 +1318,29 @@ export class FontCompilation {
         const queued = this._queuedWorkerDocumentReplaces.get(documentId);
         if (!queued) return false;
         this._queuedWorkerDocumentReplaces.delete(documentId);
+        if (
+            this.getActiveRustDocHandle() !== null &&
+            this.isSharedMemoryUnifiedMode()
+        ) {
+            const preserveLocalFont = this.shouldPreserveLocalFont(undefined);
+            await this.syncSharedFont({
+                changedGlyphs: [],
+                metaChanged: !preserveLocalFont,
+                mergeIntoExisting: preserveLocalFont,
+                skipSyncTracking: options?.skipSyncTracking
+            });
+            return true;
+        }
         const current = queued.reader?.();
         const replaceBytes = current?.length
             ? current
-            : options?.mergeUpdate
+            : options?.mergeUpdate && queued.bytes.length
               ? mergeYjsUpdates([queued.bytes, options.mergeUpdate])
               : queued.bytes;
+        if (!replaceBytes.length) {
+            this.deleteWorkerLoadedDocumentId(documentId);
+            return false;
+        }
         await this.replaceWorkerDocuments(
             [{ documentId, bytes: replaceBytes }],
             options?.skipSyncTracking ? { skipSyncTracking: true } : undefined
@@ -1914,7 +1931,7 @@ export class FontCompilation {
                 : state
                   ? new Uint8Array(state)
                   : new Uint8Array();
-        if (!bytes.length) {
+        if (!bytes.length && typeof readCurrent !== 'function') {
             throw new Error(
                 `Cannot replace worker document ${documentId} without its whole state.`
             );
@@ -1941,6 +1958,22 @@ export class FontCompilation {
                     // after a failure would make the `finally` below rerun
                     // this flush on it forever.
                     const batch = this.takeQueuedWorkerDocumentReplaceBatch();
+                    if (
+                        batch.length &&
+                        this.getActiveRustDocHandle() !== null &&
+                        this.isSharedMemoryUnifiedMode()
+                    ) {
+                        if (!this.isWorkerDocCacheEpochCurrent(epoch, rep))
+                            return;
+                        const preserveLocalFont =
+                            this.shouldPreserveLocalFont(undefined);
+                        await this.syncSharedFont({
+                            changedGlyphs: [],
+                            metaChanged: !preserveLocalFont,
+                            mergeIntoExisting: preserveLocalFont
+                        });
+                        continue;
+                    }
                     const documents: Array<{
                         documentId: string;
                         bytes: Uint8Array;
@@ -1970,10 +2003,15 @@ export class FontCompilation {
                         // residency) after scheduling: the queued state is
                         // the newest it had, since every update sent for the
                         // document meanwhile was merged into it.
-                        documents.push({
-                            documentId,
-                            bytes: current?.length ? current : bytes
-                        });
+                        const resolvedBytes = current?.length ? current : bytes;
+                        if (resolvedBytes.length) {
+                            documents.push({
+                                documentId,
+                                bytes: resolvedBytes
+                            });
+                        } else {
+                            this.deleteWorkerLoadedDocumentId(documentId);
+                        }
                     }
                     if (!this.isWorkerDocCacheEpochCurrent(epoch, rep)) return;
                     if (documents.length)

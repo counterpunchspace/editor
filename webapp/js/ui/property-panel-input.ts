@@ -4,6 +4,27 @@ export interface ActivePropertyPanelInputState {
     selectionEnd: number | null;
 }
 
+export function getActivePropertyPanelInputState(
+    panel?: HTMLElement | null
+): ActivePropertyPanelInputState | null {
+    const activeElement = document.activeElement as HTMLElement | null;
+    if (
+        !activeElement ||
+        !(activeElement instanceof HTMLInputElement) ||
+        !activeElement.classList.contains('glyph-property-input')
+    )
+        return null;
+    if (panel !== undefined && (!panel || !panel.contains(activeElement)))
+        return null;
+    const fieldKey = activeElement.dataset.propertyField;
+    if (!fieldKey) return null;
+    return {
+        fieldKey,
+        selectionStart: activeElement.selectionStart,
+        selectionEnd: activeElement.selectionEnd
+    };
+}
+
 export function restoreActivePropertyPanelInput(
     panel: HTMLElement | null,
     activeInputState: ActivePropertyPanelInputState | null

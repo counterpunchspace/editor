@@ -959,14 +959,55 @@ fn glyph_has_non_compile_format_specific(glyph: &babelfont::Glyph) -> bool {
         })
 }
 
-fn retain_compile_relevant_format_specific(fs: &mut babelfont::FormatSpecific) {
-    let drop_keys: Vec<String> = fs
-        .iter()
-        .filter(|(k, _)| !is_compile_relevant_format_specific_key(k))
-        .map(|(k, _)| k.clone())
-        .collect();
-    for k in drop_keys {
-        fs.remove(&k);
+fn clone_compile_relevant_format_specific(
+    fs: &babelfont::FormatSpecific,
+) -> babelfont::FormatSpecific {
+    let mut out = babelfont::FormatSpecific::default();
+    for (k, v) in fs.iter() {
+        if is_compile_relevant_format_specific_key(k) {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    out
+}
+
+fn clone_layer_without_non_compile_format_specific(l: &babelfont::Layer) -> babelfont::Layer {
+    babelfont::Layer {
+        active: l.active,
+        width: l.width,
+        vertical_advance: l.vertical_advance,
+        vertical_origin: l.vertical_origin,
+        name: l.name.clone(),
+        id: l.id.clone(),
+        master: l.master.clone(),
+        guides: l.guides.clone(),
+        shapes: l.shapes.clone(),
+        anchors: l.anchors.clone(),
+        color: l.color,
+        layer_index: l.layer_index,
+        is_background: l.is_background,
+        background_layer_id: l.background_layer_id.clone(),
+        location: l.location.clone(),
+        smart_component_location: l.smart_component_location.clone(),
+        format_specific: clone_compile_relevant_format_specific(&l.format_specific),
+    }
+}
+
+fn clone_glyph_without_non_compile_format_specific(g: &babelfont::Glyph) -> babelfont::Glyph {
+    babelfont::Glyph {
+        name: g.name.clone(),
+        production_name: g.production_name.clone(),
+        category: g.category.clone(),
+        codepoints: g.codepoints.clone(),
+        layers: g
+            .layers
+            .iter()
+            .map(clone_layer_without_non_compile_format_specific)
+            .collect(),
+        exported: g.exported,
+        direction: g.direction,
+        component_axes: g.component_axes.clone(),
+        format_specific: clone_compile_relevant_format_specific(&g.format_specific),
     }
 }
 
@@ -983,12 +1024,9 @@ fn strip_non_compile_format_specific_for_shared(
     let mut next = (**shared).clone();
     for g_arc in &mut next.glyphs {
         if glyph_has_non_compile_format_specific(g_arc) {
-            let mut g = (**g_arc).clone();
-            retain_compile_relevant_format_specific(&mut g.format_specific);
-            for layer in &mut g.layers {
-                retain_compile_relevant_format_specific(&mut layer.format_specific);
-            }
-            *g_arc = Arc::new(g);
+            // CW-66: Construct the pruned Glyph/Layers directly without cloning
+            // non-compile `format_specific` blobs first.
+            *g_arc = Arc::new(clone_glyph_without_non_compile_format_specific(g_arc));
         }
     }
     Arc::new(next)
@@ -5309,5 +5347,56 @@ mod tests {
             .as_deref(),
             Some(&serde_json::json!("ok"))
         );
+    }
+
+    #[test]
+    fn cw66_strip_non_compile_format_specific_clones_only_compile_relevant_keys() {
+        let mut g = babelfont::Glyph::new("A");
+        g.production_name = Some(SmolStr::new("uni0041"));
+        g.category = babelfont::GlyphCategory::Base;
+        g.codepoints = vec![65];
+        g.exported = true;
+        g.format_specific.insert(
+            "com.schriftgestalt.Glyphs.glyph.leftMetricsKey".to_string(),
+            serde_json::json!("=H"),
+        );
+        g.format_specific
+            .insert("metric_left".to_string(), serde_json::json!("=H"));
+        g.format_specific
+            .insert("fuzz.blob1".to_string(), serde_json::json!("x".repeat(2048)));
+        let mut l = babelfont::Layer::new(600.0);
+        l.id = Some("M1".to_string());
+        l.name = Some("Regular".to_string());
+        l.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        l.format_specific.insert(
+            "com.schriftgestalt.Glyphs.alignment".to_string(),
+            serde_json::json!(1),
+        );
+        l.format_specific
+            .insert("fuzz.layerBlob".to_string(), serde_json::json!("y".repeat(2048)));
+        g.layers.push(l);
+
+        let pruned = clone_glyph_without_non_compile_format_specific(&g);
+        assert_eq!(pruned.name, g.name);
+        assert_eq!(pruned.production_name, g.production_name);
+        assert_eq!(pruned.category, g.category);
+        assert_eq!(pruned.codepoints, g.codepoints);
+        assert_eq!(pruned.exported, g.exported);
+        assert!(pruned
+            .format_specific
+            .contains_key("com.schriftgestalt.Glyphs.glyph.leftMetricsKey"));
+        assert!(pruned.format_specific.contains_key("metric_left"));
+        assert!(!pruned.format_specific.contains_key("fuzz.blob1"));
+
+        assert_eq!(pruned.layers.len(), 1);
+        assert_eq!(pruned.layers[0].width, 600.0);
+        assert_eq!(pruned.layers[0].id.as_deref(), Some("M1"));
+        assert_eq!(pruned.layers[0].name.as_deref(), Some("Regular"));
+        assert!(pruned.layers[0]
+            .format_specific
+            .contains_key("com.schriftgestalt.Glyphs.alignment"));
+        assert!(!pruned.layers[0]
+            .format_specific
+            .contains_key("fuzz.layerBlob"));
     }
 }

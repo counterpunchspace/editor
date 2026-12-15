@@ -6930,16 +6930,19 @@ const MEMBERSHIP_DICT_KEYS: [&str; 5] = [
     "codepointIndex",
 ];
 
-pub fn write_membership_map(
+pub(crate) fn json_value_to_membership_key(v: &JsonValue) -> String {
+    match v {
+        JsonValue::String(s) => s.clone(),
+        JsonValue::Number(n) => n.to_string(),
+        other => other.to_string(),
+    }
+}
+
+pub(crate) fn sync_membership_ymap(
     txn: &mut yrs::TransactionMut,
-    parent: &yrs::MapRef,
-    key: &str,
+    map: &yrs::MapRef,
     items: &[String],
 ) {
-    let map: yrs::MapRef = match parent.get(txn, key) {
-        Some(yrs::types::Value::YMap(existing)) => existing,
-        _ => parent.insert(txn, key, MapPrelim::<Any>::new()),
-    };
     let want: HashSet<&str> = items.iter().map(String::as_str).collect();
     let stale: Vec<String> = map
         .keys(txn)
@@ -6954,6 +6957,19 @@ pub fn write_membership_map(
             map.insert(txn, item.as_str(), true);
         }
     }
+}
+
+pub fn write_membership_map(
+    txn: &mut yrs::TransactionMut,
+    parent: &yrs::MapRef,
+    key: &str,
+    items: &[String],
+) {
+    let map: yrs::MapRef = match parent.get(txn, key) {
+        Some(yrs::types::Value::YMap(existing)) => existing,
+        _ => parent.insert(txn, key, MapPrelim::<Any>::new()),
+    };
+    sync_membership_ymap(txn, &map, items);
 }
 
 pub fn write_kern_groups_map(
@@ -9535,37 +9551,21 @@ pub fn set_ypath(
                     )?);
                     return Ok(late_maps);
                 }
-                if last_str == "codepoints" && val.is_array() {
-                    let items: Vec<String> = val
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .map(|v| match v {
-                            JsonValue::String(s) => s.clone(),
-                            JsonValue::Number(n) => n.to_string(),
-                            other => other.to_string(),
-                        })
-                        .collect();
-                    write_membership_map(txn, &map, "codepoints", &items);
-                    return Ok(late_maps);
-                }
                 if MEMBERSHIP_DICT_KEYS.contains(&last_str.as_str()) && val.is_object() {
                     write_kern_groups_map(txn, &map, &last_str, val.as_object().unwrap());
                     return Ok(late_maps);
                 }
                 if val.is_array()
-                    && path.len() >= 2
-                    && MEMBERSHIP_DICT_KEYS.contains(&path[path.len() - 2].as_str().as_str())
+                    && (last_str == "codepoints"
+                        || (path.len() >= 2
+                            && MEMBERSHIP_DICT_KEYS
+                                .contains(&path[path.len() - 2].as_str().as_str())))
                 {
                     let items: Vec<String> = val
                         .as_array()
                         .unwrap()
                         .iter()
-                        .map(|v| match v {
-                            JsonValue::String(s) => s.clone(),
-                            JsonValue::Number(n) => n.to_string(),
-                            other => other.to_string(),
-                        })
+                        .map(crate::ydoc_write::json_value_to_membership_key)
                         .collect();
                     write_membership_map(txn, &map, &last_str, &items);
                     return Ok(late_maps);
@@ -9580,38 +9580,17 @@ pub fn set_ypath(
                                 .as_array()
                                 .map(|a| {
                                     a.iter()
-                                        .map(|v| match v {
-                                            JsonValue::String(s) => s.clone(),
-                                            JsonValue::Number(n) => n.to_string(),
-                                            other => other.to_string(),
-                                        })
+                                        .map(crate::ydoc_write::json_value_to_membership_key)
                                         .collect()
                                 })
                                 .unwrap_or_default();
-                        let val_str = match val {
-                            JsonValue::String(s) => s.clone(),
-                            JsonValue::Number(n) => n.to_string(),
-                            other => other.to_string(),
-                        };
+                        let val_str = crate::ydoc_write::json_value_to_membership_key(val);
                         if *idx < items.len() {
                             items[*idx] = val_str;
                         } else if *idx == items.len() {
                             items.push(val_str);
                         }
-                        let want: HashSet<&str> = items.iter().map(String::as_str).collect();
-                        let stale: Vec<String> = map
-                            .keys(txn)
-                            .filter(|k| !want.contains(*k))
-                            .map(str::to_string)
-                            .collect();
-                        for k in stale {
-                            map.remove(txn, &k);
-                        }
-                        for item in &items {
-                            if map.get(txn, item.as_str()) != Some(YValue::Any(Any::Bool(true))) {
-                                map.insert(txn, item.as_str(), true);
-                            }
-                        }
+                        crate::ydoc_write::sync_membership_ymap(txn, &map, &items);
                         return Ok(late_maps);
                     }
                 }

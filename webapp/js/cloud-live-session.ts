@@ -1962,7 +1962,7 @@ export class CloudLiveSession {
         replaceId?: string | null,
         dependsOn?: string[]
     ): Promise<boolean> {
-        return this._inWalOrder(documentId, undefined, async () => {
+        return this._inWalOrder(documentId, dependsOn, async () => {
             try {
                 const ok = await this._writeOutgoingRow(
                     update,

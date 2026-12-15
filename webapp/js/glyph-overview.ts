@@ -2,9 +2,12 @@
 // Displays grid of glyph tiles with selection support
 // Uses direct canvas rendering for fast display
 
-import tippy, { Instance as TippyInstance } from 'tippy.js';
+import type { Instance as TippyInstance } from 'tippy.js';
 import { showNotice } from './font-windows/dialogs';
-import { restoreActivePropertyPanelInput } from './ui/property-panel-input';
+import {
+    getActivePropertyPanelInputState,
+    restoreActivePropertyPanelInput
+} from './ui/property-panel-input';
 import 'tippy.js/dist/tippy.css';
 import { attachGlyphDataPopup } from './glyph-data-popup';
 import {
@@ -22,8 +25,7 @@ import {
 } from './glyph-overview-view';
 import { Logger } from './logger';
 import {
-    addTippyBackdropSupport,
-    getOrCreateBackdrop,
+    createBackdropTippyMenu,
     getTheme,
     keyboardShortcutHtml,
     MENU_SHIFT_SYMBOL,
@@ -1124,21 +1126,9 @@ class GlyphOverview extends GlyphOverviewView {
             return;
         }
 
-        const backdrop = getOrCreateBackdrop(
-            'glyph-overview-tile-context-menu-backdrop'
-        );
-        this.tileContextMenu = tippy(this.container, {
+        this.tileContextMenu = createBackdropTippyMenu(this.container, {
+            backdropClass: 'glyph-overview-tile-context-menu-backdrop',
             content: this.createTileContextMenuHtml(),
-            allowHTML: true,
-            trigger: 'manual',
-            interactive: true,
-            placement: 'right-start',
-            theme: getTheme(),
-            arrow: false,
-            offset: [0, 0],
-            appendTo: document.body,
-            hideOnClick: false,
-            zIndex: 9999,
             getReferenceClientRect: null as any,
             onCreate: (instance) => {
                 instance.popper.addEventListener('click', (event) => {
@@ -1154,7 +1144,6 @@ class GlyphOverview extends GlyphOverviewView {
                     }
                     const action = menuItem.getAttribute('data-action');
                     instance.hide();
-                    backdrop.classList.remove('visible');
                     if (action === 'insert-as-unicode') {
                         this.insertSelectedGlyphsAsUnicode();
                     } else if (action === 'hydrate-glyphs') {
@@ -1178,8 +1167,6 @@ class GlyphOverview extends GlyphOverviewView {
                 setupMenuKeyboardNav(menu);
             }
         });
-
-        addTippyBackdropSupport(this.tileContextMenu, backdrop);
 
         this.container.addEventListener('contextmenu', (event) => {
             const target = event.target as HTMLElement | null;
@@ -2089,27 +2076,7 @@ class GlyphOverview extends GlyphOverviewView {
     }
 
     private getActiveOverviewPropertyInputState(): OverviewPropertyInputState | null {
-        const activeElement = document.activeElement as HTMLElement | null;
-        if (
-            !activeElement ||
-            !(activeElement instanceof HTMLInputElement) ||
-            !this.propertyPanel ||
-            !this.propertyPanel.contains(activeElement) ||
-            !activeElement.classList.contains('glyph-property-input')
-        ) {
-            return null;
-        }
-
-        const fieldKey = activeElement.dataset.propertyField;
-        if (!fieldKey) {
-            return null;
-        }
-
-        return {
-            fieldKey,
-            selectionStart: activeElement.selectionStart,
-            selectionEnd: activeElement.selectionEnd
-        };
+        return getActivePropertyPanelInputState(this.propertyPanel);
     }
 
     private restoreActiveOverviewPropertyInput(

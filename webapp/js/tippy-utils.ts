@@ -3,7 +3,10 @@
  * Shared utilities for tippy menus across the application
  */
 
-import tippy, { type Instance as TippyInstance } from 'tippy.js';
+import tippy, {
+    type Instance as TippyInstance,
+    type Props as TippyProps
+} from 'tippy.js';
 import {
     formatMenuShortcut,
     keyboardShortcutHtml,
@@ -314,6 +317,57 @@ export function setupMenuKeyboardNav(
         updateFocus();
     }
     (menu as HTMLElement).focus();
+}
+
+export interface BackdropTippyMenuOptions extends Partial<TippyProps> {
+    backdropClass: string;
+    activeClass?: string;
+    backdropTargetElement?: HTMLElement | null;
+}
+
+/**
+ * Create a Tippy menu with shared defaults and modal-like backdrop + keyboard
+ * support.
+ */
+export function createBackdropTippyMenu(
+    target: HTMLElement,
+    options: BackdropTippyMenuOptions
+): TippyInstance {
+    const {
+        backdropClass,
+        activeClass,
+        backdropTargetElement,
+        ...tippyProps
+    } = options;
+    const backdrop = getOrCreateBackdrop(backdropClass);
+    const result = tippy(target, {
+        content: '',
+        allowHTML: true,
+        interactive: true,
+        trigger: 'manual',
+        theme: getTheme(),
+        placement: 'right-start',
+        arrow: false,
+        offset: [0, 0],
+        appendTo: document.body,
+        hideOnClick: false,
+        zIndex: 9999,
+        ...tippyProps
+    });
+    const instance = Array.isArray(result) ? result[0] : result;
+    if (instance) {
+        addTippyBackdropSupport(
+            instance,
+            backdrop,
+            backdropTargetElement !== undefined || activeClass !== undefined
+                ? {
+                      targetElement: backdropTargetElement ?? target,
+                      ...(activeClass !== undefined ? { activeClass } : {})
+                  }
+                : undefined
+        );
+    }
+    return instance;
 }
 
 export interface CursorContextMenuOptions {

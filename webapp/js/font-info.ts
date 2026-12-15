@@ -52,9 +52,8 @@ import {
 import { beginLoadingCursor, endLoadingCursor } from './loading-cursor';
 import { reportRefusedEdit } from './glyph-canvas/edit-refusal-notice';
 import {
-    addTippyBackdropSupport,
     attachCursorContextMenu,
-    getOrCreateBackdrop,
+    createBackdropTippyMenu,
     getTheme,
     setupMenuKeyboardNav
 } from './tippy-utils';
@@ -2107,19 +2106,12 @@ class FontInfoManager {
             <span class="material-symbols-outlined">expand_more</span>
         `;
         titleBarRight.appendChild(this.sectionButton);
-        const backdrop = getOrCreateBackdrop('fontinfo-section-menu-backdrop');
-        const tippyResult = tippy(this.sectionButton, {
+        this.sectionMenuInstance = createBackdropTippyMenu(this.sectionButton, {
+            backdropClass: 'fontinfo-section-menu-backdrop',
+            activeClass: 'fontinfo-section-button-active',
             content: this.createSectionMenuHtml(),
-            allowHTML: true,
-            interactive: true,
-            trigger: 'manual',
-            theme: getTheme(),
             placement: 'bottom-end',
-            arrow: false,
             offset: [0, 4],
-            appendTo: document.body,
-            hideOnClick: false,
-            zIndex: 9999,
             onCreate: (instance) => {
                 instance.popper.addEventListener('click', (event) => {
                     const item = (event.target as HTMLElement).closest(
@@ -2138,15 +2130,6 @@ class FontInfoManager {
                 if (menu) setupMenuKeyboardNav(menu);
             }
         });
-        this.sectionMenuInstance = Array.isArray(tippyResult)
-            ? (tippyResult[0] ?? null)
-            : tippyResult;
-        if (this.sectionMenuInstance) {
-            addTippyBackdropSupport(this.sectionMenuInstance, backdrop, {
-                targetElement: this.sectionButton,
-                activeClass: 'fontinfo-section-button-active'
-            });
-        }
         this.sectionButton.addEventListener('click', (event) => {
             event.preventDefault();
             event.stopPropagation();
@@ -7987,19 +7970,9 @@ class FontInfoManager {
             '.features-sidebar'
         ) as HTMLElement | null;
         if (!sidebar || this.featureContextMenu) return;
-        const backdrop = getOrCreateBackdrop('feature-context-menu-backdrop');
-        const tippyResult = tippy(sidebar, {
-            content: '',
-            allowHTML: true,
-            trigger: 'manual',
-            interactive: true,
-            placement: 'right-start',
-            theme: getTheme(),
-            arrow: false,
-            offset: [0, 0],
-            appendTo: document.body,
-            hideOnClick: false,
-            zIndex: 9999,
+        this.featureContextMenu = createBackdropTippyMenu(sidebar, {
+            backdropClass: 'feature-context-menu-backdrop',
+            backdropTargetElement: sidebar,
             getReferenceClientRect: null as unknown as () => DOMRect,
             onShown: (instance) => {
                 const menu = instance.popper.querySelector('.plugin-menu');
@@ -8028,14 +8001,6 @@ class FontInfoManager {
                 });
             }
         });
-        this.featureContextMenu = Array.isArray(tippyResult)
-            ? (tippyResult[0] ?? null)
-            : tippyResult;
-        if (this.featureContextMenu) {
-            addTippyBackdropSupport(this.featureContextMenu, backdrop, {
-                targetElement: sidebar
-            });
-        }
         sidebar.addEventListener('contextmenu', (event) => {
             const row = (event.target as HTMLElement | null)?.closest(
                 '.feature-list-item[data-item-type]'

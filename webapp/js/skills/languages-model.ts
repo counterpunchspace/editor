@@ -419,6 +419,17 @@ export const CYRILLIC_TRAD_OF: Record<string, CyrillicTradKey> = {
     mkd_Cyrl: 'macedonian'
 };
 
+const BULGARIAN_UPRIGHT_CYRILLIC = [
+    've-cy', 'ghe-cy', 'de-cy', 'zhe-cy', 'ze-cy', 'ii-cy', 'ka-cy',
+    'el-cy', 'pe-cy', 'te-cy', 'tse-cy', 'sha-cy', 'shcha-cy', 'yu-cy'
+];
+const BULGARIAN_ITALIC_CYRILLIC = [
+    've-cy', 'ghe-cy', 'de-cy', 'zhe-cy', 'ze-cy', 'ii-cy', 'pe-cy',
+    'te-cy', 'sha-cy', 'shcha-cy', 'iu-cy'
+];
+const SOUTH_SLAVIC_ITALIC_CYRILLIC = ['be-cy', 'ghe-cy', 'de-cy', 'pe-cy', 'te-cy'];
+const SOUTH_SLAVIC_UPRIGHT_CYRILLIC = ['be-cy'];
+
 export function cyrillicAltGlyphs(
     trad: CyrillicTradKey,
     main: CyrillicTradKey,
@@ -428,63 +439,13 @@ export function cyrillicAltGlyphs(
     const base =
         trad === 'bulgarian'
             ? style === 'italic'
-                ? [
-                      've-cy',
-                      'ghe-cy',
-                      'de-cy',
-                      'zhe-cy',
-                      'ze-cy',
-                      'ii-cy',
-                      'pe-cy',
-                      'te-cy',
-                      'sha-cy',
-                      'shcha-cy',
-                      'iu-cy'
-                  ]
-                : [
-                      've-cy',
-                      'ghe-cy',
-                      'de-cy',
-                      'zhe-cy',
-                      'ze-cy',
-                      'ii-cy',
-                      'ka-cy',
-                      'el-cy',
-                      'pe-cy',
-                      'te-cy',
-                      'tse-cy',
-                      'sha-cy',
-                      'shcha-cy',
-                      'yu-cy'
-                  ]
-            : trad === 'serbian'
-              ? style === 'italic'
-                  ? ['be-cy', 'ghe-cy', 'de-cy', 'pe-cy', 'te-cy']
-                  : ['be-cy']
-              : trad === 'macedonian'
-                ? style === 'italic'
-                    ? ['be-cy', 'ghe-cy', 'de-cy', 'pe-cy', 'te-cy']
-                    : ['be-cy']
-                : main === 'bulgarian'
-                  ? [
-                        've-cy',
-                        'ghe-cy',
-                        'de-cy',
-                        'zhe-cy',
-                        'ze-cy',
-                        'ii-cy',
-                        'ka-cy',
-                        'el-cy',
-                        'pe-cy',
-                        'te-cy',
-                        'tse-cy',
-                        'sha-cy',
-                        'shcha-cy',
-                        'yu-cy'
-                    ]
-                  : style === 'italic'
-                    ? ['be-cy', 'ghe-cy', 'de-cy', 'pe-cy', 'te-cy']
-                    : ['be-cy'];
+                ? BULGARIAN_ITALIC_CYRILLIC
+                : BULGARIAN_UPRIGHT_CYRILLIC
+            : trad === 'east_slavic' && main === 'bulgarian'
+              ? BULGARIAN_UPRIGHT_CYRILLIC
+              : style === 'italic'
+                ? SOUTH_SLAVIC_ITALIC_CYRILLIC
+                : SOUTH_SLAVIC_UPRIGHT_CYRILLIC;
     return base.map((g) => `${g}.locl${tag}`);
 }
 

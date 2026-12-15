@@ -156,10 +156,9 @@ import {
 import { translateDrawingContentsX } from '../x-translation-utils';
 import { queueCanvasRefreshFromCommittedModel } from '../change-bridge-init';
 import { Bezier } from 'bezier-js';
-import tippy, { type Instance as TippyInstance } from 'tippy.js';
+import type { Instance as TippyInstance } from 'tippy.js';
 import {
-    addTippyBackdropSupport,
-    getOrCreateBackdrop,
+    createBackdropTippyMenu,
     getTheme,
     pluginMenuSubmenuHtml,
     setupMenuKeyboardNav
@@ -15486,21 +15485,8 @@ export class OutlineEditor {
     private ensureCanvasContextMenu(): TippyInstance | null {
         if (this.canvasContextMenuTippy) return this.canvasContextMenuTippy;
         if (!this.canvas) return null;
-        const backdrop = getOrCreateBackdrop(
-            this.CANVAS_CONTEXT_MENU_BACKDROP_CLASS
-        );
-        this.canvasContextMenuTippy = tippy(this.canvas, {
-            content: '',
-            allowHTML: true,
-            trigger: 'manual',
-            interactive: true,
-            placement: 'right-start',
-            theme: getTheme(),
-            arrow: false,
-            offset: [0, 0],
-            appendTo: document.body,
-            hideOnClick: false,
-            zIndex: 9999,
+        this.canvasContextMenuTippy = createBackdropTippyMenu(this.canvas, {
+            backdropClass: this.CANVAS_CONTEXT_MENU_BACKDROP_CLASS,
             getReferenceClientRect: null as any,
             onHide: () => {
                 this.restoreFocus();
@@ -15533,7 +15519,6 @@ export class OutlineEditor {
                 });
             }
         });
-        addTippyBackdropSupport(this.canvasContextMenuTippy, backdrop);
         return this.canvasContextMenuTippy;
     }
     private findClosestPointNodeAt(

@@ -157,9 +157,14 @@ describe('Cycle 5 Webapp Fixes', () => {
             expect(fm.deriveSubsetGlyphsFromText('A')).toEqual(['A']);
             expect(findGlyphByCodepoint).toHaveBeenCalledTimes(1);
 
-            // Codepoint reassignment bumps changeVersion -> cache must invalidate
-            mappedFor65 = { name: 'B', exported: true };
+            // Visual edit bumps changeVersion -> cache still hits (PM-74)
             fm.currentFont.changeVersion = 11;
+            expect(fm.deriveSubsetGlyphsFromText('A')).toEqual(['A']);
+            expect(findGlyphByCodepoint).toHaveBeenCalledTimes(1);
+
+            // Codepoint reassignment bumps topologyVersion -> cache must invalidate
+            mappedFor65 = { name: 'B', exported: true };
+            fontModel.topologyVersion = 2;
             expect(fm.deriveSubsetGlyphsFromText('A')).toEqual(['B']);
             expect(findGlyphByCodepoint).toHaveBeenCalledTimes(2);
         });

@@ -645,6 +645,7 @@ fn resolve_cached_glyph_batch<C, V, Out, R, F>(
 ) -> Result<Out, JsValue>
 where
     C: GlyphBatchCache<V>,
+    V: Clone,
     R: Deref<Target = babelfont::Font>,
     F: FnOnce(&[String]) -> Result<R, JsValue>,
 {
@@ -751,7 +752,19 @@ where
             .as_ref()
             .is_some_and(|c| !cache_matches(c, normalized_location));
     if cache_stale {
-        let mut temp_map: HashMap<String, V> = HashMap::with_capacity(new_results.len());
+        let mut temp_map: HashMap<String, V> = HashMap::with_capacity(glyph_names.len());
+        // CW-70: Preserve already-cached entries from a still-location-matching cache
+        // before overlaying `new_results`, so partial-miss batches return all requested glyphs.
+        if let Some(ref c) = *cache_guard {
+            if cache_matches(c, normalized_location) {
+                let entries = c.entries();
+                for name in glyph_names {
+                    if let Some(existing) = entries.get(name) {
+                        temp_map.insert(name.clone(), existing.clone());
+                    }
+                }
+            }
+        }
         for (name, value) in new_results {
             temp_map.insert(name, value);
         }
@@ -2369,6 +2382,51 @@ mod tests {
         let (_, outline_entries, _, layer_entries) = outline_cache_memory_stats();
         assert_eq!(outline_entries, 0, "CW-53: stale outline must not be persisted");
         assert_eq!(layer_entries, 0, "CW-53: stale layer must not be persisted");
+        clear_outline_cache();
+    }
+
+    #[test]
+    fn cw70_stale_partial_miss_batch_still_returns_already_cached_glyphs() {
+        clear_outline_cache();
+        let mut font = babelfont::Font::new();
+        let mut master = babelfont::Master::new("Regular", "M1", DesignLocation::new());
+        master.metrics.insert(babelfont::MetricType::Ascender, 800);
+        font.masters.push(master);
+        for name in ["A", "B", "C"] {
+            let mut glyph = babelfont::Glyph::new(name);
+            let mut layer = Layer::new(600.0);
+            layer.id = Some("M1".to_string());
+            layer.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+            glyph.layers.push(layer);
+            font.glyphs.push(glyph);
+        }
+
+        // Warm OUTLINE_CACHE with A.
+        let _ = get_glyphs_outlines(&font, &["A".to_string()], "{}", true).unwrap();
+
+        // Request [A, B]: A is cached, B is missing. While loading B, invalidate unrelated glyph C
+        // (bumping OUTLINE_CACHE_EPOCH while leaving A in the location-matching cache!).
+        let font_arc = Arc::new(font);
+        let json = get_glyphs_outlines_lazy(
+            &["A".to_string(), "B".to_string()],
+            "{}",
+            true,
+            |_| {
+                clear_outline_cache_for_glyphs(["C"]);
+                Ok(Arc::clone(&font_arc))
+            },
+        )
+        .expect("partial-miss batch succeeds");
+        let parsed: Vec<JsonValue> = serde_json::from_str(&json).unwrap();
+        let returned_names: Vec<&str> = parsed
+            .iter()
+            .filter_map(|v| v.get("name").and_then(|n| n.as_str()))
+            .collect();
+        assert_eq!(
+            returned_names,
+            vec!["A", "B"],
+            "CW-70: stale partial-miss batch must return BOTH cached A and newly computed B"
+        );
         clear_outline_cache();
     }
 }

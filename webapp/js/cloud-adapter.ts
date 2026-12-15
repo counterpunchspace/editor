@@ -3125,6 +3125,14 @@ export class CloudAdapter {
         if (!Number.isFinite(afterSeq) || !Number.isFinite(seq)) return;
         if (msg.reply === true)
             this._glyphRevisionFeedState.requestInFlight = false;
+        if (
+            this._glyphRevisionFeedState.kind === 'collecting-snapshot' &&
+            msg.reply !== true
+        ) {
+            if (!this._glyphRevisionFeedState.requestInFlight)
+                this._requestGlyphRevisions();
+            return;
+        }
         if (afterSeq > this._glyphRevisionFeedState.seq) {
             // Revisions were pushed that this window has not seen the ones
             // before. The answer to a request in flight covers them.

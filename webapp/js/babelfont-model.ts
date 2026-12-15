@@ -7918,7 +7918,10 @@ export class Glyph extends ArrayElementBase {
     set codepoints(value: number[] | undefined) {
         this._setDataProp('codepoints', value);
         const font = this.parent() as Font | null;
-        if (font) glyphCodepointIndexCache.delete(font);
+        if (font) {
+            glyphCodepointIndexCache.delete(font);
+            font._bumpTopologyVersion();
+        }
     }
     get glyphData(): GlyphDataSearchResult | undefined {
         const font = this.parent() as Font | null;
@@ -8235,6 +8238,7 @@ export class Glyph extends ArrayElementBase {
     }
     set exported(value: boolean | undefined) {
         this._setDataProp('exported', value);
+        (this.parent() as Font | null)?._bumpTopologyVersion();
     }
     get direction(): Babelfont.Direction | undefined {
         return this.data.direction;
@@ -9345,6 +9349,10 @@ export class Font extends ModelBase {
     get topologyVersion(): number {
         return this._topologyVersion;
     }
+    /** @internal */
+    _bumpTopologyVersion(): void {
+        this._topologyVersion += 1;
+    }
     private _glyphNamesByLengthDesc: string[] | null = null;
     private _glyphNameSet: Set<string> | null = null;
     private _docHandle: number;
@@ -10204,6 +10212,7 @@ export class Font extends ModelBase {
     }
     set features(value: Babelfont.Features) {
         this._setDataProp('features', value);
+        this._topologyVersion += 1;
     }
     get first_kern_groups(): Record<string, string[]> | undefined {
         return this._getLiveProp('first_kern_groups');

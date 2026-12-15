@@ -3,7 +3,10 @@
 
 import { showNotice } from './font-windows/dialogs';
 import { runBridgeTransaction } from './bridge-transaction';
-import { restoreActivePropertyPanelInput } from './ui/property-panel-input';
+import {
+    getActivePropertyPanelInputState,
+    restoreActivePropertyPanelInput
+} from './ui/property-panel-input';
 import { reportRefusedEdit } from './glyph-canvas/edit-refusal-notice';
 import {
     getHighestVisibleVerticalMetricValue,
@@ -6942,20 +6945,7 @@ class GlyphCanvas {
     }
     private getActivePropertyInputState(): ActivePropertyInputState | null {
         if (this.restoreCanvasFocusAfterPropertyCommit) return null;
-        const activeElement = document.activeElement as HTMLElement | null;
-        if (
-            !activeElement ||
-            !(activeElement instanceof HTMLInputElement) ||
-            !activeElement.classList.contains('glyph-property-input')
-        )
-            return null;
-        const fieldKey = activeElement.dataset.propertyField;
-        if (!fieldKey) return null;
-        return {
-            fieldKey,
-            selectionStart: activeElement.selectionStart,
-            selectionEnd: activeElement.selectionEnd
-        };
+        return getActivePropertyPanelInputState();
     }
     private restoreActivePropertyInput(
         activeInputState: ActivePropertyInputState | null

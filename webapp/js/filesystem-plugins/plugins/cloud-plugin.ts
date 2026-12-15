@@ -1717,12 +1717,6 @@ export class CloudPlugin extends FilesystemPlugin {
         const unsubRevisionFeed = bridge.onGlyphRevisionFeed?.(
             (glyphIds, { initial }) => {
                 if (initial) {
-                    if (bridge.hasSparseWorkingSet?.()) {
-                        this._seenGlyphRevisions =
-                            buildGlyphRevisionTokenMap(bridge);
-                        this._glyphRevisionSnapshotReady = true;
-                        return;
-                    }
                     // `_catchUpFromCoreRevisionMap` builds `_seenGlyphRevisions`
                     // once and sets `_glyphRevisionSnapshotReady = true`
                     // without treating the initial snapshot as `changed`.

@@ -1,10 +1,9 @@
 // Script Editor for Python code execution
-import tippy, { Instance as TippyInstance } from 'tippy.js';
+import type { Instance as TippyInstance } from 'tippy.js';
 import 'tippy.js/dist/tippy.css';
 import { pluginRegistry } from './filesystem-plugins';
 import {
-    getOrCreateBackdrop,
-    addTippyBackdropSupport,
+    createBackdropTippyMenu,
     getTheme,
     setupMenuKeyboardNav
 } from './tippy-utils';
@@ -747,26 +746,13 @@ export function configurePythonAceEditor(
     function initFileMenu() {
         if (!fileButton) return;
 
-        // Create backdrop for menu
-        const backdrop = getOrCreateBackdrop('script-file-menu-backdrop');
-
-        // Create tippy instance
-        tippyInstance = tippy(fileButton, {
+        tippyInstance = createBackdropTippyMenu(fileButton, {
+            backdropClass: 'script-file-menu-backdrop',
+            activeClass: 'menu-active',
             content: getFileMenuHtml(),
-            allowHTML: true,
-            interactive: true,
             trigger: 'click',
-            theme: getTheme(),
             placement: 'bottom-end',
-            arrow: false,
-            offset: [0, 0],
-            appendTo: document.body,
-            // Hide only from our item handlers so we can start file pickers
-            // before tippy tears down the gesture context.
-            hideOnClick: false,
-            zIndex: 9999,
             onShow: (instance) => {
-                // Update menu content before showing
                 instance.setContent(getFileMenuHtml());
             },
             onShown: (instance) => {
@@ -779,12 +765,6 @@ export function configurePythonAceEditor(
                 }
                 setupFileMenuHandlers(instance);
             }
-        });
-
-        // Add shared backdrop and keyboard support
-        addTippyBackdropSupport(tippyInstance, backdrop, {
-            targetElement: fileButton,
-            activeClass: 'menu-active'
         });
     }
 

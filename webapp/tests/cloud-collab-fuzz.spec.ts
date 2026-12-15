@@ -1126,6 +1126,23 @@ test.describe('cloud collaboration fuzz', () => {
                     `[fuzz-app-memory] heapMb=${end.heapMb.toFixed(1)} endHeapMb=${end.heapMb.toFixed(1)} peakHeapMb=${appMemory.peakHeapMb.toFixed(1)} wasmMb=${end.wasmMb.toFixed(1)} memGrowthMb=${growth.toFixed(1)} wasmGrowthMb=${wasmGrowth.toFixed(1)}${perWin ? ` windows=[${perWin}]` : ''}`
                 );
             };
+            const logWasmPhase = async (phaseLabel: string) => {
+                const readMb = (page: Page) =>
+                    page
+                        .evaluate(() => {
+                            const mem = (window as any).__wasmMemory;
+                            const bytes = mem?.buffer?.byteLength ?? 0;
+                            return bytes / (1024 * 1024);
+                        })
+                        .catch(() => 0);
+                const [mMb, l1Mb] = await Promise.all([
+                    readMb(mainPage),
+                    readMb(linkedPage)
+                ]);
+                console.log(
+                    `[fuzz-wasm-phase] ${phaseLabel}: M=${mMb.toFixed(1)}MB L1=${l1Mb.toFixed(1)}MB`
+                );
+            };
             let lastConvergedAt = 0;
             let lastConvergedPolls = 0;
             let lastCheckAllCleanAndNoPoll = false;
@@ -2654,6 +2671,7 @@ test.describe('cloud collaboration fuzz', () => {
                 await baselinePyVerifyPromise;
             }
             await sampleAppMemory(true);
+            await logWasmPhase('after-baseline');
 
             // ── Edit generators ──────────────────────────────────────────
             const outlineEdit = (glyph: string): FuzzEdit => {
@@ -4906,7 +4924,7 @@ test.describe('cloud collaboration fuzz', () => {
                     measured.names
                 );
                 const changedRoomNames = Object.entries(rooms)
-                    .filter(([, delta]) => delta > 0)
+                    .filter(([, delta]) => (delta.updatesApplied ?? 0) > 0)
                     .map(([room]) => room);
                 if (changedRoomNames.length) {
                     const fanoutDeadline = Date.now() + 2000;
@@ -5000,22 +5018,23 @@ test.describe('cloud collaboration fuzz', () => {
                         namesUnchanged &&
                         socketsOpenedIndices.length === 1
                     ) {
-                        // FH-15: When only a single window opened a socket,
-                        // refresh only that window's live glyph list so the
-                        // next step keeps targeted prep enabled.
-                        const openedWin = windows[socketsOpenedIndices[0]];
-                        const refreshedLive = await openedWin.page
-                            .evaluate(() => {
-                                const w = window as any;
-                                const live =
-                                    w.cloudPlugin?.liveGlyphNames ??
-                                    w.cloudPlugin?.getLiveGlyphNames?.() ??
-                                    null;
-                                return Array.isArray(live)
-                                    ? [...live].sort()
-                                    : null;
-                            })
-                            .catch(() => null);
+                        // FH-15 / FH-30: When only a single browser context
+                        // opened a socket, map roomTraffic index [0,1,2] to
+                        // [M, O2, I] and refresh only that window's live glyph
+                        // list via liveGlyphNames() so the next step keeps
+                        // targeted prep enabled.
+                        const trafficWindows = [
+                            windows.find((w) => w.name === 'M')!,
+                            windows.find((w) => w.name === 'O2')!,
+                            windows.find((w) => w.name === 'I')!
+                        ];
+                        const openedWin =
+                            trafficWindows[socketsOpenedIndices[0]];
+                        const refreshedLive = openedWin
+                            ? await liveGlyphNames(openedWin.page)
+                                  .then((list) => [...list].sort())
+                                  .catch(() => null)
+                            : null;
                         if (refreshedLive) {
                             nextLiveByWindow = {
                                 ...measured.live,
@@ -6294,7 +6313,37 @@ test.describe('cloud collaboration fuzz', () => {
                 const unexpHelper = 'fuzz.unexp_helper';
                 const cw54Manual = 'fuzz.cw54_manual';
                 const cw54Leaf = 'fuzz.cw54_leaf';
-                const phase2cAddResult = await mainPage.evaluate(
+                // FH-32 (PM-69): Pre-paint `q` on L2 and delay inviteePage's
+                // first GET /shards/glyph/*/state by 250ms so PM-69's
+                // post-replace overview tile refresh is deterministically
+                // exercised on every seed.
+                await paintOverviewTiles(inviteeLinkedPage, ['q']);
+                let delayedGlyphStateOnce = false;
+                const pm69DelayHandler = async (route: any) => {
+                    if (
+                        !delayedGlyphStateOnce &&
+                        route.request().method() === 'GET'
+                    ) {
+                        delayedGlyphStateOnce = true;
+                        await new Promise((r) => setTimeout(r, 250));
+                    }
+                    await route.continue();
+                };
+                await inviteePage.route(
+                    '**/shards/glyph/*/state',
+                    pm69DelayHandler
+                );
+                let phase2cAddResult!: {
+                    splitCheck: {
+                        firstPathId: string;
+                        secondPathId: string;
+                        firstTailNodeId: string;
+                        secondHeadNodeId: string;
+                        allNodeIdsNonEmpty: boolean;
+                    } | null;
+                };
+                try {
+                phase2cAddResult = await mainPage.evaluate(
                     async ({ target, comp, helper, manual, leaf }) => {
                         const w = window as any;
                         const font = w.currentFontModel;
@@ -6565,6 +6614,11 @@ test.describe('cloud collaboration fuzz', () => {
                     [true, false, true, true, true],
                     [added, renamed, referencing, cw54Manual, cw54Leaf]
                 );
+                } finally {
+                    await inviteePage
+                        .unroute('**/shards/glyph/*/state', pm69DelayHandler)
+                        .catch(() => {});
+                }
                 snapshot = await checkAll('glyph lifecycle: referenced added', {
                     expectChange: true
                 });
@@ -8513,6 +8567,7 @@ test.describe('cloud collaboration fuzz', () => {
                 step++;
             }
 
+            await logWasmPhase('after-Phase-2c');
             // ── Phase 2d: a station is added, edited and removed ─────────
             // Font Info's Add station, which interpolates every glyph's
             // drawing at the new location; another browser edits its
@@ -12859,6 +12914,7 @@ test.describe('cloud collaboration fuzz', () => {
                 step++;
             }
 
+            await logWasmPhase('before-Phase-3b-parted');
             // ── Phase 3b-parted: multipart large-update split + geometry + deletions + mid-part tail_full ─
             // Commits two >1 MiB Yjs updates on a scratch glyph (`fuzz.parted`)
             // on O2 so `planOutboundParts` splits each across 2+ room
@@ -14621,6 +14677,7 @@ test.describe('cloud collaboration fuzz', () => {
                 step++;
             }
 
+            await logWasmPhase('after-Phase-3b-parted');
             // ── Phase 3b-paged (FG-2 / Cycle 101): multi-page WS initial sync (`hasMore: true` → follow-up `sync-request` → Page 2 `hasMore: false`) + mid-page buffered live frame + deferred single worker reseed ─
             // Compacts font-core first so O2's appliedLogId matches the current
             // checkpoint with zero uncompacted rows/bytes, takes O2 offline
@@ -15169,6 +15226,7 @@ test.describe('cloud collaboration fuzz', () => {
                 step++;
             }
 
+            await logWasmPhase('after-Phase-3b-paged');
             // ── Phase 3c: a window closes with unsent edits, then reopens ─
             // Offline, so a glyph-shard edit (p/M1 vertical move, FH-42), a
             // kerning edit, and a cross-shard dependsOn glyph-add + component
@@ -16660,6 +16718,19 @@ test.describe('cloud collaboration fuzz', () => {
                                 'FH-11 (a1) FH-18a: matching-payload retries share 1 clientTransactionId'
                             ).toBe(1);
                             const a1TxnId = [...a1TxnIds][0]!;
+                            const a1Seqs = new Set(
+                                a1Report.injected
+                                    .map((f) => f.seq)
+                                    .filter(
+                                        (s): s is number =>
+                                            typeof s === 'number'
+                                    )
+                            );
+                            expect(
+                                a1Seqs.size,
+                                'FH-11 (a1) FH-31 (CT-30): matching-payload retries reuse 1 seq'
+                            ).toBe(1);
+                            const a1Seq = [...a1Seqs][0]!;
 
                             record(
                                 'FH-11 (a2): Py mutated-payload retry through 503/429/GET-503/network-reset'
@@ -16741,6 +16812,23 @@ test.describe('cloud collaboration fuzz', () => {
                                 [...a2PostTxnIds][0],
                                 'FH-11 (a2) FH-18a: mutated-payload retry minted a fresh clientTransactionId !== a1TxnId'
                             ).not.toBe(a1TxnId);
+                            const a2PostSeqs = new Set(
+                                a2Report.injected
+                                    .filter((f) => f.method === 'POST')
+                                    .map((f) => f.seq)
+                                    .filter(
+                                        (s): s is number =>
+                                            typeof s === 'number'
+                                    )
+                            );
+                            expect(
+                                a2PostSeqs.size,
+                                'FH-11 (a2) FH-31 (CT-30): mutated-payload retries reuse 1 seq'
+                            ).toBe(1);
+                            expect(
+                                [...a2PostSeqs][0],
+                                'FH-11 (a2) FH-31 (CT-30): mutated-payload retry minted a fresh seq > a1Seq'
+                            ).toBeGreaterThan(a1Seq);
 
                             // FH-22 (CT-26): Multi-part push retry — force 2+
                             // parts on o/M1, inject one 503 on part 2 (skipping
@@ -16868,6 +16956,17 @@ test.describe('cloud collaboration fuzz', () => {
                                 ).toBeTruthy();
                                 const abortedBasePrefix =
                                     abortedPart1Txn!.split('#part-')[0];
+                                const abortedPart1Idx = (
+                                    a3AbortReport.postLiveTxnIds ?? []
+                                ).findIndex((id) => id.includes('#part-1/'));
+                                const abortedPart1Seq =
+                                    a3AbortReport.postLiveSeqs?.[
+                                        abortedPart1Idx
+                                    ];
+                                expect(
+                                    typeof abortedPart1Seq,
+                                    'FH-11 (a3) FH-31 (CT-27): captured aborted part-1 seq'
+                                ).toBe('number');
                                 const a3RetryRes =
                                     await pyPeer.applyBidirectionalEdit(
                                         'concurrent_anchor_only',
@@ -16898,6 +16997,19 @@ test.describe('cloud collaboration fuzz', () => {
                                     retryPart1Txn!.split('#part-')[0],
                                     'FH-11 (a3) FH-28: mutated retry minted fresh base_txn_id prefix !== aborted'
                                 ).not.toBe(abortedBasePrefix);
+                                const retryPart1Idx = (
+                                    a3RetryReport.postLiveTxnIds ?? []
+                                ).findIndex((id) => id.includes('#part-1/'));
+                                const retryPart1Seq =
+                                    a3RetryReport.postLiveSeqs?.[retryPart1Idx];
+                                expect(
+                                    typeof retryPart1Seq,
+                                    'FH-11 (a3) FH-31 (CT-27): captured retry part-1 seq'
+                                ).toBe('number');
+                                expect(
+                                    retryPart1Seq!,
+                                    'FH-11 (a3) FH-31 (CT-27): mutated retry minted fresh seq > abortedPart1Seq'
+                                ).toBeGreaterThan(abortedPart1Seq!);
                             } finally {
                                 await pyPeer
                                     .setPartLimits(null, null)
@@ -16991,6 +17103,7 @@ test.describe('cloud collaboration fuzz', () => {
                 step++;
             }
 
+            await logWasmPhase('after-Phase-3e');
             // ── Phase 3e-rebaseline: HTTP 409 rebaseline_required + /state 503/401 + /live 401/403 + abort ─
             // Injects 1 transient 401 + 2 transient 409 { code: 'rebaseline_required' }
             // on I's GET /live paired with 1 transient 503 + 1 transient 401 on
@@ -26674,6 +26787,7 @@ test.describe('cloud collaboration fuzz', () => {
                 expectChange: true
             });
 
+            await logWasmPhase('after-Phase-3g');
             // ── Phase 4a: main window I reloads (L2 auto-closes), then I reopens L2 ─
             record('I reload while L2 is open');
             inviteeErrors.length = 0;
@@ -28086,6 +28200,7 @@ test.describe('cloud collaboration fuzz', () => {
                 }
             }
 
+            await logWasmPhase('after-Phase-4b');
             // ── Phase 4c: instance reorder + rename + binary export parity ─
             record('instances: M reorders and renames named instance');
             await mainPage.evaluate(async () => {
@@ -39007,6 +39122,7 @@ test.describe('cloud collaboration fuzz', () => {
             }
             expect(freshErrors).toEqual([]);
             logAppTimings();
+            await logWasmPhase('after-Phase-5');
             await logAppMemory();
             record(`done: ${items.length} edits, seed ${SEED}`);
         } catch (error) {

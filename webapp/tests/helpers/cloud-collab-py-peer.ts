@@ -104,8 +104,10 @@ export type PyPeerFaultReport = {
         status?: number | null;
         network_error?: boolean | string | null;
         clientTransactionId?: string | null;
+        seq?: number | null;
     }>;
     postLiveTxnIds?: string[];
+    postLiveSeqs?: number[];
     roomTokenRequests: number;
     remainingRules: number;
 };

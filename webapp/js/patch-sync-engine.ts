@@ -2210,6 +2210,7 @@ export class PatchSyncEngine {
      */
     private _workerDocumentReplaceCallback:
         ((documentId: string, state: YjsUpdate) => void) | null = null;
+    private _workerDocumentReplaceLazyState = false;
     private _workerDocumentUnloadCallback:
         ((documentIds: string[]) => void) | null = null;
     /** Flag: suppress Y.Doc sync (during initFromJson) */
@@ -5788,13 +5789,26 @@ export class PatchSyncEngine {
         fallbackGlyphName: string | null,
         fallbackWhenEmptyDescribed: boolean
     ): void {
-        if (documentId !== FONT_DEPS_DOCUMENT_ID) {
-            // Live WS catch-up is often a delta vs the HTTP-hydrated SV.
-            // Worker replace seeds an empty Yrs doc, so it must receive a
-            // full encodeStateAsUpdate of the merged JS shard.
-            const workerState = this.encodeDocumentState(documentId);
-            if (workerState.length)
-                this._workerDocumentReplaceCallback?.(documentId, workerState);
+        if (
+            this._workerDocumentReplaceCallback &&
+            documentId !== FONT_DEPS_DOCUMENT_ID
+        ) {
+            if (this._workerDocumentReplaceLazyState) {
+                this._workerDocumentReplaceCallback(
+                    documentId,
+                    new Uint8Array(0)
+                );
+            } else {
+                // Live WS catch-up is often a delta vs the HTTP-hydrated SV.
+                // Worker replace seeds an empty Yrs doc, so it must receive a
+                // full encodeStateAsUpdate of the merged JS shard.
+                const workerState = this.encodeDocumentState(documentId);
+                if (workerState.length)
+                    this._workerDocumentReplaceCallback(
+                        documentId,
+                        workerState
+                    );
+            }
         }
         const described = describedBefore
             ? this._emitCatchUpCommittedChange(
@@ -14778,9 +14792,13 @@ export class PatchSyncEngine {
         this._yjsWorkerCallback = cb;
     }
     setWorkerDocumentReplaceCallback(
-        cb: ((documentId: string, state: YjsUpdate) => void) | null
+        cb: ((documentId: string, state: YjsUpdate) => void) | null,
+        options?: { lazyState?: boolean }
     ): void {
         this._workerDocumentReplaceCallback = cb;
+        this._workerDocumentReplaceLazyState = Boolean(
+            cb && options?.lazyState
+        );
     }
     setWorkerDocumentUnloadCallback(
         cb: ((documentIds: string[]) => void) | null
@@ -18543,7 +18561,8 @@ export class PatchSyncEngine {
         for (let index = newest - 1; index >= 0; index--) {
             const entry = this._changeLog[index];
             if (entry.windowId !== takeBack.windowId) continue;
-            if (!matches(entry) || entry.historyItemId !== runId) break;
+            if (!matches(entry) || (!acceptedIds && entry.historyItemId !== runId))
+                break;
             indices.push(index);
         }
         this._removeChangeLogEntriesAt(indices);

@@ -39,6 +39,7 @@ class _FaultInjector:
         self._rules: list[dict[str, Any]] = []
         self._injected: list[dict[str, Any]] = []
         self._post_live_txn_ids: list[str] = []
+        self._post_live_seqs: list[int] = []
         self._room_token_requests: int = 0
 
     def install(self) -> None:
@@ -61,6 +62,7 @@ class _FaultInjector:
             self._rules = normalized
             self._injected = []
             self._post_live_txn_ids: list[str] = []
+            self._post_live_seqs: list[int] = []
             self._room_token_requests = 0
 
     def get_report(self, *, clear: bool = False) -> dict[str, Any]:
@@ -68,6 +70,7 @@ class _FaultInjector:
             report = {
                 "injected": list(self._injected),
                 "postLiveTxnIds": list(self._post_live_txn_ids),
+                "postLiveSeqs": list(self._post_live_seqs),
                 "roomTokenRequests": self._room_token_requests,
                 "remainingRules": sum(
                     max(0, int(r.get("remaining", 0))) for r in self._rules
@@ -76,6 +79,7 @@ class _FaultInjector:
             if clear:
                 self._injected = []
                 self._post_live_txn_ids = []
+                self._post_live_seqs = []
                 self._room_token_requests = 0
             return report
 
@@ -93,6 +97,7 @@ class _FaultInjector:
             req_body = data_arg
 
         client_txn_id: str | None = None
+        req_seq: int | None = None
         if req_method == "POST" and "/live" in req_url and req_body:
             try:
                 raw_body = (
@@ -101,17 +106,23 @@ class _FaultInjector:
                     else str(req_body)
                 )
                 parsed_body = json.loads(raw_body)
-                if isinstance(parsed_body, dict) and isinstance(
-                    parsed_body.get("clientTransactionId"), str
-                ):
-                    client_txn_id = parsed_body["clientTransactionId"]
+                if isinstance(parsed_body, dict):
+                    if isinstance(parsed_body.get("clientTransactionId"), str):
+                        client_txn_id = parsed_body["clientTransactionId"]
+                    raw_seq = parsed_body.get("seq")
+                    if isinstance(raw_seq, int) and not isinstance(raw_seq, bool):
+                        req_seq = raw_seq
             except Exception:
                 client_txn_id = None
+                req_seq = None
 
         matched_rule: dict[str, Any] | None = None
         with self._lock:
-            if req_method == "POST" and "/live" in req_url and client_txn_id:
-                self._post_live_txn_ids.append(client_txn_id)
+            if req_method == "POST" and "/live" in req_url:
+                if client_txn_id:
+                    self._post_live_txn_ids.append(client_txn_id)
+                if req_seq is not None:
+                    self._post_live_seqs.append(req_seq)
             if req_method == "POST" and "/room-token" in req_url:
                 self._room_token_requests += 1
             for rule in self._rules:
@@ -144,6 +155,7 @@ class _FaultInjector:
                         "status": matched_rule.get("status"),
                         "network_error": matched_rule.get("network_error"),
                         "clientTransactionId": client_txn_id,
+                        "seq": req_seq,
                     }
                 )
                 break

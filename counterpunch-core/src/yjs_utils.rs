@@ -68,46 +68,60 @@ pub struct UpdateInspection {
 
 const MAX_SKIP_ANY_DEPTH: usize = 128;
 
+/// Advance `decoder` past a single lib0 `Any` value without allocating `String`,
+/// `Vec`, `HashMap`, or `Arc` payloads, validating UTF-8 on strings/map keys.
 fn skip_any<R: Read>(decoder: &mut R, depth: usize) -> Result<(), ReadError> {
     if depth >= MAX_SKIP_ANY_DEPTH {
         return Err(ReadError::UnexpectedValue);
     }
-    let tag = decoder.read_u8()?;
-    match tag {
+    match decoder.read_u8()? {
+        // 127: undefined, 126: null, 121: false, 120: true
         127 | 126 | 121 | 120 => Ok(()),
+        // 125: integer (var i64)
         125 => {
             let _: i64 = decoder.read_var()?;
             Ok(())
         }
+        // 124: float32
         124 => {
             let _ = decoder.read_f32()?;
             Ok(())
         }
+        // 123: float64
         123 => {
             let _ = decoder.read_f64()?;
             Ok(())
         }
+        // 122: bigint (i64)
         122 => {
             let _ = decoder.read_i64()?;
             Ok(())
         }
-        119 | 116 => {
-            let _ = decoder.read_buf()?;
+        // 119: string
+        119 => {
+            let _ = decoder.read_string()?;
             Ok(())
         }
+        // 118: Map<string, Any>
         118 => {
-            let len: u32 = decoder.read_var()?;
+            let len: usize = decoder.read_var()?;
             for _ in 0..len {
-                let _ = decoder.read_buf()?;
+                let _ = decoder.read_string()?;
                 skip_any(decoder, depth + 1)?;
             }
             Ok(())
         }
+        // 117: Array<Any>
         117 => {
-            let len: u32 = decoder.read_var()?;
+            let len: usize = decoder.read_var()?;
             for _ in 0..len {
                 skip_any(decoder, depth + 1)?;
             }
+            Ok(())
+        }
+        // 116: binary buffer
+        116 => {
+            let _ = decoder.read_buf()?;
             Ok(())
         }
         _ => Err(ReadError::UnexpectedValue),
@@ -1700,68 +1714,6 @@ fn decode_error(document_id: &str, error: impl std::fmt::Debug) -> String {
     format!("update for document {document_id} does not decode: {error:?}")
 }
 
-const MAX_SKIP_ANY_DEPTH: usize = 128;
-
-/// Advance `decoder` past a single lib0 `Any` value without allocating `String`,
-/// `Vec`, `HashMap`, or `Arc` payloads.
-fn skip_any<R: Read>(decoder: &mut R, depth: usize) -> Result<(), ReadError> {
-    if depth >= MAX_SKIP_ANY_DEPTH {
-        return Err(ReadError::UnexpectedValue);
-    }
-    match decoder.read_u8()? {
-        // 127: undefined, 126: null, 121: false, 120: true
-        127 | 126 | 121 | 120 => Ok(()),
-        // 125: integer (var i64)
-        125 => {
-            let _: i64 = decoder.read_var()?;
-            Ok(())
-        }
-        // 124: float32
-        124 => {
-            let _ = decoder.read_f32()?;
-            Ok(())
-        }
-        // 123: float64
-        123 => {
-            let _ = decoder.read_f64()?;
-            Ok(())
-        }
-        // 122: bigint (i64)
-        122 => {
-            let _ = decoder.read_i64()?;
-            Ok(())
-        }
-        // 119: string
-        119 => {
-            let _ = decoder.read_string()?;
-            Ok(())
-        }
-        // 118: Map<string, Any>
-        118 => {
-            let len: usize = decoder.read_var()?;
-            for _ in 0..len {
-                let _ = decoder.read_string()?;
-                skip_any(decoder, depth + 1)?;
-            }
-            Ok(())
-        }
-        // 117: Array<Any>
-        117 => {
-            let len: usize = decoder.read_var()?;
-            for _ in 0..len {
-                skip_any(decoder, depth + 1)?;
-            }
-            Ok(())
-        }
-        // 116: binary buffer
-        116 => {
-            let _ = decoder.read_buf()?;
-            Ok(())
-        }
-        _ => Err(ReadError::UnexpectedValue),
-    }
-}
-
 /// Skip an item's wire payload in `DecoderV1` and return its UTF-16 clock
 /// length without allocating `ItemContent` heap structures (CM-4).
 fn skip_item_content_and_len(decoder: &mut DecoderV1<'_>, info: u8) -> Result<u32, ReadError> {
@@ -1812,7 +1764,7 @@ fn skip_item_content_and_len(decoder: &mut DecoderV1<'_>, info: u8) -> Result<u3
         BLOCK_ITEM_ANY_REF_NUMBER => {
             let len = decoder.read_len()?;
             for _ in 0..len {
-                skip_any(decoder, 0)?;
+                super::skip_any(decoder, 0)?;
             }
             Ok(len)
         }

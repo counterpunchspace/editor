@@ -5,8 +5,8 @@ import * as Y from 'yjs';
 import { CloudAdapter } from '../js/cloud-adapter';
 import {
     catchUpCloudDocument,
+    collectContiguousTailUpdates,
     importCollaborationMessageHistory,
-    mergeContiguousTailUpdates,
     planOutboundPartsOrThrow,
     publishCloudDocumentUpdate
 } from '../js/cloud-adapter-support';
@@ -42,7 +42,7 @@ describe('Cycle 44 cloud-collab audit fixes', () => {
         jest.useRealTimers();
     });
 
-    test('FG-1 / CO-1: mergeContiguousTailUpdates merges Yjs updates and falls back for synthetic bytes; _finishFramedSyncPage merges held leading part + tail atomically', () => {
+    test('FG-1 / CO-1: collectContiguousTailUpdates filters empty updates without merging; _finishFramedSyncPage applies held leading part + tail atomically', () => {
         const doc = new Y.Doc();
         const map = doc.getMap('glyph');
         const sv0 = Y.encodeStateVector(doc);
@@ -55,21 +55,17 @@ describe('Cycle 44 cloud-collab audit fixes', () => {
         doc.transact(() => map.set('exported', true));
         const part3 = Y.encodeStateAsUpdate(doc, sv2);
 
-        // Helper merges multiple valid Yjs updates into 1 atomic update.
-        const merged = mergeContiguousTailUpdates([
+        // Helper filters empty parts and preserves order without merging.
+        const collected = collectContiguousTailUpdates([
             new Uint8Array(0),
             part1,
             part2
         ]);
-        expect(merged).toHaveLength(1);
-        const verifyDoc = new Y.Doc();
-        Y.applyUpdate(verifyDoc, merged[0]);
-        expect(verifyDoc.getMap('glyph').get('name')).toBe('A');
-        expect(verifyDoc.getMap('glyph').get('width')).toBe(500);
+        expect(collected).toEqual([part1, part2]);
 
-        // Synthetic non-Yjs bytes fall back to per-part array without throwing.
+        // Synthetic non-Yjs bytes are preserved as-is without throwing.
         const synthetic = [new Uint8Array([255, 254]), new Uint8Array([253])];
-        expect(mergeContiguousTailUpdates(synthetic)).toEqual(synthetic);
+        expect(collectContiguousTailUpdates(synthetic)).toEqual(synthetic);
 
         // WS _finishFramedSyncPage prepends held leading part + merges tail rows into ONE applyDocumentCatchUp call.
         const appliedUpdates = [];

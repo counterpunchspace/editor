@@ -793,11 +793,11 @@ export class RustYrsDoc {
     private static readonly NETWORK_APPLY_ORIGINS: ReadonlySet<unknown> =
         new Set<unknown>(['system-remote', 'peer-remote', 'cloud-remote']);
     private _applyImpl = (
-        u: Uint8Array,
+        parts: readonly Uint8Array[],
         orig: unknown,
         applyFn: () => unknown
     ): boolean => {
-        if (!u.byteLength) return false;
+        if (!parts.length || !parts[0].byteLength) return false;
         const tUpd = this._ls.update.size > 0,
             tAfter = this._ls.afterTransaction.size > 0;
         const svB = tAfter ? this.encodeStateVector() : null;
@@ -809,7 +809,7 @@ export class RustYrsDoc {
             !this._txnRec &&
             !RustYrsDoc.NETWORK_APPLY_ORIGINS.has(orig);
         if (rec) b().yrs_doc_begin_txn(this.handle);
-        let delta: Uint8Array = u;
+        let delta: Uint8Array = parts[0];
         let didChange = true;
         try {
             const res = applyFn();
@@ -828,13 +828,16 @@ export class RustYrsDoc {
             !this._destroyed &&
             (rec ? delta.byteLength > 2 : didChange)
         )
-            for (const l of [...this._ls.update])
-                (l as (u: Uint8Array, o: unknown, d: RustYrsDoc) => void)(
-                    rec ? delta : u,
-                    orig,
-                    this
-                );
-        if (svB) this._emitAfter(orig, svB, didChange ? u : undefined);
+            for (const l of [...this._ls.update]) {
+                const fn = l as (
+                    u: Uint8Array,
+                    o: unknown,
+                    d: RustYrsDoc
+                ) => void;
+                if (rec) fn(delta, orig, this);
+                else for (const part of parts) fn(part, orig, this);
+            }
+        if (svB) this._emitAfter(orig, svB, didChange ? parts[0] : undefined);
         return didChange;
     };
     encodeState = (sv?: Uint8Array): Uint8Array =>
@@ -846,7 +849,7 @@ export class RustYrsDoc {
     encodeSnapshot = (): Uint8Array =>
         b().yrs_doc_encode_snapshot_v1(this.handle);
     applyUpdate = (u: Uint8Array, o: unknown = null): boolean =>
-        this._applyImpl(u, o, () =>
+        this._applyImpl([u], o, () =>
             b().yrs_doc_apply_update_v1(this.handle, u)
         );
     applyUpdateWithIntegrity = (
@@ -854,7 +857,7 @@ export class RustYrsDoc {
         id: string,
         o: unknown = null
     ): boolean =>
-        this._applyImpl(u, o, () =>
+        this._applyImpl([u], o, () =>
             b().yrs_doc_apply_update_with_integrity(this.handle, u, id)
         );
     applyUpdatesWithIntegrity = (
@@ -872,54 +875,14 @@ export class RustYrsDoc {
             | undefined;
         if (typeof batchFn !== 'function') {
             let anyChanged = false;
-            for (const part of nonEmpty) {
+            for (const part of nonEmpty)
                 if (this.applyUpdateWithIntegrity(part, id, o))
                     anyChanged = true;
-            }
             return anyChanged;
         }
-        const tUpd = this._ls.update.size > 0,
-            tAfter = this._ls.afterTransaction.size > 0;
-        const svB = tAfter ? this.encodeStateVector() : null;
-        const rec =
-            tUpd &&
-            !this._txnRec &&
-            !RustYrsDoc.NETWORK_APPLY_ORIGINS.has(o);
-        if (rec) b().yrs_doc_begin_txn(this.handle);
-        let delta: Uint8Array = nonEmpty[0];
-        let didChange = true;
-        try {
-            const res = batchFn(this.handle, nonEmpty, id);
-            didChange = res === undefined ? true : Boolean(res);
-        } finally {
-            if (rec && !this._destroyed) {
-                try {
-                    delta = b().yrs_doc_end_txn(this.handle);
-                } catch {
-                    delta = new Uint8Array(0);
-                }
-            }
-        }
-        if (
-            tUpd &&
-            !this._destroyed &&
-            (rec ? delta.byteLength > 2 : didChange)
-        ) {
-            for (const l of [...this._ls.update]) {
-                const fn = l as (
-                    u: Uint8Array,
-                    orig: unknown,
-                    d: RustYrsDoc
-                ) => void;
-                if (rec) {
-                    fn(delta, o, this);
-                } else {
-                    for (const part of nonEmpty) fn(part, o, this);
-                }
-            }
-        }
-        if (svB) this._emitAfter(o, svB, didChange ? nonEmpty[0] : undefined);
-        return didChange;
+        return this._applyImpl(nonEmpty, o, () =>
+            batchFn(this.handle, nonEmpty, id)
+        );
     };
     takeLastSyncRevisions = (): string[] => {
         if (this._destroyed) return [];

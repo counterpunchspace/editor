@@ -14,7 +14,11 @@ import {
     type CommittedUiBatch
 } from './patch-sync-engine';
 import { DRAWING_SHAPE_DATA_KEY } from './change-bridge-ydoc';
-import { isGlyphRevisionPath } from './filesystem-plugins/cloud-document-set';
+import {
+    FONT_DEPS_DOCUMENT_ID,
+    isGlyphRevisionPath
+} from './filesystem-plugins/cloud-document-set';
+import { catalogBucketOfDocument } from './filesystem-plugins/cloud-room-layout';
 import { listOverviewGlyphRecords } from './filesystem-plugins/cloud-glyph-catalog';
 import {
     cloneJsonValue,
@@ -1136,6 +1140,7 @@ async function refreshCanvasFromCommittedModelSync(
                 return;
             }
             const refreshedExactDrawingData =
+                !options?.skipLayerDataFetch &&
                 !selectionReconciled &&
                 options?.preferExactDrawingDataRefresh === true &&
                 gc.outlineEditor?.canRefreshSelectedDrawingFromModelExactly?.() ===
@@ -2413,9 +2418,7 @@ function committedPacketLocksKerningPair(entries: ChangeLogEntry[]): boolean {
             entry.compileEditType === 'kerning-value' ||
             entry.compileEditType === 'kerning-groups' ||
             entry.compileChangeSource === 'keyboard-kerning-value' ||
-            (entry.path?.[0] === 'masters' &&
-                (entry.path?.[2] === 'kerning' ||
-                    entry.path?.[2] === 'kerning_rtl'))
+            isStationKerningPath(entry.path)
     );
 }
 
@@ -3619,70 +3622,73 @@ function initializeBridge(detail: FontModelReadyDetail): void {
     // whole document), so none is held back.
     const pendingReplacedGlyphDocIds = new Set<string>();
     let replacedGlyphOverviewRefreshScheduled = false;
-    bridge.setWorkerDocumentReplaceCallback((documentId, state) => {
-        // Keep JS-side fused preview staging in lockstep with Rust's
-        // replaceYdocDocuments rebuild, which clears PREVIEW_OVERLAY.
-        window.fontManager?.clearPendingFusedPreviewOverlay?.();
-        // Read the document when the replace runs, not now: updates forwarded
-        // in between must not be overwritten by this older snapshot.
-        const readCurrent = () => bridge.encodeDocumentState(documentId);
-        fontCompilation.scheduleReplaceWorkerDocument(
-            documentId,
-            state,
-            readCurrent
-        );
-        if (fullFontCompilation.hasSeededWorkerDocuments()) {
-            fullFontCompilation.scheduleReplaceWorkerDocument(
+    bridge.setWorkerDocumentReplaceCallback(
+        (documentId, state) => {
+            // Keep JS-side fused preview staging in lockstep with Rust's
+            // replaceYdocDocuments rebuild, which clears PREVIEW_OVERLAY.
+            window.fontManager?.clearPendingFusedPreviewOverlay?.();
+            // Read the document when the replace runs, not now: updates forwarded
+            // in between must not be overwritten by this older snapshot.
+            const readCurrent = () => bridge.encodeDocumentState(documentId);
+            fontCompilation.scheduleReplaceWorkerDocument(
                 documentId,
-                state.slice(),
+                state,
                 readCurrent
             );
-        }
-        // PM-69: First-time glyph catch-up hydration (e.g. a newly added
-        // component target such as an unexported helper) skips
-        // `_emitCatchUpCommittedChange` because `describedBefore === null`.
-        // Once the worker replace completes, invalidate overview tiles for the
-        // replaced glyph(s) and their transitive component dependents so
-        // composite tiles rendered before the helper hydrated never stay stale.
-        if (
-            documentId.startsWith('glyph:') &&
-            typeof fontCompilation.awaitWorkerDocumentReadyForCompile ===
-                'function'
-        ) {
-            pendingReplacedGlyphDocIds.add(documentId);
-            if (!replacedGlyphOverviewRefreshScheduled) {
-                replacedGlyphOverviewRefreshScheduled = true;
-                void fontCompilation
-                    .awaitWorkerDocumentReadyForCompile()
-                    .then(() => {
-                        replacedGlyphOverviewRefreshScheduled = false;
-                        if (window.patchSyncEngine !== bridge) {
-                            pendingReplacedGlyphDocIds.clear();
-                            return;
-                        }
-                        const docIds = [...pendingReplacedGlyphDocIds];
-                        pendingReplacedGlyphDocIds.clear();
-                        const glyphNames: string[] = [];
-                        for (const id of docIds) {
-                            const glyphName = bridge.glyphNameForId?.(
-                                id.slice('glyph:'.length)
-                            );
-                            if (glyphName) glyphNames.push(glyphName);
-                        }
-                        if (glyphNames.length > 0) {
-                            void refreshGlyphOverviewFromGlyphNames(
-                                glyphNames,
-                                { fallbackToFullRender: false }
-                            );
-                        }
-                    })
-                    .catch(() => {
-                        replacedGlyphOverviewRefreshScheduled = false;
-                        pendingReplacedGlyphDocIds.clear();
-                    });
+            if (fullFontCompilation.hasSeededWorkerDocuments()) {
+                fullFontCompilation.scheduleReplaceWorkerDocument(
+                    documentId,
+                    state.length ? state.slice() : new Uint8Array(0),
+                    readCurrent
+                );
             }
-        }
-    });
+            // PM-69: First-time glyph catch-up hydration (e.g. a newly added
+            // component target such as an unexported helper) skips
+            // `_emitCatchUpCommittedChange` because `describedBefore === null`.
+            // Once the worker replace completes, invalidate overview tiles for the
+            // replaced glyph(s) and their transitive component dependents so
+            // composite tiles rendered before the helper hydrated never stay stale.
+            if (
+                documentId.startsWith('glyph:') &&
+                typeof fontCompilation.awaitWorkerDocumentReadyForCompile ===
+                    'function'
+            ) {
+                pendingReplacedGlyphDocIds.add(documentId);
+                if (!replacedGlyphOverviewRefreshScheduled) {
+                    replacedGlyphOverviewRefreshScheduled = true;
+                    void fontCompilation
+                        .awaitWorkerDocumentReadyForCompile()
+                        .then(() => {
+                            replacedGlyphOverviewRefreshScheduled = false;
+                            if (window.patchSyncEngine !== bridge) {
+                                pendingReplacedGlyphDocIds.clear();
+                                return;
+                            }
+                            const docIds = [...pendingReplacedGlyphDocIds];
+                            pendingReplacedGlyphDocIds.clear();
+                            const glyphNames: string[] = [];
+                            for (const id of docIds) {
+                                const glyphName = bridge.glyphNameForId?.(
+                                    id.slice('glyph:'.length)
+                                );
+                                if (glyphName) glyphNames.push(glyphName);
+                            }
+                            if (glyphNames.length > 0) {
+                                void refreshGlyphOverviewFromGlyphNames(
+                                    glyphNames,
+                                    { fallbackToFullRender: false }
+                                );
+                            }
+                        })
+                        .catch(() => {
+                            replacedGlyphOverviewRefreshScheduled = false;
+                            pendingReplacedGlyphDocIds.clear();
+                        });
+                }
+            }
+        },
+        { lazyState: true }
+    );
     bridge.setWorkerDocumentUnloadCallback((documentIds) => {
         if (!documentIds.length) return;
         (window as any).fontManager?.invalidateSparseHydrationCoverage?.();
@@ -3870,10 +3876,18 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                 shouldInvalidateLayoutClosureForCommittedEntries(
                     changeLogEntries
                 );
+            const isGlyphRevisionOnly =
+                changeLogEntries.length > 0 &&
+                changeLogEntries.every((e) => isGlyphRevisionPath(e.path));
+            const hasTopologyNonGlyphHint =
+                nonGlyphChangeHints.some(
+                    (h) => h !== 'cache-neutral' && h !== 'kerning-value'
+                ) ||
+                changeLogEntries.some((e) => e.path === FONT_DEPS_ENTRY_PATH);
             if (
                 invalidateLayoutClosure ||
                 glyphRenames.length > 0 ||
-                nonGlyphChangeHints.length > 0
+                hasTopologyNonGlyphHint
             ) {
                 window.fontManager?.bumpSparseTopologyVersion?.();
             }
@@ -3938,13 +3952,21 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                     batch.glyphRenames.push(...glyphRenames);
                 if (invalidateLayoutClosure)
                     batch.invalidateLayoutClosure = true;
+                const isCacheNeutralShard =
+                    isGlyphRevisionOnly ||
+                    documentId === FONT_DEPS_DOCUMENT_ID ||
+                    (typeof documentId === 'string' &&
+                        catalogBucketOfDocument(documentId) !== null);
                 const shardMetaChanged =
-                    invalidateLayoutClosure ||
-                    nonGlyphChangeHints.length > 0 ||
-                    glyphRenames.length > 0 ||
-                    !documentId ||
-                    (!documentId.startsWith('glyph:') &&
-                        !documentId.startsWith('catalog:'));
+                    !isCacheNeutralShard &&
+                    (invalidateLayoutClosure ||
+                        nonGlyphChangeHints.some(
+                            (h) => h !== 'cache-neutral'
+                        ) ||
+                        glyphRenames.length > 0 ||
+                        !documentId ||
+                        (!documentId.startsWith('glyph:') &&
+                            !documentId.startsWith('catalog:')));
                 if (shardMetaChanged) batch.metaChanged = true;
                 if (options?.origin !== 'local') batch.allLocal = false;
                 if (batch.seen >= batch.count) {

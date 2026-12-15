@@ -1300,10 +1300,10 @@ function writeValueAtPath(
     value: unknown
 ): boolean {
     const prevRev = backend.doc_revision(handle);
-    if (value === undefined) {
+    const deleteAndPatch = (): boolean => {
         invalidateProxySubtree(handle, path, true);
         const ok = backend.doc_delete_path(handle, encodePath(path));
-        if (ok) {
+        if (ok)
             patchReadWindowAfterGlyphWrite(
                 backend,
                 handle,
@@ -1312,9 +1312,19 @@ function writeValueAtPath(
                 undefined,
                 true
             );
-        }
         return ok;
-    }
+    };
+    const resolveAxisPair = (
+        axis: 'x' | 'y',
+        next: number,
+        getX: () => number,
+        getY: () => number
+    ): [number, number] => {
+        const curX = axis === 'x' ? next : getX();
+        const curY = axis === 'y' ? next : getY();
+        return [Number.isNaN(curX) ? 0 : curX, Number.isNaN(curY) ? 0 : curY];
+    };
+    if (value === undefined) return deleteAndPatch();
     if (typeof value === 'number' && Number.isFinite(value)) {
         // Hot numeric fast-paths
         let ok: boolean;
@@ -1339,35 +1349,14 @@ function writeValueAtPath(
             typeof path[5] === 'number' &&
             typeof path[7] === 'number'
         ) {
-            const curX =
-                path[8] === 'x'
-                    ? value
-                    : backend.doc_node_get_x(
-                          handle,
-                          path[1],
-                          path[3],
-                          path[5],
-                          path[7]
-                      );
-            const curY =
-                path[8] === 'y'
-                    ? value
-                    : backend.doc_node_get_y(
-                          handle,
-                          path[1],
-                          path[3],
-                          path[5],
-                          path[7]
-                      );
-            ok = backend.doc_node_set_xy(
-                handle,
-                path[1],
-                path[3],
-                path[5],
-                path[7],
-                Number.isNaN(curX) ? 0 : curX,
-                Number.isNaN(curY) ? 0 : curY
+            const [g, l, s, n] = [path[1], path[3], path[5], path[7]];
+            const [x, y] = resolveAxisPair(
+                path[8],
+                value,
+                () => backend.doc_node_get_x(handle, g, l, s, n),
+                () => backend.doc_node_get_y(handle, g, l, s, n)
             );
+            ok = backend.doc_node_set_xy(handle, g, l, s, n, x, y);
         } else if (
             path.length === 7 &&
             path[0] === 'glyphs' &&
@@ -1381,34 +1370,16 @@ function writeValueAtPath(
             typeof backend.doc_anchor_get_x === 'function' &&
             typeof backend.doc_anchor_get_y === 'function'
         ) {
-            const curX =
-                path[6] === 'x'
-                    ? value
-                    : backend.doc_anchor_get_x(
-                          handle,
-                          path[1],
-                          path[3],
-                          path[5]
-                      );
-            const curY =
-                path[6] === 'y'
-                    ? value
-                    : backend.doc_anchor_get_y(
-                          handle,
-                          path[1],
-                          path[3],
-                          path[5]
-                      );
-            ok = backend.doc_anchor_set_xy(
-                handle,
-                path[1],
-                path[3],
-                path[5],
-                Number.isNaN(curX) ? 0 : curX,
-                Number.isNaN(curY) ? 0 : curY
+            const [g, l, a] = [path[1], path[3], path[5]];
+            const [x, y] = resolveAxisPair(
+                path[6],
+                value,
+                () => backend.doc_anchor_get_x!(handle, g, l, a),
+                () => backend.doc_anchor_get_y!(handle, g, l, a)
             );
+            ok = backend.doc_anchor_set_xy(handle, g, l, a, x, y);
         } else ok = backend.doc_set_f64(handle, encodePath(path), value);
-        if (ok) {
+        if (ok)
             patchReadWindowAfterGlyphWrite(
                 backend,
                 handle,
@@ -1417,7 +1388,6 @@ function writeValueAtPath(
                 value,
                 false
             );
-        }
         return ok;
     }
     if (
@@ -1446,7 +1416,7 @@ function writeValueAtPath(
             value[0],
             value[1]
         );
-        if (ok) {
+        if (ok)
             patchReadWindowAfterGlyphWrite(
                 backend,
                 handle,
@@ -1455,29 +1425,14 @@ function writeValueAtPath(
                 [value[0], value[1]],
                 false
             );
-        }
         return ok;
     }
     const jsonVal = safeJsonStringify(value);
-    if (jsonVal === undefined) {
-        invalidateProxySubtree(handle, path, true);
-        const ok = backend.doc_delete_path(handle, encodePath(path));
-        if (ok) {
-            patchReadWindowAfterGlyphWrite(
-                backend,
-                handle,
-                prevRev,
-                path,
-                undefined,
-                true
-            );
-        }
-        return ok;
-    }
+    if (jsonVal === undefined) return deleteAndPatch();
     if (value !== null && typeof value === 'object')
         invalidateProxySubtree(handle, path, true);
     const ok = backend.doc_set_path_json(handle, encodePath(path), jsonVal);
-    if (ok) {
+    if (ok)
         patchReadWindowAfterGlyphWrite(
             backend,
             handle,
@@ -1487,7 +1442,6 @@ function writeValueAtPath(
             false,
             jsonVal
         );
-    }
     return ok;
 }
 

@@ -393,9 +393,12 @@ struct FilteredFontCacheEntry {
     /// never vice versa.
     skip_features: bool,
     /// Whether `apply_filter_pipeline_inner` ran `RewriteSmartAxes` (`options.produce_varc_table`).
-    /// A font filtered WITH `RewriteSmartAxes` (`true`) can serve `produce_varc_table = false`,
-    /// never vice versa.
+    /// A font filtered WITH `RewriteSmartAxes` (`true`) can serve `produce_varc_table = false`
+    /// only when `varc_rewritten` is `false` (no smart composites were rewritten, CW-69).
     produce_varc_table: bool,
+    /// CW-69: Whether `RewriteSmartAxes` actually ran on a font with smart composites.
+    /// Such an entry cannot serve `produce_varc_table = false` requests.
+    varc_rewritten: bool,
     /// The filtered font (filters applied, ready for compile_filtered).
     /// Stored in an Arc so callers can clone the handle in O(1).
     font: Arc<babelfont::Font>,
@@ -408,6 +411,7 @@ fn filtered_font_options_compatible(
     entry.options_fingerprint == options_filter_fingerprint(options)
         && (!entry.skip_features || options.skip_features)
         && (entry.produce_varc_table || !options.produce_varc_table)
+        && (!entry.varc_rewritten || options.produce_varc_table)
 }
 
 const DEFAULT_DEBUG_FONT_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
@@ -680,7 +684,12 @@ fn subset_font_has_fip001_boolean(subset_key: &str) -> bool {
         return has_bool;
     }
     let guard = lock_unpoisoned(&FONT_CACHE);
-    guard.as_deref().is_some_and(font_has_fip001_boolean)
+    match guard.as_deref() {
+        Some(font) => font_has_fip001_boolean(font),
+        // CW-67: Fail closed in unified shared-memory mode when both subset and
+        // legacy FONT_CACHE are cold so FIP-001 boolean glyphs are never missed.
+        None => crate::model_bridge::SHARED_ACTIVE_FONT.load().is_some(),
+    }
 }
 
 /// CW-47: Return `true` when any unexported glyph (`!g.exported`) in `font`
@@ -739,9 +748,12 @@ fn subset_font_has_unexported_component_dep(subset_key: &str, dirty_names: &[&st
         return has_dep;
     }
     let guard = lock_unpoisoned(&FONT_CACHE);
-    guard
-        .as_deref()
-        .is_some_and(|font| font_has_unexported_component_dep(font, dirty_names))
+    match guard.as_deref() {
+        Some(font) => font_has_unexported_component_dep(font, dirty_names),
+        // CW-67: Fail closed in unified shared-memory mode when both subset and
+        // legacy FONT_CACHE are cold.
+        None => crate::model_bridge::SHARED_ACTIVE_FONT.load().is_some(),
+    }
 }
 
 fn layer_shape_topology_matches(existing: &babelfont::Layer, incoming: &babelfont::Layer) -> bool {
@@ -2453,8 +2465,12 @@ pub fn sync_shared_font_on_worker(
                 let mut must_clear = false;
                 let mut glyph_meta_changed = false;
                 let mut patches: Vec<&babelfont::Glyph> = Vec::new();
+                let mut newly_present: HashSet<&str> = HashSet::new();
                 for name in &changed_glyphs {
                     let Some(subset_glyph) = subset_font.glyphs.get(name.as_str()) else {
+                        if shared.get_glyph(name.as_str()).is_some() {
+                            newly_present.insert(name.as_str());
+                        }
                         continue;
                     };
                     let Some(new_glyph) = shared.get_glyph(name.as_str()) else {
@@ -2503,6 +2519,24 @@ pub fn sync_shared_font_on_worker(
                         glyph_meta_changed = true;
                     }
                     patches.push(new_glyph);
+                }
+                // CW-68: If any newly added/hydrated glyph in `changed_glyphs` is
+                // referenced as a component by an existing glyph in `subset_font`,
+                // clear `SUBSET_FONT_CACHE` so the component target is pulled in.
+                if !must_clear && !newly_present.is_empty() {
+                    let has_dangling_ref = subset_font.glyphs.iter().any(|g| {
+                        g.layers.iter().filter(|l| !l.is_background).any(|l| {
+                            l.shapes.iter().any(|s| match s {
+                                babelfont::Shape::Component(c) => {
+                                    newly_present.contains(c.reference.as_str())
+                                }
+                                _ => false,
+                            })
+                        })
+                    });
+                    if has_dangling_ref {
+                        must_clear = true;
+                    }
                 }
                 if !must_clear
                     && !patches.is_empty()
@@ -4438,6 +4472,64 @@ fn component_transforms_differ(
     a.iter().zip(b.iter()).any(|(x, y)| (x - y).abs() > 1e-6)
 }
 
+fn collect_changed_component_anchors(
+    base_font: &babelfont::Font,
+    existing_components: &[&babelfont::Component],
+    incoming_components: &[&babelfont::Component],
+    extra_refs: &[&str],
+    force_changed: bool,
+    changed_anchor_names: &mut HashSet<String>,
+) {
+    if existing_components.is_empty() && incoming_components.is_empty() && extra_refs.is_empty() {
+        return;
+    }
+    let components_changed = force_changed
+        || existing_components.len() != incoming_components.len()
+        || existing_components
+            .iter()
+            .zip(incoming_components.iter())
+            .any(|(existing, incoming)| {
+                existing.reference != incoming.reference
+                    || component_transforms_differ(existing, incoming)
+            });
+    if !components_changed {
+        return;
+    }
+    let mut refs: Vec<&str> = existing_components
+        .iter()
+        .map(|comp| comp.reference.as_str())
+        .collect();
+    refs.extend(incoming_components.iter().map(|c| c.reference.as_str()));
+    refs.extend_from_slice(extra_refs);
+    collect_component_transitive_anchor_names(base_font, &refs, changed_anchor_names);
+}
+
+fn collect_changed_layer_anchors(
+    existing_anchors: &[babelfont::Anchor],
+    incoming_anchors: &[(&str, f64, f64)],
+    changed_anchor_names: &mut HashSet<String>,
+) {
+    if existing_anchors.len() != incoming_anchors.len() {
+        for existing in existing_anchors {
+            changed_anchor_names.insert(existing.name.clone());
+        }
+        for &(inc_name, _, _) in incoming_anchors {
+            changed_anchor_names.insert(inc_name.to_string());
+        }
+        return;
+    }
+    for (existing, &(inc_name, inc_x, inc_y)) in existing_anchors.iter().zip(incoming_anchors.iter())
+    {
+        if existing.name != inc_name
+            || (existing.x - inc_x).abs() > 1e-6
+            || (existing.y - inc_y).abs() > 1e-6
+        {
+            changed_anchor_names.insert(existing.name.clone());
+            changed_anchor_names.insert(inc_name.to_string());
+        }
+    }
+}
+
 fn overlay_layers_change_anchors(
     base_font: &babelfont::Font,
     overlay_layers: &[(LayerTarget, PreviewOverlayLayer)],
@@ -4472,51 +4564,24 @@ fn overlay_layers_change_anchors(
                         _ => None,
                     })
                     .collect();
-                if !existing_components.is_empty() || !incoming_components.is_empty() {
-                    let components_changed = existing_components.len() != incoming_components.len()
-                        || existing_components.iter().zip(incoming_components.iter()).any(
-                            |(existing, incoming)| {
-                                existing.reference != incoming.reference
-                                    || component_transforms_differ(existing, incoming)
-                            },
-                        );
-                    if components_changed {
-                        let mut refs: Vec<&str> = existing_components
-                            .iter()
-                            .map(|comp| comp.reference.as_str())
-                            .collect();
-                        for comp in &incoming_components {
-                            refs.push(comp.reference.as_str());
-                        }
-                        collect_component_transitive_anchor_names(
-                            base_font,
-                            &refs,
-                            &mut changed_anchor_names,
-                        );
-                    }
-                }
-                if existing_layer.anchors.len() != typed_layer.anchors.len() {
-                    for existing in &existing_layer.anchors {
-                        changed_anchor_names.insert(existing.name.clone());
-                    }
-                    for incoming in &typed_layer.anchors {
-                        changed_anchor_names.insert(incoming.name.clone());
-                    }
-                    continue;
-                }
-                for (existing, incoming) in existing_layer
+                collect_changed_component_anchors(
+                    base_font,
+                    &existing_components,
+                    &incoming_components,
+                    &[],
+                    false,
+                    &mut changed_anchor_names,
+                );
+                let incoming_anchors: Vec<(&str, f64, f64)> = typed_layer
                     .anchors
                     .iter()
-                    .zip(typed_layer.anchors.iter())
-                {
-                    if existing.name != incoming.name
-                        || (existing.x - incoming.x).abs() > 1e-6
-                        || (existing.y - incoming.y).abs() > 1e-6
-                    {
-                        changed_anchor_names.insert(existing.name.clone());
-                        changed_anchor_names.insert(incoming.name.clone());
-                    }
-                }
+                    .map(|a| (a.name.as_str(), a.x, a.y))
+                    .collect();
+                collect_changed_layer_anchors(
+                    &existing_layer.anchors,
+                    &incoming_anchors,
+                    &mut changed_anchor_names,
+                );
             }
             PreviewOverlayLayer::Json(layer_json) => {
                 if let Some(shapes_arr) = layer_json.get("shapes").and_then(|v| v.as_array()) {
@@ -4529,7 +4594,9 @@ fn overlay_layers_change_anchors(
                             Vec::with_capacity(incoming_component_jsons.len());
                         let mut parse_failed = false;
                         for shape_json in &incoming_component_jsons {
-                            match serde_json::from_value::<babelfont::Component>((*shape_json).clone()) {
+                            match serde_json::from_value::<babelfont::Component>(
+                                (*shape_json).clone(),
+                            ) {
                                 Ok(comp) => incoming_parsed.push(comp),
                                 Err(_) => {
                                     parse_failed = true;
@@ -4537,37 +4604,24 @@ fn overlay_layers_change_anchors(
                                 }
                             }
                         }
-                        let components_changed = parse_failed
-                            || existing_components.len() != incoming_parsed.len()
-                            || existing_components.iter().zip(incoming_parsed.iter()).any(
-                                |(existing, incoming)| {
-                                    existing.reference != incoming.reference
-                                        || component_transforms_differ(existing, incoming)
-                                },
-                            );
-                        if components_changed {
-                            let mut refs: Vec<&str> = existing_components
+                        let incoming_refs: Vec<&babelfont::Component> =
+                            incoming_parsed.iter().collect();
+                        let extra_refs: Vec<&str> = if parse_failed {
+                            incoming_component_jsons
                                 .iter()
-                                .map(|comp| comp.reference.as_str())
-                                .collect();
-                            for comp in &incoming_parsed {
-                                refs.push(comp.reference.as_str());
-                            }
-                            if parse_failed {
-                                for shape_json in &incoming_component_jsons {
-                                    if let Some(reference) =
-                                        shape_json.get("reference").and_then(|r| r.as_str())
-                                    {
-                                        refs.push(reference);
-                                    }
-                                }
-                            }
-                            collect_component_transitive_anchor_names(
-                                base_font,
-                                &refs,
-                                &mut changed_anchor_names,
-                            );
-                        }
+                                .filter_map(|s| s.get("reference").and_then(|r| r.as_str()))
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        collect_changed_component_anchors(
+                            base_font,
+                            &existing_components,
+                            &incoming_refs,
+                            &extra_refs,
+                            parse_failed,
+                            &mut changed_anchor_names,
+                        );
                     }
                 }
                 let Some(anchors_value) = layer_json.get("anchors") else {
@@ -4586,26 +4640,11 @@ fn overlay_layers_change_anchors(
                             .collect()
                     })
                     .unwrap_or_default();
-                if existing_layer.anchors.len() != incoming_anchors.len() {
-                    for existing in &existing_layer.anchors {
-                        changed_anchor_names.insert(existing.name.clone());
-                    }
-                    for &(inc_name, _, _) in &incoming_anchors {
-                        changed_anchor_names.insert(inc_name.to_string());
-                    }
-                    continue;
-                }
-                for (existing, &(inc_name, inc_x, inc_y)) in
-                    existing_layer.anchors.iter().zip(incoming_anchors.iter())
-                {
-                    if existing.name != inc_name
-                        || (existing.x - inc_x).abs() > 1e-6
-                        || (existing.y - inc_y).abs() > 1e-6
-                    {
-                        changed_anchor_names.insert(existing.name.clone());
-                        changed_anchor_names.insert(inc_name.to_string());
-                    }
-                }
+                collect_changed_layer_anchors(
+                    &existing_layer.anchors,
+                    &incoming_anchors,
+                    &mut changed_anchor_names,
+                );
             }
         }
     }
@@ -4669,6 +4708,24 @@ fn try_build_filtered_preview_from_cache(
     overlay_layers: &[(LayerTarget, PreviewOverlayLayer)],
     skip_layers: &HashSet<LayerTarget>,
 ) -> Result<Option<babelfont::Font>, JsValue> {
+    if overlay_layers
+        .iter()
+        .any(|(_, overlay_layer)| overlay_layer.is_feature_variation())
+    {
+        return Ok(None);
+    }
+
+    // CW-67: Populate `SUBSET_FONT_CACHE` + `FILTERED_FONT_CACHE` first (releasing
+    // all locks before returning `Arc`, preserving CW-05 non-nested mutex discipline)
+    // so the FIP-001 boolean & unexported-component guards read a warm subset cache.
+    let (base_filtered_arc, _) = get_or_populate_filtered_base_font(
+        prepared_subset_key,
+        current_filter_epoch,
+        current_base_epoch,
+        compilation_options,
+        closure_subset,
+    )?;
+
     let overlay_dirty_names: Vec<&str> = overlay_layers
         .iter()
         .map(|(target, _)| target.glyph_name.as_str())
@@ -4678,20 +4735,6 @@ fn try_build_filtered_preview_from_cache(
     {
         return Ok(None);
     }
-    if overlay_layers
-        .iter()
-        .any(|(_, overlay_layer)| overlay_layer.is_feature_variation())
-    {
-        return Ok(None);
-    }
-
-    let (base_filtered_arc, _) = get_or_populate_filtered_base_font(
-        prepared_subset_key,
-        current_filter_epoch,
-        current_base_epoch,
-        compilation_options,
-        closure_subset,
-    )?;
 
     let Some(parsed_layers) = parse_and_validate_filtered_overlay_patches(
         &base_filtered_arc,
@@ -12427,6 +12470,8 @@ fn get_or_populate_filtered_base_font(
     *lock_unpoisoned(&FILTERED_FONT_CACHE) = None;
     let base_subset = get_or_build_subset_font(prepared_subset_key, closure_subset)?;
     let base_compile = prepare_compile_facing_font(Arc::unwrap_or_clone(base_subset), &[])?;
+    let varc_rewritten = compilation_options.produce_varc_table
+        && counterpunch_core::compile::font_has_smart_composites(&base_compile);
     let mut filtered = apply_filter_pipeline_owned(base_compile, compilation_options, false)?;
     sanitize_dangling_axis_references(&mut filtered);
     let arc = Arc::new(filtered);
@@ -12437,6 +12482,7 @@ fn get_or_populate_filtered_base_font(
         options_fingerprint: options_filter_fingerprint(compilation_options),
         skip_features: compilation_options.skip_features,
         produce_varc_table: compilation_options.produce_varc_table,
+        varc_rewritten,
         font: Arc::clone(&arc),
     });
     Ok((arc, false))
@@ -16113,6 +16159,7 @@ mod tests {
             options_fingerprint: 0,
             skip_features: false,
             produce_varc_table: false,
+            varc_rewritten: false,
             font: Arc::new(subset_font.clone()),
         });
         let closure_key = layout_closure_cache_key("unchanged-source", "A");
@@ -17618,6 +17665,7 @@ mod tests {
             options_fingerprint: options_filter_fingerprint(&options),
             skip_features: options.skip_features,
             produce_varc_table: options.produce_varc_table,
+            varc_rewritten: false,
             font: Arc::new(filtered),
         });
         let p_json = font_with_unexported_glyph_in_features()["glyphs"][1].clone();
@@ -17658,6 +17706,7 @@ mod tests {
             options_fingerprint: options_filter_fingerprint(&options),
             skip_features: options.skip_features,
             produce_varc_table: options.produce_varc_table,
+            varc_rewritten: false,
             font: Arc::new(filtered),
         });
 
@@ -17900,6 +17949,7 @@ mod tests {
             options_fingerprint: 0,
             skip_features: false,
             produce_varc_table: false,
+            varc_rewritten: false,
             font: Arc::new(subset_font.clone()),
         });
 
@@ -18168,6 +18218,7 @@ mod tests {
             options_fingerprint: 0,
             skip_features: false,
             produce_varc_table: false,
+            varc_rewritten: false,
             font: Arc::new(subset_font.clone()),
         });
 
@@ -18255,6 +18306,7 @@ mod tests {
             options_fingerprint: 0,
             skip_features: false,
             produce_varc_table: false,
+            varc_rewritten: false,
             font: Arc::new(subset_font.clone()),
         });
 
@@ -20307,6 +20359,7 @@ mod tests {
             options_fingerprint: 0,
             skip_features: false,
             produce_varc_table: false,
+            varc_rewritten: false,
             font: cached_font,
         });
         // Ensure SUBSET_FONT_CACHE is None (exact L1 state in #337).
@@ -21022,6 +21075,7 @@ mod tests {
             options_fingerprint: 0,
             skip_features: false,
             produce_varc_table: false,
+            varc_rewritten: false,
             font: Arc::new(subset_font),
         });
 
@@ -21199,6 +21253,7 @@ mod tests {
             options_fingerprint: 0,
             skip_features: false,
             produce_varc_table: false,
+            varc_rewritten: false,
             font: Arc::new(baked_subset),
         });
 
@@ -21456,6 +21511,7 @@ mod tests {
             options_fingerprint: options_filter_fingerprint(&opts),
             skip_features: opts.skip_features,
             produce_varc_table: opts.produce_varc_table,
+            varc_rewritten: false,
             font: Arc::new(font),
         });
 
@@ -22642,6 +22698,7 @@ mod tests {
             options_fingerprint: options_filter_fingerprint(&CompilationOptions::default()),
             skip_features: true,
             produce_varc_table: false,
+            varc_rewritten: false,
             font: Arc::new(babelfont::Font::new()),
         };
 
@@ -23174,6 +23231,7 @@ mod tests {
             options_fingerprint: 0,
             skip_features: false,
             produce_varc_table: true,
+            varc_rewritten: false,
             font: Arc::new(font.clone()),
         });
 
@@ -23432,6 +23490,7 @@ mod tests {
             options_fingerprint: 0,
             skip_features: false,
             produce_varc_table: false,
+            varc_rewritten: false,
             font: arc,
         });
 
@@ -24793,6 +24852,7 @@ mod tests {
             options_fingerprint: 0,
             skip_features: false,
             produce_varc_table: true,
+            varc_rewritten: false,
             font: Arc::new(filtered_subset),
         });
         *SUBSET_FONT_CACHE.lock().unwrap() = None;
@@ -25116,6 +25176,7 @@ mod tests {
             options_fingerprint: options_filter_fingerprint(&opts),
             skip_features: opts.skip_features,
             produce_varc_table: opts.produce_varc_table,
+            varc_rewritten: false,
             font: Arc::new(filtered),
         });
 
@@ -25233,6 +25294,7 @@ mod tests {
             options_fingerprint: options_filter_fingerprint(&opts),
             skip_features: opts.skip_features,
             produce_varc_table: opts.produce_varc_table,
+            varc_rewritten: false,
             font: Arc::new(filtered),
         });
         let base_ttf =
@@ -26553,6 +26615,7 @@ mod tests {
             options_fingerprint: 0,
             skip_features: false,
             produce_varc_table: false,
+            varc_rewritten: false,
             font: Arc::new(filtered_font),
         });
 
@@ -27282,6 +27345,7 @@ mod tests {
             options_fingerprint: 0,
             skip_features: false,
             produce_varc_table: true,
+            varc_rewritten: false,
             font: Arc::new(filtered_font),
         });
 
@@ -31352,6 +31416,7 @@ mod tests {
             options_fingerprint: options_filter_fingerprint(&opts),
             skip_features: opts.skip_features,
             produce_varc_table: opts.produce_varc_table,
+            varc_rewritten: false,
             font: Arc::new(filtered_base),
         });
         *lock_unpoisoned(&LAST_COMPILED_TTF_CACHE) = Some(CompiledTtfCacheEntry {
@@ -31531,6 +31596,7 @@ mod tests {
             options_fingerprint: 0,
             skip_features: false,
             produce_varc_table: false,
+            varc_rewritten: false,
             font: Arc::new(subset_font),
         });
         *lock_unpoisoned(&LAST_COMPILED_TTF_CACHE) = Some(CompiledTtfCacheEntry {
@@ -31649,6 +31715,7 @@ mod tests {
             options_fingerprint: 0,
             skip_features: false,
             produce_varc_table: false,
+            varc_rewritten: false,
             font: Arc::new(subset_font),
         });
 
@@ -32082,6 +32149,7 @@ mod tests {
             options_fingerprint: 0,
             skip_features: false,
             produce_varc_table: false,
+            varc_rewritten: false,
             font: Arc::new(font_for_cache.clone()),
         });
 
@@ -32313,6 +32381,7 @@ mod tests {
             options_fingerprint: 0,
             skip_features: false,
             produce_varc_table: false,
+            varc_rewritten: false,
             font: Arc::new(font.clone()),
         });
 
@@ -32337,6 +32406,116 @@ mod tests {
         assert!(
             lock_unpoisoned(&FILTERED_FONT_CACHE).is_none(),
             "CW-63: component_axes change must invalidate FILTERED_FONT_CACHE"
+        );
+    }
+
+    #[test]
+    fn cw67_fail_closed_when_shared_active_font_is_populated_and_caches_are_cold() {
+        let _guard = clear_font_cache();
+        *lock_unpoisoned(&SUBSET_FONT_CACHE) = None;
+        *lock_unpoisoned(&FONT_CACHE) = None;
+        crate::model_bridge::SHARED_ACTIVE_FONT.store(None);
+
+        assert!(!subset_font_has_fip001_boolean("cold-key"));
+        assert!(!subset_font_has_unexported_component_dep("cold-key", &["A"]));
+
+        let shared = counterpunch_core::doc_store::SharedUnifiedFont {
+            header: Arc::new(babelfont::Font::new()),
+            glyphs: Vec::new(),
+            glyph_index: Arc::new(HashMap::new()),
+            glyph_universe: Arc::new(Vec::new()),
+            revision: 1,
+        };
+        crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(shared)));
+        assert!(
+            subset_font_has_fip001_boolean("cold-key"),
+            "CW-67: must fail closed when SHARED_ACTIVE_FONT is active and caches are cold"
+        );
+        assert!(
+            subset_font_has_unexported_component_dep("cold-key", &["A"]),
+            "CW-67: must fail closed for unexported component check when caches are cold"
+        );
+        crate::model_bridge::SHARED_ACTIVE_FONT.store(None);
+    }
+
+    #[test]
+    fn cw68_newly_present_referenced_component_clears_subset_font_cache() {
+        let _guard = clear_font_cache();
+        let mut font = babelfont::Font::new();
+        let mut m = babelfont::Master::new("Regular", "M1", babelfont::DesignLocation::new());
+        m.id = "M1".to_string();
+        font.masters.push(m);
+
+        // Subset currently holds composite `D` referencing missing component `A`.
+        let mut g_d = babelfont::Glyph::new("D");
+        let mut l_d = babelfont::Layer::new(500.0);
+        l_d.id = Some("M1".to_string());
+        l_d.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        l_d.shapes.push(babelfont::Shape::Component(babelfont::Component {
+            reference: SmolStr::new("A"),
+            transform: Default::default(),
+            location: Default::default(),
+            id: None,
+            format_specific: Default::default(),
+        }));
+        g_d.layers.push(l_d);
+        font.glyphs.push(g_d.clone());
+
+        let subset_epoch = SUBSET_CACHE_EPOCH.load(Ordering::Relaxed);
+        *lock_unpoisoned(&SUBSET_FONT_CACHE) =
+            Some(("cw68-subset".to_string(), subset_epoch, Arc::new(font.clone())));
+
+        // Now `A` arrives in `SHARED_ACTIVE_FONT` and is reported in `changed_glyphs`.
+        let mut g_a = babelfont::Glyph::new("A");
+        let mut l_a = babelfont::Layer::new(500.0);
+        l_a.id = Some("M1".to_string());
+        l_a.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        g_a.layers.push(l_a);
+
+        let mut header = font;
+        header.glyphs = babelfont::GlyphList::default();
+        let mut g_idx = HashMap::new();
+        g_idx.insert(SmolStr::new("D"), 0);
+        g_idx.insert(SmolStr::new("A"), 1);
+        let shared = counterpunch_core::doc_store::SharedUnifiedFont {
+            header: Arc::new(header),
+            glyphs: vec![Arc::new(g_d), Arc::new(g_a)],
+            glyph_index: Arc::new(g_idx),
+            glyph_universe: Arc::new(vec![SmolStr::new("D"), SmolStr::new("A")]),
+            revision: 2,
+        };
+        crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(shared)));
+        let _ = sync_shared_font_on_worker(r#"["A"]"#, false);
+        crate::model_bridge::SHARED_ACTIVE_FONT.store(None);
+        assert!(
+            lock_unpoisoned(&SUBSET_FONT_CACHE).is_none(),
+            "CW-68: newly present glyph `A` referenced by subset composite `D` must clear SUBSET_FONT_CACHE"
+        );
+    }
+
+    #[test]
+    fn cw69_varc_rewritten_entry_requires_produce_varc_table() {
+        let entry = FilteredFontCacheEntry {
+            subset_key: "cw69".to_string(),
+            filter_epoch: 1,
+            cache_epoch: 1,
+            options_fingerprint: options_filter_fingerprint(&CompilationOptions::default()),
+            skip_features: false,
+            produce_varc_table: true,
+            varc_rewritten: true,
+            font: Arc::new(babelfont::Font::new()),
+        };
+        let mut req_varc_off = CompilationOptions::default();
+        req_varc_off.produce_varc_table = false;
+        assert!(
+            !filtered_font_options_compatible(&entry, &req_varc_off),
+            "CW-69: varc_rewritten entry must NOT satisfy produce_varc_table=false request"
+        );
+        let mut req_varc_on = CompilationOptions::default();
+        req_varc_on.produce_varc_table = true;
+        assert!(
+            filtered_font_options_compatible(&entry, &req_varc_on),
+            "CW-69: varc_rewritten entry must satisfy produce_varc_table=true request"
         );
     }
 }

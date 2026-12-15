@@ -1,4 +1,3 @@
-import { mergeYjsUpdates } from './rust-yrs';
 import { isCollabTraceOn, recordCollabTrace } from './collab-trace';
 import { BrokenDocumentError, ClockGapError } from './yjs-update-integrity';
 import { assertEncodableDocumentState } from './cloud-document-encode-gate';
@@ -1341,25 +1340,6 @@ export function collectContiguousTailUpdates(
     updates: readonly Uint8Array[]
 ): Uint8Array[] {
     return updates.filter((part) => part.byteLength > 0);
-}
-
-/**
- * Merge contiguous non-empty tail updates into one atomic Yjs update so a
- * parted geometry edit (whose topology and node/shape maps were split across
- * adjacent room rows) never triggers `DrawingGeometryIntegrityError`
- * mid-application. Falls back to per-part application if synthetic non-Yjs
- * test bytes cannot be merged by `Y.mergeUpdates`.
- */
-export function mergeContiguousTailUpdates(
-    updates: readonly Uint8Array[]
-): Uint8Array[] {
-    const nonEmpty = updates.filter((part) => part.byteLength > 0);
-    if (nonEmpty.length <= 1) return nonEmpty;
-    try {
-        return [mergeYjsUpdates(nonEmpty)];
-    } catch {
-        return nonEmpty;
-    }
 }
 
 type ApplyDocumentCatchUpWithOptions = (
