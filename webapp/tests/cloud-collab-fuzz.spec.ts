@@ -24813,6 +24813,33 @@ test.describe('cloud collaboration fuzz', () => {
                 // keyboard-sidebearing refusal, PM-391) catch
                 // ReadOnlyFontError cleanly without throwing, aborting the
                 // remote rebuild, or leaking preview state.
+                // Arm I first (sidebearing keydown can do synchronous cascade
+                // work), then arm L2, then immediately pause I in a tiny RPC so
+                // neither window's 1000ms keyboard preview debounce can fire
+                // before read-only pause arrives on both I and L2.
+                const iArmedKind = await iPage.evaluate(() => {
+                    const w = window as any;
+                    const oe = w.glyphCanvas?.outlineEditor;
+                    const canvas = w.glyphCanvas?.canvas;
+                    oe.selectedPoints = [];
+                    oe.selectedAnchors = [];
+                    oe.selectedComponents = [];
+                    oe.selectedGuideHandle = null;
+                    oe.selectedSidebearingHandle = {
+                        side: 'right',
+                        editable: true
+                    };
+                    canvas.dispatchEvent(
+                        new KeyboardEvent('keydown', {
+                            key: 'ArrowRight',
+                            code: 'ArrowRight',
+                            shiftKey: true,
+                            bubbles: true,
+                            cancelable: true
+                        })
+                    );
+                    return oe?.keyboardPreviewCommitState?.kind ?? null;
+                });
                 const l2Armed = await l2Page.evaluate(() => {
                     const w = window as any;
                     const oe = w.glyphCanvas?.outlineEditor;
@@ -24842,34 +24869,9 @@ test.describe('cloud collaboration fuzz', () => {
                             oe?.keyboardPreviewCommitState?.kind ?? null
                     };
                 });
-                let iArmedKind: string | null = null;
                 try {
-                    iArmedKind = await iPage.evaluate(() => {
+                    await iPage.evaluate(() => {
                         const w = window as any;
-                        const oe = w.glyphCanvas?.outlineEditor;
-                        const canvas = w.glyphCanvas?.canvas;
-                        oe.selectedPoints = [];
-                        oe.selectedAnchors = [];
-                        oe.selectedComponents = [];
-                        oe.selectedGuideHandle = null;
-                        oe.selectedSidebearingHandle = {
-                            side: 'right',
-                            editable: true
-                        };
-                        canvas.dispatchEvent(
-                            new KeyboardEvent('keydown', {
-                                key: 'ArrowRight',
-                                code: 'ArrowRight',
-                                shiftKey: true,
-                                bubbles: true,
-                                cancelable: true
-                            })
-                        );
-                        const armed =
-                            oe?.keyboardPreviewCommitState?.kind ?? null;
-                        // Pause immediately in the same synchronous tick so
-                        // neither I's nor L2's debounced keyboard preview timer
-                        // can fire before read-only pause arrives.
                         const plugin = w.cloudPlugin;
                         if (!plugin?._offlineEditLimit) {
                             throw new Error(
@@ -24880,7 +24882,6 @@ test.describe('cloud collaboration fuzz', () => {
                         plugin._reloadWindow = () => {};
                         plugin._offlineEditLimit.noteStatus('disconnected');
                         plugin._offlineEditLimit._pause();
-                        return armed;
                     });
                     expect(
                         l2Armed.x0,
