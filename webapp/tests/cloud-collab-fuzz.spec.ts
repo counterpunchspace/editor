@@ -30239,30 +30239,45 @@ test.describe('cloud collaboration fuzz', () => {
                 ).toBe(true);
 
                 try {
-                    // PM-8 / FH-10: Seed drawing.format_specific['com.counterpunch.pm8']
-                    // on beh-ar/M1 so we assert it survives the keyboard-preview commit.
-                    await mainPage.evaluate((glyphName) => {
+                    // PM-8 / FH-10 / FH-12: Commit drawing.format_specific['com.counterpunch.pm8']
+                    // on beh-ar/M1 in a settled transaction, then leave editor
+                    // drawingData.format_specific = {} (the DrawingDataNormalizer
+                    // default) so we truly exercise PM-8 during the keyboard burst.
+                    await mainPage.evaluate(async (glyphName) => {
                         const w = window as any;
+                        const bridge = w.patchSyncEngine;
                         const drawing = w.currentFontModel
                             ?.findGlyph?.(glyphName)
                             ?.findDrawingById?.('M1');
-                        if (!drawing) {
+                        if (!drawing || !bridge) {
                             throw new Error(
-                                `PM-8: missing ${glyphName}/M1 drawing`
+                                `PM-8: missing ${glyphName}/M1 drawing or bridge`
                             );
                         }
-                        drawing.format_specific = {
-                            ...(drawing.format_specific ?? {}),
-                            'com.counterpunch.pm8': 'kept'
-                        };
-                        const oe = w.glyphCanvas?.outlineEditor;
-                        if (oe?.drawingData && oe.selectedDrawingId === 'M1') {
-                            oe.drawingData.format_specific = {
-                                ...(oe.drawingData.format_specific ?? {}),
+                        bridge.beginTransaction(
+                            'Fuzz PM-8 seed format_specific',
+                            null,
+                            {
+                                compileChangeSource: 'outline-edit',
+                                compileEditType: null
+                            }
+                        );
+                        try {
+                            drawing.format_specific = {
+                                ...(drawing.format_specific ?? {}),
                                 'com.counterpunch.pm8': 'kept'
                             };
+                        } finally {
+                            bridge.endTransaction();
+                        }
+                        bridge._cloudHold?.flushAll?.();
+                        await bridge.waitForPendingCloudCommits?.();
+                        const oe = w.glyphCanvas?.outlineEditor;
+                        if (oe?.drawingData && oe.selectedDrawingId === 'M1') {
+                            oe.drawingData.format_specific = {};
                         }
                     }, kbdGlyph);
+                    await waitForCloudLiveIdle(mainPage, 15000);
 
                     // ── Part A: multi-key burst + linked endLivePreview + 1-step undo ──
                     record(
