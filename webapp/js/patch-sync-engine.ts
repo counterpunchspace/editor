@@ -20125,6 +20125,24 @@ export class PatchSyncEngine {
                     )
                 )
             );
+            // CT-6: Record newly added drawing IDs in `layerOrder` so `yrs`
+            // (unordered HashMap iteration) preserves exact insertion order and
+            // OpenType FeatureVariations rule precedence across peers and undo.
+            const existingOrder = glyphMap.get('layerOrder');
+            if (existingOrder instanceof Y.Array) {
+                if (!existingOrder.toArray().includes(drawingId)) {
+                    existingOrder.push([drawingId]);
+                }
+            } else {
+                const orderArr = new Y.Array<string>();
+                const seedIds: string[] = [];
+                drawingsMap.forEach((_v: unknown, key: string) => {
+                    if (key !== drawingId) seedIds.push(key);
+                });
+                seedIds.push(drawingId);
+                orderArr.push(seedIds);
+                glyphMap.set('layerOrder', orderArr);
+            }
             return;
         }
         const drawingMap = existingDrawingMap;
