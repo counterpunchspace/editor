@@ -18032,8 +18032,40 @@ test.describe('cloud collaboration fuzz', () => {
                 const sparseTombName = 'fuzz.sparse_tomb';
                 const sparseRenFrom = 'fuzz.sparse_ren1';
                 const sparseRenTo = 'fuzz.sparse_ren2';
-                const qWidthBeforeSparse = (snapshot.glyphs['q'] as any)?.M1
-                    ?.width as number | undefined;
+                // FH-14: Random Phase 1 `component-add` steps on `q/M1` can
+                // trigger `enableAutomaticCompositionIfEligible()`, turning
+                // `q/M1` into an automatically aligned composite whose width is
+                // locked by recomposition (making O2's `+9` width edit below a
+                // 0-diff no-op with no undo history). Disable automatic
+                // alignment on `M` first when needed so O2's single `+9` width
+                // edit is guaranteed to commit and undo back to
+                // `qWidthBeforeSparse`.
+                const qAutoAligned = await o2Page.evaluate(() => {
+                    const drawing = (window as any).currentFontModel
+                        ?.findGlyph?.('q')
+                        ?.findDrawingById?.('M1');
+                    return drawing?.isAutomaticAlignedDrawing?.() === true;
+                });
+                if (qAutoAligned) {
+                    record(
+                        'sparse eviction (FH-14): M disables Phase-1 automatic alignment on q/M1 before O2 width edit'
+                    );
+                    await applyFuzzEdit(mainPage, {
+                        kind: 'align',
+                        glyph: 'q',
+                        master: 'M1',
+                        automatic: false
+                    });
+                    await converge('after FH-14 q/M1 manual alignment', 60000, {
+                        expectChange: true
+                    });
+                }
+                const qWidthBeforeSparse = await o2Page.evaluate(() => {
+                    const w = (window as any).currentFontModel
+                        ?.findGlyph?.('q')
+                        ?.findDrawingById?.('M1')?.width;
+                    return typeof w === 'number' ? w : undefined;
+                });
                 record(
                     'sparse eviction: O2 commits q/M1 width edit and M adds temp glyphs for sparse tombstone/rename check'
                 );
