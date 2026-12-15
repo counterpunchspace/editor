@@ -37,6 +37,27 @@ During a frozen-build clean streak (`0 P0 / 0 P1` already confirmed on `HEAD`):
 
 ---
 
+### Parallel Worktree, Isolated Dev Servers & Automatic Clean-Tree Two-Way Sync
+
+So the user can work normally on `main` in `/Users/yanone/Code/Counterpunch/editor` while refinement cycles run continuously in parallel:
+
+- **Dedicated git worktree & branch:** All refinement audits, edits, builds, commits, and fuzzing run inside `/Users/yanone/Code/Counterpunch/editor-refinement` on branch `refinement/continuous` (with its own `webapp/node_modules`, `webapp/wasm-dist/`, `webapp/build/`, and Cargo `target/`, while sharing `sccache` across worktrees).
+- **Completely isolated dev servers & ports (zero collision with `main`’s `8000` / `8788` / `8787`):**
+  - Launch `/Users/yanone/Code/Counterpunch/dev-servers-refinement.mjs` (logs in `.dev-logs-refinement/`):
+    - **Refinement Collab:** `http://localhost:8797` (`--inspector-port 9237 --persist-to .wrangler/state-refinement`)
+    - **Refinement Website:** `https://localhost:8798` (`--inspector-port 9238 --persist-to .wrangler/state-refinement --binding ROOM_WORKER_URL=http://localhost:8797`)
+  - **Refinement Editor (served per-run by `fuzz:replay`):** `https://localhost:9102` and `https://localhost:9103` (inside the CORS-allowed `9100..9109` range), invoked with:
+    `CLOUD_COLLAB_WEBSITE_URL=https://localhost:8798 CLOUD_COLLAB_ROOM_URL=http://localhost:8797 npm run fuzz:replay -- ... --port 9102` (and `--port 9103` for the second 2-wide slot).
+- **Adaptive 1-wide / 2-wide concurrency stays on auto:** Check `memory_pressure` before each wave — run **2-wide** (`:9102` + `:9103`) whenever free RAM `>= 40%`, and drop to **1-wide** (`:9102`) if `< 40%`.
+- **Automatic clean-tree two-way sync at every cycle boundary:**
+  1. **Start of every cycle (`main` → `refinement/continuous` — always safe):** Run `git merge --no-edit main` inside `editor-refinement` to absorb any new commits on `main` (git only reads `main`’s committed `HEAD`, never uncommitted WIP in `editor/`).
+  2. **Hot-file avoidance:** Read `git -C /Users/yanone/Code/Counterpunch/editor status --short` (read-only) at cycle start; skip **Gate B** refactors/simplifications on files the user currently has uncommitted edits in on `main` so future merges stay conflict-free.
+  3. **End of every 4/4 × 375 green cycle (`refinement/continuous` → `main` — clean-tree guarded):** Check `git -C /Users/yanone/Code/Counterpunch/editor status --porcelain` (ignoring `webapp/wasm-dist/`).
+     - **If `editor/` is clean:** Automatically run `git -C /Users/yanone/Code/Counterpunch/editor merge --ff-only refinement/continuous`, and if Rust changed, copy `editor-refinement/webapp/wasm-dist/` to `editor/webapp/wasm-dist/` so `main`’s dev server stays in sync.
+     - **If `editor/` is dirty (uncommitted work):** Never touch `editor/` (never `git stash` or `git merge` under live edits); defer the fast-forward and note it in the cycle summary so the next clean boundary fast-forwards automatically.
+
+---
+
 ### Fresh Start & Cycle 1 Kickoff
 
 - **Fresh bug ledger:** Start a brand-new `scratch/fix-ledger.md` in this conversation’s scratch directory (do **not** carry over the pre-rewrite JS-era ledger). Seed its header with the **Non-Negotiable Invariants** below and start fresh ID counters (`CT-1`, `PM-1`, `CW-1`, `FH-1`).
