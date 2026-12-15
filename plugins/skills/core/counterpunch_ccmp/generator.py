@@ -19,24 +19,24 @@ class CcmpFeatureGenerator:
         {
             "id": "composition_output",
             "type": "radio",
-            "label": "Composition output for new glyphs",
-            "help": "For letters that Counterpunch can build from other glyphs, such as Ä from A and ¨. Glyphs already in the font don’t change. To change one later, right-click it in the glyph overview.",
+            "label": "How new composite letters are built",
+            "help": "Saved per font and shared with Manage Languages. Applies only to newly added composite letters (such as Ä from A and ¨) — glyphs already in the font are never changed, so mixed fonts stay untouched. To convert an existing glyph later, right-click it in the glyph overview.",
             "target": "add-glyphs",
             "options": [
                 {
                     "value": "ccmp",
                     "label": "On-the-fly Composition (ccmp)",
-                    "help": "You draw and maintain only the base shapes. Counterpunch and most apps put the complete letters together from them on-the-fly, so you have fewer glyphs to look after. Coming soon: optionally export a font from this with every letter built as components, for apps that can’t put them together.",
+                    "help": "You draw and maintain only the base shapes and marks. Counterpunch writes a managed ccmp rule so apps assemble complete letters on the fly — fewer glyphs to maintain. Coming soon: optionally export a font with every letter built as components for apps that can’t assemble them.",
                 },
                 {
                     "value": "materialized",
                     "label": "Components",
-                    "help": "Each letter, and each of its joining forms, is its own glyph in the font. They are built from components that point to the base shapes. The result is the same, but you have more glyphs to look after.",
+                    "help": "Each accented letter or joining form is added as its own glyph built from automatic components pointing to the base shapes. The visual result is the same, with more glyphs to maintain.",
                 },
                 {
                     "value": "none",
                     "label": "Empty",
-                    "help": "The new glyph has nothing in it, and no parts are added. You draw it yourself.",
+                    "help": "Adds an empty glyph with no components or supporting parts, so you can draw it yourself from scratch.",
                 },
             ],
             "default": "ccmp",

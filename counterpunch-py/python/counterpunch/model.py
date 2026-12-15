@@ -1011,6 +1011,11 @@ class Font(_HandleProxy):
         return json.loads(raw) if raw is not None else None
     def toJSONString(self) -> str: return _core.to_json_string(self._handle)
 
+    def expandStrokes(self, remove_overlaps: bool = True) -> None:
+        _core.expand_strokes(self._handle, bool(remove_overlaps))
+
+    expand_strokes = expandStrokes
+
     def compile(
         self, *, subset: Iterable[str] | None = None, skip_features: bool = False,
         produce_varc_table: bool = False, feature_overlay: str | None = None,

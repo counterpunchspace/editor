@@ -29,8 +29,10 @@ PACKAGES = (
             "composition.py",
             "generator.py",
             "anchor_definitions.py",
+            "standin.py",
             "data/anchors.json",
             "data/overrides.json",
+            "data/latin.babelfont",
         ],
         "entry_points": (
             "[counterpunch_composition_plugins]\n"
@@ -38,6 +40,57 @@ PACKAGES = (
             "\n"
             "[counterpunch_feature_plugins]\n"
             "smallcaps = counterpunch_latin:LatinSmallCapsGenerator\n"
+        ),
+    },
+    {
+        "name": "counterpunch_lcg",
+        "distribution": "counterpunch-lcg",
+        "version": "1.0.0",
+        "root": EDITOR / "plugins" / "skills" / "lcg" / "counterpunch_lcg",
+        "files": ["__init__.py", "generator.py"],
+        "entry_points": (
+            "[counterpunch_feature_plugins]\n"
+            "lcg_figures = counterpunch_lcg:LCGFiguresGenerator\n"
+            "lcg_zero = counterpunch_lcg:LCGZeroGenerator\n"
+            "lcg_fractions = counterpunch_lcg:LCGFractionsGenerator\n"
+            "lcg_scripts = counterpunch_lcg:LCGScriptsGenerator\n"
+            "lcg_case = counterpunch_lcg:LCGCaseGenerator\n"
+            "lcg_smallcaps = counterpunch_lcg:LCGSmallCapsGenerator\n"
+            "lcg_locl = counterpunch_lcg:LCGLoclGenerator\n"
+        ),
+    },
+    {
+        "name": "counterpunch_cyrillic",
+        "distribution": "counterpunch-cyrillic",
+        "version": "1.0.0",
+        "root": EDITOR / "plugins" / "skills" / "cyrillic" / "counterpunch_cyrillic",
+        "skill": {
+            "entryPoint": "cyrillic",
+            "pluginId": "space.counterpunch.cyrillic",
+            "name": "Cyrillic Skill",
+            "description": "Builds accented Cyrillic letters from base letters and marks, and supports East Slavic, Bulgarian, Serbian, and Macedonian regional styles.",
+        },
+        "files": ["__init__.py", "composition.py", "standin.py", "data/cyrillic.babelfont"],
+        "entry_points": (
+            "[counterpunch_composition_plugins]\n"
+            "cyrillic = counterpunch_cyrillic:CyrillicCompositionProvider\n"
+        ),
+    },
+    {
+        "name": "counterpunch_greek",
+        "distribution": "counterpunch-greek",
+        "version": "1.0.0",
+        "root": EDITOR / "plugins" / "skills" / "greek" / "counterpunch_greek",
+        "skill": {
+            "entryPoint": "greek",
+            "pluginId": "space.counterpunch.greek",
+            "name": "Greek Skill",
+            "description": "Builds accented monotonic and polytonic Greek letters from base letters and marks.",
+        },
+        "files": ["__init__.py", "composition.py", "standin.py", "data/greek.babelfont"],
+        "entry_points": (
+            "[counterpunch_composition_plugins]\n"
+            "greek = counterpunch_greek:GreekCompositionProvider\n"
         ),
     },
     {

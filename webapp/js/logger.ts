@@ -54,6 +54,7 @@ export const FACILITY_REGISTRY: Record<string, boolean> = {
     LocalSparseHydrator: false,
     FontWindows: false,
     Launcher: false,
+    ManageLanguages: false,
     GitHubPlugins: false,
     GlyphCanvas: false,
     GlyphData: false,

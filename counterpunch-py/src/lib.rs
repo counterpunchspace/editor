@@ -195,6 +195,14 @@ fn save_font(handle: u32, target_path: Option<&str>) -> PyResult<Option<String>>
 arena_pyfn!(fn to_json_string(handle: u32) -> String);
 
 #[pyfunction]
+#[pyo3(signature = (handle, remove_overlaps=true))]
+fn expand_strokes(handle: u32, remove_overlaps: bool) -> PyResult<()> {
+    lock_arena()
+        .expand_strokes(FontHandle(handle), remove_overlaps)
+        .map_err(map_err)
+}
+
+#[pyfunction]
 fn dirty_report_json(handle: u32) -> PyResult<String> {
     let r = lock_arena()
         .dirty_report(FontHandle(handle))
@@ -726,5 +734,6 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(split_yjs_update, m)?)?;
     m.add_function(wrap_pyfunction!(decode_collab_live_frames_py, m)?)?;
     m.add_function(wrap_pyfunction!(parse_cpk1_pack_with_receipts_py, m)?)?;
+    m.add_function(wrap_pyfunction!(expand_strokes, m)?)?;
     Ok(())
 }

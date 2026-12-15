@@ -23,6 +23,7 @@ import type { FindGlyphDialog } from './find-glyph-dialog';
 import type { GlyphDataIndex } from './glyph-data';
 import type { QaCorpusIndex } from './auto-qa/auto-qa-corpus';
 import type { AddGlyphsDialog } from './add-glyphs-dialog';
+import type { ManageLanguagesDialog } from './manage-languages-dialog';
 import type { RenameGlyphsDialog } from './rename-glyphs-dialog';
 import type { DeleteGlyphsDialog } from './delete-glyphs-dialog';
 import type { KerningEditorDialog } from './kerning-editor-dialog';
@@ -393,6 +394,7 @@ declare global {
         glyphDataIndex: GlyphDataIndex;
         qaCorpusIndex: QaCorpusIndex;
         addGlyphsDialog: AddGlyphsDialog;
+        manageLanguagesDialog: ManageLanguagesDialog;
         __featureGeneratorDiagnostics?: {
             entries: Array<{
                 trigger: string;

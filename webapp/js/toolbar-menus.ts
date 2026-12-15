@@ -28,6 +28,11 @@ import {
     getLastRunPythonScript
 } from './run-python-script-dialog';
 import './add-glyphs-dialog';
+import {
+    getMissingLanguageReport,
+    onMissingLanguageReport,
+    refreshLanguageNotifications
+} from './manage-languages-dialog';
 import './rename-glyphs-dialog';
 import './delete-glyphs-dialog';
 import './kerning-editor-dialog';
@@ -45,6 +50,8 @@ type ToolbarMenuItem = {
     shortcut?: string;
     disabled?: boolean;
     separator?: boolean;
+    hasDot?: boolean;
+    dotTitle?: string;
     children?: ToolbarMenuItem[];
     action?: () => Promise<void>;
 };
@@ -70,12 +77,16 @@ function createMenuItemsHtml(items: ToolbarMenuItem[], prefix = ''): string {
                 : '';
 
             const iconHtml = `<span class="material-symbols-outlined">${escapeHtml(item.icon)}</span>`;
+            const dotHtml = item.hasDot
+                ? `<span class="menu-notification-dot" title="${escapeHtml(item.dotTitle || '')}"></span>`
+                : '';
 
             const submenuAria = item.children ? ' aria-expanded="false"' : '';
             return `
                 <div class="plugin-menu-item toolbar-menu-item${disabledClass}${submenuClass}" data-menu-id="${menuId}" data-label="${escapeHtml(item.label)}"${submenuAria}>
                     ${iconHtml}
                     <span>${escapeHtml(item.label)}</span>
+                    ${dotHtml}
                     ${renderedShortcut}
                     ${renderedSubmenu}
                 </div>
@@ -272,14 +283,44 @@ function canReplaceSelectedPathsInPlace(): boolean {
     return true;
 }
 
+function languageDotTitle(
+    report: ReturnType<typeof getMissingLanguageReport>
+): string {
+    const parts: string[] = [];
+    if (report.setupCount > 0) {
+        parts.push(
+            `${report.setupCount} thing${report.setupCount === 1 ? '' : 's'} to set up`
+        );
+    }
+    if (report.totalChars > 0) {
+        parts.push(
+            `${report.totalChars} missing character${report.totalChars === 1 ? '' : 's'} for your chosen languages`
+        );
+    }
+    return parts.join(' · ');
+}
+
 function getFontMenuItems(): ToolbarMenuItem[] {
     const hasFontOpen = !!window.fontManager?.currentFont;
     const hasGlyphSelection =
         (window.glyphOverviewInstance?.getSelectedGlyphNames?.().length || 0) >
         0;
+    const report = getMissingLanguageReport();
     return [
         {
-            label: 'Add Glyph(s)…',
+            label: 'Manage Languages…',
+            icon: 'translate',
+            disabled: !hasFontOpen,
+            hasDot: hasFontOpen && report.needsAttention,
+            dotTitle: report.needsAttention
+                ? languageDotTitle(report)
+                : undefined,
+            action: async () => {
+                await window.manageLanguagesDialog?.open();
+            }
+        },
+        {
+            label: 'Manage Character Sets…',
             icon: 'add_circle',
             shortcut: `⌘${MENU_SHIFT_SYMBOL}G`,
             disabled: !hasFontOpen,
@@ -742,8 +783,37 @@ function initToolbarMenus(): void {
     createToolbarMenu(
         'toolbar-font-menu-btn',
         'toolbar-font-menu-backdrop',
-        getFontMenuItems
+        getFontMenuItems,
+        () => refreshLanguageNotifications().then(() => undefined)
     );
+    const fontMenuBtn = document.getElementById('toolbar-font-menu-btn');
+    if (fontMenuBtn) {
+        const dot = document.createElement('span');
+        dot.className = 'menu-notification-dot';
+        dot.hidden = true;
+        const chevron = fontMenuBtn.querySelector('.material-symbols-outlined');
+        if (chevron) {
+            fontMenuBtn.insertBefore(dot, chevron);
+        } else {
+            fontMenuBtn.appendChild(dot);
+        }
+        onMissingLanguageReport((report) => {
+            const hasFont = !!(
+                window.currentFontModel || window.fontManager?.currentFont
+            );
+            dot.hidden = !hasFont || !report.needsAttention;
+            dot.title = report.needsAttention ? languageDotTitle(report) : '';
+        });
+        const scheduleRefresh = () => {
+            void refreshLanguageNotifications();
+        };
+        window.addEventListener('fontReady', scheduleRefresh);
+        window.addEventListener('fontInteractiveReady', scheduleRefresh);
+        window.addEventListener('fontModelReady', scheduleRefresh);
+        window.addEventListener('fontLoaded', scheduleRefresh);
+        window.addEventListener('glyphChanged', scheduleRefresh);
+        scheduleRefresh();
+    }
     createToolbarMenu(
         'toolbar-window-menu-btn',
         'toolbar-window-menu-backdrop',

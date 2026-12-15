@@ -15,6 +15,7 @@ from importlib.resources import files
 from typing import Any
 
 from counterpunch_latin.anchor_definitions import DEFINED_ANCHOR_NAMES, position_anchor
+from counterpunch_latin.standin import StandInFontSource
 
 Lookup = Callable[[int], dict[str, Any] | None]
 
@@ -23,6 +24,7 @@ class LatinCompositionProvider:
     provider_id = "space.counterpunch.latin"
     capability = "composition:latin:default"
     claims = {"writing_scripts": ["Latin"]}
+    inherits = ["space.counterpunch.lcg"]
     version = "1.0.0"
 
     def __init__(self) -> None:
@@ -33,6 +35,12 @@ class LatinCompositionProvider:
             int(codepoint): components for codepoint, components in overrides.items()
         }
         self._anchors = anchors
+        self._standin: StandInFontSource | None = None
+
+    def drawings(self, names: list[str]) -> dict[str, Any]:
+        if self._standin is None:
+            self._standin = StandInFontSource("counterpunch_latin", "latin.babelfont")
+        return self._standin.drawings(names)
 
     def recipe(self, codepoint: int, lookup: Lookup) -> dict[str, Any] | None:
         record = lookup(int(codepoint))
