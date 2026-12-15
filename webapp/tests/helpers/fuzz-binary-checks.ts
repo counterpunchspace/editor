@@ -3516,6 +3516,30 @@ export async function collectBinaryFacts(
                     } else {
                         paths = plain(drawing.getAllPaths?.() ?? []);
                     }
+                    // FH-11: Match compile-time automatic left sidebearing
+                    // offset baking (`compile.rs:bake_automatic_sidebearing_offset_on_layer`
+                    // & `Drawing.toCompileJSON()`). Resting model shapes stay
+                    // unshifted while compiled binaries shift by `leftDelta`.
+                    if (
+                        Array.isArray(paths) &&
+                        drawing.isAutomaticAlignedDrawing?.()
+                    ) {
+                        const leftDelta = Number(
+                            drawing.getAutomaticSidebearingAdjustment?.(
+                                'left'
+                            ) ?? 0
+                        );
+                        if (Number.isFinite(leftDelta) && leftDelta !== 0) {
+                            for (const p of paths) {
+                                if (!Array.isArray(p?.nodes)) continue;
+                                for (const node of p.nodes) {
+                                    if (node && typeof node.x === 'number') {
+                                        node.x += leftDelta;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 } catch {
                     paths = null;
                 }
