@@ -6412,7 +6412,8 @@ test.describe('cloud collaboration fuzz', () => {
                         for (const drawing of qGlyph?.drawings ?? []) {
                             const shapes = drawing.shapes ?? [];
                             for (let i = shapes.length - 1; i >= 0; i--) {
-                                const comp = shapes[i]?.asComponent?.();
+                                if (!shapes[i]?.isComponent?.()) continue;
+                                const comp = shapes[i].asComponent();
                                 if (comp?.reference === helper) {
                                     drawing.removeShape(i);
                                 }
