@@ -3711,7 +3711,7 @@ fn apply_filter_pipeline_inner(
 
     drop_incompatible_paths_and_components(&mut filtered, options)?;
 
-    if options.produce_varc_table {
+    if options.produce_varc_table && counterpunch_core::compile::font_has_smart_composites(&filtered) {
         RewriteSmartAxes
             .apply(&mut filtered)
             .map_err(|e| JsValue::from_str(&format!("RewriteSmartAxes failed: {:?}", e)))?;
@@ -32193,6 +32193,97 @@ mod tests {
             patched_gpos.as_bytes(),
             expected_gpos.as_bytes(),
             "CW-55: omitting `anchors` in sparse JSON overlay must preserve existing anchors in GPOS"
+        );
+    }
+
+    #[test]
+    fn cw61_editing_varc_true_decomposes_unexported_helper_identically_to_export() {
+        let mut font = babelfont::Font::new();
+        font.upm = 1000;
+        let mut m = babelfont::Master::new("Regular", "M1", babelfont::DesignLocation::new());
+        m.id = "M1".to_string();
+        font.masters.push(m);
+
+        let rect_glyph = |name: &str, x0: f64, x1: f64| {
+            let mut g = babelfont::Glyph::new(name);
+            g.exported = true;
+            let mut l = babelfont::Layer::new(500.0);
+            l.id = Some("M1".to_string());
+            l.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+            l.shapes.push(babelfont::Shape::Path(babelfont::Path {
+                nodes: vec![
+                    babelfont::Node { x: x0, y: 0.0, nodetype: babelfont::NodeType::Line, smooth: false, ..Default::default() },
+                    babelfont::Node { x: x1, y: 0.0, nodetype: babelfont::NodeType::Line, smooth: false, ..Default::default() },
+                    babelfont::Node { x: x1, y: 500.0, nodetype: babelfont::NodeType::Line, smooth: false, ..Default::default() },
+                    babelfont::Node { x: x0, y: 500.0, nodetype: babelfont::NodeType::Line, smooth: false, ..Default::default() },
+                ],
+                closed: true,
+                ..Default::default()
+            }));
+            g.layers.push(l);
+            g
+        };
+
+        font.glyphs.push(rect_glyph("a", 60.0, 440.0));
+        font.glyphs.push(rect_glyph("o", 60.0, 480.0));
+        font.glyphs.push(rect_glyph("l", 70.0, 180.0));
+
+        let mut helper = babelfont::Glyph::new("fuzz.unexp_helper");
+        helper.exported = false;
+        let mut l_helper = babelfont::Layer::new(500.0);
+        l_helper.id = Some("M1".to_string());
+        l_helper.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        l_helper.shapes.push(babelfont::Shape::Component(babelfont::Component {
+            reference: SmolStr::new("a"),
+            transform: Default::default(),
+            location: Default::default(),
+            id: None,
+            format_specific: Default::default(),
+        }));
+        helper.layers.push(l_helper);
+        font.glyphs.push(helper);
+
+        let mut g_q = babelfont::Glyph::new("q");
+        g_q.exported = true;
+        let mut l_q = babelfont::Layer::new(700.0);
+        l_q.id = Some("M1".to_string());
+        l_q.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        for comp_ref in ["o", "l", "fuzz.unexp_helper"] {
+            l_q.shapes.push(babelfont::Shape::Component(babelfont::Component {
+                reference: SmolStr::new(comp_ref),
+                transform: Default::default(),
+                location: Default::default(),
+                id: None,
+                format_specific: Default::default(),
+            }));
+        }
+        g_q.layers.push(l_q);
+        font.glyphs.push(g_q);
+
+        let mut editing_opts = CompilationOptions::default();
+        editing_opts.produce_varc_table = true;
+        editing_opts.drop_incompatible_paths = true;
+
+        let mut export_opts = CompilationOptions::default();
+        export_opts.produce_varc_table = false;
+        export_opts.drop_incompatible_paths = false;
+
+        let filtered_editing =
+            apply_filter_pipeline_owned(font.clone(), &editing_opts, false).expect("editing filter");
+        let filtered_export =
+            apply_filter_pipeline_owned(font, &export_opts, false).expect("export filter");
+
+        assert!(
+            filtered_editing.glyphs.get("fuzz.unexp_helper").is_none(),
+            "CW-61: editing filter must decompose and drop unexported helper when font has no smart composites"
+        );
+        assert!(filtered_export.glyphs.get("fuzz.unexp_helper").is_none());
+        let editing_q = &filtered_editing.glyphs.get("q").unwrap().layers[0].shapes;
+        let export_q = &filtered_export.glyphs.get("q").unwrap().layers[0].shapes;
+        assert_eq!(
+            serde_json::to_value(editing_q).unwrap(),
+            serde_json::to_value(export_q).unwrap(),
+            "CW-61: editing and export filtered shapes for `q` must match identically"
         );
     }
 }

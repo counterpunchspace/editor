@@ -231,6 +231,14 @@ pub fn sanitize_dangling_axis_references(font: &mut babelfont::Font) {
     }
 }
 
+/// Return `true` when `font` defines any smart component axes or smart composite
+/// layers that require `RewriteSmartAxes` for VARC export (CW-61).
+pub fn font_has_smart_composites(font: &babelfont::Font) -> bool {
+    font.glyphs.iter().any(|g| {
+        !g.component_axes.is_empty() || g.layers.iter().any(|l| l.is_smart_composite())
+    })
+}
+
 pub fn can_compile_already_filtered(font: &babelfont::Font, options: &CompilationOptions) -> bool {
     if !font.cross_axis_mappings.is_empty() || !font.variation_sequences.is_empty() {
         return false;
@@ -313,7 +321,7 @@ pub fn compile_materialized_font(
         .apply(&mut font)
         .map_err(|e| CoreError::Compile(format!("DropIncompatiblePaths failed: {e:?}")))?;
 
-    if request.produce_varc_table {
+    if request.produce_varc_table && font_has_smart_composites(&font) {
         RewriteSmartAxes
             .apply(&mut font)
             .map_err(|e| CoreError::Compile(format!("RewriteSmartAxes failed: {e:?}")))?;
