@@ -35164,6 +35164,9 @@ test.describe('cloud collaboration fuzz', () => {
                     // preview + commit on `a/M1` right before the single
                     // existing checkAll() so any stale drag-commit overlap is
                     // caught with zero extra checkAll() calls.
+                    console.log(
+                        `[fuzz] back-to-back drag (CW-15 / CW-22 / FH-13): 0ms back-to-back +4px/-4px drags on ${dragGlyph}/M1`
+                    );
                     const backToBackOk = await mainPage.evaluate(
                         ({ name, cIdx, nIdx }) => {
                             const w = window as any;
@@ -35197,33 +35200,40 @@ test.describe('cloud collaboration fuzz', () => {
                             const cy = rect.top + sc.y;
                             // Two 0ms back-to-back drags (+4px then -4px so
                             // final coordinates stay at mixedPostState).
+                            // Dispatch all three mouse events on gc.canvas
+                            // (where GlyphCanvas attaches mousedown/mousemove/mouseup).
+                            let curX = cx;
                             for (const dxPx of [4, -4]) {
                                 gc.canvas.dispatchEvent(
                                     new MouseEvent('mousedown', {
-                                        clientX: cx,
+                                        clientX: curX,
                                         clientY: cy,
                                         button: 0,
                                         bubbles: true
                                     })
                                 );
-                                window.dispatchEvent(
+                                gc.canvas.dispatchEvent(
                                     new MouseEvent('mousemove', {
-                                        clientX: cx + dxPx,
+                                        clientX: curX + dxPx,
                                         clientY: cy,
                                         buttons: 1,
                                         bubbles: true
                                     })
                                 );
-                                window.dispatchEvent(
+                                gc.canvas.dispatchEvent(
                                     new MouseEvent('mouseup', {
-                                        clientX: cx + dxPx,
+                                        clientX: curX + dxPx,
                                         clientY: cy,
                                         button: 0,
                                         bubbles: true
                                     })
                                 );
+                                curX += dxPx;
                             }
-                            return true;
+                            return (
+                                oe.draggingSomething !== true &&
+                                w.patchSyncEngine?.inTransaction !== true
+                            );
                         },
                         {
                             name: dragGlyph,
@@ -35233,7 +35243,7 @@ test.describe('cloud collaboration fuzz', () => {
                     );
                     expect(
                         backToBackOk,
-                        'CW-15 / CW-22 (FH-13): dispatched 0ms back-to-back drag preview + commit'
+                        'CW-15 / CW-22 (FH-13): dispatched 0ms back-to-back drag preview + commit cleanly'
                     ).toBe(true);
                     await mainPage.evaluate(async () => {
                         const w = window as any;
