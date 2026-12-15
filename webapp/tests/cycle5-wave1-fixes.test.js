@@ -1,3 +1,4 @@
+const { OutlineEditor } = require('../js/glyph-canvas/outline-editor.ts');
 const changeBridgeInit = require('../js/change-bridge-init.ts');
 const fontCompilationModule = require('../js/font-compilation.ts');
 const { resolveWebsiteURL } = require('../js/website-url.ts');
@@ -159,6 +160,90 @@ describe('Cycle 5 Wave 1 fixes (PM-41, PM-43, FH-17)', () => {
         fc._inFlightSyncSharedFontCount = 3;
         fc.resetWorkerDocumentTracking();
         expect(fc._inFlightSyncSharedFontCount).toBe(0);
+    });
+
+    test('PM-48: onSingleClick selects & drags hovered point even when hoveredGlyphIndex overlaps another glyph, but still skips marquee on empty space over another glyph', async () => {
+        const beginMarqueeSelection = jest.fn();
+        const beginPointerDragTransaction = jest.fn();
+        const oe = Object.create(OutlineEditor.prototype);
+        oe.active = true;
+        oe.selectedDrawingId = 'M1';
+        oe.isPreviewMode = false;
+        oe.activeEditTool = 'select';
+        oe.drawingData = {
+            shapes: [
+                {
+                    type: 'path',
+                    closed: true,
+                    nodes: [
+                        { x: 10, y: 20, nodetype: 'l' },
+                        { x: 100, y: 20, nodetype: 'l' },
+                        { x: 100, y: 120, nodetype: 'l' }
+                    ]
+                }
+            ]
+        };
+        oe.glyphCanvas = {
+            textRunEditor: { selectedGlyphIndex: 4 },
+            updatePropertyPanel: jest.fn(),
+            render: jest.fn()
+        };
+        oe.selectedPoints = [];
+        oe.selectedAnchors = [];
+        oe.selectedComponents = [];
+        oe.hoveredGlyphIndex = 3; // overlapping previous glyph
+        oe.hoveredPointIndex = { contourIndex: 0, nodeIndex: 0 };
+        oe.hoveredAnchorIndex = null;
+        oe.hoveredTransientAnchor = null;
+        oe.hoveredGuideHandle = null;
+        oe.hoveredSidebearingHandle = null;
+        oe.hoveredResizeHandle = null;
+        oe.hoveredComponentIndex = null;
+        oe.hoveredAddPointPreview = null;
+        oe.hasPendingKeyboardPreviewCommit = () => false;
+        oe.handleAltCurveConversionGesture = () => false;
+        oe.handleCutToolGesture = () => false;
+        oe.handleCommandPathGesture = () => false;
+        oe.isPlainCommandPointer = () => false;
+        oe.isCommandAltPointer = () => false;
+        oe.getCurrentDrawingDataFromStack = () => oe.drawingData;
+        oe.getOpenPathEndpointRef = () => null;
+        oe._areOpenPathEndpointsCoincident = () => false;
+        oe._captureSmoothOnCurveAltDragConstraint = () => {};
+        oe._captureOffCurveAltDragConstraint = () => {};
+        oe._buildNodeDesc = () => 'node';
+        oe.handlePathSegmentSelectionClick = () => false;
+        oe.beginPointerDragTransaction = beginPointerDragTransaction;
+        oe.beginMarqueeSelection = beginMarqueeSelection;
+
+        await oe.onSingleClick({
+            button: 0,
+            shiftKey: false,
+            altKey: false,
+            ctrlKey: false,
+            metaKey: false,
+            clientX: 100,
+            clientY: 100
+        });
+
+        expect(oe.isDraggingPoint).toBe(true);
+        expect(oe.selectedPoints).toEqual([{ contourIndex: 0, nodeIndex: 0 }]);
+        expect(beginPointerDragTransaction).toHaveBeenCalledTimes(1);
+        expect(beginMarqueeSelection).not.toHaveBeenCalled();
+
+        // Empty-space click over another glyph still must NOT start marquee selection.
+        oe.isDraggingPoint = false;
+        oe.hoveredPointIndex = null;
+        await oe.onSingleClick({
+            button: 0,
+            shiftKey: false,
+            altKey: false,
+            ctrlKey: false,
+            metaKey: false,
+            clientX: 100,
+            clientY: 100
+        });
+        expect(beginMarqueeSelection).not.toHaveBeenCalled();
     });
 
     test('FH-17: resolveWebsiteURL honors validated localhost override and rejects external hosts', () => {

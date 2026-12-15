@@ -10675,11 +10675,9 @@ export class OutlineEditor {
         }
         const selectedGlyphIndex =
             this.glyphCanvas.textRunEditor?.selectedGlyphIndex ?? -1;
-        if (
+        const isHoveringOtherGlyph =
             this.hoveredGlyphIndex >= 0 &&
-            this.hoveredGlyphIndex !== selectedGlyphIndex
-        )
-            return;
+            this.hoveredGlyphIndex !== selectedGlyphIndex;
         const isCmdClick = this.isPlainCommandPointer(e);
         const isInsertToolClick =
             this.activeEditTool === 'insert' &&
@@ -10976,6 +10974,10 @@ export class OutlineEditor {
             }
             return;
         }
+        // Do not start a marquee selection when clicking empty space over
+        // another glyph in the text run; active-glyph handles/points/anchors/
+        // segments/components above still take priority when overlapping.
+        if (isHoveringOtherGlyph) return;
         this.beginMarqueeSelection(e);
     }
     private async settleExactDrawingAfterSliderRelease(): Promise<void> {

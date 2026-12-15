@@ -31930,6 +31930,46 @@ test.describe('cloud collaboration fuzz', () => {
                             moved: true,
                             senderKind: 'active',
                             l1Previewing: true
+                        })
+                        .catch(async (err) => {
+                            const diag = await mainPage
+                                .evaluate(() => {
+                                    const w = window as any;
+                                    const gc = w.glyphCanvas;
+                                    const oe = gc?.outlineEditor;
+                                    const vm = gc?.viewportManager;
+                                    return {
+                                        active: oe?.active === true,
+                                        selectedDrawingId:
+                                            oe?.selectedDrawingId ?? null,
+                                        isPreviewMode:
+                                            oe?.isPreviewMode === true,
+                                        activeEditTool:
+                                            oe?.activeEditTool ?? null,
+                                        hoveredPointIndex:
+                                            oe?.hoveredPointIndex ?? null,
+                                        hoveredGlyphIndex:
+                                            oe?.hoveredGlyphIndex ?? null,
+                                        selectedGlyphIndex:
+                                            gc?.textRunEditor
+                                                ?.selectedGlyphIndex ?? null,
+                                        draggingSomething:
+                                            oe?.draggingSomething === true,
+                                        dragType: oe?._dragType ?? null,
+                                        canMutate:
+                                            w.cloudPlugin?.canMutateCurrentAsset?.() ??
+                                            null,
+                                        mouseX: gc?.mouseX ?? null,
+                                        mouseY: gc?.mouseY ?? null,
+                                        panX: vm?.panX ?? null,
+                                        panY: vm?.panY ?? null,
+                                        scale: vm?.scale ?? null
+                                    };
+                                })
+                                .catch(() => null);
+                            throw new Error(
+                                `${err.message} | diag=${JSON.stringify(diag)}`
+                            );
                         });
 
                     // While M's drag transaction is open, O2 commits a disjoint
@@ -32283,6 +32323,46 @@ test.describe('cloud collaboration fuzz', () => {
                             moved: true,
                             senderKind: 'active',
                             l1Previewing: true
+                        })
+                        .catch(async (err) => {
+                            const diag = await mainPage
+                                .evaluate(() => {
+                                    const w = window as any;
+                                    const gc = w.glyphCanvas;
+                                    const oe = gc?.outlineEditor;
+                                    const vm = gc?.viewportManager;
+                                    return {
+                                        active: oe?.active === true,
+                                        selectedDrawingId:
+                                            oe?.selectedDrawingId ?? null,
+                                        isPreviewMode:
+                                            oe?.isPreviewMode === true,
+                                        activeEditTool:
+                                            oe?.activeEditTool ?? null,
+                                        hoveredPointIndex:
+                                            oe?.hoveredPointIndex ?? null,
+                                        hoveredGlyphIndex:
+                                            oe?.hoveredGlyphIndex ?? null,
+                                        selectedGlyphIndex:
+                                            gc?.textRunEditor
+                                                ?.selectedGlyphIndex ?? null,
+                                        draggingSomething:
+                                            oe?.draggingSomething === true,
+                                        dragType: oe?._dragType ?? null,
+                                        canMutate:
+                                            w.cloudPlugin?.canMutateCurrentAsset?.() ??
+                                            null,
+                                        mouseX: gc?.mouseX ?? null,
+                                        mouseY: gc?.mouseY ?? null,
+                                        panX: vm?.panX ?? null,
+                                        panY: vm?.panY ?? null,
+                                        scale: vm?.scale ?? null
+                                    };
+                                })
+                                .catch(() => null);
+                            throw new Error(
+                                `${err.message} | diag=${JSON.stringify(diag)}`
+                            );
                         });
 
                     await applyFuzzEdit(
@@ -33065,7 +33145,10 @@ test.describe('cloud collaboration fuzz', () => {
                                             gc.canvas.getBoundingClientRect();
                                         return {
                                             clientX: rect.left + canvasX,
-                                            clientY: rect.top + canvasY
+                                            clientY: rect.top + canvasY,
+                                            panX: vm?.panX ?? 0,
+                                            panY: vm?.panY ?? 0,
+                                            scale: vm?.scale ?? 1
                                         };
                                     },
                                     nodeIdx
@@ -33079,7 +33162,14 @@ test.describe('cloud collaboration fuzz', () => {
                                 );
                                 await mainPage.mouse.move(startX, startY);
                                 draggedRef = await mainPage.evaluate(
-                                    async (name) => {
+                                    async ({
+                                        name,
+                                        cx,
+                                        cy,
+                                        panX,
+                                        panY,
+                                        scale
+                                    }) => {
                                         await new Promise<void>((resolve) =>
                                             requestAnimationFrame(() =>
                                                 requestAnimationFrame(() =>
@@ -33088,7 +33178,18 @@ test.describe('cloud collaboration fuzz', () => {
                                             )
                                         );
                                         const w = window as any;
-                                        const oe = w.glyphCanvas?.outlineEditor;
+                                        const gc = w.glyphCanvas;
+                                        const oe = gc?.outlineEditor;
+                                        const vm = gc?.viewportManager;
+                                        const viewportStable =
+                                            !vm ||
+                                            (vm.panX === panX &&
+                                                vm.panY === panY &&
+                                                vm.scale === scale);
+                                        const topEl = document.elementFromPoint(
+                                            cx,
+                                            cy
+                                        );
                                         const hovered = oe?.hoveredPointIndex;
                                         const hasHigherPriorityHover =
                                             oe?.hoveredAnchorIndex != null ||
@@ -33098,7 +33199,12 @@ test.describe('cloud collaboration fuzz', () => {
                                                 null ||
                                             oe?.hoveredResizeHandle != null ||
                                             oe?.hoveredGuideHandle != null;
-                                        if (!hovered || hasHigherPriorityHover)
+                                        if (
+                                            !hovered ||
+                                            hasHigherPriorityHover ||
+                                            !viewportStable ||
+                                            topEl !== gc?.canvas
+                                        )
                                             return null;
                                         const modelNode = w.currentFontModel
                                             ?.findGlyph?.(name)
@@ -33116,7 +33222,14 @@ test.describe('cloud collaboration fuzz', () => {
                                             y0: Number(modelNode.y)
                                         };
                                     },
-                                    dragGlyph
+                                    {
+                                        name: dragGlyph,
+                                        cx: startX,
+                                        cy: startY,
+                                        panX: livePt.panX,
+                                        panY: livePt.panY,
+                                        scale: livePt.scale
+                                    }
                                 );
                                 return draggedRef !== null;
                             },
@@ -33222,6 +33335,46 @@ test.describe('cloud collaboration fuzz', () => {
                             moved: true,
                             senderKind: 'active',
                             l1Previewing: true
+                        })
+                        .catch(async (err) => {
+                            const diag = await mainPage
+                                .evaluate(() => {
+                                    const w = window as any;
+                                    const gc = w.glyphCanvas;
+                                    const oe = gc?.outlineEditor;
+                                    const vm = gc?.viewportManager;
+                                    return {
+                                        active: oe?.active === true,
+                                        selectedDrawingId:
+                                            oe?.selectedDrawingId ?? null,
+                                        isPreviewMode:
+                                            oe?.isPreviewMode === true,
+                                        activeEditTool:
+                                            oe?.activeEditTool ?? null,
+                                        hoveredPointIndex:
+                                            oe?.hoveredPointIndex ?? null,
+                                        hoveredGlyphIndex:
+                                            oe?.hoveredGlyphIndex ?? null,
+                                        selectedGlyphIndex:
+                                            gc?.textRunEditor
+                                                ?.selectedGlyphIndex ?? null,
+                                        draggingSomething:
+                                            oe?.draggingSomething === true,
+                                        dragType: oe?._dragType ?? null,
+                                        canMutate:
+                                            w.cloudPlugin?.canMutateCurrentAsset?.() ??
+                                            null,
+                                        mouseX: gc?.mouseX ?? null,
+                                        mouseY: gc?.mouseY ?? null,
+                                        panX: vm?.panX ?? null,
+                                        panY: vm?.panY ?? null,
+                                        scale: vm?.scale ?? null
+                                    };
+                                })
+                                .catch(() => null);
+                            throw new Error(
+                                `${err.message} | diag=${JSON.stringify(diag)}`
+                            );
                         });
                     expect(
                         draggedCoords,
