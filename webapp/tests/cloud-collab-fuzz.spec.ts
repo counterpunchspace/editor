@@ -31529,13 +31529,15 @@ test.describe('cloud collaboration fuzz', () => {
                                                         frame.height -
                                                         60)
                                         ) {
+                                            // Keep FH-8's (0.42, 0.44) offset from FH-214b's (0.5, 0.5)
+                                            // so Chromium cannot coalesce mouse.down into a double-click.
                                             vm.panX +=
                                                 frame.left +
-                                                frame.width * 0.5 -
+                                                frame.width * 0.42 -
                                                 canvasX;
                                             vm.panY +=
                                                 frame.top +
-                                                frame.height * 0.5 -
+                                                frame.height * 0.44 -
                                                 canvasY;
                                             gc.render();
                                             const p0b = gc.toGlyphLocal(0, 0);
@@ -32895,13 +32897,15 @@ test.describe('cloud collaboration fuzz', () => {
                                                         frame.height -
                                                         24)
                                         ) {
+                                            // Keep FH-8's (0.42, 0.44) offset from FH-214b's (0.5, 0.5)
+                                            // so Chromium cannot coalesce mouse.down into a double-click.
                                             vm.panX +=
                                                 frame.left +
-                                                frame.width * 0.5 -
+                                                frame.width * 0.42 -
                                                 canvasX;
                                             vm.panY +=
                                                 frame.top +
-                                                frame.height * 0.5 -
+                                                frame.height * 0.44 -
                                                 canvasY;
                                             gc.render();
                                             const p0b = gc.toGlyphLocal(0, 0);
