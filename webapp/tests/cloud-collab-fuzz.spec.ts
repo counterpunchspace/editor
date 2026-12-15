@@ -30676,7 +30676,7 @@ test.describe('cloud collaboration fuzz', () => {
                                     const rows = wal?.recordsFor?.(docId) ?? [];
                                     return rows.some(
                                         (r: any) =>
-                                            r?.isHeldStaged === false &&
+                                            wal.isHeldStaged?.(r) === false &&
                                             (r?.updateBytes?.byteLength ??
                                                 r?.update?.byteLength ??
                                                 0) > 2
