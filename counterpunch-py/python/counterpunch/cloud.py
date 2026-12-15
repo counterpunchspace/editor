@@ -495,7 +495,7 @@ class CloudSession:
             envelope["part"] = {
                 "index": part_index,
                 "total": part_total,
-                "transactionId": root_txn_id,
+                "of": root_txn_id,
             }
         elif is_glyph_shard:
             envelope["glyphRevision"] = root_txn_id

@@ -102,6 +102,7 @@ export type SpaceKeyPreviewState =
     | { kind: 'typed-before-release' };
 
 const MAX_EXPLICIT_GLYPH_OUTLINE_CACHE = 256;
+const MAX_HB_GLYPH_OUTLINE_CACHE = 512;
 
 export class TextRunEditor {
     featuresManager: FeaturesManager;
@@ -206,6 +207,11 @@ export class TextRunEditor {
             : null;
         const entry = { pathData, path2D, bounds };
         this._hbGlyphOutlineCache.set(glyphId, entry);
+        while (this._hbGlyphOutlineCache.size > MAX_HB_GLYPH_OUTLINE_CACHE) {
+            const oldestKey = this._hbGlyphOutlineCache.keys().next().value;
+            if (oldestKey === undefined) break;
+            this._hbGlyphOutlineCache.delete(oldestKey);
+        }
         return entry;
     }
 
@@ -1988,6 +1994,9 @@ export class TextRunEditor {
     destroyHarfbuzz() {
         this.destroyHarfbuzzHandle('primary');
         this.destroyShapingHarfbuzz();
+        this._hbGlyphOutlineCache.clear();
+        this._hbGlyphOutlineCacheFont = null;
+        this._hbGlyphOutlineCacheEpoch = -1;
     }
 
     destroyShapingHarfbuzz() {

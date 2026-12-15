@@ -1595,19 +1595,6 @@ pub fn clear_all_broken_documents() {
     *lock_broken_documents() = None;
 }
 
-pub fn list_broken_documents() -> Vec<(String, String)> {
-    let guard = lock_broken_documents();
-    let Some(map) = guard.as_ref() else {
-        return Vec::new();
-    };
-    let mut entries: Vec<(String, String)> = map
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-    entries
-}
-
 /// Gate for bytes that stand for a whole document (seeds, linked-window
 /// snapshots/catch-ups, Save As). Refuses broken documents or bytes that
 /// leave pending structs/deletions when applied to a fresh Doc.

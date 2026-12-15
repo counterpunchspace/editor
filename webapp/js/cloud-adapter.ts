@@ -561,7 +561,6 @@ export class CloudAdapter {
         needsVisibleRebaseline: false
     };
     private _directConnection: { token: string; roomUrl: string } | null = null;
-    private _lastAppliedServerUpdate: Uint8Array | null = null;
     private _onWriteAccessLost: (() => void) | null = null;
     private _isReadOnlyOption: (() => boolean) | null = null;
     private _routesOutboundElsewhere: (() => boolean) | null = null;
@@ -1436,7 +1435,6 @@ export class CloudAdapter {
         this._partedOutboundProgress.clear();
         this._hydratedLogIds.clear();
         this._lastSyncCollaborationMessages = undefined;
-        this._lastAppliedServerUpdate = null;
         if (this._glyphRevisionFeedState.kind === 'collecting-snapshot')
             this._glyphRevisionFeedState.pages = [];
         this._seqByTransactionId.clear();
@@ -2558,7 +2556,6 @@ export class CloudAdapter {
         // the later sync-response rebaseline (COMPILATION_EDIT_POLICY §28).
         let stateApplied = false;
         if (this._bridge) {
-            this._lastAppliedServerUpdate = stateBytes;
             stateApplied = this._applyServerStateToBridge(stateBytes);
             if (this._shouldReseedWorkerAfterServerState()) {
                 await this._reseedEditingWorkerFromBridgeAfterCheckpoint(
@@ -2993,7 +2990,6 @@ export class CloudAdapter {
                         );
                     }
                     this._applyServerStateToBridge(update);
-                    this._lastAppliedServerUpdate = update;
                     appliedBytes += update.length;
                 }
             } catch (err) {
@@ -3687,10 +3683,12 @@ export class CloudAdapter {
         const bridge = this._bridge;
         if (this._documentId !== FONT_CORE_DOCUMENT_ID) {
             if (typeof bridge.applyDocumentCatchUp === 'function') {
+                const syncMessages = this._lastSyncCollaborationMessages;
+                this._lastSyncCollaborationMessages = undefined;
                 const applied = bridge.applyDocumentCatchUp(
                     this._documentId,
                     update,
-                    this._lastSyncCollaborationMessages
+                    syncMessages
                 );
                 reapplyUnsent((row) => {
                     bridge.applyDocumentCatchUp(this._documentId, row.update);
@@ -3765,7 +3763,6 @@ export class CloudAdapter {
         if (!this._bridge) return false;
         try {
             this._applyServerStateToBridge(update);
-            this._lastAppliedServerUpdate = update;
             if (!triggerWorkerReseed()) return false;
             this._markInitialServerStateApplied();
             console.log(

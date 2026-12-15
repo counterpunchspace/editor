@@ -692,14 +692,19 @@ export class CloudCollabPyPeer {
     async applyBidirectionalEdit(
         kind: PyPeerEditKind,
         params: Record<string, unknown> = {},
-        options?: { skipPull?: boolean; expectPushError?: boolean }
+        options?: {
+            skipPull?: boolean;
+            expectPushError?: boolean;
+            skipPush?: boolean;
+        }
     ): Promise<PyPeerEditResult> {
         return this.sendCommand<PyPeerEditResult>({
             cmd: 'edit',
             kind,
             params,
             skip_pull: options?.skipPull === true,
-            expect_push_error: options?.expectPushError === true
+            expect_push_error: options?.expectPushError === true,
+            skip_push: options?.skipPush === true
         });
     }
 

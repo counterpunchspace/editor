@@ -1142,8 +1142,8 @@ impl RustDoc {
                     next_shared.glyphs[idx] = g_arc;
                 } else {
                     let idx = next_shared.glyphs.len();
-                    next_shared.glyph_index.insert(g_arc.name.clone(), idx);
-                    next_shared.glyph_universe.push(g_arc.name.clone());
+                    Arc::make_mut(&mut next_shared.glyph_index).insert(g_arc.name.clone(), idx);
+                    Arc::make_mut(&mut next_shared.glyph_universe).push(g_arc.name.clone());
                     next_shared.glyphs.push(g_arc);
                 }
             }
@@ -1216,108 +1216,223 @@ impl RustDoc {
         Ok(SharedUnifiedFont {
             header,
             glyphs,
-            glyph_index,
-            glyph_universe,
+            glyph_index: Arc::new(glyph_index),
+            glyph_universe: Arc::new(glyph_universe),
             revision: self.revision,
         })
     }
 
+    /// CW-27: Deserialize `babelfont::Font` header directly from `&*self.meta`
+    /// via a borrowed `Serialize` view (`NormalizedHeaderMap`), skipping huge
+    /// non-Babelfont keys (`glyphCatalog`, `glyphOrder`) and avoiding a full
+    /// `(*self.meta).clone()` in WASM linear memory.
     fn parse_header_font(&self) -> Result<babelfont::Font, String> {
-        let mut map = (*self.meta).clone();
-        if !map.contains_key("upm") {
-            map.insert("upm".to_string(), serde_json::json!(1000));
+        use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
+
+        struct NormalizedValRef<'a>(&'a Value);
+        impl Serialize for NormalizedValRef<'_> {
+            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                match self.0 {
+                    Value::Null => s.serialize_unit(),
+                    Value::Bool(b) => s.serialize_bool(*b),
+                    Value::Number(n) => {
+                        if let Some(f) = n.as_f64() {
+                            if f.is_finite()
+                                && f.fract() == 0.0
+                                && f >= (i64::MIN as f64)
+                                && f <= (i64::MAX as f64)
+                                && n.as_i64().is_none()
+                                && n.as_u64().is_none()
+                            {
+                                return s.serialize_i64(f as i64);
+                            }
+                        }
+                        n.serialize(s)
+                    }
+                    Value::String(st) => s.serialize_str(st),
+                    Value::Array(arr) => {
+                        let mut seq = s.serialize_seq(Some(arr.len()))?;
+                        for item in arr {
+                            seq.serialize_element(&NormalizedValRef(item))?;
+                        }
+                        seq.end()
+                    }
+                    Value::Object(obj) => {
+                        let mut map = s.serialize_map(Some(obj.len()))?;
+                        for (k, v) in obj {
+                            map.serialize_entry(k, &NormalizedValRef(v))?;
+                        }
+                        map.end()
+                    }
+                }
+            }
         }
-        if !map.contains_key("version") {
-            map.insert("version".to_string(), serde_json::json!([1, 0]));
+
+        struct BorrowedHeaderMap<'a> {
+            meta: &'a Map<String, Value>,
+            overrides: &'a [(&'static str, Value)],
         }
-        match map.get("date").and_then(Value::as_str) {
+        impl Serialize for BorrowedHeaderMap<'_> {
+            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                let mut map = s.serialize_map(None)?;
+                for (k, v) in self.meta {
+                    if k == "glyphCatalog"
+                        || k == "glyphOrder"
+                        || k == "glyphs"
+                        || self.overrides.iter().any(|(ok, _)| *ok == k.as_str())
+                    {
+                        continue;
+                    }
+                    map.serialize_entry(k, &NormalizedValRef(v))?;
+                }
+                for (k, v) in self.overrides {
+                    map.serialize_entry(k, &NormalizedValRef(v))?;
+                }
+                map.end()
+            }
+        }
+
+        let meta = &*self.meta;
+        let mut overrides: Vec<(&'static str, Value)> = Vec::with_capacity(10);
+        overrides.push(("glyphs", Value::Array(Vec::new())));
+
+        if !meta.contains_key("upm") {
+            overrides.push(("upm", serde_json::json!(1000)));
+        }
+        if !meta.contains_key("version") {
+            overrides.push(("version", serde_json::json!([1, 0])));
+        }
+        match meta.get("date").and_then(Value::as_str) {
             None | Some("") => {
-                map.insert(
-                    "date".to_string(),
+                overrides.push((
+                    "date",
                     Value::String("2020-01-01 00:00:00 +00:00".to_string()),
-                );
+                ));
             }
             Some(s) if s.len() == 10 && s.as_bytes()[4] == b'-' && s.as_bytes()[7] == b'-' => {
-                map.insert(
-                    "date".to_string(),
-                    Value::String(format!("{s} 00:00:00 +00:00")),
-                );
+                overrides.push(("date", Value::String(format!("{s} 00:00:00 +00:00"))));
             }
             Some(_) => {}
         }
-        if matches!(map.get("custom_ot_values"), Some(Value::Array(_))) {
-            map.insert("custom_ot_values".to_string(), Value::Object(Map::new()));
+        if matches!(meta.get("custom_ot_values"), Some(Value::Array(_))) {
+            overrides.push(("custom_ot_values", Value::Object(Map::new())));
         }
-        if matches!(map.get("variation_sequences"), Some(Value::Array(_))) {
-            map.insert("variation_sequences".to_string(), Value::Object(Map::new()));
+        if matches!(meta.get("variation_sequences"), Some(Value::Array(_))) {
+            overrides.push(("variation_sequences", Value::Object(Map::new())));
         }
-        if !map.contains_key("names") {
-            map.insert("names".to_string(), Value::Object(Map::new()));
+        if !meta.contains_key("names") {
+            overrides.push(("names", Value::Object(Map::new())));
         }
-        if !map.contains_key("features") {
+        if !meta.contains_key("features") {
             if let Ok(v) = serde_json::to_value(babelfont::Features::default()) {
-                map.insert("features".to_string(), v);
+                overrides.push(("features", v));
             }
-        } else if let Some(features) = map.get_mut("features") {
-            if let Some(fo) = features.as_object_mut() {
-                fo.entry("classes")
-                    .or_insert_with(|| Value::Object(Map::new()));
-                fo.entry("prefixes")
-                    .or_insert_with(|| Value::Object(Map::new()));
-                fo.entry("features")
-                    .or_insert_with(|| Value::Array(Vec::new()));
+        } else if let Some(features) = meta.get("features") {
+            let needs_feat_norm = features.as_object().is_some_and(|fo| {
+                !fo.contains_key("classes")
+                    || !fo.contains_key("prefixes")
+                    || !fo.contains_key("features")
+                    || fo.get("classes").and_then(Value::as_object).is_some_and(|m| {
+                        m.values().any(|v| !v.is_object())
+                    })
+                    || fo.get("prefixes").and_then(Value::as_object).is_some_and(|m| {
+                        m.values().any(|v| !v.is_object())
+                    })
+                    || fo.get("features").and_then(Value::as_array).is_some_and(|arr| {
+                        arr.iter().any(|entry| {
+                            entry.as_array().and_then(|pair| pair.get(1)).is_some_and(|v| !v.is_object())
+                        })
+                    })
+            });
+            if needs_feat_norm {
+                let mut f = features.clone();
+                if let Some(fo) = f.as_object_mut() {
+                    fo.entry("classes")
+                        .or_insert_with(|| Value::Object(Map::new()));
+                    fo.entry("prefixes")
+                        .or_insert_with(|| Value::Object(Map::new()));
+                    fo.entry("features")
+                        .or_insert_with(|| Value::Array(Vec::new()));
+                }
+                normalize_babelfont_feature_code(&mut f);
+                overrides.push(("features", f));
             }
-            normalize_babelfont_feature_code(features);
         }
-        if let Some(Value::Array(axes)) = map.get_mut("axes") {
-            for a in axes.iter_mut() {
-                if let Some(ao) = a.as_object_mut() {
-                    if !ao.contains_key("name") {
-                        let fallback = ao
-                            .get("tag")
-                            .and_then(Value::as_str)
-                            .unwrap_or("Axis")
-                            .to_string();
-                        let mut i18n = Map::new();
-                        i18n.insert("dflt".to_string(), Value::String(fallback));
-                        ao.insert("name".to_string(), Value::Object(i18n));
-                    } else if let Some(Value::String(s)) = ao.get("name").cloned() {
-                        let mut i18n = Map::new();
-                        i18n.insert("dflt".to_string(), Value::String(s));
-                        ao.insert("name".to_string(), Value::Object(i18n));
+        if let Some(Value::Array(axes)) = meta.get("axes") {
+            let needs_axes_norm = axes.iter().any(|a| {
+                a.as_object().is_some_and(|ao| {
+                    !ao.contains_key("name") || matches!(ao.get("name"), Some(Value::String(_)))
+                })
+            });
+            if needs_axes_norm {
+                let mut cloned_axes = axes.clone();
+                for a in cloned_axes.iter_mut() {
+                    if let Some(ao) = a.as_object_mut() {
+                        if !ao.contains_key("name") {
+                            let fallback = ao
+                                .get("tag")
+                                .and_then(Value::as_str)
+                                .unwrap_or("Axis")
+                                .to_string();
+                            let mut i18n = Map::new();
+                            i18n.insert("dflt".to_string(), Value::String(fallback));
+                            ao.insert("name".to_string(), Value::Object(i18n));
+                        } else if let Some(Value::String(s)) = ao.get("name").cloned() {
+                            let mut i18n = Map::new();
+                            i18n.insert("dflt".to_string(), Value::String(s));
+                            ao.insert("name".to_string(), Value::Object(i18n));
+                        }
                     }
                 }
+                overrides.push(("axes", Value::Array(cloned_axes)));
             }
         }
-        if !map.contains_key("masters") {
-            map.insert("masters".to_string(), Value::Array(Vec::new()));
-        } else if let Some(Value::Array(masters)) = map.get_mut("masters") {
-            for m in masters.iter_mut() {
-                if let Some(mo) = m.as_object_mut() {
-                    if let Some(Value::String(s)) = mo.get("name").cloned() {
-                        let mut i18n = Map::new();
-                        i18n.insert("dflt".to_string(), Value::String(s));
-                        mo.insert("name".to_string(), Value::Object(i18n));
-                    }
-                    if !mo.contains_key("metrics") {
-                        mo.insert("metrics".to_string(), Value::Object(Map::new()));
-                    }
-                    if !mo.contains_key("location") {
-                        mo.insert("location".to_string(), Value::Object(Map::new()));
-                    }
-                    if !mo.contains_key("kerning") {
-                        mo.insert("kerning".to_string(), Value::Object(Map::new()));
-                    }
-                    if !mo.contains_key("guides") {
-                        mo.insert("guides".to_string(), Value::Array(Vec::new()));
+        if !meta.contains_key("masters") {
+            overrides.push(("masters", Value::Array(Vec::new())));
+        } else if let Some(Value::Array(masters)) = meta.get("masters") {
+            let needs_masters_norm = masters.iter().any(|m| {
+                m.as_object().is_some_and(|mo| {
+                    matches!(mo.get("name"), Some(Value::String(_)))
+                        || !mo.contains_key("metrics")
+                        || !mo.contains_key("location")
+                        || !mo.contains_key("kerning")
+                        || !mo.contains_key("guides")
+                })
+            });
+            if needs_masters_norm {
+                let mut cloned_masters = masters.clone();
+                for m in cloned_masters.iter_mut() {
+                    if let Some(mo) = m.as_object_mut() {
+                        if let Some(Value::String(s)) = mo.get("name").cloned() {
+                            let mut i18n = Map::new();
+                            i18n.insert("dflt".to_string(), Value::String(s));
+                            mo.insert("name".to_string(), Value::Object(i18n));
+                        }
+                        if !mo.contains_key("metrics") {
+                            mo.insert("metrics".to_string(), Value::Object(Map::new()));
+                        }
+                        if !mo.contains_key("location") {
+                            mo.insert("location".to_string(), Value::Object(Map::new()));
+                        }
+                        if !mo.contains_key("kerning") {
+                            mo.insert("kerning".to_string(), Value::Object(Map::new()));
+                        }
+                        if !mo.contains_key("guides") {
+                            mo.insert("guides".to_string(), Value::Array(Vec::new()));
+                        }
                     }
                 }
+                overrides.push(("masters", Value::Array(cloned_masters)));
             }
         }
-        map.insert("glyphs".to_string(), Value::Array(Vec::new()));
-        let mut root = Value::Object(map);
-        normalize_whole_floats(&mut root);
-        serde_json::from_value::<babelfont::Font>(root)
+
+        let view = BorrowedHeaderMap {
+            meta,
+            overrides: &overrides,
+        };
+        let bytes = serde_json::to_vec(&view)
+            .map_err(|e| format!("Failed to serialize babelfont header view: {e}"))?;
+        serde_json::from_slice::<babelfont::Font>(&bytes)
             .map_err(|e| format!("Failed to parse babelfont header: {e}"))
     }
 
@@ -3964,35 +4079,6 @@ fn normalize_possibly_automatic_code(value: &mut Value) {
     }
 }
 
-fn normalize_whole_floats(val: &mut Value) {
-    match val {
-        Value::Number(n) => {
-            if !n.is_i64() && !n.is_u64() {
-                if let Some(f) = n.as_f64() {
-                    if f.is_finite() && f.fract() == 0.0 {
-                        if f >= 0.0 && f <= (i64::MAX as f64) {
-                            *val = Value::Number(serde_json::Number::from(f as u64));
-                        } else if f >= (i64::MIN as f64) && f <= (i64::MAX as f64) {
-                            *val = Value::Number(serde_json::Number::from(f as i64));
-                        }
-                    }
-                }
-            }
-        }
-        Value::Array(arr) => {
-            for item in arr {
-                normalize_whole_floats(item);
-            }
-        }
-        Value::Object(map) => {
-            for v in map.values_mut() {
-                normalize_whole_floats(v);
-            }
-        }
-        _ => {}
-    }
-}
-
 fn step_ref<'a>(cur: &'a Value, seg: &PathSeg) -> Option<&'a Value> {
     match seg {
         PathSeg::Index(i) => cur.as_array()?.get(*i),
@@ -4766,5 +4852,51 @@ mod tests {
             "CW-12: existing must be in q's metrics_rev after set_path, got {:?}",
             q_deps2
         );
+    }
+
+    #[test]
+    fn cw27_parse_header_font_normalizes_without_cloning_meta() {
+        let font_json = serde_json::json!({
+            "upm": 1000.0,
+            "version": [1.0, 0.0],
+            "date": "2026-01-01 00:00:00 +00:00",
+            "names": { "family_name": { "dflt": "Test" } },
+            "axes": [
+                {
+                    "name": "Weight",
+                    "tag": "wght",
+                    "id": "ax1",
+                    "min": 100.0,
+                    "default": 400.0,
+                    "max": 900.0,
+                    "map": []
+                }
+            ],
+            "masters": [
+                {
+                    "name": "Regular",
+                    "id": "m1",
+                    "location": { "ax1": 400.0 },
+                    "metrics": { "Ascender": 800.0, "Descender": -200.0 },
+                    "kerning": {}
+                }
+            ],
+            "features": {
+                "classes": {},
+                "prefixes": {},
+                "features": [["kern", "pos a b -25;"]]
+            },
+            "glyphCatalog": { "a": { "codepoints": [97] } },
+            "glyphOrder": ["a"],
+            "glyphs": []
+        });
+        let doc = RustDoc::from_value(font_json).expect("open doc");
+        let header = doc.parse_header_font().expect("parse_header_font");
+        assert_eq!(header.upm, 1000);
+        assert_eq!(header.axes.len(), 1);
+        assert_eq!(header.axes[0].name.get_default().map(String::as_str), Some("Weight"));
+        assert_eq!(header.masters.len(), 1);
+        assert_eq!(header.masters[0].name.get_default().map(String::as_str), Some("Regular"));
+        assert!(header.glyphs.0.is_empty());
     }
 }

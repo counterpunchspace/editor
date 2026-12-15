@@ -5450,17 +5450,54 @@ export class OutlineEditor {
                 ? JSON.parse(JSON.stringify(storedJson.guides))
                 : [];
         }
+        this.syncWorkingDrawingDataToModel(currentDrawingData, drawingModel, {
+            invalidateShapeCache: true,
+            storedJson
+        });
+    }
+    private syncWorkingDrawingDataToModel(
+        currentDrawingData: Babelfont.Layer,
+        drawingModel: any,
+        options?: {
+            reconcilePendingRemote?: boolean;
+            invalidateShapeCache?: boolean;
+            storedJson?: Babelfont.Layer | null;
+            authoritativeOptionalDrawingFields?: string[];
+            onAfterSync?: () => void;
+        }
+    ): void {
+        if (options?.reconcilePendingRemote) {
+            this._reconcilePendingRemoteDrawingFieldsBeforeDragSave(
+                currentDrawingData,
+                drawingModel
+            );
+        }
+        const storedJson =
+            options?.storedJson !== undefined
+                ? options.storedJson
+                : typeof drawingModel.toJSON === 'function'
+                  ? (drawingModel.toJSON() as Babelfont.Layer)
+                  : null;
+        const authoritativeOptionalFields =
+            options?.authoritativeOptionalDrawingFields;
         const shouldSyncAnchors =
             Array.isArray(currentDrawingData.anchors) &&
             (currentDrawingData.anchors.length > 0 ||
                 Array.isArray(storedJson?.anchors));
         const shouldSyncGuides =
-            this._dragType === 'guide' &&
+            (this._dragType === 'guide' ||
+                (Array.isArray(authoritativeOptionalFields) &&
+                    authoritativeOptionalFields.includes('guides'))) &&
             Array.isArray(currentDrawingData.guides) &&
             (currentDrawingData.guides.length > 0 ||
                 Array.isArray(storedJson?.guides));
+        const shouldSyncFormatSpecific =
+            !!currentDrawingData.format_specific &&
+            Object.keys(currentDrawingData.format_specific).length > 0;
         withSuppressedModelRecording(() => {
-            drawingModel.invalidateShapeCache?.();
+            if (options?.invalidateShapeCache) {
+                drawingModel.invalidateShapeCache?.();
+            }
             drawingModel.syncFromEditorDrawingData({
                 width: currentDrawingData.width,
                 height: currentDrawingData.height,
@@ -5472,12 +5509,11 @@ export class OutlineEditor {
                 ...(shouldSyncGuides && {
                     guides: currentDrawingData.guides
                 }),
-                ...(!!currentDrawingData.format_specific &&
-                    Object.keys(currentDrawingData.format_specific).length >
-                        0 && {
-                        format_specific: currentDrawingData.format_specific
-                    })
+                ...(shouldSyncFormatSpecific && {
+                    format_specific: currentDrawingData.format_specific
+                })
             });
+            options?.onAfterSync?.();
         });
     }
     private computeAdvanceDeltasFromLastLive(
@@ -5616,42 +5652,8 @@ export class OutlineEditor {
         // the working copy into `drawingModel`, guard optional `anchors` /
         // `guides`, and wrap in `withSuppressedModelRecording` (matching
         // `rebuild()`).
-        this._reconcilePendingRemoteDrawingFieldsBeforeDragSave(
-            currentDrawingData,
-            drawingModel
-        );
-        const directModelDrawingData =
-            typeof drawingModel.toJSON === 'function'
-                ? drawingModel.toJSON()
-                : null;
-        const shouldSyncAnchors =
-            Array.isArray(currentDrawingData.anchors) &&
-            (currentDrawingData.anchors.length > 0 ||
-                Array.isArray(directModelDrawingData?.anchors));
-        const shouldSyncGuides =
-            this._dragType === 'guide' &&
-            Array.isArray(currentDrawingData.guides) &&
-            (currentDrawingData.guides.length > 0 ||
-                Array.isArray(directModelDrawingData?.guides));
-        const shouldSyncFormatSpecific =
-            !!currentDrawingData.format_specific &&
-            Object.keys(currentDrawingData.format_specific).length > 0;
-        withSuppressedModelRecording(() => {
-            drawingModel.syncFromEditorDrawingData({
-                width: currentDrawingData.width,
-                height: currentDrawingData.height,
-                vertWidth: currentDrawingData.vertWidth,
-                shapes: currentDrawingData.shapes,
-                ...(shouldSyncAnchors && {
-                    anchors: currentDrawingData.anchors
-                }),
-                ...(shouldSyncGuides && {
-                    guides: currentDrawingData.guides
-                }),
-                ...(shouldSyncFormatSpecific && {
-                    format_specific: currentDrawingData.format_specific
-                })
-            });
+        this.syncWorkingDrawingDataToModel(currentDrawingData, drawingModel, {
+            reconcilePendingRemote: true
         });
         const affectedGlyphNames = new Set<string>([glyphName]);
         const allowedGlyphNames = options?.allowedGlyphNames
@@ -9309,12 +9311,16 @@ export class OutlineEditor {
             });
             return restored;
         };
+        let txClosed = false;
         const abortIfStale = (): boolean => {
             if (
                 fontManager.currentFont !== fontAtStart ||
                 window.patchSyncEngine !== bridge
             ) {
-                bridge?.abortTransaction?.();
+                if (!txClosed) {
+                    txClosed = true;
+                    bridge?.abortTransaction?.();
+                }
                 restoreOriginalDrawing();
                 return true;
             }
@@ -9384,7 +9390,10 @@ export class OutlineEditor {
             );
             return newDrawing;
         } catch (error) {
-            bridge?.abortTransaction?.();
+            if (!txClosed) {
+                txClosed = true;
+                bridge?.abortTransaction?.();
+            }
             const restoredDrawing = restoreOriginalDrawing();
             if (
                 fontManager.currentFont === fontAtStart &&
@@ -9405,7 +9414,10 @@ export class OutlineEditor {
             }
             throw error;
         } finally {
-            bridge?.endTransaction();
+            if (!txClosed) {
+                txClosed = true;
+                bridge?.endTransaction();
+            }
         }
     }
     /**
@@ -19991,60 +20003,25 @@ export class OutlineEditor {
                     typeof directModelDrawing.syncFromEditorDrawingData ===
                         'function'
                 ) {
-                    this._reconcilePendingRemoteDrawingFieldsBeforeDragSave(
+                    this.syncWorkingDrawingDataToModel(
                         currentDrawingData,
-                        directModelDrawing
-                    );
-                    const directModelDrawingData =
-                        typeof directModelDrawing.toJSON === 'function'
-                            ? directModelDrawing.toJSON()
-                            : null;
-                    const shouldSyncAnchors =
-                        Array.isArray(currentDrawingData.anchors) &&
-                        (currentDrawingData.anchors.length > 0 ||
-                            Array.isArray(directModelDrawingData?.anchors));
-                    const shouldSyncGuides =
-                        (this._dragType === 'guide' ||
-                            (Array.isArray(
-                                authoritativeOptionalDrawingFields
-                            ) &&
-                                authoritativeOptionalDrawingFields.includes(
-                                    'guides'
-                                ))) &&
-                        Array.isArray(currentDrawingData.guides) &&
-                        (currentDrawingData.guides.length > 0 ||
-                            Array.isArray(directModelDrawingData?.guides));
-                    const shouldSyncFormatSpecific =
-                        !!currentDrawingData.format_specific &&
-                        Object.keys(currentDrawingData.format_specific).length >
-                            0;
-                    withSuppressedModelRecording(() => {
-                        directModelDrawing.syncFromEditorDrawingData({
-                            width: currentDrawingData.width,
-                            height: currentDrawingData.height,
-                            vertWidth: currentDrawingData.vertWidth,
-                            shapes: currentDrawingData.shapes,
-                            ...(shouldSyncAnchors && {
-                                anchors: currentDrawingData.anchors
-                            }),
-                            ...(shouldSyncGuides && {
-                                guides: currentDrawingData.guides
-                            }),
-                            ...(shouldSyncFormatSpecific && {
-                                format_specific:
-                                    currentDrawingData.format_specific
-                            })
-                        });
-                        // Producers already ran computeDrawingRecompositionClosure
-                        // (which invalidated component dependents' layout caches)
-                        // before sync. Only invalidate the edited glyph itself here
-                        // when no downstream cascade targets were recomposed.
-                        if (changedDrawingTargets.length <= 1) {
-                            fontModel.invalidateLayoutCachesForGlyphs?.(
-                                new Set([editedGlyphName])
-                            );
+                        directModelDrawing,
+                        {
+                            reconcilePendingRemote: true,
+                            authoritativeOptionalDrawingFields,
+                            onAfterSync: () => {
+                                // Producers already ran computeDrawingRecompositionClosure
+                                // (which invalidated component dependents' layout caches)
+                                // before sync. Only invalidate the edited glyph itself here
+                                // when no downstream cascade targets were recomposed.
+                                if (changedDrawingTargets.length <= 1) {
+                                    fontModel.invalidateLayoutCachesForGlyphs?.(
+                                        new Set([editedGlyphName])
+                                    );
+                                }
+                            }
                         }
-                    });
+                    );
                 }
                 const snapshotTargets = normalizeWorkerReplayTargets([
                     ...changedDrawingTargets,

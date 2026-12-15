@@ -1416,7 +1416,7 @@ type UndoTarget = {
 
 const changeLogEntryApproxBytesCache = new WeakMap<ChangeLogEntry, number>();
 
-function estimateValueApproxBytes(
+export function estimateValueApproxBytes(
     value: unknown,
     depth = 0,
     budget = { nodes: 256 }
@@ -1429,36 +1429,48 @@ function estimateValueApproxBytes(
     if (kind !== 'object') return 8;
     if (value instanceof Uint8Array) return value.byteLength + 32;
     if (value instanceof ArrayBuffer) return value.byteLength + 32;
-    if (depth >= 8 || budget.nodes <= 0) return 64;
-    budget.nodes -= 1;
     if (Array.isArray(value)) {
         const len = value.length;
         if (len === 0) return 32;
-        const sampleCount = Math.min(len, 16);
+        if (depth >= 8 || budget.nodes <= 0) {
+            return 32 + len * 64;
+        }
+        budget.nodes -= 1;
+        const maxSamples = Math.min(len, 16);
         let sampledBytes = 0;
-        for (let i = 0; i < sampleCount; i += 1) {
+        let sampledCount = 0;
+        for (let i = 0; i < maxSamples; i += 1) {
+            if (sampledCount > 0 && budget.nodes <= 0) break;
             sampledBytes += estimateValueApproxBytes(
                 value[i],
                 depth + 1,
                 budget
             );
+            sampledCount += 1;
         }
-        return 32 + Math.round((sampledBytes / sampleCount) * len);
+        return 32 + Math.round((sampledBytes / sampledCount) * len);
     }
     const keys = Object.keys(value as Record<string, unknown>);
     const keyCount = keys.length;
     if (keyCount === 0) return 32;
-    const sampleCount = Math.min(keyCount, 16);
+    if (depth >= 8 || budget.nodes <= 0) {
+        return 32 + keyCount * 64;
+    }
+    budget.nodes -= 1;
+    const maxSamples = Math.min(keyCount, 16);
     let sampledBytes = 0;
+    let sampledCount = 0;
     const record = value as Record<string, unknown>;
-    for (let i = 0; i < sampleCount; i += 1) {
+    for (let i = 0; i < maxSamples; i += 1) {
+        if (sampledCount > 0 && budget.nodes <= 0) break;
         const k = keys[i];
         sampledBytes +=
             k.length * 2 +
             16 +
             estimateValueApproxBytes(record[k], depth + 1, budget);
+        sampledCount += 1;
     }
-    return 32 + Math.round((sampledBytes / sampleCount) * keyCount);
+    return 32 + Math.round((sampledBytes / sampledCount) * keyCount);
 }
 
 function getChangeLogEntryApproxBytes(entry: ChangeLogEntry): number {
@@ -1938,7 +1950,9 @@ export class PatchSyncEngine {
     /** True while a room-layout move writes font-core. */
     private _capturingLayoutCore = false;
     private _lastEncodedShardBytes = new Map<string, number>();
-    private _encodedDocCache = new WeakMap<Y.Doc, Uint8Array>();
+    private _encodedDocCache = new Map<Y.Doc, Uint8Array>();
+    private _encodedDocCacheBytes = 0;
+    private static readonly MAX_ENCODED_DOC_CACHE_BYTES = 2 * 1024 * 1024;
     private _docUpdateUnsubById = new Map<string, () => void>();
     /** Glyph names touched by forward change-log entries (unload guard). */
     private _historyGlyphNames: {
@@ -2450,20 +2464,49 @@ export class PatchSyncEngine {
         }
     }
     private _isLocalEditOrigin: (origin: unknown) => boolean = () => false;
+    private _deleteEncodedDocCache(doc: Y.Doc): void {
+        const existing = this._encodedDocCache.get(doc);
+        if (existing) {
+            this._encodedDocCacheBytes = Math.max(
+                0,
+                this._encodedDocCacheBytes - existing.byteLength
+            );
+            this._encodedDocCache.delete(doc);
+        }
+    }
+    private _clearEncodedDocCache(): void {
+        this._encodedDocCache.clear();
+        this._encodedDocCacheBytes = 0;
+    }
     private _encodeDocCached(doc: Y.Doc): Uint8Array {
-        let bytes = this._encodedDocCache.get(doc);
-        if (!bytes) {
-            bytes = Y.encodeStateAsUpdate(doc);
+        const hit = this._encodedDocCache.get(doc);
+        if (hit) {
+            this._encodedDocCache.delete(doc);
+            this._encodedDocCache.set(doc, hit);
+            return hit;
+        }
+        const bytes = Y.encodeStateAsUpdate(doc);
+        if (bytes.byteLength <= PatchSyncEngine.MAX_ENCODED_DOC_CACHE_BYTES) {
+            while (
+                this._encodedDocCache.size > 0 &&
+                this._encodedDocCacheBytes + bytes.byteLength >
+                    PatchSyncEngine.MAX_ENCODED_DOC_CACHE_BYTES
+            ) {
+                const oldestKey = this._encodedDocCache.keys().next().value;
+                if (!oldestKey) break;
+                this._deleteEncodedDocCache(oldestKey);
+            }
             this._encodedDocCache.set(doc, bytes);
+            this._encodedDocCacheBytes += bytes.byteLength;
         }
         return bytes;
     }
     private _bindDocUpdates(doc: Y.Doc, documentId: string): void {
-        this._encodedDocCache.delete(doc);
+        this._deleteEncodedDocCache(doc);
         const handler = (update: YjsUpdate, origin: unknown) => {
             // Invalidate before the NETWORK_ORIGINS early return so both local
             // and remote updates always drop stale cached shard bytes.
-            this._encodedDocCache.delete(doc);
+            this._deleteEncodedDocCache(doc);
             if (NETWORK_ORIGINS.has(origin)) return;
             this._queueLocalUpdate(documentId, update);
             if (
@@ -2496,7 +2539,7 @@ export class PatchSyncEngine {
         doc.on('update', wrappedHandler);
         this._docUpdateUnsubById.set(documentId, () => {
             doc.off('update', wrappedHandler);
-            this._encodedDocCache.delete(doc);
+            this._deleteEncodedDocCache(doc);
         });
     }
     private _queueLocalUpdate(documentId: string, update: YjsUpdate): void {
@@ -4322,7 +4365,7 @@ export class PatchSyncEngine {
         this._lastEncodedShardBytes.set(documentId, bytes.byteLength);
         this._docUpdateUnsubById.get(documentId)?.();
         this._docUpdateUnsubById.delete(documentId);
-        this._encodedDocCache.delete(doc);
+        this._deleteEncodedDocCache(doc);
         doc.destroy();
         return true;
     }
@@ -10057,6 +10100,7 @@ export class PatchSyncEngine {
         this._glyphCatchUpInFlight.clear();
         this._glyphCatchUpPending.clear();
         this._attachDoc(null);
+        this._clearEncodedDocCache();
         this._changeLog = [];
         this._changeLogApproxBytes = 0;
         this._stationIdByHistoryEntryId.clear();
@@ -14860,6 +14904,7 @@ export class PatchSyncEngine {
                 if (mastersEntry.op === 'set') {
                     mastersEntry.replayOldValue = enrichedOldMasters;
                 }
+                changeLogEntryApproxBytesCache.delete(mastersEntry);
             }
         }
         const layoutKerningDocIds =
@@ -15180,6 +15225,7 @@ export class PatchSyncEngine {
     }
     /** Reset state (for tests). */
     reset(): void {
+        this._clearEncodedDocCache();
         this._changeLog = [];
         this._changeLogApproxBytes = 0;
         this._stationIdByHistoryEntryId.clear();
@@ -17773,6 +17819,7 @@ export class PatchSyncEngine {
         const eligibleTargets: WorkerReplayTarget[] = [];
         const originGlyphNames = new Set<string>();
         let anyHasMetricsKey = false;
+        const eligibleDrawings: Unsafe[] = [];
         for (const target of originTargets) {
             const glyph = fontModel.findGlyph?.(target.glyphName);
             const drawing = glyph?.findDrawingById?.(target.layerId);
@@ -17782,8 +17829,8 @@ export class PatchSyncEngine {
                 drawing.isAutomaticAlignedDrawing?.()
             )
                 continue;
-            drawing.invalidateContentCaches?.();
             eligibleTargets.push(target);
+            eligibleDrawings.push(drawing);
             originGlyphNames.add(target.glyphName);
             if (
                 drawing.leftMetricsKey ||
@@ -17796,6 +17843,8 @@ export class PatchSyncEngine {
                 anyHasMetricsKey = true;
         }
         if (!originGlyphNames.size || !anyHasMetricsKey) return [];
+        for (const drawing of eligibleDrawings)
+            drawing.invalidateContentCaches?.();
         const recomputedGlyphNames: Set<string> = this.runWithoutRecording(
             () =>
                 fontModel.recomputeMetricsKeys(originGlyphNames, {
@@ -18437,36 +18486,21 @@ export class PatchSyncEngine {
             }
             return;
         }
-        if (direction === 'undo') {
-            if (entry.op === 'add') {
-                this._deleteRoutedYPath(path);
-                return;
-            }
-            if (entry.op === 'remove' || entry.op === 'set') {
-                if (entry.op === 'set' && replayValue === undefined)
-                    this._deleteRoutedYPath(path);
-                else {
-                    this._setRoutedYPath(
-                        path,
-                        replayValue,
-                        entry.op === 'remove' ? { insert: true } : undefined
-                    );
-                }
-            }
-            return;
-        }
-        if (entry.op === 'remove') {
+        const isDelete =
+            (direction === 'undo' && entry.op === 'add') ||
+            (direction === 'redo' && entry.op === 'remove') ||
+            (entry.op === 'set' && replayValue === undefined);
+        if (isDelete) {
             this._deleteRoutedYPath(path);
             return;
         }
-        if (entry.op === 'set' && replayValue === undefined) {
-            this._deleteRoutedYPath(path);
-            return;
-        }
+        const isInsert =
+            (direction === 'undo' && entry.op === 'remove') ||
+            (direction === 'redo' && entry.op === 'add');
         this._setRoutedYPath(
             path,
             replayValue,
-            entry.op === 'add' ? { insert: true } : undefined
+            isInsert ? { insert: true } : undefined
         );
     }
     private _getResettleFontModel(): FontModelLike | null {
@@ -18710,6 +18744,7 @@ export class PatchSyncEngine {
                 workerReplayTargets: [target]
             })
         );
+        const prevLoggedBytes = getChangeLogEntryApproxBytes(logged);
         logged.semanticChangeLogEntries = [
             ...(semanticChangeLogEntries?.length
                 ? semanticChangeLogEntries
@@ -18720,6 +18755,12 @@ export class PatchSyncEngine {
             ...(logged.workerReplayTargets ?? []),
             ...dependentTargets
         ]);
+        changeLogEntryApproxBytesCache.delete(logged);
+        const nextLoggedBytes = getChangeLogEntryApproxBytes(logged);
+        this._changeLogApproxBytes = Math.max(
+            0,
+            this._changeLogApproxBytes - prevLoggedBytes + nextLoggedBytes
+        );
     }
     private _getHistoryReplayValue(
         entry: ChangeLogEntry,
@@ -20208,20 +20249,43 @@ export class PatchSyncEngine {
             existingDrawingValue instanceof Y.Map
                 ? existingDrawingValue
                 : undefined;
-        // Read existing Y.Doc state for station normalization context.
-        const existingYDocRecord = existingDrawingMap
-            ? (fromYType(existingDrawingMap) as Record<string, unknown> | null)
+        // Read only identity/background header fields from existing Y.Doc state
+        // for invariant & station normalization (avoids deserializing full
+        // shapes/anchors/guides on every undo/redo drawing delta).
+        const existingYDocHeader = existingDrawingMap
+            ? (() => {
+                  const header: Record<string, unknown> = {};
+                  for (const k of [
+                      'id',
+                      'width',
+                      'master',
+                      'is_background'
+                  ] as const) {
+                      const v = existingDrawingMap.get(k);
+                      if (v !== undefined)
+                          header[k] =
+                              v instanceof Y.Map || v instanceof Y.Array
+                                  ? fromYType(v)
+                                  : v;
+                  }
+                  return header;
+              })()
             : null;
-        // Clone the delta — _normalizeDrawingStationSnapshot mutates it. All
-        // normalizing happens here, before any map is created or written.
-        const workingRecord = toRestingDrawingJson(
-            cloneHistoryValue(deltaRecord) as Record<string, unknown>,
-            {
-                existing: existingYDocRecord,
-                mode: 'delta',
-                context: 'Y.Doc write'
-            }
-        ) as Record<string, unknown>;
+        // Shallow-copy delta (only cloning `master` which
+        // `_normalizeDrawingStationSnapshot` mutates); `toRestingDrawingJson`
+        // already builds a fresh shallow object and sanitized shapes array.
+        const workingInput: Record<string, unknown> =
+            'master' in deltaRecord
+                ? {
+                      ...deltaRecord,
+                      master: cloneHistoryValue(deltaRecord.master)
+                  }
+                : deltaRecord;
+        const workingRecord = toRestingDrawingJson(workingInput, {
+            existing: existingYDocHeader,
+            mode: 'delta',
+            context: 'Y.Doc write'
+        }) as Record<string, unknown>;
         // Normalize station if it changed.
         if ('master' in workingRecord)
             this._normalizeDrawingStationSnapshot(workingRecord);
@@ -20258,7 +20322,7 @@ export class PatchSyncEngine {
         // The drawing after this delta must hold every identity key: a new
         // drawing is checked whole before its map exists.
         const resultingRecord: Record<string, unknown> = {
-            ...(existingYDocRecord ?? {}),
+            ...(existingYDocHeader ?? {}),
             ...workingRecord
         };
         this._assertDrawingInvariants(drawingId, resultingRecord, context);
@@ -20341,7 +20405,7 @@ export class PatchSyncEngine {
     private _trimChangeLogIfNeeded(): void {
         const MAX_CHANGE_LOG_ITEMS = 2000;
         const MAX_CHANGE_LOG_ENTRIES = 20000;
-        const MAX_CHANGE_LOG_BYTES = 16 * 1024 * 1024;
+        const MAX_CHANGE_LOG_BYTES = 6 * 1024 * 1024;
         if (
             this._changeLog.length <= MAX_CHANGE_LOG_ITEMS &&
             this._changeLogApproxBytes <= MAX_CHANGE_LOG_BYTES

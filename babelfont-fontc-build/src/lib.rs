@@ -33,6 +33,16 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use yrs::{Array as _, GetString, Map as _, ReadTxn, Transact};
 
+#[inline]
+fn err_to_js<E: std::fmt::Display>(err: E) -> JsValue {
+    JsValue::from_str(&err.to_string())
+}
+
+#[inline]
+fn err_ctx<E: std::fmt::Display>(context: &'static str) -> impl FnOnce(E) -> JsValue {
+    move |err| JsValue::from_str(&format!("{context}: {err}"))
+}
+
 // Font reading module (using read-fonts/skrifa)
 #[cfg(test)]
 use counterpunch_core::font_reader;
@@ -451,15 +461,12 @@ fn clear_preview_overlay_internal() {
     *lock_unpoisoned(&PREVIEW_OVERLAY) = None;
     *lock_unpoisoned(&PREVIEW_KERNING_OVERLAY) = None;
     *lock_unpoisoned(&LAST_PREVIEW_LAYOUT_CLOSURE_CACHE_KEY) = None;
-    // CW-15: Only clear SHARED_PREVIEW_GLYPHS if its monotonic generation still
-    // matches the snapshot this worker staged, so a late clear from drag #1
-    // cannot wipe drag #2's freshly published preview glyphs.
+    // CW-22: Atomically clear SHARED_PREVIEW_GLYPHS via RCU only if its
+    // bundled snapshot generation still matches what this worker staged,
+    // preventing a stale drag #1 clear from wiping drag #2's snapshot.
     let expected_gen = LAST_STAGED_SHARED_PREVIEW_GEN.swap(0, Ordering::AcqRel);
-    if expected_gen != 0
-        && crate::model_bridge::SHARED_PREVIEW_GLYPHS_GENERATION.load(Ordering::Acquire)
-            == expected_gen
-    {
-        crate::model_bridge::SHARED_PREVIEW_GLYPHS.store(None);
+    if expected_gen != 0 {
+        crate::model_bridge::clear_shared_preview_glyphs_if_generation(expected_gen);
     }
     // CW-05: acquire LAST_COMPILED_TTF_CACHE sequentially after dropping the
     // preview locks, and drop only preview-only TTF entries (leaving
@@ -1657,16 +1664,12 @@ fn rename_glyph_entries_in_native_font(
     true
 }
 
-/// Native-only rename transaction path: operates directly on a cloned
-/// `babelfont::Font` using already-validated `Glyph`/`Layer` snapshots (CM-2).
-#[allow(clippy::too_many_arguments)]
-fn apply_glyph_rename_transaction_native(
-    base_font: &babelfont::Font,
-    rebuilt_from_post_rename_ydoc: bool,
-    glyph_renames: &[GlyphRename],
-    renamed_glyph_snapshots: &HashMap<String, babelfont::Glyph>,
-    changed_glyph_snapshots: &[(String, Option<babelfont::Glyph>)],
-    changed_layer_snapshots: &[(LayerTarget, Option<babelfont::Layer>)],
+#[derive(Default)]
+struct RenameTransactionInput<'a> {
+    glyph_renames: &'a [GlyphRename],
+    renamed_glyph_snapshots: Option<&'a HashMap<String, babelfont::Glyph>>,
+    changed_glyph_snapshots: &'a [(String, Option<babelfont::Glyph>)],
+    changed_layer_snapshots: &'a [(LayerTarget, Option<babelfont::Layer>)],
     masters_json: Option<serde_json::Value>,
     kern_masters_json: Option<serde_json::Value>,
     format_specific_json: Option<serde_json::Value>,
@@ -1674,11 +1677,20 @@ fn apply_glyph_rename_transaction_native(
     second_kern_groups_json: Option<serde_json::Value>,
     features_json: Option<serde_json::Value>,
     axes_json: Option<serde_json::Value>,
+    extra_top_level_values: Vec<(&'a str, Option<serde_json::Value>)>,
     refresh_masters: bool,
     refresh_features: bool,
     refresh_master_kerning: bool,
     refresh_kern_groups: bool,
     refresh_axes: bool,
+}
+
+/// Native-only rename transaction path: operates directly on a cloned
+/// `babelfont::Font` using already-validated `Glyph`/`Layer` snapshots (CM-2).
+fn apply_glyph_rename_transaction_native(
+    base_font: &babelfont::Font,
+    rebuilt_from_post_rename_ydoc: bool,
+    input: &RenameTransactionInput<'_>,
 ) -> Result<(babelfont::Font, HashMap<String, usize>), String> {
     let mut candidate_native = base_font.clone();
     let pre_existing_missing = collect_missing_component_references_native(&candidate_native);
@@ -1689,21 +1701,21 @@ fn apply_glyph_rename_transaction_native(
         .map(|(idx, g)| (g.name.to_string(), idx))
         .collect();
 
-    if refresh_masters {
-        if let Some(masters_val) = masters_json.as_ref() {
+    if input.refresh_masters {
+        if let Some(masters_val) = input.masters_json.as_ref() {
             candidate_native.masters = serde_path_to_error::deserialize(masters_val)
                 .map_err(|e| format!("glyph rename transaction: invalid masters: {e}"))?;
         }
     }
-    if refresh_master_kerning || refresh_kern_groups {
+    if input.refresh_master_kerning || input.refresh_kern_groups {
         let parsed = parse_kerning_fields_from_json(
-            refresh_master_kerning && !refresh_masters,
-            refresh_master_kerning,
-            refresh_kern_groups,
-            kern_masters_json.as_ref(),
-            format_specific_json.as_ref(),
-            first_kern_groups_json.as_ref(),
-            second_kern_groups_json.as_ref(),
+            input.refresh_master_kerning && !input.refresh_masters,
+            input.refresh_master_kerning,
+            input.refresh_kern_groups,
+            input.kern_masters_json.as_ref(),
+            input.format_specific_json.as_ref(),
+            input.first_kern_groups_json.as_ref(),
+            input.second_kern_groups_json.as_ref(),
         )
         .ok_or_else(|| "glyph rename transaction: invalid kerning payload".to_string())?;
         if !apply_kerning_fields_to_font(
@@ -1716,20 +1728,23 @@ fn apply_glyph_rename_transaction_native(
             return Err("glyph rename transaction: kerning masters mismatch".to_string());
         }
     }
-    if refresh_axes {
-        if let Some(axes_val) = axes_json.as_ref() {
+    if input.refresh_axes {
+        if let Some(axes_val) = input.axes_json.as_ref() {
             candidate_native.axes = serde_path_to_error::deserialize(axes_val)
                 .map_err(|e| format!("glyph rename transaction: invalid axes: {e}"))?;
         }
     }
 
     let sharded = has_any_glyph_shards();
-    let mut pending_renames: Vec<GlyphRename> = Vec::with_capacity(glyph_renames.len());
-    for rename in glyph_renames {
+    let mut pending_renames: Vec<GlyphRename> = Vec::with_capacity(input.glyph_renames.len());
+    for rename in input.glyph_renames {
         if !candidate_index.contains_key(&rename.old_name)
             && (rebuilt_from_post_rename_ydoc || sharded)
         {
-            if let Some(parsed) = renamed_glyph_snapshots.get(&rename.new_name) {
+            if let Some(parsed) = input
+                .renamed_glyph_snapshots
+                .and_then(|m| m.get(&rename.new_name))
+            {
                 replace_glyph_in_native_font(
                     &mut candidate_native,
                     &mut candidate_index,
@@ -1744,12 +1759,13 @@ fn apply_glyph_rename_transaction_native(
             });
         }
     }
+    let empty_renamed = HashMap::new();
     if !pending_renames.is_empty()
         && !rename_glyph_entries_in_native_font(
             &mut candidate_native,
             &mut candidate_index,
             &pending_renames,
-            renamed_glyph_snapshots,
+            input.renamed_glyph_snapshots.unwrap_or(&empty_renamed),
         )
     {
         return Err(
@@ -1757,7 +1773,7 @@ fn apply_glyph_rename_transaction_native(
         );
     }
 
-    for (target, parsed_layer) in changed_layer_snapshots {
+    for (target, parsed_layer) in input.changed_layer_snapshots {
         let Some(parsed_layer) = parsed_layer else {
             continue;
         };
@@ -1776,7 +1792,7 @@ fn apply_glyph_rename_transaction_native(
         }
     }
 
-    for (glyph_name, parsed_glyph) in changed_glyph_snapshots {
+    for (glyph_name, parsed_glyph) in input.changed_glyph_snapshots {
         if !replace_glyph_in_native_font(
             &mut candidate_native,
             &mut candidate_index,
@@ -1790,16 +1806,20 @@ fn apply_glyph_rename_transaction_native(
         }
     }
 
-    if refresh_features {
-        candidate_native.features = match features_json.as_ref() {
+    if input.refresh_features {
+        candidate_native.features = match input.features_json.as_ref() {
             Some(val) => native_features_from_json(val)
                 .ok_or_else(|| "glyph rename transaction: invalid features payload".to_string())?,
             None => babelfont::Features::default(),
         };
     }
 
-    rewrite_component_references_for_renames_native(&mut candidate_native, glyph_renames);
-    validate_component_references_native(&candidate_native, glyph_renames, &pre_existing_missing)?;
+    rewrite_component_references_for_renames_native(&mut candidate_native, input.glyph_renames);
+    validate_component_references_native(
+        &candidate_native,
+        input.glyph_renames,
+        &pre_existing_missing,
+    )?;
 
     Ok((candidate_native, candidate_index))
 }
@@ -1807,26 +1827,7 @@ fn apply_glyph_rename_transaction_native(
 /// Applies rename snapshots to private caches and publishes them only after
 /// native component and feature validation succeeds.
 /// CW-05: called after dropping `Y_DOC` so cache mutexes are never nested under `Y_DOC`.
-#[allow(clippy::too_many_arguments)]
-fn apply_glyph_rename_transaction(
-    glyph_renames: &[GlyphRename],
-    renamed_glyph_snapshots: &HashMap<String, babelfont::Glyph>,
-    changed_glyph_snapshots: &[(String, Option<babelfont::Glyph>)],
-    changed_layer_snapshots: &[(LayerTarget, Option<babelfont::Layer>)],
-    masters_json: Option<serde_json::Value>,
-    kern_masters_json: Option<serde_json::Value>,
-    format_specific_json: Option<serde_json::Value>,
-    first_kern_groups_json: Option<serde_json::Value>,
-    second_kern_groups_json: Option<serde_json::Value>,
-    features_json: Option<serde_json::Value>,
-    axes_json: Option<serde_json::Value>,
-    extra_top_level_values: Vec<(&str, Option<serde_json::Value>)>,
-    refresh_masters: bool,
-    refresh_features: bool,
-    refresh_master_kerning: bool,
-    refresh_kern_groups: bool,
-    refresh_axes: bool,
-) -> Result<(), JsValue> {
+fn apply_glyph_rename_transaction(input: RenameTransactionInput<'_>) -> Result<(), JsValue> {
     let mut rebuilt_from_post_rename_ydoc = false;
     let cached_native = if FONT_CACHE_EPOCH.load(Ordering::Relaxed)
         == FONT_CACHE_BUILT_AT_EPOCH.load(Ordering::Relaxed)
@@ -1852,27 +1853,9 @@ fn apply_glyph_rename_transaction(
             }
         }
     };
-    let (candidate_native, candidate_index) = apply_glyph_rename_transaction_native(
-        &font,
-        rebuilt_from_post_rename_ydoc,
-        glyph_renames,
-        renamed_glyph_snapshots,
-        changed_glyph_snapshots,
-        changed_layer_snapshots,
-        masters_json,
-        kern_masters_json,
-        format_specific_json,
-        first_kern_groups_json,
-        second_kern_groups_json,
-        features_json,
-        axes_json,
-        refresh_masters,
-        refresh_features,
-        refresh_master_kerning,
-        refresh_kern_groups,
-        refresh_axes,
-    )
-    .map_err(|msg| JsValue::from_str(&msg))?;
+    let (candidate_native, candidate_index) =
+        apply_glyph_rename_transaction_native(&font, rebuilt_from_post_rename_ydoc, &input)
+            .map_err(err_to_js)?;
     validate_feature_font(&candidate_native)?;
     *lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE) = Some(candidate_index);
     *lock_unpoisoned(&FONT_CACHE) = Some(Arc::new(candidate_native));
@@ -1880,7 +1863,8 @@ fn apply_glyph_rename_transaction(
     let next_epoch = FONT_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
     FONT_CACHE_BUILT_AT_EPOCH.store(next_epoch, Ordering::Relaxed);
     glyph_outlines::clear_outline_cache();
-    let non_glyph_order_extras: Vec<(&str, Option<serde_json::Value>)> = extra_top_level_values
+    let non_glyph_order_extras: Vec<(&str, Option<serde_json::Value>)> = input
+        .extra_top_level_values
         .into_iter()
         .filter(|(key, _)| *key != "glyphOrder")
         .collect();
@@ -2507,8 +2491,8 @@ fn build_subset_font_from_closure_subset(
     if closure_subset.is_empty() {
         return get_or_rebuild_font_cache_owned();
     }
-    let mut subset_font = subset_source_font(closure_subset)?;
-    subset_font_using_cached_fea(&mut subset_font, closure_subset)?;
+    let (mut subset_font, source_header) = subset_source_font_with_header(closure_subset)?;
+    subset_font_using_source_features(&mut subset_font, &source_header.features, closure_subset)?;
     Ok(subset_font)
 }
 
@@ -2553,7 +2537,12 @@ fn collect_component_closure<'a, S: AsRef<str>>(
 /// the kept glyphs and every glyph their components reach in full (they are
 /// decomposed from), every other glyph by name only. Those are dropped, and
 /// feature subsetting reads only their names, so copying them is wasted work.
-fn subset_source_font(closure_subset: &[String]) -> Result<babelfont::Font, JsValue> {
+/// CW-28: Build the subset source font without cloning `cached.features`,
+/// returning `(subset_font, source_header)` so feature subsetting reads
+/// `&source_header.features` directly and assigns only the pruned `Features`.
+fn subset_source_font_with_header(
+    closure_subset: &[String],
+) -> Result<(babelfont::Font, Arc<babelfont::Font>), JsValue> {
     if let Some(shared) = crate::model_bridge::SHARED_ACTIVE_FONT.load().as_deref() {
         if lock_unpoisoned(&FONT_CACHE).is_none() {
             let needed = shared.collect_component_closure(closure_subset, true);
@@ -2570,11 +2559,12 @@ fn subset_source_font(closure_subset: &[String]) -> Result<babelfont::Font, JsVa
                     })
                     .collect(),
             );
-            return Ok(assemble_subset_font_from_header(
+            let font = assemble_subset_font_from_header(
                 shared.header.as_ref(),
                 glyphs,
                 closure_subset,
-            ));
+            );
+            return Ok((font, Arc::clone(&shared.header)));
         }
     }
     let cached = get_or_rebuild_font_cache()?;
@@ -2592,11 +2582,15 @@ fn subset_source_font(closure_subset: &[String]) -> Result<babelfont::Font, JsVa
             })
             .collect(),
     );
-    Ok(assemble_subset_font_from_header(
-        &cached,
-        glyphs,
-        closure_subset,
-    ))
+    let font = assemble_subset_font_from_header(&cached, glyphs, closure_subset);
+    Ok((font, cached))
+}
+
+#[cfg(test)]
+fn subset_source_font(closure_subset: &[String]) -> Result<babelfont::Font, JsValue> {
+    let (mut font, header) = subset_source_font_with_header(closure_subset)?;
+    font.features = header.features.clone();
+    Ok(font)
 }
 
 fn assemble_subset_font_from_header(
@@ -2622,7 +2616,7 @@ fn assemble_subset_font_from_header(
         names: cached.names.clone(),
         custom_ot_values: cached.custom_ot_values.clone(),
         variation_sequences: cached.variation_sequences.clone(),
-        features: cached.features.clone(),
+        features: babelfont::Features::default(),
         first_kern_groups: prune_kern_groups(&cached.first_kern_groups, &retained),
         second_kern_groups: prune_kern_groups(&cached.second_kern_groups, &retained),
         format_specific: cached.format_specific.clone(),
@@ -2895,7 +2889,7 @@ fn collect_fea_parse_universe_names_from_caches(font: &babelfont::Font) -> Vec<S
         .map(|glyph| glyph.name.to_string())
         .collect();
     if let Some(shared) = crate::model_bridge::SHARED_ACTIVE_FONT.load().as_deref() {
-        for name in &shared.glyph_universe {
+        for name in shared.glyph_universe.iter() {
             names.insert(name.to_string());
         }
     }
@@ -2945,6 +2939,111 @@ fn prepare_font_for_layout_subset_from_caches(font: &mut babelfont::Font) {
 
 fn drop_fea_parse_stub_glyphs(font: &mut babelfont::Font) {
     font.glyphs.retain(|glyph| !is_fea_parse_stub(glyph));
+}
+
+struct CachedParsedFeaForSubset {
+    source: String,
+    glyph_names: Vec<String>,
+    project_root: Option<std::path::PathBuf>,
+    feature_file: fea_rs_ast::FeatureFile,
+}
+
+static RECENT_SUBSET_PARSED_FEA: LazyLock<Mutex<Vec<CachedParsedFeaForSubset>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// CW-28: Subset `source_features` against `font`'s glyph universe without
+/// cloning the full unpruned `babelfont::Features` onto `font` first.
+fn subset_features_from_source(
+    font: &babelfont::Font,
+    source_features: &babelfont::Features,
+    closure_subset: &[String],
+) -> Result<babelfont::Features, JsValue> {
+    use fea_rs_ast::{AsFea as _, LayoutVisitor as _};
+
+    let old_glyphs: Vec<&str> = font.glyphs.iter().map(|g| g.name.as_str()).collect();
+    let old_set: HashSet<&str> = old_glyphs.iter().copied().collect();
+    let glyph_set: HashSet<&str> = closure_subset
+        .iter()
+        .map(String::as_str)
+        .filter(|name| old_set.contains(name))
+        .collect();
+    let fea_text = source_features.to_fea();
+    let has_include = fea_text.match_indices("include").any(|(idx, _)| {
+        fea_text[idx + "include".len()..]
+            .trim_start()
+            .starts_with('(')
+    });
+    let mut feature_file = if !has_include {
+        let mut recent = lock_unpoisoned(&RECENT_SUBSET_PARSED_FEA);
+        if let Some(pos) = recent.iter().position(|cached| {
+            cached.source == fea_text
+                && cached.project_root == font.source
+                && cached.glyph_names.len() == old_glyphs.len()
+                && cached
+                    .glyph_names
+                    .iter()
+                    .zip(&old_glyphs)
+                    .all(|(a, b)| a.as_str() == *b)
+        }) {
+            let entry = recent.remove(pos);
+            let ff = entry.feature_file.clone();
+            recent.insert(0, entry);
+            Some(ff)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let mut feature_file = match feature_file.take() {
+        Some(ff) => ff,
+        None => {
+            let ff = fea_rs_ast::FeatureFile::new_from_fea(
+                &fea_text,
+                Some(&old_glyphs),
+                font.source.clone(),
+            )
+            .map_err(err_ctx("Subsetting failed"))?;
+            if !has_include {
+                let mut recent = lock_unpoisoned(&RECENT_SUBSET_PARSED_FEA);
+                recent.insert(
+                    0,
+                    CachedParsedFeaForSubset {
+                        source: fea_text,
+                        glyph_names: old_glyphs.iter().map(|s| (*s).to_string()).collect(),
+                        project_root: font.source.clone(),
+                        feature_file: ff.clone(),
+                    },
+                );
+                recent.truncate(4);
+            }
+            ff
+        }
+    };
+    let mut visitor = babelfont::filters::SubsetVisitor::new(font, glyph_set);
+    visitor
+        .visit(&mut feature_file)
+        .map_err(err_ctx("Subsetting failed"))?;
+    Ok(babelfont::Features::from_fea(&feature_file.as_fea("")))
+}
+
+fn subset_font_using_source_features(
+    font: &mut babelfont::Font,
+    source_features: &babelfont::Features,
+    closure_subset: &[String],
+) -> Result<(), JsValue> {
+    let universe_names = collect_fea_parse_universe_names_from_caches(font);
+    inject_stub_glyphs_for_fea_parse(font, &universe_names);
+    let pruned_features = subset_features_from_source(font, source_features, closure_subset)?;
+    // `font.features` is empty here, so RetainGlyphs' internal SubsetLayout is a
+    // fast no-op while component decomposition and glyph/kerning/master pruning
+    // run identically.
+    RetainGlyphs::new(closure_subset.to_vec())
+        .apply(font)
+        .map_err(|error| JsValue::from_str(&format!("Subsetting failed: {:?}", error)))?;
+    font.features = pruned_features;
+    drop_fea_parse_stub_glyphs(font);
+    Ok(())
 }
 
 /// C1: Apply RetainGlyphs to `font` using the cached FEA string to re-parse a
@@ -5649,7 +5748,7 @@ fn close_and_expand_glyph_names_from_shared(
             let mut seen: HashSet<String> =
                 HashSet::with_capacity(shared.glyph_universe.len().max(shared.glyphs.len()));
             let mut universe_names: Vec<String> = Vec::with_capacity(seen.capacity());
-            for name in &shared.glyph_universe {
+            for name in shared.glyph_universe.iter() {
                 let s = name.to_string();
                 if seen.insert(s.clone()) {
                     universe_names.push(s);
@@ -5684,7 +5783,7 @@ fn close_and_expand_glyph_names_from_shared(
                 stub.glyphs.push(Glyph::new(g.name.as_str()));
             }
         }
-        for name in &shared.glyph_universe {
+        for name in shared.glyph_universe.iter() {
             if seen.insert(name.clone()) {
                 stub.glyphs.push(Glyph::new(name.as_str()));
             }
@@ -5856,7 +5955,7 @@ pub fn compile_babelfont(babelfont_json: &str, options: &JsValue) -> Result<Vec<
         let subsetter = babelfont::filters::RetainGlyphs::new(subset_glyphs);
         subsetter
             .apply(&mut font)
-            .map_err(|e| JsValue::from_str(&format!("Subsetting failed: {:?}", e)))?;
+            .map_err(err_ctx("Subsetting failed"))?;
         drop_fea_parse_stub_glyphs(&mut font);
         drop(_retain_span);
         drop(_subset_span);
@@ -9105,23 +9204,22 @@ fn apply_shared_preview_layer_overlay_internal(
     let targets: Vec<SharedPreviewTarget> = serde_json::from_str(targets_json).map_err(|e| {
         format!("apply_shared_preview_layer_overlay: targets parse failed: {e}")
     })?;
-    let staged_gen = crate::model_bridge::SHARED_PREVIEW_GLYPHS_GENERATION.load(Ordering::Acquire);
     let shared_guard = crate::model_bridge::SHARED_PREVIEW_GLYPHS.load();
     let active_guard = crate::model_bridge::SHARED_ACTIVE_FONT.load();
-    let shared_map = shared_guard.as_deref();
+    let shared_snap = shared_guard.as_deref();
     let active_font = active_guard.as_deref();
-    if shared_map.is_none() && active_font.is_none() {
+    if shared_snap.is_none() && active_font.is_none() {
         return Err(
             "apply_shared_preview_layer_overlay: SHARED_PREVIEW_GLYPHS is empty".to_string(),
         );
     }
-    if shared_map.is_some() {
-        LAST_STAGED_SHARED_PREVIEW_GEN.store(staged_gen, Ordering::Release);
+    if let Some(snap) = shared_snap {
+        LAST_STAGED_SHARED_PREVIEW_GEN.store(snap.generation, Ordering::Release);
     }
     let mut layer_updates: Vec<PreviewLayerOverlayUpdate> = Vec::with_capacity(targets.len());
     for target in targets {
-        let glyph = shared_map
-            .and_then(|m| m.get(&target.glyph_name))
+        let glyph = shared_snap
+            .and_then(|snap| snap.glyphs.get(&target.glyph_name))
             .or_else(|| {
                 active_font.and_then(|af| {
                     af.glyph_index
@@ -9751,11 +9849,11 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                 } else {
                     None
                 };
-                apply_glyph_rename_transaction(
-                    &glyph_renames,
-                    &validated_renamed_snapshots,
-                    &validated_glyph_snapshots,
-                    &validated_layer_snapshots,
+                apply_glyph_rename_transaction(RenameTransactionInput {
+                    glyph_renames: &glyph_renames,
+                    renamed_glyph_snapshots: Some(&validated_renamed_snapshots),
+                    changed_glyph_snapshots: &validated_glyph_snapshots,
+                    changed_layer_snapshots: &validated_layer_snapshots,
                     masters_json,
                     kern_masters_json,
                     format_specific_json,
@@ -9765,11 +9863,11 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                     axes_json,
                     extra_top_level_values,
                     refresh_masters,
-                    refresh_feature_caches,
+                    refresh_features: refresh_feature_caches,
                     refresh_master_kerning,
                     refresh_kern_groups,
                     refresh_axes,
-                )?;
+                })?;
             } else {
                 let _partial_span = PerfSpan::start("apply_yjs_update.partial_update");
                 {
@@ -12811,10 +12909,11 @@ fn compile_cached_font_inner(
     } else {
         (Vec::new(), Vec::new())
     };
-    let mut font_clone = match subset_glyphs.as_deref() {
+    let (mut font_clone, subset_source_header) = match subset_glyphs.as_deref() {
         Some(subset) if !subset.is_empty() => {
             if overlay_layers.is_empty() {
-                subset_source_font(subset)?
+                let (f, h) = subset_source_font_with_header(subset)?;
+                (f, Some(h))
             } else {
                 let mut source_subset: Vec<String> = subset.to_vec();
                 let mut seen: HashSet<&str> = subset.iter().map(String::as_str).collect();
@@ -12833,10 +12932,11 @@ fn compile_cached_font_inner(
                         }
                     }
                 }
-                subset_source_font(&source_subset)?
+                let (f, h) = subset_source_font_with_header(&source_subset)?;
+                (f, Some(h))
             }
         }
-        _ => get_or_rebuild_font_cache_owned()?,
+        _ => (get_or_rebuild_font_cache_owned()?, None),
     };
     // Always bake logical automatic `=+/-=` sidebearing offsets into the
     // compile-facing clone (even when no preview overlay is applied) so
@@ -12856,7 +12956,15 @@ fn compile_cached_font_inner(
     let mut subset_applied = false;
     if let Some(subset_glyphs) = subset_glyphs {
         let _retain_span = PerfSpan::start("compile_cached_font.retain_glyphs");
-        subset_font_using_cached_fea(&mut font_clone, &subset_glyphs)?;
+        if let Some(source_header) = subset_source_header.as_deref() {
+            subset_font_using_source_features(
+                &mut font_clone,
+                &source_header.features,
+                &subset_glyphs,
+            )?;
+        } else {
+            subset_font_using_cached_fea(&mut font_clone, &subset_glyphs)?;
+        }
         subset_applied = true;
         drop(_retain_span);
     }
@@ -27469,28 +27577,18 @@ mod tests {
         let updated_features =
             serde_json::to_value(&updated_features_obj).expect("serialize features");
 
-        apply_glyph_rename_transaction(
-            &[GlyphRename {
-                old_name: "A".to_string(),
-                new_name: "A.alt".to_string(),
-            }],
-            &renamed_map,
-            &[],
-            &[],
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(updated_features),
-            None,
-            vec![("glyphOrder", Some(serde_json::json!(["A.alt", "B"])))],
-            false,
-            true,
-            false,
-            false,
-            false,
-        )
+        let renames = [GlyphRename {
+            old_name: "A".to_string(),
+            new_name: "A.alt".to_string(),
+        }];
+        apply_glyph_rename_transaction(RenameTransactionInput {
+            glyph_renames: &renames,
+            renamed_glyph_snapshots: Some(&renamed_map),
+            features_json: Some(updated_features),
+            extra_top_level_values: vec![("glyphOrder", Some(serde_json::json!(["A.alt", "B"])))],
+            refresh_features: true,
+            ..Default::default()
+        })
         .expect("native rename transaction should succeed");
 
         assert!(
@@ -27545,28 +27643,18 @@ mod tests {
             .as_ref()
             .expect("FONT_CACHE intact")
             .clone();
+        let bad_renames = [GlyphRename {
+            old_name: "B".to_string(),
+            new_name: "B.bad".to_string(),
+        }];
         let err = apply_glyph_rename_transaction_native(
             &snapshot_font,
             false,
-            &[GlyphRename {
-                old_name: "B".to_string(),
-                new_name: "B.bad".to_string(),
-            }],
-            &bad_map,
-            &[],
-            &[],
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            false,
-            false,
-            false,
-            false,
-            false,
+            &RenameTransactionInput {
+                glyph_renames: &bad_renames,
+                renamed_glyph_snapshots: Some(&bad_map),
+                ..Default::default()
+            },
         );
         assert!(
             err.is_err(),
@@ -31335,7 +31423,12 @@ mod tests {
 
         let mut shared_map: HashMap<String, Arc<babelfont::Glyph>> = HashMap::new();
         shared_map.insert("A.comp".to_string(), Arc::new(glyph));
-        crate::model_bridge::SHARED_PREVIEW_GLYPHS.store(Some(Arc::new(shared_map)));
+        crate::model_bridge::SHARED_PREVIEW_GLYPHS.store(Some(Arc::new(
+            crate::model_bridge::SharedPreviewSnapshot {
+                generation: crate::model_bridge::next_shared_preview_generation(),
+                glyphs: shared_map,
+            },
+        )));
 
         let result_json = apply_shared_preview_layer_overlay_internal(
             r#"[{"glyphName":"A.comp","layerId":"m1"}]"#,
@@ -31403,5 +31496,49 @@ mod tests {
 
         lock_unpoisoned(&DEBUG_FONT_BYTES_CACHE).clear();
         lock_unpoisoned(&DEBUG_SETTINGS_TO_FONT_HASH_CACHE).clear();
+    }
+
+    #[test]
+    fn cw22_atomic_shared_preview_snapshot_prevents_stale_drag_clear() {
+        let gen1 = crate::model_bridge::next_shared_preview_generation();
+        let mut map1 = HashMap::new();
+        map1.insert("A".to_string(), Arc::new(babelfont::Glyph::new("A")));
+        crate::model_bridge::SHARED_PREVIEW_GLYPHS.store(Some(Arc::new(
+            crate::model_bridge::SharedPreviewSnapshot {
+                generation: gen1,
+                glyphs: map1,
+            },
+        )));
+        LAST_STAGED_SHARED_PREVIEW_GEN.store(gen1, Ordering::Release);
+
+        // Drag #2 publishes a newer snapshot before drag #1's worker clear runs.
+        let gen2 = crate::model_bridge::next_shared_preview_generation();
+        assert!(gen2 > gen1);
+        let mut map2 = HashMap::new();
+        map2.insert("B".to_string(), Arc::new(babelfont::Glyph::new("B")));
+        crate::model_bridge::SHARED_PREVIEW_GLYPHS.store(Some(Arc::new(
+            crate::model_bridge::SharedPreviewSnapshot {
+                generation: gen2,
+                glyphs: map2,
+            },
+        )));
+
+        // Stale drag #1 clear must NOT wipe drag #2's snapshot.
+        clear_preview_overlay_internal();
+        let guard = crate::model_bridge::SHARED_PREVIEW_GLYPHS.load();
+        let snap = guard
+            .as_deref()
+            .expect("CW-22: stale drag #1 clear must not wipe drag #2 snapshot");
+        assert_eq!(snap.generation, gen2);
+        assert!(snap.glyphs.contains_key("B"));
+        drop(guard);
+
+        // Matching drag #2 clear MUST clear atomically.
+        LAST_STAGED_SHARED_PREVIEW_GEN.store(gen2, Ordering::Release);
+        clear_preview_overlay_internal();
+        assert!(
+            crate::model_bridge::SHARED_PREVIEW_GLYPHS.load().is_none(),
+            "CW-22: matching generation clear must empty SHARED_PREVIEW_GLYPHS"
+        );
     }
 }

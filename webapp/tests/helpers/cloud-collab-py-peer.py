@@ -526,6 +526,7 @@ def _apply_edit(
     params: dict[str, Any],
     skip_pull: bool,
     expect_push_error: bool = False,
+    skip_push: bool = False,
 ) -> dict[str, Any]:
     if not skip_pull:
         _pull_all_including_new_shards(font)
@@ -848,6 +849,13 @@ def _apply_edit(
     else:
         raise ValueError(f"Unknown edit kind: {kind!r}")
 
+    if skip_push:
+        return {
+            "ok": True,
+            "push": {"pushed_shards": []},
+            "detail": detail,
+        }
+
     if expect_push_error:
         try:
             push_result = font.push()
@@ -897,7 +905,16 @@ def main() -> int:
                     raw_shard_ids = req.get("shard_ids")
                     if raw_shard_ids is not None:
                         shard_ids = [str(s) for s in raw_shard_ids]
+                        before_shards = set(font.cloud_shard_ids())
                         pulled = font.pull(shard_ids) if shard_ids else []
+                        if "font-core" in shard_ids:
+                            discovered = sorted(
+                                set(font.cloud_shard_ids()) - before_shards
+                            )
+                            if discovered:
+                                pulled = sorted(
+                                    set(pulled) | set(font.pull(discovered))
+                                )
                     else:
                         pulled = _pull_all_including_new_shards(font)
                     glyph_names = [str(n) for n in (req.get("glyph_names") or [])]
@@ -923,6 +940,7 @@ def main() -> int:
                         dict(req.get("params") or {}),
                         bool(req.get("skip_pull", False)),
                         bool(req.get("expect_push_error", False)),
+                        bool(req.get("skip_push", False)),
                     )
                 elif cmd == "set_faults":
                     fault_injector.set_rules(list(req.get("rules") or []))

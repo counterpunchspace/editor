@@ -22,6 +22,7 @@ import {
 import type { TransactionHistoryTarget } from './patch-sync-engine';
 import type { Babelfont } from './babelfont';
 import {
+    canonicalAxisRulesKey,
     cloneJsonValue,
     isDeepEqual,
     unwrapLiveMutableValue,
@@ -1259,20 +1260,6 @@ export function remapFeatureVariationAxisRules(
     )
         remapped.pop();
     return remapped;
-}
-
-function canonicalAxisRulesKey(rules: unknown[]): string {
-    return JSON.stringify(
-        rules.map((slot) => {
-            if (!slot || typeof slot !== 'object' || Array.isArray(slot))
-                return {};
-            const record = slot as Record<string, unknown>;
-            const sorted: Record<string, unknown> = {};
-            for (const key of Object.keys(record).sort())
-                sorted[key] = record[key];
-            return sorted;
-        })
-    );
 }
 
 export function collectAxisRulesRemapChanges(

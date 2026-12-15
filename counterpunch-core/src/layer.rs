@@ -28,11 +28,11 @@ pub struct SharedUnifiedFont {
     pub header: Arc<babelfont::Font>,
     /// CoW-shared typed glyphs.
     pub glyphs: Vec<Arc<babelfont::Glyph>>,
-    /// O(1) lookup by glyph name into `glyphs`.
-    pub glyph_index: HashMap<SmolStr, usize>,
+    /// O(1) lookup by glyph name into `glyphs` (Arc-shared to avoid O(N) clones on steady-state edits).
+    pub glyph_index: Arc<HashMap<SmolStr, usize>>,
     /// Full glyph-name universe from `glyphOrder` + `glyphCatalog` so sparse
-    /// cloud rooms can parse FEA without keeping a duplicate worker `Y_DOC`.
-    pub glyph_universe: Vec<SmolStr>,
+    /// cloud rooms can parse FEA without keeping a duplicate worker `Y_DOC` (Arc-shared).
+    pub glyph_universe: Arc<Vec<SmolStr>>,
     /// Monotonic revision counter.
     pub revision: u64,
 }
@@ -53,8 +53,8 @@ impl SharedUnifiedFont {
         Self {
             header: Arc::new(font),
             glyphs,
-            glyph_index,
-            glyph_universe,
+            glyph_index: Arc::new(glyph_index),
+            glyph_universe: Arc::new(glyph_universe),
             revision: 1,
         }
     }
@@ -654,8 +654,8 @@ impl FontLayer {
         SharedUnifiedFont {
             header,
             glyphs,
-            glyph_index,
-            glyph_universe,
+            glyph_index: Arc::new(glyph_index),
+            glyph_universe: Arc::new(glyph_universe),
             revision,
         }
     }

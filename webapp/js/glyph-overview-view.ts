@@ -3545,7 +3545,14 @@ export class GlyphOverviewView {
             if (cached !== undefined) return cached;
         }
         const rgba = this.parseCssColorToRgba(color, alpha);
-        if (contextFree) cssColorRgbaCache.set(cacheKey, rgba);
+        if (contextFree) {
+            cssColorRgbaCache.set(cacheKey, rgba);
+            while (cssColorRgbaCache.size > 512) {
+                const oldestKey = cssColorRgbaCache.keys().next().value;
+                if (oldestKey === undefined) break;
+                cssColorRgbaCache.delete(oldestKey);
+            }
+        }
         return rgba;
     }
     private parseCssColorToRgba(color: string, alpha: number): string {

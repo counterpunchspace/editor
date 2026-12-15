@@ -14,7 +14,9 @@ export const RUST_DOC_HANDLE = Symbol.for('counterpunch.rustDocHandle');
 export const RUST_DOC_PATH = Symbol.for('counterpunch.rustDocPath');
 const proxyLifetimeRetainer = new WeakMap<object, object>();
 
-export type RustDocBackend = typeof webWasm;
+export type RustDocBackend = typeof webWasm & {
+    doc_meta_revision?(handle: number): number;
+};
 
 let cachedBackend: RustDocBackend | null = null;
 
@@ -304,41 +306,61 @@ function syncReadWindowAfterRustMutation(
     win.rev = backend.doc_revision(handle);
 }
 
+interface RecomposeCascadeOptions {
+    allowedGlyphNames?: Iterable<string>;
+    preserveGlyphNames?: Iterable<string>;
+    skipSelfGlyphNames?: Iterable<string>;
+    skipComposites?: boolean;
+}
+
+function serializeRecomposeFilterArgs(options?: RecomposeCascadeOptions): {
+    hasFilter: boolean;
+    allowedJson: string | undefined;
+    preserveJson: string | undefined;
+    skipSelfJson: string | undefined;
+    skipComposites: boolean;
+} {
+    const allowedJson = options?.allowedGlyphNames
+        ? JSON.stringify(Array.from(options.allowedGlyphNames))
+        : undefined;
+    const preserveJson = options?.preserveGlyphNames
+        ? JSON.stringify(Array.from(options.preserveGlyphNames))
+        : undefined;
+    const skipSelfJson = options?.skipSelfGlyphNames
+        ? JSON.stringify(Array.from(options.skipSelfGlyphNames))
+        : undefined;
+    const skipComposites = Boolean(options?.skipComposites);
+    return {
+        hasFilter: Boolean(
+            allowedJson || preserveJson || skipSelfJson || skipComposites
+        ),
+        allowedJson,
+        preserveJson,
+        skipSelfJson,
+        skipComposites
+    };
+}
+
 export function runRustRecomposeCascade(
     handle: number,
     seedGlyphNames: string[],
     stationId?: string,
     publishMode = 0,
-    options?: {
-        allowedGlyphNames?: Iterable<string>;
-        preserveGlyphNames?: Iterable<string>;
-        skipSelfGlyphNames?: Iterable<string>;
-        skipComposites?: boolean;
-    }
+    options?: RecomposeCascadeOptions
 ): string[] | null {
-    const hasFilter =
-        Boolean(options?.allowedGlyphNames) ||
-        Boolean(options?.preserveGlyphNames) ||
-        Boolean(options?.skipSelfGlyphNames) ||
-        Boolean(options?.skipComposites);
+    const filter = serializeRecomposeFilterArgs(options);
     return runRustMutatedGlyphs(handle, (backend) => {
-        if (hasFilter) {
+        if (filter.hasFilter) {
             if (typeof backend.doc_recompose_cascade_ex !== 'function')
                 return undefined;
             return backend.doc_recompose_cascade_ex(
                 handle,
                 JSON.stringify(seedGlyphNames),
                 stationId,
-                options?.allowedGlyphNames
-                    ? JSON.stringify(Array.from(options.allowedGlyphNames))
-                    : undefined,
-                options?.preserveGlyphNames
-                    ? JSON.stringify(Array.from(options.preserveGlyphNames))
-                    : undefined,
-                options?.skipSelfGlyphNames
-                    ? JSON.stringify(Array.from(options.skipSelfGlyphNames))
-                    : undefined,
-                Boolean(options?.skipComposites),
+                filter.allowedJson,
+                filter.preserveJson,
+                filter.skipSelfJson,
+                filter.skipComposites,
                 publishMode
             );
         }
@@ -392,29 +414,19 @@ export function runRustRecomposeCascadeWithDiff(
     seedGlyphNames: string[],
     stationId?: string,
     publishMode = 0,
-    options?: {
-        allowedGlyphNames?: Iterable<string>;
-        preserveGlyphNames?: Iterable<string>;
-        skipSelfGlyphNames?: Iterable<string>;
-        skipComposites?: boolean;
-    }
+    options?: RecomposeCascadeOptions
 ): { mutated: string[]; diffs: RustCascadeLayerDiff[] } | null {
+    const filter = serializeRecomposeFilterArgs(options);
     return runRustCascadeWithDiff(handle, (backend) =>
         typeof backend.doc_recompose_cascade_with_diff === 'function'
             ? backend.doc_recompose_cascade_with_diff(
                   handle,
                   JSON.stringify(seedGlyphNames),
                   stationId,
-                  options?.allowedGlyphNames
-                      ? JSON.stringify(Array.from(options.allowedGlyphNames))
-                      : undefined,
-                  options?.preserveGlyphNames
-                      ? JSON.stringify(Array.from(options.preserveGlyphNames))
-                      : undefined,
-                  options?.skipSelfGlyphNames
-                      ? JSON.stringify(Array.from(options.skipSelfGlyphNames))
-                      : undefined,
-                  Boolean(options?.skipComposites),
+                  filter.allowedJson,
+                  filter.preserveJson,
+                  filter.skipSelfJson,
+                  filter.skipComposites,
                   publishMode
               )
             : undefined
@@ -776,16 +788,18 @@ function isArrayIndexKey(prop: string | symbol): number | null {
 }
 
 /**
- * Tiny revision-gated read-through window (at most 4 glyphs per handle, ~20 KB).
- * Automatically invalidated whenever `doc_revision(handle)` advances on any
- * Rust mutation, so it can never serve stale data while avoiding thousands of
- * redundant WASM crossings when walking a single glyph's drawings/nodes.
+ * Revision-gated read-through window (at most 48 glyphs per handle).
+ * Glyph entries are keyed on `doc_revision(handle)`, while metadata fields,
+ * `glyphNames`, and `catalogCodepointsByName` are keyed on
+ * `doc_meta_revision(handle)` (when exported by WASM) so glyph-only edits
+ * never discard and re-parse `masters`/`features`/`glyphCatalog`.
  */
-const MAX_GLYPH_READ_WINDOW = 256;
+const MAX_GLYPH_READ_WINDOW = 48;
 const glyphReadWindows = new Map<
     number,
     {
         rev: number;
+        metaRev: number;
         glyphs: Map<number, Record<string, unknown>>;
         metaFields: Map<string, unknown>;
         glyphNames: string[] | null;
@@ -793,6 +807,12 @@ const glyphReadWindows = new Map<
         catalogCodepointsByName: Map<string, number[]> | null | undefined;
     }
 >();
+
+function getDocMetaRevision(backend: RustDocBackend, handle: number): number {
+    return typeof backend.doc_meta_revision === 'function'
+        ? backend.doc_meta_revision(handle)
+        : backend.doc_revision(handle);
+}
 
 const dirtyCodepointGlyphs = new Map<number, Set<string>>();
 
@@ -826,10 +846,12 @@ function markInsertedGlyphItemsDirty(handle: number, items: unknown[]): void {
 
 function getDocReadWindow(backend: RustDocBackend, handle: number) {
     const rev = backend.doc_revision(handle);
+    const metaRev = getDocMetaRevision(backend, handle);
     let win = glyphReadWindows.get(handle);
-    if (!win || win.rev !== rev) {
+    if (!win) {
         win = {
             rev,
+            metaRev,
             glyphs: new Map(),
             metaFields: new Map(),
             glyphNames: null,
@@ -837,6 +859,18 @@ function getDocReadWindow(backend: RustDocBackend, handle: number) {
             catalogCodepointsByName: undefined
         };
         glyphReadWindows.set(handle, win);
+        return win;
+    }
+    if (win.rev !== rev) {
+        win.rev = rev;
+        win.glyphs.clear();
+        win.glyphCodepoints.clear();
+    }
+    if (win.metaRev !== metaRev) {
+        win.metaRev = metaRev;
+        win.metaFields.clear();
+        win.glyphNames = null;
+        win.catalogCodepointsByName = undefined;
     }
     return win;
 }
@@ -1273,6 +1307,7 @@ function patchReadWindowAfterGlyphWrite(
                 } else win.metaFields.delete('masters');
             }
             win.rev = nextRev;
+            win.metaRev = getDocMetaRevision(backend, handle);
         } else if (
             path.length >= 1 &&
             typeof path[0] === 'string' &&
@@ -1284,6 +1319,7 @@ function patchReadWindowAfterGlyphWrite(
                 win.glyphCodepoints.clear();
             }
             win.rev = nextRev;
+            win.metaRev = getDocMetaRevision(backend, handle);
         }
     }
     // Update dirtyCodepointGlyphs after warm-window patching so any fallback
@@ -1361,6 +1397,7 @@ function patchReadWindowAfterSubArrayMutation(
             win.glyphCodepoints.clear();
             win.glyphNames = null;
             win.rev = nextRev;
+            win.metaRev = getDocMetaRevision(backend, handle);
         } else if (
             basePath.length >= 1 &&
             typeof basePath[0] === 'string' &&
@@ -1372,6 +1409,7 @@ function patchReadWindowAfterSubArrayMutation(
                 win.glyphCodepoints.clear();
             }
             win.rev = nextRev;
+            win.metaRev = getDocMetaRevision(backend, handle);
         }
     }
     if (basePath.length >= 1 && basePath[0] === 'glyphCatalog')
@@ -1678,6 +1716,7 @@ function createRustDocArrayProxy(
                             }
                         }
                         win.rev = backend.doc_revision(handle);
+                        win.metaRev = getDocMetaRevision(backend, handle);
                     } else {
                         patchReadWindowAfterSubArrayMutation(
                             backend,
@@ -1689,79 +1728,105 @@ function createRustDocArrayProxy(
                     return newLen;
                 };
             }
-            if (prop === 'pop') {
-                return () => {
-                    const len = getArrayLengthFast(backend, handle, basePath);
-                    if (len === 0) return undefined;
-                    const prevRev = backend.doc_revision(handle);
-                    invalidateProxySubtree(
+            const mutateArrayAndSync = <T>(
+                mutate: () => T,
+                options?: {
+                    invalidatePath?: (string | number)[];
+                    includeSelf?: boolean;
+                    insertedGlyphItems?: unknown[];
+                    skipPatch?: boolean;
+                }
+            ): T => {
+                const prevRev = backend.doc_revision(handle);
+                invalidateProxySubtree(
+                    handle,
+                    options?.invalidatePath ?? basePath,
+                    options?.includeSelf ?? false
+                );
+                const result = mutate();
+                if (
+                    options?.insertedGlyphItems &&
+                    basePath.length === 1 &&
+                    basePath[0] === 'glyphs'
+                ) {
+                    markInsertedGlyphItemsDirty(
                         handle,
-                        [...basePath, len - 1],
-                        true
+                        options.insertedGlyphItems
                     );
-                    const removed = JSON.parse(
-                        backend.doc_array_splice_json(
-                            handle,
-                            getPJson(),
-                            len - 1,
-                            1,
-                            '[]'
-                        )
-                    ) as unknown[];
+                }
+                if (!options?.skipPatch) {
                     patchReadWindowAfterSubArrayMutation(
                         backend,
                         handle,
                         prevRev,
                         basePath
                     );
-                    return removed[0];
+                }
+                return result;
+            };
+            if (prop === 'pop') {
+                return () => {
+                    const len = getArrayLengthFast(backend, handle, basePath);
+                    if (len === 0) return undefined;
+                    return mutateArrayAndSync(
+                        () =>
+                            (
+                                JSON.parse(
+                                    backend.doc_array_splice_json(
+                                        handle,
+                                        getPJson(),
+                                        len - 1,
+                                        1,
+                                        '[]'
+                                    )
+                                ) as unknown[]
+                            )[0],
+                        {
+                            invalidatePath: [...basePath, len - 1],
+                            includeSelf: true
+                        }
+                    );
                 };
             }
             if (prop === 'shift') {
                 return () => {
                     const len = getArrayLengthFast(backend, handle, basePath);
                     if (len === 0) return undefined;
-                    const prevRev = backend.doc_revision(handle);
-                    invalidateProxySubtree(handle, basePath, false);
-                    const removed = JSON.parse(
-                        backend.doc_array_splice_json(
-                            handle,
-                            getPJson(),
-                            0,
-                            1,
-                            '[]'
-                        )
-                    ) as unknown[];
-                    patchReadWindowAfterSubArrayMutation(
-                        backend,
-                        handle,
-                        prevRev,
-                        basePath
+                    return mutateArrayAndSync(
+                        () =>
+                            (
+                                JSON.parse(
+                                    backend.doc_array_splice_json(
+                                        handle,
+                                        getPJson(),
+                                        0,
+                                        1,
+                                        '[]'
+                                    )
+                                ) as unknown[]
+                            )[0]
                     );
-                    return removed[0];
                 };
             }
             if (prop === 'unshift') {
-                return (...items: unknown[]) => {
-                    const prevRev = backend.doc_revision(handle);
-                    invalidateProxySubtree(handle, basePath, false);
-                    backend.doc_array_splice_json(
-                        handle,
-                        getPJson(),
-                        0,
-                        0,
-                        JSON.stringify(items)
+                return (...items: unknown[]) =>
+                    mutateArrayAndSync(
+                        () => {
+                            backend.doc_array_splice_json(
+                                handle,
+                                getPJson(),
+                                0,
+                                0,
+                                JSON.stringify(items)
+                            );
+                            return getArrayLengthFast(
+                                backend,
+                                handle,
+                                basePath
+                            );
+                        },
+                        { insertedGlyphItems: items }
                     );
-                    if (basePath.length === 1 && basePath[0] === 'glyphs')
-                        markInsertedGlyphItemsDirty(handle, items);
-                    patchReadWindowAfterSubArrayMutation(
-                        backend,
-                        handle,
-                        prevRev,
-                        basePath
-                    );
-                    return getArrayLengthFast(backend, handle, basePath);
-                };
             }
             if (prop === 'splice') {
                 return (
@@ -1779,16 +1844,17 @@ function createRustDocArrayProxy(
                             ? len - s
                             : Math.max(0, Math.min(deleteCount, len - s));
                     const prevRev = backend.doc_revision(handle);
-                    invalidateProxySubtree(handle, basePath, false);
-                    const rawRemoved = backend.doc_array_splice_json(
-                        handle,
-                        getPJson(),
-                        s,
-                        dc,
-                        JSON.stringify(items)
+                    const rawRemoved = mutateArrayAndSync(
+                        () =>
+                            backend.doc_array_splice_json(
+                                handle,
+                                getPJson(),
+                                s,
+                                dc,
+                                JSON.stringify(items)
+                            ),
+                        { insertedGlyphItems: items, skipPatch: true }
                     );
-                    if (basePath.length === 1 && basePath[0] === 'glyphs')
-                        markInsertedGlyphItemsDirty(handle, items);
                     const win = glyphReadWindows.get(handle);
                     if (
                         win &&
@@ -1811,6 +1877,7 @@ function createRustDocArrayProxy(
                             win.glyphNames.splice(s, dc, ...insertedNames);
                         }
                         win.rev = backend.doc_revision(handle);
+                        win.metaRev = getDocMetaRevision(backend, handle);
                     } else {
                         patchReadWindowAfterSubArrayMutation(
                             backend,
@@ -1824,24 +1891,18 @@ function createRustDocArrayProxy(
             }
             if (prop === 'reverse' || prop === 'sort') {
                 return (compareFn?: (a: unknown, b: unknown) => number) => {
-                    const prevRev = backend.doc_revision(handle);
                     const materialized = (parseJsonOrUndefined(
                         backend.doc_get_path_json(handle, getPJson())
                     ) ?? []) as unknown[];
                     if (prop === 'reverse') materialized.reverse();
                     else materialized.sort(compareFn);
-                    invalidateProxySubtree(handle, basePath, false);
-                    backend.doc_set_path_json(
-                        handle,
-                        getPJson(),
-                        JSON.stringify(materialized)
-                    );
-                    patchReadWindowAfterSubArrayMutation(
-                        backend,
-                        handle,
-                        prevRev,
-                        basePath
-                    );
+                    mutateArrayAndSync(() => {
+                        backend.doc_set_path_json(
+                            handle,
+                            getPJson(),
+                            JSON.stringify(materialized)
+                        );
+                    });
                     return receiver;
                 };
             }

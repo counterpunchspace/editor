@@ -12,6 +12,40 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use wasm_bindgen::prelude::*;
+use yrs::{Array, ArrayPrelim, GetString, Map, MapPrelim, Text, TextPrelim, Transact};
+
+fn to_json_js<T: serde::Serialize + ?Sized>(val: &T) -> Result<String, JsValue> {
+    serde_json::to_string(val).map_err(err_to_js)
+}
+
+fn from_json_js<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, JsValue> {
+    serde_json::from_str(raw).map_err(err_to_js)
+}
+
+fn geom_err_to_js(err: counterpunch_core::drawing_geometry::GeometryReadError) -> JsValue {
+    let prefix = if err.is_integrity() {
+        "INTEGRITY:"
+    } else {
+        "TYPE:"
+    };
+    JsValue::from_str(&format!("{prefix}{}", err.message()))
+}
+
+fn parse_smolstr_list_json(raw: &str) -> Result<Vec<SmolStr>, JsValue> {
+    Ok(parse_string_list_json(raw)?
+        .into_iter()
+        .map(SmolStr::from)
+        .collect())
+}
+
+fn with_deleted_glyph_set<R>(
+    deleted_json: &str,
+    f: impl FnOnce(&HashSet<&str>) -> R,
+) -> Result<R, JsValue> {
+    let names: Vec<String> = from_json_js(deleted_json)?;
+    let set: HashSet<&str> = names.iter().map(String::as_str).collect();
+    Ok(f(&set))
+}
 
 thread_local! {
     /// Lossless CoW Rust-owned document store backing `babelfont-model.ts`
@@ -37,18 +71,46 @@ pub static SHARED_MEMORY_UNIFIED_MODE: AtomicBool = AtomicBool::new(false);
 pub static SHARED_ACTIVE_FONT: LazyLock<ArcSwapOption<SharedUnifiedFont>> =
     LazyLock::new(ArcSwapOption::empty);
 
+/// CW-22: Atomic snapshot bundling shared transient preview glyphs with their
+/// monotonic generation so main-thread publishes and worker clears never race
+/// across two separate atomics.
+pub struct SharedPreviewSnapshot {
+    pub generation: u64,
+    pub glyphs: HashMap<String, Arc<babelfont::Glyph>>,
+}
+
+static SHARED_PREVIEW_NEXT_GEN: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+pub fn next_shared_preview_generation() -> u64 {
+    SHARED_PREVIEW_NEXT_GEN.fetch_add(1, Ordering::AcqRel)
+}
+
 /// Shared transient preview glyphs published by the main thread during live
 /// drags so the worker can stage `PREVIEW_OVERLAY` directly from shared memory
 /// without serializing layer geometry through `postMessage`.
-pub static SHARED_PREVIEW_GLYPHS: LazyLock<
-    ArcSwapOption<std::collections::HashMap<String, Arc<babelfont::Glyph>>>,
-> = LazyLock::new(ArcSwapOption::empty);
+pub static SHARED_PREVIEW_GLYPHS: LazyLock<ArcSwapOption<SharedPreviewSnapshot>> =
+    LazyLock::new(ArcSwapOption::empty);
 
-/// CW-15: Monotonic generation bumped on every main-thread publish/clear of
-/// `SHARED_PREVIEW_GLYPHS` so a stale worker clear from drag #1 cannot wipe
-/// drag #2's freshly published preview glyphs.
-pub static SHARED_PREVIEW_GLYPHS_GENERATION: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+/// CW-22: Atomically clear `SHARED_PREVIEW_GLYPHS` only if its current snapshot
+/// has `generation == expected_gen`, preventing a stale drag #1 worker clear
+/// from wiping drag #2's freshly published preview glyphs.
+pub fn clear_shared_preview_glyphs_if_generation(expected_gen: u64) -> bool {
+    let mut cleared = false;
+    SHARED_PREVIEW_GLYPHS.rcu(|current| {
+        if current
+            .as_deref()
+            .is_some_and(|snap| snap.generation == expected_gen)
+        {
+            cleared = true;
+            None
+        } else {
+            cleared = false;
+            current.clone()
+        }
+    });
+    cleared
+}
 
 #[wasm_bindgen]
 pub fn set_shared_memory_unified_mode(enabled: bool) {
@@ -131,9 +193,9 @@ fn merge_glyph_arcs_into_shared_active_font(
             next.glyphs[idx] = g_arc;
         } else {
             let idx = next.glyphs.len();
-            next.glyph_index.insert(g_arc.name.clone(), idx);
+            Arc::make_mut(&mut next.glyph_index).insert(g_arc.name.clone(), idx);
             if push_to_universe {
-                next.glyph_universe.push(g_arc.name.clone());
+                Arc::make_mut(&mut next.glyph_universe).push(g_arc.name.clone());
             }
             next.glyphs.push(g_arc);
         }
@@ -282,10 +344,10 @@ pub fn doc_publish_shared_active_font(
                     }
                 }
                 if let Some(ref live) = live_names {
-                    next.glyph_universe.retain(|name| live.contains(name.as_str()));
+                    Arc::make_mut(&mut next.glyph_universe).retain(|name| live.contains(name.as_str()));
                 }
                 next.glyphs = merged_glyphs;
-                next.glyph_index = merged_index;
+                next.glyph_index = Arc::new(merged_index);
             }
         }
         let rev = next.revision as f64;
@@ -354,15 +416,15 @@ pub fn doc_publish_shared_preview_glyphs(
     let names = parse_string_list_json(glyph_names_json)?;
     if names.is_empty() {
         SHARED_PREVIEW_GLYPHS.store(None);
-        SHARED_PREVIEW_GLYPHS_GENERATION.fetch_add(1, Ordering::AcqRel);
         return Ok(0);
     }
     let prev_guard = SHARED_PREVIEW_GLYPHS.load();
     let mut map: std::collections::HashMap<String, Arc<babelfont::Glyph>> = prev_guard
         .as_deref()
         .map(|prev| {
-            let mut cloned = std::collections::HashMap::with_capacity(prev.len() + names.len());
-            for (k, v) in prev.iter() {
+            let mut cloned =
+                std::collections::HashMap::with_capacity(prev.glyphs.len() + names.len());
+            for (k, v) in prev.glyphs.iter() {
                 cloned.insert(k.clone(), Arc::clone(v));
             }
             cloned
@@ -386,9 +448,11 @@ pub fn doc_publish_shared_preview_glyphs(
     if map.is_empty() {
         SHARED_PREVIEW_GLYPHS.store(None);
     } else {
-        SHARED_PREVIEW_GLYPHS.store(Some(Arc::new(map)));
+        SHARED_PREVIEW_GLYPHS.store(Some(Arc::new(SharedPreviewSnapshot {
+            generation: next_shared_preview_generation(),
+            glyphs: map,
+        })));
     }
-    SHARED_PREVIEW_GLYPHS_GENERATION.fetch_add(1, Ordering::AcqRel);
     Ok(published)
 }
 
@@ -459,6 +523,11 @@ pub fn doc_to_json(handle: u32) -> Result<String, JsValue> {
 #[wasm_bindgen]
 pub fn doc_revision(handle: u32) -> f64 {
     with_doc(handle, |d| d.revision as f64).unwrap_or(0.0)
+}
+
+#[wasm_bindgen]
+pub fn doc_meta_revision(handle: u32) -> f64 {
+    with_doc(handle, |d| d.meta_revision as f64).unwrap_or(0.0)
 }
 
 #[wasm_bindgen]
@@ -1139,8 +1208,8 @@ fn publish_modified_glyphs_from_doc(doc: &RustDoc, modified: &[SmolStr], publish
         let mut map: HashMap<String, Arc<babelfont::Glyph>> = prev_guard
             .as_deref()
             .map(|prev| {
-                let mut cloned = HashMap::with_capacity(prev.len() + modified.len());
-                for (k, v) in prev.iter() {
+                let mut cloned = HashMap::with_capacity(prev.glyphs.len() + modified.len());
+                for (k, v) in prev.glyphs.iter() {
                     cloned.insert(k.clone(), Arc::clone(v));
                 }
                 cloned
@@ -1154,8 +1223,10 @@ fn publish_modified_glyphs_from_doc(doc: &RustDoc, modified: &[SmolStr], publish
             }
         }
         if !map.is_empty() {
-            SHARED_PREVIEW_GLYPHS.store(Some(Arc::new(map)));
-            SHARED_PREVIEW_GLYPHS_GENERATION.fetch_add(1, Ordering::AcqRel);
+            SHARED_PREVIEW_GLYPHS.store(Some(Arc::new(SharedPreviewSnapshot {
+                generation: next_shared_preview_generation(),
+                glyphs: map,
+            })));
         }
     } else if publish_mode == 2 && SHARED_MEMORY_UNIFIED_MODE.load(Ordering::Relaxed) {
         if let Some(prev) = SHARED_ACTIVE_FONT.load().as_deref() {
@@ -1174,6 +1245,25 @@ fn publish_modified_glyphs_from_doc(doc: &RustDoc, modified: &[SmolStr], publish
     }
 }
 
+fn recompose_no_diff(
+    handle: u32,
+    publish_mode: u8,
+    run: impl FnOnce(
+        &mut counterpunch_core::FontLayer,
+        &counterpunch_core::recomposition::DependencyMaps,
+    ) -> std::collections::BTreeSet<SmolStr>,
+) -> Result<String, JsValue> {
+    with_doc_mut_result(handle, || "[]".to_string(), |doc| {
+        let maps = doc.dependency_maps().map_err(err_to_js)?;
+        let (cascaded, modified) = doc
+            .with_layer_mut(|layer| run(layer, &maps))
+            .map_err(err_to_js)?;
+        publish_modified_glyphs_from_doc(doc, &modified, publish_mode);
+        let out: Vec<&str> = cascaded.iter().map(|s| s.as_str()).collect();
+        to_json_js(&out)
+    })
+}
+
 /// Run `counterpunch_core::recomposition::recompose_cascade` directly on `RustDoc`
 /// using cached reverse dependency maps. Returns JSON array of mutated glyph names.
 #[wasm_bindgen]
@@ -1183,28 +1273,17 @@ pub fn doc_recompose_cascade(
     station_id: Option<String>,
     publish_mode: u8,
 ) -> Result<String, JsValue> {
-    let seeds: Vec<SmolStr> = parse_string_list_json(seed_glyphs_json)?
-        .into_iter()
-        .map(SmolStr::from)
-        .collect();
+    let seeds = parse_smolstr_list_json(seed_glyphs_json)?;
     if seeds.is_empty() {
         return Ok("[]".to_string());
     }
-    with_doc_mut_result(handle, || "[]".to_string(), |doc| {
-        let maps = doc.dependency_maps().map_err(err_to_js)?;
-        let (cascaded, modified) = doc
-            .with_layer_mut(|layer| {
-                counterpunch_core::recomposition::recompose_cascade_with_maps(
-                    layer,
-                    &seeds,
-                    station_id.as_deref(),
-                    &maps,
-                )
-            })
-            .map_err(err_to_js)?;
-        publish_modified_glyphs_from_doc(doc, &modified, publish_mode);
-        let out: Vec<&str> = cascaded.iter().map(|s| s.as_str()).collect();
-        serde_json::to_string(&out).map_err(err_to_js)
+    recompose_no_diff(handle, publish_mode, |layer, maps| {
+        counterpunch_core::recomposition::recompose_cascade_with_maps(
+            layer,
+            &seeds,
+            station_id.as_deref(),
+            maps,
+        )
     })
 }
 
@@ -1278,22 +1357,14 @@ pub fn doc_recompose_for_kerning_pair(
     station_id: Option<String>,
     publish_mode: u8,
 ) -> Result<String, JsValue> {
-    with_doc_mut_result(handle, || "[]".to_string(), |doc| {
-        let maps = doc.dependency_maps().map_err(err_to_js)?;
-        let (cascaded, modified) = doc
-            .with_layer_mut(|layer| {
-                counterpunch_core::recomposition::recompose_for_kerning_pair_with_maps(
-                    layer,
-                    first_key,
-                    second_key,
-                    station_id.as_deref(),
-                    &maps,
-                )
-            })
-            .map_err(err_to_js)?;
-        publish_modified_glyphs_from_doc(doc, &modified, publish_mode);
-        let out: Vec<&str> = cascaded.iter().map(|s| s.as_str()).collect();
-        serde_json::to_string(&out).map_err(err_to_js)
+    recompose_no_diff(handle, publish_mode, |layer, maps| {
+        counterpunch_core::recomposition::recompose_for_kerning_pair_with_maps(
+            layer,
+            first_key,
+            second_key,
+            station_id.as_deref(),
+            maps,
+        )
     })
 }
 
@@ -1304,49 +1375,14 @@ pub fn doc_recompose_for_kerning_group_membership(
     glyph_names_json: &str,
     publish_mode: u8,
 ) -> Result<String, JsValue> {
-    let names: Vec<SmolStr> = parse_string_list_json(glyph_names_json)?
-        .into_iter()
-        .map(SmolStr::from)
-        .collect();
+    let names = parse_smolstr_list_json(glyph_names_json)?;
     if names.is_empty() {
         return Ok("[]".to_string());
     }
-    with_doc_mut_result(handle, || "[]".to_string(), |doc| {
-        let maps = doc.dependency_maps().map_err(err_to_js)?;
-        let (cascaded, modified) = doc
-            .with_layer_mut(|layer| {
-                counterpunch_core::recomposition::recompose_for_kerning_group_membership_with_maps(
-                    layer, &names, &maps,
-                )
-            })
-            .map_err(err_to_js)?;
-        publish_modified_glyphs_from_doc(doc, &modified, publish_mode);
-        let out: Vec<&str> = cascaded.iter().map(|s| s.as_str()).collect();
-        serde_json::to_string(&out).map_err(err_to_js)
-    })
-}
-
-/// Collect all glyph names transitively referencing any glyph in `seed_glyphs_json`.
-#[wasm_bindgen]
-pub fn doc_collect_component_dependents(
-    handle: u32,
-    seed_glyphs_json: &str,
-) -> Result<String, JsValue> {
-    let seeds: Vec<SmolStr> = parse_string_list_json(seed_glyphs_json)?
-        .into_iter()
-        .map(SmolStr::from)
-        .collect();
-    if seeds.is_empty() {
-        return Ok("[]".to_string());
-    }
-    with_doc_mut_result(handle, || "[]".to_string(), |doc| {
-        let maps = doc.dependency_maps().map_err(err_to_js)?;
-        let deps =
-            counterpunch_core::recomposition::collect_component_dependent_glyphs_with_maps(
-                &maps, &seeds,
-            );
-        let out: Vec<&str> = deps.iter().map(|s| s.as_str()).collect();
-        serde_json::to_string(&out).map_err(err_to_js)
+    recompose_no_diff(handle, publish_mode, |layer, maps| {
+        counterpunch_core::recomposition::recompose_for_kerning_group_membership_with_maps(
+            layer, &names, maps,
+        )
     })
 }
 
@@ -1479,148 +1515,6 @@ pub fn doc_move_node_and_cascade(
     })
 }
 
-/// Parse a Glyphs/Babelfont metrics key expression using canonical Rust parser.
-#[wasm_bindgen]
-pub fn doc_parse_metrics_key(raw: &str) -> Result<String, JsValue> {
-    let parsed = counterpunch_core::metrics::parse_metrics_key(raw);
-    match parsed {
-        None => Ok("null".to_string()),
-        Some(counterpunch_core::metrics::ParsedMetricsKey::Absolute(v)) => {
-            serde_json::to_string(&serde_json::json!({ "kind": "absolute", "value": v }))
-                .map_err(err_to_js)
-        }
-        Some(counterpunch_core::metrics::ParsedMetricsKey::RelativeOffset(v)) => {
-            serde_json::to_string(&serde_json::json!({ "kind": "relative", "delta": v }))
-                .map_err(err_to_js)
-        }
-        Some(counterpunch_core::metrics::ParsedMetricsKey::GlyphRef {
-            glyph_name,
-            offset_y,
-            op,
-            opposite_side,
-        }) => {
-            let delta = match op {
-                Some((counterpunch_core::metrics::MetricsOp::Add, v)) => v,
-                Some((counterpunch_core::metrics::MetricsOp::Sub, v)) => -v,
-                _ => 0.0,
-            };
-            serde_json::to_string(&serde_json::json!({
-                "kind": "glyphRef",
-                "glyphName": glyph_name,
-                "offsetY": offset_y,
-                "op": op.map(|(o, v)| serde_json::json!({ "operator": o.as_str(), "value": v })),
-                "delta": delta,
-                "oppositeSide": opposite_side,
-            }))
-            .map_err(err_to_js)
-        }
-    }
-}
-
-/// Compute drawing horizontal slice bounds `[min_x, max_x]` at `y` directly in Rust.
-#[wasm_bindgen]
-pub fn doc_drawing_horizontal_slice_bounds(
-    handle: u32,
-    glyph_idx: usize,
-    layer_idx: usize,
-    y: f64,
-) -> Result<String, JsValue> {
-    DOC_STORE.with(|cell| {
-        let mut store = cell.borrow_mut();
-        let Some(doc) = store.get_mut(handle) else {
-            return Ok("null".to_string());
-        };
-        let Some(name) = doc.glyphs.get(glyph_idx).and_then(|s| s.name()).map(SmolStr::new) else {
-            return Ok("null".to_string());
-        };
-        let bounds = doc
-            .with_layer(|layer| {
-                let g = layer.get_glyph(name.as_str())?;
-                let d = g.layers.get(layer_idx)?;
-                counterpunch_core::metrics::drawing_horizontal_slice_bounds(layer, d, y)
-            })
-            .ok()
-            .flatten();
-        match bounds {
-            Some((min_x, max_x)) => Ok(format!("[{min_x},{max_x}]")),
-            None => Ok("null".to_string()),
-        }
-    })
-}
-
-/// Compute drawing LSB directly in Rust (`counterpunch_core::metrics::drawing_lsb`).
-#[wasm_bindgen]
-pub fn doc_drawing_lsb(handle: u32, glyph_idx: usize, layer_idx: usize) -> f64 {
-    DOC_STORE.with(|cell| {
-        let mut store = cell.borrow_mut();
-        let Some(doc) = store.get_mut(handle) else {
-            return f64::NAN;
-        };
-        let Some(name) = doc.glyphs.get(glyph_idx).and_then(|s| s.name()).map(SmolStr::new) else {
-            return f64::NAN;
-        };
-        doc.with_layer(|layer| {
-            let Some(g) = layer.get_glyph(name.as_str()) else {
-                return f64::NAN;
-            };
-            let Some(d) = g.layers.get(layer_idx) else {
-                return f64::NAN;
-            };
-            counterpunch_core::metrics::drawing_lsb(layer, d)
-        })
-        .unwrap_or(f64::NAN)
-    })
-}
-
-/// Compute drawing RSB directly in Rust (`counterpunch_core::metrics::drawing_rsb`).
-#[wasm_bindgen]
-pub fn doc_drawing_rsb(handle: u32, glyph_idx: usize, layer_idx: usize) -> f64 {
-    DOC_STORE.with(|cell| {
-        let mut store = cell.borrow_mut();
-        let Some(doc) = store.get_mut(handle) else {
-            return f64::NAN;
-        };
-        let Some(name) = doc.glyphs.get(glyph_idx).and_then(|s| s.name()).map(SmolStr::new) else {
-            return f64::NAN;
-        };
-        doc.with_layer(|layer| {
-            let Some(g) = layer.get_glyph(name.as_str()) else {
-                return f64::NAN;
-            };
-            let Some(d) = g.layers.get(layer_idx) else {
-                return f64::NAN;
-            };
-            counterpunch_core::metrics::drawing_rsb(layer, d)
-        })
-        .unwrap_or(f64::NAN)
-    })
-}
-
-/// Resolve effective LTR kerning between `(left_glyph, right_glyph)` at `station_id`.
-#[wasm_bindgen]
-pub fn doc_resolve_ltr_kerning(
-    handle: u32,
-    station_id: &str,
-    left_glyph: &str,
-    right_glyph: &str,
-) -> f64 {
-    DOC_STORE.with(|cell| {
-        let mut store = cell.borrow_mut();
-        let Some(doc) = store.get_mut(handle) else {
-            return 0.0;
-        };
-        doc.with_layer(|layer| {
-            counterpunch_core::kerning::resolve_ltr_kerning(
-                layer,
-                station_id,
-                left_glyph,
-                right_glyph,
-            )
-        })
-        .unwrap_or(0.0)
-    })
-}
-
 /// Calculate outline interpolation compatibility across a glyph's drawings in Rust.
 #[wasm_bindgen]
 pub fn doc_calculate_outline_compatibility(
@@ -1664,24 +1558,6 @@ pub fn doc_preflight_manual_component_conversion(handle: u32) -> Result<String, 
             .with_layer(counterpunch_core::recomposition::preflight_manual_component_conversion)
             .map_err(err_to_js)?;
         serde_json::to_string(&res).map_err(err_to_js)
-    })
-}
-
-/// Convert matching manual components to automatic in Rust.
-#[wasm_bindgen]
-pub fn doc_convert_matching_manual_components(
-    handle: u32,
-    publish_mode: u8,
-) -> Result<String, JsValue> {
-    with_doc_mut_result(handle, || "[]".to_string(), |doc| {
-        let (converted, modified) = doc
-            .with_layer_mut(
-                counterpunch_core::recomposition::convert_matching_manual_components_to_automatic,
-            )
-            .map_err(err_to_js)?;
-        doc.bump_topology_revision();
-        publish_modified_glyphs_from_doc(doc, &modified, publish_mode);
-        serde_json::to_string(&converted).map_err(err_to_js)
     })
 }
 
@@ -1740,38 +1616,27 @@ pub fn doc_recompose_cascade_ex(
     skip_composites: bool,
     publish_mode: u8,
 ) -> Result<String, JsValue> {
-    let seeds: Vec<SmolStr> = parse_string_list_json(seed_glyphs_json)?
-        .into_iter()
-        .map(SmolStr::from)
-        .collect();
+    let seeds = parse_smolstr_list_json(seed_glyphs_json)?;
     if seeds.is_empty() {
         return Ok("[]".to_string());
     }
     let allowed = parse_optional_smolstr_set(allowed_glyphs_json)?;
     let preserve = parse_optional_smolstr_set(preserve_glyphs_json)?;
     let skip_self = parse_optional_smolstr_set(skip_self_glyphs_json)?;
-    with_doc_mut_result(handle, || "[]".to_string(), |doc| {
-        let maps = doc.dependency_maps().map_err(err_to_js)?;
+    recompose_no_diff(handle, publish_mode, |layer, maps| {
         let opts = counterpunch_core::recomposition::RecomposeOptions {
             allowed_glyphs: allowed.as_ref(),
             preserve_glyphs: preserve.as_ref(),
             skip_self_glyphs: skip_self.as_ref(),
             skip_composites,
         };
-        let (cascaded, modified) = doc
-            .with_layer_mut(|layer| {
-                counterpunch_core::recomposition::recompose_cascade_with_options(
-                    layer,
-                    &seeds,
-                    station_id.as_deref(),
-                    &maps,
-                    &opts,
-                )
-            })
-            .map_err(err_to_js)?;
-        publish_modified_glyphs_from_doc(doc, &modified, publish_mode);
-        let out: Vec<&str> = cascaded.iter().map(|s| s.as_str()).collect();
-        serde_json::to_string(&out).map_err(err_to_js)
+        counterpunch_core::recomposition::recompose_cascade_with_options(
+            layer,
+            &seeds,
+            station_id.as_deref(),
+            maps,
+            &opts,
+        )
     })
 }
 
@@ -1986,40 +1851,6 @@ fn with_doc_drawing<R>(
     Ok(out.unwrap_or_else(default))
 }
 
-fn with_doc_path_mut<R>(
-    handle: u32,
-    glyph_idx: usize,
-    layer_idx: usize,
-    shape_idx: usize,
-    default: impl FnOnce() -> R,
-    f: impl FnOnce(&mut babelfont::Path) -> R,
-) -> Result<R, JsValue> {
-    let out = with_doc_mut_result(handle, || None, |doc| {
-        let Some(glyph_name) = doc
-            .glyphs
-            .get(glyph_idx)
-            .and_then(|s| s.name())
-            .map(SmolStr::new)
-        else {
-            return Ok(None);
-        };
-        let (res, _) = doc
-            .with_layer_mut(|layer| {
-                let Some(babelfont::Shape::Path(p)) = layer
-                    .get_glyph_mut(glyph_name.as_str())
-                    .and_then(|g| g.layers.get_mut(layer_idx))
-                    .and_then(|d| d.shapes.get_mut(shape_idx))
-                else {
-                    return None;
-                };
-                Some(f(p))
-            })
-            .map_err(err_to_js)?;
-        Ok(res)
-    })?;
-    Ok(out.unwrap_or_else(default))
-}
-
 /// Compute canonical automatic composition layout for a single drawing in Rust.
 #[wasm_bindgen]
 pub fn doc_get_automatic_composition_layout(
@@ -2085,91 +1916,6 @@ pub fn doc_get_automatic_component_target_anchor_options(
         )
     })?;
     serde_json::to_string(&options).map_err(err_to_js)
-}
-
-/// Delete nodes from a path in Rust using canonical `babelfont::Path::delete_keeping_shape`
-/// (`join_bez` curve fitting). Returns JSON array of surviving nodes.
-#[wasm_bindgen]
-pub fn doc_path_delete_keeping_shape(
-    handle: u32,
-    glyph_idx: usize,
-    layer_idx: usize,
-    shape_idx: usize,
-    node_indices_json: &str,
-    tolerance: f64,
-) -> Result<bool, JsValue> {
-    let indices: Vec<usize> = serde_json::from_str(node_indices_json).map_err(err_to_js)?;
-    if indices.is_empty() {
-        return Ok(false);
-    }
-    let tol = if tolerance.is_finite() && tolerance > 0.0 {
-        tolerance
-    } else {
-        1000.0
-    };
-    with_doc_path_mut(handle, glyph_idx, layer_idx, shape_idx, || false, |p| {
-        p.delete_keeping_shape(&indices, tol).is_ok()
-    })
-}
-
-/// Reverse a path's contour direction in place inside `RustDoc`.
-#[wasm_bindgen]
-pub fn doc_path_reverse(
-    handle: u32,
-    glyph_idx: usize,
-    layer_idx: usize,
-    shape_idx: usize,
-) -> Result<bool, JsValue> {
-    with_doc_path_mut(handle, glyph_idx, layer_idx, shape_idx, || false, |p| {
-        p.reverse();
-        true
-    })
-}
-
-/// Split segment `segment_idx` at parameter `t ∈ (0, 1)` in place inside `RustDoc`.
-/// Returns the inserted on-curve node index, or `-1` on failure.
-#[wasm_bindgen]
-pub fn doc_path_insert_node(
-    handle: u32,
-    glyph_idx: usize,
-    layer_idx: usize,
-    shape_idx: usize,
-    segment_idx: usize,
-    t: f64,
-) -> Result<i32, JsValue> {
-    with_doc_path_mut(handle, glyph_idx, layer_idx, shape_idx, || -1, |p| {
-        counterpunch_core::path_ops::insert_node_on_segment(p, segment_idx, t)
-            .map(|i| i as i32)
-            .unwrap_or(-1)
-    })
-}
-
-/// Convert straight `Line` segment `segment_idx` into a cubic `Curve` in place.
-#[wasm_bindgen]
-pub fn doc_path_curve_segment(
-    handle: u32,
-    glyph_idx: usize,
-    layer_idx: usize,
-    shape_idx: usize,
-    segment_idx: usize,
-) -> Result<bool, JsValue> {
-    with_doc_path_mut(handle, glyph_idx, layer_idx, shape_idx, || false, |p| {
-        counterpunch_core::path_ops::curve_line_segment(p, segment_idx)
-    })
-}
-
-/// Collapse curve segment `segment_idx` back to a straight `Line` in place.
-#[wasm_bindgen]
-pub fn doc_path_collapse_segment(
-    handle: u32,
-    glyph_idx: usize,
-    layer_idx: usize,
-    shape_idx: usize,
-    segment_idx: usize,
-) -> Result<bool, JsValue> {
-    with_doc_path_mut(handle, glyph_idx, layer_idx, shape_idx, || false, |p| {
-        counterpunch_core::path_ops::collapse_segment_to_line(p, segment_idx)
-    })
 }
 
 /// Parse a Glyphs/Counterpunch metrics key using `counterpunch_core::metrics::parse_metrics_key_with_glyphs`.
@@ -2288,11 +2034,8 @@ pub fn ydoc_reconstruct_shapes_from_geometry(
         &shape_data,
         false,
     )
-    .map_err(|err| {
-        let prefix = if err.is_integrity() { "INTEGRITY:" } else { "TYPE:" };
-        JsValue::from_str(&format!("{prefix}{}", err.message()))
-    })?;
-    serde_json::to_string(&shapes).map_err(err_to_js)
+    .map_err(geom_err_to_js)?;
+    to_json_js(&shapes)
 }
 
 /// Write normalized drawing geometry directly into a `YrsMap` inside `YRS_DOC_ARENA`.
@@ -2302,8 +2045,7 @@ pub fn yrs_map_write_drawing_geometry(
     map_id: u32,
     shapes_json: &str,
 ) -> Result<(), JsValue> {
-    use yrs::Transact;
-    let shapes: Vec<serde_json::Value> = serde_json::from_str(shapes_json).map_err(err_to_js)?;
+    let shapes: Vec<serde_json::Value> = from_json_js(shapes_json)?;
     with_yrs_entry(handle, |entry| {
         let m = entry
             .maps
@@ -2313,11 +2055,12 @@ pub fn yrs_map_write_drawing_geometry(
         let mut txn = entry.doc.transact_mut();
         counterpunch_core::ydoc_write::write_drawing_geometry(&mut txn, m, "", &shapes, client_id)
             .map_err(|e| {
-                if e.contains("has no ") || e.contains("is not a map") {
-                    JsValue::from_str(&format!("INTEGRITY:{e}"))
+                let prefix = if e.contains("has no ") || e.contains("is not a map") {
+                    "INTEGRITY:"
                 } else {
-                    JsValue::from_str(&format!("TYPE:{e}"))
-                }
+                    "TYPE:"
+                };
+                JsValue::from_str(&format!("{prefix}{e}"))
             })
     })
 }
@@ -2326,20 +2069,11 @@ pub fn yrs_map_write_drawing_geometry(
 /// Returns `None` if the map has no `geometryTopology`.
 #[wasm_bindgen]
 pub fn yrs_map_read_drawing_geometry(handle: u32, map_id: u32) -> Result<Option<String>, JsValue> {
-    use yrs::Transact;
-    with_yrs_entry(handle, |entry| {
-        let m = entry
-            .maps
-            .get(&map_id)
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
-        let txn = entry.doc.transact();
-        match counterpunch_core::ydoc_write::read_drawing_geometry(&txn, m) {
-            Ok(Some(shapes)) => Ok(Some(serde_json::to_string(&shapes).map_err(err_to_js)?)),
+    with_yrs_map(handle, map_id, |txn, m| {
+        match counterpunch_core::ydoc_write::read_drawing_geometry(txn, m) {
+            Ok(Some(shapes)) => Ok(Some(to_json_js(&shapes)?)),
             Ok(None) => Ok(None),
-            Err(err) => {
-                let prefix = if err.is_integrity() { "INTEGRITY:" } else { "TYPE:" };
-                Err(JsValue::from_str(&format!("{prefix}{}", err.message())))
-            }
+            Err(err) => Err(geom_err_to_js(err)),
         }
     })
 }
@@ -2347,38 +2081,9 @@ pub fn yrs_map_read_drawing_geometry(handle: u32, map_id: u32) -> Result<Option<
 /// Assert normalized drawing geometry completeness directly on a `YrsMap` inside `YRS_DOC_ARENA`.
 #[wasm_bindgen]
 pub fn yrs_map_assert_drawing_geometry_complete(handle: u32, map_id: u32) -> Result<(), JsValue> {
-    use yrs::Transact;
-    with_yrs_entry(handle, |entry| {
-        let m = entry
-            .maps
-            .get(&map_id)
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
-        let txn = entry.doc.transact();
-        counterpunch_core::ydoc_write::assert_drawing_geometry_complete(&txn, m).map_err(|err| {
-            let prefix = if err.is_integrity() { "INTEGRITY:" } else { "TYPE:" };
-            JsValue::from_str(&format!("{prefix}{}", err.message()))
-        })
-    })
-}
-
-/// Write a `YrsMap` entry by diffing/replacing JSON in place using `counterpunch_core::ydoc_write`.
-#[wasm_bindgen]
-pub fn yrs_map_replace_json_entry(
-    handle: u32,
-    map_id: u32,
-    key: &str,
-    value_json: &str,
-) -> Result<(), JsValue> {
-    use yrs::Transact;
-    let val: serde_json::Value = serde_json::from_str(value_json).map_err(err_to_js)?;
-    with_yrs_entry(handle, |entry| {
-        let m = entry
-            .maps
-            .get(&map_id)
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
-        let mut txn = entry.doc.transact_mut();
-        counterpunch_core::ydoc_write::replace_json_map_entry(&mut txn, m, key, &val)
-            .map_err(err_to_js)
+    with_yrs_map(handle, map_id, |txn, m| {
+        counterpunch_core::ydoc_write::assert_drawing_geometry_complete(txn, m)
+            .map_err(geom_err_to_js)
     })
 }
 
@@ -2389,15 +2094,9 @@ pub fn yrs_array_diff_json(
     array_id: u32,
     items_json: &str,
 ) -> Result<(), JsValue> {
-    use yrs::Transact;
-    let items: Vec<serde_json::Value> = serde_json::from_str(items_json).map_err(err_to_js)?;
-    with_yrs_entry(handle, |entry| {
-        let a = entry
-            .arrays
-            .get(&array_id)
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs ArrayRef id: {array_id}")))?;
-        let mut txn = entry.doc.transact_mut();
-        counterpunch_core::ydoc_write::diff_json_array(&mut txn, a, &items).map_err(err_to_js)
+    let items: Vec<serde_json::Value> = from_json_js(items_json)?;
+    with_yrs_array_mut(handle, array_id, |txn, a| {
+        counterpunch_core::ydoc_write::diff_json_array(txn, a, &items).map_err(err_to_js)
     })
 }
 
@@ -2406,14 +2105,13 @@ fn encode_ydoc_read_result(
     traces: Vec<counterpunch_core::ydoc_read::SkippedPairTrace>,
 ) -> Result<String, JsValue> {
     if traces.is_empty() {
-        serde_json::to_string(&val).map_err(err_to_js)
+        to_json_js(&val)
     } else {
-        serde_json::to_string(&serde_json::json!({
+        to_json_js(&serde_json::json!({
             "__ydocReadEnvelope": true,
             "v": val,
             "t": traces,
         }))
-        .map_err(err_to_js)
     }
 }
 
@@ -2426,16 +2124,10 @@ pub fn yrs_map_from_ytype(
     is_drawing: bool,
     glyph_name: Option<String>,
 ) -> Result<String, JsValue> {
-    use yrs::Transact;
-    with_yrs_entry(handle, |entry| {
-        let m = entry
-            .maps
-            .get(&map_id)
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
-        let txn = entry.doc.transact();
+    with_yrs_map(handle, map_id, |txn, m| {
         let mut traces = Vec::new();
         let val = counterpunch_core::ydoc_read::from_ymap(
-            &txn,
+            txn,
             m,
             parent_sub.as_deref(),
             is_drawing,
@@ -2450,16 +2142,10 @@ pub fn yrs_map_from_ytype(
 /// Read a `YrsArray` using canonical `fromYType` semantics (`counterpunch_core::ydoc_read::from_yval`).
 #[wasm_bindgen]
 pub fn yrs_array_from_ytype(handle: u32, array_id: u32) -> Result<String, JsValue> {
-    use yrs::Transact;
-    with_yrs_entry(handle, |entry| {
-        let a = entry
-            .arrays
-            .get(&array_id)
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs ArrayRef id: {array_id}")))?;
-        let txn = entry.doc.transact();
+    with_yrs_array(handle, array_id, |txn, a| {
         let mut traces = Vec::new();
         let val = counterpunch_core::ydoc_read::from_yval(
-            &txn,
+            txn,
             yrs::types::Value::YArray(a.clone()),
             None,
             &mut traces,
@@ -2476,16 +2162,10 @@ pub fn yrs_map_from_ydrawing(
     map_id: u32,
     glyph_name: Option<String>,
 ) -> Result<String, JsValue> {
-    use yrs::Transact;
-    with_yrs_entry(handle, |entry| {
-        let m = entry
-            .maps
-            .get(&map_id)
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
-        let txn = entry.doc.transact();
+    with_yrs_map(handle, map_id, |txn, m| {
         let mut traces = Vec::new();
         let val = counterpunch_core::ydoc_read::from_ydrawing_map(
-            &txn,
+            txn,
             m,
             glyph_name.as_deref(),
             &mut traces,
@@ -2498,15 +2178,9 @@ pub fn yrs_map_from_ydrawing(
 /// Read a `font` root `YrsMap` back into full Babelfont Font JSON (`yDocToJson`).
 #[wasm_bindgen]
 pub fn yrs_font_map_to_json(handle: u32, font_map_id: u32) -> Result<String, JsValue> {
-    use yrs::Transact;
-    with_yrs_entry(handle, |entry| {
-        let m = entry
-            .maps
-            .get(&font_map_id)
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {font_map_id}")))?;
-        let txn = entry.doc.transact();
+    with_yrs_map(handle, font_map_id, |txn, m| {
         let mut traces = Vec::new();
-        let val = counterpunch_core::ydoc_read::ydoc_font_map_to_json(&txn, m, &mut traces)
+        let val = counterpunch_core::ydoc_read::ydoc_font_map_to_json(txn, m, &mut traces)
             .map_err(|e| JsValue::from_str(&e.prefixed()))?;
         encode_ydoc_read_result(val, traces)
     })
@@ -2515,70 +2189,27 @@ pub fn yrs_font_map_to_json(handle: u32, font_map_id: u32) -> Result<String, JsV
 /// Populate a glyph `YrsMap` from Babelfont glyph JSON (`fillGlyphYMap`).
 #[wasm_bindgen]
 pub fn yrs_map_fill_glyph(handle: u32, map_id: u32, glyph_json: &str) -> Result<(), JsValue> {
-    use yrs::Transact;
-    let val: serde_json::Value = serde_json::from_str(glyph_json).map_err(err_to_js)?;
-    with_yrs_entry(handle, |entry| {
-        let m = entry
-            .maps
-            .get(&map_id)
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
-        let mut txn = entry.doc.transact_mut();
-        counterpunch_core::ydoc_write::fill_glyph_ymap(&mut txn, m, &val).map_err(err_to_js)
+    let val: serde_json::Value = from_json_js(glyph_json)?;
+    with_yrs_map_mut(handle, map_id, |txn, m| {
+        counterpunch_core::ydoc_write::fill_glyph_ymap(txn, m, &val).map_err(err_to_js)
     })
 }
 
 /// Populate a font-core `YrsMap` from Babelfont Font JSON (`jsonToCoreFontMap`).
 #[wasm_bindgen]
 pub fn yrs_map_json_to_core_font(handle: u32, map_id: u32, font_json: &str) -> Result<(), JsValue> {
-    use yrs::Transact;
-    let val: serde_json::Value = serde_json::from_str(font_json).map_err(err_to_js)?;
-    with_yrs_entry(handle, |entry| {
-        let m = entry
-            .maps
-            .get(&map_id)
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
-        let mut txn = entry.doc.transact_mut();
-        counterpunch_core::ydoc_write::json_to_core_font_map(&mut txn, m, &val).map_err(err_to_js)
+    let val: serde_json::Value = from_json_js(font_json)?;
+    with_yrs_map_mut(handle, map_id, |txn, m| {
+        counterpunch_core::ydoc_write::json_to_core_font_map(txn, m, &val).map_err(err_to_js)
     })
 }
 
 /// Populate a full `font` `YrsMap` from Babelfont Font JSON (`jsonToYDoc`).
 #[wasm_bindgen]
 pub fn yrs_map_json_to_ydoc(handle: u32, map_id: u32, font_json: &str) -> Result<(), JsValue> {
-    use yrs::Transact;
-    let val: serde_json::Value = serde_json::from_str(font_json).map_err(err_to_js)?;
-    with_yrs_entry(handle, |entry| {
-        let m = entry
-            .maps
-            .get(&map_id)
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
-        let mut txn = entry.doc.transact_mut();
-        counterpunch_core::ydoc_write::json_to_ydoc(&mut txn, m, &val).map_err(err_to_js)
-    })
-}
-
-/// Read live deduplicated IDs of a keyed pair (`*ById` + `*Order`).
-#[wasm_bindgen]
-pub fn yrs_read_live_indexed_pair_ids(
-    handle: u32,
-    by_id_map_id: u32,
-    order_array_id: u32,
-    array_key: &str,
-) -> Result<String, JsValue> {
-    use yrs::Transact;
-    with_yrs_entry(handle, |entry| {
-        let by_id = entry
-            .maps
-            .get(&by_id_map_id)
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {by_id_map_id}")))?;
-        let order = entry.arrays.get(&order_array_id).ok_or_else(|| {
-            JsValue::from_str(&format!("Invalid yrs ArrayRef id: {order_array_id}"))
-        })?;
-        let txn = entry.doc.transact();
-        let (ids, _, _) =
-            counterpunch_core::ydoc_read::read_keyed_pair_ids(&txn, by_id, order, array_key)
-                .map_err(|e| JsValue::from_str(&e.prefixed()))?;
-        serde_json::to_string(&ids).map_err(err_to_js)
+    let val: serde_json::Value = from_json_js(font_json)?;
+    with_yrs_map_mut(handle, map_id, |txn, m| {
+        counterpunch_core::ydoc_write::json_to_ydoc(txn, m, &val).map_err(err_to_js)
     })
 }
 
@@ -2754,6 +2385,126 @@ fn with_yrs_doc<R>(handle: u32, f: impl FnOnce(&yrs::Doc) -> Result<R, JsValue>)
     with_yrs_entry(handle, |entry| f(&entry.doc))
 }
 
+fn with_yrs_map<R>(
+    handle: u32,
+    map_id: u32,
+    f: impl FnOnce(&yrs::Transaction<'_>, &yrs::MapRef) -> Result<R, JsValue>,
+) -> Result<R, JsValue> {
+    with_yrs_entry(handle, |entry| {
+        let m = entry
+            .maps
+            .get(&map_id)
+            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
+        let txn = entry.doc.transact();
+        f(&txn, m)
+    })
+}
+
+fn with_yrs_map_mut<R>(
+    handle: u32,
+    map_id: u32,
+    f: impl FnOnce(&mut yrs::TransactionMut<'_>, &yrs::MapRef) -> Result<R, JsValue>,
+) -> Result<R, JsValue> {
+    with_yrs_entry(handle, |entry| {
+        let m = entry
+            .maps
+            .get(&map_id)
+            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
+        let mut txn = entry.doc.transact_mut();
+        f(&mut txn, m)
+    })
+}
+
+fn with_yrs_map_entry_mut<R>(
+    handle: u32,
+    map_id: u32,
+    f: impl FnOnce(&mut YrsDocEntry, yrs::MapRef) -> Result<R, JsValue>,
+) -> Result<R, JsValue> {
+    with_yrs_entry_mut(handle, |entry| {
+        let m = entry
+            .maps
+            .get(&map_id)
+            .cloned()
+            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
+        f(entry, m)
+    })
+}
+
+fn with_yrs_array<R>(
+    handle: u32,
+    arr_id: u32,
+    f: impl FnOnce(&yrs::Transaction<'_>, &yrs::ArrayRef) -> Result<R, JsValue>,
+) -> Result<R, JsValue> {
+    with_yrs_entry(handle, |entry| {
+        let a = entry
+            .arrays
+            .get(&arr_id)
+            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs ArrayRef id: {arr_id}")))?;
+        let txn = entry.doc.transact();
+        f(&txn, a)
+    })
+}
+
+fn with_yrs_array_mut<R>(
+    handle: u32,
+    arr_id: u32,
+    f: impl FnOnce(&mut yrs::TransactionMut<'_>, &yrs::ArrayRef) -> Result<R, JsValue>,
+) -> Result<R, JsValue> {
+    with_yrs_entry(handle, |entry| {
+        let a = entry
+            .arrays
+            .get(&arr_id)
+            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs ArrayRef id: {arr_id}")))?;
+        let mut txn = entry.doc.transact_mut();
+        f(&mut txn, a)
+    })
+}
+
+fn with_yrs_array_entry_mut<R>(
+    handle: u32,
+    arr_id: u32,
+    f: impl FnOnce(&mut YrsDocEntry, yrs::ArrayRef) -> Result<R, JsValue>,
+) -> Result<R, JsValue> {
+    with_yrs_entry_mut(handle, |entry| {
+        let a = entry
+            .arrays
+            .get(&arr_id)
+            .cloned()
+            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs ArrayRef id: {arr_id}")))?;
+        f(entry, a)
+    })
+}
+
+fn with_yrs_text<R>(
+    handle: u32,
+    text_id: u32,
+    f: impl FnOnce(&yrs::Transaction<'_>, &yrs::TextRef) -> Result<R, JsValue>,
+) -> Result<R, JsValue> {
+    with_yrs_entry(handle, |entry| {
+        let t = entry
+            .texts
+            .get(&text_id)
+            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs TextRef id: {text_id}")))?;
+        let txn = entry.doc.transact();
+        f(&txn, t)
+    })
+}
+
+fn with_yrs_text_mut<R>(
+    handle: u32,
+    text_id: u32,
+    f: impl FnOnce(&mut yrs::TransactionMut<'_>, &yrs::TextRef) -> Result<R, JsValue>,
+) -> Result<R, JsValue> {
+    with_yrs_entry(handle, |entry| {
+        let t = entry
+            .texts
+            .get(&text_id)
+            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs TextRef id: {text_id}")))?;
+        let mut txn = entry.doc.transact_mut();
+        f(&mut txn, t)
+    })
+}
+
 fn make_yrs_ref_js(kind: &str, id: u32) -> JsValue {
     let obj = js_sys::Object::new();
     let _ = js_sys::Reflect::set(&obj, &JsValue::from_str("__yrsRef"), &JsValue::from_str(kind));
@@ -2860,23 +2611,8 @@ pub fn yjs_assert_encodable_state(bytes: &[u8], document_id: &str) -> Result<(),
 }
 
 #[wasm_bindgen]
-pub fn yjs_list_broken_documents_json() -> String {
-    let entries: Vec<serde_json::Value> =
-        counterpunch_core::update_integrity::list_broken_documents()
-            .into_iter()
-            .map(|(doc_id, err)| serde_json::json!({ "documentId": doc_id, "error": err }))
-            .collect();
-    serde_json::to_string(&entries).unwrap_or_else(|_| "[]".to_string())
-}
-
-#[wasm_bindgen]
 pub fn yjs_clear_broken_document(document_id: &str) {
     counterpunch_core::update_integrity::clear_broken_document(document_id);
-}
-
-#[wasm_bindgen]
-pub fn yjs_clear_all_broken_documents() {
-    counterpunch_core::update_integrity::clear_all_broken_documents();
 }
 
 #[wasm_bindgen]
@@ -3161,18 +2897,6 @@ pub fn yrs_doc_get_state_clock(handle: u32, client_id: f64) -> Result<u32, JsVal
 }
 
 #[wasm_bindgen]
-pub fn yrs_doc_has_deleted_map_key(
-    handle: u32,
-    root_map_name: &str,
-    key: &str,
-) -> Result<bool, JsValue> {
-    use yrs::{ReadTxn, Transact};
-    with_yrs_doc(handle, |doc| {
-        Ok(doc.transact().store().has_deleted_map_key(root_map_name, key))
-    })
-}
-
-#[wasm_bindgen]
 pub fn yrs_doc_get_map_ref(handle: u32, name: &str) -> Result<u32, JsValue> {
     use yrs::{Transact, WriteTxn};
     with_yrs_entry_mut(handle, |entry| {
@@ -3210,13 +2934,7 @@ pub fn yrs_doc_get_text_ref(handle: u32, name: &str) -> Result<u32, JsValue> {
 
 #[wasm_bindgen]
 pub fn yrs_map_get(handle: u32, map_id: u32, key: &str) -> Result<JsValue, JsValue> {
-    use yrs::{Map, Transact};
-    with_yrs_entry_mut(handle, |entry| {
-        let m = entry
-            .maps
-            .get(&map_id)
-            .cloned()
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
+    with_yrs_map_entry_mut(handle, map_id, |entry, m| {
         let val = {
             let txn = entry.doc.transact();
             m.get(&txn, key)
@@ -3230,41 +2948,19 @@ pub fn yrs_map_get(handle: u32, map_id: u32, key: &str) -> Result<JsValue, JsVal
 
 #[wasm_bindgen]
 pub fn yrs_map_has(handle: u32, map_id: u32, key: &str) -> Result<bool, JsValue> {
-    use yrs::{Map, Transact};
-    with_yrs_entry(handle, |entry| {
-        let m = entry
-            .maps
-            .get(&map_id)
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
-        let txn = entry.doc.transact();
-        Ok(m.contains_key(&txn, key))
-    })
+    with_yrs_map(handle, map_id, |txn, m| Ok(m.contains_key(txn, key)))
 }
 
 #[wasm_bindgen]
 pub fn yrs_map_size(handle: u32, map_id: u32) -> Result<u32, JsValue> {
-    use yrs::{Map, Transact};
-    with_yrs_entry(handle, |entry| {
-        let m = entry
-            .maps
-            .get(&map_id)
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
-        let txn = entry.doc.transact();
-        Ok(m.len(&txn))
-    })
+    with_yrs_map(handle, map_id, |txn, m| Ok(m.len(txn)))
 }
 
 #[wasm_bindgen]
 pub fn yrs_map_keys(handle: u32, map_id: u32) -> Result<js_sys::Array, JsValue> {
-    use yrs::{Map, Transact};
-    with_yrs_entry(handle, |entry| {
-        let m = entry
-            .maps
-            .get(&map_id)
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
-        let txn = entry.doc.transact();
+    with_yrs_map(handle, map_id, |txn, m| {
         let out = js_sys::Array::new();
-        for k in m.keys(&txn) {
+        for k in m.keys(txn) {
             out.push(&JsValue::from_str(k));
         }
         Ok(out)
@@ -3278,15 +2974,9 @@ pub fn yrs_map_set_json(
     key: &str,
     value_json: &str,
 ) -> Result<(), JsValue> {
-    use yrs::Transact;
-    let val: serde_json::Value = serde_json::from_str(value_json).map_err(err_to_js)?;
-    with_yrs_entry(handle, |entry| {
-        let m = entry
-            .maps
-            .get(&map_id)
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
-        let mut txn = entry.doc.transact_mut();
-        counterpunch_core::ydoc::insert_json_as_ytype(&mut txn, m, key, &val);
+    let val: serde_json::Value = from_json_js(value_json)?;
+    with_yrs_map_mut(handle, map_id, |txn, m| {
+        counterpunch_core::ydoc::insert_json_as_ytype(txn, m, key, &val);
         Ok(())
     })
 }
@@ -3298,15 +2988,9 @@ pub fn yrs_map_set_primitive(
     key: &str,
     value: JsValue,
 ) -> Result<(), JsValue> {
-    use yrs::{Map, Transact};
     let any = js_value_to_yrs_any(&value)?;
-    with_yrs_entry(handle, |entry| {
-        let m = entry
-            .maps
-            .get(&map_id)
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
-        let mut txn = entry.doc.transact_mut();
-        m.insert(&mut txn, key, any);
+    with_yrs_map_mut(handle, map_id, |txn, m| {
+        m.insert(txn, key, any);
         Ok(())
     })
 }
@@ -3360,13 +3044,7 @@ fn serde_json_to_yrs_any(v: &serde_json::Value) -> yrs::Any {
 
 #[wasm_bindgen]
 pub fn yrs_map_set_new_map(handle: u32, map_id: u32, key: &str) -> Result<u32, JsValue> {
-    use yrs::{Map, MapPrelim, Transact};
-    with_yrs_entry_mut(handle, |entry| {
-        let m = entry
-            .maps
-            .get(&map_id)
-            .cloned()
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
+    with_yrs_map_entry_mut(handle, map_id, |entry, m| {
         let child = {
             let mut txn = entry.doc.transact_mut();
             m.insert(&mut txn, key, MapPrelim::<yrs::Any>::new())
@@ -3377,13 +3055,7 @@ pub fn yrs_map_set_new_map(handle: u32, map_id: u32, key: &str) -> Result<u32, J
 
 #[wasm_bindgen]
 pub fn yrs_map_set_new_array(handle: u32, map_id: u32, key: &str) -> Result<u32, JsValue> {
-    use yrs::{ArrayPrelim, Map, Transact};
-    with_yrs_entry_mut(handle, |entry| {
-        let m = entry
-            .maps
-            .get(&map_id)
-            .cloned()
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
+    with_yrs_map_entry_mut(handle, map_id, |entry, m| {
         let child = {
             let mut txn = entry.doc.transact_mut();
             m.insert(&mut txn, key, ArrayPrelim::<Vec<yrs::Any>, yrs::Any>::from(Vec::new()))
@@ -3399,13 +3071,7 @@ pub fn yrs_map_set_new_text(
     key: &str,
     initial: &str,
 ) -> Result<u32, JsValue> {
-    use yrs::{Map, TextPrelim, Transact};
-    with_yrs_entry_mut(handle, |entry| {
-        let m = entry
-            .maps
-            .get(&map_id)
-            .cloned()
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
+    with_yrs_map_entry_mut(handle, map_id, |entry, m| {
         let child = {
             let mut txn = entry.doc.transact_mut();
             m.insert(&mut txn, key, TextPrelim::new(initial))
@@ -3416,68 +3082,35 @@ pub fn yrs_map_set_new_text(
 
 #[wasm_bindgen]
 pub fn yrs_map_delete(handle: u32, map_id: u32, key: &str) -> Result<(), JsValue> {
-    use yrs::{Map, Transact};
-    with_yrs_entry(handle, |entry| {
-        let m = entry
-            .maps
-            .get(&map_id)
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
-        let mut txn = entry.doc.transact_mut();
-        m.remove(&mut txn, key);
+    with_yrs_map_mut(handle, map_id, |txn, m| {
+        m.remove(txn, key);
         Ok(())
     })
 }
 
 #[wasm_bindgen]
 pub fn yrs_map_clear(handle: u32, map_id: u32) -> Result<(), JsValue> {
-    use yrs::{Map, Transact};
-    with_yrs_entry(handle, |entry| {
-        let m = entry
-            .maps
-            .get(&map_id)
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
-        let mut txn = entry.doc.transact_mut();
-        m.clear(&mut txn);
+    with_yrs_map_mut(handle, map_id, |txn, m| {
+        m.clear(txn);
         Ok(())
     })
 }
 
 #[wasm_bindgen]
 pub fn yrs_ref_map_to_json(handle: u32, map_id: u32) -> Result<String, JsValue> {
-    use yrs::Transact;
-    with_yrs_entry(handle, |entry| {
-        let m = entry
-            .maps
-            .get(&map_id)
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
-        let txn = entry.doc.transact();
-        let val = counterpunch_core::ydoc::ymap_to_json(&txn, m);
-        serde_json::to_string(&val).map_err(err_to_js)
+    with_yrs_map(handle, map_id, |txn, m| {
+        to_json_js(&counterpunch_core::ydoc::ymap_to_json(txn, m))
     })
 }
 
 #[wasm_bindgen]
 pub fn yrs_array_len(handle: u32, arr_id: u32) -> Result<u32, JsValue> {
-    use yrs::{Array, Transact};
-    with_yrs_entry(handle, |entry| {
-        let a = entry
-            .arrays
-            .get(&arr_id)
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs ArrayRef id: {arr_id}")))?;
-        let txn = entry.doc.transact();
-        Ok(a.len(&txn))
-    })
+    with_yrs_array(handle, arr_id, |txn, a| Ok(a.len(txn)))
 }
 
 #[wasm_bindgen]
 pub fn yrs_array_get(handle: u32, arr_id: u32, index: u32) -> Result<JsValue, JsValue> {
-    use yrs::{Array, Transact};
-    with_yrs_entry_mut(handle, |entry| {
-        let a = entry
-            .arrays
-            .get(&arr_id)
-            .cloned()
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs ArrayRef id: {arr_id}")))?;
+    with_yrs_array_entry_mut(handle, arr_id, |entry, a| {
         let val = {
             let txn = entry.doc.transact();
             a.get(&txn, index)
@@ -3496,28 +3129,16 @@ pub fn yrs_array_insert_primitive(
     index: u32,
     value: JsValue,
 ) -> Result<(), JsValue> {
-    use yrs::{Array, Transact};
     let any = js_value_to_yrs_any(&value)?;
-    with_yrs_entry(handle, |entry| {
-        let a = entry
-            .arrays
-            .get(&arr_id)
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs ArrayRef id: {arr_id}")))?;
-        let mut txn = entry.doc.transact_mut();
-        a.insert(&mut txn, index, any);
+    with_yrs_array_mut(handle, arr_id, |txn, a| {
+        a.insert(txn, index, any);
         Ok(())
     })
 }
 
 #[wasm_bindgen]
 pub fn yrs_array_insert_new_map(handle: u32, arr_id: u32, index: u32) -> Result<u32, JsValue> {
-    use yrs::{Array, MapPrelim, Transact};
-    with_yrs_entry_mut(handle, |entry| {
-        let a = entry
-            .arrays
-            .get(&arr_id)
-            .cloned()
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs ArrayRef id: {arr_id}")))?;
+    with_yrs_array_entry_mut(handle, arr_id, |entry, a| {
         let child = {
             let mut txn = entry.doc.transact_mut();
             a.insert(&mut txn, index, MapPrelim::<yrs::Any>::new())
@@ -3528,13 +3149,7 @@ pub fn yrs_array_insert_new_map(handle: u32, arr_id: u32, index: u32) -> Result<
 
 #[wasm_bindgen]
 pub fn yrs_array_insert_new_array(handle: u32, arr_id: u32, index: u32) -> Result<u32, JsValue> {
-    use yrs::{Array, ArrayPrelim, Transact};
-    with_yrs_entry_mut(handle, |entry| {
-        let a = entry
-            .arrays
-            .get(&arr_id)
-            .cloned()
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs ArrayRef id: {arr_id}")))?;
+    with_yrs_array_entry_mut(handle, arr_id, |entry, a| {
         let child = {
             let mut txn = entry.doc.transact_mut();
             a.insert(&mut txn, index, ArrayPrelim::<Vec<yrs::Any>, yrs::Any>::from(Vec::new()))
@@ -3550,13 +3165,7 @@ pub fn yrs_array_insert_new_text(
     index: u32,
     initial: &str,
 ) -> Result<u32, JsValue> {
-    use yrs::{Array, TextPrelim, Transact};
-    with_yrs_entry_mut(handle, |entry| {
-        let a = entry
-            .arrays
-            .get(&arr_id)
-            .cloned()
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs ArrayRef id: {arr_id}")))?;
+    with_yrs_array_entry_mut(handle, arr_id, |entry, a| {
         let child = {
             let mut txn = entry.doc.transact_mut();
             a.insert(&mut txn, index, TextPrelim::new(initial))
@@ -3567,56 +3176,27 @@ pub fn yrs_array_insert_new_text(
 
 #[wasm_bindgen]
 pub fn yrs_array_delete(handle: u32, arr_id: u32, index: u32, len: u32) -> Result<(), JsValue> {
-    use yrs::{Array, Transact};
-    with_yrs_entry(handle, |entry| {
-        let a = entry
-            .arrays
-            .get(&arr_id)
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs ArrayRef id: {arr_id}")))?;
-        let mut txn = entry.doc.transact_mut();
-        a.remove_range(&mut txn, index, len);
+    with_yrs_array_mut(handle, arr_id, |txn, a| {
+        a.remove_range(txn, index, len);
         Ok(())
     })
 }
 
 #[wasm_bindgen]
 pub fn yrs_ref_array_to_json(handle: u32, arr_id: u32) -> Result<String, JsValue> {
-    use yrs::Transact;
-    with_yrs_entry(handle, |entry| {
-        let a = entry
-            .arrays
-            .get(&arr_id)
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs ArrayRef id: {arr_id}")))?;
-        let txn = entry.doc.transact();
-        let val = counterpunch_core::ydoc::yarray_to_json(&txn, a);
-        serde_json::to_string(&val).map_err(err_to_js)
+    with_yrs_array(handle, arr_id, |txn, a| {
+        to_json_js(&counterpunch_core::ydoc::yarray_to_json(txn, a))
     })
 }
 
 #[wasm_bindgen]
 pub fn yrs_text_len(handle: u32, text_id: u32) -> Result<u32, JsValue> {
-    use yrs::{Text, Transact};
-    with_yrs_entry(handle, |entry| {
-        let t = entry
-            .texts
-            .get(&text_id)
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs TextRef id: {text_id}")))?;
-        let txn = entry.doc.transact();
-        Ok(t.len(&txn))
-    })
+    with_yrs_text(handle, text_id, |txn, t| Ok(t.len(txn)))
 }
 
 #[wasm_bindgen]
 pub fn yrs_text_to_string(handle: u32, text_id: u32) -> Result<String, JsValue> {
-    use yrs::{GetString, Transact};
-    with_yrs_entry(handle, |entry| {
-        let t = entry
-            .texts
-            .get(&text_id)
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs TextRef id: {text_id}")))?;
-        let txn = entry.doc.transact();
-        Ok(t.get_string(&txn))
-    })
+    with_yrs_text(handle, text_id, |txn, t| Ok(t.get_string(txn)))
 }
 
 #[wasm_bindgen]
@@ -3626,28 +3206,16 @@ pub fn yrs_text_insert(
     index: u32,
     chunk: &str,
 ) -> Result<(), JsValue> {
-    use yrs::{Text, Transact};
-    with_yrs_entry(handle, |entry| {
-        let t = entry
-            .texts
-            .get(&text_id)
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs TextRef id: {text_id}")))?;
-        let mut txn = entry.doc.transact_mut();
-        t.insert(&mut txn, index, chunk);
+    with_yrs_text_mut(handle, text_id, |txn, t| {
+        t.insert(txn, index, chunk);
         Ok(())
     })
 }
 
 #[wasm_bindgen]
 pub fn yrs_text_delete(handle: u32, text_id: u32, index: u32, len: u32) -> Result<(), JsValue> {
-    use yrs::{Text, Transact};
-    with_yrs_entry(handle, |entry| {
-        let t = entry
-            .texts
-            .get(&text_id)
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs TextRef id: {text_id}")))?;
-        let mut txn = entry.doc.transact_mut();
-        t.remove_range(&mut txn, index, len);
+    with_yrs_text_mut(handle, text_id, |txn, t| {
+        t.remove_range(txn, index, len);
         Ok(())
     })
 }
@@ -3736,9 +3304,9 @@ pub fn core_count_deleted_glyph_tokens_in_feature_code(
     code: &str,
     deleted_json: &str,
 ) -> Result<usize, JsValue> {
-    let names: Vec<String> = serde_json::from_str(deleted_json).map_err(err_to_js)?;
-    let set: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
-    Ok(counterpunch_core::preflight::count_deleted_glyph_tokens_in_feature_code(code, &set))
+    with_deleted_glyph_set(deleted_json, |set| {
+        counterpunch_core::preflight::count_deleted_glyph_tokens_in_feature_code(code, set)
+    })
 }
 
 #[wasm_bindgen]
@@ -3746,22 +3314,10 @@ pub fn core_collect_feature_lines_referencing_deleted_glyphs(
     code: &str,
     deleted_json: &str,
 ) -> Result<String, JsValue> {
-    let names: Vec<String> = serde_json::from_str(deleted_json).map_err(err_to_js)?;
-    let set: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
-    let lines = counterpunch_core::preflight::collect_feature_lines_referencing_deleted_glyphs(
-        code, &set,
-    );
-    serde_json::to_string(&lines).map_err(err_to_js)
-}
-
-#[wasm_bindgen]
-pub fn core_feature_code_references_deleted_glyph(
-    code: &str,
-    deleted_json: &str,
-) -> Result<bool, JsValue> {
-    let names: Vec<String> = serde_json::from_str(deleted_json).map_err(err_to_js)?;
-    let set: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
-    Ok(counterpunch_core::preflight::feature_code_references_deleted_glyph(code, &set))
+    let lines = with_deleted_glyph_set(deleted_json, |set| {
+        counterpunch_core::preflight::collect_feature_lines_referencing_deleted_glyphs(code, set)
+    })?;
+    to_json_js(&lines)
 }
 
 #[wasm_bindgen]
@@ -3769,9 +3325,9 @@ pub fn core_strip_deleted_glyph_tokens_from_class_code(
     code: &str,
     deleted_json: &str,
 ) -> Result<String, JsValue> {
-    let names: Vec<String> = serde_json::from_str(deleted_json).map_err(err_to_js)?;
-    let set: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
-    Ok(counterpunch_core::preflight::strip_deleted_glyph_tokens_from_class_code(code, &set))
+    with_deleted_glyph_set(deleted_json, |set| {
+        counterpunch_core::preflight::strip_deleted_glyph_tokens_from_class_code(code, set)
+    })
 }
 
 #[wasm_bindgen]
@@ -3779,25 +3335,16 @@ pub fn core_comment_out_feature_lines_referencing_deleted_glyphs(
     code: &str,
     deleted_json: &str,
 ) -> Result<String, JsValue> {
-    let names: Vec<String> = serde_json::from_str(deleted_json).map_err(err_to_js)?;
-    let set: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
-    Ok(
+    with_deleted_glyph_set(deleted_json, |set| {
         counterpunch_core::preflight::comment_out_feature_lines_referencing_deleted_glyphs(
-            code, &set,
-        ),
-    )
+            code, set,
+        )
+    })
 }
 
 #[wasm_bindgen]
 pub fn core_svg_path_bounds(svg_d: &str) -> Result<String, JsValue> {
     let res = counterpunch_core::path_ops::svg_path_bounds(svg_d);
-    serde_json::to_string(&res).map_err(err_to_js)
-}
-
-#[wasm_bindgen]
-pub fn core_paths_bounds(paths_json: &str) -> Result<String, JsValue> {
-    let paths: Vec<babelfont::Path> = serde_json::from_str(paths_json).map_err(err_to_js)?;
-    let res = counterpunch_core::path_ops::paths_bounds(&paths);
     serde_json::to_string(&res).map_err(err_to_js)
 }
 
@@ -3861,14 +3408,8 @@ pub fn yrs_map_get_path(
     map_id: u32,
     path_json: &str,
 ) -> Result<String, JsValue> {
-    use yrs::Transact;
-    let path: Vec<serde_json::Value> = serde_json::from_str(path_json).map_err(err_to_js)?;
-    with_yrs_entry_mut(handle, |entry| {
-        let m = entry
-            .maps
-            .get(&map_id)
-            .cloned()
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
+    let path: Vec<serde_json::Value> = from_json_js(path_json)?;
+    with_yrs_map_entry_mut(handle, map_id, |entry, m| {
         let mut traces = Vec::new();
         let outcome = {
             let txn = entry.doc.transact();
@@ -3891,7 +3432,7 @@ pub fn yrs_map_get_path(
                 serde_json::json!({ "kind": "value", "value": val, "traces": traces })
             }
         };
-        serde_json::to_string(&envelope).map_err(err_to_js)
+        to_json_js(&envelope)
     })
 }
 
@@ -3901,16 +3442,11 @@ pub fn yrs_map_stabilize_indexed_path(
     map_id: u32,
     path_json: &str,
 ) -> Result<String, JsValue> {
-    use yrs::Transact;
-    let path: Vec<serde_json::Value> = serde_json::from_str(path_json).map_err(err_to_js)?;
-    with_yrs_entry(handle, |entry| {
-        let m = entry
-            .maps
-            .get(&map_id)
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
-        let txn = entry.doc.transact();
-        let next = counterpunch_core::ydoc_path::stabilize_indexed_map_path(&txn, m, &path);
-        serde_json::to_string(&next).map_err(err_to_js)
+    let path: Vec<serde_json::Value> = from_json_js(path_json)?;
+    with_yrs_map(handle, map_id, |txn, m| {
+        to_json_js(&counterpunch_core::ydoc_path::stabilize_indexed_map_path(
+            txn, m, &path,
+        ))
     })
 }
 
@@ -3921,20 +3457,14 @@ pub fn yrs_map_apply_indexed_array(
     array_key: &str,
     items_json: &str,
 ) -> Result<String, JsValue> {
-    use yrs::Transact;
-    let items: Vec<serde_json::Value> = serde_json::from_str(items_json).map_err(err_to_js)?;
-    with_yrs_entry(handle, |entry| {
-        let m = entry
-            .maps
-            .get(&map_id)
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
-        let mut txn = entry.doc.transact_mut();
+    let items: Vec<serde_json::Value> = from_json_js(items_json)?;
+    with_yrs_map_mut(handle, map_id, |txn, m| {
         let (deleted, repeated) = counterpunch_core::ydoc_path::indexed_pair_keys(array_key)
             .and_then(|(bk, ok)| {
-                use yrs::{Map, Value as YVal};
-                match (m.get(&txn, bk), m.get(&txn, ok)) {
+                use yrs::Value as YVal;
+                match (m.get(txn, bk), m.get(txn, ok)) {
                     (Some(YVal::YMap(by_id)), Some(YVal::YArray(order))) => {
-                        counterpunch_core::ydoc_read::read_keyed_pair_ids(&txn, &by_id, &order, array_key)
+                        counterpunch_core::ydoc_read::read_keyed_pair_ids(txn, &by_id, &order, array_key)
                             .ok()
                             .map(|(_, skipped, dup)| (skipped, dup))
                     }
@@ -3943,11 +3473,10 @@ pub fn yrs_map_apply_indexed_array(
             })
             .unwrap_or_default();
         let late = counterpunch_core::ydoc_path::apply_indexed_map_array(
-            &mut txn, m, array_key, &items,
+            txn, m, array_key, &items,
         )
         .map_err(err_to_js)?;
-        serde_json::to_string(&serde_json::json!({ "late": late, "deleted": deleted, "repeated": repeated }))
-            .map_err(err_to_js)
+        to_json_js(&serde_json::json!({ "late": late, "deleted": deleted, "repeated": repeated }))
     })
 }
 
@@ -3957,18 +3486,12 @@ pub fn yrs_map_replace_contents(
     map_id: u32,
     record_json: &str,
 ) -> Result<(), JsValue> {
-    use yrs::Transact;
-    let val: serde_json::Value = serde_json::from_str(record_json).map_err(err_to_js)?;
+    let val: serde_json::Value = from_json_js(record_json)?;
     let obj = val
         .as_object()
         .ok_or_else(|| JsValue::from_str("yrs_map_replace_contents: expected JSON object"))?;
-    with_yrs_entry(handle, |entry| {
-        let m = entry
-            .maps
-            .get(&map_id)
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
-        let mut txn = entry.doc.transact_mut();
-        counterpunch_core::ydoc_path::replace_ymap_contents(&mut txn, m, obj).map_err(err_to_js)
+    with_yrs_map_mut(handle, map_id, |txn, m| {
+        counterpunch_core::ydoc_path::replace_ymap_contents(txn, m, obj).map_err(err_to_js)
     })
 }
 
@@ -3978,19 +3501,13 @@ pub fn yrs_map_write_drawing_format_specific(
     map_id: u32,
     value_json: &str,
 ) -> Result<bool, JsValue> {
-    use yrs::Transact;
     let val: Option<serde_json::Value> = if value_json.is_empty() {
         None
     } else {
-        Some(serde_json::from_str(value_json).map_err(err_to_js)?)
+        Some(from_json_js(value_json)?)
     };
-    with_yrs_entry(handle, |entry| {
-        let m = entry
-            .maps
-            .get(&map_id)
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
-        let mut txn = entry.doc.transact_mut();
-        counterpunch_core::ydoc_path::write_drawing_format_specific(&mut txn, m, val.as_ref())
+    with_yrs_map_mut(handle, map_id, |txn, m| {
+        counterpunch_core::ydoc_path::write_drawing_format_specific(txn, m, val.as_ref())
             .map_err(err_to_js)
     })
 }
@@ -4001,20 +3518,14 @@ pub fn yrs_map_merge_drawing_delta(
     map_id: u32,
     delta_json: &str,
 ) -> Result<String, JsValue> {
-    use yrs::Transact;
-    let val: serde_json::Value = serde_json::from_str(delta_json).map_err(err_to_js)?;
+    let val: serde_json::Value = from_json_js(delta_json)?;
     let obj = val
         .as_object()
         .ok_or_else(|| JsValue::from_str("yrs_map_merge_drawing_delta: expected JSON object"))?;
-    with_yrs_entry(handle, |entry| {
-        let m = entry
-            .maps
-            .get(&map_id)
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
-        let mut txn = entry.doc.transact_mut();
-        let late = counterpunch_core::ydoc_path::merge_drawing_delta_into_ymap(&mut txn, m, obj)
+    with_yrs_map_mut(handle, map_id, |txn, m| {
+        let late = counterpunch_core::ydoc_path::merge_drawing_delta_into_ymap(txn, m, obj)
             .map_err(err_to_js)?;
-        serde_json::to_string(&late).map_err(err_to_js)
+        to_json_js(&late)
     })
 }
 
@@ -4024,15 +3535,9 @@ pub fn yrs_map_delete_path(
     map_id: u32,
     path_json: &str,
 ) -> Result<(), JsValue> {
-    use yrs::Transact;
-    let path: Vec<serde_json::Value> = serde_json::from_str(path_json).map_err(err_to_js)?;
-    with_yrs_entry(handle, |entry| {
-        let m = entry
-            .maps
-            .get(&map_id)
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
-        let mut txn = entry.doc.transact_mut();
-        counterpunch_core::ydoc_path::delete_ypath(&mut txn, m, &path).map_err(err_to_js)
+    let path: Vec<serde_json::Value> = from_json_js(path_json)?;
+    with_yrs_map_mut(handle, map_id, |txn, m| {
+        counterpunch_core::ydoc_path::delete_ypath(txn, m, &path).map_err(err_to_js)
     })
 }
 
@@ -4045,23 +3550,17 @@ pub fn yrs_map_set_path(
     has_value: bool,
     insert: bool,
 ) -> Result<String, JsValue> {
-    use yrs::Transact;
-    let path: Vec<serde_json::Value> = serde_json::from_str(path_json).map_err(err_to_js)?;
+    let path: Vec<serde_json::Value> = from_json_js(path_json)?;
     let val: Option<serde_json::Value> = if has_value {
-        Some(serde_json::from_str(value_json).map_err(err_to_js)?)
+        Some(from_json_js(value_json)?)
     } else {
         None
     };
-    with_yrs_entry(handle, |entry| {
-        let m = entry
-            .maps
-            .get(&map_id)
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
-        let mut txn = entry.doc.transact_mut();
+    with_yrs_map_mut(handle, map_id, |txn, m| {
         let late =
-            counterpunch_core::ydoc_path::set_ypath(&mut txn, m, &path, val.as_ref(), insert)
+            counterpunch_core::ydoc_path::set_ypath(txn, m, &path, val.as_ref(), insert)
                 .map_err(err_to_js)?;
-        serde_json::to_string(&late).map_err(err_to_js)
+        to_json_js(&late)
     })
 }
 

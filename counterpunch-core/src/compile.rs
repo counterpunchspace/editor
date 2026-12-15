@@ -401,29 +401,13 @@ const GLYPHS_COMPONENT_ALIGNMENT_KEY: &str = "com.schriftgestalt.Glyphs.alignmen
 const GLYPHS_GLYPH_METRIC_LEFT_KEY: &str = "metric_left";
 const GLYPHS_LAYER_METRIC_LEFT_KEY: &str = "com.schriftgestalt.Glyphs.metricLeft";
 
+pub use crate::metrics::parse_automatic_sidebearing_delta;
+
 pub fn format_specific_string(
     format_specific: &babelfont::FormatSpecific,
     key: &str,
 ) -> Option<String> {
-    format_specific.get(key).and_then(|value| match value {
-        serde_json::Value::String(text) => Some(text.clone()),
-        serde_json::Value::Number(number) => Some(number.to_string()),
-        _ => None,
-    })
-}
-
-pub fn parse_automatic_sidebearing_delta(raw_key: &str) -> Option<f64> {
-    let input = raw_key.trim();
-    if input.is_empty() {
-        return None;
-    }
-    let stripped = input
-        .strip_prefix("==")
-        .or_else(|| input.strip_prefix('='))?;
-    if stripped.starts_with('+') || stripped.starts_with('-') {
-        return stripped.parse::<f64>().ok().filter(|v| v.is_finite());
-    }
-    None
+    crate::metrics::format_specific_metric_string(format_specific, key)
 }
 
 fn component_has_explicit_automatic_alignment(component: &babelfont::Component) -> bool {
@@ -454,32 +438,15 @@ pub fn layer_is_automatic_aligned(layer: &babelfont::Layer) -> bool {
     saw_component
 }
 
-fn local_metrics_key_to_public(raw: Option<String>) -> Option<String> {
-    let trimmed = raw?.trim().to_string();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if trimmed.starts_with("==") {
-        Some(trimmed)
-    } else if trimmed.starts_with('=') {
-        Some(format!("={trimmed}"))
-    } else {
-        Some(format!("=={trimmed}"))
-    }
-}
-
 pub fn automatic_left_sidebearing_delta(
     layer: &babelfont::Layer,
     glyph_left_key: &Option<String>,
 ) -> f64 {
-    local_metrics_key_to_public(format_specific_string(
-        &layer.format_specific,
-        GLYPHS_LAYER_METRIC_LEFT_KEY,
-    ))
-    .or_else(|| glyph_left_key.clone())
-    .as_deref()
-    .and_then(parse_automatic_sidebearing_delta)
-    .unwrap_or(0.0)
+    format_specific_string(&layer.format_specific, GLYPHS_LAYER_METRIC_LEFT_KEY)
+        .or_else(|| glyph_left_key.clone())
+        .as_deref()
+        .and_then(parse_automatic_sidebearing_delta)
+        .unwrap_or(0.0)
 }
 
 pub fn bake_automatic_sidebearing_offset_on_layer(
@@ -810,15 +777,24 @@ mod tests {
         );
         assert_eq!(automatic_left_sidebearing_delta(&layer, &None), 30.0);
 
-        // Glyph-level key still requires leading `=` / `==` (bare "+20" is ignored).
+        // CW-24: Glyph-level bare `+20` and JSON numbers consolidate through the shared parser.
         layer.format_specific.remove(GLYPHS_LAYER_METRIC_LEFT_KEY);
         assert_eq!(
             automatic_left_sidebearing_delta(&layer, &Some("+20".to_string())),
-            0.0
+            20.0
         );
         assert_eq!(
             automatic_left_sidebearing_delta(&layer, &Some("=+25".to_string())),
             25.0
         );
+        assert_eq!(
+            automatic_left_sidebearing_delta(&layer, &Some("=100".to_string())),
+            0.0
+        );
+        layer.format_specific.insert(
+            GLYPHS_LAYER_METRIC_LEFT_KEY.to_string(),
+            serde_json::json!(-15),
+        );
+        assert_eq!(automatic_left_sidebearing_delta(&layer, &None), -15.0);
     }
 }

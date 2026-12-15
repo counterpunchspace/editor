@@ -724,7 +724,12 @@ pub fn recompose_cascade_with_options(
             {
                 mutated.insert(seed.clone());
             }
-            if recompute_single_glyph_metrics_keys(layer, seed, station_filter) {
+            if recompute_single_glyph_metrics_keys(
+                layer,
+                seed,
+                station_filter,
+                options.preserve_glyphs,
+            ) {
                 mutated.insert(seed.clone());
             }
         }
@@ -766,8 +771,12 @@ pub fn recompose_cascade_with_options(
                         })
                     });
                     if !is_auto {
-                        let metrics_changed =
-                            recompute_single_glyph_metrics_keys(layer, dep, station_filter);
+                        let metrics_changed = recompute_single_glyph_metrics_keys(
+                            layer,
+                            dep,
+                            station_filter,
+                            options.preserve_glyphs,
+                        );
                         if metrics_changed {
                             mutated.insert(dep.clone());
                             if queued.insert(dep.clone()) {
@@ -803,7 +812,12 @@ pub fn recompose_cascade_with_options(
                 {
                     continue;
                 }
-                if recompute_single_glyph_metrics_keys(layer, dep, station_filter) {
+                if recompute_single_glyph_metrics_keys(
+                    layer,
+                    dep,
+                    station_filter,
+                    options.preserve_glyphs,
+                ) {
                     mutated.insert(dep.clone());
                     if queued.insert(dep.clone()) {
                         queue.push_back(dep.clone());
@@ -881,6 +895,7 @@ fn recompute_single_glyph_metrics_keys(
     layer: &mut FontLayer,
     glyph_name: &str,
     station_filter: Option<&str>,
+    preserve_glyphs: Option<&HashSet<SmolStr>>,
 ) -> bool {
     let Some(glyph_snapshot) = layer.get_glyph(glyph_name).cloned() else {
         return false;
@@ -912,10 +927,22 @@ fn recompute_single_glyph_metrics_keys(
             }
         }
 
-        let target_lsb =
-            resolve_metrics_key_value(layer, &glyph_snapshot, drawing, sid, SidebearingSide::Left);
-        let target_rsb =
-            resolve_metrics_key_value(layer, &glyph_snapshot, drawing, sid, SidebearingSide::Right);
+        let target_lsb = resolve_metrics_key_value(
+            layer,
+            &glyph_snapshot,
+            drawing,
+            sid,
+            SidebearingSide::Left,
+            preserve_glyphs,
+        );
+        let target_rsb = resolve_metrics_key_value(
+            layer,
+            &glyph_snapshot,
+            drawing,
+            sid,
+            SidebearingSide::Right,
+            preserve_glyphs,
+        );
         if target_lsb.is_some() || target_rsb.is_some() {
             target_updates.push((idx, target_lsb, target_rsb));
         }
@@ -925,40 +952,45 @@ fn recompute_single_glyph_metrics_keys(
         return false;
     }
 
-    // Apply updates against a read snapshot of layer bounds
-    let read_layer = layer.clone();
+    // CW-25: Apply updates onto a clone of the single target glyph while reading
+    // component bounds directly from immutable `layer` (avoiding `layer.clone()`).
+    let mut edited_glyph = glyph_snapshot.clone();
     let mut any_changed = false;
     let mut bg_shifts: Vec<(String, f64)> = Vec::new();
-    if let Some(glyph_mut) = layer.get_glyph_mut(glyph_name) {
-        for (idx, target_lsb, target_rsb) in target_updates {
-            if let Some(drawing) = glyph_mut.layers.get_mut(idx) {
-                if let Some((lsb, offset_y)) = target_lsb {
-                    if let Some(dx) = apply_direct_lsb_at_y_delta(&read_layer, drawing, lsb, offset_y) {
-                        any_changed = true;
-                        if let Some(ref bg_id) = drawing.background_layer_id {
-                            bg_shifts.push((bg_id.clone(), dx));
-                        }
-                    }
-                }
-                if let Some((rsb, offset_y)) = target_rsb {
-                    if apply_direct_rsb_at_y(&read_layer, drawing, rsb, offset_y) {
-                        any_changed = true;
+    for (idx, target_lsb, target_rsb) in target_updates {
+        if let Some(drawing) = edited_glyph.layers.get_mut(idx) {
+            if let Some((lsb, offset_y)) = target_lsb {
+                if let Some(dx) = apply_direct_lsb_at_y_delta(layer, drawing, lsb, offset_y) {
+                    any_changed = true;
+                    if let Some(ref bg_id) = drawing.background_layer_id {
+                        bg_shifts.push((bg_id.clone(), dx));
                     }
                 }
             }
-        }
-        for (bg_id, dx) in bg_shifts {
-            if let Some(bg_drawing) = glyph_mut
-                .layers
-                .iter_mut()
-                .find(|l| l.id.as_deref() == Some(bg_id.as_str()))
-            {
-                translate_drawing_contents_x(bg_drawing, dx);
+            if let Some((rsb, offset_y)) = target_rsb {
+                if apply_direct_rsb_at_y(layer, drawing, rsb, offset_y) {
+                    any_changed = true;
+                }
             }
         }
     }
+    if !any_changed {
+        return false;
+    }
+    for (bg_id, dx) in bg_shifts {
+        if let Some(bg_drawing) = edited_glyph
+            .layers
+            .iter_mut()
+            .find(|l| l.id.as_deref() == Some(bg_id.as_str()))
+        {
+            translate_drawing_contents_x(bg_drawing, dx);
+        }
+    }
+    if let Some(glyph_mut) = layer.get_glyph_mut(glyph_name) {
+        *glyph_mut = edited_glyph;
+    }
 
-    any_changed
+    true
 }
 
 fn find_matching_ref_drawing<'a>(
@@ -1002,86 +1034,107 @@ fn resolve_metrics_key_value(
     drawing: &Layer,
     station_id: Option<&str>,
     side: SidebearingSide,
+    preserve_glyphs: Option<&HashSet<SmolStr>>,
 ) -> Option<(f64, Option<f64>)> {
-    let raw = effective_metrics_key(glyph, drawing, side)?;
-    let parsed = parse_metrics_key_with_glyphs(&raw, |name| layer.get_glyph(name).is_some())
-        .or_else(|| parse_metrics_key(&raw))?;
-    match parsed {
-        ParsedMetricsKey::Absolute(v) => Some((v, None)),
-        // On non-automatic drawings, `=-20` / `==-20` / `=+20` is a constant sidebearing value.
-        ParsedMetricsKey::RelativeOffset(v) => Some((v, None)),
-        ParsedMetricsKey::GlyphRef {
-            glyph_name,
-            offset_y,
-            op,
-            opposite_side,
-        } => {
-            let ref_drawing = match glyph_name.as_deref() {
-                Some(name) => {
-                    let ref_glyph = layer.get_glyph(name)?;
-                    find_matching_ref_drawing(layer, ref_glyph, drawing, station_id)?
-                }
-                None => drawing,
-            };
-            let read_side = match (side, opposite_side) {
-                (SidebearingSide::Left, false) | (SidebearingSide::Right, true) => {
-                    SidebearingSide::Left
-                }
-                (SidebearingSide::Right, false) | (SidebearingSide::Left, true) => {
-                    SidebearingSide::Right
-                }
-            };
-            let base_val = if let Some(y) = offset_y {
-                let (min_x, max_x) = drawing_horizontal_slice_bounds(layer, ref_drawing, y)?;
-                match read_side {
-                    SidebearingSide::Left => min_x,
-                    SidebearingSide::Right => ref_drawing.width as f64 - max_x,
-                }
-            } else {
-                match read_side {
-                    SidebearingSide::Left => drawing_lsb(layer, ref_drawing),
-                    SidebearingSide::Right => drawing_rsb(layer, ref_drawing),
-                }
-            };
-            let resolved = match op {
-                Some((metrics_op, operand)) => metrics_op.apply(base_val, operand)?,
-                None => base_val,
-            };
-            Some((round_metric(resolved) as f64, offset_y))
-        }
+    let mut visited = HashSet::new();
+    resolve_metrics_key_value_inner(
+        layer,
+        glyph,
+        drawing,
+        station_id,
+        side,
+        preserve_glyphs,
+        &mut visited,
+    )
+}
+
+fn resolve_metrics_key_value_inner(
+    layer: &FontLayer,
+    glyph: &Glyph,
+    drawing: &Layer,
+    station_id: Option<&str>,
+    side: SidebearingSide,
+    preserve_glyphs: Option<&HashSet<SmolStr>>,
+    visited: &mut HashSet<(SmolStr, String, SidebearingSide)>,
+) -> Option<(f64, Option<f64>)> {
+    let visit_key = (
+        glyph.name.clone(),
+        drawing.id.clone().unwrap_or_default(),
+        side,
+    );
+    if !visited.insert(visit_key.clone()) {
+        return None;
     }
+    let result = (|| {
+        let raw = effective_metrics_key(glyph, drawing, side)?;
+        let parsed = parse_metrics_key_with_glyphs(&raw, |name| layer.get_glyph(name).is_some())
+            .or_else(|| parse_metrics_key(&raw))?;
+        match parsed {
+            ParsedMetricsKey::Absolute(v) => Some((v, None)),
+            // On non-automatic drawings, `=-20` / `==-20` / `=+20` is a constant sidebearing value.
+            ParsedMetricsKey::RelativeOffset(v) => Some((v, None)),
+            ParsedMetricsKey::GlyphRef {
+                glyph_name,
+                offset_y,
+                op,
+                opposite_side,
+            } => {
+                let (ref_glyph, ref_drawing) = match glyph_name.as_deref() {
+                    Some(name) => {
+                        let rg = layer.get_glyph(name)?;
+                        let rd = find_matching_ref_drawing(layer, rg, drawing, station_id)?;
+                        (rg, rd)
+                    }
+                    None => (glyph, drawing),
+                };
+                let read_side = match (side, opposite_side) {
+                    (SidebearingSide::Left, false) | (SidebearingSide::Right, true) => {
+                        SidebearingSide::Left
+                    }
+                    (SidebearingSide::Right, false) | (SidebearingSide::Left, true) => {
+                        SidebearingSide::Right
+                    }
+                };
+                let ref_preserved =
+                    preserve_glyphs.is_some_and(|set| set.contains(ref_glyph.name.as_str()));
+                let base_val = if let Some(y) = offset_y {
+                    let (min_x, max_x) = drawing_horizontal_slice_bounds(layer, ref_drawing, y)?;
+                    match read_side {
+                        SidebearingSide::Left => min_x,
+                        SidebearingSide::Right => ref_drawing.width as f64 - max_x,
+                    }
+                } else if !ref_preserved
+                    && effective_metrics_key(ref_glyph, ref_drawing, read_side).is_some()
+                {
+                    resolve_metrics_key_value_inner(
+                        layer,
+                        ref_glyph,
+                        ref_drawing,
+                        drawing_station_id(ref_drawing),
+                        read_side,
+                        preserve_glyphs,
+                        visited,
+                    )?
+                    .0
+                } else {
+                    match read_side {
+                        SidebearingSide::Left => drawing_lsb(layer, ref_drawing),
+                        SidebearingSide::Right => drawing_rsb(layer, ref_drawing),
+                    }
+                };
+                let resolved = match op {
+                    Some((metrics_op, operand)) => metrics_op.apply(base_val, operand)?,
+                    None => base_val,
+                };
+                Some((round_metric(resolved) as f64, offset_y))
+            }
+        }
+    })();
+    visited.remove(&visit_key);
+    result
 }
 
 /// Rebuild automatic ligatures affected by a kerning pair edit `(first_key, second_key)`.
-/// Collect all glyph names transitively referencing any glyph in `seed_glyphs`
-/// using precomputed [`DependencyMaps`] (O(affected) BFS, no full-font scan).
-pub fn collect_component_dependent_glyphs_with_maps(
-    maps: &DependencyMaps,
-    seed_glyphs: &[SmolStr],
-) -> BTreeSet<SmolStr> {
-    let mut visited: BTreeSet<SmolStr> = BTreeSet::new();
-    let mut queue: VecDeque<SmolStr> = VecDeque::new();
-    for seed in seed_glyphs {
-        if let Some(deps) = maps.comp_rev.get(seed) {
-            for dep in deps {
-                if visited.insert(dep.clone()) {
-                    queue.push_back(dep.clone());
-                }
-            }
-        }
-    }
-    while let Some(cur) = queue.pop_front() {
-        if let Some(deps) = maps.comp_rev.get(&cur) {
-            for dep in deps {
-                if visited.insert(dep.clone()) {
-                    queue.push_back(dep.clone());
-                }
-            }
-        }
-    }
-    visited
-}
-
 pub fn recompose_for_kerning_pair(
     layer: &mut FontLayer,
     first_key: &str,
@@ -1373,5 +1426,64 @@ mod tests {
             recomposed.contains("A_acute_V"),
             "ligature with intervening mark between A and V must be recomposed when (A, V) kerning changes"
         );
+    }
+
+    #[test]
+    fn cw23_self_mirror_and_opposite_side_metrics_keys_resolve_recursively_with_cycle_guard() {
+        use crate::metrics::{
+            drawing_lsb, drawing_rsb, GLYPH_METRIC_LEFT_KEY, GLYPH_METRIC_RIGHT_KEY,
+        };
+        use babelfont::{Node, NodeType, Path};
+
+        let make_rect = |name: &str, x0: f64, x1: f64, width: f32| -> Glyph {
+            let mut g = Glyph::new(name);
+            let mut l = Layer::new(width);
+            l.id = Some("m1".to_string());
+            l.master = LayerType::DefaultForMaster("m1".to_string());
+            l.shapes.push(Shape::Path(Path {
+                nodes: vec![
+                    Node { x: x0, y: 0.0, nodetype: NodeType::Line, smooth: false, ..Default::default() },
+                    Node { x: x1, y: 0.0, nodetype: NodeType::Line, smooth: false, ..Default::default() },
+                    Node { x: x1, y: 500.0, nodetype: NodeType::Line, smooth: false, ..Default::default() },
+                    Node { x: x0, y: 500.0, nodetype: NodeType::Line, smooth: false, ..Default::default() },
+                ],
+                closed: true,
+                ..Default::default()
+            }));
+            g.layers.push(l);
+            g
+        };
+
+        let mut font = Font::new();
+        font.masters.push(Master::new("Regular", "m1", Default::default()));
+
+        // H has LSB=80, RSB=40 (width=420, rect 80..380)
+        font.glyphs.push(make_rect("H", 80.0, 380.0, 420.0));
+
+        // A has metric_left = "=H" and metric_right = "=|" (self-mirror of its own left key -> 80)
+        let mut g_a = make_rect("A", 10.0, 310.0, 400.0);
+        g_a.format_specific.insert(GLYPH_METRIC_LEFT_KEY.to_string(), serde_json::json!("=H"));
+        g_a.format_specific.insert(GLYPH_METRIC_RIGHT_KEY.to_string(), serde_json::json!("=|"));
+        font.glyphs.push(g_a);
+
+        // Cycle glyph: metric_left = "=|", metric_right = "=|" (must not infinite-loop)
+        let mut g_cyc = make_rect("Cycle", 30.0, 230.0, 300.0);
+        g_cyc.format_specific.insert(GLYPH_METRIC_LEFT_KEY.to_string(), serde_json::json!("=|"));
+        g_cyc.format_specific.insert(GLYPH_METRIC_RIGHT_KEY.to_string(), serde_json::json!("=|"));
+        font.glyphs.push(g_cyc);
+
+        let mut layer = FontLayer::from_base(Arc::new(font));
+        recompose_cascade(&mut layer, &[SmolStr::new("H")], Some("m1"));
+
+        let a_layer = &layer.get_glyph("A").unwrap().layers[0];
+        assert_eq!(drawing_lsb(&layer, a_layer), 80.0);
+        assert_eq!(
+            drawing_rsb(&layer, a_layer),
+            80.0,
+            "CW-23: self-mirror `=|` must recursively resolve `=H` (80) in a single pass"
+        );
+
+        // Cycle glyph must terminate cleanly without stack overflow.
+        let _ = recompose_cascade(&mut layer, &[SmolStr::new("Cycle")], Some("m1"));
     }
 }

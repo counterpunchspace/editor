@@ -2647,6 +2647,13 @@ export class GlyphCanvasRenderer {
                 return item;
             });
             this.decomposedPlaceholderCache.set(cacheKey, positioned);
+            while (this.decomposedPlaceholderCache.size > 256) {
+                const oldestKey = this.decomposedPlaceholderCache
+                    .keys()
+                    .next().value;
+                if (oldestKey === undefined) break;
+                this.decomposedPlaceholderCache.delete(oldestKey);
+            }
         }
         return positioned;
     }

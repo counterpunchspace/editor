@@ -385,4 +385,57 @@ describe('linked-window packets for a document not loaded here', () => {
         expect(applied).toEqual([1, 2]);
         sync.destroy?.();
     });
+
+    it('CT-16: preserves meta.dependsOn on outbound broadcast and fallback cloud relay', async () => {
+        let localUpdateHandler = null;
+        const sentMessages = [];
+        const bridge = {
+            windowId: 'linked-ct16',
+            onLocalUpdate: (fn) => {
+                localUpdateHandler = fn;
+            },
+            offLocalUpdate: () => {},
+            isDocumentLoaded: () => true,
+            applyRemoteUpdate: jest.fn(),
+            markDocumentBroken: jest.fn()
+        };
+        const sync = new WindowSync(bridge, 'ct16-depends-on-test');
+        const origPostMessage = sync._channel?.postMessage?.bind(sync._channel);
+        if (sync._channel) {
+            sync._channel.postMessage = (msg) => {
+                sentMessages.push(msg);
+                origPostMessage?.(msg);
+            };
+        }
+        const prevCloudPlugin = window.cloudPlugin;
+        const relaySpy = jest.fn();
+        window.cloudPlugin = { relayPeerWindowUpdateToCloud: relaySpy };
+        try {
+            expect(localUpdateHandler).toBeTruthy();
+            const update = new Uint8Array([7, 8, 9]);
+            localUpdateHandler(update, null, [], 'glyph:id-a', {
+                burstKey: 'burst-1',
+                dependsOn: ['font-core', 'glyph:id-b']
+            });
+            await Promise.resolve();
+            const outbound = sentMessages.find((m) => m.type === 'yjs-update');
+            expect(outbound).toBeTruthy();
+            expect(outbound.updates[0].dependsOn).toEqual([
+                'font-core',
+                'glyph:id-b'
+            ]);
+            expect(outbound.updates[0].burstKey).toBe('burst-1');
+
+            // Fallback path when bridge.relayPeerPacketToCloud is absent must
+            // forward packet.dependsOn as the 4th argument to cloudPlugin.
+            sync._relayLinkedPacketToCloud(outbound.updates[0], update);
+            expect(relaySpy).toHaveBeenCalledWith(update, null, 'glyph:id-a', [
+                'font-core',
+                'glyph:id-b'
+            ]);
+        } finally {
+            window.cloudPlugin = prevCloudPlugin;
+            sync.destroy?.();
+        }
+    });
 });

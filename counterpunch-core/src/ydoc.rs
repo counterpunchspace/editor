@@ -216,9 +216,11 @@ pub struct CloudRoomState {
     pub docs: HashMap<String, Doc>,
     pub glyph_name_to_shard: HashMap<String, String>,
     pub room_layout: Option<RoomLayout>,
-    /// Pre-push `StateVector`s for shards mutated by `encode_push_updates` but
-    /// not yet confirmed via `commit_push()`. Keeps `font.push()` retry-safe.
-    pending_base_sv: HashMap<String, yrs::StateVector>,
+    /// Pre-push full `Snapshot`s (`StateVector` + `DeleteSet`) for shards mutated
+    /// by `encode_push_updates` but not yet confirmed via `commit_push()`.
+    /// Keeps `font.push()` retry-safe and ensures CT-15 rebase migration only
+    /// reports keys actually modified locally (ignoring historical deletions).
+    pending_base_sv: HashMap<String, yrs::Snapshot>,
 }
 
 impl CloudRoomState {
@@ -264,7 +266,7 @@ impl CloudRoomState {
             }
             let doc = self.docs.entry(doc_id.to_string()).or_insert_with(Doc::new);
             let local_client_id = doc.client_id();
-            {
+            let remote_ds = {
                 let mut txn = doc.transact_mut();
                 let update = Update::decode_v1(bytes).map_err(|e| {
                     CoreError::Hydration(format!(
@@ -272,27 +274,31 @@ impl CloudRoomState {
                     ))
                 })?;
                 txn.apply_update(update);
-            }
-            // Advance any uncommitted push base state vector for remote client
-            // clocks so retrying `encode_push_updates` only re-emits local ops.
-            if let Some(base_sv) = self.pending_base_sv.get_mut(doc_id) {
+                txn.delete_set().clone()
+            };
+            // Advance any uncommitted push base snapshot for remote client
+            // clocks and remote deletions so retrying `encode_push_updates`
+            // and CT-15 rebase migration only report local ops.
+            if let Some(base_snap) = self.pending_base_sv.get_mut(doc_id) {
                 let after_sv = doc.transact().state_vector();
                 for (&cid, &clock) in after_sv.iter() {
                     if cid != local_client_id {
-                        base_sv.set_min(cid, clock);
+                        base_snap.state_map.set_min(cid, clock);
                     }
                 }
+                base_snap.delete_set.merge(remote_ds);
             }
         }
         if let Some(core_doc) = self.docs.get("font-core") {
             self.room_layout = parse_room_layout_from_doc(&core_doc.transact());
         }
-        // CT-9: When room_layout rebased (e.g. kerningBase or catalogBase changed),
+        // CT-9 / CT-15: When room_layout rebased (e.g. kerningBase or catalogBase changed),
         // migrate any uncommitted local kerning/catalog edits from retired shards in
-        // `pending_base_sv` into the new active shards before pruning retired shards.
+        // `pending_base_sv` into the new active shards using full `yrs::Snapshot`
+        // (including historical `DeleteSet`), then prune retired shards.
         if let Some(new_layout) = self.room_layout.clone() {
             if old_layout.as_ref() != Some(&new_layout) {
-                let retired_pending: Vec<(String, yrs::StateVector)> = self
+                let retired_pending: Vec<(String, yrs::Snapshot)> = self
                     .pending_base_sv
                     .iter()
                     .filter(|(doc_id, _)| {
@@ -304,15 +310,14 @@ impl CloudRoomState {
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect();
 
-                for (old_doc_id, base_sv) in &retired_pending {
+                for (old_doc_id, base_snap) in &retired_pending {
                     let is_kerning = old_doc_id.starts_with("kerning:");
                     let root_name = if is_kerning { "kerning" } else { "catalog" };
-                    let snapshot = yrs::Snapshot::new(base_sv.clone(), yrs::DeleteSet::new());
                     let migrated_entries: Vec<(String, Option<JsonValue>)> =
                         if let Some(old_doc) = self.docs.get(old_doc_id) {
                             let txn = old_doc.transact();
                             let changed_keys =
-                                txn.store().keys_changed_since_snapshot(root_name, &snapshot);
+                                txn.store().keys_changed_since_snapshot(root_name, base_snap);
                             let root_map = txn.get_map(root_name);
                             changed_keys
                                 .into_iter()
@@ -342,7 +347,7 @@ impl CloudRoomState {
                             new_layout.catalog_doc_id(&entry_key)
                         };
                         let new_doc = self.docs.entry(new_doc_id.clone()).or_insert_with(Doc::new);
-                        let before_sv = new_doc.transact().state_vector();
+                        let before_snap = new_doc.transact().snapshot();
                         let had_deletes = {
                             let mut txn = new_doc.transact_mut();
                             let root_map = txn.get_or_insert_map(root_name);
@@ -369,8 +374,8 @@ impl CloudRoomState {
                             }
                             !txn.delete_set().is_empty()
                         };
-                        if had_deletes || new_doc.transact().state_vector() != before_sv {
-                            self.pending_base_sv.entry(new_doc_id).or_insert(before_sv);
+                        if had_deletes || new_doc.transact().state_vector() != before_snap.state_map {
+                            self.pending_base_sv.entry(new_doc_id).or_insert(before_snap);
                         }
                     }
 
@@ -699,7 +704,7 @@ impl CloudRoomState {
             }
 
             let doc = self.docs.entry(shard_id.clone()).or_insert_with(Doc::new);
-            let before_sv = doc.transact().state_vector();
+            let before_snap = doc.transact().snapshot();
             let had_deletes = {
                 let mut txn = doc.transact_mut();
                 let glyph_map = txn.get_or_insert_map("glyph");
@@ -711,8 +716,8 @@ impl CloudRoomState {
                 sync_glyph_json_into_ymap(&mut txn, &glyph_map, &glyph_json)?;
                 !txn.delete_set().is_empty()
             };
-            if had_deletes || doc.transact().state_vector() != before_sv {
-                self.pending_base_sv.entry(shard_id).or_insert(before_sv);
+            if had_deletes || doc.transact().state_vector() != before_snap.state_map {
+                self.pending_base_sv.entry(shard_id).or_insert(before_snap);
             }
         }
 
@@ -724,21 +729,21 @@ impl CloudRoomState {
                 };
                 let cdoc_id = layout.catalog_doc_id(gid);
                 let cdoc = self.docs.entry(cdoc_id.clone()).or_insert_with(Doc::new);
-                let before_sv = cdoc.transact().state_vector();
+                let before_snap = cdoc.transact().snapshot();
                 let had_deletes = {
                     let mut txn = cdoc.transact_mut();
                     let cmap = txn.get_or_insert_map("catalog");
                     sync_catalog_entry_into_ymap(&mut txn, &cmap, gid, glyph);
                     !txn.delete_set().is_empty()
                 };
-                if had_deletes || cdoc.transact().state_vector() != before_sv {
-                    self.pending_base_sv.entry(cdoc_id).or_insert(before_sv);
+                if had_deletes || cdoc.transact().state_vector() != before_snap.state_map {
+                    self.pending_base_sv.entry(cdoc_id).or_insert(before_snap);
                 }
             }
             for gid in &removed_shard_ids {
                 let cdoc_id = layout.catalog_doc_id(gid);
                 let cdoc = self.docs.entry(cdoc_id.clone()).or_insert_with(Doc::new);
-                let before_sv = cdoc.transact().state_vector();
+                let before_snap = cdoc.transact().snapshot();
                 let had_deletes = {
                     let mut txn = cdoc.transact_mut();
                     let cmap = txn.get_or_insert_map("catalog");
@@ -746,13 +751,13 @@ impl CloudRoomState {
                     set_if_changed_any(&mut txn, &entry, "deleted", Any::Bool(true));
                     !txn.delete_set().is_empty()
                 };
-                if had_deletes || cdoc.transact().state_vector() != before_sv {
-                    self.pending_base_sv.entry(cdoc_id).or_insert(before_sv);
+                if had_deletes || cdoc.transact().state_vector() != before_snap.state_map {
+                    self.pending_base_sv.entry(cdoc_id).or_insert(before_snap);
                 }
             }
         } else if !touched_core && !catalog_glyphs.is_empty() {
             if let Some(core_doc) = self.docs.get_mut("font-core") {
-                let before_sv = core_doc.transact().state_vector();
+                let before_snap = core_doc.transact().snapshot();
                 let had_deletes = {
                     let mut txn = core_doc.transact_mut();
                     if let Some(font_map) = txn.get_map("font") {
@@ -766,10 +771,10 @@ impl CloudRoomState {
                     }
                     !txn.delete_set().is_empty()
                 };
-                if had_deletes || core_doc.transact().state_vector() != before_sv {
+                if had_deletes || core_doc.transact().state_vector() != before_snap.state_map {
                     self.pending_base_sv
                         .entry("font-core".to_string())
-                        .or_insert(before_sv);
+                        .or_insert(before_snap);
                 }
             }
         }
@@ -787,7 +792,7 @@ impl CloudRoomState {
                 if let Some(feat_val) = header_obj.get("features") {
                     let fdoc_id = "features".to_string();
                     let fdoc = self.docs.entry(fdoc_id.clone()).or_insert_with(Doc::new);
-                    let before_sv = fdoc.transact().state_vector();
+                    let before_snap = fdoc.transact().snapshot();
                     let had_deletes = {
                         let mut txn = fdoc.transact_mut();
                         let root = txn.get_or_insert_map("font");
@@ -795,8 +800,8 @@ impl CloudRoomState {
                         sync_features_into_ymap(&mut txn, &fmap, feat_val);
                         !txn.delete_set().is_empty()
                     };
-                    if had_deletes || fdoc.transact().state_vector() != before_sv {
-                        self.pending_base_sv.entry(fdoc_id).or_insert(before_sv);
+                    if had_deletes || fdoc.transact().state_vector() != before_snap.state_map {
+                        self.pending_base_sv.entry(fdoc_id).or_insert(before_snap);
                     }
                 }
 
@@ -829,7 +834,7 @@ impl CloudRoomState {
                         let kdoc_id = format!("kerning:{}", layout.kerning_base + i);
                         let desired = kern_by_bucket.remove(&kdoc_id).unwrap_or_default();
                         let kdoc = self.docs.entry(kdoc_id.clone()).or_insert_with(Doc::new);
-                        let before_sv = kdoc.transact().state_vector();
+                        let before_snap = kdoc.transact().snapshot();
                         let had_deletes = {
                             let mut txn = kdoc.transact_mut();
                             let kmap = txn.get_or_insert_map("kerning");
@@ -845,8 +850,8 @@ impl CloudRoomState {
                             }
                             !txn.delete_set().is_empty()
                         };
-                        if had_deletes || kdoc.transact().state_vector() != before_sv {
-                            self.pending_base_sv.entry(kdoc_id).or_insert(before_sv);
+                        if had_deletes || kdoc.transact().state_vector() != before_snap.state_map {
+                            self.pending_base_sv.entry(kdoc_id).or_insert(before_snap);
                         }
                     }
                 }
@@ -859,7 +864,7 @@ impl CloudRoomState {
                 .docs
                 .entry("font-core".to_string())
                 .or_insert_with(Doc::new);
-            let before_sv = core_doc.transact().state_vector();
+            let before_snap = core_doc.transact().snapshot();
             let had_deletes = {
                 let mut txn = core_doc.transact_mut();
                 let font_map = txn.get_or_insert_map("font");
@@ -875,10 +880,10 @@ impl CloudRoomState {
                 )?;
                 !txn.delete_set().is_empty()
             };
-            if had_deletes || core_doc.transact().state_vector() != before_sv {
+            if had_deletes || core_doc.transact().state_vector() != before_snap.state_map {
                 self.pending_base_sv
                     .entry("font-core".to_string())
-                    .or_insert(before_sv);
+                    .or_insert(before_snap);
             }
         }
 
@@ -923,7 +928,7 @@ impl CloudRoomState {
         });
         let mut out: Vec<(String, Vec<u8>)> = Vec::with_capacity(pending_keys.len());
         for shard_id in pending_keys {
-            let Some(base_sv) = self.pending_base_sv.get(&shard_id) else {
+            let Some(base_snap) = self.pending_base_sv.get(&shard_id) else {
                 continue;
             };
             let Some(doc) = self.docs.get(&shard_id) else {
@@ -934,7 +939,7 @@ impl CloudRoomState {
             // Yjs DeleteSet without advancing `state_vector`, so emit the diff
             // unconditionally for every shard recorded in `pending_base_sv`.
             let txn = doc.transact();
-            let diff = txn.encode_diff_v1(base_sv);
+            let diff = txn.encode_diff_v1(&base_snap.state_map);
             if !diff.is_empty() {
                 out.push((shard_id, diff));
             }
@@ -3997,6 +4002,109 @@ mod stage4b_tests {
         assert!(
             merged_font.glyphs.get("V").is_none(),
             "CT-9: migrated local catalog tombstone must survive rebase"
+        );
+    }
+
+    #[test]
+    fn ct15_rebase_ignores_historical_deletions_and_preserves_remote_edits() {
+        let core_doc = Doc::with_client_id(1);
+        {
+            let mut txn = core_doc.transact_mut();
+            let font_map = txn.get_or_insert_map("font");
+            font_map.insert(&mut txn, "upm", Any::Number(1000.0));
+            font_map.insert(
+                &mut txn,
+                "version",
+                ArrayPrelim::from([Any::Number(1.0), Any::Number(0.0)]),
+            );
+            font_map.insert(&mut txn, "axes", ArrayPrelim::from(Vec::<Any>::new()));
+            font_map.insert(&mut txn, "instances", ArrayPrelim::from(Vec::<Any>::new()));
+            insert_json_as_ytype(
+                &mut txn,
+                &font_map,
+                "masters",
+                &serde_json::json!([{
+                    "id": "m1",
+                    "name": { "dflt": "Regular" },
+                    "location": {},
+                    "metrics": {},
+                    "kerning": {},
+                    "guides": []
+                }]),
+            );
+            font_map.insert(
+                &mut txn,
+                "glyphOrder",
+                ArrayPrelim::from([Any::String("A".into()), Any::String("V".into())]),
+            );
+            let layout_map = txn.get_or_insert_map("layout");
+            layout_map.insert(&mut txn, "version", Any::Number(2.0));
+            layout_map.insert(&mut txn, "catalogBuckets", Any::Number(1.0));
+            layout_map.insert(&mut txn, "kerningBuckets", Any::Number(1.0));
+            layout_map.insert(&mut txn, "catalogBase", Any::Number(0.0));
+            layout_map.insert(&mut txn, "kerningBase", Any::Number(0.0));
+        }
+        let core_bytes = encode_ydoc_state(&core_doc);
+
+        // kerning:0 has a historical deletion of A:W BEFORE the client opens the room!
+        let kern0 = Doc::with_client_id(5);
+        {
+            let mut txn = kern0.transact_mut();
+            let kmap = txn.get_or_insert_map("kerning");
+            kmap.insert(&mut txn, "m1|l|A:V", Any::Number(-40.0));
+            kmap.insert(&mut txn, "m1|l|A:W", Any::Number(-20.0));
+        }
+        {
+            let mut txn = kern0.transact_mut();
+            let kmap = txn.get_or_insert_map("kerning");
+            kmap.remove(&mut txn, "m1|l|A:W");
+        }
+        let kern0_bytes = encode_ydoc_state(&kern0);
+
+        let (mut state, mut font) = CloudRoomState::from_document_set(&[
+            ("font-core", &core_bytes),
+            ("kerning:0", &kern0_bytes),
+        ])
+        .unwrap();
+
+        // Locally edit ONLY A:V (-40 -> -65); A:W was already historically deleted.
+        font.masters[0].kerning.insert(("A".into(), "V".into()), -65);
+        state.stage_local_edits(&font, &[], &[], true).unwrap();
+
+        // Remote rebases kerningBase=1 and concurrently re-adds A:W = -90 on kerning:1!
+        let remote_core = hydrate_ydoc_from_updates(&[&core_bytes]).unwrap();
+        {
+            let mut txn = remote_core.transact_mut();
+            let rl = txn.get_or_insert_map("layout");
+            rl.insert(&mut txn, "kerningBase", Any::Number(1.0));
+        }
+        let remote_core_bytes = encode_ydoc_state(&remote_core);
+
+        let kern1 = Doc::with_client_id(15);
+        {
+            let mut txn = kern1.transact_mut();
+            let kmap = txn.get_or_insert_map("kerning");
+            kmap.insert(&mut txn, "m1|l|A:V", Any::Number(-40.0));
+            kmap.insert(&mut txn, "m1|l|A:W", Any::Number(-90.0));
+        }
+        let kern1_bytes = encode_ydoc_state(&kern1);
+
+        let merged_font = state
+            .apply_remote_updates(&[
+                ("font-core", &remote_core_bytes),
+                ("kerning:1", &kern1_bytes),
+            ])
+            .unwrap();
+
+        assert_eq!(
+            merged_font.masters[0].kerning.get(&("A".into(), "V".into())).copied(),
+            Some(-65),
+            "CT-15: local edit to A:V must migrate to kerning:1"
+        );
+        assert_eq!(
+            merged_font.masters[0].kerning.get(&("A".into(), "W".into())).copied(),
+            Some(-90),
+            "CT-15: historical deletion of A:W on kerning:0 must NOT clobber remote A:W=-90 on kerning:1"
         );
     }
 }

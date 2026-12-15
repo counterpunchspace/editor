@@ -377,6 +377,7 @@ function buildHarfrustHbCompat(): HarfrustHbCompatApi {
             let destroyed = false;
             let lastVariationsJson: string | null = null;
             let variationEpoch = 0;
+            const MAX_HARFRUST_PATH_CACHE = 512;
             const pathCache = new Map<number, string>();
             return {
                 id,
@@ -395,8 +396,17 @@ function buildHarfrustHbCompat(): HarfrustHbCompatApi {
                 glyphToPath(glyphId: number): string {
                     if (destroyed) return '';
                     const cached = pathCache.get(glyphId);
-                    if (cached !== undefined) return cached;
+                    if (cached !== undefined) {
+                        pathCache.delete(glyphId);
+                        pathCache.set(glyphId, cached);
+                        return cached;
+                    }
                     const path = harfrust_glyph_to_path(id, glyphId);
+                    if (pathCache.size >= MAX_HARFRUST_PATH_CACHE) {
+                        const oldestKey = pathCache.keys().next().value;
+                        if (oldestKey !== undefined)
+                            pathCache.delete(oldestKey);
+                    }
                     pathCache.set(glyphId, path);
                     return path;
                 },

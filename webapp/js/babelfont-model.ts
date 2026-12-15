@@ -4312,10 +4312,7 @@ export class Anchor extends ArrayElementBase<AnchorData, Drawing> {
     set selected(value: boolean) {
         setSelectableObjectSelected(this, value);
     }
-    get x(): number {
-        return this.data.x;
-    }
-    set x(value: number) {
+    private _setCoord(axis: 'x' | 'y', value: number): void {
         assertModelMutationAllowed();
         const drawing = getDrawingForSelectableObject(this);
         if (
@@ -4328,43 +4325,28 @@ export class Anchor extends ArrayElementBase<AnchorData, Drawing> {
                     addr.glyphIdx,
                     addr.layerIdx,
                     this._index,
-                    value,
-                    this.y,
+                    axis === 'x' ? value : this.x,
+                    axis === 'y' ? value : this.y,
                     0
                 )
             )
         ) {
             return;
         }
-        this._setDataProp('x', value);
+        this._setDataProp(axis, value);
         drawing?.invalidateLayoutCache();
+    }
+    get x(): number {
+        return this.data.x;
+    }
+    set x(value: number) {
+        this._setCoord('x', value);
     }
     get y(): number {
         return this.data.y;
     }
     set y(value: number) {
-        assertModelMutationAllowed();
-        const drawing = getDrawingForSelectableObject(this);
-        if (
-            drawing &&
-            suppressModelRecordingDepth === 0 &&
-            canUseDirectRustCascade(this) &&
-            runDirectRustCascadeOnDrawing(drawing, (addr) =>
-                runRustMoveAnchorAndCascade(
-                    addr.handle,
-                    addr.glyphIdx,
-                    addr.layerIdx,
-                    this._index,
-                    this.x,
-                    value,
-                    0
-                )
-            )
-        ) {
-            return;
-        }
-        this._setDataProp('y', value);
-        drawing?.invalidateLayoutCache();
+        this._setCoord('y', value);
     }
     get name(): string | undefined {
         return this.data.name;
@@ -7514,7 +7496,9 @@ function canonicalizeFeatureVariationAxisRules(
     return axisRules ? canonicalAxisRulesKey(axisRules) : null;
 }
 
-function canonicalAxisRulesKey(axisRules: unknown): string | null {
+export function canonicalAxisRulesKey(axisRules: unknown[]): string;
+export function canonicalAxisRulesKey(axisRules: unknown): string | null;
+export function canonicalAxisRulesKey(axisRules: unknown): string | null {
     if (!Array.isArray(axisRules)) return null;
     const normalize = (value: Unsafe): Unsafe => {
         if (Array.isArray(value)) return value.map(normalize);

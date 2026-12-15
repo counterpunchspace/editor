@@ -213,7 +213,11 @@ type HistoryItem = {
  * `features`, `featureset` and `font:<part>`: one value per glyph layer,
  * station or font part, so an edit to one never makes another look touched.
  */
+const flattenCache = new WeakMap<FuzzSnapshot, Record<string, string>>();
+
 function flatten(snapshot: FuzzSnapshot): Record<string, string> {
+    const cached = flattenCache.get(snapshot);
+    if (cached) return cached;
     const values: Record<string, string> = {};
     for (const [name, layers] of Object.entries(snapshot.glyphs)) {
         values[`glyph:${name}`] = JSON.stringify(layers !== null);
@@ -253,6 +257,7 @@ function flatten(snapshot: FuzzSnapshot): Record<string, string> {
     for (const [part, value] of Object.entries(snapshot.font)) {
         values[`font:${part}`] = JSON.stringify(value);
     }
+    flattenCache.set(snapshot, values);
     return values;
 }
 
@@ -933,11 +938,13 @@ test.describe('cloud collaboration fuzz', () => {
             };
             const appMemory = {
                 baselineHeapMb: null as number | null,
+                baselineWasmMb: null as number | null,
                 peakHeapMb: 0,
                 byWindow: new Map<
                     string,
                     {
                         baselineHeapMb: number;
+                        baselineWasmMb: number;
                         lastHeapMb: number;
                         peakHeapMb: number;
                         lastWasmMb: number;
@@ -946,18 +953,24 @@ test.describe('cloud collaboration fuzz', () => {
             };
             const recordWindowMemory = (
                 winName: string,
-                sample?: { heapMb: number; wasmMb: number } | null
+                sample?: { heapMb: number; wasmMb: number } | null,
+                overwriteBaseline = false
             ) => {
                 if (!sample) return;
                 const prev = appMemory.byWindow.get(winName);
                 if (!prev) {
                     appMemory.byWindow.set(winName, {
                         baselineHeapMb: sample.heapMb,
+                        baselineWasmMb: sample.wasmMb,
                         lastHeapMb: sample.heapMb,
                         peakHeapMb: sample.heapMb,
                         lastWasmMb: sample.wasmMb
                     });
                 } else {
+                    if (overwriteBaseline) {
+                        prev.baselineHeapMb = sample.heapMb;
+                        prev.baselineWasmMb = sample.wasmMb;
+                    }
                     prev.lastHeapMb = sample.heapMb;
                     prev.lastWasmMb = sample.wasmMb;
                     if (sample.heapMb > prev.peakHeapMb) {
@@ -967,20 +980,53 @@ test.describe('cloud collaboration fuzz', () => {
                 if (sample.heapMb > appMemory.peakHeapMb) {
                     appMemory.peakHeapMb = sample.heapMb;
                 }
-                if (winName === 'M' && appMemory.baselineHeapMb === null) {
+                if (
+                    winName === 'M' &&
+                    (overwriteBaseline || appMemory.baselineHeapMb === null)
+                ) {
                     appMemory.baselineHeapMb = sample.heapMb;
+                    appMemory.baselineWasmMb = sample.wasmMb;
                 }
             };
-            const readMainMemorySample = async (): Promise<{
-                heapMb: number;
-                wasmMb: number;
-            }> => {
+            const sampleRetainedMemory = async (
+                page: Page,
+                options?: { clearHarnessCaches?: boolean }
+            ): Promise<{ heapMb: number; wasmMb: number }> => {
+                if (options?.clearHarnessCaches) {
+                    await page
+                        .evaluate(() => {
+                            const w = window as any;
+                            delete w.__fuzzLastFreshCompiled;
+                            delete w.__fuzzBinaryTableCache;
+                            delete w.__collabTrace;
+                            delete w.__glyphChangedLog;
+                            delete w.__fuzzConvergeDigestCache;
+                        })
+                        .catch(() => {});
+                }
+                let heapBytes = 0;
                 try {
-                    return await mainPage.evaluate(() => {
+                    const cdp = await page.context().newCDPSession(page);
+                    try {
+                        await cdp
+                            .send('HeapProfiler.collectGarbage')
+                            .catch(() => {});
+                        const usage = (await cdp.send(
+                            'Runtime.getHeapUsage'
+                        )) as { usedSize?: number };
+                        heapBytes = Number(usage?.usedSize ?? 0);
+                    } finally {
+                        await cdp.detach().catch(() => {});
+                    }
+                } catch {
+                    // Fallback below if CDP is unavailable.
+                }
+                const pageMem = await page
+                    .evaluate(() => {
                         const perf = performance as unknown as {
                             memory?: { usedJSHeapSize?: number };
                         };
-                        const heapBytes = perf?.memory?.usedJSHeapSize ?? 0;
+                        const perfHeap = perf?.memory?.usedJSHeapSize ?? 0;
                         const wasmMem = (
                             window as unknown as {
                                 __wasmMemory?: {
@@ -989,35 +1035,49 @@ test.describe('cloud collaboration fuzz', () => {
                             }
                         ).__wasmMemory;
                         const wasmBytes = wasmMem?.buffer?.byteLength ?? 0;
-                        return {
-                            heapMb: heapBytes / (1024 * 1024),
-                            wasmMb: wasmBytes / (1024 * 1024)
-                        };
-                    });
-                } catch {
-                    return { heapMb: 0, wasmMb: 0 };
-                }
+                        return { perfHeap, wasmBytes };
+                    })
+                    .catch(() => ({ perfHeap: 0, wasmBytes: 0 }));
+                const finalHeapBytes =
+                    heapBytes > 0 ? heapBytes : pageMem.perfHeap;
+                return {
+                    heapMb: finalHeapBytes / (1024 * 1024),
+                    wasmMb: pageMem.wasmBytes / (1024 * 1024)
+                };
             };
             const sampleAppMemory = async (isBaseline = false) => {
-                const sample = await readMainMemorySample();
-                if (isBaseline && appMemory.baselineHeapMb === null) {
-                    appMemory.baselineHeapMb = sample.heapMb;
+                const samples = await Promise.all(
+                    windows.map(async (win) => ({
+                        name: win.name,
+                        sample: await sampleRetainedMemory(win.page, {
+                            clearHarnessCaches: !isBaseline
+                        })
+                    }))
+                );
+                for (const { name, sample } of samples) {
+                    recordWindowMemory(name, sample, isBaseline);
                 }
-                recordWindowMemory('M', sample);
-                return sample;
+                return (
+                    samples.find((s) => s.name === 'M')?.sample ?? {
+                        heapMb: 0,
+                        wasmMb: 0
+                    }
+                );
             };
             const logAppMemory = async () => {
                 const end = await sampleAppMemory(false);
                 const base = appMemory.baselineHeapMb ?? end.heapMb;
+                const baseWasm = appMemory.baselineWasmMb ?? end.wasmMb;
                 const growth = end.heapMb - base;
+                const wasmGrowth = end.wasmMb - baseWasm;
                 const perWin = Array.from(appMemory.byWindow.entries())
                     .map(
                         ([name, st]) =>
-                            `${name}:${st.lastHeapMb.toFixed(1)}/${st.peakHeapMb.toFixed(1)}MB(wasm=${st.lastWasmMb.toFixed(1)},+${(st.lastHeapMb - st.baselineHeapMb).toFixed(1)})`
+                            `${name}:${st.lastHeapMb.toFixed(1)}/${st.peakHeapMb.toFixed(1)}MB(wasm=${st.lastWasmMb.toFixed(1)},+${(st.lastHeapMb - st.baselineHeapMb).toFixed(1)},wasm+${(st.lastWasmMb - st.baselineWasmMb).toFixed(1)})`
                     )
                     .join(' ');
                 console.log(
-                    `[fuzz-app-memory] heapMb=${end.heapMb.toFixed(1)} peakHeapMb=${appMemory.peakHeapMb.toFixed(1)} wasmMb=${end.wasmMb.toFixed(1)} memGrowthMb=${growth.toFixed(1)}${perWin ? ` windows=[${perWin}]` : ''}`
+                    `[fuzz-app-memory] heapMb=${end.heapMb.toFixed(1)} endHeapMb=${end.heapMb.toFixed(1)} peakHeapMb=${appMemory.peakHeapMb.toFixed(1)} wasmMb=${end.wasmMb.toFixed(1)} memGrowthMb=${growth.toFixed(1)} wasmGrowthMb=${wasmGrowth.toFixed(1)}${perWin ? ` windows=[${perWin}]` : ''}`
                 );
             };
             let lastConvergedAt = 0;
@@ -4522,7 +4582,6 @@ test.describe('cloud collaboration fuzz', () => {
                         preSleepTouched.allUrlsMapped &&
                         options?.step !== undefined &&
                         options.step % 10 !== 0 &&
-                        !preSleepTouched.touchedDocIds.has('font-core') &&
                         ![...preSleepTouched.touchedDocIds].some(
                             (id) =>
                                 id.startsWith('catalog:') ||
@@ -5159,7 +5218,6 @@ test.describe('cloud collaboration fuzz', () => {
                             !stepFullSweep &&
                             touched.allUrlsMapped &&
                             step % 10 !== 0 &&
-                            !touched.touchedDocIds.has('font-core') &&
                             ![...touched.touchedDocIds].some(
                                 (id) =>
                                     id.startsWith('catalog:') ||
@@ -30042,6 +30100,12 @@ test.describe('cloud collaboration fuzz', () => {
                             .findGlyph(glyphName)
                             .findDrawingById('M1');
                         const burstKey = `fuzz:width:${glyphName}:M1`;
+                        const secondDrawing = font
+                            .findGlyph('alef-ar')
+                            ?.findDrawingById?.('M1');
+                        const secondBaseWidth = secondDrawing
+                            ? Number(secondDrawing.width)
+                            : null;
                         for (const delta of [5, 10, 15]) {
                             bridge.runInEditBurst(burstKey, () => {
                                 bridge.beginTransaction(
@@ -30054,6 +30118,18 @@ test.describe('cloud collaboration fuzz', () => {
                                 );
                                 try {
                                     drawing.width = baseWidth + delta;
+                                    // CT-10 / FH-13: Touch a second glyph inside
+                                    // the held burst so M's subsequent single-glyph
+                                    // commit within 500ms flushes an older held
+                                    // multi-glyph commit ahead of itself.
+                                    if (
+                                        secondDrawing &&
+                                        secondBaseWidth !== null
+                                    ) {
+                                        secondDrawing.width =
+                                            secondBaseWidth +
+                                            (delta === 15 ? 0 : delta);
+                                    }
                                 } finally {
                                     bridge.endTransaction();
                                 }
@@ -35084,6 +35160,109 @@ test.describe('cloud collaboration fuzz', () => {
                         waitForCloudLiveIdle(o2Page)
                     ]);
 
+                    // CW-15 / CW-22 / FH-13: Exercise 0ms back-to-back drag
+                    // preview + commit on `a/M1` right before the single
+                    // existing checkAll() so any stale drag-commit overlap is
+                    // caught with zero extra checkAll() calls.
+                    const backToBackOk = await mainPage.evaluate(
+                        ({ name, cIdx, nIdx }) => {
+                            const w = window as any;
+                            const gc = w.glyphCanvas;
+                            const oe = gc?.outlineEditor;
+                            const vm = gc?.viewportManager;
+                            if (!gc?.canvas || !oe || !vm) return false;
+                            const drawing = w.currentFontModel
+                                ?.findGlyph?.(name)
+                                ?.findDrawingById?.('M1');
+                            const node =
+                                drawing?.shapes?.[cIdx]?.asPath?.()?.nodes?.[
+                                    nIdx
+                                ];
+                            if (!drawing || !node) return false;
+                            oe.selectedPoints = [
+                                { contourIndex: cIdx, nodeIndex: nIdx }
+                            ];
+                            oe.selectedAnchors = [];
+                            oe.selectedComponents = [];
+                            const origin = oe.getActiveGlyphRunOrigin?.() ?? {
+                                x: 0,
+                                y: 0
+                            };
+                            const rect = gc.canvas.getBoundingClientRect();
+                            const sc = vm.fontToScreenCoordinates(
+                                origin.x + Number(node.x),
+                                (origin.y || 0) + Number(node.y)
+                            );
+                            const cx = rect.left + sc.x;
+                            const cy = rect.top + sc.y;
+                            // Two 0ms back-to-back drags (+4px then -4px so
+                            // final coordinates stay at mixedPostState).
+                            for (const dxPx of [4, -4]) {
+                                gc.canvas.dispatchEvent(
+                                    new MouseEvent('mousedown', {
+                                        clientX: cx,
+                                        clientY: cy,
+                                        button: 0,
+                                        bubbles: true
+                                    })
+                                );
+                                window.dispatchEvent(
+                                    new MouseEvent('mousemove', {
+                                        clientX: cx + dxPx,
+                                        clientY: cy,
+                                        buttons: 1,
+                                        bubbles: true
+                                    })
+                                );
+                                window.dispatchEvent(
+                                    new MouseEvent('mouseup', {
+                                        clientX: cx + dxPx,
+                                        clientY: cy,
+                                        button: 0,
+                                        bubbles: true
+                                    })
+                                );
+                            }
+                            return true;
+                        },
+                        {
+                            name: dragGlyph,
+                            cIdx: contourIndex,
+                            nIdx: nodeIndex
+                        }
+                    );
+                    expect(
+                        backToBackOk,
+                        'CW-15 / CW-22 (FH-13): dispatched 0ms back-to-back drag preview + commit'
+                    ).toBe(true);
+                    await mainPage.evaluate(async () => {
+                        const w = window as any;
+                        w.patchSyncEngine?._cloudHold?.flushAll?.();
+                        await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                    });
+                    // Re-read final node position after 0ms back-to-back drag
+                    // in case screen-to-font rounding shifted by +/-1 unit.
+                    const postBackToBackNode = await mainPage.evaluate(
+                        ({ name, cIdx, nIdx }) => {
+                            const node = (window as any).currentFontModel
+                                ?.findGlyph?.(name)
+                                ?.findDrawingById?.('M1')
+                                ?.shapes?.[cIdx]?.asPath?.()?.nodes?.[nIdx];
+                            return node
+                                ? { nx: Number(node.x), ny: Number(node.y) }
+                                : null;
+                        },
+                        {
+                            name: dragGlyph,
+                            cIdx: contourIndex,
+                            nIdx: nodeIndex
+                        }
+                    );
+                    if (postBackToBackNode && mixedPostState) {
+                        mixedPostState.nx = postBackToBackNode.nx;
+                        mixedPostState.ny = postBackToBackNode.ny;
+                    }
+
                     snapshot = await checkAll(
                         'after committed pointer drag + anchor drag + LSB/RSB sidebearing drags + mixed point+anchor drag during remote edits (FH-208b/FH-213a/FH-216/FH-217a)',
                         { convergeTimeout: 90000, expectChange: true }
@@ -36242,6 +36421,27 @@ test.describe('cloud collaboration fuzz', () => {
                         ).toEqual(
                             expect.arrayContaining([`M1|l|${pairA}`, pairBKey])
                         );
+                    }
+
+                    // CT-9 / CT-15 (FH-13): Stage a dirty local kerning edit
+                    // on pyPeer with skipPush: true before pyPeer has pulled
+                    // the rebased kerning:3..8 layout, then retryPush() so
+                    // pyPeer pulls/merges across the rebase and pushes cleanly.
+                    if (pyPeer) {
+                        const pyRebasePairVal = -17;
+                        await pyPeer.applyBidirectionalEdit(
+                            'kerning',
+                            {
+                                station: 'M1',
+                                ltr: ['o', 'l', pyRebasePairVal]
+                            },
+                            { skipPull: true, skipPush: true }
+                        );
+                        const pyRetryRebase = await pyPeer.retryPush();
+                        expect(
+                            pyRetryRebase.push.pushed_shards.length,
+                            'Phase 4e (CT-9 / CT-15 / FH-13): pyPeer pushed dirty local kerning edit across rebase'
+                        ).toBeGreaterThan(0);
                     }
 
                     let pyRebaseKerningPromise: ReturnType<

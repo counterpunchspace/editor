@@ -12,7 +12,7 @@ pub const DRAWING_METRIC_RIGHT_KEY: &str = "com.schriftgestalt.Glyphs.metricRigh
 pub const COMPONENT_ALIGNMENT_KEY: &str = "com.schriftgestalt.Glyphs.alignment";
 
 /// Which horizontal sidebearing a metrics key targets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SidebearingSide {
     Left,
     Right,
@@ -270,6 +270,29 @@ pub fn parse_metrics_key(raw: &str) -> Option<ParsedMetricsKey> {
     })
 }
 
+/// Extract a non-empty metrics-key string from a `format_specific` map, accepting
+/// both JSON strings and JSON numbers (e.g. `50` -> `"50"`).
+pub fn format_specific_metric_string(
+    map: &babelfont::FormatSpecific,
+    key: &str,
+) -> Option<String> {
+    map.get(key).and_then(|value| match value {
+        serde_json::Value::String(text) if !text.trim().is_empty() => Some(text.trim().to_string()),
+        serde_json::Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    })
+}
+
+/// Parse an automatic composite relative sidebearing offset (`=+40`, `=-15`, `==+12.5`,
+/// or bare `+20`/`-15`). Returns `None` for absolute constants (`=100`), glyph references,
+/// or non-finite values.
+pub fn parse_automatic_sidebearing_delta(raw_key: &str) -> Option<f64> {
+    match parse_metrics_key(raw_key) {
+        Some(ParsedMetricsKey::RelativeOffset(delta)) => Some(delta),
+        _ => None,
+    }
+}
+
 /// Read the effective metrics key string for `(glyph, drawing, side)`.
 /// Drawing-level keys override glyph-level keys.
 pub fn effective_metrics_key(
@@ -281,25 +304,8 @@ pub fn effective_metrics_key(
         SidebearingSide::Left => (DRAWING_METRIC_LEFT_KEY, GLYPH_METRIC_LEFT_KEY),
         SidebearingSide::Right => (DRAWING_METRIC_RIGHT_KEY, GLYPH_METRIC_RIGHT_KEY),
     };
-    if let Some(val) = drawing
-        .format_specific
-        .get(drawing_key)
-        .and_then(|v| v.as_str())
-    {
-        if !val.trim().is_empty() {
-            return Some(val.to_string());
-        }
-    }
-    if let Some(val) = glyph
-        .format_specific
-        .get(glyph_key)
-        .and_then(|v| v.as_str())
-    {
-        if !val.trim().is_empty() {
-            return Some(val.to_string());
-        }
-    }
-    None
+    format_specific_metric_string(&drawing.format_specific, drawing_key)
+        .or_else(|| format_specific_metric_string(&glyph.format_specific, glyph_key))
 }
 
 /// Extract the station ID from a drawing's `LayerType`, if any.

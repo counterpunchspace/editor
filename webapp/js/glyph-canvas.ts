@@ -1660,13 +1660,24 @@ class GlyphCanvas {
         this.textChangeLastSubsetKey = '';
         this.onTextChange();
     }
+    private _fontModelSyncRafId: number | null = null;
+    _lastCompiledAxesSignature: string | null = null;
     private handleFontModelSync = (): void => {
         this.invalidateTextModeKerningOverlayCache();
         this.scheduleSparseTextCompileIfNeeded();
         this.clearTextModeKerningDraft();
         if (this.outlineEditor.active || !this.propertyPanel) return;
         this.updatePropertyPanel();
-        this.render();
+        if (typeof requestAnimationFrame !== 'function') {
+            this.render();
+            return;
+        }
+        if (this._fontModelSyncRafId !== null) return;
+        this._fontModelSyncRafId = requestAnimationFrame(() => {
+            this._fontModelSyncRafId = null;
+            if (this.outlineEditor.active || !this.propertyPanel) return;
+            this.render();
+        });
     };
     constructor(containerId: string) {
         this.container = document.getElementById(containerId)!;
@@ -3822,6 +3833,7 @@ class GlyphCanvas {
             skipInitialShape?: boolean;
             skipInitialShapeRender?: boolean;
             skipPropertiesUIUpdate?: boolean;
+            skipAxesUIUpdate?: boolean;
         }
     ): Promise<void> {
         if (!fontArrayBuffer) {
@@ -3866,11 +3878,13 @@ class GlyphCanvas {
                 }
                 // Restore previous variation settings before updating UI
                 this.axesManager!.variationSettings = previousVariationSettings;
-                const axesUiSpanId = timelineSpanStart(
-                    'canvas.setFont.updateAxesUI'
-                );
-                await this.axesManager!.updateAxesUI();
-                timelineSpanEnd(axesUiSpanId);
+                if (options?.skipAxesUIUpdate !== true) {
+                    const axesUiSpanId = timelineSpanStart(
+                        'canvas.setFont.updateAxesUI'
+                    );
+                    await this.axesManager!.updateAxesUI();
+                    timelineSpanEnd(axesUiSpanId);
+                }
                 // Shape text with new editing font unless the caller will
                 // perform its own shapeText(true) immediately after setFont.
                 if (options?.skipInitialShape !== true) {
@@ -4043,6 +4057,7 @@ class GlyphCanvas {
     }
     resetForOpenedFontReplacement(): void {
         this.initialFontLoaded = false;
+        this._lastCompiledAxesSignature = null;
         this.glyphSelectionSequence++;
         this.textChangeLastSubsetKey = '';
         latestAppliedEditingRevision = -1;
@@ -8116,10 +8131,10 @@ class GlyphCanvas {
         const state = this._liveKerningPreview;
         if (state.kind === 'idle') return;
         const { session } = state;
+        const expectedFont = window.fontManager?.currentFont ?? null;
         const expectedFontModel =
-            window.fontManager?.currentFont?.fontModel ??
-            window.currentFontModel ??
-            null;
+            expectedFont?.fontModel ?? window.currentFontModel ?? null;
+        const expectedBridge = window.patchSyncEngine ?? null;
         this.cancelLiveKerningPreview({ clearOverlay: false });
         const finalValue = session.targetValue;
         const storedKerning = (
@@ -8143,13 +8158,15 @@ class GlyphCanvas {
             });
             window.autoCompileManager?.checkAndSchedule?.();
         };
-        const commitWrite = (): void => {
+        const commitWrite = (
+            targetStation: typeof session.station = session.station
+        ): void => {
             try {
                 // Commit one authoritative Yjs transaction + full subsetted fontc
                 // catch-up compile (compileEditType: null) so the worker clears its
                 // transient kerning overlay and verifies 100% full-compile parity.
                 this.writeTextModeKerningPairValue(
-                    session.station,
+                    targetStation,
                     session.firstKey,
                     session.secondKey,
                     finalValue,
@@ -8192,32 +8209,38 @@ class GlyphCanvas {
         ) {
             return window.fontManager.ensureLocalGlyphsHydrated(blockers).then(
                 () => {
+                    const activeFont = window.fontManager?.currentFont ?? null;
                     const activeFontModel =
-                        window.fontManager?.currentFont?.fontModel ??
+                        activeFont?.fontModel ??
                         window.currentFontModel ??
                         null;
+                    const activeBridge = window.patchSyncEngine ?? null;
                     if (
-                        expectedFontModel &&
-                        activeFontModel !== expectedFontModel
+                        (expectedFont && activeFont !== expectedFont) ||
+                        (expectedFontModel &&
+                            activeFontModel !== expectedFontModel) ||
+                        (expectedBridge && activeBridge !== expectedBridge)
                     ) {
+                        revertOverlayToAuthoritative();
                         return;
                     }
-                    const activeStation =
+                    const resolvedStation =
                         activeFontModel && session.station.id
                             ? activeFontModel.findStation?.(session.station.id)
                             : null;
                     if (
                         activeFontModel &&
-                        ((activeStation && activeStation !== session.station) ||
-                            (!activeStation &&
-                                Array.isArray(activeFontModel.stations) &&
-                                !activeFontModel.stations.includes(
-                                    session.station
-                                )))
+                        (session.station.id
+                            ? !resolvedStation
+                            : Array.isArray(activeFontModel.stations) &&
+                              !activeFontModel.stations.includes(
+                                  session.station
+                              ))
                     ) {
+                        revertOverlayToAuthoritative();
                         return;
                     }
-                    commitWrite();
+                    commitWrite(resolvedStation ?? session.station);
                 },
                 (error: unknown) => {
                     revertOverlayToAuthoritative();
@@ -11258,12 +11281,29 @@ function setupFontLoadingListener() {
                         gc.initialFontLoaded &&
                         !deferredCommittedSidebearingRender &&
                         !deferredIdleViewLock;
+                    const axesList =
+                        fontManager.currentFont?.fontModel?.axes ?? [];
+                    const currentAxesSignature = JSON.stringify(
+                        axesList.map((ax: any) => [
+                            ax?.tag ?? ax?.id ?? '',
+                            ax?.min,
+                            ax?.default,
+                            ax?.max,
+                            ax?.hidden === true
+                        ])
+                    );
+                    const skipAxesUIUpdate =
+                        gc.initialFontLoaded &&
+                        gc._lastCompiledAxesSignature !== null &&
+                        gc._lastCompiledAxesSignature === currentAxesSignature;
+                    gc._lastCompiledAxesSignature = currentAxesSignature;
                     const setFontSpanId = timelineSpanStart(
                         'canvas.editingFontCompiled.setFont'
                     );
                     await window.glyphCanvas.setFont(arrayBuffer, {
                         skipInitialShape: true,
                         skipInitialShapeRender: true,
+                        skipAxesUIUpdate,
                         // The deferred sidebearing path owns the one final
                         // anchored render after recomposition, and post-load
                         // full compiles defer properties UI until post-paint
@@ -11291,12 +11331,12 @@ function setupFontLoadingListener() {
                             gc.outlineEditor.reapplyPendingSidebearingBboxCenterAnchor();
                         if (deferredIdleViewLock)
                             gc.consumeIdleViewLockAfterReshape();
-                        await gc.updatePropertiesUI({
-                            skipAutoSelectMatchingDrawing: true
-                        });
                         gc.render();
                         if (deferredCommittedSidebearingRender)
                             gc.outlineEditor.clearPendingSidebearingBboxCenterAnchor();
+                        void gc.updatePropertiesUI({
+                            skipAutoSelectMatchingDrawing: true
+                        });
                         timelineMark(
                             'canvas.editingFontCompiled.committedSidebearingRenderCompleted'
                         );

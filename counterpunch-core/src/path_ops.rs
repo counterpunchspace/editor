@@ -271,32 +271,6 @@ pub fn path_to_kurbo(path: &Path) -> Option<kurbo::BezPath> {
     path.to_kurbo().ok()
 }
 
-/// Compute tight bounding box across a slice of Babelfont paths.
-pub fn paths_bounds(paths: &[Path]) -> Option<GlyphBoundsJson> {
-    use kurbo::Shape;
-    let mut union: Option<kurbo::Rect> = None;
-    for path in paths {
-        if let Some(bez) = path_to_kurbo(path) {
-            for seg in bez.segments() {
-                let bb = seg.bounding_box();
-                union = Some(match union {
-                    Some(acc) => acc.union(bb),
-                    None => bb,
-                });
-            }
-        } else {
-            for node in &path.nodes {
-                let bb = kurbo::Rect::new(node.x, node.y, node.x, node.y);
-                union = Some(match union {
-                    Some(acc) => acc.union(bb),
-                    None => bb,
-                });
-            }
-        }
-    }
-    union.and_then(GlyphBoundsJson::from_rect)
-}
-
 #[derive(Debug, Clone, Copy, serde::Serialize)]
 pub struct LineIntersectionJson {
     pub x: f64,

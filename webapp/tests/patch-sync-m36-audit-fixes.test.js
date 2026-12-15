@@ -477,4 +477,56 @@ describe('Mega-Round 36 sync/model audit fixes', () => {
             window.fontManager = prevFontManager;
         }
     });
+
+    test('PM-21: estimateValueApproxBytes extrapolates large nested structures without undercounting and tracks _changeLogApproxBytes accurately', () => {
+        const { estimateValueApproxBytes } = require('../js/patch-sync-engine');
+
+        // Build a masters-like object with 1,500 kerning pairs and nested layers
+        // that exceeds the 256-node traversal budget.
+        const kerning = {};
+        for (let i = 0; i < 1500; i += 1) {
+            kerning[`@kern1.g${i}`] = {
+                [`@kern2.g${i}`]: -25,
+                [`@kern2.h${i}`]: 15
+            };
+        }
+        const mastersPayload = [
+            { id: 'M1', name: 'Regular', kerning },
+            { id: 'M2', name: 'Bold', kerning }
+        ];
+        const estimated = estimateValueApproxBytes(mastersPayload);
+        // 2 masters * 1,500 kerning entries * ~150+ bytes each must be >> 100 KB,
+        // not undercounted to a few KB by flat-64 node-budget exhaustion.
+        expect(estimated).toBeGreaterThan(200_000);
+
+        // Deeply nested array at depth >= 8 still scales with element count.
+        const deepArray = Array.from({ length: 500 }, (_, i) => ({
+            x: i,
+            y: i
+        }));
+        expect(estimateValueApproxBytes(deepArray, 8)).toBeGreaterThan(20_000);
+
+        // Verify _changeLogApproxBytes stays accurate and trims at the 6 MiB budget.
+        const engine = new PatchSyncEngine('win-pm21');
+        engine.initFromJson(makeTwoStationFontJson());
+        const bigPayload = 'x'.repeat(500_000); // ~1 MiB in UTF-16
+        for (let step = 0; step < 10; step += 1) {
+            engine.beginTransaction(`Big ${step}`, null, TX_OPTS);
+            engine.recordChange(
+                ['note'],
+                'text',
+                step === 0 ? '' : bigPayload,
+                bigPayload + step
+            );
+            engine.endTransaction();
+            // Mark entries emitted so _trimChangeLogIfNeeded can trim old items.
+            engine._lastLocalUpdateLogIndex = engine._changeLog.length;
+            engine._trimChangeLogIfNeeded();
+        }
+        expect(engine._changeLogApproxBytes).toBeLessThanOrEqual(
+            7 * 1024 * 1024
+        );
+        expect(engine._changeLog.length).toBeLessThan(10);
+        expect(engine._changeLog.length).toBeGreaterThanOrEqual(1);
+    });
 });

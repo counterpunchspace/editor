@@ -622,7 +622,8 @@ export class WindowSync {
                         ? withFullReplayValues(collaborationMessage, entries)
                         : collaborationMessage,
                     documentId,
-                    meta?.burstKey
+                    meta?.burstKey,
+                    meta?.dependsOn
                 );
             };
             bridge.onLocalUpdate(onLocalUpdate);
@@ -2555,7 +2556,8 @@ export class WindowSync {
             window.cloudPlugin?.relayPeerWindowUpdateToCloud?.(
                 update,
                 wireEnvelope,
-                packet.documentId
+                packet.documentId,
+                packet.dependsOn
             );
         }
     }

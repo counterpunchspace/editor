@@ -3000,6 +3000,43 @@ export async function handleCommittedChangeRefresh(
                         | { workerCacheUpdatePromise?: Promise<void> | null }
                         | undefined
                 )?.workerCacheUpdatePromise ?? null;
+        } else if (isUndoRedoPacket) {
+            await awaitCommittedWorkerCacheSettled(awaitWorkerSync);
+            settledWorkerCachePromise =
+                (
+                    window.fontManager as
+                        | { workerCacheUpdatePromise?: Promise<void> | null }
+                        | undefined
+                )?.workerCacheUpdatePromise ?? null;
+            const canvasRefreshPromise = refreshCanvasFromCommittedModelSync(
+                undefined,
+                undefined,
+                {
+                    ...refreshOptions,
+                    ...(replayTargets.length > 0
+                        ? { workerReplayTargets: replayTargets }
+                        : {})
+                }
+            ).then(() => {
+                reapplyIdleViewLockAfterModelSync(appliedIdleViewLock);
+            });
+            if (
+                !(await awaitCommittedEditingCompileReady(
+                    isUndoRedoPacket,
+                    awaitWorkerSync,
+                    settledWorkerCachePromise
+                ))
+            ) {
+                await canvasRefreshPromise;
+                window.glyphCanvas?.clearIdleViewLock?.();
+                return;
+            }
+            await Promise.all([
+                canvasRefreshPromise,
+                requestCompile(changeSource, editType)
+            ]);
+            compileCompleted = true;
+            return;
         } else {
             await awaitCommittedWorkerCacheSettled(awaitWorkerSync);
             settledWorkerCachePromise =

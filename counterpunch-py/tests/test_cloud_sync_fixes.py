@@ -694,6 +694,7 @@ def test_ct12_split_push_shard_update_sets_part_metadata_and_final_glyph_revisio
         assert env["part"] == {
             "index": idx,
             "total": 3,
-            "transactionId": base_txn_id,
+            "of": base_txn_id,
         }
+        assert "transactionId" not in env["part"]
         assert "glyphRevision" not in env
