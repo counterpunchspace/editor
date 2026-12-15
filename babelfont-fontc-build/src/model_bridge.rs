@@ -130,9 +130,7 @@ fn lock_hf<'a>() -> MutexGuard<'a, HashMap<u32, Arc<CachedShaperFont>>> {
     HARFRUST_FONTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn err_to_js(e: impl std::fmt::Display) -> JsValue {
-    JsValue::from_str(&e.to_string())
-}
+use crate::err_to_js;
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2854,7 +2852,7 @@ pub fn yrs_doc_apply_updates_with_integrity(
                 if buf.is_empty() {
                     continue;
                 }
-                let prepared = match counterpunch_core::update_integrity::prepare_update_for_apply(
+                let prepared = match counterpunch_core::update_integrity::decode_prepared_update(
                     &buf,
                     document_id,
                 ) {

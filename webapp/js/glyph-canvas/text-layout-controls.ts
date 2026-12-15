@@ -78,7 +78,7 @@ function createNumericLayoutField(config: {
     getValue: () => number;
     applyValue: (value: number, input: HTMLInputElement) => void;
     extra?: HTMLElement;
-}): { field: HTMLDivElement; arrowInput: ArrowAdjustableTextInput } {
+}): HTMLDivElement {
     const field = document.createElement('div');
     field.className = 'view-title-field text-layout-field';
     field.innerHTML =
@@ -107,15 +107,12 @@ function createNumericLayoutField(config: {
         restoreCanvasAfterTextLayoutField(arrowInput, event.relatedTarget);
     });
     if (config.extra) field.appendChild(config.extra);
-    return { field, arrowInput };
+    return field;
 }
 
 export class TextLayoutControls {
     section: HTMLElement | null = null;
-    private lineHeightInput: HTMLInputElement | null = null;
     private pointSizeInput: HTMLInputElement | null = null;
-    private arrowInput: ArrowAdjustableTextInput | null = null;
-    private pointSizeArrowInput: ArrowAdjustableTextInput | null = null;
     private listenersBound = false;
 
     constructor() {
@@ -193,7 +190,7 @@ export class TextLayoutControls {
         const pointSize = this.currentPointSize();
 
         const temp = document.createElement('div');
-        const lineHeightSpec = createNumericLayoutField({
+        const lineHeightField = createNumericLayoutField({
             id: 'glyph-line-height-input',
             label: 'Line height',
             icon: 'format_line_spacing',
@@ -222,7 +219,6 @@ export class TextLayoutControls {
                 );
             }
         });
-        this.arrowInput = lineHeightSpec.arrowInput;
 
         const calibrateButton = document.createElement('button');
         calibrateButton.type = 'button';
@@ -234,7 +230,7 @@ export class TextLayoutControls {
             showScreenCalibrationDialog()
         );
 
-        const pointSizeSpec = createNumericLayoutField({
+        const pointSizeField = createNumericLayoutField({
             id: 'glyph-point-size-input',
             label: 'Point size',
             icon: 'format_size',
@@ -265,8 +261,7 @@ export class TextLayoutControls {
                 }
             }
         });
-        this.pointSizeArrowInput = pointSizeSpec.arrowInput;
-        temp.append(lineHeightSpec.field, pointSizeSpec.field);
+        temp.append(lineHeightField, pointSizeField);
 
         const alignRow = document.createElement('div');
         alignRow.className = 'text-layout-align';
@@ -317,9 +312,6 @@ export class TextLayoutControls {
                 return;
             }
             this.section.replaceChildren(...Array.from(temp.childNodes));
-            this.lineHeightInput = this.section.querySelector(
-                '#glyph-line-height-input'
-            );
             this.pointSizeInput = this.section.querySelector(
                 '#glyph-point-size-input'
             );

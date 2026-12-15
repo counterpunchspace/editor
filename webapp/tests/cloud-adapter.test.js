@@ -5902,7 +5902,9 @@ describe('large updates sent as several room transactions', () => {
         });
         expect(applied).toHaveLength(1);
         expect(applied[0].envelopes).toEqual([envelope]);
-        expect(rebuild(base, [applied[0].bytes])).toBe(
+        expect(Array.isArray(applied[0].bytes)).toBe(true);
+        expect(applied[0].bytes).toHaveLength(parts.length);
+        expect(rebuild(base, applied[0].bytes)).toBe(
             doc.getText('features').toString()
         );
         expect(adapter._appliedLogId).toBe(10 + parts.length - 1);
@@ -6141,10 +6143,7 @@ describe('large updates sent as several room transactions', () => {
     it('a JSON sync page applies held parts before its own rows', () => {
         const adapter = new CloudAdapter({ assetId: 'asset-123' });
         const { parts } = partedPeerEdit(67);
-        const order = [];
-        adapter._applyServerStateToBridge = jest.fn((bytes) => {
-            order.push({ kind: 'held', bytes });
-        });
+        const appliedBatches = [];
         adapter._applyRemoteUpdate = jest.fn(() => true);
         adapter._transitionInitialSync({
             kind: 'synced',
@@ -6152,20 +6151,24 @@ describe('large updates sent as several room transactions', () => {
         });
         adapter._appliedLogId = 9;
         queuePart(adapter, parts[0], 10);
-        adapter._applyServerState = jest.fn(() => {
-            order.push({ kind: 'page' });
+        adapter._applyServerState = jest.fn((update) => {
+            appliedBatches.push(
+                Array.isArray(update) ? update : [update]
+            );
             return true;
         });
         adapter._finishInitialSyncAfterPages = jest.fn();
         adapter._armInitialSyncTimeout = jest.fn();
+        const pageBytes = Uint8Array.from([1, 2, 3]);
         adapter._handleMessage(
             JSON.stringify({
                 type: 'sync-response',
-                updates: [Buffer.from([1, 2, 3]).toString('base64')],
+                updates: [Buffer.from(pageBytes).toString('base64')],
                 throughLogId: 12
             })
         );
-        expect(order.map((entry) => entry.kind)).toEqual(['held', 'page']);
+        expect(appliedBatches).toHaveLength(1);
+        expect(appliedBatches[0]).toEqual([parts[0].update, pageBytes]);
         expect(adapter._partedInbound.size).toBe(0);
         expect(adapter._partedInbound.earliestHeldLogId()).toBeNull();
         expect(adapter._appliedLogId).toBe(12);

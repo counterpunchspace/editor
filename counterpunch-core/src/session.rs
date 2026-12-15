@@ -486,6 +486,8 @@ impl SessionArena {
     }
 
     /// Expand Glyphs 3 stroked paths into filled outlines across the font.
+    /// CW-62: Diffs each glyph against `slot.layer` and writes only changed glyphs
+    /// via `put_glyph` so `slot.layer.delta` and `FontParent` lineage are preserved.
     pub fn expand_strokes(&mut self, handle: FontHandle, remove_overlaps: bool) -> CoreResult<()> {
         use babelfont::filters::{ExpandStrokes, FontFilter};
         let slot = self.slot_mut_writable(handle, "expand_strokes")?;
@@ -493,7 +495,20 @@ impl SessionArena {
         ExpandStrokes::with_remove_overlaps(Vec::new(), remove_overlaps)
             .apply(&mut font)
             .map_err(|e| CoreError::InvalidArgument(e.to_string()))?;
-        slot.layer = FontLayer::from_base(Arc::new(font));
+        let mut changed_seeds: Vec<SmolStr> = Vec::new();
+        for glyph in font.glyphs.0 {
+            let changed = slot
+                .layer
+                .get_glyph(&glyph.name)
+                .map_or(true, |old| old.layers != glyph.layers);
+            if changed {
+                changed_seeds.push(glyph.name.clone());
+                slot.layer.put_glyph(glyph, None);
+            }
+        }
+        if slot.options.automatics && !changed_seeds.is_empty() {
+            Self::run_automatics_for_glyphs(slot, &changed_seeds, None);
+        }
         Ok(())
     }
 
@@ -2528,6 +2543,67 @@ mod tests {
                 1
             );
         }
+    }
+
+    #[test]
+    fn cw62_expand_strokes_preserves_delta_dirty_shards_and_fork_lineage() {
+        use crate::session::{FontOpenOptions, SessionArena};
+        let mut font = babelfont::Font::new();
+        font.upm = 1000;
+        let mut m1 = babelfont::Master::new("Regular", "m1", babelfont::DesignLocation::new());
+        m1.id = "m1".to_string();
+        font.masters.push(m1);
+
+        // Stroked open path on glyph A (`com.schriftgestalt.Glyphs.strokeWidth` triggers ExpandStrokes).
+        let mut g_a = babelfont::Glyph::new("A");
+        let mut l_a = babelfont::Layer::new(500.0);
+        l_a.id = Some("m1".to_string());
+        l_a.master = babelfont::LayerType::DefaultForMaster("m1".to_string());
+        let mut stroke_path = babelfont::Path {
+            nodes: vec![
+                babelfont::Node { x: 100.0, y: 0.0, nodetype: babelfont::NodeType::Move, smooth: false, ..Default::default() },
+                babelfont::Node { x: 100.0, y: 500.0, nodetype: babelfont::NodeType::Line, smooth: false, ..Default::default() },
+            ],
+            closed: false,
+            ..Default::default()
+        };
+        stroke_path.format_specific.insert(
+            "com.schriftgestalt.Glyphs.attr".to_string(),
+            serde_json::json!({ "strokeWidth": 40 }),
+        );
+        l_a.shapes.push(babelfont::Shape::Path(stroke_path));
+        g_a.layers.push(l_a);
+        font.glyphs.push(g_a);
+
+        // Untouched glyph B.
+        let mut g_b = babelfont::Glyph::new("B");
+        let mut l_b = babelfont::Layer::new(400.0);
+        l_b.id = Some("m1".to_string());
+        l_b.master = babelfont::LayerType::DefaultForMaster("m1".to_string());
+        g_b.layers.push(l_b);
+        font.glyphs.push(g_b);
+
+        let mut arena = SessionArena::new();
+        let h_root = arena.open_font(font, FontOpenOptions::speculative_clone(false));
+        // Fork handle + make an earlier edit on B so we verify fork lineage & prior delta survive.
+        let h_fork = arena.copy_font(h_root, None).expect("fork handle");
+        arena.set_drawing_width(h_fork, "B", "m1", 450.0).expect("edit B width");
+        arena.expand_strokes(h_fork, false).expect("expand_strokes");
+
+        let dirty = arena.dirty_report(h_fork).expect("dirty_report");
+        assert!(
+            dirty.modified_glyphs.iter().any(|g| g == "B"),
+            "CW-62: prior delta on B must survive expand_strokes"
+        );
+        assert!(
+            dirty.modified_glyphs.iter().any(|g| g == "A"),
+            "CW-62: stroked glyph A must be marked dirty after expand_strokes"
+        );
+
+        // Applying fork back to root must succeed (FontParent lineage intact!).
+        arena.apply_delta(h_root, h_fork).expect("CW-62: apply_delta must preserve fork lineage");
+        let root_font = arena.materialize_font(h_root, None).unwrap();
+        assert_eq!(root_font.glyphs.get("B").unwrap().layers[0].width, 450.0);
     }
 }
 

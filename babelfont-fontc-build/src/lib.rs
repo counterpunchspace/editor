@@ -34,7 +34,7 @@ use wasm_bindgen::JsCast;
 use yrs::{Array as _, GetString, Map as _, ReadTxn, Transact};
 
 #[inline]
-fn err_to_js<E: std::fmt::Display>(err: E) -> JsValue {
+pub(crate) fn err_to_js<E: std::fmt::Display>(err: E) -> JsValue {
     JsValue::from_str(&err.to_string())
 }
 
@@ -2491,6 +2491,7 @@ pub fn sync_shared_font_on_worker(
                             &new_glyph.format_specific,
                             GLYPHS_GLYPH_METRIC_LEFT_KEY,
                         )
+                        || subset_glyph.component_axes != new_glyph.component_axes
                         || subset_glyph
                             .format_specific
                             .get("com.schriftgestalt.Glyphs.smartComponentAxes")
@@ -3970,8 +3971,6 @@ struct InMemoryFeatureValidationResolver {
     content: Arc<str>,
     include_dir: Option<PathBuf>,
 }
-
-impl InMemoryFeatureValidationResolver {}
 
 impl SourceResolver for InMemoryFeatureValidationResolver {
     fn get_contents(&self, rel_path: &Path) -> Result<Arc<str>, SourceLoadError> {
@@ -32284,6 +32283,60 @@ mod tests {
             serde_json::to_value(editing_q).unwrap(),
             serde_json::to_value(export_q).unwrap(),
             "CW-61: editing and export filtered shapes for `q` must match identically"
+        );
+    }
+
+    #[test]
+    fn cw63_component_axes_change_invalidates_filtered_cache_in_sync_shared_font() {
+        let _guard = clear_font_cache();
+        let mut font = babelfont::Font::new();
+        let mut m = babelfont::Master::new("Regular", "M1", babelfont::DesignLocation::new());
+        m.id = "M1".to_string();
+        font.masters.push(m);
+        let mut glyph = babelfont::Glyph::new("A");
+        let mut layer = babelfont::Layer::new(500.0);
+        layer.id = Some("M1".to_string());
+        layer.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        glyph.layers.push(layer);
+        font.glyphs.push(glyph.clone());
+
+        let subset_key = "cw63-subset".to_string();
+        let subset_epoch = SUBSET_CACHE_EPOCH.load(Ordering::Relaxed);
+        let base_epoch = FONT_CACHE_EPOCH.load(Ordering::Relaxed);
+        let filter_epoch = FILTER_EPOCH.load(Ordering::Relaxed);
+        *lock_unpoisoned(&SUBSET_FONT_CACHE) =
+            Some((subset_key.clone(), subset_epoch, Arc::new(font.clone())));
+        *lock_unpoisoned(&FILTERED_FONT_CACHE) = Some(FilteredFontCacheEntry {
+            subset_key,
+            filter_epoch,
+            cache_epoch: base_epoch,
+            options_fingerprint: 0,
+            skip_features: false,
+            produce_varc_table: false,
+            font: Arc::new(font.clone()),
+        });
+
+        let mut updated_glyph = glyph;
+        updated_glyph
+            .component_axes
+            .push(babelfont::Axis::new("Width", fontdrasil::types::Tag::new(b"wdth")));
+        let mut header = font;
+        header.glyphs = babelfont::GlyphList::default();
+        let mut g_idx = HashMap::new();
+        g_idx.insert(SmolStr::new("A"), 0);
+        let shared = counterpunch_core::doc_store::SharedUnifiedFont {
+            header: Arc::new(header),
+            glyphs: vec![Arc::new(updated_glyph)],
+            glyph_index: Arc::new(g_idx),
+            glyph_universe: Arc::new(vec![SmolStr::new("A")]),
+            revision: 2,
+        };
+        crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(shared)));
+        let _ = sync_shared_font_on_worker(r#"["A"]"#, false);
+        crate::model_bridge::SHARED_ACTIVE_FONT.store(None);
+        assert!(
+            lock_unpoisoned(&FILTERED_FONT_CACHE).is_none(),
+            "CW-63: component_axes change must invalidate FILTERED_FONT_CACHE"
         );
     }
 }

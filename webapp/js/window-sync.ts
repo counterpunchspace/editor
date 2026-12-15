@@ -212,6 +212,8 @@ type BinaryPayload = number[] | Uint8Array | ArrayBuffer;
 
 type YjsUpdatePacket = {
     update: BinaryPayload;
+    /** Optional multi-part updates to apply in one Rust transaction without merging. */
+    updates?: BinaryPayload[];
     collaborationMessage?: CollaborationMessageEnvelope;
     documentId?: string;
     /** Edit burst the packet belongs to; main relays it to the room merged. */
@@ -1063,14 +1065,21 @@ export class WindowSync {
         }
     }
     broadcastCloudRelayUpdate(
-        update: Uint8Array,
+        update: Uint8Array | readonly Uint8Array[],
         collaborationMessage: CollaborationMessageEnvelope,
         documentId?: string
     ): void {
         this._flushOutboundBroadcast();
+        const isMulti = Array.isArray(update);
+        const primaryUpdate = isMulti
+            ? (update[0] ?? new Uint8Array(0))
+            : update;
         this._sendYjsUpdate([
             {
-                update,
+                update: primaryUpdate,
+                ...(isMulti && update.length > 1
+                    ? { updates: [...update] }
+                    : {}),
                 documentId: documentId || 'font-core',
                 collaborationMessage,
                 fromCollaborator: true
@@ -2402,7 +2411,18 @@ export class WindowSync {
                     continue;
                 }
                 const update = toUint8Array(packet.update);
-                stats.updateBytes += update.byteLength;
+                const multiUpdates =
+                    packet.updates && packet.updates.length > 1
+                        ? packet.updates.map(toUint8Array)
+                        : null;
+                const applyPayload: Uint8Array | readonly Uint8Array[] =
+                    multiUpdates ?? update;
+                stats.updateBytes += multiUpdates
+                    ? multiUpdates.reduce(
+                          (total, part) => total + part.byteLength,
+                          0
+                      )
+                    : update.byteLength;
                 if (packet.collaborationMessage)
                     stats.collaborationMessageCount += 1;
                 const collaborationMessages = isCollaborationMessageEnvelope(
@@ -2429,12 +2449,12 @@ export class WindowSync {
                     if (isCatchUp) {
                         this._bridge.applyDocumentCatchUp(
                             packet.documentId || FONT_CORE_DOCUMENT_ID,
-                            update,
+                            applyPayload,
                             collaborationMessages
                         );
                     } else {
                         this._bridge.applyRemoteUpdate(
-                            update,
+                            applyPayload,
                             undefined,
                             collaborationMessages,
                             packet.documentId,

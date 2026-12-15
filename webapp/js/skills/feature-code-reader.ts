@@ -26,13 +26,6 @@ const DIGITS = [
 
 const DIGIT_SET = new Set<string>(DIGITS);
 
-export const CANONICAL_FIGURE_SUFFIXES = new Set<string>([
-    '.lf',
-    '.tf',
-    '.osf',
-    '.tosf'
-]);
-
 export const KNOWN_LOCL_TAGS = new Set<string>([
     'BGR',
     'SRB',
@@ -577,26 +570,31 @@ export function planFeatureAwareSuffixRenames(
     };
 
     // 1. locl: `language TAG; sub base by dst;` -> `<canonicalBase>.locl<TAG>`
-    // Only when `dst` is targeted by a single known language tag.
-    const loclTargets = new Map<string, { base: string; tags: Set<string> }>();
+    // Only when `dst` is targeted by a single known language tag and a single base glyph.
+    const loclTargets = new Map<
+        string,
+        { bases: Set<string>; tags: Set<string> }
+    >();
     for (const rule of parsed.locl) {
-        if (!KNOWN_LOCL_TAGS.has(rule.language)) continue;
         if (!glyphNames.has(rule.dst) || encodedGlyphNames.has(rule.dst))
             continue;
         if (!rule.dst.includes('.')) continue;
         const entry = loclTargets.get(rule.dst) ?? {
-            base: canonicalName(rule.src),
+            bases: new Set<string>(),
             tags: new Set<string>()
         };
+        entry.bases.add(canonicalName(rule.src));
         entry.tags.add(rule.language);
         loclTargets.set(rule.dst, entry);
     }
     for (const [dst, info] of loclTargets) {
-        if (info.tags.size !== 1) continue;
+        if (info.tags.size !== 1 || info.bases.size !== 1) continue;
         const [tag] = info.tags;
+        if (!KNOWN_LOCL_TAGS.has(tag)) continue;
+        const [base] = info.bases;
         // Skip already-canonical `.locl<TAG>` (exact tag boundary, e.g. `.loclSRB` or `.loclSRB.sc`).
         if (new RegExp(`\\.locl${tag}(?:\\.|$)`).test(dst)) continue;
-        propose(dst, `${info.base}.locl${tag}`);
+        propose(dst, `${base}.locl${tag}`);
     }
 
     // 2. Figures: only when feature code unambiguously resolved BOTH width and height.

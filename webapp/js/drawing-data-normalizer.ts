@@ -16,10 +16,7 @@
 import { OutlineEditor } from './glyph-canvas/outline-editor';
 import type { Babelfont } from './babelfont';
 import { buildGlyphPathFromNodes } from './glyph-path-geometry';
-import { Logger } from './logger';
 import { getRustDocHandle } from './rust-doc-store';
-
-const console = new Logger('DrawingDataNormalizer');
 
 /**
  * Drawing Data Normalizer

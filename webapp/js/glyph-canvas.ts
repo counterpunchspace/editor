@@ -37,6 +37,7 @@ import {
 import { MeasurementTool } from './glyph-canvas/measurement-tool';
 import { StackPreviewAnimator } from './glyph-canvas/stack-preview-animator';
 import { get_glyph_name } from './opentype-table-reader';
+import { adoptTransferredUint8Array } from './font-compilation';
 import fontManager from './font-manager';
 import { OutlineEditor } from './glyph-canvas/outline-editor';
 import { transformBoundsWithAffine } from './glyph-path-geometry';
@@ -10973,16 +10974,6 @@ function scheduleDeferredPropertiesUiUpdate(): void {
     });
 }
 
-function adoptOwnedFontBytes(bytes: Uint8Array): Uint8Array {
-    if (
-        bytes.buffer instanceof ArrayBuffer &&
-        bytes.byteOffset === 0 &&
-        bytes.byteLength === bytes.buffer.byteLength
-    )
-        return bytes;
-    return bytes.slice();
-}
-
 function arrayBufferFromOwnedBytes(bytes: Uint8Array): ArrayBuffer {
     if (bytes.buffer instanceof ArrayBuffer) return bytes.buffer;
     return bytes.slice().buffer;
@@ -11078,7 +11069,7 @@ function setupFontLoadingListener() {
                     );
                     const isDragActive = !!detail.dragActive;
                     const compilationMode = detail.compilationMode || 'full';
-                    const fontBytesArray = adoptOwnedFontBytes(
+                    const fontBytesArray = adoptTransferredUint8Array(
                         detail.fontBytes
                     );
                     const gc = window.glyphCanvas;
@@ -11449,7 +11440,7 @@ function setupFontLoadingListener() {
         console.log('[GlyphCanvas]', 'Font compiled event received (legacy)');
         timelineMark('canvas.fontCompiledLegacy.received');
         if (window.glyphCanvas && detail && detail.ttfBytes) {
-            const fontBytesArray = adoptOwnedFontBytes(detail.ttfBytes);
+            const fontBytesArray = adoptTransferredUint8Array(detail.ttfBytes);
             await window.glyphCanvas.setFont(
                 arrayBufferFromOwnedBytes(fontBytesArray)
             );

@@ -13,7 +13,6 @@ import {
     buildGlyphPathFromNodes,
     calculateGlyphShapeBounds
 } from './glyph-path-geometry';
-import { Logger } from './logger';
 import {
     paintPlaceholderGlyph,
     placeholderCenteringX,
@@ -22,8 +21,6 @@ import {
     placeholderOutlineDash
 } from './skills/placeholder-outlines';
 import APP_SETTINGS from './settings';
-
-const console = new Logger('GlyphTileRendererFast');
 
 const GLYPHS_COMPONENT_ALIGNMENT_KEY = 'com.schriftgestalt.Glyphs.alignment';
 

@@ -523,10 +523,10 @@ impl CloudRoomState {
         }
 
         // Collect tombstoned glyph shard IDs (`{ deleted: true }` or null) from
-        // Layout 1 `font-core.glyphCatalog` and Layout 2 `catalog:*` shards so
-        // deleted glyphs are never resurrected during hydration.
+        // Layout 1 `font-core.glyphCatalog` (only when `room_layout` is absent, CT-31)
+        // and Layout 2 active `catalog:*` shards so deleted glyphs are never resurrected.
         let mut tombstoned_shards: HashSet<String> = HashSet::new();
-        {
+        if self.room_layout.is_none() {
             let txn = core_doc.transact();
             if let Some(root) = txn.get_map("font") {
                 if let Some(Value::YMap(cat_map)) = root.get(&txn, "glyphCatalog") {
@@ -4111,6 +4111,91 @@ mod stage4b_tests {
         assert!(
             font.masters[0].kerning.is_empty(),
             "CT-29: Layout 2 empty kerning:0 must replace legacy font-core kerning, not merge onto it"
+        );
+    }
+
+    #[test]
+    fn ct31_layout2_hydrate_ignores_legacy_font_core_glyph_catalog_tombstones() {
+        let core_doc = Doc::with_client_id(3101);
+        {
+            let mut txn = core_doc.transact_mut();
+            let font_map = txn.get_or_insert_map("font");
+            insert_json_as_ytype(&mut txn, &font_map, "upm", &serde_json::json!(1000));
+            insert_json_as_ytype(&mut txn, &font_map, "version", &serde_json::json!([1, 0]));
+            insert_json_as_ytype(
+                &mut txn,
+                &font_map,
+                "date",
+                &serde_json::json!("2026-01-01 00:00:00 +00:00"),
+            );
+            insert_json_as_ytype(&mut txn, &font_map, "names", &serde_json::json!({}));
+            insert_json_as_ytype(
+                &mut txn,
+                &font_map,
+                "masters",
+                &serde_json::json!([{
+                    "id": "m1",
+                    "name": {"dflt": "Regular"},
+                    "location": {},
+                    "metrics": {},
+                    "kerning": {},
+                    "guides": []
+                }]),
+            );
+            // Legacy font-core.glyphCatalog carries a stale tombstone for g-live.
+            insert_json_as_ytype(
+                &mut txn,
+                &font_map,
+                "glyphCatalog",
+                &serde_json::json!({ "g-live": { "deleted": true } }),
+            );
+            let layout_map = txn.get_or_insert_map("layout");
+            layout_map.insert(&mut txn, "version", Any::Number(2.0));
+            layout_map.insert(&mut txn, "catalogBuckets", Any::Number(1.0));
+            layout_map.insert(&mut txn, "kerningBuckets", Any::Number(1.0));
+            layout_map.insert(&mut txn, "catalogBase", Any::Number(0.0));
+            layout_map.insert(&mut txn, "kerningBase", Any::Number(0.0));
+        }
+        let core_bytes = encode_ydoc_state(&core_doc);
+
+        let cat_doc = Doc::with_client_id(3102);
+        {
+            let mut txn = cat_doc.transact_mut();
+            let cat_map = txn.get_or_insert_map("catalog");
+            insert_json_as_ytype(
+                &mut txn,
+                &cat_map,
+                "g-live",
+                &serde_json::json!({ "name": "A", "exported": true }),
+            );
+        }
+        let cat_bytes = encode_ydoc_state(&cat_doc);
+
+        let mut glyph_val = serde_json::json!({
+            "name": "A",
+            "category": "Base",
+            "codepoints": [65],
+            "exported": true,
+            "layers": [{
+                "id": "m1",
+                "width": 500.0,
+                "master": {"type": "DefaultForMaster", "master": "m1"},
+                "shapes": [],
+                "anchors": [],
+                "guides": []
+            }]
+        });
+        let glyph_bytes = encode_glyph_json_to_ydoc_v1(&mut glyph_val, 3103).unwrap();
+
+        let (_state, font) = CloudRoomState::from_document_set(&[
+            ("font-core", &core_bytes),
+            ("catalog:0", &cat_bytes),
+            ("glyph:g-live", &glyph_bytes),
+        ])
+        .expect("hydrate Layout 2 room");
+        assert!(
+            font.glyphs.get("A").is_some(),
+            "CT-31: Layout 2 hydration must ignore legacy font-core.glyphCatalog tombstones"
         );
     }
 }

@@ -15,7 +15,6 @@
  * (`CloudPartedInboundBuffer`), so the edit lands as one change; the room
  * keeps marked envelopes out of its mutation history.
  */
-import { mergeYjsUpdates } from './rust-yrs';
 import {
     collaborationMessageKey,
     type CloudEnvelopePart,
@@ -169,7 +168,7 @@ export class CloudPartedInboundBuffer {
         | { kind: 'hold' }
         | {
               kind: 'apply';
-              update: Uint8Array;
+              updates: Uint8Array[];
               envelopes: CollaborationMessageEnvelope[] | undefined;
           } {
         const leadingKey = CloudPartedInboundBuffer.leadingPartKey(envelopes);
@@ -193,12 +192,12 @@ export class CloudPartedInboundBuffer {
                 this._held.delete(lastKey);
                 return {
                     kind: 'apply',
-                    update: mergeYjsUpdates([...held.updates, update]),
+                    updates: [...held.updates, update],
                     envelopes
                 };
             }
         }
-        return { kind: 'apply', update, envelopes };
+        return { kind: 'apply', updates: [update], envelopes };
     }
 
     /**
@@ -233,10 +232,10 @@ export class CloudPartedInboundBuffer {
     }
 
     /**
-     * Every held edit, merged in the order it was held, and empties the
-     * buffer. Null when nothing is held.
+     * Every held part, in the order it was held, and empties the buffer.
+     * Null when nothing is held.
      */
-    takeAll(): Uint8Array | null {
+    takeAll(): Uint8Array[] | null {
         if (!this._held.size) {
             return null;
         }
@@ -245,7 +244,7 @@ export class CloudPartedInboundBuffer {
             updates.push(...held.updates);
         }
         this._held.clear();
-        return mergeYjsUpdates(updates);
+        return updates;
     }
 
     /** Forget every held part (their rows are replayed by the room). */
@@ -253,16 +252,16 @@ export class CloudPartedInboundBuffer {
         this._held.clear();
     }
 
-    /** Merged updates of edits held longer than `holdMs`. */
+    /** Part arrays of edits held longer than `holdMs`. */
     takeExpired(
         now = Date.now(),
         holdMs = PARTED_INBOUND_HOLD_MS
-    ): Uint8Array[] {
-        const expired: Uint8Array[] = [];
+    ): Uint8Array[][] {
+        const expired: Uint8Array[][] = [];
         for (const [key, held] of this._held) {
             if (now - held.firstAt >= holdMs) {
                 this._held.delete(key);
-                expired.push(mergeYjsUpdates(held.updates));
+                expired.push(held.updates);
             }
         }
         return expired;

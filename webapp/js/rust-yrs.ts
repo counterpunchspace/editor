@@ -796,8 +796,8 @@ export class RustYrsDoc {
         u: Uint8Array,
         orig: unknown,
         applyFn: () => unknown
-    ): void => {
-        if (!u.byteLength) return;
+    ): boolean => {
+        if (!u.byteLength) return false;
         const tUpd = this._ls.update.size > 0,
             tAfter = this._ls.afterTransaction.size > 0;
         const svB = tAfter ? this.encodeStateVector() : null;
@@ -835,6 +835,7 @@ export class RustYrsDoc {
                     this
                 );
         if (svB) this._emitAfter(orig, svB, didChange ? u : undefined);
+        return didChange;
     };
     encodeState = (sv?: Uint8Array): Uint8Array =>
         sv?.byteLength
@@ -844,7 +845,7 @@ export class RustYrsDoc {
         b().yrs_doc_encode_state_vector_v1(this.handle);
     encodeSnapshot = (): Uint8Array =>
         b().yrs_doc_encode_snapshot_v1(this.handle);
-    applyUpdate = (u: Uint8Array, o: unknown = null): void =>
+    applyUpdate = (u: Uint8Array, o: unknown = null): boolean =>
         this._applyImpl(u, o, () =>
             b().yrs_doc_apply_update_v1(this.handle, u)
         );
@@ -852,10 +853,74 @@ export class RustYrsDoc {
         u: Uint8Array,
         id: string,
         o: unknown = null
-    ): void =>
+    ): boolean =>
         this._applyImpl(u, o, () =>
             b().yrs_doc_apply_update_with_integrity(this.handle, u, id)
         );
+    applyUpdatesWithIntegrity = (
+        updates: readonly Uint8Array[],
+        id: string,
+        o: unknown = null
+    ): boolean => {
+        const nonEmpty = updates.filter((part) => part.byteLength > 0);
+        if (!nonEmpty.length) return false;
+        if (nonEmpty.length === 1)
+            return this.applyUpdateWithIntegrity(nonEmpty[0], id, o);
+        const batchFn = (b() as Record<string, unknown>)
+            .yrs_doc_apply_updates_with_integrity as
+            | ((handle: number, parts: Uint8Array[], docId: string) => unknown)
+            | undefined;
+        if (typeof batchFn !== 'function') {
+            let anyChanged = false;
+            for (const part of nonEmpty) {
+                if (this.applyUpdateWithIntegrity(part, id, o))
+                    anyChanged = true;
+            }
+            return anyChanged;
+        }
+        const tUpd = this._ls.update.size > 0,
+            tAfter = this._ls.afterTransaction.size > 0;
+        const svB = tAfter ? this.encodeStateVector() : null;
+        const rec =
+            tUpd &&
+            !this._txnRec &&
+            !RustYrsDoc.NETWORK_APPLY_ORIGINS.has(o);
+        if (rec) b().yrs_doc_begin_txn(this.handle);
+        let delta: Uint8Array = nonEmpty[0];
+        let didChange = true;
+        try {
+            const res = batchFn(this.handle, nonEmpty, id);
+            didChange = res === undefined ? true : Boolean(res);
+        } finally {
+            if (rec && !this._destroyed) {
+                try {
+                    delta = b().yrs_doc_end_txn(this.handle);
+                } catch {
+                    delta = new Uint8Array(0);
+                }
+            }
+        }
+        if (
+            tUpd &&
+            !this._destroyed &&
+            (rec ? delta.byteLength > 2 : didChange)
+        ) {
+            for (const l of [...this._ls.update]) {
+                const fn = l as (
+                    u: Uint8Array,
+                    orig: unknown,
+                    d: RustYrsDoc
+                ) => void;
+                if (rec) {
+                    fn(delta, o, this);
+                } else {
+                    for (const part of nonEmpty) fn(part, o, this);
+                }
+            }
+        }
+        if (svB) this._emitAfter(o, svB, didChange ? nonEmpty[0] : undefined);
+        return didChange;
+    };
     takeLastSyncRevisions = (): string[] => {
         if (this._destroyed) return [];
         try {
@@ -964,8 +1029,11 @@ export const encodeStateAsUpdate = (
 ): Uint8Array => d.encodeState(sv);
 export const encodeStateVector = (d: RustYrsDoc): Uint8Array =>
     d.encodeStateVector();
-export const applyUpdate = (d: RustYrsDoc, u: Uint8Array, o?: unknown): void =>
-    d.applyUpdate(u, o);
+export const applyUpdate = (
+    d: RustYrsDoc,
+    u: Uint8Array,
+    o?: unknown
+): boolean => d.applyUpdate(u, o);
 export const mergeUpdates = mergeYjsUpdates;
 export const encodeStateVectorFromUpdate = encodeStateVectorFromUpdateV1;
 export const diffUpdate = diffYjsUpdateV1;

@@ -76,13 +76,6 @@ export function getCachedLanguagesCatalog(): LanguagesCatalog | null {
     return cachedCatalog;
 }
 
-export function setLanguagesCatalogForTest(
-    catalog: LanguagesCatalog | null
-): void {
-    cachedCatalog = catalog;
-    catalogPromise = catalog ? Promise.resolve(catalog) : null;
-}
-
 export function loadLanguagesCatalog(): Promise<LanguagesCatalog> {
     if (cachedCatalog) {
         return Promise.resolve(cachedCatalog);

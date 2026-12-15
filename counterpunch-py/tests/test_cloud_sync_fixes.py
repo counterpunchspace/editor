@@ -872,10 +872,10 @@ def test_ct21_inflight_push_seq_reuses_txn_id_on_same_payload_and_mints_fresh_on
             session._push_single_shard_update("glyph:g-1", b"payload-A")
     assert seen[-1] == (1, "txn-orig")
 
-    # 3. Retry with DIFFERENT payload B -> must reuse seq=1, mint fresh txn_id, and clear on ack.
+    # 3. Retry with DIFFERENT payload B -> CT-30: must allocate fresh seq=2 and fresh txn_id, and clear on ack.
     with patch("urllib.request.urlopen", side_effect=ack_req):
         session._push_single_shard_update("glyph:g-1", b"payload-B")
-    assert seen[-1][0] == 1
+    assert seen[-1][0] == 2
     assert seen[-1][1] != "txn-orig"
     assert not session._inflight_push_seq
 

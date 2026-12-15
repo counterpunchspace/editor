@@ -119,7 +119,11 @@ describe('Cycle 44 cloud-collab audit fixes', () => {
         expect(bridge.applyDocumentCatchUp).toHaveBeenCalledTimes(1);
         expect(adapter._partedInbound.size).toBe(0);
         const target = new Y.Doc();
-        Y.applyUpdate(target, appliedUpdates[0]);
+        const delivered = Array.isArray(appliedUpdates[0])
+            ? appliedUpdates[0]
+            : [appliedUpdates[0]];
+        expect(delivered).toHaveLength(3);
+        for (const part of delivered) Y.applyUpdate(target, part);
         expect(target.getMap('glyph').get('name')).toBe('A');
         expect(target.getMap('glyph').get('width')).toBe(500);
         expect(target.getMap('glyph').get('exported')).toBe(true);

@@ -6281,9 +6281,21 @@ test.describe('cloud collaboration fuzz', () => {
                 // (`exported = false`, component `a`) referenced by `q` and
                 // nudge `a/M1`, letting the existing Phase 2c `checkAll()`
                 // verify `editing === fresh` + `compareBinaryWithModel`.
+                // FH-26 (CW-54): Add `fuzz.cw54_manual` (manual component `a`,
+                // `automaticAlignment: false`) and `fuzz.cw54_leaf` (closed
+                // rectangle, `leftMetricsKey = '=fuzz.cw54_manual'`), then
+                // shift all nodes of `a/M1` by `x += 2` in a second txn and
+                // verify `fuzz.cw54_leaf/M1` LSB cascades to match
+                // `fuzz.cw54_manual/M1`.
+                // FH-27 (PM-57): Add a 5-node non-collinear open path to
+                // `fuzz.new/M1`, split at node 2, nudge `secondPath.nodes[0].x`
+                // by `+5` in the same txn, and verify distinct non-empty path
+                // & node IDs.
                 const unexpHelper = 'fuzz.unexp_helper';
-                await mainPage.evaluate(
-                    async ({ target, comp, helper }) => {
+                const cw54Manual = 'fuzz.cw54_manual';
+                const cw54Leaf = 'fuzz.cw54_leaf';
+                const phase2cAddResult = await mainPage.evaluate(
+                    async ({ target, comp, helper, manual, leaf }) => {
                         const w = window as any;
                         const font = w.currentFontModel;
                         const bridge = w.patchSyncEngine;
@@ -6291,6 +6303,19 @@ test.describe('cloud collaboration fuzz', () => {
                         if (!font.findGlyph(helper)) {
                             font.addGlyph(helper, 'Base');
                         }
+                        if (!font.findGlyph(manual)) {
+                            font.addGlyph(manual, 'Base');
+                        }
+                        if (!font.findGlyph(leaf)) {
+                            font.addGlyph(leaf, 'Base');
+                        }
+                        let splitCheck: {
+                            firstPathId: string;
+                            secondPathId: string;
+                            firstTailNodeId: string;
+                            secondHeadNodeId: string;
+                            allNodeIdsNonEmpty: boolean;
+                        } | null = null;
                         bridge.beginTransaction(
                             'Add referenced glyph links',
                             null,
@@ -6313,6 +6338,38 @@ test.describe('cloud collaboration fuzz', () => {
                                     });
                                 }
                             }
+                            const manualGlyph = font.findGlyph(manual);
+                            if (manualGlyph) {
+                                for (const drawing of manualGlyph.drawings ??
+                                    []) {
+                                    const manualComp = drawing.addComponent(
+                                        'a',
+                                        {
+                                            translation: [0, 0],
+                                            scale: [1, 1],
+                                            rotation: 0,
+                                            skew: [0, 0]
+                                        }
+                                    );
+                                    manualComp.automaticAlignment = false;
+                                }
+                            }
+                            const leafGlyph = font.findGlyph(leaf);
+                            if (leafGlyph) {
+                                for (const drawing of leafGlyph.drawings ??
+                                    []) {
+                                    const rect = drawing.addPath(true);
+                                    rect.appendNode(60, 0, 'Line');
+                                    rect.appendNode(260, 0, 'Line');
+                                    rect.appendNode(260, 500, 'Line');
+                                    rect.appendNode(60, 500, 'Line');
+                                }
+                                const leafM1 =
+                                    leafGlyph.findDrawingById?.('M1');
+                                if (leafM1) {
+                                    leafM1.leftMetricsKey = `=${manual}`;
+                                }
+                            }
                             const qGlyph = font.findGlyph('q');
                             for (const drawing of qGlyph?.drawings ?? []) {
                                 if (!drawing.isBackground) {
@@ -6330,6 +6387,64 @@ test.describe('cloud collaboration fuzz', () => {
                             const aNode = aM1?.shapes?.[0]?.asPath?.()?.nodes?.[0];
                             if (aNode) {
                                 aNode.x = Number(aNode.x) + 1;
+                            }
+                            // FH-27 (PM-57): Open-path split + same-txn nudge on fuzz.new/M1.
+                            const addedM1 = font
+                                .findGlyph(target)
+                                ?.findDrawingById?.('M1');
+                            if (addedM1) {
+                                const openPath = addedM1.addPath(false);
+                                openPath.appendNode(40, 60, 'Line');
+                                openPath.appendNode(140, 180, 'Line');
+                                openPath.appendNode(240, 90, 'Line');
+                                openPath.appendNode(340, 210, 'Line');
+                                openPath.appendNode(420, 120, 'Line');
+                                const splitRes = addedM1.splitOpenPathAtNode(
+                                    0,
+                                    2
+                                );
+                                if (splitRes) {
+                                    const firstPath =
+                                        addedM1.shapes?.[
+                                            splitRes.shapeIndex
+                                        ]?.asPath?.();
+                                    const secondPath =
+                                        addedM1.shapes?.[
+                                            splitRes.insertedShapeIndex
+                                        ]?.asPath?.();
+                                    if (secondPath?.nodes?.[0]) {
+                                        secondPath.nodes[0].x =
+                                            Number(secondPath.nodes[0].x) + 5;
+                                    }
+                                    const firstNodes = firstPath?.nodes ?? [];
+                                    const secondNodes = secondPath?.nodes ?? [];
+                                    const allNodes = [
+                                        ...firstNodes,
+                                        ...secondNodes
+                                    ];
+                                    splitCheck = {
+                                        firstPathId: String(
+                                            firstPath?.id ?? ''
+                                        ),
+                                        secondPathId: String(
+                                            secondPath?.id ?? ''
+                                        ),
+                                        firstTailNodeId: String(
+                                            firstNodes[firstNodes.length - 1]
+                                                ?.id ?? ''
+                                        ),
+                                        secondHeadNodeId: String(
+                                            secondNodes[0]?.id ?? ''
+                                        ),
+                                        allNodeIdsNonEmpty:
+                                            allNodes.length === 6 &&
+                                            allNodes.every(
+                                                (n: any) =>
+                                                    typeof n?.id === 'string' &&
+                                                    n.id.length > 0
+                                            )
+                                    };
+                                }
                             }
                             const compGlyph = font.findGlyph(comp);
                             for (const drawing of compGlyph.drawings ?? []) {
@@ -6381,59 +6496,152 @@ test.describe('cloud collaboration fuzz', () => {
                         } finally {
                             bridge.endTransaction();
                         }
+                        // FH-26: Second transaction shifting all nodes of a/M1
+                        // by x += 2 so fuzz.cw54_manual's manual component LSB
+                        // changes and must cascade to fuzz.cw54_leaf/M1.
+                        bridge.beginTransaction(
+                            'Shift a/M1 for FH-26 manual composite cascade',
+                            null,
+                            {
+                                compileChangeSource: 'keyboard-outline',
+                                compileEditType: null
+                            }
+                        );
+                        try {
+                            const aM1 = font
+                                .findGlyph('a')
+                                ?.findDrawingById?.('M1');
+                            for (const shape of aM1?.shapes ?? []) {
+                                if (!shape?.isPath?.()) continue;
+                                const p = shape.asPath();
+                                for (const node of p?.nodes ?? []) {
+                                    node.x = Number(node.x) + 2;
+                                }
+                            }
+                        } finally {
+                            bridge.endTransaction();
+                        }
                         await bridge.waitForPendingCloudCommits?.();
+                        return { splitCheck };
                     },
-                    { target: added, comp: referencing, helper: unexpHelper }
+                    {
+                        target: added,
+                        comp: referencing,
+                        helper: unexpHelper,
+                        manual: cw54Manual,
+                        leaf: cw54Leaf
+                    }
                 );
+                expect(
+                    phase2cAddResult.splitCheck,
+                    'FH-27 (PM-57): splitOpenPathAtNode succeeded on fuzz.new/M1'
+                ).not.toBeNull();
+                expect(
+                    phase2cAddResult.splitCheck!.firstPathId.length,
+                    'FH-27 (PM-57): first split path has non-empty id'
+                ).toBeGreaterThan(0);
+                expect(
+                    phase2cAddResult.splitCheck!.secondPathId.length,
+                    'FH-27 (PM-57): second split path has non-empty id'
+                ).toBeGreaterThan(0);
+                expect(
+                    phase2cAddResult.splitCheck!.secondPathId,
+                    'FH-27 (PM-57): split paths have distinct IDs'
+                ).not.toBe(phase2cAddResult.splitCheck!.firstPathId);
+                expect(
+                    phase2cAddResult.splitCheck!.secondHeadNodeId,
+                    'FH-27 (PM-57): duplicated split node got a distinct ID'
+                ).not.toBe(phase2cAddResult.splitCheck!.firstTailNodeId);
+                expect(
+                    phase2cAddResult.splitCheck!.allNodeIdsNonEmpty,
+                    'FH-27 (PM-57): all nodes across split paths have non-empty IDs'
+                ).toBe(true);
                 await expectPresence(
                     'referencing added',
-                    [true, false, true],
-                    [added, renamed, referencing]
+                    [true, false, true, true, true],
+                    [added, renamed, referencing, cw54Manual, cw54Leaf]
                 );
                 snapshot = await checkAll('glyph lifecycle: referenced added', {
                     expectChange: true
                 });
                 expect(snapshot.deps[referencing]?.[added]).toBe('both');
-                // Clean up FH-23 temporary unexported helper before rename.
-                await mainPage.evaluate(async (helper) => {
-                    const w = window as any;
-                    const font = w.currentFontModel;
-                    const bridge = w.patchSyncEngine;
-                    bridge.beginTransaction(
-                        'Remove temporary unexported helper reference',
-                        null,
-                        {
-                            compileChangeSource: 'component-property',
-                            compileEditType: null
-                        }
-                    );
-                    try {
-                        const qGlyph = font.findGlyph('q');
-                        for (const drawing of qGlyph?.drawings ?? []) {
-                            const shapes = drawing.shapes ?? [];
-                            for (let i = shapes.length - 1; i >= 0; i--) {
-                                if (!shapes[i]?.isComponent?.()) continue;
-                                const comp = shapes[i].asComponent();
-                                if (comp?.reference === helper) {
-                                    drawing.removeShape(i);
+                const cw54Lsbs = await mainPage.evaluate(
+                    ({ manual, leaf }) => {
+                        const font = (window as any).currentFontModel;
+                        const manualM1 = font
+                            ?.findGlyph?.(manual)
+                            ?.findDrawingById?.('M1');
+                        const leafM1 = font
+                            ?.findGlyph?.(leaf)
+                            ?.findDrawingById?.('M1');
+                        return {
+                            manualLsb: manualM1?.lsb,
+                            leafLsb: leafM1?.lsb
+                        };
+                    },
+                    { manual: cw54Manual, leaf: cw54Leaf }
+                );
+                expect(
+                    Number.isFinite(cw54Lsbs.manualLsb) &&
+                        Number.isFinite(cw54Lsbs.leafLsb),
+                    'FH-26 (CW-54): manual composite & leaf have finite LSBs'
+                ).toBe(true);
+                expect(
+                    Math.abs(cw54Lsbs.leafLsb - cw54Lsbs.manualLsb),
+                    'FH-26 (CW-54): fuzz.cw54_leaf/M1 LSB cascaded to match fuzz.cw54_manual/M1'
+                ).toBeLessThanOrEqual(1);
+                // Clean up FH-23 temporary unexported helper and FH-26 manual
+                // composite / leaf glyphs before rename.
+                await mainPage.evaluate(
+                    async ({ helper, manual, leaf }) => {
+                        const w = window as any;
+                        const font = w.currentFontModel;
+                        const bridge = w.patchSyncEngine;
+                        bridge.beginTransaction(
+                            'Remove temporary unexported helper reference',
+                            null,
+                            {
+                                compileChangeSource: 'component-property',
+                                compileEditType: null
+                            }
+                        );
+                        try {
+                            const qGlyph = font.findGlyph('q');
+                            for (const drawing of qGlyph?.drawings ?? []) {
+                                const shapes = drawing.shapes ?? [];
+                                for (let i = shapes.length - 1; i >= 0; i--) {
+                                    if (!shapes[i]?.isComponent?.()) continue;
+                                    const comp = shapes[i].asComponent();
+                                    if (comp?.reference === helper) {
+                                        drawing.removeShape(i);
+                                    }
                                 }
                             }
+                        } finally {
+                            bridge.endTransaction();
                         }
-                    } finally {
-                        bridge.endTransaction();
+                        const toDelete = [helper, manual, leaf].filter((n) =>
+                            Boolean(font.findGlyph(n))
+                        );
+                        if (toDelete.length > 0) {
+                            font.deleteGlyphs(toDelete);
+                        }
+                        await bridge.waitForPendingCloudCommits?.();
+                    },
+                    {
+                        helper: unexpHelper,
+                        manual: cw54Manual,
+                        leaf: cw54Leaf
                     }
-                    if (font.findGlyph(helper)) {
-                        font.deleteGlyphs([helper]);
-                    }
-                    await bridge.waitForPendingCloudCommits?.();
-                }, unexpHelper);
-                // FH-23b: Wait for O2 (and all windows) to receive M's font-core
-                // delete of unexpHelper before O2 renames fuzz.new -> fuzz.renamed,
-                // so M's delete cannot arrive after O2's rename and block O2's undo.
+                );
+                // FH-23b / FH-26: Wait for O2 (and all windows) to receive M's
+                // font-core delete of temporary glyphs before O2 renames
+                // fuzz.new -> fuzz.renamed, so M's delete cannot arrive after
+                // O2's rename and block O2's undo.
                 await expectPresence(
-                    'unexp helper removed',
-                    [false],
-                    [unexpHelper]
+                    'unexp helper and cw54 glyphs removed',
+                    [false, false, false],
+                    [unexpHelper, cw54Manual, cw54Leaf]
                 );
                 // Another browser renames it while the adding window has it.
                 record(`glyph lifecycle: O2 renames ${added} to ${renamed}`);
@@ -16599,6 +16807,93 @@ test.describe('cloud collaboration fuzz', () => {
                                     ),
                                     'FH-11 (a3) FH-22: all parts + retry share the same base_txn_id prefix'
                                 ).toBe(true);
+
+                                // FH-28 (CT-27): Immediate non-retryable 505 on
+                                // part 1 aborts before hitting the room DO;
+                                // mutating o/M1 and pushing again must succeed
+                                // with a fresh base_txn_id prefix !== aborted.
+                                record(
+                                    'FH-11 (a3) FH-28: Py non-retryable 505 on part 1 aborts cleanly and subsequent mutated push mints fresh base_txn_id'
+                                );
+                                await pyPeer.setFaults([
+                                    {
+                                        method: 'POST',
+                                        url_contains: '/live',
+                                        status: 505,
+                                        body: {
+                                            error: 'HTTP Version Not Supported',
+                                            retryable: false
+                                        },
+                                        skip_first: 0,
+                                        remaining: 1
+                                    }
+                                ]);
+                                let a3AbortFailed = false;
+                                try {
+                                    await pyPeer.applyBidirectionalEdit(
+                                        'concurrent_anchor_only',
+                                        {
+                                            glyph: 'o',
+                                            drawing: 'M1',
+                                            anchor: 'fuzz_py_ct27_abort',
+                                            x: 290,
+                                            y: 530
+                                        }
+                                    );
+                                } catch {
+                                    a3AbortFailed = true;
+                                }
+                                expect(
+                                    a3AbortFailed,
+                                    'FH-11 (a3) FH-28: non-retryable 505 on part 1 fails push'
+                                ).toBe(true);
+                                const a3AbortReport =
+                                    await pyPeer.getFaultReport({
+                                        clear: true
+                                    });
+                                expect(
+                                    a3AbortReport.remainingRules,
+                                    'FH-11 (a3) FH-28: part-1 505 fault consumed'
+                                ).toBe(0);
+                                const abortedPart1Txn = (
+                                    a3AbortReport.postLiveTxnIds ?? []
+                                ).find((id) => id.includes('#part-1/'));
+                                expect(
+                                    abortedPart1Txn,
+                                    'FH-11 (a3) FH-28: captured aborted part-1 clientTransactionId'
+                                ).toBeTruthy();
+                                const abortedBasePrefix =
+                                    abortedPart1Txn!.split('#part-')[0];
+                                const a3RetryRes =
+                                    await pyPeer.applyBidirectionalEdit(
+                                        'concurrent_anchor_only',
+                                        {
+                                            glyph: 'o',
+                                            drawing: 'M1',
+                                            anchor: 'fuzz_py_ct27_abort',
+                                            x: 295,
+                                            y: 535
+                                        }
+                                    );
+                                expect(
+                                    a3RetryRes.push.pushed_shards.length,
+                                    'FH-11 (a3) FH-28: retry after aborted part-1 pushed shard'
+                                ).toBeGreaterThan(0);
+                                const a3RetryReport =
+                                    await pyPeer.getFaultReport({
+                                        clear: true
+                                    });
+                                const retryPart1Txn = (
+                                    a3RetryReport.postLiveTxnIds ?? []
+                                ).find((id) => id.includes('#part-1/'));
+                                expect(
+                                    retryPart1Txn,
+                                    'FH-11 (a3) FH-28: retry sent multi-part #part-1/'
+                                ).toBeTruthy();
+                                expect(
+                                    retryPart1Txn!.split('#part-')[0],
+                                    'FH-11 (a3) FH-28: mutated retry minted fresh base_txn_id prefix !== aborted'
+                                ).not.toBe(abortedBasePrefix);
                             } finally {
                                 await pyPeer
                                     .setPartLimits(null, null)

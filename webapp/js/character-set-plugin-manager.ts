@@ -1,7 +1,4 @@
-import { Logger } from './logger';
 import { runHostPythonAsync, waitForPyodide } from './skills/host-python';
-
-const console = new Logger('CharacterSetPluginManager');
 
 export type CharacterSetCoverageLevel =
     'essential' | 'recommended' | 'optional';

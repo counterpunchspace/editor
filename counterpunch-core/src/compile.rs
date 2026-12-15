@@ -386,18 +386,11 @@ pub fn compile_materialized_font(
 const GLYPHS_GLYPH_METRIC_LEFT_KEY: &str = "metric_left";
 const GLYPHS_LAYER_METRIC_LEFT_KEY: &str = "com.schriftgestalt.Glyphs.metricLeft";
 
-pub use crate::metrics::parse_automatic_sidebearing_delta;
-
-pub fn format_specific_string(
-    format_specific: &babelfont::FormatSpecific,
-    key: &str,
-) -> Option<String> {
-    crate::metrics::format_specific_metric_string(format_specific, key)
-}
-
-fn component_has_explicit_automatic_alignment(component: &babelfont::Component) -> bool {
-    crate::metrics::component_has_explicit_automatic_alignment(component)
-}
+pub use crate::metrics::{
+    component_has_explicit_automatic_alignment,
+    format_specific_metric_string as format_specific_string,
+    parse_automatic_sidebearing_delta,
+};
 
 pub fn layer_is_automatic_aligned(layer: &babelfont::Layer) -> bool {
     if layer.shapes.is_empty() {

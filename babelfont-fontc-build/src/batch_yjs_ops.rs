@@ -770,10 +770,33 @@ mod tests {
     use counterpunch_core::batch_ops::{
         background_action, former_free_drawing, layer_copy_edits,
         merge_reinterpolated_layer, moved_background, owners_link,
-        relinked_background, restore_free_drawing, single_glyph_interpolation_font,
+        relinked_background, restore_free_drawing,
         target_location_for_layer, write_moved_background, BackgroundAction, BackgroundEntry,
         LayerEdit, FORMER_FREE_DRAWING_KEY,
     };
+
+    fn single_glyph_interpolation_font(
+        font: &babelfont::Font,
+        glyph: Option<babelfont::Glyph>,
+    ) -> babelfont::Font {
+        let mut stub = babelfont::Font::new();
+        stub.upm = font.upm;
+        stub.axes = font.axes.clone();
+        stub.masters = font
+            .masters
+            .iter()
+            .map(|master| {
+                let mut cloned = master.clone();
+                cloned.kerning.clear();
+                cloned.kerning_rtl.clear();
+                cloned
+            })
+            .collect();
+        if let Some(g) = glyph {
+            stub.glyphs.push(g);
+        }
+        stub
+    }
 
     fn clone_font_without_target_layer(
         font: &babelfont::Font,

@@ -471,13 +471,12 @@ class CloudSession:
         inflight_key = (shard_id, part_index, part_total)
         update_sha256 = hashlib.sha256(update_bytes).hexdigest()
         cached = self._inflight_push_seq.get(inflight_key)
-        if cached is not None and (base_txn_id is None or cached[1] == base_txn_id):
-            assigned_seq, cached_txn_id, cached_sha256 = cached
-            if cached_sha256 == update_sha256:
-                root_txn_id = cached_txn_id
-            else:
-                root_txn_id = base_txn_id or f"{self.client_id}:{assigned_seq}:{uuid.uuid4().hex[:8]}"
-                self._inflight_push_seq[inflight_key] = (assigned_seq, root_txn_id, update_sha256)
+        if (
+            cached is not None
+            and cached[2] == update_sha256
+            and (base_txn_id is None or cached[1] == base_txn_id)
+        ):
+            assigned_seq, root_txn_id, _cached_sha256 = cached
         else:
             self.seq += 1
             assigned_seq = self.seq

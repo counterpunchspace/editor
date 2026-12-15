@@ -11,7 +11,6 @@ import {
     type PatchSyncEngine
 } from './patch-sync-engine';
 import { Logger } from './logger';
-import type { EncodedShard } from './filesystem-plugins/cloud-document-set';
 import { FONT_CORE_DOCUMENT_ID } from './filesystem-plugins/cloud-document-set';
 import { assertSafeRebaseline } from './filesystem-plugins/cloud-shard-limits';
 import { missingRequiredCloudCapabilities } from './filesystem-plugins/cloud-collab-capabilities';
@@ -143,7 +142,7 @@ import {
     isForbiddenCloudCredentialError,
     isTerminalDocumentError,
     isTransientRoomHttpAnswer,
-    mergeContiguousTailUpdates,
+    collectContiguousTailUpdates,
     parseRoomHttpErrorResponse,
     planOutboundPartsOrThrow,
     refreshEditorAfterGlyphDocumentCatchUp,
@@ -161,8 +160,6 @@ import {
     type CloudConnectionHealth,
     type CloudConnectionStatus,
     type CloudLiveUpdateMessage,
-    type CloudSeedDocumentSetResult,
-    type CloudShardIoOptions,
     type CloudTransferActivity
 } from './cloud-adapter-support';
 
@@ -1534,11 +1531,17 @@ export class CloudAdapter {
         // Y.Doc with the accumulated CRDT state from the old bridge so future
         // incremental updates from remote peers can resolve correctly.
         if (!skipMerge) {
-            const oldState =
-                this._bridge?.encodeDocumentState?.(this._documentId) ??
-                this._bridge?.encodeBridgeState();
+            const hasVerified =
+                typeof this._bridge?.encodeVerifiedDocumentState === 'function';
+            const oldState = hasVerified
+                ? this._bridge!.encodeVerifiedDocumentState(this._documentId, {
+                      copyBytes: false
+                  })
+                : (this._bridge?.encodeDocumentState?.(this._documentId) ??
+                  this._bridge?.encodeBridgeState());
             if (oldState && oldState.length > 0) {
-                assertEncodableDocumentState(oldState, this._documentId);
+                if (!hasVerified)
+                    assertEncodableDocumentState(oldState, this._documentId);
                 newBridge.applyYDocUpdateSilent(oldState, this._documentId);
             }
         }
@@ -2041,7 +2044,9 @@ export class CloudAdapter {
      * row that does not continue that edit. Returns false when the document
      * failed.
      */
-    private _applyHeldPartOrFail(bytes: Uint8Array): boolean {
+    private _applyHeldPartOrFail(
+        bytes: Uint8Array | readonly Uint8Array[]
+    ): boolean {
         try {
             this._applyServerStateToBridge(bytes);
             return true;
@@ -2591,11 +2596,18 @@ export class CloudAdapter {
         roomUrl: string
     ): Promise<number | null> {
         const httpUrl = this._shardHttpUrl(roomUrl);
-        const bridgeState = this._encodeLocalState();
+        const hasVerified =
+            typeof this._bridge?.encodeVerifiedDocumentState === 'function';
+        const bridgeState = hasVerified
+            ? this._bridge!.encodeVerifiedDocumentState(this._documentId, {
+                  copyBytes: false
+              })
+            : this._encodeLocalState();
         if (!bridgeState || bridgeState.length === 0)
             throw new Error('no bridge state to seed');
         // The seed becomes the room's whole state: never one with a hole.
-        assertEncodableDocumentState(bridgeState, this._documentId);
+        if (!hasVerified)
+            assertEncodableDocumentState(bridgeState, this._documentId);
         this._noteTransferActivity('sending');
         const response = await fetch(httpUrl, {
             method: 'POST',
@@ -2973,24 +2985,29 @@ export class CloudAdapter {
             pageMsg?: Record<string, unknown>;
         }
     ): void {
-        // Prepend any held leading part(s) before merging so a held leading
-        // part + trailing part(s) apply atomically.
+        // Prepend any held leading part(s) before batch application so a held
+        // leading part + trailing part(s) apply atomically without merging (PM-66).
         const held = this._partedInbound.takeAll();
-        const mergedUpdates = mergeContiguousTailUpdates(
-            held ? [held, ...updates] : updates
+        const updatesToApply = collectContiguousTailUpdates(
+            held ? [...held, ...updates] : updates
         );
         if (options.framed) {
             let appliedBytes = 0;
             try {
-                for (const update of mergedUpdates) {
+                if (updatesToApply.length > 0) {
                     if (!this._bridge) {
                         throw new CloudProtocolError(
                             this._documentId,
                             'a sync page arrived with no document to apply it to'
                         );
                     }
-                    this._applyServerStateToBridge(update);
-                    appliedBytes += update.length;
+                    this._applyServerStateToBridge(
+                        updatesToApply.length === 1
+                            ? updatesToApply[0]
+                            : updatesToApply
+                    );
+                    for (const part of updatesToApply)
+                        appliedBytes += part.length;
                 }
             } catch (err) {
                 this._failDocument(toError(err), 'sync-page-failed');
@@ -3022,12 +3039,11 @@ export class CloudAdapter {
             )
                 this._advanceAppliedLogId(options.throughLogId);
         } else {
-            let updatesToApply = mergedUpdates;
-            if (held && mergedUpdates[0] === held) {
+            if (held && updates.length === 0) {
                 if (!this._applyHeldPartOrFail(held)) return;
-                updatesToApply = mergedUpdates.slice(1);
-            }
-            if (!this._applySyncUpdateBatch(updatesToApply, options.hasMore))
+            } else if (
+                !this._applySyncUpdateBatch(updatesToApply, options.hasMore)
+            )
                 return;
             if (options.pageMsg)
                 this._advanceAppliedLogIdFromPage(options.pageMsg);
@@ -3170,15 +3186,10 @@ export class CloudAdapter {
                 deferWorkerReseed: pageHasMore
             });
         }
-        for (let i = 0; i < updates.length; i += 1) {
-            if (
-                !this._applyServerState(updates[i], {
-                    deferWorkerReseed: pageHasMore || i < updates.length - 1
-                })
-            )
-                return false;
-        }
-        return true;
+        return this._applyServerState(
+            updates.length === 1 ? updates[0] : updates,
+            { deferWorkerReseed: pageHasMore }
+        );
     }
     private async _reseedRoomOnAuthOk(
         authenticatedSocket: WebSocket | null
@@ -3657,7 +3668,9 @@ export class CloudAdapter {
      * (`applyDocumentCatchUp` returned false: a released layout room, a
      * deleted glyph), so the caller must not count it as loaded.
      */
-    private _applyServerStateToBridge(update: Uint8Array): boolean {
+    private _applyServerStateToBridge(
+        update: Uint8Array | readonly Uint8Array[]
+    ): boolean {
         if (!this._bridge) return false;
         const unsent = this._pendingOutboundPackets.map(
             (packet) => packet.update
@@ -3698,7 +3711,10 @@ export class CloudAdapter {
                 return applied !== false;
             }
             if (typeof bridge.applyDocumentCheckpoint === 'function') {
-                bridge.applyDocumentCheckpoint(this._documentId, update);
+                const parts = Array.isArray(update) ? update : [update];
+                for (const part of parts) {
+                    bridge.applyDocumentCheckpoint(this._documentId, part);
+                }
                 reapplyUnsent((row) => {
                     bridge.applyDocumentCheckpoint(
                         this._documentId,
@@ -3714,7 +3730,13 @@ export class CloudAdapter {
         // before `applyFullState` advances `font-core` without emitting
         // `yjsWorkerCallback` (CT-331).
         window.fullFontCompilation?.resetWorkerDocumentTracking?.();
-        bridge.applyFullState(update);
+        if (update instanceof Uint8Array) {
+            bridge.applyFullState(update);
+        } else if (typeof bridge.applyDocumentCatchUp === 'function') {
+            bridge.applyDocumentCatchUp(this._documentId, update);
+        } else {
+            for (const part of update) bridge.applyFullState(part);
+        }
         reapplyUnsent((row) => {
             bridge.mergeRemoteUpdates?.([row.update]);
         });
@@ -3733,7 +3755,7 @@ export class CloudAdapter {
     }
     /** Apply a full-state snapshot received from the server. */
     private _applyServerState(
-        update: Uint8Array,
+        update: Uint8Array | readonly Uint8Array[],
         options?: { deferWorkerReseed?: boolean }
     ): boolean {
         const triggerWorkerReseed = (): boolean => {
@@ -3755,7 +3777,11 @@ export class CloudAdapter {
                 this._initialSyncState.needsWorkerReseed = false;
             return this._scheduleWorkerBridgeSyncAfterServerState();
         };
-        if (update.length === 0) {
+        const totalBytes =
+            update instanceof Uint8Array
+                ? update.byteLength
+                : update.reduce((sum, part) => sum + part.byteLength, 0);
+        if (totalBytes === 0) {
             if (!triggerWorkerReseed()) return false;
             this._markInitialServerStateApplied();
             return true;
@@ -3766,14 +3792,14 @@ export class CloudAdapter {
             if (!triggerWorkerReseed()) return false;
             this._markInitialServerStateApplied();
             console.log(
-                `CloudAdapter: applied server state (${update.length} bytes)`
+                `CloudAdapter: applied server state (${totalBytes} bytes)`
             );
             return true;
         } catch (err) {
             pushCollabIntegrityEvent('server-state-apply-failed', {
                 assetId: this._assetId,
                 documentId: this._documentId,
-                bytes: update.length,
+                bytes: totalBytes,
                 error: String(err)
             });
             // The same state fails again on every reconnect, and the cursor
@@ -4117,15 +4143,22 @@ export class CloudAdapter {
      * are integrated (or were already there); any refusal stops the document.
      */
     private _applyRemoteUpdate(
-        update: Uint8Array,
+        update: Uint8Array | readonly Uint8Array[],
         remoteCollaborationMessages?: CollaborationMessageEnvelope[],
         origin?: { logId?: number; senderClientId?: string }
     ): boolean {
         if (!this._bridge) return false;
-        if (update.length === 0) return true;
+        const parts = Array.isArray(update)
+            ? update.filter((u) => u.length > 0)
+            : update.length > 0
+              ? [update]
+              : [];
+        if (parts.length === 0) return true;
+        const payload: Uint8Array | readonly Uint8Array[] =
+            parts.length === 1 ? parts[0] : parts;
         const runApply = (): void => {
             this._bridge!.applyRemoteUpdate(
-                update,
+                payload,
                 undefined,
                 remoteCollaborationMessages,
                 this._documentId,
@@ -4152,7 +4185,7 @@ export class CloudAdapter {
                 remoteCollaborationMessages?.[0]
             ) {
                 window.windowSync?.broadcastCloudRelayUpdate?.(
-                    update,
+                    payload,
                     remoteCollaborationMessages[0],
                     this._documentId
                 );
@@ -4167,7 +4200,7 @@ export class CloudAdapter {
                 'CloudAdapter:',
                 detail,
                 err,
-                describeRefusedRemoteUpdate(update, {
+                describeRefusedRemoteUpdate(parts[0], {
                     documentId: this._documentId,
                     logId: origin?.logId,
                     senderClientId: origin?.senderClientId
@@ -4771,7 +4804,9 @@ export class CloudAdapter {
             );
             if (accepted.kind === 'apply') {
                 const integrated = this._applyRemoteUpdate(
-                    accepted.update,
+                    accepted.updates.length === 1
+                        ? accepted.updates[0]
+                        : accepted.updates,
                     accepted.envelopes,
                     { logId, senderClientId: message.clientId }
                 );

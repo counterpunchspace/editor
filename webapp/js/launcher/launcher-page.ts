@@ -64,7 +64,7 @@ import {
     type GitHubRepository,
     type GitHubRepositorySpec
 } from '../github/github-session';
-import { describeGitHubFontKey, gitHubFontKey } from '../github/github-fonts';
+import { describeGitHubFontKey } from '../github/github-fonts';
 import {
     githubAvatarHtml,
     showAddGitHubRepository,

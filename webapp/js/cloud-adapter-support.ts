@@ -1181,7 +1181,8 @@ function editorGlyphNamesShowingCloudDocument(documentId: string): string[] {
 }
 
 export function relayGlyphStateToLinkedWindows(
-    bridge: Pick<PatchSyncEngine, 'encodeDocumentState'>,
+    bridge: Pick<PatchSyncEngine, 'encodeDocumentState'> &
+        Partial<Pick<PatchSyncEngine, 'encodeVerifiedDocumentState'>>,
     documentId: string
 ): void {
     if (!window.windowRole?.isMainWindow?.()) return;
@@ -1190,11 +1191,18 @@ export function relayGlyphStateToLinkedWindows(
         !window.windowSync.hasLinkedPeers()
     )
         return;
-    const bytes = bridge.encodeDocumentState?.(documentId);
+    const bytes =
+        typeof bridge.encodeVerifiedDocumentState === 'function'
+            ? bridge.encodeVerifiedDocumentState(documentId, {
+                  copyBytes: false
+              })
+            : bridge.encodeDocumentState?.(documentId);
     if (!bytes?.byteLength) return;
     // Linked windows get only what this window integrated, never changes
     // it holds pending or a document it marked broken.
-    assertEncodableDocumentState(bytes, documentId);
+    if (typeof bridge.encodeVerifiedDocumentState !== 'function') {
+        assertEncodableDocumentState(bytes, documentId);
+    }
     window.windowSync?.broadcastCloudRelayUpdate?.(
         bytes,
         createLinkedWindowCatchUpEnvelope(
@@ -1326,6 +1334,16 @@ function throwIfRoomAuthError(
 }
 
 /**
+ * Collect contiguous non-empty tail updates for atomic batch application via
+ * `applyUpdatesWithIntegrity` (zero JS/WASM `mergeYjsUpdates` round-trip, PM-66).
+ */
+export function collectContiguousTailUpdates(
+    updates: readonly Uint8Array[]
+): Uint8Array[] {
+    return updates.filter((part) => part.byteLength > 0);
+}
+
+/**
  * Merge contiguous non-empty tail updates into one atomic Yjs update so a
  * parted geometry edit (whose topology and node/shape maps were split across
  * adjacent room rows) never triggers `DrawingGeometryIntegrityError`
@@ -1346,7 +1364,7 @@ export function mergeContiguousTailUpdates(
 
 type ApplyDocumentCatchUpWithOptions = (
     documentId: string,
-    update: Uint8Array,
+    update: Uint8Array | readonly Uint8Array[],
     collaborationMessages?: CollaborationMessageEnvelope[],
     remoteEntries?: unknown[],
     expectedRevision?: string,
@@ -1356,7 +1374,7 @@ type ApplyDocumentCatchUpWithOptions = (
 function applyCatchUpWithDeferredGeometryPoison(
     bridge: PatchSyncEngine,
     documentId: string,
-    update: Uint8Array,
+    update: Uint8Array | readonly Uint8Array[],
     collaborationMessages: CollaborationMessageEnvelope[] | undefined,
     expectedRevision: string | undefined
 ): boolean {
@@ -1756,21 +1774,20 @@ export async function catchUpCloudDocument(options: {
                 if (!expectedRevision) return false;
                 continue;
             }
-            let applied = false;
-            const updatesToApply = payloadsToApply.length
-                ? payloadsToApply
-                : [update];
-            const mergedParts = mergeContiguousTailUpdates(updatesToApply);
-            for (let i = 0; i < mergedParts.length; i += 1) {
-                const partApplied = applyCatchUpWithDeferredGeometryPoison(
-                    options.bridge,
-                    options.documentId,
-                    mergedParts[i],
-                    i === 0 ? collaborationMessageHistory : undefined,
-                    undefined
-                );
-                applied = applied || partApplied;
-            }
+            const updatesToApply = collectContiguousTailUpdates(
+                payloadsToApply.length ? payloadsToApply : [update]
+            );
+            let applied = updatesToApply.length
+                ? applyCatchUpWithDeferredGeometryPoison(
+                      options.bridge,
+                      options.documentId,
+                      updatesToApply.length === 1
+                          ? updatesToApply[0]
+                          : updatesToApply,
+                      collaborationMessageHistory,
+                      undefined
+                  )
+                : false;
             // Everything through the tail’s high-water log id is now in the
             // document; a retry or the next catch-up starts after it.
             advanceLogCursor(tailHighWater);

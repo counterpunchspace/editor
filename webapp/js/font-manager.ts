@@ -575,11 +575,22 @@ type SubsetCacheEntry = {
     fontRef: WeakRef<object>;
     topologyVersion: number;
     changeVersion: number;
+    sparseTopologyVersion: number;
     sparseHydrationSetVersion: number;
     isHydrationSparse: boolean;
     hydratedCount: number;
     key: string;
     result: string[];
+};
+
+type GlyphResidencyCacheEntry = {
+    fontRef: WeakRef<object>;
+    topologyVersion: number;
+    sparseTopologyVersion: number;
+    sparseHydrationSetVersion: number;
+    glyphCount: number;
+    resident: number;
+    total: number;
 };
 
 type DrawingCacheUpdate = {
@@ -1538,12 +1549,14 @@ class FontManager {
         this._sparseTopologyVersion += 1;
         this._lastRecompileSparseHydration = null;
         this._lastDerivedTextSubset = null;
+        this._glyphResidencyCache = null;
     }
     /** Bump topology version on glyph/component/feature/catalog/closure changes (not visual edits). */
     bumpSparseTopologyVersion(): void {
         this._sparseTopologyVersion += 1;
         this._lastRecompileSparseHydration = null;
         this._lastDerivedTextSubset = null;
+        this._glyphResidencyCache = null;
     }
     /** Invalidate cached sparse-hydration coverage after glyphs are unloaded. */
     invalidateSparseHydrationCoverage(): void {
@@ -3760,6 +3773,27 @@ class FontManager {
      * name the rest.
      */
     getGlyphResidency(): { resident: number; total: number } {
+        const fontModel = this.currentFont?.fontModel;
+        const tv = (fontModel as { topologyVersion?: unknown })
+            ?.topologyVersion;
+        const glyphCount = Array.isArray(fontModel?.glyphs)
+            ? fontModel.glyphs.length
+            : 0;
+        const cached = this._glyphResidencyCache;
+        if (
+            fontModel &&
+            typeof tv === 'number' &&
+            tv >= 0 &&
+            cached &&
+            cached.fontRef.deref() === fontModel &&
+            cached.topologyVersion === tv &&
+            cached.sparseTopologyVersion === this._sparseTopologyVersion &&
+            cached.sparseHydrationSetVersion ===
+                this._sparseHydrationSetVersion &&
+            cached.glyphCount === glyphCount
+        ) {
+            return { resident: cached.resident, total: cached.total };
+        }
         const hydratedCount = this.getHydratedGlyphNames().length;
         const fontJson = this.currentFont?.babelfontData as
             Record<string, unknown> | undefined;
@@ -3782,17 +3816,33 @@ class FontManager {
         const coreOrderCount = Array.isArray(yGlyphOrder)
             ? yGlyphOrder.length
             : yGlyphOrder &&
-                typeof (yGlyphOrder as { toArray?: () => unknown[] })
-                    .toArray === 'function'
-              ? (yGlyphOrder as { toArray: () => unknown[] }).toArray().length
-              : 0;
+                typeof (yGlyphOrder as { length?: unknown }).length === 'number'
+              ? (yGlyphOrder as { length: number }).length
+              : yGlyphOrder &&
+                  typeof (yGlyphOrder as { toArray?: () => unknown[] })
+                      .toArray === 'function'
+                ? (yGlyphOrder as { toArray: () => unknown[] }).toArray().length
+                : 0;
         const universe = Math.max(catalogCount, tokenCount, coreOrderCount);
-        return {
+        const result = {
             resident: hydratedCount,
             total: Math.max(universe, hydratedCount)
         };
+        if (fontModel && typeof tv === 'number' && tv >= 0) {
+            this._glyphResidencyCache = {
+                fontRef: new WeakRef(fontModel),
+                topologyVersion: tv,
+                sparseTopologyVersion: this._sparseTopologyVersion,
+                sparseHydrationSetVersion: this._sparseHydrationSetVersion,
+                glyphCount,
+                resident: result.resident,
+                total: result.total
+            };
+        }
+        return result;
     }
     private _sparseHydrationSetVersion = 0;
+    private _glyphResidencyCache: GlyphResidencyCacheEntry | null = null;
     private _derivedSubsetCache: SubsetCacheEntry | null = null;
     private _constrainedSubsetCache: SubsetCacheEntry | null = null;
     private readSubsetCache(
@@ -3812,6 +3862,7 @@ class FontManager {
             cache.fontRef.deref() !== fontModel ||
             cache.topologyVersion !== tv ||
             cache.changeVersion !== (this.currentFont?.changeVersion ?? 0) ||
+            cache.sparseTopologyVersion !== this._sparseTopologyVersion ||
             cache.sparseHydrationSetVersion !==
                 this._sparseHydrationSetVersion ||
             cache.isHydrationSparse !== isSparse ||
@@ -3835,6 +3886,7 @@ class FontManager {
             fontRef: new WeakRef(fontModel),
             topologyVersion: tv,
             changeVersion: this.currentFont?.changeVersion ?? 0,
+            sparseTopologyVersion: this._sparseTopologyVersion,
             sparseHydrationSetVersion: this._sparseHydrationSetVersion,
             isHydrationSparse: isSparse,
             hydratedCount,
@@ -3845,16 +3897,30 @@ class FontManager {
     constrainSubsetToHydratedGlyphs(glyphNames: string[]): string[] {
         const fontModel = this.currentFont?.fontModel;
         const isSparse = this.isHydrationSparse?.() ?? false;
-        const hydratedList = this.getHydratedGlyphNames();
         const inputKey = glyphNames.join('\0');
-        const cached = this.readSubsetCache(
-            this._constrainedSubsetCache,
-            fontModel,
-            isSparse,
-            hydratedList.length,
-            inputKey
-        );
-        if (cached) return cached;
+        const tv = (fontModel as { topologyVersion?: unknown })
+            ?.topologyVersion;
+        const glyphCount = Array.isArray(fontModel?.glyphs)
+            ? fontModel.glyphs.length
+            : 0;
+        const cachedEntry = this._constrainedSubsetCache;
+        if (
+            fontModel &&
+            typeof tv === 'number' &&
+            tv >= 0 &&
+            cachedEntry &&
+            cachedEntry.fontRef.deref() === fontModel &&
+            cachedEntry.topologyVersion === tv &&
+            cachedEntry.sparseTopologyVersion === this._sparseTopologyVersion &&
+            cachedEntry.sparseHydrationSetVersion ===
+                this._sparseHydrationSetVersion &&
+            cachedEntry.isHydrationSparse === isSparse &&
+            cachedEntry.hydratedCount === glyphCount &&
+            cachedEntry.key === inputKey
+        ) {
+            return [...cachedEntry.result];
+        }
+        const hydratedList = this.getHydratedGlyphNames();
         const hydrated = new Set(hydratedList);
         if (!hydrated.size) return this.normalizeSubsetGlyphs(glyphNames);
         const included = new Set(
@@ -3875,7 +3941,7 @@ class FontManager {
         const entry = this.buildSubsetCacheEntry?.(
             fontModel,
             isSparse,
-            hydratedList.length,
+            glyphCount,
             inputKey,
             result
         );
@@ -6739,12 +6805,17 @@ class FontManager {
                 this._fusedPreviewOverlay = null;
             this.clearStagedNonFusedPreviewOverlay();
         }
+        const postedSeqBefore =
+            fontCompilation?.getSyncSharedFontPostedSeq?.() ?? 0;
         const forwardedUpdatePromise = this.forwardWorkerYjsUpdateInternal(
             update,
             changedGlyphs,
             options
         );
+        const postedSeqAfter =
+            fontCompilation?.getSyncSharedFontPostedSeq?.() ?? 0;
         const isPostedSyncSharedFont =
+            postedSeqAfter > postedSeqBefore &&
             fontCompilation?.canPipelineBehindPostedSyncSharedFont?.() === true;
         this.trackWorkerCacheUpdate(forwardedUpdatePromise, {
             isPostedSyncSharedFont
@@ -7572,13 +7643,6 @@ class FontManager {
             drawingId,
             explicitTargets
         );
-    }
-    private consumeStagedLinkedPreview(
-        maxAgeMs: number
-    ): DrawingCacheUpdate[] | null {
-        const current = this._consumeStagedLinkedPreviewEntry(maxAgeMs);
-        if (!current) return null;
-        return current.updates ?? null;
     }
     private _consumeStagedLinkedPreviewEntry(maxAgeMs: number): {
         updates?: DrawingCacheUpdate[];

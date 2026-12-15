@@ -4,14 +4,11 @@
  */
 
 import tippy, { type Instance as TippyInstance } from 'tippy.js';
-import { Logger } from './logger';
 import {
     formatMenuShortcut,
     keyboardShortcutHtml,
     MENU_SHIFT_SYMBOL
 } from './keyboard-shortcut-display';
-
-const console = new Logger('TippyUtils');
 
 export { formatMenuShortcut, keyboardShortcutHtml, MENU_SHIFT_SYMBOL };
 

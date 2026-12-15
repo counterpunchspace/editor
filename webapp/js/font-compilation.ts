@@ -1585,6 +1585,10 @@ export class FontCompilation {
      * `FONT_CACHE` allocation.
      */
     private _inFlightSyncSharedFontCount = 0;
+    private _syncSharedFontPostedSeq = 0;
+    getSyncSharedFontPostedSeq(): number {
+        return this._syncSharedFontPostedSeq;
+    }
     async syncSharedFont(options?: {
         changedGlyphs?: string[];
         metaChanged?: boolean;
@@ -1612,6 +1616,7 @@ export class FontCompilation {
             }
             if (!this.isWorkerDocCacheEpochCurrent(epoch, rep)) return;
             this._inFlightSyncSharedFontCount += 1;
+            this._syncSharedFontPostedSeq += 1;
             try {
                 const result = await this.sendMessage(
                     {

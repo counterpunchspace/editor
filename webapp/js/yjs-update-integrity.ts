@@ -9,8 +9,7 @@
 import * as Y from './rust-yrs';
 import {
     assertCompleteGlyphStateV1,
-    clearBrokenDocumentRust,
-    isCompleteDocumentStateV1
+    clearBrokenDocumentRust
 } from './rust-yrs';
 import { pushCollabIntegrityEvent } from './cloud-collab-integrity-debug';
 
@@ -208,16 +207,58 @@ export function applyUpdateWithIntegrity(
     documentId: string,
     origin?: unknown,
     scope?: BrokenDocumentScope
-): void {
+): boolean {
     assertDocumentWritable(doc, documentId, scope);
     if (!update?.byteLength) {
-        return;
+        return false;
     }
     // Clear any stale Rust-side global broken marker for a different doc instance
     // with the same documentId (scope/brokenDocuments above is authoritative per doc).
     clearBrokenDocumentRust(documentId);
     try {
-        doc.applyUpdateWithIntegrity(update, documentId, origin);
+        return doc.applyUpdateWithIntegrity(update, documentId, origin);
+    } catch (err) {
+        const parsed = parseRustIntegrityError(documentId, err);
+        if (parsed instanceof ClockGapError) {
+            markDocumentBroken(doc, documentId, parsed, scope);
+        }
+        throw parsed;
+    }
+}
+
+export function applyUpdatesWithIntegrity(
+    doc: Y.Doc,
+    updates: Uint8Array | readonly Uint8Array[],
+    documentId: string,
+    origin?: unknown,
+    scope?: BrokenDocumentScope
+): boolean {
+    if (!Array.isArray(updates)) {
+        return applyUpdateWithIntegrity(
+            doc,
+            updates as Uint8Array,
+            documentId,
+            origin,
+            scope
+        );
+    }
+    const nonEmpty = updates.filter((u) => u?.byteLength > 0);
+    if (!nonEmpty.length) {
+        return false;
+    }
+    if (nonEmpty.length === 1) {
+        return applyUpdateWithIntegrity(
+            doc,
+            nonEmpty[0],
+            documentId,
+            origin,
+            scope
+        );
+    }
+    assertDocumentWritable(doc, documentId, scope);
+    clearBrokenDocumentRust(documentId);
+    try {
+        return doc.applyUpdatesWithIntegrity(nonEmpty, documentId, origin);
     } catch (err) {
         const parsed = parseRustIntegrityError(documentId, err);
         if (parsed instanceof ClockGapError) {

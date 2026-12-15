@@ -78,7 +78,7 @@ describe('Cycle 55 compile-pipeline fixes (Gate B & Gate C)', () => {
             expect(fontManager.workerCacheUpdatePromise).toBeNull();
         });
 
-        test('consumeStagedLinkedPreview returns fresh updates once and drops expired ones', () => {
+        test('_consumeStagedLinkedPreviewEntry returns fresh updates once and drops expired ones', () => {
             const updates = [
                 {
                     glyphName: 'a',
@@ -90,17 +90,21 @@ describe('Cycle 55 compile-pipeline fixes (Gate B & Gate C)', () => {
                 updates,
                 stagedAt: performance.now()
             };
-            expect(fontManager.consumeStagedLinkedPreview(5000)).toEqual(
-                updates
-            );
+            expect(
+                fontManager._consumeStagedLinkedPreviewEntry(5000)?.updates
+            ).toEqual(updates);
             expect(fontManager._stagedLinkedPreview).toBeNull();
-            expect(fontManager.consumeStagedLinkedPreview(5000)).toBeNull();
+            expect(
+                fontManager._consumeStagedLinkedPreviewEntry(5000)
+            ).toBeNull();
 
             fontManager._stagedLinkedPreview = {
                 updates,
                 stagedAt: performance.now() - 10_000
             };
-            expect(fontManager.consumeStagedLinkedPreview(5000)).toBeNull();
+            expect(
+                fontManager._consumeStagedLinkedPreviewEntry(5000)
+            ).toBeNull();
             expect(fontManager._stagedLinkedPreview).toBeNull();
         });
 

@@ -238,24 +238,6 @@ pub fn interpolation_stub_font(
     Ok(stub)
 }
 
-pub fn single_glyph_interpolation_font(
-    font: &babelfont::Font,
-    glyph: Option<babelfont::Glyph>,
-) -> babelfont::Font {
-    let mut stub = babelfont::Font::new();
-    stub.upm = font.upm;
-    stub.axes = font.axes.clone();
-    stub.masters = font
-        .masters
-        .iter()
-        .map(clone_master_without_kerning)
-        .collect();
-    if let Some(g) = glyph {
-        stub.glyphs.push(g);
-    }
-    stub
-}
-
 pub fn variation_families(glyph: &babelfont::Glyph) -> Vec<Vec<&Layer>> {
     let mut families: Vec<(&Vec<JsonValue>, Vec<&Layer>)> = Vec::new();
     for layer in &glyph.layers {

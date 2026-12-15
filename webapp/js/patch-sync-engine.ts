@@ -225,6 +225,7 @@ import { flattenKerningMap } from './delete-glyphs-preflight';
 import {
     DocumentStateNotLoadedError,
     applyUpdateWithIntegrity,
+    applyUpdatesWithIntegrity,
     assertCompleteGlyphState,
     assertDocumentWritable,
     clearBrokenDocumentScope,
@@ -2888,13 +2889,18 @@ export class PatchSyncEngine {
     /** A room update for an old room: kept there, carried over later. */
     private _applyRetiredLayoutUpdate(
         documentId: string,
-        update: Uint8Array
+        update: Uint8Array | readonly Uint8Array[]
     ): boolean {
         const doc = this._getRetiredLayoutDocs()?.get(documentId);
-        if (!doc || !update?.length) return false;
-        applyUpdateWithIntegrity(
+        const parts = Array.isArray(update)
+            ? update.filter((u) => u?.byteLength > 0)
+            : update?.length
+              ? [update]
+              : [];
+        if (!doc || !parts.length) return false;
+        applyUpdatesWithIntegrity(
             doc,
-            update,
+            parts,
             documentId,
             CLOUD_REMOTE_ORIGIN,
             this._brokenScope
@@ -5255,7 +5261,10 @@ export class PatchSyncEngine {
         const doc = this._docForId(documentId);
         return doc ? Y.encodeStateVector(doc) : new Uint8Array();
     }
-    applyDocumentCheckpoint(documentId: string, state: YjsUpdate): void {
+    applyDocumentCheckpoint(
+        documentId: string,
+        state: YjsUpdate | readonly YjsUpdate[]
+    ): void {
         if (!state?.length) return;
         this._withGlyphModelRebuild(
             'checkpoint',
@@ -5341,15 +5350,20 @@ export class PatchSyncEngine {
     }
     private _applyDocumentCheckpoint(
         documentId: string,
-        state: YjsUpdate,
+        state: YjsUpdate | readonly YjsUpdate[],
         options?: {
             skipRebuildIfUnchanged?: boolean;
             deferGeometryIntegrityPoison?: boolean;
         }
     ): { didChange: boolean } {
-        if (!state?.length) return { didChange: false };
+        const parts = Array.isArray(state)
+            ? state.filter((u) => u?.byteLength > 0)
+            : state?.length
+              ? [state]
+              : [];
+        if (!parts.length) return { didChange: false };
         if (this._getRetiredLayoutDocs()?.has(documentId)) {
-            const applied = this._applyRetiredLayoutUpdate(documentId, state);
+            const applied = this._applyRetiredLayoutUpdate(documentId, parts);
             return { didChange: applied };
         }
         if (this._isReleasedLayoutRoom(documentId)) return { didChange: false };
@@ -5380,16 +5394,29 @@ export class PatchSyncEngine {
             let doc = this._docForId(documentId);
             let createdGlyphId: string | null = null;
             let createdLayoutDocId: string | null = null;
+            let postApplyCompleteCheckError: unknown = null;
             if (!doc && isLayoutDocumentId(documentId)) {
                 doc = this._ensureLayoutDoc(documentId);
                 createdLayoutDocId = documentId;
             }
             if (!doc && isGlyphDoc) {
-                this._assertCompleteGlyphState(state, documentId);
-                doc = this._ensureGlyphDocFromShard({
-                    documentId,
-                    bytes: state
-                });
+                if (parts.length === 1) {
+                    this._assertCompleteGlyphState(parts[0], documentId);
+                    doc = this._ensureGlyphDocFromShard({
+                        documentId,
+                        bytes: parts[0]
+                    });
+                } else {
+                    try {
+                        this._assertCompleteGlyphState(parts[0], documentId);
+                    } catch (err) {
+                        postApplyCompleteCheckError = err;
+                    }
+                    doc = this._ensureGlyphDoc(
+                        glyphIdBefore!,
+                        glyphNameHintBefore || glyphIdBefore!
+                    );
+                }
                 createdGlyphId = glyphIdBefore;
             }
             if (!doc) doc = this._requireDocForId(documentId);
@@ -5399,29 +5426,26 @@ export class PatchSyncEngine {
                       ? (doc.getMap('glyph').get('name') as string)
                       : null))
                 : null;
-            const observeCheckpointTransaction = (
-                transaction: Y.Transaction
-            ) => {
-                didChange ||=
-                    PatchSyncEngine._transactionDidChange(transaction);
-            };
-            doc.on('afterTransaction', observeCheckpointTransaction);
             try {
-                applyUpdateWithIntegrity(
+                didChange = applyUpdatesWithIntegrity(
                     doc,
-                    state,
+                    parts,
                     documentId,
                     SYSTEM_REMOTE_ORIGIN,
                     this._brokenScope
                 );
+                if (postApplyCompleteCheckError !== null) {
+                    const gMap = doc.getMap('glyph');
+                    const isComplete =
+                        gMap.size === 0 || typeof gMap.get('name') === 'string';
+                    if (!isComplete) throw postApplyCompleteCheckError;
+                }
             } catch (error) {
                 if (createdGlyphId)
                     this._rollbackCreatedGlyphDoc(createdGlyphId, null);
                 if (createdLayoutDocId)
                     this._rollbackCreatedLayoutDoc(createdLayoutDocId);
                 throw error;
-            } finally {
-                doc.off('afterTransaction', observeCheckpointTransaction);
             }
             this._stateLoadedDocumentIds.add(documentId);
             if (documentId === FONT_CORE_DOCUMENT_ID) {
@@ -5525,12 +5549,12 @@ export class PatchSyncEngine {
     }
     applyDocumentCatchUp(
         documentId: string,
-        update: YjsUpdate,
+        update: YjsUpdate | readonly YjsUpdate[],
         options: ApplyDocumentCatchUpOptions
     ): boolean;
     applyDocumentCatchUp(
         documentId: string,
-        update: YjsUpdate,
+        update: YjsUpdate | readonly YjsUpdate[],
         _collaborationMessages?: CollaborationMessageEnvelope[],
         _remoteEntries?: ChangeLogEntry[],
         expectedRevision?: string,
@@ -5538,7 +5562,7 @@ export class PatchSyncEngine {
     ): boolean;
     applyDocumentCatchUp(
         documentId: string,
-        update: YjsUpdate,
+        update: YjsUpdate | readonly YjsUpdate[],
         _collaborationMessagesOrOptions?:
             CollaborationMessageEnvelope[] | ApplyDocumentCatchUpOptions,
         _remoteEntries?: ChangeLogEntry[],
@@ -5571,15 +5595,20 @@ export class PatchSyncEngine {
     }
     private _applyDocumentCatchUp(
         documentId: string,
-        update: YjsUpdate,
+        update: YjsUpdate | readonly YjsUpdate[],
         _collaborationMessages?: CollaborationMessageEnvelope[],
         _remoteEntries?: ChangeLogEntry[],
         expectedRevision?: string,
         options?: ApplyDocumentCatchUpOptions
     ): boolean {
-        if (!update?.length) return false;
+        const parts = Array.isArray(update)
+            ? update.filter((u) => u?.byteLength > 0)
+            : update?.length
+              ? [update]
+              : [];
+        if (!parts.length) return false;
         if (this._getRetiredLayoutDocs()?.has(documentId))
-            return this._applyRetiredLayoutUpdate(documentId, update);
+            return this._applyRetiredLayoutUpdate(documentId, parts);
         if (this._isReleasedLayoutRoom(documentId)) return false;
         // A catch-up started before the glyph was deleted (a rename's, say)
         // can land after the deletion; it must not bring the glyph back.
@@ -5605,9 +5634,9 @@ export class PatchSyncEngine {
             let hasGlyphDataAfter = false;
             this._pushApplyKind(ApplyKind.Remote);
             try {
-                applyUpdateWithIntegrity(
+                applyUpdatesWithIntegrity(
                     doc,
-                    update,
+                    parts,
                     documentId,
                     SYSTEM_REMOTE_ORIGIN,
                     this._brokenScope
@@ -5629,7 +5658,7 @@ export class PatchSyncEngine {
             if (hadGlyphDataBefore && !hasGlyphDataAfter) {
                 this._notifyCatchUpDocumentApplied(
                     documentId,
-                    update,
+                    parts[0],
                     describedBefore,
                     glyphNameBefore,
                     true
@@ -5654,20 +5683,19 @@ export class PatchSyncEngine {
             isGlyphDoc &&
             wasResidentBefore &&
             this._isGlyphModeledInFontJson(glyphIdBefore!, glyphNameBefore);
-        const stateBefore = wasResidentBefore
-            ? this.encodeDocumentStateVector(documentId)
-            : null;
+        const liveDoc = wasResidentBefore ? this._docForId(documentId) : null;
         // Skip cloning the pre-catch-up snapshot when the incoming update
-        // carries neither new structs nor deletes relative to `stateBefore`.
+        // carries neither new structs nor deletes relative to `liveDoc` (PM-67).
         let updateAddsState = true;
         if (
             wasResidentBefore &&
-            stateBefore &&
+            liveDoc &&
             (!isGlyphDoc || glyphModeledBefore)
         ) {
             try {
-                updateAddsState =
-                    Y.diffUpdate(update, stateBefore).byteLength > 2;
+                updateAddsState = parts.some(
+                    (part) => !liveDoc.isUpdateNoop(part)
+                );
             } catch {
                 updateAddsState = true;
             }
@@ -5680,7 +5708,7 @@ export class PatchSyncEngine {
         try {
             checkpointResult = this._applyDocumentCheckpoint(
                 documentId,
-                update,
+                parts,
                 {
                     skipRebuildIfUnchanged: true,
                     deferGeometryIntegrityPoison:
@@ -5740,7 +5768,7 @@ export class PatchSyncEngine {
                     : null;
             this._notifyCatchUpDocumentApplied(
                 documentId,
-                update,
+                parts[0],
                 describedBefore,
                 touchedGlyphName,
                 false
@@ -12941,7 +12969,7 @@ export class PatchSyncEngine {
         assertDocumentWritable(null, documentId, this._brokenScope);
     }
     applyRemoteUpdate(
-        update: Uint8Array,
+        update: Uint8Array | readonly Uint8Array[],
         remoteEntries?: ChangeLogEntry[],
         remoteCollaborationMessages?: CollaborationMessageEnvelope[],
         documentId?: string,
@@ -12969,15 +12997,21 @@ export class PatchSyncEngine {
         return changed;
     }
     private _applyRemoteUpdate(
-        update: Uint8Array,
+        update: Uint8Array | readonly Uint8Array[],
         remoteEntries?: ChangeLogEntry[],
         remoteCollaborationMessages?: CollaborationMessageEnvelope[],
         documentId?: string,
         options?: ApplyRemoteUpdateOptions
     ): boolean {
+        const parts = Array.isArray(update)
+            ? update.filter((u) => u?.byteLength > 0)
+            : update?.length
+              ? [update]
+              : [];
+        if (!parts.length) return false;
         const captureInUndo = options?.captureInUndo !== false;
         if (documentId && this._getRetiredLayoutDocs()?.has(documentId))
-            return this._applyRetiredLayoutUpdate(documentId, update);
+            return this._applyRetiredLayoutUpdate(documentId, parts);
         if (this._isReleasedLayoutRoom(documentId)) return false;
         this._pushApplyKind(ApplyKind.Remote);
         try {
@@ -13004,7 +13038,13 @@ export class PatchSyncEngine {
                 );
             }
             if (!describedEntries.length && !wholeDocumentMessages.length) {
-                if (this._isRemoteUpdateNoopOnAnyDoc(update, documentId))
+                const checkParts =
+                    update instanceof Uint8Array ? [update] : update;
+                if (
+                    checkParts.every((part) =>
+                        this._isRemoteUpdateNoopOnAnyDoc(part, documentId)
+                    )
+                )
                     return false;
                 throw new MetadataFreeRemoteUpdateError();
             }
@@ -13039,6 +13079,7 @@ export class PatchSyncEngine {
                 targetDoc = this._ensureLayoutDoc(resolvedDocumentId);
                 createdLayoutDocId = resolvedDocumentId;
             }
+            let postApplyCompleteCheckError: unknown = null;
             if (!targetDoc && resolvedDocumentId.startsWith('glyph:')) {
                 const glyphId = resolvedDocumentId.slice('glyph:'.length);
                 const catalog = catalogFromCoreJson(
@@ -13047,7 +13088,21 @@ export class PatchSyncEngine {
                 if (isCatalogTombstone(catalog, glyphId)) return false;
                 // Only a complete state makes a glyph here: a new glyph's
                 // first packet (ClockGapError otherwise).
-                this._assertCompleteGlyphState(update, resolvedDocumentId);
+                if (parts.length === 1) {
+                    this._assertCompleteGlyphState(
+                        parts[0],
+                        resolvedDocumentId
+                    );
+                } else {
+                    try {
+                        this._assertCompleteGlyphState(
+                            parts[0],
+                            resolvedDocumentId
+                        );
+                    } catch (err) {
+                        postApplyCompleteCheckError = err;
+                    }
+                }
                 const glyphName =
                     this._glyphNameById.get(glyphId) ||
                     this._deriveGlyphNameFromPath(
@@ -13091,10 +13146,6 @@ export class PatchSyncEngine {
                 this._readReplaySnapshot(entry.path)
             );
             let didChange = false;
-            const observeRemoteTransaction = (transaction: Y.Transaction) => {
-                didChange ||=
-                    PatchSyncEngine._transactionDidChange(transaction);
-            };
             const rollbackCreatedDocs = () => {
                 if (createdGlyphRollback) {
                     this._rollbackCreatedGlyphDoc(
@@ -13106,20 +13157,23 @@ export class PatchSyncEngine {
                 if (createdLayoutDocId)
                     this._rollbackCreatedLayoutDoc(createdLayoutDocId);
             };
-            targetDoc.on('afterTransaction', observeRemoteTransaction);
             try {
-                applyUpdateWithIntegrity(
+                didChange = applyUpdatesWithIntegrity(
                     targetDoc,
-                    update,
+                    parts,
                     resolvedDocumentId,
                     captureInUndo ? PEER_REMOTE_ORIGIN : CLOUD_REMOTE_ORIGIN,
                     this._brokenScope
                 );
+                if (postApplyCompleteCheckError !== null) {
+                    const gMap = targetDoc.getMap('glyph');
+                    const isComplete =
+                        gMap.size === 0 || typeof gMap.get('name') === 'string';
+                    if (!isComplete) throw postApplyCompleteCheckError;
+                }
             } catch (error) {
                 rollbackCreatedDocs();
                 throw error;
-            } finally {
-                targetDoc.off('afterTransaction', observeRemoteTransaction);
             }
             if (didChange || !createdGlyphRollback) {
                 this._recordAppliedGlyphRevisionsFromMessages(
@@ -13182,12 +13236,16 @@ export class PatchSyncEngine {
                         )
                     );
             }
-            this._yjsWorkerCallback?.(
-                update,
-                effectiveRemoteEntries,
-                resolvedDocumentId,
-                { origin: 'remote' }
-            );
+            if (this._yjsWorkerCallback) {
+                for (let i = 0; i < parts.length; i += 1) {
+                    this._yjsWorkerCallback(
+                        parts[i],
+                        i === parts.length - 1 ? effectiveRemoteEntries : [],
+                        resolvedDocumentId,
+                        { origin: 'remote' }
+                    );
+                }
+            }
             if (this._remoteAfterSyncBatch) {
                 this._remoteAfterSyncBatch.pending = true;
                 this._remoteAfterSyncBatch.entries.push(
@@ -13206,12 +13264,13 @@ export class PatchSyncEngine {
                 );
                 this._lastLocalUpdateLogIndex = this._changeLog.length;
             }
+            const firstPart = parts[0];
             if (remoteCollaborationMessages?.length) {
                 this._appendCollaborationLogItems(
                     remoteCollaborationMessages.map((message) =>
                         this._createCollaborationLogItem(
                             message,
-                            update,
+                            firstPart,
                             'remote',
                             this._deriveForwardChangesFromCollaborationMessage(
                                 message
@@ -13224,7 +13283,7 @@ export class PatchSyncEngine {
             for (const cb of this._committedChangeListeners) {
                 cb(effectiveRemoteEntries ?? [], {
                     origin: 'remote',
-                    update,
+                    update: firstPart,
                     documentId: resolvedDocumentId,
                     ...(options?.fromCollaborator
                         ? { fromCollaborator: true }

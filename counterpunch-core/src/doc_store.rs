@@ -1298,8 +1298,10 @@ impl RustDoc {
             self.cached_header = None;
             self.cached_shared = None;
         } else if !had_delete {
-            // Fast path: update cached_shared in-place (O(modified_glyphs) Arc swaps).
-            let mut next_shared = (*prev_shared).clone();
+            // CW-65: Drop `self.cached_shared` before unwrapping `prev_shared` so
+            // `strong_count == 1` moves `Vec<Arc<Glyph>>` in place with zero clone.
+            self.cached_shared = None;
+            let mut next_shared = Arc::unwrap_or_clone(prev_shared);
             for g_arc in updated_arcs {
                 if let Some(&idx) = next_shared.glyph_index.get(g_arc.name.as_str()) {
                     next_shared.glyphs[idx] = g_arc;

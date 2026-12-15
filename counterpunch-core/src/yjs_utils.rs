@@ -1974,13 +1974,11 @@ impl PreparedUpdate {
     }
 }
 
-/// CW-05 pre-lock step: check `BROKEN_DOCUMENTS` and decode the binary update
-/// before acquiring any global Y.Doc mutex.
-pub fn prepare_update_for_apply(
+/// CW-64: Pure binary parse + decode into `PreparedUpdate` with zero mutex locks.
+pub fn decode_prepared_update(
     update: &[u8],
     document_id: &str,
 ) -> Result<PreparedUpdate, String> {
-    assert_document_not_broken(document_id)?;
     let (client_segments, references, delete_set) = parse_update_structure(update, document_id)?;
     let decoded = Update::decode_v1(update).map_err(|error| decode_error(document_id, error))?;
     Ok(PreparedUpdate {
@@ -1989,6 +1987,16 @@ pub fn prepare_update_for_apply(
         references,
         delete_set,
     })
+}
+
+/// CW-05 pre-lock step: check `BROKEN_DOCUMENTS` and decode the binary update
+/// before acquiring any global Y.Doc mutex.
+pub fn prepare_update_for_apply(
+    update: &[u8],
+    document_id: &str,
+) -> Result<PreparedUpdate, String> {
+    assert_document_not_broken(document_id)?;
+    decode_prepared_update(update, document_id)
 }
 
 /// CW-05 in-lock step: verify clock bounds and apply an already-decoded update

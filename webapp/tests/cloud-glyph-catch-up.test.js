@@ -1125,7 +1125,11 @@ describe('glyph catch-up for edits outside the receiver subset', () => {
                     documentId: glyphDocumentId('id-b')
                 })
             ).resolves.toBe(true);
-            expect(bridge.applyDocumentCatchUp).toHaveBeenCalledTimes(2);
+            expect(bridge.applyDocumentCatchUp).toHaveBeenCalledTimes(1);
+            expect(bridge.applyDocumentCatchUp.mock.calls[0][1]).toEqual([
+                new Uint8Array([1, 2, 3]),
+                new Uint8Array([4, 5, 6])
+            ]);
             // One full state, not the tail: a linked window that lacks what
             // the tail builds on would never apply it.
             expect(bridge.encodeDocumentState).toHaveBeenCalledWith(

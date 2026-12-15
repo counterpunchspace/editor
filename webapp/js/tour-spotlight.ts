@@ -9,7 +9,6 @@
 
 import tippy, { type Instance as TippyInstance } from 'tippy.js';
 import 'tippy.js/dist/tippy.css';
-import { Logger } from './logger';
 import {
     keyboardShortcutHtml,
     platformUsesCommandKey,
@@ -41,8 +40,6 @@ import {
 import { delay as wait, waitForCondition } from './tour-utils';
 
 export { wait };
-
-const console = new Logger('Tour');
 
 const OVERLAY_Z_INDEX = 13000;
 export const TOUR_FADE_MS = 500;

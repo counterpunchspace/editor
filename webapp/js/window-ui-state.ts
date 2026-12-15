@@ -1,7 +1,4 @@
-import { Logger } from './logger';
 import APP_SETTINGS from './settings';
-
-const console = new Logger('WindowUi');
 
 const TITLE_BAR_PX = 24;
 const DOCS_MIN_PX = 200;
