@@ -32531,8 +32531,12 @@ test.describe('cloud collaboration fuzz', () => {
                         width: gc.canvas.clientWidth,
                         height: gc.canvas.clientHeight
                     };
-                    const targetScreenX = frame.left + frame.width * 0.5;
-                    const targetScreenY = frame.top + frame.height * 0.5;
+                    // Offset from FH-214b's (0.5, 0.5) drag start so Chromium
+                    // cannot coalesce FH-214b's mouse.down and FH-208b's
+                    // mouse.down into a double-click (e.detail === 2) when
+                    // waitForCloudLiveIdle finishes in < 500 ms.
+                    const targetScreenX = frame.left + frame.width * 0.42;
+                    const targetScreenY = frame.top + frame.height * 0.44;
                     let sc = vm.fontToScreenCoordinates(fontX, fontY);
                     vm.panX += targetScreenX - sc.x;
                     vm.panY += targetScreenY - sc.y;
