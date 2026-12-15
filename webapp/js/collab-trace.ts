@@ -9,6 +9,8 @@
  * so a normal session pays one property check per event.
  */
 
+import { decomposedAffineToAffine } from './glyph-path-geometry';
+
 export interface CollabTraceEntry {
     sequence: number;
     /** `performance.now()` in milliseconds, rounded. */
@@ -91,27 +93,31 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 }
 
 function canonicalShape(shape: unknown): CanonicalShape | null {
-    const record = asRecord(shape);
-    if (!record) {
+    const raw = asRecord(shape);
+    if (!raw) {
         return null;
     }
+    const record = asRecord(raw.Component) ?? asRecord(raw.Path) ?? raw;
     if (typeof record.reference === 'string') {
-        const transform = asRecord(record.transform) ?? {};
-        const pair = (value: unknown, fallback: number): number[] =>
-            Array.isArray(value)
-                ? [round(value[0]), round(value[1])]
-                : [fallback, fallback];
+        const rawTransform = record.transform;
+        const affine =
+            Array.isArray(rawTransform) && rawTransform.length >= 6
+                ? [
+                      Number(rawTransform[0]),
+                      Number(rawTransform[1]),
+                      Number(rawTransform[2]),
+                      Number(rawTransform[3]),
+                      Number(rawTransform[4]),
+                      Number(rawTransform[5])
+                  ]
+                : decomposedAffineToAffine(
+                      (asRecord(rawTransform) ?? {}) as Parameters<
+                          typeof decomposedAffineToAffine
+                      >[0]
+                  );
         return {
             reference: record.reference,
-            // translation, scale, rotation, skew
-            transform: [
-                ...pair(transform.translation, 0),
-                ...pair(transform.scale, 1),
-                typeof transform.rotation === 'number'
-                    ? round(transform.rotation)
-                    : 0,
-                ...pair(transform.skew, 0)
-            ]
+            transform: affine.map(round)
         };
     }
     const nodes = Array.isArray(record.nodes) ? record.nodes : [];
@@ -122,7 +128,7 @@ function canonicalShape(shape: unknown): CanonicalShape | null {
             return [
                 round(point.x),
                 round(point.y),
-                String(point.nodetype ?? ''),
+                String(point.nodetype ?? point.type ?? ''),
                 point.smooth === true ? 1 : 0
             ];
         })

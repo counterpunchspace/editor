@@ -93,4 +93,65 @@ describe('stored drawing drift', () => {
                 .difference
         ).toBe('only left exists');
     });
+
+    it('matches model tagged-union shapes with editor flat shapes and affine arrays', () => {
+        const modelDrawing = {
+            width: 623,
+            shapes: [
+                {
+                    Component: {
+                        reference: 'a',
+                        transform: {
+                            translation: [0, 0],
+                            scale: [1, 1],
+                            rotation: 0,
+                            skew: [0, 0]
+                        }
+                    }
+                },
+                {
+                    Component: {
+                        reference: 'dieresiscomb',
+                        transform: {
+                            translation: [142, 0],
+                            scale: [1, 1],
+                            rotation: 0,
+                            skew: [0, 0]
+                        }
+                    }
+                },
+                {
+                    Path: {
+                        closed: true,
+                        nodes: [
+                            { x: 10, y: 20, nodetype: 'Line', smooth: false }
+                        ]
+                    }
+                }
+            ],
+            anchors: [{ name: 'fh214a_top', x: 270, y: 540 }]
+        };
+        const editorDrawing = {
+            width: 623,
+            shapes: [
+                {
+                    reference: 'a',
+                    transform: [1, 0, 0, 1, 0, 0]
+                },
+                {
+                    reference: 'dieresiscomb',
+                    transform: [1, 0, 0, 1, 142, 0]
+                },
+                {
+                    closed: true,
+                    nodes: [{ x: 10, y: 20, nodetype: 'Line', smooth: false }]
+                }
+            ],
+            anchors: [{ name: 'fh214a_top', x: 270, y: 540 }]
+        };
+
+        expect(drawingFingerprint(modelDrawing)).toBe(
+            drawingFingerprint(editorDrawing)
+        );
+    });
 });
