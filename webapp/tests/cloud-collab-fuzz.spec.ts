@@ -6426,6 +6426,14 @@ test.describe('cloud collaboration fuzz', () => {
                     }
                     await bridge.waitForPendingCloudCommits?.();
                 }, unexpHelper);
+                // FH-23b: Wait for O2 (and all windows) to receive M's font-core
+                // delete of unexpHelper before O2 renames fuzz.new -> fuzz.renamed,
+                // so M's delete cannot arrive after O2's rename and block O2's undo.
+                await expectPresence(
+                    'unexp helper removed',
+                    [false],
+                    [unexpHelper]
+                );
                 // Another browser renames it while the adding window has it.
                 record(`glyph lifecycle: O2 renames ${added} to ${renamed}`);
                 await ownerSecondPage.evaluate(
