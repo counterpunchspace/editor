@@ -36921,25 +36921,11 @@ test.describe('cloud collaboration fuzz', () => {
                     // 4. Invitee I sets Pair B = V_newer on the new kerning:3..8
                     //    shards; M deletes Pair C on the rebased kerning:3..8
                     //    shards (FH-20); poll M until V_newer lands in kerning:3..8.
-                    await mainPage.evaluate((targetPair) => {
-                        const w = window as any;
-                        const bridge = w.patchSyncEngine;
-                        const station = w.currentFontModel?.stations?.find(
-                            (s: any) => s.id === 'M1'
-                        );
-                        if (!station || !bridge) return;
-                        bridge.beginTransaction('Delete kerning pair', null, {
-                            compileChangeSource: 'kerning-edit',
-                            compileEditType: 'kerning'
-                        });
-                        try {
-                            const next = { ...(station.kerning ?? {}) };
-                            delete next[targetPair];
-                            station.kerning = next;
-                        } finally {
-                            bridge.endTransaction();
-                        }
-                    }, pairC);
+                    await applyFuzzEdit(mainPage, {
+                        kind: 'kern-delete',
+                        master: 'M1',
+                        pair: pairC
+                    });
                     await applyFuzzEdit(inviteePage, {
                         kind: 'kern',
                         master: 'M1',
