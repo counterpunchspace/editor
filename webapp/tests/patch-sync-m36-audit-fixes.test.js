@@ -529,4 +529,94 @@ describe('Mega-Round 36 sync/model audit fixes', () => {
         expect(engine._changeLog.length).toBeLessThan(10);
         expect(engine._changeLog.length).toBeGreaterThanOrEqual(1);
     });
+
+    test('seed 5000 Phase 4e-catalog: glyph.codepoints always reads authoritative RustDoc value even after glyphCatalog tombstone/stale overwrite and read-window eviction', () => {
+        const {
+            applyCloudOwnedData,
+            tombstoneCloudOwnedGlyphs,
+            patchCloudOwnedGlyphs
+        } = require('../js/filesystem-plugins/cloud-glyph-catalog');
+
+        // Build a 24-glyph font (> MAX_GLYPH_READ_WINDOW=16) so full-glyph scans
+        // evict fuzz.cat_upd from win.glyphs.
+        const glyphs = [
+            {
+                name: 'fuzz.cat_upd',
+                id: 'id-cat-upd',
+                codepoints: [57746],
+                category: 'Base',
+                exported: true,
+                layers: []
+            },
+            {
+                name: 'fuzz.cat_del',
+                id: 'id-cat-del',
+                codepoints: [57747],
+                category: 'Base',
+                exported: true,
+                layers: []
+            }
+        ];
+        for (let i = 0; i < 22; i += 1) {
+            glyphs.push({
+                name: `g${i}`,
+                id: `id-g-${i}`,
+                codepoints: [0xe200 + i],
+                category: 'Base',
+                exported: true,
+                layers: []
+            });
+        }
+
+        const font = new Font({
+            upm: 1000,
+            names: { familyName: 'CatTest' },
+            axes: [],
+            masters: [
+                {
+                    id: 'M1',
+                    name: { dflt: 'Regular' },
+                    location: {},
+                    metrics: {},
+                    kerning: {}
+                }
+            ],
+            glyphs
+        });
+        const fontJson = font.getRustDocView();
+        applyCloudOwnedData(fontJson);
+
+        // 1. Update fuzz.cat_upd codepoints to [57748].
+        font.findGlyph('fuzz.cat_upd').codepoints = [57748];
+
+        // 2. Delete fuzz.cat_del and run tombstoneCloudOwnedGlyphs (writes fontJson.glyphCatalog
+        //    while fuzz.cat_upd's catalog entry still holds stale [57746]).
+        fontJson.glyphs.splice(1, 1);
+        tombstoneCloudOwnedGlyphs(fontJson, ['id-cat-del']);
+
+        // 3. Scan all 23 remaining glyphs so fuzz.cat_upd (index 0) is evicted from the
+        //    16-entry win.glyphs LRU.
+        for (let i = 0; i < fontJson.glyphs.length; i += 1) {
+            void fontJson.glyphs[i].name;
+            void fontJson.glyphs[i].id;
+        }
+
+        // 4. patchCloudOwnedGlyphs must read authoritative [57748], NOT stale catalog [57746].
+        const owned = patchCloudOwnedGlyphs(fontJson, [
+            { glyphName: 'fuzz.cat_upd' }
+        ]);
+        expect(owned.glyphCatalog['id-cat-upd'].codepoints).toEqual([57748]);
+        expect([...font.findGlyph('fuzz.cat_upd').codepoints]).toEqual([57748]);
+
+        // 5. Even if a stale remote catalog catch-up overwrites fontJson.glyphCatalog with [57746],
+        //    glyph.codepoints must still read authoritative [57748] from RustDoc.
+        fontJson.glyphCatalog = {
+            ...fontJson.glyphCatalog,
+            'id-cat-upd': {
+                ...fontJson.glyphCatalog['id-cat-upd'],
+                codepoints: [57746]
+            }
+        };
+        expect([...font.findGlyph('fuzz.cat_upd').codepoints]).toEqual([57748]);
+    });
 });
