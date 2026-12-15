@@ -38,6 +38,7 @@ class _FaultInjector:
         self._orig_urlopen: Any = None
         self._rules: list[dict[str, Any]] = []
         self._injected: list[dict[str, Any]] = []
+        self._post_live_txn_ids: list[str] = []
         self._room_token_requests: int = 0
 
     def install(self) -> None:
