@@ -30559,7 +30559,7 @@ test.describe('cloud collaboration fuzz', () => {
                     .poll(
                         () =>
                             mainPage.evaluate(
-                                ({ glyphName, expectedWidth }) => {
+                                ({ glyphName, expectedWidth, behId }) => {
                                     const w = window as any;
                                     const width = Number(
                                         w.currentFontModel
