@@ -35167,13 +35167,13 @@ test.describe('cloud collaboration fuzz', () => {
                     console.log(
                         `[fuzz] back-to-back drag (CW-15 / CW-22 / FH-13): 0ms back-to-back +4px/-4px drags on ${dragGlyph}/M1`
                     );
-                    const backToBackOk = await mainPage.evaluate(
+                    const backToBackPt = await mainPage.evaluate(
                         ({ name, cIdx, nIdx }) => {
                             const w = window as any;
                             const gc = w.glyphCanvas;
                             const oe = gc?.outlineEditor;
                             const vm = gc?.viewportManager;
-                            if (!gc?.canvas || !oe || !vm) return false;
+                            if (!gc?.canvas || !oe || !vm) return null;
                             const drawing = w.currentFontModel
                                 ?.findGlyph?.(name)
                                 ?.findDrawingById?.('M1');
@@ -35181,7 +35181,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 drawing?.shapes?.[cIdx]?.asPath?.()?.nodes?.[
                                     nIdx
                                 ];
-                            if (!drawing || !node) return false;
+                            if (!drawing || !node) return null;
                             oe.selectedPoints = [
                                 { contourIndex: cIdx, nodeIndex: nIdx }
                             ];
@@ -35196,44 +35196,10 @@ test.describe('cloud collaboration fuzz', () => {
                                 origin.x + Number(node.x),
                                 (origin.y || 0) + Number(node.y)
                             );
-                            const cx = rect.left + sc.x;
-                            const cy = rect.top + sc.y;
-                            // Two 0ms back-to-back drags (+4px then -4px so
-                            // final coordinates stay at mixedPostState).
-                            // Dispatch all three mouse events on gc.canvas
-                            // (where GlyphCanvas attaches mousedown/mousemove/mouseup).
-                            let curX = cx;
-                            for (const dxPx of [4, -4]) {
-                                gc.canvas.dispatchEvent(
-                                    new MouseEvent('mousedown', {
-                                        clientX: curX,
-                                        clientY: cy,
-                                        button: 0,
-                                        bubbles: true
-                                    })
-                                );
-                                gc.canvas.dispatchEvent(
-                                    new MouseEvent('mousemove', {
-                                        clientX: curX + dxPx,
-                                        clientY: cy,
-                                        buttons: 1,
-                                        bubbles: true
-                                    })
-                                );
-                                gc.canvas.dispatchEvent(
-                                    new MouseEvent('mouseup', {
-                                        clientX: curX + dxPx,
-                                        clientY: cy,
-                                        button: 0,
-                                        bubbles: true
-                                    })
-                                );
-                                curX += dxPx;
-                            }
-                            return (
-                                oe.draggingSomething !== true &&
-                                w.patchSyncEngine?.inTransaction !== true
-                            );
+                            return {
+                                cx: rect.left + sc.x,
+                                cy: rect.top + sc.y
+                            };
                         },
                         {
                             name: dragGlyph,
@@ -35242,9 +35208,50 @@ test.describe('cloud collaboration fuzz', () => {
                         }
                     );
                     expect(
-                        backToBackOk,
-                        'CW-15 / CW-22 (FH-13): dispatched 0ms back-to-back drag preview + commit cleanly'
-                    ).toBe(true);
+                        backToBackPt,
+                        'CW-15 / CW-22 (FH-13): resolved node screen coordinates for back-to-back drag'
+                    ).not.toBeNull();
+                    // Two 0ms back-to-back real Playwright drags (+4px then -4px)
+                    // so drag 2 starts immediately after drag 1's mouseup
+                    // while async preview/commit teardown is in flight.
+                    let curX = backToBackPt!.cx;
+                    const curY = backToBackPt!.cy;
+                    for (const dxPx of [4, -4]) {
+                        await mainPage.mouse.move(curX, curY);
+                        await mainPage.mouse.down();
+                        mouseDown = true;
+                        await mainPage.mouse.move(curX + dxPx, curY, {
+                            steps: 1
+                        });
+                        await mainPage.mouse.up();
+                        mouseDown = false;
+                        curX += dxPx;
+                    }
+                    await expect
+                        .poll(
+                            async () =>
+                                mainPage.evaluate(() => {
+                                    const w = window as any;
+                                    return {
+                                        draggingSomething:
+                                            w.glyphCanvas?.outlineEditor
+                                                ?.draggingSomething === true,
+                                        inTransaction:
+                                            w.patchSyncEngine?.inTransaction ===
+                                            true
+                                    };
+                                }),
+                            {
+                                timeout: 15000,
+                                intervals: [25, 50, 100, 200],
+                                message:
+                                    'CW-15 / CW-22 (FH-13): back-to-back drag preview + commit settled cleanly'
+                            }
+                        )
+                        .toEqual({
+                            draggingSomething: false,
+                            inTransaction: false
+                        });
                     await mainPage.evaluate(async () => {
                         const w = window as any;
                         w.patchSyncEngine?._cloudHold?.flushAll?.();
