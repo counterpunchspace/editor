@@ -30570,63 +30570,45 @@ test.describe('cloud collaboration fuzz', () => {
                                     const holdPending =
                                         w.patchSyncEngine?._cloudHold?.hasPending?.() ===
                                         true;
-                                    // FH-21 (CT-24): Verify held font-core
-                                    // packet / staged WAL row preserves
-                                    // non-empty dependsOn.
-                                    const heldFontCoreDeps = (() => {
-                                        const heldMap =
+                                    // FH-21b: Verify all 3 relayed burst ticks
+                                    // for beh-ar are held in _cloudHold.packets
+                                    // (width bursts relay glyph shards only,
+                                    // not font-core) before M flushes them.
+                                    const heldBehPackets = (() => {
+                                        const packets =
                                             w.patchSyncEngine?._cloudHold
-                                                ?._pendingByKey;
-                                        if (heldMap instanceof Map) {
-                                            for (const entry of heldMap.values()) {
-                                                const packets =
-                                                    entry?.packets ?? [];
-                                                for (const pkt of packets) {
-                                                    if (
-                                                        pkt?.documentId ===
-                                                            'font-core' &&
-                                                        Array.isArray(
-                                                            pkt?.dependsOn
-                                                        ) &&
-                                                        pkt.dependsOn.length > 0
-                                                    ) {
-                                                        return true;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        const walRows =
-                                            w.cloudPlugin?._liveSession?._wal?.recordsFor?.(
-                                                'font-core'
-                                            ) ?? [];
-                                        return walRows.some(
-                                            (r: any) =>
-                                                Array.isArray(r?.dependsOn) &&
-                                                r.dependsOn.length > 0
-                                        );
+                                                ?.packets ?? [];
+                                        return Array.isArray(packets)
+                                            ? packets.filter(
+                                                  (pkt: any) =>
+                                                      pkt?.documentId ===
+                                                      behId
+                                              ).length
+                                            : 0;
                                     })();
                                     return {
                                         matchedWidth: width === expectedWidth,
                                         holdPending,
-                                        heldFontCoreDeps
+                                        heldBehPackets: heldBehPackets >= 3
                                     };
                                 },
                                 {
                                     glyphName: burstGlyph,
-                                    expectedWidth: beforeBehWidth + 15
+                                    expectedWidth: beforeBehWidth + 15,
+                                    behId: behDocId
                                 }
                             ),
                         {
                             timeout: 5000,
                             intervals: [5, 10, 15, 25],
                             message:
-                                'edit burst (FG-1 / FH-21): M received all 3 relayed burst ticks and held them in _cloudHold with dependsOn preserved'
+                                'edit burst (FG-1 / FH-21): M received all 3 relayed burst ticks and held them in _cloudHold'
                         }
                     )
                     .toEqual({
                         matchedWidth: true,
                         holdPending: true,
-                        heldFontCoreDeps: true
+                        heldBehPackets: true
                     });
 
                 // 3. M commits an unrelated non-burst edit on a different glyph
