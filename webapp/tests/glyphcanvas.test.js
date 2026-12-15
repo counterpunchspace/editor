@@ -7200,6 +7200,31 @@ describe('GlyphCanvas hit testing', () => {
         expect(canvas.outlineEditor.hoveredGlyphIndex).toBe(-1);
     });
 
+    test('getCachedHbGlyphOutline computes SVG bounds and isShapedGlyphVisuallyEmpty distinguishes ink from empty glyphs', () => {
+        canvas.textRunEditor.shapedGlyphs = [
+            { ax: 100, dx: 0, dy: 0, g: 1 },
+            { ax: 100, dx: 0, dy: 0, g: 2 }
+        ];
+        canvas.textRunEditor.hbFont = {
+            glyphToPath: jest.fn((gid) =>
+                gid === 1 ? 'M10 20 L90 20 L90 120 L10 120 Z' : ''
+            ),
+            destroy: jest.fn()
+        };
+
+        const inked = canvas.textRunEditor.getCachedHbGlyphOutline(1);
+        expect(inked?.bounds).toEqual({
+            minX: 10,
+            minY: 20,
+            maxX: 90,
+            maxY: 120,
+            width: 80,
+            height: 100
+        });
+        expect(canvas.isShapedGlyphVisuallyEmpty(0)).toBe(false);
+        expect(canvas.isShapedGlyphVisuallyEmpty(1)).toBe(true);
+    });
+
     test('performHitDetection clears component hover when an anchor is hovered', () => {
         canvas.outlineEditor.active = true;
         canvas.outlineEditor.isPreviewMode = false;

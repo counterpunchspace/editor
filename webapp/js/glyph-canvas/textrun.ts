@@ -22,10 +22,8 @@ import {
     readClipboardPayloadsAsync
 } from '../clipboard';
 import { get_glyph_name, get_glyph_order } from '../opentype-table-reader';
-import {
-    calculateGlyphPathBounds,
-    type GlyphBounds
-} from '../glyph-path-geometry';
+import { type GlyphBounds } from '../glyph-path-geometry';
+import { Drawing } from '../babelfont-model';
 import {
     collectOperandKerningGroupMemberships,
     resolvePreferredKerningPairValue,
@@ -197,13 +195,15 @@ export class TextRunEditor {
         }
         const existing = this._hbGlyphOutlineCache.get(glyphId);
         if (existing !== undefined) return existing;
-        const pathData = hbFont.glyphToPath(glyphId) || '';
+        const pathData: string = String(hbFont.glyphToPath(glyphId) || '');
         const trimmed = pathData.trim();
         const path2D =
             trimmed && typeof Path2D !== 'undefined'
                 ? new Path2D(pathData)
                 : null;
-        const bounds = trimmed ? calculateGlyphPathBounds(pathData) : null;
+        const bounds = trimmed
+            ? Drawing.calculateSvgPathBounds(pathData)
+            : null;
         const entry = { pathData, path2D, bounds };
         this._hbGlyphOutlineCache.set(glyphId, entry);
         return entry;
