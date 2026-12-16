@@ -27512,6 +27512,28 @@ test.describe('cloud collaboration fuzz', () => {
                     'FH-41: OutlineEditor stack root is synthetic p.feaVar.0'
                 ).toBe('p.feaVar.0');
                 try {
+                    await expect
+                        .poll(
+                            () =>
+                                mainPage.evaluate(() => {
+                                    const w = window as any;
+                                    const axes = w.glyphCanvas?.axesManager;
+                                    const oe = w.glyphCanvas?.outlineEditor;
+                                    return Boolean(
+                                        !axes?.isAnimating &&
+                                        !oe?.isDrawingSwitchAnimating &&
+                                        oe?.drawingData &&
+                                        oe.drawingData.isInterpolated !== true
+                                    );
+                                }),
+                            {
+                                timeout: 10000,
+                                intervals: [25, 50, 100],
+                                message:
+                                    'FH-41: drawing switch animation completed and exact Variation drawingData is loaded'
+                            }
+                        )
+                        .toBe(true);
                     const afterMShift = await mainPage.evaluate(
                         async ({ drawingId, pathIdx }) => {
                             const w = window as any;
