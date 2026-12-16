@@ -227,7 +227,7 @@ describe('Glyphs 3 path stroking', () => {
         expect(drawing.paths[0].stroke.enabled).toBe(false);
     });
 
-    test('Glyphs 4 Node.penPoints work standalone and are mutually exclusive with Path.stroke', () => {
+    test('Glyphs 4 Node.penPoints layer on top of Path.stroke with incoming-segment ownership', () => {
         const font = Font.fromData({
             upm: 1000,
             axes: [],
@@ -255,34 +255,53 @@ describe('Glyphs 3 path stroking', () => {
             ]
         });
         const path = font.glyphs[0].drawings[0].shapes[0].asPath();
-        const n0 = path.nodes[0];
         const n1 = path.nodes[1];
 
-        expect(n0.penPoint).toBeNull();
-        expect(n0.penPoints).toEqual([]);
+        expect(n1.penPoint).toBeNull();
+        expect(n1.penPoints).toEqual([]);
 
-        // Broad-nib 30 deg angle matching Glyphs 4.1.1 benchmark (no path.stroke needed)
-        const pp0 = n0.addPenPoint({ width: 80, height: 20, angle: 30 });
-        const pp1 = n1.addPenPoint({ width: 80, height: 20, angle: 30 });
-        expect(n0.penPoint).not.toBeNull();
-        expect(pp0.width).toBe(80);
-        expect(pp0.height).toBe(20);
-        expect(pp0.angle).toBe(30);
-        expect(pp1.width).toBe(80);
+        // Glyphs 4: pen points require base path.stroke (Kontur) and live on the segment's end node
+        const ppStart = n1.addPenPoint({
+            t: 0,
+            width: 80,
+            height: 20,
+            angle: 30
+        });
+        const ppEnd = n1.addPenPoint({
+            t: 1,
+            width: 80,
+            height: 20,
+            angle: 30,
+            progIn: 0.5,
+            progOut: 1.5
+        });
+        expect(n1.penPoint).not.toBeNull();
+        expect(ppStart.width).toBe(80);
+        expect(ppStart.height).toBe(20);
+        expect(ppStart.angle).toBe(30);
+        expect(ppEnd.width).toBe(80);
+        expect(ppEnd.progIn).toBeCloseTo(0.5, 4);
+        expect(ppEnd.progOut).toBeCloseTo(1.5, 4);
 
-        // Mutual exclusion lock: enabling path.stroke while penPoints exist throws
-        expect(() => {
-            path.stroke.width = 40;
-        }).toThrow(/penPoints/i);
+        const readNodes = () =>
+            path.nodes.map((n) => ({
+                x: n.x,
+                y: n.y,
+                nodetype: n.nodetype,
+                format_specific: n.format_specific
+            }));
 
-        const nodes = path.nodes.map((n) => ({
-            x: n.x,
-            y: n.y,
-            nodetype: n.nodetype,
-            format_specific: n.format_specific
-        }));
+        // Without path.stroke.width > 0, expansion returns null (matches Glyphs 4 Kontur=0)
+        expect(
+            expandStrokedPathContours(readNodes(), false, path.format_specific)
+        ).toBeNull();
+
+        // Enable base path.stroke alongside penPoints (no mutual exclusion!)
+        path.stroke.width = 40;
+        expect(path.stroke.enabled).toBe(true);
+
         const out = expandStrokedPathContours(
-            nodes,
+            readNodes(),
             false,
             path.format_specific
         );
@@ -294,20 +313,12 @@ describe('Glyphs 3 path stroking', () => {
         expect(b.y1).toBeCloseTo(134.64, 0);
 
         // Mid-segment swell and removal
-        const mid = n0.addPenPoint({ t: 0.5, width: 140 });
-        expect(n0.penPoints).toHaveLength(2);
+        const mid = n1.addPenPoint({ t: 0.5, width: 140 });
+        expect(n1.penPoints).toHaveLength(3);
         expect(mid.t).toBeCloseTo(0.5, 4);
         mid.remove();
-        expect(n0.penPoints).toHaveLength(1);
-        n0.clearPenPoints();
+        expect(n1.penPoints).toHaveLength(2);
         n1.clearPenPoints();
-        expect(n0.penPoints).toHaveLength(0);
-
-        // Once penPoints are cleared, path.stroke can be enabled — and now locks penPoints
-        path.stroke.width = 60;
-        expect(path.stroke.enabled).toBe(true);
-        expect(() => {
-            n0.addPenPoint({ width: 80 });
-        }).toThrow(/path\.stroke/i);
+        expect(n1.penPoints).toHaveLength(0);
     });
 });

@@ -3313,20 +3313,21 @@ export class Node extends SelectableArrayElementBase<Babelfont.Node, Path> {
         return specs.map((_, idx) => new PenPoint(this, idx));
     }
     /**
-     * The pen point anchored directly at this node (`t == 0`), or `None` if absent.
-     * Matches Glyphs 4 `GSNode.penPoint`.
+     * The pen point anchored directly on this node (`t == 1.0` on its incoming segment),
+     * or `None` if absent. Matches Glyphs 4 `GSPenPoint` incoming-segment ownership.
      */
     get penPoint(): PenPoint | null {
         const specs = readNodePenPoints(this.data.format_specific);
-        const idx = specs.findIndex((s) => s.t < 1e-6);
+        const idx = specs.findIndex((s) => Math.abs(s.t - 1) < 1e-5);
         return idx >= 0 ? new PenPoint(this, idx) : null;
     }
     /**
-     * Add a Glyphs 4 pen point on this node (`t = 0`, default) or along its outgoing segment (`0 < t < 1`).
+     * Add a Glyphs 4 pen point along this node’s incoming segment (`t = 1.0` on the node by default,
+     * `t = 0.0` at the previous on-curve node, `0 < t < 1` mid-segment).
      *
      * @example
      * pp = node.addPenPoint({"width": 96, "height": 32, "angle": 35})
-     * mid = node.addPenPoint({"t": 0.5, "width": 120})
+     * mid = node.addPenPoint({"t": 0.5, "width": 120, "progIn": 0.5, "progOut": 1.5})
      */
     addPenPoint(options?: {
         t?: number;
@@ -3334,6 +3335,8 @@ export class Node extends SelectableArrayElementBase<Babelfont.Node, Path> {
         height?: number | null;
         angle?: number | null;
         position?: number | null;
+        progIn?: number | null;
+        progOut?: number | null;
     }): PenPoint {
         if (this.nodetype === 'OffCurve') {
             throw new Error(
@@ -3349,8 +3352,8 @@ export class Node extends SelectableArrayElementBase<Babelfont.Node, Path> {
                 : ((options || {}) as Record<string, unknown>);
         const t =
             typeof raw.t === 'number' && Number.isFinite(raw.t)
-                ? Math.max(0, Math.min(0.999999, raw.t))
-                : 0;
+                ? Math.max(0, Math.min(1, raw.t))
+                : 1;
         const spec: PenPointSpec = { t };
         if (typeof raw.width === 'number' && raw.width > 0)
             spec.width = raw.width;
@@ -3360,6 +3363,10 @@ export class Node extends SelectableArrayElementBase<Babelfont.Node, Path> {
             spec.angle = raw.angle;
         if (typeof raw.position === 'number' && Number.isFinite(raw.position))
             spec.strokePos = Math.max(0, Math.min(1, raw.position));
+        if (typeof raw.progIn === 'number' && Number.isFinite(raw.progIn))
+            spec.progIn = Math.max(0, Math.min(4, raw.progIn));
+        if (typeof raw.progOut === 'number' && Number.isFinite(raw.progOut))
+            spec.progOut = Math.max(0, Math.min(4, raw.progOut));
 
         const specs = readNodePenPoints(this.data.format_specific);
         // Replace existing pen point at virtually identical t
@@ -3397,16 +3404,6 @@ export class Node extends SelectableArrayElementBase<Babelfont.Node, Path> {
     /** @internal */
     _writePenPoints(specs: PenPointSpec[]): void {
         assertModelMutationAllowed();
-        const parentPath = this.parent();
-        if (
-            specs.length > 0 &&
-            parentPath instanceof Path &&
-            parentPath.stroke.enabled
-        ) {
-            throw new Error(
-                'Cannot add penPoints while path.stroke is enabled on this path. Clear path.stroke first.'
-            );
-        }
         const applyMutation = (): void => {
             const nextFs: Record<string, Unsafe> = {
                 ...(this.data.format_specific || {})
@@ -3434,6 +3431,16 @@ export class Node extends SelectableArrayElementBase<Babelfont.Node, Path> {
                             obj.angle = s.angle;
                         if (s.strokePos !== undefined)
                             obj.strokePos = s.strokePos;
+                        if (
+                            s.progIn !== undefined &&
+                            Math.abs(s.progIn - 1) > 1e-6
+                        )
+                            obj.progIn = s.progIn;
+                        if (
+                            s.progOut !== undefined &&
+                            Math.abs(s.progOut - 1) > 1e-6
+                        )
+                            obj.progOut = s.progOut;
                         return obj;
                     });
                 nextUd[PEN_POINTS_KEY] = sorted;
@@ -3542,14 +3549,15 @@ export class PenPoint {
             clearHeight?: boolean;
             clearAngle?: boolean;
             clearPosition?: boolean;
+            clearProgIn?: boolean;
+            clearProgOut?: boolean;
         }
     ): void {
         const specs = readNodePenPoints(this._node.format_specific);
         const cur = specs[this._index];
         if (!cur) return;
         const next: PenPointSpec = { ...cur };
-        if (patch.t !== undefined)
-            next.t = Math.max(0, Math.min(0.999999, patch.t));
+        if (patch.t !== undefined) next.t = Math.max(0, Math.min(1, patch.t));
         if (patch.clearWidth) delete next.width;
         else if (patch.width !== undefined) next.width = patch.width;
         if (patch.clearHeight) delete next.height;
@@ -3559,13 +3567,19 @@ export class PenPoint {
         if (patch.clearPosition) delete next.strokePos;
         else if (patch.strokePos !== undefined)
             next.strokePos = Math.max(0, Math.min(1, patch.strokePos));
+        if (patch.clearProgIn) delete next.progIn;
+        else if (patch.progIn !== undefined)
+            next.progIn = Math.max(0, Math.min(4, patch.progIn));
+        if (patch.clearProgOut) delete next.progOut;
+        else if (patch.progOut !== undefined)
+            next.progOut = Math.max(0, Math.min(4, patch.progOut));
         specs[this._index] = next;
         this._node._writePenPoints(specs);
     }
 
-    /** Position along the outgoing segment (`0` = on the node, `0 < t < 1` = mid-segment). */
+    /** Position along the node’s incoming segment (`0` = previous on-curve node, `1` = on this node). */
     get t(): number {
-        return this._read()?.t ?? 0;
+        return this._read()?.t ?? 1;
     }
     set t(value: number) {
         this._update({ t: value });
@@ -3619,6 +3633,38 @@ export class PenPoint {
         }
     }
 
+    /** Incoming transition progression (`1.0` smooth default, `0.0` linear). */
+    get progIn(): number {
+        return this._read()?.progIn ?? 1;
+    }
+    set progIn(value: number | null) {
+        if (
+            value === null ||
+            value === undefined ||
+            Math.abs(value - 1) < 1e-6
+        ) {
+            this._update({ clearProgIn: true });
+        } else {
+            this._update({ progIn: value });
+        }
+    }
+
+    /** Outgoing transition progression (`1.0` smooth default, `0.0` linear). */
+    get progOut(): number {
+        return this._read()?.progOut ?? 1;
+    }
+    set progOut(value: number | null) {
+        if (
+            value === null ||
+            value === undefined ||
+            Math.abs(value - 1) < 1e-6
+        ) {
+            this._update({ clearProgOut: true });
+        } else {
+            this._update({ progOut: value });
+        }
+    }
+
     /** Update multiple pen-point properties in one edit. */
     set(options: {
         t?: number;
@@ -3626,6 +3672,8 @@ export class PenPoint {
         height?: number | null;
         angle?: number | null;
         position?: number | null;
+        progIn?: number | null;
+        progOut?: number | null;
     }): void {
         const raw =
             options instanceof Map
@@ -3664,6 +3712,25 @@ export class PenPoint {
             if (raw.position === null) patch.clearPosition = true;
             else if (typeof raw.position === 'number')
                 patch.strokePos = raw.position;
+        }
+        if ('progIn' in raw) {
+            if (
+                raw.progIn === null ||
+                (typeof raw.progIn === 'number' &&
+                    Math.abs(raw.progIn - 1) < 1e-6)
+            )
+                patch.clearProgIn = true;
+            else if (typeof raw.progIn === 'number') patch.progIn = raw.progIn;
+        }
+        if ('progOut' in raw) {
+            if (
+                raw.progOut === null ||
+                (typeof raw.progOut === 'number' &&
+                    Math.abs(raw.progOut - 1) < 1e-6)
+            )
+                patch.clearProgOut = true;
+            else if (typeof raw.progOut === 'number')
+                patch.progOut = raw.progOut;
         }
         this._update(patch);
     }
@@ -4076,15 +4143,6 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
     /** @internal */
     _applyStrokePatch(patch: PathStrokePatch | null): void {
         assertModelMutationAllowed();
-        const isClearing =
-            patch === null ||
-            (patch.strokeWidth !== undefined &&
-                (patch.strokeWidth === null || patch.strokeWidth <= 0));
-        if (!isClearing && this._hasAnyPenPoints()) {
-            throw new Error(
-                'Cannot enable path.stroke while nodes on this path have penPoints. Clear penPoints first.'
-            );
-        }
         this.withDrawingFingerprintChangeEvent(() => {
             withBridgeTransaction(
                 patch === null ? 'Clear path stroke' : 'Edit path stroke',

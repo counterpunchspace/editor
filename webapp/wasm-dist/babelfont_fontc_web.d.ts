@@ -349,6 +349,10 @@ export function dump_layer_state_json(layer_targets_json: string): string;
  */
 export function dump_worker_cache_state_json(): string;
 
+export function evaluate_pen_point_handles_json(path_json: string): string;
+
+export function expand_path_stroke_json(path_json: string, remove_overlaps: boolean): string;
+
 /**
  * Expand Glyphs 3 stroked paths from a JSON array of Babelfont `Path` objects.
  * Returns a JSON array of expanded closed `Path` objects (unstroked paths pass through).
@@ -971,6 +975,8 @@ export interface InitOutput {
     readonly designspace_source_files: (a: number, b: number) => [number, number, number, number];
     readonly dump_layer_state_json: (a: number, b: number) => [number, number, number, number];
     readonly dump_worker_cache_state_json: () => [number, number, number, number];
+    readonly evaluate_pen_point_handles_json: (a: number, b: number) => [number, number, number, number];
+    readonly expand_path_stroke_json: (a: number, b: number, c: number) => [number, number, number, number];
     readonly expand_stroked_paths_json: (a: number, b: number, c: number) => [number, number, number, number];
     readonly export_cached_font_as_babelfont_json: () => [number, number, number, number];
     readonly filtered_boolean_fingerprints: (a: number, b: number) => [number, number, number];

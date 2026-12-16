@@ -590,8 +590,9 @@ class Node(_HandleProxy):
 
     @property
     def penPoint(self) -> PenPoint | None:
+        """The pen point sitting directly on this node (`t == 1.0` on its incoming segment), if any."""
         for i, spec in enumerate(self._raw_pen_points()):
-            if spec["t"] < 1e-6:
+            if abs(float(spec.get("t", 0.0)) - 1.0) < 1e-5:
                 return PenPoint(self, i)
         return None
 
@@ -599,19 +600,21 @@ class Node(_HandleProxy):
         self,
         options: dict[str, Any] | None = None,
         *,
-        t: float = 0.0,
+        t: float | None = None,
         width: float | None = None,
         height: float | None = None,
         angle: float | None = None,
         position: float | None = None,
+        progIn: float | None = None,
+        progOut: float | None = None,
     ) -> PenPoint:
         if self.nodetype == "OffCurve":
             raise ValueError("Pen points can only be attached to on-curve nodes.")
         merged = dict(options or {})
-        if t != 0.0 or "t" not in merged:
-            merged.setdefault("t", t)
-            if t != 0.0:
-                merged["t"] = t
+        if t is not None:
+            merged["t"] = t
+        elif "t" not in merged:
+            merged["t"] = 1.0
         if width is not None:
             merged["width"] = width
         if height is not None:
@@ -620,7 +623,11 @@ class Node(_HandleProxy):
             merged["angle"] = angle
         if position is not None:
             merged["position"] = position
-        tv = max(0.0, min(0.999999, float(merged.get("t", 0.0))))
+        if progIn is not None:
+            merged["progIn"] = progIn
+        if progOut is not None:
+            merged["progOut"] = progOut
+        tv = max(0.0, min(1.0, float(merged.get("t", 1.0))))
         entry: dict[str, Any] = {"t": round(tv, 6)}
         if merged.get("width") is not None and float(merged["width"]) > 0:
             entry["width"] = float(merged["width"])
@@ -630,6 +637,14 @@ class Node(_HandleProxy):
             entry["angle"] = float(merged["angle"])
         if merged.get("position") is not None:
             entry["strokePos"] = max(0.0, min(1.0, float(merged["position"])))
+        if merged.get("progIn") is not None:
+            pi = max(0.0, min(4.0, float(merged["progIn"])))
+            if abs(pi - 1.0) > 1e-6:
+                entry["progIn"] = pi
+        if merged.get("progOut") is not None:
+            po = max(0.0, min(4.0, float(merged["progOut"])))
+            if abs(po - 1.0) > 1e-6:
+                entry["progOut"] = po
         specs = self._raw_pen_points()
         existing = next((i for i, s in enumerate(specs) if abs(s["t"] - tv) < 1e-5), None)
         if existing is not None:
@@ -678,7 +693,7 @@ class PenPoint:
             return
         cur = dict(specs[self._index])
         if "t" in updates and updates["t"] is not None:
-            cur["t"] = round(max(0.0, min(0.999999, float(updates["t"]))), 6)
+            cur["t"] = round(max(0.0, min(1.0, float(updates["t"]))), 6)
         if "width" in updates:
             w = updates["width"]
             if w is None or float(w) <= 0:
@@ -703,6 +718,18 @@ class PenPoint:
                 cur.pop("strokePos", None)
             else:
                 cur["strokePos"] = max(0.0, min(1.0, float(p)))
+        if "progIn" in updates:
+            pi = updates["progIn"]
+            if pi is None or abs(float(pi) - 1.0) < 1e-6:
+                cur.pop("progIn", None)
+            else:
+                cur["progIn"] = max(0.0, min(4.0, float(pi)))
+        if "progOut" in updates:
+            po = updates["progOut"]
+            if po is None or abs(float(po) - 1.0) < 1e-6:
+                cur.pop("progOut", None)
+            else:
+                cur["progOut"] = max(0.0, min(4.0, float(po)))
         specs[self._index] = cur
         self._node._write_pen_points(specs)
 
@@ -750,6 +777,24 @@ class PenPoint:
     @position.setter
     def position(self, value: float | None) -> None:
         self._update(position=value)
+
+    @property
+    def progIn(self) -> float:
+        r = self._read()
+        return float(r["progIn"]) if r is not None and "progIn" in r else 1.0
+
+    @progIn.setter
+    def progIn(self, value: float | None) -> None:
+        self._update(progIn=value)
+
+    @property
+    def progOut(self) -> float:
+        r = self._read()
+        return float(r["progOut"]) if r is not None and "progOut" in r else 1.0
+
+    @progOut.setter
+    def progOut(self, value: float | None) -> None:
+        self._update(progOut=value)
 
     def set(self, options: dict[str, Any] | None = None, **kwargs: Any) -> None:
         merged = dict(options or {})

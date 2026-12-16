@@ -2456,37 +2456,55 @@ export class GlyphCanvasRenderer {
             const handles = evaluatePathPenPointHandles(
                 nodes as any,
                 closed,
-                fs,
-                selectedNodes
+                fs
             );
+            const selectedPp = editor.selectedPenPoint;
             for (const h of handles) {
+                const isSelectedPp = Boolean(
+                    selectedPp &&
+                    selectedPp.contourIndex === ci &&
+                    selectedPp.nodeIndex === h.nodeIndex &&
+                    Math.abs(selectedPp.t - h.t) < 1e-4
+                );
                 const isActive =
+                    isSelectedPp ||
                     (dragging &&
                         dragging.contourIndex === ci &&
                         dragging.nodeIndex === h.nodeIndex &&
-                        Math.abs(dragging.t - h.t) < 1e-5) ||
+                        Math.abs(dragging.t - h.t) < 1e-4) ||
                     (hovered &&
                         hovered.contourIndex === ci &&
                         hovered.nodeIndex === h.nodeIndex &&
-                        Math.abs(hovered.t - h.t) < 1e-5) ||
+                        Math.abs(hovered.t - h.t) < 1e-4) ||
                     selectedNodes.has(h.nodeIndex);
 
-                // Subtle center ring on explicit pen points
-                if (h.penPointIndex !== null) {
-                    this.ctx.beginPath();
-                    this.ctx.arc(
-                        h.center.x,
-                        h.center.y,
-                        ringRadius,
-                        0,
-                        Math.PI * 2
-                    );
-                    this.ctx.strokeStyle = isActive ? accent : mutedStroke;
-                    this.ctx.lineWidth = 1.25 * invScale;
-                    this.ctx.stroke();
+                // Center ring on pen points (draggable along the segment to slide `t`)
+                const centerHot =
+                    (dragging &&
+                        dragging.contourIndex === ci &&
+                        dragging.nodeIndex === h.nodeIndex &&
+                        Math.abs(dragging.t - h.t) < 1e-4 &&
+                        dragging.side === 'center') ||
+                    (hovered &&
+                        hovered.contourIndex === ci &&
+                        hovered.nodeIndex === h.nodeIndex &&
+                        Math.abs(hovered.t - h.t) < 1e-4 &&
+                        hovered.side === 'center');
+                this.ctx.beginPath();
+                this.ctx.arc(
+                    h.center.x,
+                    h.center.y,
+                    centerHot ? ringRadius * 1.25 : ringRadius,
+                    0,
+                    Math.PI * 2
+                );
+                if (centerHot || isSelectedPp) {
+                    this.ctx.fillStyle = accent;
+                    this.ctx.fill();
                 }
-
-                if (!isActive && h.penPointIndex === null) continue;
+                this.ctx.strokeStyle = isActive ? accent : mutedStroke;
+                this.ctx.lineWidth = 1.25 * invScale;
+                this.ctx.stroke();
 
                 // Width bar spanning left <-> right
                 this.ctx.save();
@@ -2506,10 +2524,12 @@ export class GlyphCanvasRenderer {
                         (dragging &&
                             dragging.contourIndex === ci &&
                             dragging.nodeIndex === h.nodeIndex &&
+                            Math.abs(dragging.t - h.t) < 1e-4 &&
                             dragging.side === side) ||
                         (hovered &&
                             hovered.contourIndex === ci &&
                             hovered.nodeIndex === h.nodeIndex &&
+                            Math.abs(hovered.t - h.t) < 1e-4 &&
                             hovered.side === side);
                     const r = sideHot ? diamondRadius * 1.25 : diamondRadius;
                     this.ctx.beginPath();

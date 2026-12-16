@@ -1145,12 +1145,6 @@ impl SessionArena {
                         .is_some_and(|w| w.is_null() || w.as_f64().is_some_and(|n| n <= 0.0)),
                 };
 
-                if !clear_all && crate::expand_strokes::path_has_pen_points(path) {
-                    return Err(CoreError::InvalidArgument(
-                        "Cannot enable path.stroke while nodes on this path have penPoints. Clear penPoints first.".to_string(),
-                    ));
-                }
-
                 if clear_all {
                     for k in [
                         "strokeWidth",
@@ -1300,11 +1294,6 @@ impl SessionArena {
             false,
             |drawing| {
                 let path = Self::find_path_mut(drawing, shape_index)?;
-                if !parsed.is_empty() && crate::expand_strokes::stroke_settings(path).is_some() {
-                    return Err(CoreError::InvalidArgument(
-                        "Cannot add penPoints while path.stroke is enabled on this path. Clear path.stroke first.".to_string(),
-                    ));
-                }
                 let node = path.nodes.get_mut(node_index).ok_or_else(|| {
                     CoreError::NodeNotFound(format!("node index {node_index}"))
                 })?;

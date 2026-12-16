@@ -19,6 +19,8 @@ export const designspace_glyph_files_for_paths: (a: number, b: number, c: number
 export const designspace_source_files: (a: number, b: number) => [number, number, number, number];
 export const dump_layer_state_json: (a: number, b: number) => [number, number, number, number];
 export const dump_worker_cache_state_json: () => [number, number, number, number];
+export const evaluate_pen_point_handles_json: (a: number, b: number) => [number, number, number, number];
+export const expand_path_stroke_json: (a: number, b: number, c: number) => [number, number, number, number];
 export const expand_stroked_paths_json: (a: number, b: number, c: number) => [number, number, number, number];
 export const export_cached_font_as_babelfont_json: () => [number, number, number, number];
 export const filtered_boolean_fingerprints: (a: number, b: number) => [number, number, number];

@@ -92,6 +92,8 @@ pub struct PenPointSpec {
     pub height: Option<f64>,
     pub angle: Option<f64>,
     pub stroke_pos: Option<f64>,
+    pub prog_in: f64,
+    pub prog_out: f64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -100,6 +102,8 @@ struct NibState {
     height: f64,
     angle_deg: f64,
     pos: f64,
+    prog_in: f64,
+    prog_out: f64,
 }
 
 fn json_as_f64(value: &serde_json::Value) -> Option<f64> {
@@ -181,7 +185,7 @@ pub fn node_pen_points(node: &babelfont::Node) -> Vec<PenPointSpec> {
             .get("t")
             .and_then(json_as_f64)
             .filter(|v| v.is_finite())
-            .map(|v| v.clamp(0.0, 0.999999))
+            .map(|v| v.clamp(0.0, 1.0))
             .unwrap_or(0.0);
         let width = obj
             .get("width")
@@ -200,12 +204,26 @@ pub fn node_pen_points(node: &babelfont::Node) -> Vec<PenPointSpec> {
             .and_then(json_as_f64)
             .filter(|v| v.is_finite())
             .map(|v| v.clamp(0.0, 1.0));
+        let prog_in = obj
+            .get("progIn")
+            .and_then(json_as_f64)
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 4.0))
+            .unwrap_or(1.0);
+        let prog_out = obj
+            .get("progOut")
+            .and_then(json_as_f64)
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 4.0))
+            .unwrap_or(1.0);
         out.push(PenPointSpec {
             t,
             width,
             height,
             angle,
             stroke_pos,
+            prog_in,
+            prog_out,
         });
     }
     out.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
@@ -217,10 +235,9 @@ pub fn path_has_pen_points(path: &Path) -> bool {
     path.nodes.iter().any(|n| !node_pen_points(n).is_empty())
 }
 
-/// True when the path has a positive `strokeWidth` in its Glyphs 3 attributes
-/// or any node carrying Glyphs 4 `penPoints`.
+/// True when the path has a positive `strokeWidth` in its Glyphs 3/4 attributes.
 pub fn path_has_stroke(path: &Path) -> bool {
-    stroke_settings(path).is_some() || path_has_pen_points(path)
+    stroke_settings(path).is_some()
 }
 
 /// Build a closed CCW ellipse centered at `center` with radii `(rx, ry)`.
@@ -733,6 +750,21 @@ fn stroke_deterministic(skeleton: &BezPath, settings: StrokeSettings, closed: bo
     vec![bp]
 }
 
+fn base_nib_state(base: StrokeSettings) -> NibState {
+    NibState {
+        width: base.width,
+        height: if base.has_explicit_height {
+            base.height
+        } else {
+            base.width
+        },
+        angle_deg: 0.0,
+        pos: base.pos,
+        prog_in: 1.0,
+        prog_out: 1.0,
+    }
+}
+
 fn resolve_nib_state(spec: &PenPointSpec, base: StrokeSettings) -> NibState {
     let width = spec.width.unwrap_or(base.width);
     let height = spec.height.unwrap_or_else(|| {
@@ -749,6 +781,8 @@ fn resolve_nib_state(spec: &PenPointSpec, base: StrokeSettings) -> NibState {
         height,
         angle_deg,
         pos,
+        prog_in: spec.prog_in,
+        prog_out: spec.prog_out,
     }
 }
 
@@ -833,16 +867,26 @@ struct PchipChannel {
     xs: Vec<f64>,
     ys: Vec<f64>,
     ms: Vec<f64>,
+    prog_in: Vec<f64>,
+    prog_out: Vec<f64>,
     period: f64,
 }
 
-fn build_pchip_channel(xs: Vec<f64>, ys: Vec<f64>, closed_period: f64) -> PchipChannel {
+fn build_pchip_channel(
+    xs: Vec<f64>,
+    ys: Vec<f64>,
+    prog_in: Vec<f64>,
+    prog_out: Vec<f64>,
+    closed_period: f64,
+) -> PchipChannel {
     let n = xs.len();
     if n <= 1 {
         return PchipChannel {
             xs,
             ys,
             ms: vec![0.0; n],
+            prog_in,
+            prog_out,
             period: closed_period,
         };
     }
@@ -877,6 +921,8 @@ fn build_pchip_channel(xs: Vec<f64>, ys: Vec<f64>, closed_period: f64) -> PchipC
             xs,
             ys,
             ms,
+            prog_in,
+            prog_out,
             period: closed_period,
         };
     }
@@ -893,6 +939,8 @@ fn build_pchip_channel(xs: Vec<f64>, ys: Vec<f64>, closed_period: f64) -> PchipC
             xs,
             ys,
             ms: vec![ds[0], ds[0]],
+            prog_in,
+            prog_out,
             period: 0.0,
         };
     }
@@ -927,6 +975,8 @@ fn build_pchip_channel(xs: Vec<f64>, ys: Vec<f64>, closed_period: f64) -> PchipC
         xs,
         ys,
         ms,
+        prog_in,
+        prog_out,
         period: 0.0,
     }
 }
@@ -983,13 +1033,23 @@ fn eval_pchip(ch: &PchipChannel, x: f64) -> f64 {
         return ch.ys[next];
     }
     let r = ((xe - x0) / h).clamp(0.0, 1.0);
+    let d = (ch.ys[next] - ch.ys[prev]) / h;
+    let shape_slope = |m_pchip: f64, prog: f64| -> f64 {
+        if prog <= 1.0 {
+            d + (m_pchip - d) * prog.max(0.0)
+        } else {
+            m_pchip / prog
+        }
+    };
+    let m0 = shape_slope(ch.ms[prev], ch.prog_out[prev]);
+    let m1 = shape_slope(ch.ms[next], ch.prog_in[next]);
     let r2 = r * r;
     let r3 = r2 * r;
     let h00 = 2.0 * r3 - 3.0 * r2 + 1.0;
     let h10 = r3 - 2.0 * r2 + r;
     let h01 = -2.0 * r3 + 3.0 * r2;
     let h11 = r3 - r2;
-    h00 * ch.ys[prev] + h10 * h * ch.ms[prev] + h01 * ch.ys[next] + h11 * h * ch.ms[next]
+    h00 * ch.ys[prev] + h10 * h * m0 + h01 * ch.ys[next] + h11 * h * m1
 }
 
 struct NibSpline {
@@ -1014,6 +1074,8 @@ fn build_nib_spline(stops: &[(f64, NibState)], total_length: f64, closed: bool) 
     let ws: Vec<f64> = dedup.iter().map(|d| d.1.width).collect();
     let hs: Vec<f64> = dedup.iter().map(|d| d.1.height).collect();
     let ps: Vec<f64> = dedup.iter().map(|d| d.1.pos).collect();
+    let pin: Vec<f64> = dedup.iter().map(|d| d.1.prog_in).collect();
+    let pout: Vec<f64> = dedup.iter().map(|d| d.1.prog_out).collect();
     let mut angles: Vec<f64> = Vec::with_capacity(dedup.len());
     for (i, d) in dedup.iter().enumerate() {
         let mut a = d.1.angle_deg;
@@ -1030,10 +1092,10 @@ fn build_nib_spline(stops: &[(f64, NibState)], total_length: f64, closed: bool) 
     }
     let period = if closed { total_length.max(1e-6) } else { 0.0 };
     NibSpline {
-        width: build_pchip_channel(xs.clone(), ws, period),
-        height: build_pchip_channel(xs.clone(), hs, period),
-        angle_deg: build_pchip_channel(xs.clone(), angles, period),
-        pos: build_pchip_channel(xs, ps, period),
+        width: build_pchip_channel(xs.clone(), ws, pin.clone(), pout.clone(), period),
+        height: build_pchip_channel(xs.clone(), hs, pin.clone(), pout.clone(), period),
+        angle_deg: build_pchip_channel(xs.clone(), angles, pin.clone(), pout.clone(), period),
+        pos: build_pchip_channel(xs, ps, pin, pout, period),
     }
 }
 
@@ -1043,6 +1105,8 @@ fn eval_nib_spline(spline: &NibSpline, s: f64) -> NibState {
         height: eval_pchip(&spline.height, s).max(0.1),
         angle_deg: eval_pchip(&spline.angle_deg, s),
         pos: eval_pchip(&spline.pos, s).clamp(0.0, 1.0),
+        prog_in: 1.0,
+        prog_out: 1.0,
     }
 }
 
@@ -1227,7 +1291,12 @@ fn stroke_with_pen_points(
     let num_segs = segs.len();
     let arc_table = build_arc_table(&segs);
 
-    // Map each on-curve node in `path.nodes` to its segment start index.
+    // Map each on-curve node in `path.nodes` to its incoming segment index,
+    // matching Glyphs 4 `GSPenPoint` semantics:
+    // - Open path: `oc_idx == 0` has no incoming segment (ignored);
+    //   `oc_idx >= 1` owns segment `oc_idx - 1` (`t = 0` at start, `t = 1` at end).
+    // - Closed path: `Path::to_kurbo()` starts at the last on-curve node, so
+    //   `segs[oc_idx]` ends at `on_curve_nodes[oc_idx]`.
     let on_curve_nodes: Vec<&babelfont::Node> = path
         .nodes
         .iter()
@@ -1238,18 +1307,24 @@ fn stroke_with_pen_points(
     let mut interior_ts: Vec<Vec<f64>> = vec![Vec::new(); num_segs];
 
     for (oc_idx, node) in on_curve_nodes.iter().enumerate() {
+        let seg_idx = if path.closed {
+            if oc_idx < num_segs {
+                oc_idx
+            } else {
+                continue;
+            }
+        } else if oc_idx >= 1 && oc_idx - 1 < num_segs {
+            oc_idx - 1
+        } else {
+            continue;
+        };
         let pps = node_pen_points(node);
         for pp in pps {
             let nib = resolve_nib_state(&pp, settings);
-            if oc_idx < num_segs {
-                let s = arc_length_at(&arc_table, oc_idx, pp.t);
-                stops.push((s, nib));
-                if pp.t > 1e-6 && pp.t < 1.0 - 1e-6 {
-                    interior_ts[oc_idx].push(pp.t);
-                }
-            } else if !path.closed && oc_idx == num_segs {
-                // Final endpoint of open path
-                stops.push((arc_table.total_length, nib));
+            let s = arc_length_at(&arc_table, seg_idx, pp.t);
+            stops.push((s, nib));
+            if pp.t > 1e-6 && pp.t < 1.0 - 1e-6 {
+                interior_ts[seg_idx].push(pp.t);
             }
         }
     }
@@ -1257,6 +1332,20 @@ fn stroke_with_pen_points(
         return stroke_deterministic(skeleton, settings, path.closed);
     }
     stops.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    // On open paths, anchor endpoints without an explicit pen point to the path's
+    // base `StrokeSettings`, matching Glyphs 4.
+    if !path.closed {
+        let base_nib = base_nib_state(settings);
+        if stops.first().is_none_or(|(s, _)| *s > 1e-4) {
+            stops.insert(0, (0.0, base_nib));
+        }
+        if stops
+            .last()
+            .is_none_or(|(s, _)| (arc_table.total_length - *s).abs() > 1e-4)
+        {
+            stops.push((arc_table.total_length, base_nib));
+        }
+    }
     let spline = build_nib_spline(&stops, arc_table.total_length, path.closed);
 
     let mut left_groups: Vec<Vec<OffsetSeg>> = Vec::with_capacity(num_segs);
@@ -1414,28 +1503,12 @@ pub fn expand_stroked_path_with_options(
     path: &Path,
     remove_overlaps: bool,
 ) -> Result<Option<Vec<Path>>, BabelfontError> {
-    let has_pen_pts = path_has_pen_points(path);
-    let settings = match stroke_settings(path) {
-        Some(s) => s,
-        None if has_pen_pts => {
-            let fallback_w = path
-                .nodes
-                .iter()
-                .flat_map(node_pen_points)
-                .find_map(|pp| pp.width)
-                .unwrap_or(40.0);
-            StrokeSettings {
-                width: fallback_w,
-                height: fallback_w,
-                has_explicit_height: false,
-                pos: 0.5,
-                cap_start: GlyphsCap::Butt,
-                cap_end: GlyphsCap::Butt,
-                join: GlyphsJoin::Miter,
-            }
-        }
-        None => return Ok(None),
+    // In Glyphs 4, `path.attr.strokeWidth > 0` (`Kontur`) is the master switch
+    // and base stroke; `penPoints` are local overrides on top of it.
+    let Some(settings) = stroke_settings(path) else {
+        return Ok(None);
     };
+    let has_pen_pts = path_has_pen_points(path);
 
     if path.nodes.is_empty() {
         return Ok(Some(Vec::new()));
@@ -1663,6 +1736,121 @@ impl ExpandStrokes {
     }
 }
 
+/// Evaluated on-canvas handle geometry for one Glyphs 4 `GSPenPoint` on a stroked path.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PenPointHandle {
+    pub node_index: usize,
+    pub on_curve_index: usize,
+    pub seg_index: usize,
+    pub pen_point_index: usize,
+    pub t: f64,
+    pub center: [f64; 2],
+    pub left: [f64; 2],
+    pub right: [f64; 2],
+    pub tangent: [f64; 2],
+    pub width: f64,
+    pub height: f64,
+    pub angle: f64,
+    pub position: f64,
+    pub prog_in: f64,
+    pub prog_out: f64,
+}
+
+fn eval_seg_point_and_tan(seg: PathSeg, t: f64) -> (Point, Vec2) {
+    let tc = t.clamp(0.0, 1.0);
+    match seg {
+        PathSeg::Line(l) => (l.p0.lerp(l.p1, tc), unit_vec(l.p1 - l.p0)),
+        PathSeg::Quad(q) => {
+            let c = q.raise();
+            (c.eval(tc), eval_cubic_tan(c, tc))
+        }
+        PathSeg::Cubic(c) => (c.eval(tc), eval_cubic_tan(c, tc)),
+    }
+}
+
+/// Evaluate handle geometry for all explicit Glyphs 4 `penPoints` on a stroked path.
+///
+/// Returns an empty list if the path does not have `strokeWidth > 0`.
+pub fn evaluate_pen_point_handles(path: &Path) -> Vec<PenPointHandle> {
+    let Some(settings) = stroke_settings(path) else {
+        return Vec::new();
+    };
+    let Ok(skeleton) = path.to_kurbo() else {
+        return Vec::new();
+    };
+    let segs: Vec<PathSeg> = skeleton.segments().collect();
+    if segs.is_empty() {
+        return Vec::new();
+    }
+    let num_segs = segs.len();
+    let mut out = Vec::new();
+    let mut oc_idx = 0usize;
+    for (node_index, node) in path.nodes.iter().enumerate() {
+        if node.nodetype == babelfont::NodeType::OffCurve {
+            continue;
+        }
+        let this_oc = oc_idx;
+        oc_idx += 1;
+        let seg_index = if path.closed {
+            if this_oc < num_segs {
+                this_oc
+            } else {
+                continue;
+            }
+        } else if this_oc >= 1 && this_oc - 1 < num_segs {
+            this_oc - 1
+        } else {
+            continue;
+        };
+        let pps = node_pen_points(node);
+        for (pp_idx, pp) in pps.iter().enumerate() {
+            let nib = resolve_nib_state(pp, settings);
+            let (pt, tan) = eval_seg_point_and_tan(segs[seg_index], pp.t);
+            let (left, right) = nib_offset_vectors(tan, nib);
+            let lp = pt + left;
+            let rp = pt + right;
+            out.push(PenPointHandle {
+                node_index,
+                on_curve_index: this_oc,
+                seg_index,
+                pen_point_index: pp_idx,
+                t: pp.t,
+                center: [pt.x, pt.y],
+                left: [lp.x, lp.y],
+                right: [rp.x, rp.y],
+                tangent: [tan.x, tan.y],
+                width: nib.width,
+                height: nib.height,
+                angle: nib.angle_deg,
+                position: nib.pos,
+                prog_in: nib.prog_in,
+                prog_out: nib.prog_out,
+            });
+        }
+    }
+    out
+}
+
+/// JSON helper for WASM / JS callers: expand a single Babelfont `Path` JSON into
+/// a JSON array of expanded closed `Path`s (or `null` if not stroked).
+pub fn expand_path_stroke_json(path_json: &str, remove_overlaps: bool) -> Result<String, String> {
+    let path: Path =
+        serde_json::from_str(path_json).map_err(|e| format!("Invalid path JSON: {e}"))?;
+    let expanded = expand_stroked_path_with_options(&path, remove_overlaps)
+        .map_err(|e| format!("Failed to expand stroke: {e}"))?;
+    serde_json::to_string(&expanded).map_err(|e| format!("Failed to serialize contours: {e}"))
+}
+
+/// JSON helper for WASM / JS callers: evaluate pen-point handle geometry for a
+/// single Babelfont `Path` JSON.
+pub fn evaluate_pen_point_handles_json(path_json: &str) -> Result<String, String> {
+    let path: Path =
+        serde_json::from_str(path_json).map_err(|e| format!("Invalid path JSON: {e}"))?;
+    let handles = evaluate_pen_point_handles(&path);
+    serde_json::to_string(&handles).map_err(|e| format!("Failed to serialize handles: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1865,9 +2053,13 @@ mod tests {
 
     #[test]
     fn pen_points_linear_taper() {
+        // Incoming-segment ownership: node[1] owns segment 0 (node[0] -> node[1]),
+        // so t=0 is at node[0] (100, 100) and t=1 is at node[1] (400, 100).
         let mut p = make_path(&[(100.0, 100.0), (400.0, 100.0)], false, json!({"strokeWidth": 40}));
-        attach_pen_points(&mut p.nodes[0], json!([{"t": 0, "width": 20}]));
-        attach_pen_points(&mut p.nodes[1], json!([{"t": 0, "width": 100}]));
+        attach_pen_points(
+            &mut p.nodes[1],
+            json!([{"t": 0, "width": 20}, {"t": 1, "width": 100}]),
+        );
         let out = expand_stroked_path(&p).unwrap().unwrap();
         assert_eq!(out.len(), 1);
         let (x0, y0, x1, y1) = bbox(&out);
@@ -1878,11 +2070,24 @@ mod tests {
     }
 
     #[test]
+    fn pen_points_require_stroke_width_like_glyphs4() {
+        let mut p = make_path(&[(100.0, 100.0), (400.0, 100.0)], false, json!({}));
+        attach_pen_points(&mut p.nodes[1], json!([{"t": 0.5, "width": 80}]));
+        assert!(expand_stroked_path(&p).unwrap().is_none());
+        assert!(evaluate_pen_point_handles(&p).is_empty());
+    }
+
+    #[test]
     fn pen_points_broad_nib_angle_matches_glyphs4() {
         // Glyphs 4.1.1 benchmark: w=80, a=30° on (100,100)->(400,100) gives corners at (80.0, 134.6) and (120.0, 65.4)
         let mut p = make_path(&[(100.0, 100.0), (400.0, 100.0)], false, json!({"strokeWidth": 40}));
-        attach_pen_points(&mut p.nodes[0], json!([{"t": 0, "width": 80, "height": 20, "angle": 30}]));
-        attach_pen_points(&mut p.nodes[1], json!([{"t": 0, "width": 80, "height": 20, "angle": 30}]));
+        attach_pen_points(
+            &mut p.nodes[1],
+            json!([
+                {"t": 0, "width": 80, "height": 20, "angle": 30},
+                {"t": 1, "width": 80, "height": 20, "angle": 30}
+            ]),
+        );
         let out = expand_stroked_path(&p).unwrap().unwrap();
         assert_eq!(out.len(), 1);
         let (x0, y0, x1, y1) = bbox(&out);
@@ -1893,29 +2098,46 @@ mod tests {
     }
 
     #[test]
-    fn pen_points_mid_segment_swell() {
+    fn pen_points_mid_segment_swell_anchors_to_base_stroke_width() {
+        // Only one pen point at t=0.5 on node[1]: start and end anchor to strokeWidth=20.
         let mut p = make_path(&[(100.0, 100.0), (400.0, 100.0)], false, json!({"strokeWidth": 20}));
         attach_pen_points(
-            &mut p.nodes[0],
-            json!([{"t": 0, "width": 20}, {"t": 0.5, "width": 120}]),
+            &mut p.nodes[1],
+            json!([{"t": 0.5, "width": 120, "progIn": 0.5, "progOut": 0.5}]),
         );
-        attach_pen_points(&mut p.nodes[1], json!([{"t": 0, "width": 20}]));
         let out = expand_stroked_path(&p).unwrap().unwrap();
         assert_eq!(out.len(), 1);
         let (_, y0, _, y1) = bbox(&out);
         assert!((y0 - 40.0).abs() < 0.5, "y0={y0}");
         assert!((y1 - 160.0).abs() < 0.5, "y1={y1}");
+        let handles = evaluate_pen_point_handles(&p);
+        assert_eq!(handles.len(), 1);
+        assert!((handles[0].center[0] - 250.0).abs() < 0.5);
+        assert!((handles[0].prog_in - 0.5).abs() < 1e-6);
+        assert!((handles[0].prog_out - 0.5).abs() < 1e-6);
     }
 
     #[test]
     fn pen_points_variable_font_topology_identical_across_stations() {
         let mut thin = make_cubic_path(json!({"strokeWidth": 24, "lineCapStart": 1, "lineCapEnd": 1}));
-        attach_pen_points(&mut thin.nodes[0], json!([{"t": 0, "width": 16, "angle": 20}, {"t": 0.5, "width": 44, "angle": 35}]));
-        attach_pen_points(&mut thin.nodes[3], json!([{"t": 0, "width": 18, "angle": 15}]));
+        attach_pen_points(
+            &mut thin.nodes[3],
+            json!([
+                {"t": 0, "width": 16, "angle": 20},
+                {"t": 0.5, "width": 44, "angle": 35},
+                {"t": 1, "width": 18, "angle": 15}
+            ]),
+        );
 
         let mut bold = make_cubic_path(json!({"strokeWidth": 100, "lineCapStart": 1, "lineCapEnd": 1}));
-        attach_pen_points(&mut bold.nodes[0], json!([{"t": 0, "width": 60, "angle": 30}, {"t": 0.5, "width": 160, "angle": 45}]));
-        attach_pen_points(&mut bold.nodes[3], json!([{"t": 0, "width": 70, "angle": 25}]));
+        attach_pen_points(
+            &mut bold.nodes[3],
+            json!([
+                {"t": 0, "width": 60, "angle": 30},
+                {"t": 0.5, "width": 160, "angle": 45},
+                {"t": 1, "width": 70, "angle": 25}
+            ]),
+        );
 
         let out_thin = expand_stroked_path(&thin).unwrap().unwrap();
         let out_bold = expand_stroked_path(&bold).unwrap().unwrap();

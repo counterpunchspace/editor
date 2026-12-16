@@ -6,6 +6,7 @@ import {
     type PenPointHandleGeometry,
     evaluatePathPenPointHandles,
     expandStrokedPathContours,
+    pathHasStrokeFlag,
     readNodePenPoints
 } from '../path-stroke';
 import {
@@ -2584,15 +2585,22 @@ export class OutlineEditor {
         this.glyphCanvas?.render?.();
     }
     private getSelectedPathShapeIndexes(currentDrawing: any): number[] {
-        return [
-            ...new Set(
-                this.selectedPoints
-                    .map((point) => point.contourIndex)
-                    .filter((index) =>
-                        Boolean(currentDrawing.shapes?.[index]?.isPath?.())
-                    )
-            )
-        ];
+        const indexes = new Set<number>(
+            this.selectedPoints
+                .map((point) => point.contourIndex)
+                .filter((index) =>
+                    Boolean(currentDrawing.shapes?.[index]?.isPath?.())
+                )
+        );
+        if (
+            this.selectedPenPoint &&
+            currentDrawing.shapes?.[
+                this.selectedPenPoint.contourIndex
+            ]?.isPath?.()
+        ) {
+            indexes.add(this.selectedPenPoint.contourIndex);
+        }
+        return [...indexes];
     }
     private getActiveDrawingSourceTargets(): {
         activeDrawingId: string | null;
@@ -2685,7 +2693,6 @@ export class OutlineEditor {
                         const shape = drawing.shapes?.[shapeIndex];
                         if (!shape?.isPath?.()) continue;
                         const path = shape.asPath();
-                        if (patch !== null && path._hasAnyPenPoints()) continue;
                         path._applyStrokePatch(patch);
                         didChange = true;
                     }
@@ -2743,8 +2750,7 @@ export class OutlineEditor {
                         const shape = shapes[i];
                         if (!shape?.isPath?.()) continue;
                         const path = shape.asPath();
-                        if (!path.stroke.enabled && !path._hasAnyPenPoints())
-                            continue;
+                        if (!path.stroke.enabled) continue;
                         const nodes = (path.nodes || []).map(
                             (n: {
                                 x: number;
@@ -2837,8 +2843,43 @@ export class OutlineEditor {
         return true;
     }
     /**
-     * Add, update, or clear the `t = 0` Glyphs 4 pen point on the currently
-     * selected on-curve nodes (and matching indices on linked drawings).
+     * Resolve the Glyphs 4 `(ownerNodeIndex, t)` storage slot for a pen point
+     * sitting directly on `nodeIndex`:
+     * - On closed paths or `ocIdx >= 1` on open paths: `(nodeIndex, 1.0)` (end of incoming segment).
+     * - On `ocIdx == 0` of an open path (start node, no incoming segment): `(secondOnCurveNodeIndex, 0.0)`.
+     */
+    resolveNodePenPointAnchor(
+        path: {
+            closed?: boolean;
+            nodes?: Array<{ nodetype: string }>;
+        },
+        nodeIndex: number
+    ): { ownerNodeIndex: number; t: number } | null {
+        const nodes = path.nodes || [];
+        const node = nodes[nodeIndex];
+        if (!node || node.nodetype === 'OffCurve') return null;
+        if (path.closed !== false) {
+            return { ownerNodeIndex: nodeIndex, t: 1 };
+        }
+        let firstOn = -1;
+        let secondOn = -1;
+        for (let i = 0; i < nodes.length; i++) {
+            if (nodes[i].nodetype !== 'OffCurve') {
+                if (firstOn < 0) firstOn = i;
+                else {
+                    secondOn = i;
+                    break;
+                }
+            }
+        }
+        if (nodeIndex === firstOn) {
+            return secondOn >= 0 ? { ownerNodeIndex: secondOn, t: 0 } : null;
+        }
+        return { ownerNodeIndex: nodeIndex, t: 1 };
+    }
+    /**
+     * Add, update, or clear a Glyphs 4 pen point on the active `selectedPenPoint`
+     * or on the currently selected on-curve nodes of a stroked path.
      */
     setSelectedNodesPenPoint(
         patch: {
@@ -2846,6 +2887,8 @@ export class OutlineEditor {
             height?: number | null;
             angle?: number | null;
             position?: number | null;
+            progIn?: number | null;
+            progOut?: number | null;
         } | null
     ): boolean {
         if (this._keyboardPreviewCommitState?.kind === 'pending')
@@ -2853,14 +2896,42 @@ export class OutlineEditor {
         const ctx = this.getActiveDrawingContext();
         const drawingData = this.getCurrentDrawingDataFromStack();
         if (!ctx || drawingData?.isInterpolated) return false;
-        const targets = this.selectedPoints.filter((pt) => {
-            const shape = ctx.drawing.shapes?.[pt.contourIndex];
-            if (!shape?.isPath?.()) return false;
-            const path = shape.asPath();
-            if (patch !== null && path.stroke.enabled) return false;
-            const node = path.nodes?.[pt.nodeIndex];
-            return Boolean(node && node.nodetype !== 'OffCurve');
-        });
+
+        const targets: Array<{
+            contourIndex: number;
+            ownerNodeIndex: number;
+            t: number;
+        }> = [];
+        if (this.selectedPenPoint) {
+            const shape =
+                ctx.drawing.shapes?.[this.selectedPenPoint.contourIndex];
+            if (shape?.isPath?.() && shape.asPath().stroke.enabled) {
+                targets.push({
+                    contourIndex: this.selectedPenPoint.contourIndex,
+                    ownerNodeIndex: this.selectedPenPoint.nodeIndex,
+                    t: this.selectedPenPoint.t
+                });
+            }
+        }
+        if (!targets.length) {
+            for (const pt of this.selectedPoints) {
+                const shape = ctx.drawing.shapes?.[pt.contourIndex];
+                if (!shape?.isPath?.()) continue;
+                const path = shape.asPath();
+                if (!path.stroke.enabled) continue;
+                const anchor = this.resolveNodePenPointAnchor(
+                    path,
+                    pt.nodeIndex
+                );
+                if (anchor) {
+                    targets.push({
+                        contourIndex: pt.contourIndex,
+                        ownerNodeIndex: anchor.ownerNodeIndex,
+                        t: anchor.t
+                    });
+                }
+            }
+        }
         if (!targets.length) return false;
         const currentGlyph = ctx.glyph;
         const drawings = [ctx.drawing, ...ctx.linkedDrawings];
@@ -2874,30 +2945,31 @@ export class OutlineEditor {
             changed = this.withSyncTransaction(label, () => {
                 let didChange = false;
                 for (const drawing of drawings) {
-                    for (const { contourIndex, nodeIndex } of targets) {
+                    for (const { contourIndex, ownerNodeIndex, t } of targets) {
                         const shape = drawing.shapes?.[contourIndex];
                         if (!shape?.isPath?.()) continue;
                         const path = shape.asPath();
-                        const node = path.nodes?.[nodeIndex];
+                        const node = path.nodes?.[ownerNodeIndex];
                         if (!node || node.nodetype === 'OffCurve') continue;
+                        const existing = node.penPoints.find(
+                            (pp: { t: number }) => Math.abs(pp.t - t) < 1e-4
+                        );
                         if (patch === null) {
-                            const pp = node.penPoint;
-                            if (pp) {
-                                pp.remove();
+                            if (existing) {
+                                existing.remove();
                                 didChange = true;
                             }
+                        } else if (existing) {
+                            existing.set(patch);
+                            didChange = true;
                         } else {
-                            const existing = node.penPoint;
-                            if (existing) {
-                                existing.set(patch);
-                            } else {
-                                node.addPenPoint({ t: 0, ...patch });
-                            }
+                            node.addPenPoint({ t, ...patch });
                             didChange = true;
                         }
                     }
                 }
                 if (!didChange) return false;
+                if (patch === null) this.selectedPenPoint = null;
                 this.syncCurrentExactDrawingDataFromModel();
                 this.commitStructuralOutlineChange(label, {
                     reuseTransaction: true,
@@ -2919,11 +2991,75 @@ export class OutlineEditor {
         this.glyphCanvas.render();
         return true;
     }
+    /**
+     * Insert a new Glyphs 4 pen point at `(contourIndex, ownerNodeIndex, t)` on
+     * a stroked path and select it.
+     */
+    addPenPointAtSegmentParam(
+        contourIndex: number,
+        ownerNodeIndex: number,
+        t: number
+    ): boolean {
+        const ctx = this.getActiveDrawingContext();
+        const drawingData = this.getCurrentDrawingDataFromStack();
+        if (!ctx || drawingData?.isInterpolated) return false;
+        const shape = ctx.drawing.shapes?.[contourIndex];
+        if (!shape?.isPath?.()) return false;
+        const path = shape.asPath();
+        if (!path.stroke.enabled) return false;
+        const baseW = path.stroke.width ?? 40;
+        const tc = Math.round(Math.max(0, Math.min(1, t)) * 1000) / 1000;
+        const currentGlyph = ctx.glyph;
+        const drawings = [ctx.drawing, ...ctx.linkedDrawings];
+        const label = 'Add pen point';
+        if (!this.checkOutlineWriteAllowed(label)) return false;
+        try {
+            this.withSyncTransaction(label, () => {
+                for (const drawing of drawings) {
+                    const sh = drawing.shapes?.[contourIndex];
+                    if (!sh?.isPath?.()) continue;
+                    const nd = sh.asPath().nodes?.[ownerNodeIndex];
+                    if (!nd || nd.nodetype === 'OffCurve') continue;
+                    nd.addPenPoint({ t: tc, width: baseW });
+                }
+                this.selectedPenPoint = {
+                    contourIndex,
+                    nodeIndex: ownerNodeIndex,
+                    t: tc
+                };
+                this.selectedPoints = [];
+                this.selectedAnchors = [];
+                this.selectedComponents = [];
+                this.selectedGuideHandle = null;
+                this.syncCurrentExactDrawingDataFromModel();
+                this.commitStructuralOutlineChange(label, {
+                    reuseTransaction: true,
+                    layerTargets: normalizeWorkerReplayTargets(
+                        drawings.map((drawing) => ({
+                            glyphName: currentGlyph.name,
+                            layerId: String(drawing?.id || '')
+                        }))
+                    )
+                });
+            });
+        } catch (error) {
+            recoverRefusedEdit(this, error);
+            return false;
+        }
+        this.glyphCanvas.updatePropertyPanel();
+        this.glyphCanvas.render();
+        return true;
+    }
+    selectedPenPoint: {
+        contourIndex: number;
+        nodeIndex: number;
+        t: number;
+    } | null = null;
     hoveredPenPointHandle: {
         contourIndex: number;
         nodeIndex: number;
         penPointIndex: number | null;
-        side: 'left' | 'right';
+        side: 'left' | 'right' | 'center';
         t: number;
         handle: PenPointHandleGeometry;
     } | null = null;
@@ -2931,7 +3067,8 @@ export class OutlineEditor {
         contourIndex: number;
         nodeIndex: number;
         penPointIndex: number | null;
-        side: 'left' | 'right';
+        side: 'left' | 'right' | 'center';
+        origT: number;
         t: number;
         center: { x: number; y: number };
         tangent: { x: number; y: number };
@@ -2939,7 +3076,9 @@ export class OutlineEditor {
         origHeight: number | null;
         origPos: number;
         origAngle: number;
-        mode: 'width' | 'asymmetric' | 'angle';
+        origProgIn: number;
+        origProgOut: number;
+        mode: 'width' | 'asymmetric' | 'angle' | 'slide';
         lastWidth: number;
         lastPos: number;
         lastAngle: number;
@@ -2971,15 +3110,10 @@ export class OutlineEditor {
                     const closed = Boolean(shape.closed ?? shape.Path?.closed);
                     const fs =
                         shape.format_specific ?? shape.Path?.format_specific;
-                    const extra = new Set<number>();
-                    for (const sp of this.selectedPoints) {
-                        if (sp.contourIndex === ci) extra.add(sp.nodeIndex);
-                    }
                     const handles = evaluatePathPenPointHandles(
                         nodes,
                         closed,
-                        fs,
-                        extra
+                        fs
                     );
                     for (const h of handles) {
                         for (const side of ['left', 'right'] as const) {
@@ -2992,6 +3126,24 @@ export class OutlineEditor {
                                     nodeIndex: h.nodeIndex,
                                     penPointIndex: h.penPointIndex,
                                     side,
+                                    t: h.t,
+                                    handle: h
+                                };
+                            }
+                        }
+                        // Allow grabbing the center ring of mid-segment pen points to slide `t`
+                        if (h.t > 0.02 && h.t < 0.98) {
+                            const dc = Math.hypot(
+                                glyphX - h.center.x,
+                                glyphY - h.center.y
+                            );
+                            if (dc < bestDist) {
+                                bestDist = dc;
+                                next = {
+                                    contourIndex: ci,
+                                    nodeIndex: h.nodeIndex,
+                                    penPointIndex: h.penPointIndex,
+                                    side: 'center',
                                     t: h.t,
                                     handle: h
                                 };
@@ -3013,11 +3165,14 @@ export class OutlineEditor {
     private beginPenPointDrag(e: MouseEvent): void {
         const hit = this.hoveredPenPointHandle;
         if (!hit) return;
-        const mode: 'width' | 'asymmetric' | 'angle' = e.altKey
-            ? 'angle'
-            : e.shiftKey
-              ? 'asymmetric'
-              : 'width';
+        const mode: 'width' | 'asymmetric' | 'angle' | 'slide' =
+            hit.side === 'center'
+                ? 'slide'
+                : e.altKey
+                  ? 'angle'
+                  : e.shiftKey
+                    ? 'asymmetric'
+                    : 'width';
         const currentDrawingData = this.getCurrentDrawingDataFromStack();
         const shape = currentDrawingData?.shapes?.[hit.contourIndex] as any;
         const node = (shape?.nodes || shape?.Path?.nodes)?.[hit.nodeIndex];
@@ -3029,6 +3184,7 @@ export class OutlineEditor {
             nodeIndex: hit.nodeIndex,
             penPointIndex: hit.penPointIndex,
             side: hit.side,
+            origT: hit.t,
             t: hit.t,
             center: hit.handle.center,
             tangent: hit.handle.tangent,
@@ -3036,17 +3192,84 @@ export class OutlineEditor {
             origHeight: existingPp?.height ?? null,
             origPos: hit.handle.position,
             origAngle: hit.handle.angle,
+            origProgIn: hit.handle.progIn ?? 1,
+            origProgOut: hit.handle.progOut ?? 1,
             mode,
             lastWidth: hit.handle.width,
             lastPos: hit.handle.position,
             lastAngle: hit.handle.angle,
             moved: false
         };
-        this.selectedPoints = [
-            { contourIndex: hit.contourIndex, nodeIndex: hit.nodeIndex }
-        ];
+        this.selectedPenPoint = {
+            contourIndex: hit.contourIndex,
+            nodeIndex: hit.nodeIndex,
+            t: hit.t
+        };
+        this.selectedPoints = [];
+        this.selectedAnchors = [];
+        this.selectedComponents = [];
+        this.selectedGuideHandle = null;
         this.glyphCanvas.updatePropertyPanel();
         this.glyphCanvas.render();
+    }
+    private projectPointOntoIncomingSegment(
+        nodes: Array<{ x: number; y: number; nodetype: string }>,
+        closed: boolean,
+        endNodeIndex: number,
+        gx: number,
+        gy: number
+    ): number {
+        const n = nodes.length;
+        if (n < 2) return 0.5;
+        // Walk backward from endNodeIndex to find the previous on-curve node & off-curves
+        const offs: Array<{ x: number; y: number }> = [];
+        let startIdx = -1;
+        for (let step = 1; step <= n; step++) {
+            const idx = closed
+                ? (endNodeIndex - step + n) % n
+                : endNodeIndex - step;
+            if (idx < 0) break;
+            if (nodes[idx].nodetype === 'OffCurve') {
+                offs.unshift({ x: nodes[idx].x, y: nodes[idx].y });
+            } else {
+                startIdx = idx;
+                break;
+            }
+        }
+        if (startIdx < 0) return 0.5;
+        const p0 = nodes[startIdx];
+        const p1 = nodes[endNodeIndex];
+        let bestT = 0.5;
+        let bestD2 = Infinity;
+        const STEPS = 48;
+        for (let i = 0; i <= STEPS; i++) {
+            const t = i / STEPS;
+            let px: number;
+            let py: number;
+            if (offs.length === 2) {
+                const u = 1 - t;
+                px =
+                    u * u * u * p0.x +
+                    3 * u * u * t * offs[0].x +
+                    3 * u * t * t * offs[1].x +
+                    t * t * t * p1.x;
+                py =
+                    u * u * u * p0.y +
+                    3 * u * u * t * offs[0].y +
+                    3 * u * t * t * offs[1].y +
+                    t * t * t * p1.y;
+            } else {
+                px = p0.x + (p1.x - p0.x) * t;
+                py = p0.y + (p1.y - p0.y) * t;
+            }
+            const d2 = (px - gx) ** 2 + (py - gy) ** 2;
+            if (d2 < bestD2) {
+                bestD2 = d2;
+                bestT = t;
+            }
+        }
+        const snapped = bestT < 0.015 ? 0 : bestT > 0.985 ? 1 : bestT;
+        return Math.round(Math.max(0, Math.min(1, snapped)) * 1000) / 1000;
     }
     private handlePenPointDrag(e: MouseEvent): void {
         const drag = this.draggingPenPoint;
@@ -3055,81 +3278,111 @@ export class OutlineEditor {
         this.glyphCanvas.mouseX = e.clientX - rect.left;
         this.glyphCanvas.mouseY = e.clientY - rect.top;
         const { glyphX, glyphY } = this.transformMouseToComponentSpace();
-        const vx = glyphX - drag.center.x;
-        const vy = glyphY - drag.center.y;
-        const nx = -drag.tangent.y;
-        const ny = drag.tangent.x;
-        const sign = drag.side === 'left' ? 1 : -1;
 
+        const currentDrawingData = this.getCurrentDrawingDataFromStack();
+        const shape = currentDrawingData?.shapes?.[drag.contourIndex] as any;
+        const nodes = shape?.nodes || shape?.Path?.nodes;
+        const node = nodes?.[drag.nodeIndex];
+
+        let nextT = drag.t;
         let nextW = drag.origWidth;
         let nextPos = drag.origPos;
         let nextAngle = drag.origAngle;
 
-        if (drag.mode === 'angle' || e.altKey) {
-            const baseAngle = Math.atan2(ny * sign, nx * sign);
-            const curAngle = Math.atan2(vy, vx);
-            let deg = ((curAngle - baseAngle) * 180) / Math.PI;
-            while (deg > 180) deg -= 360;
-            while (deg < -180) deg += 360;
-            if (e.shiftKey) deg = Math.round(deg / 15) * 15;
-            nextAngle = Math.round(deg * 10) / 10;
+        if (drag.mode === 'slide') {
+            if (Array.isArray(nodes)) {
+                const closed = Boolean(shape?.closed ?? shape?.Path?.closed);
+                nextT = this.projectPointOntoIncomingSegment(
+                    nodes,
+                    closed,
+                    drag.nodeIndex,
+                    glyphX,
+                    glyphY
+                );
+            }
         } else {
-            const rad = (drag.origAngle * Math.PI) / 180;
-            const ca = Math.cos(rad);
-            const sa = Math.sin(rad);
-            const dx = nx * ca - ny * sa;
-            const dy = nx * sa + ny * ca;
-            const proj = (vx * dx + vy * dy) * sign;
-            if (drag.mode === 'asymmetric' || e.shiftKey) {
-                const otherDist =
-                    drag.side === 'left'
-                        ? drag.origWidth * (1 - drag.origPos)
-                        : drag.origWidth * drag.origPos;
-                const thisDist = Math.max(0, proj);
-                nextW = Math.max(
-                    1,
-                    Math.round((thisDist + otherDist) * 10) / 10
-                );
-                nextPos =
-                    drag.side === 'left'
-                        ? Math.max(0, Math.min(1, thisDist / nextW))
-                        : Math.max(0, Math.min(1, otherDist / nextW));
-                nextPos = Math.round(nextPos * 1000) / 1000;
+            const vx = glyphX - drag.center.x;
+            const vy = glyphY - drag.center.y;
+            const nx = -drag.tangent.y;
+            const ny = drag.tangent.x;
+            const sign = drag.side === 'left' ? 1 : -1;
+
+            if (drag.mode === 'angle' || e.altKey) {
+                const baseAngle = Math.atan2(ny * sign, nx * sign);
+                const curAngle = Math.atan2(vy, vx);
+                let deg = ((curAngle - baseAngle) * 180) / Math.PI;
+                while (deg > 180) deg -= 360;
+                while (deg < -180) deg += 360;
+                if (e.shiftKey) deg = Math.round(deg / 15) * 15;
+                nextAngle = Math.round(deg * 10) / 10;
             } else {
-                const ratio =
-                    drag.side === 'left'
-                        ? Math.max(0.05, drag.origPos)
-                        : Math.max(0.05, 1 - drag.origPos);
-                nextW = Math.max(
-                    1,
-                    Math.round((Math.max(0.5, proj) / ratio) * 10) / 10
-                );
+                const rad = (drag.origAngle * Math.PI) / 180;
+                const ca = Math.cos(rad);
+                const sa = Math.sin(rad);
+                const dx = nx * ca - ny * sa;
+                const dy = nx * sa + ny * ca;
+                const proj = (vx * dx + vy * dy) * sign;
+                if (drag.mode === 'asymmetric' || e.shiftKey) {
+                    const otherDist =
+                        drag.side === 'left'
+                            ? drag.origWidth * (1 - drag.origPos)
+                            : drag.origWidth * drag.origPos;
+                    const thisDist = Math.max(0, proj);
+                    nextW = Math.max(
+                        1,
+                        Math.round((thisDist + otherDist) * 10) / 10
+                    );
+                    nextPos =
+                        drag.side === 'left'
+                            ? Math.max(0, Math.min(1, thisDist / nextW))
+                            : Math.max(0, Math.min(1, otherDist / nextW));
+                    nextPos = Math.round(nextPos * 1000) / 1000;
+                } else {
+                    const ratio =
+                        drag.side === 'left'
+                            ? Math.max(0.05, drag.origPos)
+                            : Math.max(0.05, 1 - drag.origPos);
+                    nextW = Math.max(
+                        1,
+                        Math.round((Math.max(0.5, proj) / ratio) * 10) / 10
+                    );
+                }
             }
         }
 
+        const prevT = drag.t;
+        drag.t = nextT;
         drag.lastWidth = nextW;
         drag.lastPos = nextPos;
         drag.lastAngle = nextAngle;
         drag.moved = true;
+        if (this.selectedPenPoint) {
+            this.selectedPenPoint = {
+                contourIndex: drag.contourIndex,
+                nodeIndex: drag.nodeIndex,
+                t: nextT
+            };
+        }
 
         // Live preview mutation directly on currentDrawingData
-        const currentDrawingData = this.getCurrentDrawingDataFromStack();
-        const shape = currentDrawingData?.shapes?.[drag.contourIndex] as any;
-        const node = (shape?.nodes || shape?.Path?.nodes)?.[drag.nodeIndex];
         if (node) {
             const existing = readNodePenPoints(node.format_specific);
             const nextSpec: Record<string, number> = {
-                t: drag.t,
+                t: nextT,
                 width: nextW
             };
             if (drag.origHeight !== null) nextSpec.height = drag.origHeight;
             if (Math.abs(nextAngle) > 1e-4) nextSpec.angle = nextAngle;
             if (Math.abs(nextPos - 0.5) > 1e-4) nextSpec.strokePos = nextPos;
+            if (Math.abs(drag.origProgIn - 1) > 1e-4)
+                nextSpec.progIn = drag.origProgIn;
+            if (Math.abs(drag.origProgOut - 1) > 1e-4)
+                nextSpec.progOut = drag.origProgOut;
             const updated = existing.map((s) => ({ ...s })) as Array<
                 Record<string, number>
             >;
             const idx = updated.findIndex(
-                (s) => Math.abs((s.t ?? 0) - drag.t) < 1e-5
+                (s) => Math.abs((s.t ?? 0) - prevT) < 1e-4
             );
             if (idx >= 0) updated[idx] = nextSpec;
             else updated.push(nextSpec);
@@ -3174,14 +3427,22 @@ export class OutlineEditor {
                         t: drag.t,
                         width: drag.lastWidth,
                         angle: drag.lastAngle,
-                        position: drag.lastPos
+                        position: drag.lastPos,
+                        progIn: drag.origProgIn,
+                        progOut: drag.origProgOut
                     };
                     const existing = node.penPoints.find(
-                        (pp: { t: number }) => Math.abs(pp.t - drag.t) < 1e-5
+                        (pp: { t: number }) =>
+                            Math.abs(pp.t - drag.origT) < 1e-4
                     );
                     if (existing) existing.set(patch);
                     else node.addPenPoint(patch);
                 }
+                this.selectedPenPoint = {
+                    contourIndex: drag.contourIndex,
+                    nodeIndex: drag.nodeIndex,
+                    t: drag.t
+                };
                 this.syncCurrentExactDrawingDataFromModel();
                 this.commitStructuralOutlineChange(label, {
                     reuseTransaction: true,
@@ -11259,6 +11520,41 @@ export class OutlineEditor {
             this.beginPenPointDrag(e);
             return;
         }
+        if (
+            e.altKey &&
+            !e.metaKey &&
+            !e.ctrlKey &&
+            this.hoveredPathSegment &&
+            !this.hoveredPointIndex
+        ) {
+            const seg = this.hoveredPathSegment;
+            const currentDrawingData = this.getCurrentDrawingDataFromStack();
+            const shape = currentDrawingData?.shapes?.[seg.shapeIndex] as any;
+            const fs = shape?.format_specific ?? shape?.Path?.format_specific;
+            const nodes = shape?.nodes || shape?.Path?.nodes;
+            if (pathHasStrokeFlag(fs) && Array.isArray(nodes)) {
+                const closed = Boolean(shape?.closed ?? shape?.Path?.closed);
+                const { glyphX, glyphY } =
+                    this.transformMouseToComponentSpace();
+                const t = this.projectPointOntoIncomingSegment(
+                    nodes,
+                    closed,
+                    seg.endNodeIndex,
+                    glyphX,
+                    glyphY
+                );
+                if (
+                    this.addPenPointAtSegmentParam(
+                        seg.shapeIndex,
+                        seg.endNodeIndex,
+                        t
+                    )
+                ) {
+                    return;
+                }
+            }
+        }
+        this.selectedPenPoint = null;
         if (this.hoveredTransientAnchor) {
             this.selectedGuideHandle = null;
             this.selectedSidebearingHandle = null;
@@ -19655,6 +19951,11 @@ export class OutlineEditor {
         }
         // Handle Delete/Backspace for structural selection deletion.
         if (e.key === 'Delete' || e.key === 'Backspace') {
+            if (this.selectedPenPoint) {
+                e.preventDefault();
+                this.setSelectedNodesPenPoint(null);
+                return;
+            }
             if (
                 this.selectedPoints.length > 0 ||
                 this.selectedAnchors.length > 0 ||

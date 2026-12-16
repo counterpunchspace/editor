@@ -11056,6 +11056,21 @@ fn resolve_outline_font_for_missing(missing: &[String]) -> Result<Arc<babelfont:
 }
 
 #[wasm_bindgen]
+pub fn expand_path_stroke_json(
+    path_json: &str,
+    remove_overlaps: bool,
+) -> Result<String, JsValue> {
+    counterpunch_core::expand_strokes::expand_path_stroke_json(path_json, remove_overlaps)
+        .map_err(|e| JsValue::from_str(&e))
+}
+
+#[wasm_bindgen]
+pub fn evaluate_pen_point_handles_json(path_json: &str) -> Result<String, JsValue> {
+    counterpunch_core::expand_strokes::evaluate_pen_point_handles_json(path_json)
+        .map_err(|e| JsValue::from_str(&e))
+}
+
+#[wasm_bindgen]
 pub fn get_glyphs_outlines(
     glyph_names_json: &str,
     location_json: &str,
