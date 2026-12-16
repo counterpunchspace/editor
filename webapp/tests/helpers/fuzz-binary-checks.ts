@@ -2773,7 +2773,7 @@ export async function collectBinaryFacts(
                 // Boot the isolated worker before seeding so WASM startup
                 // doesn't widen the window for a concurrent CT-186 reset.
                 await w.fullFontCompilation.initialize?.();
-                for (let attempt = 0; attempt < 3; attempt++) {
+                for (let attempt = 0; attempt < 6; attempt++) {
                     // `seedWorkerDocumentSet` transfers and detaches `bytes.buffer`
                     // via postMessage transferList; slice on every attempt so
                     // `_encodedDocCache` is never detached (FH-60).
@@ -2792,10 +2792,11 @@ export async function collectBinaryFacts(
                     if (
                         w.fullFontCompilation.workerDocCacheState?.kind ===
                             'unseeded' &&
-                        attempt < 2
+                        attempt < 5
                     ) {
                         // CW-230: Clean CT-186 reset superseded this seed;
                         // re-seed (never retry `'poisoned'`).
+                        await new Promise((r) => setTimeout(r, 50));
                         continue;
                     }
                     w.fullFontCompilation.setCompileFeatureOverlay('');
@@ -2810,8 +2811,9 @@ export async function collectBinaryFacts(
                         if (
                             w.fullFontCompilation.workerDocCacheState?.kind ===
                                 'unseeded' &&
-                            attempt < 2
+                            attempt < 5
                         ) {
+                            await new Promise((r) => setTimeout(r, 50));
                             continue;
                         }
                         throw error;
