@@ -4562,11 +4562,7 @@ test.describe('cloud collaboration fuzz', () => {
                             session: cachedMainRoomSession,
                             ...(fallbackScoped
                                 ? { scopedDocIds: fallbackScoped }
-                                : {}),
-                            initialRooms:
-                                baseline && allDocsInBaseline
-                                    ? baseline.rooms
-                                    : null
+                                : {})
                         }
                     ));
                 }
