@@ -7251,6 +7251,133 @@ select.glyph-property-input {
         'opsz' 24;
 }
 
+.glyph-path-stroke-cell {
+    padding: 4px 6px;
+}
+
+.glyph-path-stroke-row {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+}
+
+.glyph-path-stroke-details {
+    display: flex;
+    align-items: center;
+    margin-left: 6px;
+}
+
+.glyph-path-stroke-group {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+}
+
+.glyph-path-stroke-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.glyph-path-stroke-mini-row {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+}
+
+.glyph-path-stroke-sublabel {
+    font-size: 9px;
+    font-weight: 600;
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
+    color: var(--text-secondary);
+    line-height: 1;
+    user-select: none;
+    text-align: right;
+}
+
+.glyph-path-stroke-input {
+    width: 38px;
+    height: 16px;
+    padding: 0 3px;
+    border: 1px solid var(--border-primary);
+    border-radius: 3px;
+    background: var(--background-primary);
+    color: var(--text-primary);
+    font-family: var(--font-families-mono);
+    font-size: 10px;
+    text-align: center;
+    box-sizing: border-box;
+}
+
+.glyph-path-stroke-input:disabled {
+    opacity: 0.45;
+}
+
+.glyph-path-stroke-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 20px;
+    height: 16px;
+    padding: 0;
+    border: 1px solid var(--border-primary);
+    border-radius: 3px;
+    background: var(--background-secondary);
+    color: var(--text-secondary);
+    cursor: pointer;
+    box-sizing: border-box;
+}
+
+.glyph-path-stroke-btn:hover {
+    background: var(--background-hover);
+    color: var(--text-primary);
+}
+
+.glyph-path-stroke-btn.is-active {
+    background: var(--font-context-focused-bg);
+    color: var(--font-context-focused-text);
+    border-color: var(--font-context-focused-bg);
+}
+
+.glyph-path-stroke-link {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 16px;
+    height: 34px;
+    padding: 0;
+    border: 1px solid var(--border-primary);
+    border-radius: 3px;
+    background: var(--background-secondary);
+    color: var(--text-secondary);
+    cursor: pointer;
+    box-sizing: border-box;
+}
+
+.glyph-path-stroke-link:hover {
+    background: var(--background-hover);
+    color: var(--text-primary);
+}
+
+.glyph-path-stroke-link.is-active {
+    color: var(--font-context-focused-bg);
+    border-color: var(--font-context-focused-bg);
+}
+
+.glyph-path-stroke-expand {
+    width: 24px;
+    height: 34px;
+}
+
+.glyph-path-stroke-sep {
+    width: 1px;
+    height: 32px;
+    background: var(--border-inner);
+    margin: 0 4px;
+    flex: 0 0 auto;
+}
+
 .glyph-component-property-grid {
     display: flex;
     flex-wrap: wrap;

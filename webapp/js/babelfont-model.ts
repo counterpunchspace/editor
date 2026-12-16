@@ -53,6 +53,21 @@ import {
     glyphsAttrFromFormatSpecific,
     pathHasSubtractionFlag
 } from './punch-fill-contours';
+import {
+    type GlyphsCapCode,
+    type GlyphsJoinCode,
+    type PathStrokeOptions,
+    type PathStrokePatch,
+    type PathStrokeSettings,
+    type StrokeCapStyle,
+    type StrokeJoinStyle,
+    expandStrokedPathContours,
+    glyphsCapCodeToName,
+    glyphsJoinCodeToName,
+    readPathStrokeSettings,
+    strokeCapNameToCode,
+    strokeJoinNameToCode
+} from './path-stroke';
 import { runBridgeTransaction } from './bridge-transaction';
 
 export {
@@ -1431,6 +1446,10 @@ function withDroppedDrawingKeysAsNull(
     return result;
 }
 
+/**
+ * A station edit the font worker refused: nothing of it was applied, the
+ * font is as it was. `workerError` is what the worker reported.
+ */
 export class StationEditRefusedError extends Error {
     readonly workerError: unknown;
     constructor(edit: string, workerError: unknown) {
@@ -1708,17 +1727,32 @@ export function applyWorkerGeneratedYjsUpdate(
     return bridge.applyLocalGeneratedYjsUpdate(update, operations, label);
 }
 
+/**
+ * DecomposedAffine transformation utilities
+ * Based on babelfont-ts implementation
+ */
 export class DecomposedAffineTransform {
+    /**
+     * Convert DecomposedAffine to affine matrix [a, b, c, d, e, f]
+     * Handles the transform order (Glyphs vs RestOfTheWorld)
+     */
     static toAffine(
         decomposed: Babelfont.DecomposedAffine
     ): [number, number, number, number, number, number] {
         return decomposedAffineToAffine(decomposed);
     }
+    /**
+     * Create identity transform
+     */
     static identity(
         order?: Babelfont.TransformOrder
     ): Babelfont.DecomposedAffine {
         return createIdentityDecomposedAffine(order);
     }
+    /**
+     * Convert an affine matrix [a, b, c, d, e, f] to DecomposedAffine.
+     * Mirrors babelfont-rs canonical decomposition for legacy affine input.
+     */
     static fromAffine(
         affine: number[],
         order?: Babelfont.TransformOrder
@@ -2898,6 +2932,9 @@ function setFormatSpecificValue(
     }
 }
 
+/**
+ * Base class for model objects backed by Rust `RustDocStore` (no JS `_data` copy).
+ */
 abstract class ModelBase<TData = Unsafe, TParent = Unsafe> {
     protected _parentObject: TParent | null = null;
     constructor(parentObject: TParent | null = null) {
@@ -2936,15 +2973,30 @@ abstract class ModelBase<TData = Unsafe, TParent = Unsafe> {
     set format_specific(value: Record<string, Unsafe> | undefined) {
         setFormatSpecificValue(this, value);
     }
+    /**
+     * Get the live Rust-backed view for this object (serializes via Proxy.toJSON()).
+     */
     toJSON(): TData {
         return this._currentData;
     }
+    /**
+     * Get the parent object in the hierarchy
+     * @returns The parent object, or null if this is the root Font object
+     */
     parent(): TParent | null {
         return this._parentObject;
     }
+    /**
+     * Get the path segment that identifies this object within its parent.
+     * Override in subclasses. Returns an empty array for root objects.
+     */
     getPathSegment(): (string | number)[] {
         return [];
     }
+    /**
+     * Build the full path from the font root to this object by walking
+     * the parent chain.
+     */
     getPath(): (string | number)[] {
         const segments: (string | number)[][] = [];
         let current: ModelBase | null = this as ModelBase;
@@ -2974,6 +3026,9 @@ abstract class ModelBase<TData = Unsafe, TParent = Unsafe> {
     }
 }
 
+/**
+ * Base class for objects that are elements in an array
+ */
 abstract class ArrayElementBase<
     TData = Unsafe,
     TParent = Unsafe
@@ -2989,18 +3044,25 @@ abstract class ArrayElementBase<
         this._parent = parent;
         this._index = index;
     }
+    /**
+     * Get current data (handles index changes)
+     */
     protected get data(): TData {
         return this._parent[this._index];
     }
     protected override get _currentData(): TData {
         return this.data;
     }
+    /** True when this element still indexes into `array`. */
     isBoundToArray(array: TData[]): boolean {
         if (this._parent === array) return true;
         const h1 = getRustDocHandle(this._parent);
         const h2 = getRustDocHandle(array);
         return h1 !== null && h1 === h2;
     }
+    /**
+     * Update underlying data reference and mark font as dirty
+     */
     protected set data(value: TData) {
         assertModelMutationAllowed();
         this._parent[this._index] = value;
@@ -3030,6 +3092,9 @@ abstract class SelectableArrayElementBase<
     }
 }
 
+/**
+ * Point in a path
+ */
 export class Node extends SelectableArrayElementBase<Babelfont.Node, Path> {
     getPathSegment(): (string | number)[] {
         return ['nodes', this._index];
@@ -3250,12 +3315,17 @@ export class Node extends SelectableArrayElementBase<Babelfont.Node, Path> {
     }
 }
 
+/**
+ * Path (contour) in a drawing
+ */
 export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
+    /** Stable identifier for CRDT addressing. Generated on load; preserved across edits. */
     get id(): string | undefined {
         return this.data.id;
     }
     private _nodeWrappers: Node[] | null = null;
     private _lazyNodesProxy: Node[] | null = null;
+    /** @internal Fast O(1) RustDoc address if this Path is backed by RustDocStore. */
     _getRustDocAddress(): {
         handle: number;
         glyphIdx: number;
@@ -3559,12 +3629,183 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
             setFormatSpecificValue(this, value);
         });
     }
-    get isSubtraction(): boolean {
-        return pathHasSubtractionFlag(this.data.format_specific);
+    /**
+     * Non-destructive FIP001 boolean settings for this path (`path.boolean.isSubtraction`, `path.boolean.operation`).
+     */
+    get boolean(): PathBoolean {
+        return new PathBoolean(this);
     }
-    set isSubtraction(value: boolean) {
+    set boolean(
+        value:
+            | 'subtraction'
+            | null
+            | {
+                  operation?: 'subtraction' | null;
+                  isSubtraction?: boolean;
+              }
+    ) {
+        const normalized =
+            value instanceof Map ? Object.fromEntries(value.entries()) : value;
+        if (normalized === null || normalized === undefined) {
+            this._setBooleanOperation(null);
+            return;
+        }
+        if (typeof normalized === 'string') {
+            if (normalized === FIP001_BOOLEAN_SUBTRACTION) {
+                this._setBooleanOperation('subtraction');
+                return;
+            }
+            throw new Error(
+                `Invalid boolean operation: ${JSON.stringify(normalized)}. Expected "subtraction" or null.`
+            );
+        }
+        if (typeof normalized === 'object') {
+            if ('operation' in normalized) {
+                this._setBooleanOperation(
+                    (normalized.operation as 'subtraction' | null) ?? null
+                );
+                return;
+            }
+            if ('isSubtraction' in normalized) {
+                this._setBooleanOperation(
+                    normalized.isSubtraction ? 'subtraction' : null
+                );
+                return;
+            }
+        }
+        throw new Error(
+            `Invalid path.boolean value: ${JSON.stringify(normalized)}.`
+        );
+    }
+    /**
+     * Live Glyphs 3 stroke settings for this path (`path.stroke.width`, `path.stroke.capStart`, `path.stroke.expand()`).
+     */
+    get stroke(): PathStroke {
+        return new PathStroke(this);
+    }
+    set stroke(value: PathStrokeOptions | null) {
+        if (value === null || value === undefined) {
+            this._applyStrokePatch(null);
+            return;
+        }
+        const raw =
+            value instanceof Map
+                ? (Object.fromEntries(value.entries()) as PathStrokeOptions)
+                : value;
+        const patch = strokeOptionsToPatch(raw);
+        this._applyStrokePatch(patch);
+    }
+    /** @internal */
+    _readStrokeSettings(): PathStrokeSettings | null {
+        return readPathStrokeSettings(this.data.format_specific);
+    }
+    /** @internal */
+    _applyStrokePatch(patch: PathStrokePatch | null): void {
         assertModelMutationAllowed();
-        if (this.isSubtraction === Boolean(value)) return;
+        this.withDrawingFingerprintChangeEvent(() => {
+            withBridgeTransaction(
+                patch === null ? 'Clear path stroke' : 'Edit path stroke',
+                'keyboard-outline',
+                null,
+                () => {
+                    const attr: Record<string, unknown> = {
+                        ...(glyphsAttrFromFormatSpecific(
+                            this.data.format_specific
+                        ) || {})
+                    };
+                    if (
+                        patch === null ||
+                        (patch.strokeWidth !== undefined &&
+                            (patch.strokeWidth === null ||
+                                patch.strokeWidth <= 0))
+                    ) {
+                        delete attr.strokeWidth;
+                        delete attr.strokeHeight;
+                        delete attr.strokePos;
+                        delete attr.lineCapStart;
+                        delete attr.lineCapEnd;
+                        delete attr.lineJoin;
+                    } else {
+                        if (
+                            patch.strokeWidth !== undefined &&
+                            patch.strokeWidth !== null
+                        ) {
+                            attr.strokeWidth = patch.strokeWidth;
+                        }
+                        if (patch.strokeHeight !== undefined) {
+                            if (
+                                patch.strokeHeight === null ||
+                                patch.strokeHeight === attr.strokeWidth
+                            ) {
+                                delete attr.strokeHeight;
+                            } else {
+                                attr.strokeHeight = patch.strokeHeight;
+                            }
+                        }
+                        if (patch.strokePos !== undefined) {
+                            if (
+                                patch.strokePos === null ||
+                                Math.abs(patch.strokePos - 0.5) < 1e-6
+                            ) {
+                                delete attr.strokePos;
+                            } else {
+                                attr.strokePos = Math.max(
+                                    0,
+                                    Math.min(1, patch.strokePos)
+                                );
+                            }
+                        }
+                        if (patch.lineCapStart !== undefined) {
+                            if (
+                                patch.lineCapStart === null ||
+                                patch.lineCapStart === 0
+                            ) {
+                                delete attr.lineCapStart;
+                            } else {
+                                attr.lineCapStart = patch.lineCapStart;
+                            }
+                        }
+                        if (patch.lineCapEnd !== undefined) {
+                            if (
+                                patch.lineCapEnd === null ||
+                                patch.lineCapEnd === 0
+                            ) {
+                                delete attr.lineCapEnd;
+                            } else {
+                                attr.lineCapEnd = patch.lineCapEnd;
+                            }
+                        }
+                        if (patch.lineJoin !== undefined) {
+                            if (
+                                patch.lineJoin === null ||
+                                patch.lineJoin === 0
+                            ) {
+                                delete attr.lineJoin;
+                            } else {
+                                attr.lineJoin = patch.lineJoin;
+                            }
+                        }
+                    }
+                    setFormatSpecificKey(
+                        this,
+                        GLYPHS_ATTR_KEY,
+                        Object.keys(attr).length > 0 ? attr : undefined
+                    );
+                },
+                this
+            );
+        });
+    }
+    /** @internal */
+    _setBooleanOperation(op: 'subtraction' | null): void {
+        assertModelMutationAllowed();
+        if (op !== null && op !== FIP001_BOOLEAN_SUBTRACTION) {
+            throw new Error(
+                `Invalid boolean operation: ${JSON.stringify(op)}. Expected "subtraction" or null.`
+            );
+        }
+        const value = op === FIP001_BOOLEAN_SUBTRACTION;
+        if (pathHasSubtractionFlag(this.data.format_specific) === value) return;
         this.withDrawingFingerprintChangeEvent(() => {
             withBridgeTransaction(
                 value ? 'Subtract paths' : 'Clear path subtraction',
@@ -3597,6 +3838,70 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
             );
         });
     }
+    /** @internal */
+    _expandStroke(): Path[] {
+        assertModelMutationAllowed();
+        const expanded = expandStrokedPathContours(
+            (this.nodes || []).map((n) => ({
+                x: n.x,
+                y: n.y,
+                nodetype: String(n.nodetype)
+            })),
+            this.closed,
+            this.format_specific
+        );
+        if (!expanded || expanded.length === 0) return [];
+        const parent = this.parent();
+        const drawing =
+            parent instanceof Drawing
+                ? parent
+                : parent instanceof Shape && parent.parent() instanceof Drawing
+                  ? (parent.parent() as Drawing)
+                  : null;
+        if (!drawing) {
+            throw new Error(
+                'Cannot expand stroke on a detached Path without a parent Drawing.'
+            );
+        }
+        const shapeIndex = Number(
+            (parent instanceof Shape ? parent : this).getPathSegment()[1]
+        );
+        const created: Path[] = [];
+        withBridgeTransaction(
+            'Expand stroke',
+            'keyboard-outline',
+            null,
+            () => {
+                drawing.removeShape(shapeIndex);
+                let insertAt = shapeIndex;
+                for (const c of expanded) {
+                    drawing.insertShapeAt(insertAt, {
+                        id: generateStableId(),
+                        closed: true,
+                        nodes: c.nodes.map((nd) => ({
+                            id: generateStableId(),
+                            x: Math.round(nd.x * 100) / 100,
+                            y: Math.round(nd.y * 100) / 100,
+                            nodetype: nd.nodetype as Babelfont.NodeType,
+                            ...(nd.smooth ? { smooth: true } : {})
+                        }))
+                    } as Babelfont.Path);
+                    const shape = drawing.shapes?.[insertAt];
+                    if (shape?.isPath?.()) {
+                        created.push(shape.asPath());
+                    }
+                    insertAt++;
+                }
+            },
+            drawing
+        );
+        return created;
+    }
+    /**
+     * Insert a node at the specified index
+     * @example
+     * path.insertNode(1, 150, 250, "Line")  # Insert at index 1
+     */
     insertNode(
         index: number,
         x: number,
@@ -3622,6 +3927,11 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
             return new Node(nodeArray, index, this);
         });
     }
+    /**
+     * Remove a node at the specified index
+     * @example
+     * path.removeNode(0)  # Remove first node
+     */
     removeNode(index: number): void {
         assertModelMutationAllowed();
         this.withDrawingFingerprintChangeEvent(() => {
@@ -3635,6 +3945,12 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
             });
         });
     }
+    /**
+     * Append a node to the end of the path
+     * @example
+     * path.appendNode(100, 200, "Line")
+     * path.appendNode(300, 400, "Curve", smooth=True)
+     */
     appendNode(
         x: number,
         y: number,
@@ -3783,6 +4099,11 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
             return nextNodes;
         });
     }
+    /**
+     * Close an open path by merging the last node into the first.
+     * The last node is removed and the first node's type changes
+     * from Move to Line. Exact reverse of _openClosedPathAtNode.
+     */
     _closeOpenPathByMerge(): boolean {
         return this._mutateClosedPathState(false, 2, true, (nodeArray) => {
             const nextNodes = nodeArray
@@ -3803,6 +4124,11 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
             return promoteNodeToSmoothWhenEligible(normalizedNodes, 0, true);
         });
     }
+    /**
+     * Open a closed path at the given on-curve node index.
+     * The node is duplicated: one copy becomes the start (Move),
+     * the other becomes the end. The overall shape is preserved.
+     */
     _openClosedPathAtNode(nodeIndex: number): boolean {
         return this._mutateClosedPathState(true, 3, false, (nodeArray) => {
             const targetNode = nodeArray[nodeIndex];
@@ -4047,6 +4373,12 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
             )
         );
     }
+    /**
+     * Delete a node and merge/adjust adjacent segments accordingly.
+     * This is the reverse operation of _addPoint.
+     * @param nodeIndex - Index of the node to delete
+     * @returns true if deletion was successful, false otherwise
+     */
     _deleteNode(nodeIndex: number): boolean {
         return this.withDrawingFingerprintChangeEvent(() => {
             assertModelMutationAllowed();
@@ -4141,6 +4473,206 @@ function componentShapeResolver(
     };
 }
 
+function strokeOptionsToPatch(options: PathStrokeOptions): PathStrokePatch {
+    const patch: PathStrokePatch = {};
+    if ('width' in options) patch.strokeWidth = options.width;
+    if ('height' in options) patch.strokeHeight = options.height;
+    if ('position' in options) patch.strokePos = options.position;
+    if ('cap' in options && options.cap !== undefined) {
+        const code =
+            options.cap === null ? null : strokeCapNameToCode(options.cap);
+        patch.lineCapStart = code;
+        patch.lineCapEnd = code;
+    }
+    if ('capStart' in options && options.capStart !== undefined) {
+        patch.lineCapStart =
+            options.capStart === null
+                ? null
+                : strokeCapNameToCode(options.capStart);
+    }
+    if ('capEnd' in options && options.capEnd !== undefined) {
+        patch.lineCapEnd =
+            options.capEnd === null
+                ? null
+                : strokeCapNameToCode(options.capEnd);
+    }
+    if ('join' in options && options.join !== undefined) {
+        patch.lineJoin =
+            options.join === null ? null : strokeJoinNameToCode(options.join);
+    }
+    return patch;
+}
+
+/**
+ * Live Glyphs 3 stroke settings on a Path (`path.stroke`).
+ * Backed directly by `format_specific["com.schriftgestalt.Glyphs.attr"]`.
+ *
+ * @example
+ * path.stroke.width = 72
+ * path.stroke.capStart = "butt"
+ * path.stroke.capEnd = "round"
+ * path.stroke.join = "round"
+ * path.stroke.expand()
+ */
+export class PathStroke {
+    private readonly _path: Path;
+
+    constructor(path: Path) {
+        this._path = path;
+    }
+
+    /** Whether live stroking is active on this path (`width > 0`). */
+    get enabled(): boolean {
+        return this._path._readStrokeSettings() !== null;
+    }
+
+    /** Primary horizontal stroke width in font units (`None` when unstroked). Setting `<= 0` or `None` disables stroking. */
+    get width(): number | null {
+        return this._path._readStrokeSettings()?.strokeWidth ?? null;
+    }
+    set width(value: number | null) {
+        if (value === null || value === undefined || value <= 0) {
+            this._path._applyStrokePatch(null);
+        } else {
+            this._path._applyStrokePatch({ strokeWidth: value });
+        }
+    }
+
+    /** Optional vertical nib height for calligraphic contrast (`None` means uniform nib equal to `width`). */
+    get height(): number | null {
+        const attr = glyphsAttrFromFormatSpecific(this._path.format_specific);
+        const raw = attr?.strokeHeight;
+        if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+            return raw;
+        }
+        return null;
+    }
+    set height(value: number | null) {
+        this._path._applyStrokePatch({ strokeHeight: value ?? null });
+    }
+
+    /** Stroke alignment relative to the skeleton path: `0.0` outside, `0.5` center, `1.0` inside. */
+    get position(): number {
+        return this._path._readStrokeSettings()?.strokePos ?? 0.5;
+    }
+    set position(value: number) {
+        this._path._applyStrokePatch({ strokePos: value });
+    }
+
+    /** Start cap style for open paths: `"butt"`, `"round"`, `"roundInscribed"`, or `"square"`. */
+    get capStart(): StrokeCapStyle {
+        const code = this._path._readStrokeSettings()?.lineCapStart ?? 0;
+        return glyphsCapCodeToName(code);
+    }
+    set capStart(value: StrokeCapStyle | GlyphsCapCode) {
+        this._path._applyStrokePatch({
+            lineCapStart: strokeCapNameToCode(value)
+        });
+    }
+
+    /** End cap style for open paths: `"butt"`, `"round"`, `"roundInscribed"`, or `"square"`. */
+    get capEnd(): StrokeCapStyle {
+        const code = this._path._readStrokeSettings()?.lineCapEnd ?? 0;
+        return glyphsCapCodeToName(code);
+    }
+    set capEnd(value: StrokeCapStyle | GlyphsCapCode) {
+        this._path._applyStrokePatch({
+            lineCapEnd: strokeCapNameToCode(value)
+        });
+    }
+
+    /** Corner join style: `"miter"`, `"round"`, or `"bevel"`. */
+    get join(): StrokeJoinStyle {
+        const code = this._path._readStrokeSettings()?.lineJoin ?? 0;
+        return glyphsJoinCodeToName(code);
+    }
+    set join(value: StrokeJoinStyle | GlyphsJoinCode) {
+        this._path._applyStrokePatch({ lineJoin: strokeJoinNameToCode(value) });
+    }
+
+    /**
+     * Update multiple stroke properties in a single undoable edit.
+     * Pass `cap` to set both `capStart` and `capEnd` at once, or `None` to clear stroking.
+     *
+     * @example
+     * path.stroke.set({"width": 80, "height": 48, "cap": "round", "join": "round"})
+     */
+    set(options: PathStrokeOptions | null): void {
+        if (options === null || options === undefined) {
+            this._path._applyStrokePatch(null);
+            return;
+        }
+        const raw =
+            options instanceof Map
+                ? (Object.fromEntries(options.entries()) as PathStrokeOptions)
+                : options;
+        this._path._applyStrokePatch(strokeOptionsToPatch(raw));
+    }
+
+    /** Remove all stroke attributes from this path. */
+    clear(): void {
+        this._path._applyStrokePatch(null);
+    }
+
+    /**
+     * Bake this stroked path into editable closed contours on its parent drawing.
+     * Returns the newly created `Path` objects.
+     */
+    expand(): Path[] {
+        return this._path._expandStroke();
+    }
+
+    toString(): string {
+        const s = this._path._readStrokeSettings();
+        if (!s) return 'PathStroke(disabled)';
+        const h = this.height !== null ? `, height=${this.height}` : '';
+        return `PathStroke(width=${s.strokeWidth}${h}, position=${s.strokePos}, capStart=${JSON.stringify(this.capStart)}, capEnd=${JSON.stringify(this.capEnd)}, join=${JSON.stringify(this.join)})`;
+    }
+}
+
+/**
+ * Non-destructive FIP001 boolean settings on a Path (`path.boolean`).
+ *
+ * @example
+ * path.boolean.isSubtraction = True
+ * path.boolean.operation  # "subtraction"
+ * path.boolean.clear()
+ */
+export class PathBoolean {
+    private readonly _path: Path;
+
+    constructor(path: Path) {
+        this._path = path;
+    }
+
+    /** Whether this path subtracts from shapes below it (`fip001-boolean`). */
+    get isSubtraction(): boolean {
+        return pathHasSubtractionFlag(this._path.format_specific);
+    }
+    set isSubtraction(value: boolean) {
+        this._path._setBooleanOperation(value ? 'subtraction' : null);
+    }
+
+    /** Active FIP001 boolean operation (`"subtraction"` or `None`). */
+    get operation(): 'subtraction' | null {
+        return pathHasSubtractionFlag(this._path.format_specific)
+            ? 'subtraction'
+            : null;
+    }
+    set operation(value: 'subtraction' | null) {
+        this._path._setBooleanOperation(value ?? null);
+    }
+
+    /** Clear any FIP001 boolean operation, restoring a normal additive path. */
+    clear(): void {
+        this._path._setBooleanOperation(null);
+    }
+
+    toString(): string {
+        return `PathBoolean(operation=${JSON.stringify(this.operation)})`;
+    }
+}
+
 export class Component extends SelectableArrayElementBase<
     ComponentData,
     Shape
@@ -4177,18 +4709,32 @@ export class Component extends SelectableArrayElementBase<
                 font?.recomputeMetricsKeys(new Set([glyph.name]));
         }
     }
+    /**
+     * Decomposed affine: `translation` [x, y], `scale` [x, y],
+     * `rotation` (degrees), `skew` [x, y], `order` (`Glyphs` or
+     * `RestOfTheWorld`).
+     * @example
+     * component.transform.translation = [10, 0]
+     */
     get transform(): Babelfont.DecomposedAffine {
         return this._getLiveProp('transform');
     }
     set transform(value: Babelfont.DecomposedAffine) {
         this._setDataProp('transform', value);
     }
+    /**
+     * Variable-component location. Access axis tags as attributes
+     * (`component.location.wght`).
+     */
     get location(): DesignspaceLocation | undefined {
         return this._getLiveProp('location');
     }
     set location(value: DesignspaceLocation | undefined) {
         this._setDataProp('location', value);
     }
+    /**
+     * Glyphs attachment anchor name stored in format_specific.
+     */
     get anchor(): string | undefined {
         const value =
             getModelFormatSpecific(this)?.[GLYPHS_COMPONENT_ANCHOR_KEY];
@@ -4204,12 +4750,21 @@ export class Component extends SelectableArrayElementBase<
         );
         getDrawingForSelectableObject(this)?.invalidateLayoutCache();
     }
+    /**
+     * Returns whether every component in the containing drawing explicitly opts
+     * into Glyphs automatic alignment.
+     */
     isAutomaticAligned(): boolean {
         const drawing = getDrawingForSelectableObject(this);
         return drawing
             ? drawing.isAutomaticAlignedDrawing()
             : hasExplicitAutomaticComponentAlignment(this);
     }
+    /**
+     * Whether this component explicitly opts into Glyphs automatic alignment.
+     * Unlike isAutomaticAligned(), this is per-component metadata and does not
+     * depend on the rest of its containing drawing.
+     */
     get automaticAlignment(): boolean {
         return hasExplicitAutomaticComponentAlignment(this);
     }
@@ -4228,9 +4783,17 @@ export class Component extends SelectableArrayElementBase<
         drawing?.invalidateLayoutCache();
         if (value) drawing?.assignAutomaticCompositeKerningGroups();
     }
+    /**
+     * Returns whether this component itself carries Glyphs' explicit manual
+     * alignment metadata, independent of the drawing's effective state.
+     */
     hasExplicitManualAlignment(): boolean {
         return hasExplicitManualComponentAlignment(this);
     }
+    /**
+     * Convert transform to affine matrix array [a, b, c, d, e, f]
+     * Uses the proper DecomposedAffineTransform utility
+     */
     toAffineArray(): number[] {
         return DecomposedAffineTransform.toAffine(
             this.transform || DecomposedAffineTransform.identity()
@@ -4260,6 +4823,13 @@ export class Component extends SelectableArrayElementBase<
         if (skew !== '(0°, 0°)') parts.push(`skew=${skew}`);
         return `<Component ${parts.join(' ')}>`;
     }
+    /**
+     * Replace this component with its recursively flattened outlines in place.
+     * Nested components are expanded with accumulated transforms. Returns the
+     * number of paths inserted, or `None` if the component is not on a drawing.
+     * @example
+     * count = component.decompose()
+     */
     decompose(): number | null {
         assertModelMutationAllowed();
         // Component -> Shape -> Drawing
@@ -4282,6 +4852,11 @@ export class Component extends SelectableArrayElementBase<
             drawing.insertShapeAt(index + pathOffset, pathShapes[pathOffset]);
         return pathShapes.length;
     }
+    /**
+     * Get all paths from this component with transforms applied recursively
+     * Automatically determines the correct station by walking up the parent chain
+     * @returns Array of transformed path data objects
+     */
     getTransformedPaths(): Babelfont.Path[] {
         const shape = this.parent() as Shape;
         if (!shape) return [];
@@ -4312,6 +4887,9 @@ export class Component extends SelectableArrayElementBase<
     }
 }
 
+/**
+ * Anchor point in a drawing
+ */
 export class Anchor extends SelectableArrayElementBase<AnchorData, Drawing> {
     getPathSegment(): (string | number)[] {
         return ['anchors', this._index];
@@ -4487,6 +5065,7 @@ export class Guide extends SelectableArrayElementBase<
         }
         return false;
     }
+    /** Whether this guide is selected in the active outline editor. */
     get selected(): boolean {
         return this._isSelected();
     }
@@ -4536,6 +5115,11 @@ export class Guide extends SelectableArrayElementBase<
             refreshOutlineEditorSelectionUi(outlineEditor);
         }
     }
+    /**
+     * Guide position: `x`, `y`, optional `angle` in degrees.
+     * @example
+     * guide.pos.y = 700
+     */
     get pos(): Babelfont.Position {
         return this._getLiveProp('pos');
     }
@@ -4555,6 +5139,9 @@ export class Guide extends SelectableArrayElementBase<
         )
             recomputeMetricsKeysForSelectableObject(this);
     }
+    /**
+     * RGBA color channels `r`, `g`, `b`, `a`.
+     */
     get color(): Babelfont.Color | undefined {
         return this._getLiveProp('color');
     }
@@ -4575,14 +5162,23 @@ export class Guide extends SelectableArrayElementBase<
     }
 }
 
+/**
+ * Shape wrapper that can contain either a Component or a Path
+ */
 export class Shape extends ArrayElementBase {
     getPathSegment(): (string | number)[] {
         return ['shapes', this._index];
     }
+    /**
+     * Check if this shape is a component
+     */
     isComponent(): boolean {
         // Handle both nested {Component: {...}} and flat {reference: ...} formats
         return 'Component' in this.data || 'reference' in this.data;
     }
+    /**
+     * Check if this shape is a path
+     */
     isPath(): boolean {
         // Handle both nested {Path: {...}} and flat {nodes: ...} formats
         return 'Path' in this.data || 'nodes' in this.data;
@@ -4610,6 +5206,9 @@ export class Shape extends ArrayElementBase {
         });
         return new Ctor(fakeArray as Unsafe, 0, this);
     }
+    /**
+     * Get as Component (throws if not a component)
+     */
     asComponent(): Component {
         return this._wrapAsShapeKind(
             'Component',
@@ -4617,6 +5216,9 @@ export class Shape extends ArrayElementBase {
             Component
         );
     }
+    /**
+     * Get as Path (throws if not a path)
+     */
     asPath(): Path {
         return this._wrapAsShapeKind('Path', this.isPath(), Path);
     }
@@ -4636,6 +5238,9 @@ const drawingLayoutCache = new WeakMap<
     { docRev: number; layout: AutomaticCompositionLayout | null }
 >();
 
+/**
+ * A glyph’s drawing at a station, or a free drawing at a location of its own
+ */
 export class Drawing extends ArrayElementBase {
     private _shapeWrappers: Shape[] | null = null;
     private _pathWrappersReadOnly: Path[] | null = null;
@@ -4643,6 +5248,7 @@ export class Drawing extends ArrayElementBase {
     private _anchorWrappers: Anchor[] | null = null;
     private _guideWrappers: Guide[] | null = null;
     private _virtualBackgroundOwner: Drawing | null = null;
+    /** @internal Fast O(1) RustDoc address if this Drawing is backed by RustDocStore. */
     _getRustDocAddress(): {
         handle: number;
         glyphIdx: number;
@@ -4665,6 +5271,14 @@ export class Drawing extends ArrayElementBase {
             return null;
         return { handle, glyphIdx: pPath[1], layerIdx: this._index };
     }
+    /**
+     * Resting / Yjs / editor representation of this drawing.
+     *
+     * Automatic `=+/-=` offsets stay logical here: component translates are
+     * unoffset and width already includes the adjustments. Never bake offsets
+     * into this view — that double-applies after Yjs round-trips. Use
+     * {@link toCompileJSON} at the Rust/compile/export/preview boundary.
+     */
     toJSON(): Unsafe {
         const data = super.toJSON() as Unsafe;
         // A whole drawing always carries its shapes. Babelfont JSON leaves an
@@ -4681,6 +5295,11 @@ export class Drawing extends ArrayElementBase {
         }
         return data;
     }
+    /**
+     * Compile-facing serialization: applies automatic `=+/-=` left offsets to
+     * component translates so fontc / worker preview see physical ink and
+     * advance. Must not be written back into the resting model or Yjs.
+     */
     toCompileJSON(): Unsafe {
         const data = this.toJSON();
         if (!this.isAutomaticAlignedDrawing()) return data;
@@ -4724,6 +5343,11 @@ export class Drawing extends ArrayElementBase {
         drawingData.width = this.getAutomaticCompositionDerivedWidth(layout);
         return drawingData;
     }
+    /**
+     * Force shape wrapper rebuild on next access.
+     * Call after replacing `data.shapes` externally so that
+     * setDirectSidebearing operates on the current shapes array.
+     */
     invalidateShapeCache(): void {
         this._shapeWrappers = null;
     }
@@ -4734,6 +5358,11 @@ export class Drawing extends ArrayElementBase {
         if (this.data && typeof this.data === 'object')
             drawingLayoutCache.delete(this.data as object);
     }
+    /**
+     * Invalidate only the automatic composition layout cache.
+     * Cheaper than full invalidateContentCaches() when only
+     * anchor/composition state has changed (not shapes/guides).
+     */
     invalidateLayoutCache(): void {
         if (this.data && typeof this.data === 'object')
             drawingLayoutCache.delete(this.data as object);
@@ -4741,6 +5370,15 @@ export class Drawing extends ArrayElementBase {
     getAutomaticCompositionSourceCacheKey(): object {
         return this.data as object;
     }
+    /**
+     * Bulk-sync mutable properties from the outline editor's working
+     * copy into this drawing's model data. Skips the expensive toJSON()
+     * round-trip and layout recomputation that would otherwise occur
+     * for automatic-aligned drawings.
+     *
+     * Must be called inside withSuppressedModelRecording so that the
+     * individual property mutations don't trigger recordAndMarkDirty.
+     */
     syncFromEditorDrawingData(drawingData: {
         width: number;
         height?: number;
@@ -5132,6 +5770,10 @@ export class Drawing extends ArrayElementBase {
             deltaX
         );
     }
+    /**
+     * Keep an existing background drawing aligned with a foreground X shift.
+     * Virtual empty backgrounds remain unmaterialized and are intentionally ignored.
+     */
     translateMaterializedBackgroundDrawingContentsX(deltaX: number): void {
         if (this.is_background || deltaX === 0 || !this.background_drawing_id)
             return;
@@ -5171,6 +5813,11 @@ export class Drawing extends ArrayElementBase {
             throw error;
         }
     }
+    /**
+     * Resolve and apply this drawing's own metrics keys (left/right)
+     * without scanning the full font. Use during interactive editing
+     * (keyboard/mouse) where only the current drawing needs updating.
+     */
     recomputeOwnMetricsKeys(): boolean {
         const glyph = this.parent() as Glyph | undefined;
         if (!glyph) return false;
@@ -5203,6 +5850,12 @@ export class Drawing extends ArrayElementBase {
         }
         return changed;
     }
+    /**
+     * True for a drawing of a variation: one that replaces its glyph inside
+     * an axis range, listed under the glyph's variations.
+     * @example
+     * if drawing.isVariationDrawing(): print("variation")
+     */
     isVariationDrawing(): boolean {
         return isFeatureVariationLayer(this.data);
     }
@@ -5216,6 +5869,15 @@ export class Drawing extends ArrayElementBase {
             hasExplicitAutomaticComponentAlignment(shape.asComponent())
         );
     }
+    /**
+     * In-memory preflight for migrating manual composites. The composition
+     * engine must be able to place every component, and the result must match
+     * stored translations and width. Eligible layouts today: unattached
+     * non-mark bases (including ligatures, using LTR kerning between them),
+     * two or more components where every non-base attaches by anchors, or a
+     * single component whose referenced glyph is not a mark (Unicode general
+     * category does not start with M). Does not mutate the drawing.
+     */
     matchesAutomaticCompositionPreflight(
         sourceDataCache?: WeakMap<object, AutomaticCompositionSourceData>
     ): boolean {
@@ -5246,6 +5908,11 @@ export class Drawing extends ArrayElementBase {
             METRIC_UPDATE_EPSILON
         );
     }
+    /**
+     * Whether the composition engine can place this component-only drawing.
+     * Convert preflight and adding a component also allow unattached non-mark
+     * bases (ligatures). Later unattached bases must still be non-marks.
+     */
     private getAutomaticCompositionEligibilityLayout(
         sourceDataCache?: WeakMap<object, AutomaticCompositionSourceData>,
         options?: { allowUnattachedStandaloneComponents?: boolean }
@@ -5302,6 +5969,10 @@ export class Drawing extends ArrayElementBase {
         if (glyphName)
             this.getFont()?.recomputeMetricsKeys(new Set([glyphName]));
     }
+    /**
+     * Whether this component's referenced glyph may stand alone as an
+     * automatic one-component composite under the current category rules.
+     */
     private referencedGlyphIsAutomaticStandaloneCategory(
         component: Component
     ): boolean {
@@ -5310,6 +5981,10 @@ export class Drawing extends ArrayElementBase {
             referenced?.glyphData?.general_category
         );
     }
+    /**
+     * Copy kerning groups from resolved automatic bases onto this glyph.
+     * Invoked only when enabling automatic alignment makes the drawing automatic.
+     */
     assignAutomaticCompositeKerningGroups(): boolean {
         if (!this.isAutomaticAlignedDrawing()) return false;
         const font = this.getFont();
@@ -5573,6 +6248,10 @@ export class Drawing extends ArrayElementBase {
         }
         return changed;
     }
+    /**
+     * Apply automatic component anchoring and derived width to mutable drawing
+     * data using canonical Rust layout computation.
+     */
     applyAutomaticCompositionToDrawingData(
         drawingData: {
             shapes?: Unsafe[];
@@ -5992,6 +6671,10 @@ export class Drawing extends ArrayElementBase {
     private getStationId(): string | undefined {
         return this.station?.master;
     }
+    /**
+     * Get the resolved station object for this drawing.
+     * Returns a Station only when this drawing is a DefaultForMaster drawing.
+     */
     getStation(): Station | undefined {
         const drawingStation = this.station;
         if (!drawingStation || drawingStation.type !== 'DefaultForMaster')
@@ -6020,6 +6703,10 @@ export class Drawing extends ArrayElementBase {
         }
         return pairs;
     }
+    /**
+     * True when this automatic drawing stacks unattached bases that resolve to
+     * the kerning pair (`glyph` or `@group` keys).
+     */
     usesAutomaticLigatureKerningPair(
         firstKey: string,
         secondKey: string
@@ -6043,6 +6730,10 @@ export class Drawing extends ArrayElementBase {
         }
         return false;
     }
+    /**
+     * True when an unattached ligature operand is one of the glyphs whose
+     * kern-group membership just changed (`first` = left of the pair).
+     */
     usesAutomaticLigatureKerningGroupMembership(
         pairSide: 'first' | 'second',
         glyphNames: Iterable<string>
@@ -6123,6 +6814,10 @@ export class Drawing extends ArrayElementBase {
         }
         this._setDataProp('width', rounded);
     }
+    /**
+     * Get the left sidebearing (LSB) - the distance from x=0 to the left edge of the bounding box
+     * @returns The left sidebearing value, or 0 if no geometry
+     */
     get lsb(): number {
         return this.getDirectSidebearing('left');
     }
@@ -6168,15 +6863,33 @@ export class Drawing extends ArrayElementBase {
             this
         );
     }
+    /**
+     * Set the left sidebearing (LSB) by translating all geometry horizontally
+     * This updates the position of all paths, components, and anchors, and adjusts width accordingly
+     * @param value - The new left sidebearing value
+     */
     set lsb(value: number) {
         this._setSidebearingProperty('left', value);
     }
+    /**
+     * Get the right sidebearing (RSB) - the distance from the right edge of the bounding box to the advance width
+     * @returns The right sidebearing value, or the width if no geometry
+     */
     get rsb(): number {
         return this.getDirectSidebearing('right');
     }
+    /**
+     * Set the right sidebearing (RSB) by adjusting the advance width
+     * This only changes the width, not the geometry position
+     * @param value - The new right sidebearing value
+     */
     set rsb(value: number) {
         this._setSidebearingProperty('right', value);
     }
+    /**
+     * Whether this drawing is linked for editor multi-drawing operations.
+     * This is editor-only runtime state keyed by glyph and drawing ID; it is not persisted into font data.
+     */
     get linked(): boolean {
         if (!this.id) return true;
         const outlineEditor = getOutlineEditorDrawingLinkController();
@@ -6204,6 +6917,13 @@ export class Drawing extends ArrayElementBase {
     set id(value: string | undefined) {
         this._setDataProp('id', value);
     }
+    /**
+     * Tagged drawing-to-station link: `{ "type": "DefaultForMaster", "master": id }`,
+     * `"AssociatedWithMaster"`, or `"FreeFloating"` (`master` optional).
+     * @example
+     * drawing.station["type"]  # `type` is a Python keyword
+     * drawing.station.master
+     */
     get station(): Babelfont.LayerType | undefined {
         const drawingId = this.data.id || '[no-drawing-id]';
         assertTaggedDrawingStation(
@@ -6225,6 +6945,9 @@ export class Drawing extends ArrayElementBase {
         assertTaggedDrawingStation(value, `Drawing#${drawingId}.station(set)`);
         this._setDataProp('master', value);
     }
+    /**
+     * Smart-component location: glyph-axis tag → userspace value.
+     */
     get smart_component_location(): UserspaceLocation | undefined {
         return this._getLiveProp('smart_component_location');
     }
@@ -6242,6 +6965,10 @@ export class Drawing extends ArrayElementBase {
             'Drawing.guides is a read-only collection view. Use addGuide() or removeGuide() for structural edits.'
         );
     }
+    /**
+     * Current UI selection on this drawing.
+     * Assign a node, anchor, component, guide, or a list of them to replace the selection.
+     */
     get selection(): SelectableDrawingObject[] {
         const outlineEditor = getOutlineEditorSelectionController();
         const selection = outlineEditor
@@ -6280,6 +7007,11 @@ export class Drawing extends ArrayElementBase {
             'Drawing.shapes is a read-only collection view. Use addPath(), addComponent(), addShape(), or removeShape() for structural edits.'
         );
     }
+    /**
+     * Direct path objects in this drawing, ready to use without Shape.asPath()
+     * @example
+     * path = drawing.paths[0]
+     */
     get paths(): Path[] {
         const addr = this._getRustDocAddress();
         if (addr) {
@@ -6326,6 +7058,11 @@ export class Drawing extends ArrayElementBase {
             'Drawing.paths is a read-only collection view. Use addPath() or removeShape() for structural edits.'
         );
     }
+    /**
+     * Direct component objects in this drawing, ready to use without Shape.asComponent()
+     * @example
+     * component = drawing.components[0]
+     */
     get components(): Component[] {
         const shapes = this.shapes || [];
         const filtered: Component[] = [];
@@ -6358,6 +7095,17 @@ export class Drawing extends ArrayElementBase {
     findAnchor(anchorName: string): Anchor | undefined {
         return this.anchors?.find((anchor) => anchor.name === anchorName);
     }
+    /**
+     * Anchors inherited from this drawing's component stack, in this drawing's
+     * coordinate space. Stored anchors on this drawing are not included; later
+     * components overwrite earlier names. Nested components are walked
+     * recursively unless this drawing already stores an incoming attachment
+     * anchor (`_top`, `_bottom`, …): those nested shapes are drawings, not
+     * identity, so their anchors are omitted.
+     * @example
+     * anchors = drawing.computedAnchors()
+     * top = anchors["top"]
+     */
     computedAnchors(): ComputedAnchorMap {
         const stamp = this.computedAnchorsStamp();
         const cached = (
@@ -6426,6 +7174,9 @@ export class Drawing extends ArrayElementBase {
         visit(this, new Set());
         return parts.join('||');
     }
+    /**
+     * RGBA color channels `r`, `g`, `b`, `a`.
+     */
     get color(): Babelfont.Color | undefined {
         return this.data.color;
     }
@@ -6450,6 +7201,11 @@ export class Drawing extends ArrayElementBase {
     set background_drawing_id(value: string | undefined) {
         this._setDataProp('background_layer_id', value);
     }
+    /**
+     * The paired background drawing. Empty backgrounds are transient until a path
+     * or component is added, so merely accessing this property does not alter
+     * the glyph.
+     */
     get backgroundDrawing(): Drawing {
         if (this.is_background) {
             if (this._virtualBackgroundOwner)
@@ -6496,12 +7252,19 @@ export class Drawing extends ArrayElementBase {
         this._parentObject = glyph;
         this._virtualBackgroundOwner = null;
     }
+    /**
+     * The free drawing’s own designspace location. Access axis tags as attributes
+     * (`drawing.location.wght`). Absent when the drawing sits at its station.
+     */
     get location(): DesignspaceLocation | undefined {
         return this._getLiveProp('location');
     }
     set location(value: DesignspaceLocation | undefined) {
         this._setDataProp('location', value);
     }
+    /**
+     * Add a new shape to the drawing
+     */
     addShape(shape: Babelfont.Shape): Shape {
         assertModelMutationAllowed();
         return this.withFingerprintChangeEvent(() => {
@@ -6527,6 +7290,11 @@ export class Drawing extends ArrayElementBase {
             );
         });
     }
+    /**
+     * Add a new path to the drawing
+     * @example
+     * path = drawing.addPath(closed=True)
+     */
     addPath(closed: boolean | Record<string, Unsafe> = true): Path {
         assertModelMutationAllowed();
         // Pyodide/JS interop can pass keyword arguments as an object,
@@ -6546,6 +7314,76 @@ export class Drawing extends ArrayElementBase {
         const shape = this.addShape(shapeData);
         return shape.asPath();
     }
+    /**
+     * Expand all stroked paths in this drawing into editable closed contours in one undoable edit.
+     *
+     * @example
+     * drawing.expandStrokes()
+     */
+    expandStrokes(): void {
+        assertModelMutationAllowed();
+        const shapes = this.shapes || [];
+        const replacements: Array<{
+            index: number;
+            contours: ReturnType<typeof expandStrokedPathContours>;
+        }> = [];
+        for (let i = 0; i < shapes.length; i++) {
+            const shape = shapes[i];
+            if (!shape?.isPath?.()) continue;
+            const path = shape.asPath();
+            if (!path.stroke.enabled) continue;
+            const expanded = expandStrokedPathContours(
+                (path.nodes || []).map((n) => ({
+                    x: n.x,
+                    y: n.y,
+                    nodetype: String(n.nodetype)
+                })),
+                path.closed,
+                path.format_specific
+            );
+            if (expanded && expanded.length > 0) {
+                replacements.push({ index: i, contours: expanded });
+            }
+        }
+        if (!replacements.length) return;
+        withBridgeTransaction(
+            'Expand strokes',
+            'keyboard-outline',
+            null,
+            () => {
+                for (let r = replacements.length - 1; r >= 0; r--) {
+                    const { index, contours } = replacements[r];
+                    this.removeShape(index);
+                    let insertAt = index;
+                    for (const c of contours || []) {
+                        this.insertShapeAt(insertAt++, {
+                            id: generateStableId(),
+                            closed: true,
+                            nodes: c.nodes.map((nd) => ({
+                                id: generateStableId(),
+                                x: Math.round(nd.x * 100) / 100,
+                                y: Math.round(nd.y * 100) / 100,
+                                nodetype: nd.nodetype as Babelfont.NodeType,
+                                ...(nd.smooth ? { smooth: true } : {})
+                            }))
+                        } as Babelfont.Path);
+                    }
+                }
+            },
+            this
+        );
+    }
+    /**
+     * Add a new component to the drawing. If the drawing is then eligible for
+     * automatic composition (component-only, and the engine can place every
+     * component — including unattached non-mark bases as a ligature), automatic
+     * alignment is enabled on every component and the drawing is recomposed in
+     * the same transaction.
+     * @example
+     * component = drawing.addComponent("A")
+     * # With transformation matrix (legacy 6-element format converted to DecomposedAffine)
+     * component = drawing.addComponent("acutecomb", [1, 0, 0, 1, 250, 500])
+     */
     addComponent(
         reference: string,
         transform?: number[] | Babelfont.DecomposedAffine
@@ -6569,6 +7407,10 @@ export class Drawing extends ArrayElementBase {
             this
         );
     }
+    /**
+     * Normalize transform to DecomposedAffine format
+     * Converts legacy 6-element affine matrix to DecomposedAffine
+     */
     private normalizeTransform(
         transform?: number[] | Babelfont.DecomposedAffine
     ): Babelfont.DecomposedAffine {
@@ -6664,6 +7506,9 @@ export class Drawing extends ArrayElementBase {
         }
         return new Shape(this.data.shapes, boundedIndex, this);
     }
+    /**
+     * Insert a new shape at the specified index
+     */
     insertShapeAt(index: number, shape: Babelfont.Shape): Shape {
         assertModelMutationAllowed();
         return this.withFingerprintChangeEvent(() => {
@@ -6671,6 +7516,17 @@ export class Drawing extends ArrayElementBase {
             return this._insertShapeRecordAt(index, shape, shape);
         });
     }
+    /**
+     * Move selected shapes as a unit in z-order. Linked drawings with a matching
+     * fingerprint receive the same index permutation.
+     *
+     * `backward` / `forward` swap each selected index with the adjacent
+     * unselected neighbor so relative selection order is preserved.
+     * `back` / `front` extract the selection in current order and insert it
+     * at the start or end.
+     *
+     * @returns Map from previous shape index to new shape index.
+     */
     moveShapes(
         indexes: number[],
         command: ShapeZOrderCommand
@@ -6784,6 +7640,9 @@ export class Drawing extends ArrayElementBase {
             return mapping;
         });
     }
+    /**
+     * Split an open path into two open paths at an interior on-curve node.
+     */
     splitOpenPathAtNode(
         pathOrIndex: number | Shape | Path,
         nodeIndex: number
@@ -6826,6 +7685,9 @@ export class Drawing extends ArrayElementBase {
             return { shapeIndex, insertedShapeIndex };
         });
     }
+    /**
+     * Connect two open-path endpoints or close a single open path by merging its endpoints.
+     */
     connectOpenPathEndpoints(
         sourcePathOrIndex: number | Shape | Path,
         sourceEdge: 'start' | 'end',
@@ -6955,6 +7817,9 @@ export class Drawing extends ArrayElementBase {
             };
         });
     }
+    /**
+     * Remove a shape at the specified index
+     */
     removeShape(
         shapeOrIndex: number | Shape | Path | Component,
         options?: { skipAutomaticRebuild?: boolean }
@@ -6994,6 +7859,11 @@ export class Drawing extends ArrayElementBase {
             }
         });
     }
+    /**
+     * Add a new anchor to the drawing
+     * @example
+     * anchor = drawing.addAnchor(250, 700, "top")
+     */
     addAnchor(x: number, y: number, name?: string): Anchor {
         assertModelMutationAllowed();
         if (this.is_background)
@@ -7042,6 +7912,9 @@ export class Drawing extends ArrayElementBase {
             color
         );
     }
+    /**
+     * Remove an anchor at the specified index
+     */
     removeAnchor(index: number): void {
         assertModelMutationAllowed();
         if (this.data.anchors) {
@@ -7075,6 +7948,16 @@ export class Drawing extends ArrayElementBase {
             index
         );
     }
+    /**
+     * Process a path into Bezier curve segments
+     * Handles the babelfont node format where:
+     * - Nodes can have 'type' (lowercase: o, c, l, q, etc.) or 'nodetype' (capitalized: OffCurve, Curve, Line, etc.)
+     * - Segments are sequences: [oncurve] [offcurve*] [oncurve]
+     * - For closed paths, the path can start with offcurve nodes
+     *
+     * @param pathData - Path data with nodes array and closed flag
+     * @returns Array of Bezier curve segments, each with {points, type}
+     */
     public static processPathSegments(pathData: {
         nodes: Unsafe[];
         closed?: boolean;
@@ -7149,6 +8032,13 @@ export class Drawing extends ArrayElementBase {
             height: raw.height
         };
     }
+    /**
+     * Flatten all components in the drawing to paths with their transforms applied
+     * This recursively processes nested components to arbitrary depth
+     * @param drawingData - Raw drawing data object
+     * @param font - Font object for looking up component references
+     * @returns Array of flattened path data objects with transformed coordinates
+     */
     private static flattenComponents(
         drawingData: Unsafe,
         font?: Font,
@@ -7167,6 +8057,10 @@ export class Drawing extends ArrayElementBase {
             }
         );
     }
+    /**
+     * Get only direct paths in this drawing (no components)
+     * @returns Array of path data objects from shapes that are paths
+     */
     private getDirectPaths(): Babelfont.Path[] {
         const paths: Babelfont.Path[] = [];
         if (!this.shapes) return paths;
@@ -7178,6 +8072,10 @@ export class Drawing extends ArrayElementBase {
         }
         return paths;
     }
+    /**
+     * Get all paths in this drawing including transformed paths from components (recursively flattened)
+     * @returns Array of path data objects with all components resolved to transformed paths
+     */
     getAllPaths(): Babelfont.Path[] {
         const paths: Babelfont.Path[] = [];
         if (!this.shapes) return paths;
@@ -7195,6 +8093,15 @@ export class Drawing extends ArrayElementBase {
         }
         return paths;
     }
+    /**
+     * Calculate bounding box for drawing data
+     * @param drawingData - Raw drawing data object
+     * @param includeAnchors - If true, include anchors in the bounding box calculation (default: false)
+     * @param font - Font object for component lookup (optional)
+     * @param stationId - Station ID for finding matching component drawings (optional)
+     * @param matchingSource - Drawing whose designspace location selects component drawings
+     * @returns Bounding box {minX, minY, maxX, maxY, width, height} or null if no geometry
+     */
     static calculateBoundingBox(
         drawingData: Unsafe,
         includeAnchors: boolean = false,
@@ -7265,6 +8172,11 @@ export class Drawing extends ArrayElementBase {
             height: maxY - minY
         };
     }
+    /**
+     * Calculate bounding box for this drawing
+     * @param includeAnchors - If true, include anchors in the bounding box calculation (default: false)
+     * @returns Bounding box {minX, minY, maxX, maxY, width, height} or null if no geometry
+     */
     getBoundingBox(includeAnchors: boolean = false): GlyphBounds | null {
         const addr = this._getRustDocAddress();
         if (addr && !this._virtualBackgroundOwner) {
@@ -7297,6 +8209,10 @@ export class Drawing extends ArrayElementBase {
             matchingSource
         );
     }
+    /**
+     * Intersections of a line segment with already-flattened paths.
+     * Points are sorted by t along the line (0 at p1, 1 at p2).
+     */
     static intersectPathsWithLine(
         paths: Array<{ nodes?: Unsafe[]; closed?: boolean }>,
         p1: { x: number; y: number },
@@ -7325,6 +8241,13 @@ export class Drawing extends ArrayElementBase {
             )
         ) as Array<{ x: number; y: number; t: number }>;
     }
+    /**
+     * Calculate intersections between a line segment and all paths in this drawing
+     * @param p1 - First point {x, y} of the line segment
+     * @param p2 - Second point {x, y} of the line segment
+     * @param includeComponents - If true, include component paths (default: false)
+     * @returns Array of intersection points sorted by distance from p1, each with {x, y, t} where t is the parameter along the line (0 at p1, 1 at p2)
+     */
     getIntersectionsOnLine(
         p1: { x: number; y: number },
         p2: { x: number; y: number },
@@ -7335,6 +8258,11 @@ export class Drawing extends ArrayElementBase {
             : this.getDirectPaths();
         return Drawing.intersectPathsWithLine(paths, p1, p2);
     }
+    /**
+     * Calculate sidebearings at a given Y height by measuring distance from glyph edges to first/last outline intersections
+     * @param y - Y coordinate at which to measure
+     * @returns Object with left and right sidebearing distances, or null if no intersections found at this height. Negative values indicate outline extends beyond glyph edges.
+     */
     getSidebearingsAtHeight(y: number): {
         left: number;
         right: number;
@@ -7358,11 +8286,21 @@ export class Drawing extends ArrayElementBase {
             right: rightSidebearing
         };
     }
+    /**
+     * Background drawings resolve component references through their partner
+     * foreground drawing so painted geometry matches that foreground's
+     * station-bound neighbour on the referenced glyph.
+     */
     private getComponentResolutionDrawing(): Drawing {
         if (!this.is_background) return this;
         const partner = this.backgroundDrawing;
         return partner && !partner.is_background ? partner : this;
     }
+    /**
+     * Find the exact matching stored drawing on another glyph for this drawing's
+     * effective designspace location.
+     * Background drawings resolve through their partner foreground drawing.
+     */
     getMatchingDrawingOnGlyph(glyphName: string): Drawing | undefined {
         const source = this.getComponentResolutionDrawing();
         if (source !== this) return source.getMatchingDrawingOnGlyph(glyphName);
@@ -7396,9 +8334,19 @@ export class Drawing extends ArrayElementBase {
         }
         return undefined;
     }
+    /**
+     * Returns a normalized outline-compatibility fingerprint for this drawing.
+     * The fingerprint includes components, paths, and anchors, with anchors
+     * sorted by name and guides excluded.
+     */
     get fingerprint(): string {
         return computeDrawingFingerprintFromJson(this.data) ?? '';
     }
+    /**
+     * Internal helper for multi-drawing editing workflows.
+     * Returns sibling drawings on the same glyph that are currently linked and
+     * structurally compatible with this drawing via matching fingerprints.
+     */
     _getLinkedDrawings(): Drawing[] {
         const glyph = this.parent() as Glyph | null;
         if (!glyph || this.is_background || !this.linked) return [];
@@ -7533,7 +8481,8 @@ function glyphTreeHasSubtraction(
     for (const drawing of glyph.drawings || []) {
         if (!drawing || drawing.is_background) continue;
         for (const shape of drawing.shapes || []) {
-            if (shape.isPath?.() && shape.asPath().isSubtraction) return true;
+            if (shape.isPath?.() && shape.asPath().boolean.isSubtraction)
+                return true;
             if (shape.isComponent?.()) {
                 const reference = shape.asComponent().reference;
                 const referenced =
@@ -7693,6 +8642,9 @@ export class Glyph extends ArrayElementBase {
             }
         );
     }
+    /**
+     * Synthetic, authorable views over this glyph's raw Glyphs feature-variation drawings.
+     */
     get featureVariations(): FeatureVariationGlyph[] {
         const familyIds = new Set(
             this.getFeatureVariationDrawingEntries().map(
@@ -7707,6 +8659,10 @@ export class Glyph extends ArrayElementBase {
             'Glyph.featureVariations is a read-only collection view. Use addFeatureVariation() or removeFeatureVariation() for structural edits.'
         );
     }
+    /**
+     * Create one associated feature-variation drawing for every base drawing,
+     * copying each drawing's materialized background when present.
+     */
     addFeatureVariation(
         axisRules: FeatureVariationAxisRule[]
     ): FeatureVariationGlyph {
@@ -7801,6 +8757,9 @@ export class Glyph extends ArrayElementBase {
             this
         );
     }
+    /**
+     * Delete every raw drawing belonging to a feature-variation family.
+     */
     removeFeatureVariation(
         featureVariation: FeatureVariationGlyph | string
     ): void {
@@ -7911,6 +8870,17 @@ export class Glyph extends ArrayElementBase {
             font._bumpTopologyVersion();
         }
     }
+    /**
+     * Read-only Unicode metadata from the bundled Glyph Data catalog.
+     * Encoded base glyphs win over editable glyph names; dotted glyphs inherit
+     * the identity of their base glyph before a name fallback is attempted.
+     * A glyph with several code points (`Delta` as U+0394 and U+2206) uses
+     * its first one.
+     * Fields include `character`, `glyph_name`, `name`, `codepoint`,
+     * `general_category`, `category`, `script`, `script_extensions`, `block`,
+     * `age`, `joining_type`, `joining_group`, `decomposition`,
+     * `combining_class`, `bidi_class`, `uppercase`, `lowercase`, `titlecase`.
+     */
     get glyphData(): GlyphDataSearchResult | undefined {
         const font = this.parent() as Font | null;
         const baseName = this.name.split('.', 1)[0] || this.name;
@@ -7927,6 +8897,13 @@ export class Glyph extends ArrayElementBase {
                 : glyphDataIndex.getGlyphDataForName(baseName));
         return record;
     }
+    /**
+     * Whether built-in Auto QA reports anything for this glyph, the same
+     * checks as `qa` without building the messages. Read-only.
+     * @example
+     * if glyph.hasQaIssues:
+     *     print(glyph.name)
+     */
     get hasQaIssues(): boolean {
         const font = this.parent() as Font | null;
         const name = this.name;
@@ -7937,6 +8914,15 @@ export class Glyph extends ArrayElementBase {
             glyphHasQaIssues(font, name)
         );
     }
+    /**
+     * Read-only quality-assurance messages for this glyph. Built-in Auto QA
+     * plus future plugin checks. Each item is a dict with `sourceId`,
+     * `severity`, `checkId`, `message`, and `messageId`. Empty when no
+     * checks fire. Does not write the font.
+     * @example
+     * for message in glyph.qa:
+     *     print(message.checkId, message.message)
+     */
     get qa(): GlyphQaMessage[] {
         const font = this.parent() as Font | null;
         const name = this.name;
@@ -7949,6 +8935,14 @@ export class Glyph extends ArrayElementBase {
             'Glyph.qa is a read-only snapshot. It does not write the font.'
         );
     }
+    /**
+     * Copy computed component-stack anchors onto every foreground drawing.
+     * An empty list writes every computed anchor; otherwise only the named
+     * anchors that exist in the computed set are added or updated.
+     * @example
+     * glyph.applyComputedAnchors()
+     * glyph.applyComputedAnchors(["top"])
+     */
     applyComputedAnchors(anchorNames: string[] = []): boolean {
         assertModelMutationAllowed();
         return withBridgeTransaction(
@@ -8234,6 +9228,15 @@ export class Glyph extends ArrayElementBase {
     set direction(value: Babelfont.Direction | undefined) {
         this._setDataProp('direction', value);
     }
+    /**
+     * Add a new drawing to the glyph.
+     *
+     * Default drawings (`DefaultForMaster`) use the station id as the drawing id so fontc
+     * can resolve each source to a station location.
+     * @example
+     * drawing = glyph.addDrawing(500)  # 500 units wide
+     * drawing = glyph.addDrawing(500, {"type": "DefaultForMaster", "master": station.id}, station.id)
+     */
     addDrawing(
         width: number,
         station?: Babelfont.LayerType,
@@ -8313,6 +9316,9 @@ export class Glyph extends ArrayElementBase {
         foreground.background_drawing_id = background.id;
         return background;
     }
+    /**
+     * Remove a drawing at the specified index
+     */
     removeDrawing(index: number): void {
         assertModelMutationAllowed();
         if (this.data.layers) {
@@ -8338,6 +9344,13 @@ export class Glyph extends ArrayElementBase {
             )?.invalidateReverseComponentIndexForGlyphs([this.name]);
         }
     }
+    /**
+     * Replace the stored drawing `id` with the whole record `drawingData`
+     * (same id) at the same place, recorded as that drawing removed and the
+     * new record added so undo, redo and collaborators get every key it
+     * drops. A drawing that isn’t stored throws.
+     * @internal
+     */
     _replaceDrawingRecord(id: string, drawingData: Babelfont.Layer): Drawing {
         assertModelMutationAllowed();
         const context = `replacing drawing “${id}” of glyph “${this.data.name}”`;
@@ -8382,6 +9395,9 @@ export class Glyph extends ArrayElementBase {
         ]);
         return new Drawing(layers, index, this);
     }
+    /**
+     * Remove a drawing by its backing-array ID.
+     */
     removeDrawingById(id: string): void {
         assertModelMutationAllowed();
         if (!this.data.layers) return;
@@ -8390,12 +9406,23 @@ export class Glyph extends ArrayElementBase {
         });
         if (index >= 0) this.removeDrawing(index);
     }
+    /**
+     * Find a drawing by ID
+     */
     findDrawingById(id: string): Drawing | undefined {
         const index = this.data.layers.findIndex((l: Unsafe) => l.id === id);
         return index >= 0
             ? new Drawing(this.data.layers, index, this)
             : undefined;
     }
+    /**
+     * Rewrite metrics keys and component refs on every stored drawing, including
+     * backgrounds filtered out of the public `drawings` view.
+     */
+    /**
+     * Component bases and metrics-key names on every stored drawing,
+     * including backgrounds. The rename dialog plans rewires from this.
+     */
     _collectRenameReferences(): {
         references: string[];
         components: string[];
@@ -8459,6 +9486,10 @@ export class Glyph extends ArrayElementBase {
             }
         }
     }
+    /**
+     * Remove component instances whose reference is in `deletedNames`.
+     * Walks every stored drawing, including backgrounds.
+     */
     _removeStoredDrawingComponentReferences(
         deletedNames: ReadonlySet<string>
     ): void {
@@ -8489,6 +9520,9 @@ export class Glyph extends ArrayElementBase {
             }
         }
     }
+    /**
+     * Clear metrics keys on stored drawings that reference deleted glyphs.
+     */
     _clearStoredDrawingMetricsKeysReferencing(
         deletedNames: ReadonlySet<string>,
         font: Font
@@ -8514,6 +9548,9 @@ export class Glyph extends ArrayElementBase {
                 drawing.rightMetricsKey = undefined;
         }
     }
+    /**
+     * Find a drawing by station ID
+     */
     findDrawingByStationId(stationId: string): Drawing | undefined {
         const index = this.data.layers.findIndex((l: Unsafe) => {
             const station = l.master;
@@ -8536,9 +9573,19 @@ export class Glyph extends ArrayElementBase {
             ? new Drawing(this.data.layers, index, this)
             : undefined;
     }
+    /**
+     * Returns True/False based on whether the outline structure (components + paths + anchors) is compatible across all main drawings of this glyph.
+     */
     get isCompatible(): boolean {
         return this.calculateOutlineCompatibility().compatible;
     }
+    /**
+     * Compare outline structure across main drawings (the same list shown in the UI).
+     *
+     * Source fingerprints include path `fip001-boolean` flags. When any path in
+     * this glyph or its component tree is a subtraction cutter, compatibility
+     * also ANDs post-boolean (Linesweeper) fingerprints from the compile worker.
+     */
     calculateOutlineCompatibility(): {
         compatible: boolean;
         drawingCount: number;
@@ -8688,6 +9735,9 @@ export class Glyph extends ArrayElementBase {
     }
 }
 
+/**
+ * An authorable view over one conditional Glyphs feature-variation drawing family.
+ */
 export class FeatureVariationGlyph {
     constructor(
         readonly sourceGlyph: Glyph,
@@ -8696,6 +9746,12 @@ export class FeatureVariationGlyph {
     get name(): string {
         return this.sourceGlyph.name;
     }
+    /**
+     * Shared Glyphs feature-variation conditions. Each item is `{ min?, max? }`
+     * for the corresponding font axis (same order as `font.axes`).
+     * @example
+     * feature_variation.axisRules[0].min
+     */
     get axisRules(): FeatureVariationAxisRule[] {
         const drawing = this.drawings[0];
         const attributes = drawing?.format_specific?.[
@@ -8707,6 +9763,9 @@ export class FeatureVariationGlyph {
               ) as FeatureVariationAxisRule[])
             : [];
     }
+    /**
+     * Replace the shared Glyphs feature-variation rules on every raw family drawing.
+     */
     setAxisRules(axisRules: FeatureVariationAxisRule[]): FeatureVariationGlyph {
         const nextFamilyId = canonicalAxisRulesKey(axisRules);
         if (!nextFamilyId)
@@ -8812,10 +9871,17 @@ export class FeatureVariationGlyph {
     }
 }
 
+/**
+ * Variation axis in a variable font
+ */
 export class Axis extends ArrayElementBase {
     getPathSegment(): (string | number)[] {
         return ['axes', this._index];
     }
+    /**
+     * Localized axis name. Access language tags as attributes
+     * (`axis.name.dflt`). Do not use `.get()`.
+     */
     get name(): Babelfont.I18NDictionary {
         return this._getLiveProp('name');
     }
@@ -8852,6 +9918,9 @@ export class Axis extends ArrayElementBase {
     set default(value: number | undefined) {
         this._setDataProp('default', value);
     }
+    /**
+     * avar mapping: list of `[userspace, designspace]` coordinate pairs.
+     */
     get map(): [number, number][] | undefined {
         return this._getLiveProp('map');
     }
@@ -8879,11 +9948,18 @@ export class Axis extends ArrayElementBase {
     }
 }
 
+/**
+ * A station: a font-wide named location in the designspace that carries metrics, kerning and guides
+ */
 export class Station extends ArrayElementBase {
     private _guideWrappers: Guide[] | null = null;
     getPathSegment(): (string | number)[] {
         return ['masters', this._index];
     }
+    /**
+     * Localized station name. Access language tags as attributes
+     * (`station.name.dflt`). Do not use `.get()`.
+     */
     get name(): Babelfont.I18NDictionary {
         return this._getLiveProp('name');
     }
@@ -8896,6 +9972,13 @@ export class Station extends ArrayElementBase {
     set id(value: string) {
         this._setDataProp('id', value);
     }
+    /**
+     * Station location in designspace. Access axis tags as attributes
+     * (`station.location.wght`).
+     * @example
+     * print(station.location)
+     * print(station.location.wght)
+     */
     get location(): DesignspaceLocation | undefined {
         return this._getLiveProp('location');
     }
@@ -8939,12 +10022,31 @@ export class Station extends ArrayElementBase {
             index
         );
     }
+    /**
+     * Per-station vertical metrics. Access as attributes: `XHeight`, `CapHeight`,
+     * `Ascender`, `Descender`, `ItalicAngle`, `HheaAscender`, `HheaDescender`,
+     * `HheaLineGap`, `WinAscent`, `WinDescent`, `TypoAscender`, `TypoDescender`,
+     * `TypoLineGap`, `SubscriptXSize`, `SubscriptYSize`, `SubscriptXOffset`,
+     * `SubscriptYOffset`, `SuperscriptXSize`, `SuperscriptYSize`,
+     * `SuperscriptXOffset`, `SuperscriptYOffset`, `StrikeoutSize`,
+     * `StrikeoutPosition`, `UnderlinePosition`, `UnderlineThickness`,
+     * `HheaCaretSlopeRise`, `HheaCaretSlopeRun`, `HheaCaretOffset`.
+     * @example
+     * xh = station.metrics.XHeight
+     * station.metrics.Ascender = 800
+     */
     get metrics(): StationMetrics {
         return this._getLiveProp('metrics');
     }
     set metrics(value: StationMetrics) {
         this._setDataProp('metrics', value);
     }
+    /**
+     * LTR kerning: pair key `"left:right"` → value. Keys are glyph names or
+     * `@groupName` (first vs second group from key position).
+     * @example
+     * station.kerning["A:V"] = -80
+     */
     get kerning(): Record<string, number> {
         const live = this._getLiveProp('kerning') as Record<string, number>;
         if (!live || typeof live !== 'object') return live;
@@ -9016,12 +10118,23 @@ export class Station extends ArrayElementBase {
             }
         }
     }
+    /**
+     * RTL kerning: pair key `"first:second"` → value, same operand rules
+     * as LTR.
+     * @example
+     * station.kerning_rtl["reh-ar:alef-ar"] = -80
+     */
     get kerning_rtl(): Record<string, number> {
         return this._getLiveProp('kerning_rtl');
     }
     set kerning_rtl(value: Record<string, number>) {
         this._setDataProp('kerning_rtl', flattenKerningMap(value));
     }
+    /**
+     * Per-station OpenType table overrides as a live dict (not a list).
+     * Same keys as `Font.custom_ot_values`. Station-varying vertical metrics
+     * belong on `metrics`, not here.
+     */
     get custom_ot_values(): Babelfont.CustomOTValues | undefined {
         return this._getLiveProp('custom_ot_values');
     }
@@ -9109,6 +10222,9 @@ export class Station extends ArrayElementBase {
     }
 }
 
+/**
+ * Named instance in a variable font
+ */
 export class Instance extends ArrayElementBase {
     getPathSegment(): (string | number)[] {
         return ['instances', this._index];
@@ -9119,18 +10235,31 @@ export class Instance extends ArrayElementBase {
     set id(value: string) {
         this._setDataProp('id', value);
     }
+    /**
+     * Localized instance name. Access language tags as attributes
+     * (`instance.name.dflt`). Do not use `.get()`.
+     */
     get name(): Babelfont.I18NDictionary {
         return this._getLiveProp('name');
     }
     set name(value: Babelfont.I18NDictionary) {
         this._setDataProp('name', value);
     }
+    /**
+     * Instance location in designspace. Access axis tags as attributes
+     * (`instance.location.wght`).
+     */
     get location(): DesignspaceLocation | undefined {
         return this._getLiveProp('location');
     }
     set location(value: DesignspaceLocation | undefined) {
         this._setDataProp('location', value);
     }
+    /**
+     * Same OpenType name-table fields as `Font.names`. Access language tags as
+     * attributes (`instance.custom_names.family_name.dflt`). Do not use
+     * `.get()`.
+     */
     get custom_names(): Babelfont.Names {
         return this._getLiveProp('custom_names');
     }
@@ -9333,8 +10462,16 @@ export class Font extends ModelBase {
     private _stationsReadOnly: Station[] | null = null;
     private _instanceWrappers: Instance[] | null = null;
     private _isRecomputingMetricsKeys = false;
+    /** Reverse index: componentGlyphName → Set of glyph names that use it */
     private _reverseComponentIndex: Map<string, Set<string>> | null = null;
+    /** Forward index: ownerGlyphName → Set of componentGlyphNames it uses */
     private _forwardComponentIndex: Map<string, Set<string>> | null = null;
+    /**
+     * Cached metrics-key dependency graph. Rebuilding it walks every
+     * glyph × drawing × side and parses each key, which is O(font) — and
+     * `recomputeMetricsKeys` needs it on every call, i.e. once per pointer tick
+     * during a live drag. Invalidated alongside `_reverseComponentIndex`.
+     */
     private _metricsKeyDependencyEntries: MetricsKeyDependencyEntry[] | null =
         null;
     private _metricsKeyDependencyLookup: MetricsKeyDependencyLookup | null =
@@ -9347,6 +10484,11 @@ export class Font extends ModelBase {
     _bumpTopologyVersion(): void {
         this._topologyVersion += 1;
     }
+    /**
+     * Cache of glyph names sorted by length descending. Used as a longest-prefix
+     * lookup table by metrics-key parsing (`getGlyphNamePrefixMatch`). Invalidated
+     * alongside `_reverseComponentIndex` whenever glyphs are added/removed/renamed.
+     */
     private _glyphNamesByLengthDesc: string[] | null = null;
     private _glyphNameSet: Set<string> | null = null;
     private _docHandle: number;
@@ -9370,6 +10512,9 @@ export class Font extends ModelBase {
         this._docToken = retainRustDocToken(this._docHandle);
         registerRustDocForGC(this, this._docHandle);
     }
+    /**
+     * Rust `RustDocStore` handle backing this font in WASM linear memory.
+     */
     get docHandle(): number {
         return this._docHandle;
     }
@@ -9387,6 +10532,9 @@ export class Font extends ModelBase {
             oldest._evictDrawingWrappersCache();
         }
     }
+    /**
+     * Stateless Rust-backed Proxy view over this font document (zero JS heap copy).
+     */
     getRustDocView(): Babelfont.Font {
         return createRustDocRootView<Babelfont.Font>(this._docHandle);
     }
@@ -9706,6 +10854,13 @@ export class Font extends ModelBase {
         );
         return rustResult;
     }
+    /**
+     * Yjs / JSON merges can replace `glyph.data.layers` with new objects while
+     * this font model (and its metrics-key dependency cache) stays alive.
+     * Cached Drawing wrappers then point at orphaned records, so =| and other
+     * keys mutate the wrong objects until a key write rebuilds the cache
+     * (e.g. property-panel LSB set). Always rebind to the live drawing by id.
+     */
     private rebindMetricsKeyDependencyEntry(
         entry: MetricsKeyDependencyEntry
     ): Drawing | null {
@@ -9866,6 +11021,11 @@ export class Font extends ModelBase {
         this._invalidateLayoutCachesForGlyphs(mutated);
         return new Set(mutated);
     }
+    /**
+     * Collect composite glyph names that reference any glyph matching a
+     * kerning operand (`glyphName` or `@groupName`) via the reverse component
+     * index.
+     */
     rebuildAutomaticCompositesForKerningPair(
         firstKey: string,
         secondKey: string
@@ -9889,6 +11049,10 @@ export class Font extends ModelBase {
                 )
         );
     }
+    /**
+     * Rebuild automatic ligatures that use one of these glyphs as the
+     * corresponding unattached-base operand after a kern-group membership edit.
+     */
     rebuildAutomaticCompositesForKerningGroupMembership(
         _pairSide: 'first' | 'second',
         glyphNames: Iterable<string>
@@ -9922,6 +11086,18 @@ export class Font extends ModelBase {
                 )
         );
     }
+    /**
+     * Enable automatic alignment only on glyphs where every non-empty
+     * foreground drawing preflights: the composition engine can place every
+     * component (anchor attachment, unattached non-mark bases including
+     * ligatures with LTR kerning, or a single non-mark component), and the
+     * result matches stored translations and width on all of those drawings.
+     * Manual components that would move, or drawings whose advance would
+     * change, stay manual.
+     *
+     * `compositeGlyphCount` is how many glyphs have at least one component.
+     * `convertedGlyphNames` is the subset that this run marked automatic.
+     */
     preflightManualComponentConversion(): {
         convertibleGlyphNames: string[];
         compositeGlyphCount: number;
@@ -10014,6 +11190,12 @@ export class Font extends ModelBase {
             this.recomputeMetricsKeys(convertedGlyphNames);
         return { convertedGlyphNames, compositeGlyphCount };
     }
+    /**
+     * Collect glyphs whose metrics keys / automatic-offset edges depend on the
+     * given source glyphs, whether or not their stored sidebearings currently
+     * need updating. Used by cascading commit so live-already-synced
+     * dependents are still persisted into Yjs.
+     */
     collectMetricsKeyDependentGlyphs(
         sourceGlyphNames: Iterable<string>
     ): Set<string> {
@@ -10099,6 +11281,14 @@ export class Font extends ModelBase {
         }
         return dependentGlyphNames;
     }
+    /**
+     * Return the transitive metrics-key prerequisites of glyphs that must be
+     * recomposed live. A visible glyph can reference a hidden glyph through a
+     * metrics key (for example a.ss03 =|n); its value is not correct until the
+     * hidden reference and its own prerequisites have settled. The live
+     * recomposition closure uses this to close its allowed mutation set before
+     * running the same work queue as the all-scope commit path.
+     */
     collectMetricsKeyPrerequisiteGlyphs(
         glyphNames: Iterable<string>
     ): Set<string> {
@@ -10179,18 +11369,48 @@ export class Font extends ModelBase {
     set date(value: string) {
         this._setDataProp('date', value);
     }
+    /**
+     * OpenType name table. Fields are attributes (`family_name`,
+     * `preferred_subfamily_name`, `full_name`, `copyright`, `unique_id`,
+     * `version`, `postscript_name`, `trademark`, `manufacturer`, `designer`,
+     * `description`, `manufacturer_url`, `designer_url`, `license`,
+     * `license_url`, `typographic_family`, `typographic_subfamily`,
+     * `compatible_full_name`, `sample_text`, `postscript_cid_name`,
+     * `wws_family_name`, `wws_subfamily_name`,
+     * `variations_postscript_name_prefix`). Access language tags as attributes
+     * (`font.names.family_name.dflt`). Do not use `.get()`.
+     * @example
+     * print(font.names.family_name.dflt)
+     * font.names.family_name.dflt = "My Family"
+     */
     get names(): Babelfont.Names {
         return this._getLiveProp('names');
     }
     set names(value: Babelfont.Names) {
         this._setDataProp('names', value);
     }
+    /**
+     * Font-wide OpenType table overrides as a live dict (not a list).
+     * Known keys include `head_flags`, `head_lowest_rec_ppem`,
+     * `os2_us_weight_class`, `os2_us_width_class`, `os2_fs_type`,
+     * `os2_family_class`, `os2_panose`, `os2_unicode_range1`–`4`,
+     * `os2_vendor_id`, `os2_fs_selection`, `os2_code_page_range1`/`2`,
+     * `cff_blue_values`, `cff_other_blues`, `cff_family_blues`,
+     * `cff_family_other_blues`, `cff_stem_snap_h`, `cff_stem_snap_v`.
+     * Station-varying metrics belong on `Station.metrics`, not here.
+     * @example
+     * font.custom_ot_values.os2_us_weight_class = 400
+     */
     get custom_ot_values(): Babelfont.CustomOTValues | undefined {
         return this._getLiveProp('custom_ot_values');
     }
     set custom_ot_values(value: Babelfont.CustomOTValues | undefined) {
         this._setDataProp('custom_ot_values', value);
     }
+    /**
+     * Unicode Variation Sequences mapped to glyph names. Nested as
+     * selector codepoint → unicode → glyph name when present.
+     */
     get variation_sequences():
         Record<number, Record<number, string>> | undefined {
         return this._getLiveProp('variation_sequences');
@@ -10200,6 +11420,15 @@ export class Font extends ModelBase {
     ) {
         this._setDataProp('variation_sequences', value);
     }
+    /**
+     * OpenType features as a live dict with `classes`, `prefixes`, `features`,
+     * and optional `include_paths`. Class/prefix values are `{ code, automatic? }`.
+     * `features` is a list of `[tag, code_dict]` pairs. Class names have no
+     * leading `@`.
+     * @example
+     * font.features.classes["vowels"].code
+     * font.features.features[0][0]  # feature tag
+     */
     get features(): Babelfont.Features {
         return getPreciseLiveMutableValue(
             this.getPath().concat('features'),
@@ -10212,6 +11441,10 @@ export class Font extends ModelBase {
         this._setDataProp('features', value);
         this._topologyVersion += 1;
     }
+    /**
+     * Kerning groups for the first (left, in LTR) operand: group name (no `@`)
+     * → glyph names. Generally keyed by the glyph's *right-side* profile.
+     */
     get first_kern_groups(): Record<string, string[]> | undefined {
         return this._getLiveProp('first_kern_groups');
     }
@@ -10235,12 +11468,20 @@ export class Font extends ModelBase {
     set first_kern_groups(value: Record<string, string[]> | undefined) {
         this._setKernGroups('first', value);
     }
+    /**
+     * Kerning groups for the second (right, in LTR) operand: group name (no `@`)
+     * → glyph names. Generally keyed by the glyph's *left-side* profile.
+     */
     get second_kern_groups(): Record<string, string[]> | undefined {
         return this._getLiveProp('second_kern_groups');
     }
     set second_kern_groups(value: Record<string, string[]> | undefined) {
         this._setKernGroups('second', value);
     }
+    /**
+     * Whether Counterpunch regenerates automatic OpenType features after glyph
+     * operations. An unset font infers it from existing generator stamps.
+     */
     get counterpunchManagesFeatures(): boolean {
         const stored = this._doc().format_specific?.[AUTOMATIC_FEATURES_KEY];
         if (typeof stored === 'boolean') return stored;
@@ -10258,6 +11499,7 @@ export class Font extends ModelBase {
         ];
         return blocks.some(stamped);
     }
+    /** Set the switch as an undoable edit. */
     setCounterpunchManagesFeatures(on: boolean): void {
         if (this._doc().format_specific?.[AUTOMATIC_FEATURES_KEY] === on)
             return;
@@ -10272,10 +11514,18 @@ export class Font extends ModelBase {
     set source(value: string | null) {
         this._setDataProp('source', value);
     }
+    /**
+     * Find a glyph by name
+     * @example
+     * glyph = font.findGlyph("A")
+     * if glyph:
+     *     print(glyph.name)
+     */
     findGlyph(name: string): Glyph | undefined {
         const index = this.findGlyphIndex(name);
         return index >= 0 ? this.glyphs[index] : undefined;
     }
+    /** Index of the first glyph named `name` in Rust `RustDocStore`, or -1. */
     private findGlyphIndex(name: string): number {
         // PM-10: Guard non-string/empty names before crossing wasm-bindgen's
         // passStringToWasm0, which throws `Cannot read properties of undefined
@@ -10286,6 +11536,7 @@ export class Font extends ModelBase {
             name
         );
     }
+    /** Drop the codepoint index; structural glyph edits and renames call this. */
     private invalidateGlyphNameIndex(): void {
         glyphCodepointIndexCache.delete(this);
     }
@@ -10309,6 +11560,11 @@ export class Font extends ModelBase {
         }
         return out;
     }
+    /**
+     * All known glyph names across resident glyphs, sparse `glyphOrder`,
+     * `glyphCatalog`, and the active `PatchSyncEngine` catalog (when this font
+     * is the active font model).
+     */
     _allKnownGlyphNames(): Set<string> {
         const names = new Set<string>();
         for (const name of this._readResidentGlyphNames()) {
@@ -10377,11 +11633,17 @@ export class Font extends ModelBase {
         }
         return names;
     }
+    /** True if `name` is held by any resident or unhydrated catalog glyph. */
     _hasKnownGlyphName(name: string): boolean {
         if (!name) return false;
         if (this.findGlyphIndex(name) >= 0) return true;
         return this._allKnownGlyphNames().has(name);
     }
+    /**
+     * Lightweight `{ name, codepoints }` descriptors for unhydrated sparse
+     * catalog glyphs so read-only feature generators see the full font
+     * inventory without hydrating every glyph shard.
+     */
     _listSparseCatalogGlyphs(): Array<{ name: string; codepoints: number[] }> {
         const data = this._doc() as Unsafe;
         const rawCatalog = data?.glyphCatalog;
@@ -10437,6 +11699,13 @@ export class Font extends ModelBase {
             visitor(rawGlyph as Record<string, Unsafe>, i);
         }
     }
+    /**
+     * Rename glyphs and every font-owned reference to them in one undoable
+     * transaction. The mapping is simultaneous, so swaps are safe.
+     * `referenceRewires` is the Rename Glyph(s) dialog's optional plan:
+     * for glyphs in the rename set, component bases and metrics keys that
+     * are not themselves being renamed are rewritten to those targets.
+     */
     renameGlyphs(
         renameMap: GlyphRenameMap,
         options?: GlyphRenameOptions
@@ -10693,6 +11962,11 @@ export class Font extends ModelBase {
             throw error;
         }
     }
+    /**
+     * Resolve an editor glyph token to an authorable drawing view. A literal glyph
+     * name resolves to its persisted Glyph; `base.feaVar.N` resolves to the
+     * corresponding synthetic feature-variation family.
+     */
     resolveGlyphView(name: string): Glyph | FeatureVariationGlyph | undefined {
         const literalGlyph = this.findGlyph(name);
         if (literalGlyph) return literalGlyph;
@@ -10700,6 +11974,11 @@ export class Font extends ModelBase {
         if (!parsed) return undefined;
         return this.findGlyph(parsed.baseName)?.featureVariations[parsed.index];
     }
+    /**
+     * Find a glyph by codepoint
+     * @example
+     * glyph = font.findGlyphByCodepoint(0x0041)  # Find 'A'
+     */
     findGlyphByCodepoint(codepoint: number): Glyph | undefined {
         const glyphsData: Unsafe[] | undefined = this._doc().glyphs;
         if (!Array.isArray(glyphsData)) return undefined;
@@ -10778,6 +12057,10 @@ export class Font extends ModelBase {
         if (indexIsStale) rebuildCodepointIndex();
         return index >= 0 ? this._getGlyphWrapperAtIndex(index) : undefined;
     }
+    /**
+     * Build or rebuild the reverse component index.
+     * Maps componentGlyphName → Set of glyph names that reference it.
+     */
     private _buildReverseComponentIndex(): Map<string, Set<string>> {
         const index = new Map<string, Set<string>>();
         const forward = new Map<string, Set<string>>();
@@ -10831,6 +12114,14 @@ export class Font extends ModelBase {
         this._metricsKeyDependencyEntries = null;
         this._metricsKeyDependencyLookup = null;
     }
+    /**
+     * Carry pure glyph-topology caches (`_reverseComponentIndex`,
+     * `_forwardComponentIndex`, `_glyphNamesByLengthDesc`, `_glyphNameSet`)
+     * from a previous `Font` wrapper backed by the same `RustDocStore` handle
+     * when the sync did not touch glyph membership, names, or component shapes.
+     * `_metricsKeyDependencyEntries` is left null so metrics-key edits rebuild
+     * it lazily on demand.
+     */
     carryPureTopologyCachesFrom(prev: Font): void {
         if (!prev || prev === this || prev._docHandle !== this._docHandle)
             return;
@@ -10842,6 +12133,10 @@ export class Font extends ModelBase {
             this._glyphNamesByLengthDesc = prev._glyphNamesByLengthDesc;
         if (prev._glyphNameSet) this._glyphNameSet = prev._glyphNameSet;
     }
+    /**
+     * Incrementally update cached component & metrics-key dependency graphs
+     * for a small set of modified glyphs without re-scanning the entire font.
+     */
     invalidateReverseComponentIndexForGlyphs(
         glyphNames: readonly string[]
     ): void {
@@ -10919,11 +12214,20 @@ export class Font extends ModelBase {
             }
         }
     }
+    /**
+     * Drop only the metrics-key dependency cache. Call when a metrics key is
+     * added, changed, or removed without the glyph set changing.
+     */
     invalidateMetricsKeyDependencyEntries(): void {
         this._topologyVersion += 1;
         this._metricsKeyDependencyEntries = null;
         this._metricsKeyDependencyLookup = null;
     }
+    /**
+     * Returns glyph names sorted by length descending, cached. Used by metrics-key
+     * parsing for longest-prefix matching. Cache is invalidated when glyphs are
+     * added/removed/renamed (see `invalidateReverseComponentIndex`).
+     */
     getGlyphNamesByLengthDesc(): string[] {
         if (!this._glyphNamesByLengthDesc) {
             const names: string[] = [];
@@ -10935,6 +12239,7 @@ export class Font extends ModelBase {
         }
         return this._glyphNamesByLengthDesc;
     }
+    /** @internal O(1)-lookup glyph name set for metrics-key prefix matching. */
     _getGlyphNameSet(): ReadonlySet<string> {
         if (!this._glyphNameSet) {
             const names = new Set<string>();
@@ -11014,6 +12319,11 @@ export class Font extends ModelBase {
         }
         return dependentGlyphNames;
     }
+    /**
+     * Invalidate automatic composition layout caches for all drawings
+     * of the specified glyphs. Call before recomputing compositions
+     * so that stale cached layouts from a previous frame are not reused.
+     */
     invalidateLayoutCachesForGlyphs(glyphNames: Iterable<string>): void {
         for (const glyphName of glyphNames) {
             const glyph = this.findGlyph(glyphName);
@@ -11025,11 +12335,26 @@ export class Font extends ModelBase {
             }
         }
     }
+    /**
+     * Find all glyphs that reference a given glyph as a component
+     * This recursively finds glyphs at each nesting level
+     * @param componentGlyphName - Name of the component glyph to search for
+     * @returns Array of glyph names that contain this component
+     * @example
+     * glyphs = font.findGlyphsUsingComponent("o")
+     * # Returns ["ö", "õ", "ø", ...] if they use "o" as a component
+     */
     findGlyphsUsingComponent(componentGlyphName: string): string[] {
         return Array.from(
             this.collectComponentDependentGlyphs([componentGlyphName])
         );
     }
+    /**
+     * Duplicate a glyph with a new name, inserted immediately after the source.
+     * The duplicate does not keep Unicode codepoints.
+     * @example
+     * new_glyph = font.duplicateGlyph(glyph, "A.alt")
+     */
     private _collectExistingDrawingIds(): Set<string> {
         const allExistingDrawingIds = new Set<string>();
         const glyphsData: Unsafe[] = this._doc().glyphs || [];
@@ -11114,6 +12439,10 @@ export class Font extends ModelBase {
         // Return the newly created glyph
         return new Glyph(this._doc().glyphs, insertIndex, this);
     }
+    /**
+     * Next free glyph name using Glyphs-style .001 / .002 suffixes.
+     * `a` → `a`; if taken → `a.001`, then `a.002`, …
+     */
     allocateUniqueGlyphName(baseName: string): string {
         const name = String(baseName || '').trim();
         if (!name) throw new Error('Glyph name must be non-empty');
@@ -11127,6 +12456,11 @@ export class Font extends ModelBase {
         }
         throw new Error(`Could not allocate a unique name for “${name}”`);
     }
+    /**
+     * Duplicate each named glyph under a unique .001-style name.
+     * Each clone is inserted directly after its source, loses codepoints,
+     * regenerates drawing IDs, and keeps station references.
+     */
     duplicateGlyphs(names: Iterable<string>): Glyph[] {
         const uniqueNames = [
             ...new Set(
@@ -11161,18 +12495,30 @@ export class Font extends ModelBase {
             this
         );
     }
+    /**
+     * Find an axis by tag
+     * @example
+     * weight_axis = font.findAxisByTag("wght")
+     */
     findAxisByTag(tag: string): Axis | undefined {
         const axes = this.axes;
         if (!axes) return undefined;
         const index = this._doc().axes.findIndex((a: Unsafe) => a.tag === tag);
         return index >= 0 ? axes[index] : undefined;
     }
+    /**
+     * Find a station by ID
+     */
     findStation(id: string): Station | undefined {
         const stations = this.stations;
         if (!stations) return undefined;
         const index = this._doc().masters.findIndex((m: Unsafe) => m.id === id);
         return index >= 0 ? stations[index] : undefined;
     }
+    /**
+     * Whether stations may be added, removed, or reinterpolated now. Cloud
+     * fonts refuse while some glyphs are not downloaded.
+     */
     getStationTopologyGate(): StationTopologyGate {
         return stationTopologyGateForFont(this);
     }
@@ -11285,6 +12631,10 @@ export class Font extends ModelBase {
         this._doc().masters = nextStations;
         this._stationWrappers = null;
     }
+    /**
+     * Free drawings at exactly the new station's location, as overrides that
+     * give the station's new drawing their outline.
+     */
     private collectFreeDrawingsAtNewStation(
         station: Babelfont.Master,
         metadata: InterpolationRustBatchMetadata
@@ -11365,6 +12715,11 @@ export class Font extends ModelBase {
         }
         return found;
     }
+    /**
+     * Drawings at the removed stations that were free drawings before their
+     * station was added, each as the free drawing it goes back to. With
+     * `metadata`, each must be one the removal batch removes.
+     */
     private collectFormerFreeDrawingsAtStations(
         stationIds: string[],
         metadata?: InterpolationRustBatchMetadata
@@ -11777,6 +13132,11 @@ export class Font extends ModelBase {
         currentFont?.markDirty?.('font-info-stations-list');
         return this.findStation(clonedStation.id || '') || null;
     }
+    /**
+     * Adds an axis and copies existing stations along it as one undo step.
+     * The worker writes the core document once and each glyph's new drawings
+     * in a single transaction per glyph.
+     */
     async addAxisWithStationCopies(
         plan: AxisStationCopyPlan,
         label: string = 'Add axis'
@@ -12039,6 +13399,12 @@ export class Font extends ModelBase {
         currentFont?.markDirty?.('font-info-stations-list');
         return true;
     }
+    /**
+     * Index at which to insert a new glyph that belongs with `baseName`.
+     * Strips a trailing `.NNN` so clipboard names like `a.001` still land
+     * with the `a` / `a.NNN` family. Prefers immediately after the last
+     * existing family sibling; otherwise appends.
+     */
     findInsertIndexAfterName(baseName: string): number {
         let name = String(baseName || '').trim();
         if (!name || !Array.isArray(this._doc().glyphs))
@@ -12058,6 +13424,14 @@ export class Font extends ModelBase {
         }
         return lastIndex >= 0 ? lastIndex + 1 : this._doc().glyphs.length;
     }
+    /**
+     * Add a new glyph to the font.
+     *
+     * Seeds one empty DefaultForMaster drawing for every font station, using
+     * `Glyph.addDrawing()` so Python and the UI share the same constructor.
+     * @example
+     * glyph = font.addGlyph("myGlyph", "Base")
+     */
     addGlyph(
         name: string,
         category: Babelfont.GlyphCategory | string = 'Base',
@@ -12114,6 +13488,7 @@ export class Font extends ModelBase {
         notifyCatalogGlyphCount();
         return glyph;
     }
+    /** Add several Unicode-backed glyphs as one undoable document edit. */
     addGlyphs(
         glyphs: Array<{
             name: string;
@@ -12138,6 +13513,10 @@ export class Font extends ModelBase {
             this
         );
     }
+    /**
+     * Count cleanup hits for a proposed glyph deletion and collect preview
+     * details for the confirm dialog.
+     */
     preflightDeleteGlyphs(names: Iterable<string>): GlyphDeletePreflight {
         const deleted = [
             ...new Set(
@@ -12165,6 +13544,12 @@ export class Font extends ModelBase {
             )
         ) as GlyphDeletePreflight;
     }
+    /**
+     * Delete glyphs and clean font-owned references in one undoable
+     * transaction. Always cleans features/classes/prefixes, metrics keys,
+     * components, kerning (LTR + RTL), and kern-group membership (dropping
+     * empty groups).
+     */
     deleteGlyphs(names: Iterable<string>): void {
         assertModelMutationAllowed();
         const deletedNames = new Set<string>();
@@ -12335,6 +13720,11 @@ export class Font extends ModelBase {
         applyGlyphDeleteUiContext(deletedNames, codepointsByDeletedName);
         notifyCatalogGlyphCount();
     }
+    /**
+     * Remove a glyph by name
+     * @example
+     * font.removeGlyph("oldGlyph")
+     */
     removeGlyph(name: string): boolean {
         assertModelMutationAllowed();
         const index = this.findGlyphIndex(name);
@@ -12359,6 +13749,18 @@ export class Font extends ModelBase {
         }
         return false;
     }
+    /**
+     * Serialize the font back to a `.babelfont` JSON string, indented by two
+     * spaces for readable diffs.
+     *
+     * With `glyphBodies`, only those glyphs keep their outlines, anchors,
+     * guides and drawing libs; every other glyph keeps its drawing metadata
+     * (ids, stations, widths) as a cheap stub. Serializers that write some
+     * glyphs' files still see the whole glyph set and every station's drawings.
+     *
+     * A large font's string can go over the engine's string length limit;
+     * `toJSONParts` serializes glyph by glyph instead.
+     */
     toJSONString(options?: {
         compileFacing?: boolean;
         glyphBodies?: ReadonlySet<string>;
@@ -12366,6 +13768,10 @@ export class Font extends ModelBase {
         const { data, replacer } = this.jsonSerialization(options);
         return JSON.stringify(data, replacer, 2);
     }
+    /**
+     * The same JSON as `toJSONString`, one string per glyph: see
+     * `BabelfontJsonParts`. No string holds the whole font.
+     */
     toJSONParts(options?: {
         compileFacing?: boolean;
         glyphBodies?: ReadonlySet<string>;
@@ -12552,9 +13958,15 @@ export class Font extends ModelBase {
         };
         return { data, replacer };
     }
+    /**
+     * Create a Font instance from JSON string
+     */
     static fromJSONString(json: string): Font {
         return new Font(JSON.parse(json));
     }
+    /**
+     * Create a Font instance from parsed JSON data
+     */
     static fromData(data: Babelfont.Font): Font {
         return new Font(data);
     }
@@ -12572,6 +13984,14 @@ export class Font extends ModelBase {
                 : '';
         return `<Font "${familyName}" ${glyphCount} glyphs${info}>`;
     }
+    /**
+     * Analyze a feature's code to determine if it contains GSUB and/or GPOS rules
+     * @param featureTag - The 4-character feature tag (e.g., "liga", "kern")
+     * @returns Object with hasGSUB and hasGPOS boolean flags
+     * @example
+     * const analysis = font.analyzeFeatureTables("liga")
+     * if (analysis.hasGSUB) console.log("Feature has substitution rules")
+     */
     analyzeFeatureTables(featureTag: string): {
         hasGSUB: boolean;
         hasGPOS: boolean;
@@ -12587,6 +14007,15 @@ export class Font extends ModelBase {
         const visitedFeatures = new Set<string>([featureTag]);
         return this._analyzeOpenTypeCodeInternal(code, visitedFeatures);
     }
+    /**
+     * Analyze OpenType feature code to determine if it contains GSUB and/or GPOS rules
+     * This is a general-purpose method that can analyze code from features, prefixes, or other sources
+     * @param code - The AFDKO feature code to analyze
+     * @returns Object with hasGSUB and hasGPOS boolean flags
+     * @example
+     * const analysis = font.analyzeOpenTypeCode("substitute a by b;")
+     * if (analysis.hasGSUB) console.log("Code contains substitution rules")
+     */
     analyzeOpenTypeCode(code: string): {
         hasGSUB: boolean;
         hasGPOS: boolean;
@@ -12594,6 +14023,14 @@ export class Font extends ModelBase {
         // Use an empty set since we're analyzing standalone code without feature references
         return this._analyzeOpenTypeCodeInternal(code, new Set());
     }
+    /**
+     * Analyze a prefix's code to determine if it contains GSUB and/or GPOS rules
+     * @param prefixName - The name of the prefix to analyze
+     * @returns Object with hasGSUB and hasGPOS boolean flags
+     * @example
+     * const analysis = font.analyzePrefix("myLookup")
+     * if (analysis.hasGSUB) console.log("Prefix contains substitution rules")
+     */
     analyzePrefix(prefixName: string): {
         hasGSUB: boolean;
         hasGPOS: boolean;
@@ -12605,6 +14042,11 @@ export class Font extends ModelBase {
         // Use an empty set since prefixes don't have feature tag references
         return this._analyzeOpenTypeCodeInternal(code, new Set());
     }
+    /**
+     * Internal method to analyze OpenType code for GSUB/GPOS content
+     * Handles lookup references and feature references by parsing all features and prefixes
+     * @param visitedFeatures - Set of feature tags already visited to prevent infinite recursion
+     */
     private _analyzeOpenTypeCodeInternal(
         code: string,
         visitedFeatures: Set<string> = new Set()
@@ -12661,6 +14103,10 @@ export class Font extends ModelBase {
         }
         return { hasGSUB, hasGPOS };
     }
+    /**
+     * Find and analyze a named lookup in features or prefixes
+     * @param visitedFeatures - Set of feature tags already visited to prevent infinite recursion
+     */
     private _analyzeLookupByName(
         lookupName: string,
         visitedFeatures: Set<string> = new Set()
@@ -12712,19 +14158,37 @@ export class Font extends ModelBase {
         }
         return { hasGSUB: false, hasGPOS: false };
     }
+    /**
+     * Whether mutations on this Font emit changes to patchSyncEngine/Yjs/undo.
+     * `true` for live editor fonts; `false` for speculative `copy()` clones.
+     */
     _trackChanges = true;
+    /**
+     * Create an isolated O(1) copy-on-write clone of this font (`trackChanges = false`)
+     * directly in Rust `RustDocStore` (Arc-per-glyph sharing, zero JS heap copy).
+     * Mutations on the clone never touch Yjs, undo history, or UI state, and
+     * can be compiled or shaped via `compile()` / `shape()` in Rust.
+     */
     copy(): Font {
         const clonedHandle = copyRustDoc(this._docHandle);
         const clone = new Font(clonedHandle);
         clone._trackChanges = false;
         return clone;
     }
+    /**
+     * Compile this font (live or `copy()` clone) to binary TTF bytes via the
+     * shared Rust `counterpunch-core` (`fontc`) kernel.
+     */
     compile(options?: RustCompileOptions): Uint8Array {
         return getRustDocBackend().doc_compile(
             this._docHandle,
             JSON.stringify(options || {})
         );
     }
+    /**
+     * Compile and shape `text` using pure-Rust `harfrust` inside the shared
+     * Rust WASM kernel.
+     */
     shape(
         text: string,
         location?: Record<string, number>,
@@ -12739,6 +14203,9 @@ export class Font extends ModelBase {
         );
         return JSON.parse(raw) as unknown[];
     }
+    /**
+     * Release the associated Rust `RustDocStore` handle immediately.
+     */
     close(): void {
         if (this._docHandle > 0) {
             const h = this._docHandle;

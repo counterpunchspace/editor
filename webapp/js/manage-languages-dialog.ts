@@ -13,6 +13,7 @@ import { applyCompositionPlan } from './skills/composition-applicator';
 import {
     planGlyphAdditions,
     type CompositionOutput,
+    type CompositionPlan,
     type GlyphRecord
 } from './skills/composition-planner';
 import { managedInputs } from './skills/managed-features';
@@ -45,6 +46,7 @@ import {
     computeMissingLanguageChars,
     guessFigureSet,
     isLcgUsed,
+    isPairQuestionRelevant,
     isSkillUsed,
     levelTokens,
     missingCharsForLanguage,
@@ -282,13 +284,12 @@ function findKnownGlyphNameByCodepoint(
     );
 }
 
-async function addCodepointsAndNamesToFont(
+async function buildCompositionPlanForLanguages(
     font: Font,
     codepoints: readonly number[],
     extraGlyphNames: readonly string[],
-    output: CompositionOutput,
-    label: string
-): Promise<number> {
+    output: CompositionOutput
+): Promise<CompositionPlan | null> {
     await glyphDataIndex.ensureReady();
     const existingNames = new Set((font.glyphs || []).map((g) => g.name));
     const existingCps = new Set<number>();
@@ -326,9 +327,9 @@ async function addCodepointsAndNamesToFont(
         });
     }
 
-    if (!records.length) return 0;
+    if (!records.length) return null;
 
-    const plan = await planGlyphAdditions(
+    return planGlyphAdditions(
         records,
         output,
         {
@@ -359,6 +360,22 @@ async function addCodepointsAndNamesToFont(
         skillManager,
         managedInputs(font.features, 'space.counterpunch.ccmp', 'decomposition')
     );
+}
+
+async function addCodepointsAndNamesToFont(
+    font: Font,
+    codepoints: readonly number[],
+    extraGlyphNames: readonly string[],
+    output: CompositionOutput,
+    label: string
+): Promise<number> {
+    const plan = await buildCompositionPlanForLanguages(
+        font,
+        codepoints,
+        extraGlyphNames,
+        output
+    );
+    if (!plan) return 0;
     applyCompositionPlan(font, plan, label);
     return plan.create.length;
 }
@@ -384,6 +401,12 @@ export class ManageLanguagesDialog {
     };
     private shown: Record<string, number> = {};
     private reviewOpen = false;
+    private reviewPreview: {
+        drawNew: number;
+        builtNew: number;
+        totalNew: number;
+    } | null = null;
+    private reviewPreviewSeq = 0;
     private isApplying = false;
 
     constructor() {
@@ -463,8 +486,48 @@ export class ManageLanguagesDialog {
         if (!this.modal) return;
         this.modal.style.display = 'none';
         this.reviewOpen = false;
+        this.reviewPreview = null;
+        this.reviewPreviewSeq++;
         this.escapeBinding?.release();
         this.escapeBinding = null;
+    }
+
+    private async refreshReviewPreview(): Promise<void> {
+        const font = window.currentFontModel;
+        if (!font || !this.state || !this.catalog) return;
+        const seq = ++this.reviewPreviewSeq;
+        this.reviewPreview = null;
+        this.render();
+        try {
+            const plan = computeLanguagesPlan(this.state, this.catalog);
+            const compPlan = await buildCompositionPlanForLanguages(
+                font,
+                plan.requiredCodepoints,
+                plan.extraGlyphNames,
+                this.state.compositionOutput
+            );
+            if (seq !== this.reviewPreviewSeq || !this.reviewOpen) return;
+            if (!compPlan) {
+                this.reviewPreview = { drawNew: 0, builtNew: 0, totalNew: 0 };
+            } else {
+                const builtSet = new Set<string>([
+                    ...compPlan.composites.map((c) => c.name),
+                    ...compPlan.ccmpAdd
+                ]);
+                const builtNew = compPlan.create.filter((g) =>
+                    builtSet.has(g.name)
+                ).length;
+                const totalNew = compPlan.create.length;
+                this.reviewPreview = {
+                    drawNew: totalNew - builtNew,
+                    builtNew,
+                    totalNew
+                };
+            }
+            this.render();
+        } catch (error) {
+            console.warn('Could not compute exact review preview', error);
+        }
     }
 
     private svg(keys: readonly string[], height = 44, boxes = false): string {
@@ -780,15 +843,6 @@ export class ManageLanguagesDialog {
                   ? this.renderShapesStep()
                   : this.renderExtrasStep();
 
-        const backBtn =
-            st.step > 1
-                ? `<button type="button" class="dialog-button" data-step="${st.step - 1}">← Back</button>`
-                : '<span></span>';
-        const nextBtn =
-            st.step < 3
-                ? `<button type="button" class="dialog-button dialog-button-primary" data-step="${st.step + 1}">Next: ${st.step === 1 ? 'Letter shapes' : 'Extras'} →</button>`
-                : `<button type="button" class="dialog-button dialog-button-primary" data-open-review>Review changes</button>`;
-
         const usedNames = SHIPPED_SKILLS.filter((s) =>
             isSkillUsed(st, s.k)
         ).map((s) => s.name);
@@ -832,30 +886,14 @@ export class ManageLanguagesDialog {
                         </div>
                     </div>
                     <nav class="ml-steps">${stepsHtml}</nav>
-                    <div class="ml-panel">${
-                        st.inspection.needsConvertToCounterpunch
-                            ? `<div class="ml-missing-banner" style="margin-bottom:12px">
-                                <div class="ml-missing-banner-text">
-                                    <div><strong>Convert to Counterpunch recommended first</strong></div>
-                                    <div style="color:var(--text-secondary)">${
-                                        st.inspection.featureSuffixRenameCount >
-                                        0
-                                            ? `This font has ${st.inspection.featureSuffixRenameCount} glyph${st.inspection.featureSuffixRenameCount === 1 ? '' : 's'} with non-Counterpunch feature suffixes. Run Convert to Counterpunch so Counterpunch can normalize them and keep your OpenType features in sync.`
-                                            : 'This font’s OpenType features are not yet managed by Counterpunch. Run Convert to Counterpunch first so Counterpunch can keep your features in sync.'
-                                    }</div>
-                                </div>
-                                <button type="button" class="dialog-button" data-open-convert>Convert to Counterpunch…</button>
-                            </div>`
-                            : ''
-                    }${panelHtml}</div>
-                    <div class="ml-stepnav">${backBtn}${nextBtn}</div>
+                    <div class="ml-panel">${panelHtml}</div>
                 </section>
             </div>
             <div class="ml-footer">
                 <div style="font-size:12.5px">
                     <strong>${plan.supportedCount}</strong> languages · <strong>${fmtPop(plan.totalSpeakers)}</strong> speakers · ${usedNames.length ? escapeHtml(fmtList(usedNames)) : 'no skill used yet'}
                     <div style="font-size:11.5px;color:var(--text-muted)">
-                        You draw <strong>${plan.drawCount}</strong> glyphs · Counterpunch builds <strong>${plan.builtCount}</strong> · <strong>${plan.newCodepointCount + plan.newExtraGlyphCount}</strong> new to add
+                        <strong>${plan.newCodepointCount + plan.newExtraGlyphCount}</strong> new character${plan.newCodepointCount + plan.newExtraGlyphCount === 1 ? '' : 's'} to add
                     </div>
                 </div>
                 <div style="display:flex;gap:8px;align-items:center">
@@ -1120,7 +1158,9 @@ export class ManageLanguagesDialog {
         const blocks: string[] = [];
         const pairs = PAIR_QUESTIONS[k] || [];
         for (const q of pairs) {
-            blocks.push(this.renderPairCard(q));
+            if (isPairQuestionRelevant(st, k, q, this.catalog!)) {
+                blocks.push(this.renderPairCard(q));
+            }
         }
         if (k === 'latin' && st.picks.latin.includes('pol_Latn')) {
             const on = st.choices.polish?.main === 'kreska';
@@ -1361,9 +1401,9 @@ export class ManageLanguagesDialog {
                 </div>
                 <div class="ml-review-body">
                     <div class="ml-stats-3">
-                        <div class="ml-soft"><div style="font-size:18px;font-weight:600">${plan.drawCount}</div><div style="font-size:11.5px;color:var(--text-muted)">glyphs to draw</div></div>
-                        <div class="ml-soft"><div style="font-size:18px;font-weight:600">${plan.builtCount}</div><div style="font-size:11.5px;color:var(--text-muted)">built for you</div></div>
-                        <div class="ml-soft"><div style="font-size:18px;font-weight:600">${plan.newCodepointCount + plan.newExtraGlyphCount}</div><div style="font-size:11.5px;color:var(--text-muted)">new glyphs to add</div></div>
+                        <div class="ml-soft"><div style="font-size:18px;font-weight:600">${this.reviewPreview ? this.reviewPreview.drawNew : '…'}</div><div style="font-size:11.5px;color:var(--text-muted)">new glyphs to draw</div></div>
+                        <div class="ml-soft"><div style="font-size:18px;font-weight:600">${this.reviewPreview ? this.reviewPreview.builtNew : '…'}</div><div style="font-size:11.5px;color:var(--text-muted)">built automatically</div></div>
+                        <div class="ml-soft"><div style="font-size:18px;font-weight:600">${this.reviewPreview ? this.reviewPreview.totalNew : '…'}</div><div style="font-size:11.5px;color:var(--text-muted)">total new glyphs added</div></div>
                     </div>
                     <div class="ml-soft">
                         <div style="font-size:13px;font-weight:600">How new composite letters are built</div>
@@ -1395,6 +1435,16 @@ export class ManageLanguagesDialog {
                         <div>✓ Nothing you have drawn is deleted.</div>
                         <div>✓ Your <strong>${plan.pickedCount}</strong> ticked language${plan.pickedCount === 1 ? '' : 's'} (at the “${SUPPORT_LEVELS.find((l) => l.id === st.level)?.label || st.level}” level) will be saved in the font. Counterpunch will notify you whenever a language definition adds new characters.</div>
                     </div>
+                    ${
+                        st.inspection.needsConvertToCounterpunch
+                            ? `<div class="ml-soft" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+                                <div style="flex:1 1 260px;font-size:12px;color:var(--text-secondary)">
+                                    <strong style="color:var(--text-primary)">Imported font:</strong> New glyphs will be added, but OpenType features (<code>locl</code>, <code>tnum</code>, etc.) won’t update automatically until you run <strong>Convert to Counterpunch</strong>.
+                                </div>
+                                <button type="button" class="dialog-button" data-open-convert>Convert to Counterpunch…</button>
+                            </div>`
+                            : ''
+                    }
                 </div>
                 <div class="ml-footer">
                     <span style="font-size:11.5px;color:var(--text-muted)">Features: ${plan.features.length ? escapeHtml(plan.features.join(', ')) : '—'}</span>
@@ -1413,6 +1463,8 @@ export class ManageLanguagesDialog {
 
         if (target.hasAttribute('data-review-backdrop')) {
             this.reviewOpen = false;
+            this.reviewPreview = null;
+            this.reviewPreviewSeq++;
             this.render();
             return;
         }
@@ -1446,6 +1498,10 @@ export class ManageLanguagesDialog {
             this.shown[d.more] = (this.shown[d.more] || 20) + 40;
         } else if (d.comp) {
             st.compositionOutput = d.comp as CompositionOutput;
+            if (this.reviewOpen) {
+                void this.refreshReviewPreview();
+                return;
+            }
         } else if (d.lcg) {
             const key = d.lcg as
                 'zero' | 'fractions' | 'scripts' | 'smallcaps' | 'caps';
@@ -1597,8 +1653,12 @@ export class ManageLanguagesDialog {
             return;
         } else if (d.openReview !== undefined) {
             this.reviewOpen = true;
+            void this.refreshReviewPreview();
+            return;
         } else if (d.closeReview !== undefined) {
             this.reviewOpen = false;
+            this.reviewPreview = null;
+            this.reviewPreviewSeq++;
         } else if (d.closeDialog !== undefined) {
             this.close();
             return;
@@ -1713,6 +1773,7 @@ export class ManageLanguagesDialog {
         if (!font || !this.catalog || !this.state || this.isApplying) return;
         this.isApplying = true;
         this.render();
+        let applied = false;
         try {
             const plan = computeLanguagesPlan(this.state, this.catalog);
             if (plan.renames.size > 0) {
@@ -1749,11 +1810,16 @@ export class ManageLanguagesDialog {
                 'Manage Languages'
             );
             await refreshLanguageNotifications();
-            this.close();
+            applied = true;
         } catch (error) {
             console.error('Could not apply language changes', error);
+        } finally {
             this.isApplying = false;
-            this.render();
+            if (applied) {
+                this.close();
+            } else {
+                this.render();
+            }
         }
     }
 }

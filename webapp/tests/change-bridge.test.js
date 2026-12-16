@@ -5310,7 +5310,7 @@ describe('Model setter change recording', () => {
                     'com.schriftgestalt.Glyphs.attr',
                     'fip001-boolean'
                 ]);
-                expect(target.isSubtraction).toEqual(expectedValue);
+                expect(target.boolean.isSubtraction).toEqual(expectedValue);
                 expect(
                     normalizeYValue(
                         bridge.getYValue(

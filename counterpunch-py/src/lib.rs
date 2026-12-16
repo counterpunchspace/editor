@@ -494,6 +494,33 @@ arena_pyfn!(fn add_anchor(handle: u32, glyph_name: &str, drawing_id: &str, x: f6
 arena_pyfn!(fn remove_anchor(handle: u32, glyph_name: &str, drawing_id: &str, anchor_index: usize) -> ());
 arena_pyfn!(fn set_glyph_codepoints(handle: u32, glyph_name: &str, codepoints: Vec<u32>) -> ());
 arena_pyfn!(fn set_path_is_subtraction(handle: u32, glyph_name: &str, drawing_id: &str, shape_index: usize, is_subtraction: bool) -> ());
+#[pyfunction]
+#[pyo3(signature = (handle, glyph_name, drawing_id, shape_index, patch_json=None))]
+fn set_path_stroke_json(
+    handle: u32,
+    glyph_name: &str,
+    drawing_id: &str,
+    shape_index: usize,
+    patch_json: Option<String>,
+) -> PyResult<()> {
+    lock_arena()
+        .set_path_stroke_json(
+            FontHandle(handle),
+            glyph_name,
+            drawing_id,
+            shape_index,
+            patch_json.as_deref(),
+        )
+        .map_err(map_err)
+}
+arena_pyfn!(
+    #[pyo3(signature = (handle, glyph_name, drawing_id, shape_index, remove_overlaps=false))]
+    fn expand_path_stroke(handle: u32, glyph_name: &str, drawing_id: &str, shape_index: usize, remove_overlaps: bool) -> usize
+);
+arena_pyfn!(
+    #[pyo3(signature = (handle, glyph_name, drawing_id, remove_overlaps=false))]
+    fn expand_drawing_strokes(handle: u32, glyph_name: &str, drawing_id: &str, remove_overlaps: bool) -> ()
+);
 arena_pyfn!(
     #[pyo3(signature = (handle, glyph_name, drawing_id, shape_index, translation=None, scale=None, rotation=None, skew=None))]
     #[allow(clippy::too_many_arguments)]
@@ -708,6 +735,9 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(remove_anchor, m)?)?;
     m.add_function(wrap_pyfunction!(set_glyph_codepoints, m)?)?;
     m.add_function(wrap_pyfunction!(set_path_is_subtraction, m)?)?;
+    m.add_function(wrap_pyfunction!(set_path_stroke_json, m)?)?;
+    m.add_function(wrap_pyfunction!(expand_path_stroke, m)?)?;
+    m.add_function(wrap_pyfunction!(expand_drawing_strokes, m)?)?;
     m.add_function(wrap_pyfunction!(set_component_transform, m)?)?;
     m.add_function(wrap_pyfunction!(set_component_reference, m)?)?;
     m.add_function(wrap_pyfunction!(set_component_automatic_alignment, m)?)?;

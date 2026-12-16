@@ -38,7 +38,8 @@ export function applyCompositionPlan(
             ) {
                 continue;
             }
-            const added = font.addGlyph(glyph.name, glyph.category);
+            const category = glyph.category === 'Mark' ? 'Mark' : 'Base';
+            const added = font.addGlyph(glyph.name, category);
             added.codepoints = glyph.codepoints;
             if (glyph.drawing) {
                 placeDrawing(added, glyph.drawing, font.upm || 1000);

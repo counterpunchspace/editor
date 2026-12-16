@@ -1,5 +1,9 @@
 import { DrawingDataNormalizer } from '../drawing-data-normalizer';
 import {
+    type PathStrokePatch,
+    expandStrokedPathContours
+} from '../path-stroke';
+import {
     commitTransientAnchor,
     queryTransientAnchors
 } from '../compile-filter-host';
@@ -2648,10 +2652,181 @@ export class OutlineEditor {
                         const shape = drawing.shapes?.[shapeIndex];
                         if (!shape?.isPath?.()) continue;
                         const path = shape.asPath();
-                        if (path.isSubtraction === enabled) continue;
-                        path.isSubtraction = enabled;
+                        if (path.boolean.isSubtraction === enabled) continue;
+                        path.boolean.isSubtraction = enabled;
                         didChange = true;
                     }
+                }
+                if (!didChange) return false;
+                this.syncCurrentExactDrawingDataFromModel();
+                this.commitStructuralOutlineChange(label, {
+                    reuseTransaction: true,
+                    layerTargets: normalizeWorkerReplayTargets(
+                        drawings.map((drawing) => ({
+                            glyphName: currentGlyph.name,
+                            layerId: String(drawing?.id || '')
+                        }))
+                    )
+                });
+                return true;
+            });
+        } catch (error) {
+            recoverRefusedEdit(this, error);
+            return false;
+        }
+        if (!changed) return false;
+        this.glyphCanvas.updatePropertyPanel();
+        this.glyphCanvas.render();
+        return true;
+    }
+    setSelectedPathsStroke(patch: PathStrokePatch | null): boolean {
+        if (this._keyboardPreviewCommitState?.kind === 'pending')
+            this.commitPendingKeyboardPreviewNow('path-stroke');
+        const ctx = this.getActiveDrawingContext();
+        const drawingData = this.getCurrentDrawingDataFromStack();
+        if (!ctx || drawingData?.isInterpolated) return false;
+        const pathShapeIndexes = this.getSelectedPathShapeIndexes(ctx.drawing);
+        if (pathShapeIndexes.length === 0) return false;
+        const currentGlyph = ctx.glyph;
+        const drawings = [ctx.drawing, ...ctx.linkedDrawings];
+        const label = patch === null ? 'Clear path stroke' : 'Edit path stroke';
+        if (!this.checkOutlineWriteAllowed(label)) {
+            this.glyphCanvas.updatePropertyPanel();
+            return false;
+        }
+        let changed: boolean;
+        try {
+            changed = this.withSyncTransaction(label, () => {
+                let didChange = false;
+                for (const drawing of drawings) {
+                    for (const shapeIndex of pathShapeIndexes) {
+                        const shape = drawing.shapes?.[shapeIndex];
+                        if (!shape?.isPath?.()) continue;
+                        const path = shape.asPath();
+                        path._applyStrokePatch(patch);
+                        didChange = true;
+                    }
+                }
+                if (!didChange) return false;
+                this.syncCurrentExactDrawingDataFromModel();
+                this.commitStructuralOutlineChange(label, {
+                    reuseTransaction: true,
+                    layerTargets: normalizeWorkerReplayTargets(
+                        drawings.map((drawing) => ({
+                            glyphName: currentGlyph.name,
+                            layerId: String(drawing?.id || '')
+                        }))
+                    )
+                });
+                return true;
+            });
+        } catch (error) {
+            recoverRefusedEdit(this, error);
+            return false;
+        }
+        if (!changed) return false;
+        this.glyphCanvas.updatePropertyPanel();
+        this.glyphCanvas.render();
+        return true;
+    }
+    expandSelectedPathsStroke(): boolean {
+        if (this._keyboardPreviewCommitState?.kind === 'pending')
+            this.commitPendingKeyboardPreviewNow('path-stroke-expand');
+        const ctx = this.getActiveDrawingContext();
+        const drawingData = this.getCurrentDrawingDataFromStack();
+        if (!ctx || drawingData?.isInterpolated) return false;
+        const pathShapeIndexes = this.getSelectedPathShapeIndexes(ctx.drawing);
+        if (pathShapeIndexes.length === 0) return false;
+        const currentGlyph = ctx.glyph;
+        const drawings = [ctx.drawing, ...ctx.linkedDrawings];
+        const label = 'Expand stroke';
+        if (!this.checkOutlineWriteAllowed(label)) {
+            this.glyphCanvas.updatePropertyPanel();
+            return false;
+        }
+        const selectedSet = new Set(pathShapeIndexes);
+        let changed: boolean;
+        try {
+            changed = this.withSyncTransaction(label, () => {
+                let didChange = false;
+                for (const drawing of drawings) {
+                    const shapes = drawing.shapes || [];
+                    const replacements: Array<{
+                        index: number;
+                        contours: ReturnType<typeof expandStrokedPathContours>;
+                    }> = [];
+                    for (let i = 0; i < shapes.length; i++) {
+                        if (!selectedSet.has(i)) continue;
+                        const shape = shapes[i];
+                        if (!shape?.isPath?.()) continue;
+                        const path = shape.asPath();
+                        if (!path.stroke.enabled) continue;
+                        const nodes = (path.nodes || []).map(
+                            (n: {
+                                x: number;
+                                y: number;
+                                nodetype: string;
+                            }) => ({
+                                x: n.x,
+                                y: n.y,
+                                nodetype: n.nodetype
+                            })
+                        );
+                        const expanded = expandStrokedPathContours(
+                            nodes,
+                            path.closed !== false,
+                            path.format_specific
+                        );
+                        if (expanded && expanded.length > 0) {
+                            replacements.push({ index: i, contours: expanded });
+                        }
+                    }
+                    if (!replacements.length) continue;
+                    withSuppressedModelRecording(() => {
+                        for (let r = replacements.length - 1; r >= 0; r--) {
+                            const { index, contours } = replacements[r];
+                            drawing.removeShape(index);
+                            let insertAt = index;
+                            for (const c of contours || []) {
+                                drawing.insertShapeAt(insertAt++, {
+                                    id: generateStableId(),
+                                    closed: true,
+                                    nodes: c.nodes.map((nd) => ({
+                                        id: generateStableId(),
+                                        x: Math.round(nd.x * 100) / 100,
+                                        y: Math.round(nd.y * 100) / 100,
+                                        nodetype:
+                                            nd.nodetype as Babelfont.NodeType,
+                                        ...(nd.smooth ? { smooth: true } : {})
+                                    }))
+                                } as Babelfont.Path);
+                            }
+                        }
+                    });
+                    if (drawing === ctx.drawing) {
+                        const newSelected: Array<{
+                            contourIndex: number;
+                            nodeIndex: number;
+                        }> = [];
+                        let shift = 0;
+                        for (const { index, contours } of replacements) {
+                            const baseIndex = index + shift;
+                            const list = contours || [];
+                            for (let cIdx = 0; cIdx < list.length; cIdx++) {
+                                const contourIndex = baseIndex + cIdx;
+                                const nodeCount = list[cIdx].nodes.length;
+                                for (let nIdx = 0; nIdx < nodeCount; nIdx++) {
+                                    newSelected.push({
+                                        contourIndex,
+                                        nodeIndex: nIdx
+                                    });
+                                }
+                            }
+                            shift += list.length - 1;
+                        }
+                        this.selectedPoints = newSelected;
+                    }
+                    didChange = true;
                 }
                 if (!didChange) return false;
                 this.syncCurrentExactDrawingDataFromModel();

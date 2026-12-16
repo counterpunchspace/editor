@@ -878,6 +878,11 @@ where
         {
             return Ok(None);
         }
+        if counterpunch_core::expand_strokes::expand_strokes_in_layer(&mut incoming_layer, false)
+            .is_err()
+        {
+            return Ok(None);
+        }
         if !layer_shape_topology_matches(existing_layer, &incoming_layer) {
             return Ok(None);
         }
@@ -3895,6 +3900,10 @@ fn apply_filter_pipeline_inner(
     remove_background_layers_for_generation(&mut filtered);
     sanitize_dangling_axis_references(&mut filtered);
 
+    counterpunch_core::expand_strokes::ExpandStrokes::new(Vec::new())
+        .apply(&mut filtered)
+        .map_err(|e| JsValue::from_str(&format!("ExpandStrokes failed: {:?}", e)))?;
+
     Fip001Boolean
         .apply(&mut filtered)
         .map_err(|e| JsValue::from_str(&format!("Fip001Boolean failed: {:?}", e)))?;
@@ -5354,6 +5363,9 @@ fn compile_and_splice_mini_font(
 ) -> Option<Vec<u8>> {
     remove_background_layers_for_generation(&mut mini_font);
     sanitize_dangling_axis_references(&mut mini_font);
+    counterpunch_core::expand_strokes::ExpandStrokes::new(Vec::new())
+        .apply(&mut mini_font)
+        .ok()?;
     drop_incompatible_paths_and_components_inner(&mut mini_font, options).ok()?;
     // Match `apply_filter_pipeline_inner`: run `GlyphsData` unconditionally
     // even when `dont_use_production_names` is true so `Unknown`-category marks
@@ -6438,6 +6450,9 @@ pub fn compile_babelfont(babelfont_json: &str, options: &JsValue) -> Result<Vec<
     let mut font = font;
     sanitize_dangling_axis_references(&mut font);
     bake_automatic_sidebearing_offsets_in_font(&mut font, &HashSet::new());
+    counterpunch_core::expand_strokes::ExpandStrokes::new(Vec::new())
+        .apply(&mut font)
+        .map_err(|e| JsValue::from_str(&format!("ExpandStrokes failed: {:?}", e)))?;
     if font_has_fip001_boolean(&font) {
         Fip001Boolean
             .apply(&mut font)
@@ -6534,11 +6549,36 @@ pub fn boolean_op_paths(op: &str, paths_json: &str) -> Result<String, JsValue> {
     path_boolean::apply_path_boolean(op, paths_json).map_err(|err| JsValue::from_str(&err))
 }
 
+/// Expand Glyphs 3 stroked paths from a JSON array of Babelfont `Path` objects.
+/// Returns a JSON array of expanded closed `Path` objects (unstroked paths pass through).
+#[wasm_bindgen]
+pub fn expand_stroked_paths_json(paths_json: &str, remove_overlaps: bool) -> Result<String, JsValue> {
+    let paths: Vec<babelfont::Path> = serde_json::from_str(paths_json)
+        .map_err(|err| JsValue::from_str(&format!("Invalid paths JSON: {err}")))?;
+    let mut out: Vec<babelfont::Path> = Vec::with_capacity(paths.len());
+    for path in paths {
+        match counterpunch_core::expand_strokes::expand_stroked_path_with_options(
+            &path,
+            remove_overlaps,
+        )
+        .map_err(|err| JsValue::from_str(&format!("ExpandStrokes failed: {err}")))?
+        {
+            Some(expanded) => out.extend(expanded),
+            None => out.push(path),
+        }
+    }
+    serde_json::to_string(&out)
+        .map_err(|err| JsValue::from_str(&format!("JSON serialization error: {err}")))
+}
+
 /// Run FIP001 boolean subtraction on the cached font and return per-layer
 /// outline fingerprints for `glyph_name`. Does not run DropIncompatiblePaths.
 #[wasm_bindgen]
 pub fn filtered_boolean_fingerprints(glyph_name: &str) -> Result<JsValue, JsValue> {
     let mut font = generation_font_for_glyphs(&[glyph_name])?;
+    counterpunch_core::expand_strokes::ExpandStrokes::new(Vec::new())
+        .apply(&mut font)
+        .map_err(|e| JsValue::from_str(&format!("ExpandStrokes failed: {:?}", e)))?;
     Fip001Boolean
         .apply(&mut font)
         .map_err(|e| JsValue::from_str(&format!("Fip001Boolean failed: {:?}", e)))?;

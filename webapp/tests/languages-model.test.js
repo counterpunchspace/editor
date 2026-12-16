@@ -5,9 +5,11 @@ const {
     LANGUAGES_TARGETS_SETTING,
     CCMP_PLUGIN_ID,
     COMPOSITION_OUTPUT_SETTING,
+    PAIR_QUESTIONS,
     SHIPPED_SKILLS,
     computeLanguagesPlan,
     computeMissingLanguageChars,
+    isPairQuestionRelevant,
     readBackLanguagesState,
     resolvePairedFigureSets
 } = require('../js/skills/languages-model.ts');
@@ -340,5 +342,125 @@ describe('languages model', () => {
         expect(renames.has('be-cy.loclSRBMKD')).toBe(false);
         // Encoded glyph -> NEVER renamed by feature suffix.
         expect(renames.has('zerosuperior')).toBe(false);
+    });
+
+    test('catalog includes essential Arabic marks/letters and has no case or NFD-mark gaps', () => {
+        const byId = new Map();
+        for (const sc of ['Arab', 'Latn', 'Cyrl', 'Grek']) {
+            for (const l of catalog.langs[sc]) byId.set(l.id, l);
+        }
+
+        const arb = byId.get('arb_Arab');
+        const arbAll = arb.base + ' ' + arb.m;
+        for (const ch of [
+            'آ',
+            'أ',
+            'ؤ',
+            'إ',
+            'ئ',
+            'ى',
+            '\u064b',
+            '\u064c',
+            '\u064d',
+            '\u064e',
+            '\u064f',
+            '\u0650',
+            '\u0651',
+            '\u0652',
+            '\u0653',
+            '\u0654',
+            '\u0655',
+            '\u0670'
+        ]) {
+            expect(arbAll).toContain(ch);
+        }
+
+        expect(byId.get('urd_Arab').base).toContain('ے');
+        expect(byId.get('pes_Arab').base).toContain('آ');
+        expect(byId.get('ukr_Cyrl').base).toContain('\u02bc');
+        expect(byId.get('uzn_Latn').base).toContain('\u02bb');
+        expect(byId.get('fin_Latn').base).toContain('š');
+
+        // Zero NFD combining-mark gaps across all 4 scripts.
+        for (const sc of ['Arab', 'Latn', 'Cyrl', 'Grek']) {
+            for (const l of catalog.langs[sc]) {
+                const mSet = new Set(l.m.replace(/[\s\u25cc]/g, ''));
+                for (const ch of l.base.replace(/\s+/g, '')) {
+                    const nfd = ch.normalize('NFD');
+                    for (const mark of nfd.slice(1)) {
+                        if (/\p{M}/u.test(mark)) {
+                            expect(mSet.has(mark)).toBe(true);
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    test('only shows regional letter-shape questions relevant to selected languages or existing glyphs', () => {
+        const font = makeFont({
+            glyphs: [
+                { name: '.notdef', codepoints: [], drawings: [] },
+                { name: 'space', codepoints: [0x20], drawings: [] }
+            ]
+        });
+        const state = readBackLanguagesState(font, catalog);
+        expect(state.level).toBe('everyday');
+
+        state.picks.latin = ['eng_Latn'];
+        for (const q of PAIR_QUESTIONS.latin) {
+            expect(isPairQuestionRelevant(state, 'latin', q, catalog)).toBe(
+                false
+            );
+        }
+
+        // Adding Northern Sami brings in Capital Eng (Ŋ) only.
+        state.picks.latin = ['eng_Latn', 'sme_Latn'];
+        expect(
+            isPairQuestionRelevant(
+                state,
+                'latin',
+                PAIR_QUESTIONS.latin.find((q) => q.id === 'eng'),
+                catalog
+            )
+        ).toBe(true);
+        expect(
+            isPairQuestionRelevant(
+                state,
+                'latin',
+                PAIR_QUESTIONS.latin.find((q) => q.id === 'ogonek'),
+                catalog
+            )
+        ).toBe(false);
+
+        // Arabic alone does not need Persian/Urdu 4/6/7; Urdu does.
+        state.picks.arabic = ['arb_Arab'];
+        expect(
+            isPairQuestionRelevant(
+                state,
+                'arabic',
+                PAIR_QUESTIONS.arabic[0],
+                catalog
+            )
+        ).toBe(false);
+        state.picks.arabic = ['arb_Arab', 'urd_Arab'];
+        expect(
+            isPairQuestionRelevant(
+                state,
+                'arabic',
+                PAIR_QUESTIONS.arabic[0],
+                catalog
+            )
+        ).toBe(true);
+
+        // Deduplicated counters: English + Arabic at everyday level must not double-count shared punctuation/digits
+        // or multiply Arabic punctuation/digits as joining forms.
+        state.picks.latin = ['eng_Latn'];
+        state.picks.arabic = ['arb_Arab'];
+        const plan = computeLanguagesPlan(state, catalog);
+        expect(plan.drawCount).toBeLessThanOrEqual(
+            plan.newCodepointCount + plan.newExtraGlyphCount
+        );
+        expect(plan.builtCount).toBeLessThan(120);
     });
 });

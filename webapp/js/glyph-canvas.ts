@@ -8780,6 +8780,469 @@ class GlyphCanvas {
         );
         return group;
     }
+    private lastUsedStrokeWidth = 60;
+    private strokeLockWH: boolean | null = null;
+    private strokeLockCaps: boolean | null = null;
+
+    private createPathStrokePropertyCell(
+        paths: Array<{
+            stroke: { enabled: boolean };
+            _readStrokeSettings(): {
+                strokeWidth: number;
+                strokeHeight: number;
+                strokePos: number;
+                lineCapStart: 0 | 1 | 2 | 3;
+                lineCapEnd: 0 | 1 | 2 | 3;
+                lineJoin: 0 | 1 | 2;
+            } | null;
+        }>,
+        allClosed: boolean
+    ): HTMLDivElement {
+        const cell = createCanvasEl(
+            'div',
+            'glyph-property-control glyph-path-stroke-cell'
+        );
+        const label = createCanvasEl(
+            'span',
+            'glyph-property-control-label',
+            'Stroke'
+        );
+        cell.appendChild(label);
+
+        const strokedPaths = paths.filter((p) => p.stroke.enabled);
+        const anyStroked = strokedPaths.length > 0;
+        const allStroked =
+            paths.length > 0 && strokedPaths.length === paths.length;
+
+        const row = createCanvasEl('div', 'glyph-path-stroke-row');
+        const checkbox = document.createElement('input');
+        checkbox.type = 'checkbox';
+        checkbox.className = 'glyph-property-checkbox';
+        checkbox.dataset.propertyField = 'path-stroke-enabled';
+        checkbox.checked = allStroked;
+        checkbox.indeterminate = anyStroked && !allStroked;
+        checkbox.title = anyStroked
+            ? 'Clear stroke on selected paths'
+            : 'Apply stroke to selected paths';
+        checkbox.addEventListener('change', () => {
+            if (checkbox.checked) {
+                this.outlineEditor.setSelectedPathsStroke({
+                    strokeWidth: this.lastUsedStrokeWidth
+                });
+            } else {
+                this.outlineEditor.setSelectedPathsStroke(null);
+            }
+            this.canvas?.focus();
+        });
+        row.appendChild(checkbox);
+
+        if (!anyStroked) {
+            cell.appendChild(row);
+            return cell;
+        }
+
+        const sharedVal = <T>(
+            getter: (p: (typeof strokedPaths)[0]) => T
+        ): T | null => {
+            const first = getter(strokedPaths[0]);
+            return strokedPaths.every((p) => getter(p) === first)
+                ? first
+                : null;
+        };
+
+        const curW = sharedVal(
+            (p) => p._readStrokeSettings()?.strokeWidth ?? null
+        );
+        const curH = sharedVal(
+            (p) => p._readStrokeSettings()?.strokeHeight ?? null
+        );
+        const curPos = sharedVal(
+            (p) => p._readStrokeSettings()?.strokePos ?? 0.5
+        );
+        const curCS = sharedVal(
+            (p) => p._readStrokeSettings()?.lineCapStart ?? 0
+        );
+        const curCE = sharedVal(
+            (p) => p._readStrokeSettings()?.lineCapEnd ?? 0
+        );
+        const curJoin = sharedVal(
+            (p) => p._readStrokeSettings()?.lineJoin ?? 0
+        );
+
+        const anyAniso = strokedPaths.some((p) => {
+            const s = p._readStrokeSettings();
+            return (
+                s !== null && Math.abs(s.strokeHeight - s.strokeWidth) > 1e-4
+            );
+        });
+        const lockWH = anyAniso ? false : (this.strokeLockWH ?? true);
+
+        const anyMixedCaps = strokedPaths.some((p) => {
+            const s = p._readStrokeSettings();
+            return s !== null && s.lineCapStart !== s.lineCapEnd;
+        });
+        const lockCaps = anyMixedCaps ? false : (this.strokeLockCaps ?? true);
+
+        const details = createCanvasEl('div', 'glyph-path-stroke-details');
+
+        // 1. W / H stacked inputs + vertical link toggle
+        const whGroup = createCanvasEl('div', 'glyph-path-stroke-group');
+        const whStack = createCanvasEl('div', 'glyph-path-stroke-stack');
+
+        const makeNumRow = (
+            tag: string,
+            field: string,
+            val: number | null,
+            disabled: boolean,
+            tip: string,
+            onCommit: (n: number) => void
+        ): HTMLLabelElement => {
+            const l = document.createElement('label');
+            l.className = 'glyph-path-stroke-mini-row';
+            l.title = tip;
+            const s = createCanvasEl('span', 'glyph-path-stroke-sublabel', tag);
+            s.style.width = '10px';
+            const inp = document.createElement('input');
+            inp.type = 'number';
+            inp.min = '1';
+            inp.max = '1000';
+            inp.step = '2';
+            inp.className = 'glyph-path-stroke-input';
+            inp.dataset.propertyField = field;
+            inp.value = val !== null ? String(Math.round(val * 100) / 100) : '';
+            inp.placeholder = val === null ? '—' : '';
+            inp.disabled = disabled;
+            const commit = (): void => {
+                const n = Number(inp.value);
+                if (!Number.isFinite(n) || n <= 0) return;
+                onCommit(n);
+            };
+            inp.addEventListener('change', () => {
+                commit();
+                this.canvas?.focus();
+            });
+            inp.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter') {
+                    commit();
+                    this.canvas?.focus();
+                } else if (e.key === 'Escape') {
+                    this.canvas?.focus();
+                }
+            });
+            l.appendChild(s);
+            l.appendChild(inp);
+            return l;
+        };
+
+        whStack.appendChild(
+            makeNumRow(
+                'W',
+                'path-stroke-width',
+                curW,
+                false,
+                'Stroke width (strokeWidth)',
+                (n) => {
+                    this.lastUsedStrokeWidth = n;
+                    this.outlineEditor.setSelectedPathsStroke(
+                        lockWH
+                            ? { strokeWidth: n, strokeHeight: null }
+                            : { strokeWidth: n }
+                    );
+                }
+            )
+        );
+        whStack.appendChild(
+            makeNumRow(
+                'H',
+                'path-stroke-height',
+                curH,
+                lockWH,
+                'Stroke height (strokeHeight)',
+                (n) => {
+                    this.outlineEditor.setSelectedPathsStroke({
+                        strokeHeight: n
+                    });
+                }
+            )
+        );
+        whGroup.appendChild(whStack);
+
+        const linkSvg =
+            '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>';
+        const linkWHBtn = createCanvasEl(
+            'button',
+            `glyph-path-stroke-link${lockWH ? ' is-active' : ''}`
+        );
+        linkWHBtn.type = 'button';
+        linkWHBtn.dataset.propertyField = 'path-stroke-link-wh';
+        linkWHBtn.title = lockWH
+            ? 'Width & Height linked (monoline) — click to unlock'
+            : 'Width & Height independent — click to link';
+        linkWHBtn.innerHTML = linkSvg;
+        linkWHBtn.addEventListener('click', () => {
+            const next = !lockWH;
+            this.strokeLockWH = next;
+            if (next && curW !== null) {
+                this.outlineEditor.setSelectedPathsStroke({
+                    strokeHeight: null
+                });
+            } else {
+                this.updatePropertyPanel();
+            }
+            this.canvas?.focus();
+        });
+        whGroup.appendChild(linkWHBtn);
+        details.appendChild(whGroup);
+
+        const addSep = (): void => {
+            details.appendChild(
+                createCanvasEl('span', 'glyph-path-stroke-sep')
+            );
+        };
+
+        const makeIconBtn = (
+            svg: string,
+            active: boolean,
+            field: string,
+            tip: string,
+            onClick: () => void,
+            extraClass = ''
+        ): HTMLButtonElement => {
+            const btn = createCanvasEl(
+                'button',
+                `glyph-path-stroke-btn${active ? ' is-active' : ''}${extraClass ? ' ' + extraClass : ''}`
+            );
+            btn.type = 'button';
+            btn.dataset.propertyField = field;
+            btn.title = tip;
+            btn.setAttribute('aria-label', tip);
+            btn.innerHTML = svg;
+            btn.addEventListener('click', () => {
+                onClick();
+                this.canvas?.focus();
+            });
+            return btn;
+        };
+
+        // 2. Pos + Join stacked 2-row icon buttons
+        addSep();
+        const pjStack = createCanvasEl('div', 'glyph-path-stroke-stack');
+        const posRow = createCanvasEl('div', 'glyph-path-stroke-mini-row');
+        const posLbl = createCanvasEl(
+            'span',
+            'glyph-path-stroke-sublabel',
+            'Pos'
+        );
+        posLbl.style.width = '22px';
+        posRow.appendChild(posLbl);
+        const posItems: Array<[number, string, string]> = [
+            [
+                0,
+                'Position: Outside (strokePos = 0)',
+                '<svg width="13" height="9" viewBox="0 0 14 10" fill="none"><rect x="1" y="5" width="12" height="4" rx="0.8" fill="currentColor" opacity="0.45"/><line x1="1" y1="4" x2="13" y2="4" stroke="currentColor" stroke-width="1.4"/></svg>'
+            ],
+            [
+                0.5,
+                'Position: Center (strokePos = 0.5)',
+                '<svg width="13" height="9" viewBox="0 0 14 10" fill="none"><rect x="1" y="1.5" width="12" height="7" rx="0.8" fill="currentColor" opacity="0.45"/><line x1="1" y1="5" x2="13" y2="5" stroke="currentColor" stroke-width="1.4"/></svg>'
+            ],
+            [
+                1,
+                'Position: Inside (strokePos = 1)',
+                '<svg width="13" height="9" viewBox="0 0 14 10" fill="none"><rect x="1" y="1" width="12" height="4" rx="0.8" fill="currentColor" opacity="0.45"/><line x1="1" y1="6" x2="13" y2="6" stroke="currentColor" stroke-width="1.4"/></svg>'
+            ]
+        ];
+        for (const [val, tip, svg] of posItems) {
+            posRow.appendChild(
+                makeIconBtn(
+                    svg,
+                    curPos !== null && Math.abs(curPos - val) < 1e-4,
+                    `path-stroke-pos-${val}`,
+                    tip,
+                    () =>
+                        this.outlineEditor.setSelectedPathsStroke({
+                            strokePos: val
+                        })
+                )
+            );
+        }
+        pjStack.appendChild(posRow);
+
+        const joinRow = createCanvasEl('div', 'glyph-path-stroke-mini-row');
+        const joinLbl = createCanvasEl(
+            'span',
+            'glyph-path-stroke-sublabel',
+            'Join'
+        );
+        joinLbl.style.width = '22px';
+        joinRow.appendChild(joinLbl);
+        const joinItems: Array<[0 | 1 | 2, string, string]> = [
+            [
+                0,
+                'Corner Join: Miter (lineJoin = 0)',
+                '<svg width="12" height="9" viewBox="0 0 13 10" fill="none"><path d="M1.5 8.5L6.5 2L11.5 8.5" stroke="currentColor" stroke-width="2.4" stroke-linejoin="miter"/></svg>'
+            ],
+            [
+                1,
+                'Corner Join: Round (lineJoin = 1)',
+                '<svg width="12" height="9" viewBox="0 0 13 10" fill="none"><path d="M1.5 8.5L6.5 2L11.5 8.5" stroke="currentColor" stroke-width="2.4" stroke-linejoin="round"/></svg>'
+            ],
+            [
+                2,
+                'Corner Join: Bevel (lineJoin = 2)',
+                '<svg width="12" height="9" viewBox="0 0 13 10" fill="none"><path d="M1.5 8.5L6.5 2L11.5 8.5" stroke="currentColor" stroke-width="2.4" stroke-linejoin="bevel"/></svg>'
+            ]
+        ];
+        for (const [val, tip, svg] of joinItems) {
+            joinRow.appendChild(
+                makeIconBtn(
+                    svg,
+                    curJoin === val,
+                    `path-stroke-join-${val}`,
+                    tip,
+                    () =>
+                        this.outlineEditor.setSelectedPathsStroke({
+                            lineJoin: val
+                        })
+                )
+            );
+        }
+        pjStack.appendChild(joinRow);
+        details.appendChild(pjStack);
+
+        // 3. Start / End Caps stacked 2-row icon buttons + link (open paths only)
+        if (!allClosed) {
+            addSep();
+            const capGroup = createCanvasEl('div', 'glyph-path-stroke-group');
+            const capStack = createCanvasEl('div', 'glyph-path-stroke-stack');
+            const capSvgs: Array<[0 | 1 | 2 | 3, string, string]> = [
+                [
+                    0,
+                    'Butt (0)',
+                    '<svg width="13" height="9" viewBox="0 0 14 10"><path d="M1 1.5H10V8.5H1Z" fill="currentColor" opacity="0.45"/><line x1="1" y1="5" x2="10" y2="5" stroke="currentColor" stroke-width="1.3"/><circle cx="10" cy="5" r="1.4" fill="currentColor"/></svg>'
+                ],
+                [
+                    1,
+                    'Round (1)',
+                    '<svg width="13" height="9" viewBox="0 0 14 10"><path d="M1 1.5H9A3.5 3.5 0 0 1 9 8.5H1Z" fill="currentColor" opacity="0.45"/><line x1="1" y1="5" x2="9" y2="5" stroke="currentColor" stroke-width="1.3"/><circle cx="9" cy="5" r="1.4" fill="currentColor"/></svg>'
+                ],
+                [
+                    2,
+                    'Round Inside (2)',
+                    '<svg width="13" height="9" viewBox="0 0 14 10"><path d="M1 1.5H7.5A3.5 3.5 0 0 1 7.5 8.5H1Z" fill="currentColor" opacity="0.45"/><line x1="1" y1="5" x2="11" y2="5" stroke="currentColor" stroke-width="1.3"/><circle cx="11" cy="5" r="1.4" fill="currentColor"/></svg>'
+                ],
+                [
+                    3,
+                    'Square (3)',
+                    '<svg width="13" height="9" viewBox="0 0 14 10"><path d="M1 1.5H13V8.5H1Z" fill="currentColor" opacity="0.45"/><line x1="1" y1="5" x2="9.5" y2="5" stroke="currentColor" stroke-width="1.3"/><circle cx="9.5" cy="5" r="1.4" fill="currentColor"/></svg>'
+                ]
+            ];
+
+            const startRow = createCanvasEl(
+                'div',
+                'glyph-path-stroke-mini-row'
+            );
+            const startLbl = createCanvasEl(
+                'span',
+                'glyph-path-stroke-sublabel',
+                'Start'
+            );
+            startLbl.style.width = '28px';
+            startRow.appendChild(startLbl);
+            for (const [val, name, svg] of capSvgs) {
+                startRow.appendChild(
+                    makeIconBtn(
+                        svg,
+                        curCS === val,
+                        `path-stroke-cap-start-${val}`,
+                        `Start Cap: ${name}`,
+                        () =>
+                            this.outlineEditor.setSelectedPathsStroke(
+                                lockCaps
+                                    ? { lineCapStart: val, lineCapEnd: val }
+                                    : { lineCapStart: val }
+                            )
+                    )
+                );
+            }
+            capStack.appendChild(startRow);
+
+            const endRow = createCanvasEl('div', 'glyph-path-stroke-mini-row');
+            const endLbl = createCanvasEl(
+                'span',
+                'glyph-path-stroke-sublabel',
+                'End'
+            );
+            endLbl.style.width = '28px';
+            endRow.appendChild(endLbl);
+            for (const [val, name, svg] of capSvgs) {
+                endRow.appendChild(
+                    makeIconBtn(
+                        svg,
+                        curCE === val,
+                        `path-stroke-cap-end-${val}`,
+                        `End Cap: ${name}`,
+                        () =>
+                            this.outlineEditor.setSelectedPathsStroke(
+                                lockCaps
+                                    ? { lineCapStart: val, lineCapEnd: val }
+                                    : { lineCapEnd: val }
+                            )
+                    )
+                );
+            }
+            capStack.appendChild(endRow);
+            capGroup.appendChild(capStack);
+
+            const linkCapsBtn = createCanvasEl(
+                'button',
+                `glyph-path-stroke-link${lockCaps ? ' is-active' : ''}`
+            );
+            linkCapsBtn.type = 'button';
+            linkCapsBtn.dataset.propertyField = 'path-stroke-link-caps';
+            linkCapsBtn.title = lockCaps
+                ? 'Start & End caps linked — click to unlock'
+                : 'Start & End caps independent — click to link';
+            linkCapsBtn.innerHTML = linkSvg;
+            linkCapsBtn.addEventListener('click', () => {
+                const next = !lockCaps;
+                this.strokeLockCaps = next;
+                if (next && curCS !== null) {
+                    this.outlineEditor.setSelectedPathsStroke({
+                        lineCapEnd: curCS
+                    });
+                } else {
+                    this.updatePropertyPanel();
+                }
+                this.canvas?.focus();
+            });
+            capGroup.appendChild(linkCapsBtn);
+            details.appendChild(capGroup);
+        }
+
+        // 4. Expand Stroke button (bake into filled contours; Cmd+Z to undo)
+        addSep();
+        details.appendChild(
+            makeIconBtn(
+                '<svg width="16" height="16" viewBox="0 0 16 16" fill="none">' +
+                    '<rect x="1.5" y="4.5" width="6" height="7" fill="currentColor"/>' +
+                    '<path d="M7.5 5.2 H13.5 V10.8 H7.5" stroke="currentColor" stroke-width="1.4"/>' +
+                    '<rect x="12" y="3.7" width="3" height="3" fill="currentColor"/>' +
+                    '<rect x="12" y="9.3" width="3" height="3" fill="currentColor"/>' +
+                    '</svg>',
+                false,
+                'path-stroke-expand',
+                'Expand stroke into editable filled contours',
+                () => this.outlineEditor.expandSelectedPathsStroke(),
+                'glyph-path-stroke-expand'
+            )
+        );
+
+        row.appendChild(details);
+        cell.appendChild(row);
+        return cell;
+    }
+
     private createPropertyCheckboxControl(options: {
         field: string;
         label: string;
@@ -8997,7 +9460,8 @@ class GlyphCanvas {
             ) {
                 const allSubtracting = selectedPathIndexes.every((index) =>
                     Boolean(
-                        currentDrawing.shapes?.[index]?.asPath?.().isSubtraction
+                        currentDrawing.shapes?.[index]?.asPath?.().boolean
+                            .isSubtraction
                     )
                 );
                 content.appendChild(
@@ -9059,6 +9523,18 @@ class GlyphCanvas {
                     }
                     content.appendChild(actions);
                 }
+                content.appendChild(
+                    this.createPathStrokePropertyCell(
+                        selectedPathIndexes
+                            .map((index) =>
+                                currentDrawing.shapes?.[index]?.asPath?.()
+                            )
+                            .filter((p): p is NonNullable<typeof p> =>
+                                Boolean(p)
+                            ),
+                        allClosed
+                    )
+                );
             }
             if (content.childNodes.length === 0) return;
             placeholder.appendChild(content);

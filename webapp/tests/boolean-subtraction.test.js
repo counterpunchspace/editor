@@ -122,7 +122,9 @@ describe('boolean path subtraction on linked drawings', () => {
         for (const item of glyph.drawings) {
             expect(
                 item.shapes.map((shape) =>
-                    shape.isPath?.() ? shape.asPath().isSubtraction : false
+                    shape.isPath?.()
+                        ? shape.asPath().boolean.isSubtraction
+                        : false
                 )
             ).toEqual([false, true, false]);
             expect(item.fingerprint).toContain(':subtraction');
