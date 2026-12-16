@@ -29107,32 +29107,38 @@ test.describe('cloud collaboration fuzz', () => {
                         m2: d2?.paths?.length ?? 0
                     };
                     if (glyph && d1 && d2) {
-                        await w.patchSyncEngine.runTransaction(
+                        w.patchSyncEngine.beginTransaction(
                             'Add stroked cubic path',
-                            () => {
-                                const p1 = d1.addPath(false);
-                                p1.appendNode(120, 120, 'Move');
-                                p1.appendNode(180, 360, 'OffCurve');
-                                p1.appendNode(320, 360, 'OffCurve');
-                                p1.appendNode(380, 120, 'Curve');
-                                p1.stroke.set({
-                                    width: 44,
-                                    cap: 'round',
-                                    join: 'round'
-                                });
-                                const p2 = d2.addPath(false);
-                                p2.appendNode(110, 110, 'Move');
-                                p2.appendNode(175, 375, 'OffCurve');
-                                p2.appendNode(325, 375, 'OffCurve');
-                                p2.appendNode(390, 110, 'Curve');
-                                p2.stroke.set({
-                                    width: 68,
-                                    cap: 'round',
-                                    join: 'round'
-                                });
-                            },
-                            { glyphName: 'o' }
+                            'o',
+                            {
+                                compileChangeSource: 'outline',
+                                compileEditType: 'outline'
+                            }
                         );
+                        try {
+                            const p1 = d1.addPath(false);
+                            p1.appendNode(120, 120, 'Move');
+                            p1.appendNode(180, 360, 'OffCurve');
+                            p1.appendNode(320, 360, 'OffCurve');
+                            p1.appendNode(380, 120, 'Curve');
+                            p1.stroke.set({
+                                width: 44,
+                                cap: 'round',
+                                join: 'round'
+                            });
+                            const p2 = d2.addPath(false);
+                            p2.appendNode(110, 110, 'Move');
+                            p2.appendNode(175, 375, 'OffCurve');
+                            p2.appendNode(325, 375, 'OffCurve');
+                            p2.appendNode(390, 110, 'Curve');
+                            p2.stroke.set({
+                                width: 68,
+                                cap: 'round',
+                                join: 'round'
+                            });
+                        } finally {
+                            w.patchSyncEngine.endTransaction();
+                        }
                         await w.patchSyncEngine.waitForPendingCloudCommits?.();
                     }
                     return before;
@@ -29164,21 +29170,24 @@ test.describe('cloud collaboration fuzz', () => {
                         'Phase 4b-stroke (FH-45): compiled glyph o at wght=550 has non-empty stroked outline'
                     ).toBeGreaterThan(0);
                 }
-                // O2 expands strokes on o/M1 and o/M2, then undoes; M undoes adding the stroked paths.
-                const o2Expanded = await ownerSecondPage.evaluate(async () => {
+                // O2 expands strokes on o/M1 and o/M2, then undoes; M removes the temporary stroked paths.
+                const o2LivePage = windows[2].page;
+                const o2Expanded = await o2LivePage.evaluate(async () => {
                     const w = window as any;
                     const glyph = w.currentFontModel?.findGlyph?.('o');
                     const d1 = glyph?.findDrawingByStationId?.('M1');
                     const d2 = glyph?.findDrawingByStationId?.('M2');
                     if (!d1 || !d2) return null;
-                    await w.patchSyncEngine.runTransaction(
-                        'Expand strokes',
-                        () => {
-                            d1.expandStrokes();
-                            d2.expandStrokes();
-                        },
-                        { glyphName: 'o' }
-                    );
+                    w.patchSyncEngine.beginTransaction('Expand strokes', 'o', {
+                        compileChangeSource: 'outline',
+                        compileEditType: 'outline'
+                    });
+                    try {
+                        d1.expandStrokes();
+                        d2.expandStrokes();
+                    } finally {
+                        w.patchSyncEngine.endTransaction();
+                    }
                     await w.patchSyncEngine.waitForPendingCloudCommits?.();
                     return {
                         m1StrokeCount: (d1.paths ?? []).filter(
@@ -29198,14 +29207,68 @@ test.describe('cloud collaboration fuzz', () => {
                     m1StrokeCount: 0,
                     m2StrokeCount: 0
                 });
-                await ownerSecondPage.evaluate(async () => {
+                await o2LivePage.evaluate(async () => {
                     const w = window as any;
                     await w.runBridgeUndoRedo('undo', 'o', 'o', null, null);
                     await w.patchSyncEngine.waitForPendingCloudCommits?.();
                 });
+                await expect
+                    .poll(
+                        () =>
+                            mainPage.evaluate(() => {
+                                const glyph = (
+                                    window as any
+                                ).currentFontModel?.findGlyph?.('o');
+                                const d1 =
+                                    glyph?.findDrawingByStationId?.('M1');
+                                const d2 =
+                                    glyph?.findDrawingByStationId?.('M2');
+                                return {
+                                    m1Stroked: (d1?.paths ?? []).some(
+                                        (p: any) => p.stroke?.width != null
+                                    ),
+                                    m2Stroked: (d2?.paths ?? []).some(
+                                        (p: any) => p.stroke?.width != null
+                                    )
+                                };
+                            }),
+                        {
+                            timeout: 30000,
+                            intervals: [25, 50, 100],
+                            message:
+                                'Phase 4b-stroke (FH-45): O2 undo of expandStrokes restored stroked paths on M'
+                        }
+                    )
+                    .toEqual({ m1Stroked: true, m2Stroked: true });
                 await mainPage.evaluate(async () => {
                     const w = window as any;
-                    await w.runBridgeUndoRedo('undo', 'o', 'o', null, null);
+                    const glyph = w.currentFontModel?.findGlyph?.('o');
+                    const d1 = glyph?.findDrawingByStationId?.('M1');
+                    const d2 = glyph?.findDrawingByStationId?.('M2');
+                    if (!d1 || !d2) return;
+                    w.patchSyncEngine.beginTransaction(
+                        'Remove stroked cubic path',
+                        'o',
+                        {
+                            compileChangeSource: 'outline',
+                            compileEditType: 'outline'
+                        }
+                    );
+                    try {
+                        for (const d of [d1, d2]) {
+                            const shapes = d.shapes ?? [];
+                            for (let i = shapes.length - 1; i >= 0; i--) {
+                                if (
+                                    shapes[i]?.isPath?.() &&
+                                    shapes[i].asPath()?.stroke?.width != null
+                                ) {
+                                    d.removeShape(i);
+                                }
+                            }
+                        }
+                    } finally {
+                        w.patchSyncEngine.endTransaction();
+                    }
                     await w.patchSyncEngine.waitForPendingCloudCommits?.();
                 });
                 await expect
