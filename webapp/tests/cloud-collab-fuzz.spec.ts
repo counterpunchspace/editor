@@ -26153,6 +26153,30 @@ test.describe('cloud collaboration fuzz', () => {
                     await o2Page
                         .unroute('**/live*', o2Live403Handler)
                         .catch(() => {});
+                    // Wait for any in-flight /room-token refresh from role
+                    // demotion to settle while the viewer intercept is still
+                    // active so CT-53 does not promote O2 back to editor and
+                    // drain the preserved WAL row before the 403 access-revoked
+                    // check below.
+                    await expect
+                        .poll(
+                            () =>
+                                o2Page
+                                    .evaluate(
+                                        () =>
+                                            (window as any).cloudPlugin
+                                                ?._liveSession
+                                                ?._credentialRefreshState
+                                                ?.kind ?? 'idle'
+                                    )
+                                    .catch(() => 'idle'),
+                            {
+                                timeout: 15000,
+                                intervals: [25, 50, 100, 200]
+                            }
+                        )
+                        .toBe('idle')
+                        .catch(() => {});
                     await o2Page
                         .unroute(
                             '**/api/cloud/assets/*/room-token*',
