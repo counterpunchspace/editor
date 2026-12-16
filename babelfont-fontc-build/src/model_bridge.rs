@@ -617,6 +617,14 @@ pub fn doc_array_push_json(handle: u32, path_json: &str, value_json: &str) -> Re
     with_doc_mut_result(handle, || -1, |doc| Ok(doc.array_push(&segs, val)))
 }
 
+fn parse_json_array_or_empty(items_json: &str) -> Result<Vec<serde_json::Value>, JsValue> {
+    if items_json.is_empty() || items_json == "[]" {
+        Ok(Vec::new())
+    } else {
+        serde_json::from_str(items_json).map_err(err_to_js)
+    }
+}
+
 #[wasm_bindgen]
 pub fn doc_array_splice_json(
     handle: u32,
@@ -626,16 +634,33 @@ pub fn doc_array_splice_json(
     items_json: &str,
 ) -> Result<String, JsValue> {
     let segs = parse_path_segs(path_json)?;
-    let items: Vec<serde_json::Value> = if items_json.is_empty() || items_json == "[]" {
-        Vec::new()
-    } else {
-        serde_json::from_str(items_json).map_err(err_to_js)?
-    };
+    let items = parse_json_array_or_empty(items_json)?;
     with_doc_mut_result(handle, || "[]".to_string(), |doc| {
         match doc.array_splice(&segs, start, delete_count, items) {
-            Some(removed) => serde_json::to_string(&removed).map_err(err_to_js),
+            Some(removed) => {
+                counterpunch_core::ydoc::to_json_string_presized(&removed).map_err(err_to_js)
+            }
             None => Ok("[]".to_string()),
         }
+    })
+}
+
+/// CW-80: Splice an array in place and drop removed entries directly without
+/// serializing removed elements back across WASM/JS.
+#[wasm_bindgen]
+pub fn doc_array_splice_discard(
+    handle: u32,
+    path_json: &str,
+    start: i32,
+    delete_count: i32,
+    items_json: &str,
+) -> Result<bool, JsValue> {
+    let segs = parse_path_segs(path_json)?;
+    let items = parse_json_array_or_empty(items_json)?;
+    let dc = (delete_count >= 0).then_some(delete_count as usize);
+    with_doc_mut_result(handle, || false, |doc| {
+        doc.array_splice_discard(&segs, start as isize, dc, items)
+            .map_err(err_to_js)
     })
 }
 
@@ -1644,6 +1669,42 @@ impl ParsedCascadeArgs {
     }
 }
 
+fn run_cascade_with_parsed_args(
+    handle: u32,
+    seed_glyphs_json: &str,
+    station_id: Option<String>,
+    allowed_glyphs_json: Option<String>,
+    preserve_glyphs_json: Option<String>,
+    skip_self_glyphs_json: Option<String>,
+    skip_composites: bool,
+    publish_mode: u8,
+    with_diff: bool,
+) -> Result<String, JsValue> {
+    let Some(args) = ParsedCascadeArgs::parse(
+        seed_glyphs_json,
+        allowed_glyphs_json,
+        preserve_glyphs_json,
+        skip_self_glyphs_json,
+        skip_composites,
+    )?
+    else {
+        return Ok(if with_diff {
+            r#"{"mutated":[],"diffs":[]}"#.to_string()
+        } else {
+            "[]".to_string()
+        });
+    };
+    if with_diff {
+        recompose_with_diff(handle, publish_mode, |layer, maps| {
+            args.run(layer, station_id.as_deref(), maps)
+        })
+    } else {
+        recompose_no_diff(handle, publish_mode, |layer, maps| {
+            args.run(layer, station_id.as_deref(), maps)
+        })
+    }
+}
+
 /// Scoped cascading recomposition supporting `allowed_glyphs`, `preserve_glyphs`,
 /// `skip_self_glyphs`, and `skip_composites` (so live drags with visible-scope
 /// filtering run 100% in Rust).
@@ -1658,18 +1719,26 @@ pub fn doc_recompose_cascade_ex(
     skip_composites: bool,
     publish_mode: u8,
 ) -> Result<String, JsValue> {
-    let Some(args) = ParsedCascadeArgs::parse(
+    run_cascade_with_parsed_args(
+        handle,
         seed_glyphs_json,
+        station_id,
         allowed_glyphs_json,
         preserve_glyphs_json,
         skip_self_glyphs_json,
         skip_composites,
-    )?
-    else {
-        return Ok("[]".to_string());
-    };
-    recompose_no_diff(handle, publish_mode, |layer, maps| {
-        args.run(layer, station_id.as_deref(), maps)
+        publish_mode,
+        false,
+    )
+}
+
+fn decomposed_transform_json(t: &babelfont::DecomposedAffine) -> serde_json::Value {
+    serde_json::json!({
+        "translation": [t.translation.0, t.translation.1],
+        "scale": [t.scale.0, t.scale.1],
+        "rotation": t.rotation,
+        "skew": [t.skew.0, t.skew.1],
+        "order": t.order,
     })
 }
 
@@ -1707,20 +1776,8 @@ fn collect_cascade_layer_diffs(
                             || (bc.transform.translation.1 - ac.transform.translation.1).abs()
                                 > 1e-6
                         {
-                            let old_t = serde_json::json!({
-                                "translation": [bc.transform.translation.0, bc.transform.translation.1],
-                                "scale": [bc.transform.scale.0, bc.transform.scale.1],
-                                "rotation": bc.transform.rotation,
-                                "skew": [bc.transform.skew.0, bc.transform.skew.1],
-                                "order": bc.transform.order,
-                            });
-                            let new_t = serde_json::json!({
-                                "translation": [ac.transform.translation.0, ac.transform.translation.1],
-                                "scale": [ac.transform.scale.0, ac.transform.scale.1],
-                                "rotation": ac.transform.rotation,
-                                "skew": [ac.transform.skew.0, ac.transform.skew.1],
-                                "order": ac.transform.order,
-                            });
+                            let old_t = decomposed_transform_json(&bc.transform);
+                            let new_t = decomposed_transform_json(&ac.transform);
                             comp_diffs.push(serde_json::json!([shape_idx, old_t, new_t]));
                         }
                     }
@@ -1788,19 +1845,17 @@ pub fn doc_recompose_cascade_with_diff(
     skip_composites: bool,
     publish_mode: u8,
 ) -> Result<String, JsValue> {
-    let Some(args) = ParsedCascadeArgs::parse(
+    run_cascade_with_parsed_args(
+        handle,
         seed_glyphs_json,
+        station_id,
         allowed_glyphs_json,
         preserve_glyphs_json,
         skip_self_glyphs_json,
         skip_composites,
-    )?
-    else {
-        return Ok(r#"{"mutated":[],"diffs":[]}"#.to_string());
-    };
-    recompose_with_diff(handle, publish_mode, |layer, maps| {
-        args.run(layer, station_id.as_deref(), maps)
-    })
+        publish_mode,
+        true,
+    )
 }
 
 /// Same as `doc_recompose_for_kerning_pair`, returning compact per-layer diffs
@@ -1832,10 +1887,7 @@ pub fn doc_recompose_for_kerning_group_membership_with_diff(
     glyph_names_json: &str,
     publish_mode: u8,
 ) -> Result<String, JsValue> {
-    let names: Vec<SmolStr> = parse_string_list_json(glyph_names_json)?
-        .into_iter()
-        .map(SmolStr::from)
-        .collect();
+    let names = parse_smolstr_list_json(glyph_names_json)?;
     if names.is_empty() {
         return Ok(r#"{"mutated":[],"diffs":[]}"#.to_string());
     }
@@ -2638,7 +2690,7 @@ pub fn yrs_glyph_doc_to_rust_doc(
     let Some((prev_rev, old_name)) = prepared else {
         return Ok(false);
     };
-    let glyph_val = YRS_DOC_ARENA.with(|arena| -> Result<serde_json::Value, JsValue> {
+    let glyph_val = match YRS_DOC_ARENA.with(|arena| -> Result<serde_json::Value, JsValue> {
         let borrow = arena.borrow();
         let entry = borrow
             .get(&yrs_handle)
@@ -2648,7 +2700,18 @@ pub fn yrs_glyph_doc_to_rust_doc(
         let mut traces = Vec::new();
         counterpunch_core::ydoc_read::from_yglyph_map(&txn, &glyph_map, &mut traces)
             .map_err(|e| JsValue::from_str(&format!("{e:?}")))
-    })?;
+    }) {
+        Ok(val) => val,
+        Err(err) => {
+            // CW-84: Restore consistent doc state if YDoc decoding failed after
+            // `prepare_glyph_slot_replace` cleared the slot.
+            let _ = with_doc_mut_result(doc_handle, || (), |doc| {
+                doc.abort_glyph_slot_replace();
+                Ok(())
+            });
+            return Err(err);
+        }
+    };
     with_doc_mut_result(
         doc_handle,
         || false,
@@ -3335,12 +3398,9 @@ pub fn yrs_doc_has_deletions(handle: u32) -> Result<bool, JsValue> {
 
 #[wasm_bindgen]
 pub fn yrs_doc_struct_count(handle: u32) -> Result<u32, JsValue> {
-    use yrs::{ReadTxn, StateVector, Transact};
+    use yrs::Transact;
     with_yrs_doc(handle, |doc| {
-        let bytes = doc
-            .transact()
-            .encode_state_as_update_v1(&StateVector::default());
-        counterpunch_core::yjs_utils::count_encoded_structs_v1(&bytes).map_err(err_to_js)
+        Ok(counterpunch_core::yjs_utils::count_doc_structs(&doc.transact()))
     })
 }
 

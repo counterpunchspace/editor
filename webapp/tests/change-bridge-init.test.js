@@ -6451,6 +6451,7 @@ describe('PM-35: isOverviewOutlineUnaffectedEntry', () => {
         'note',
         'format_specific.foo',
         'glyphCatalog.id-1.codepoints',
+        'glyphOrder',
         'masters.0.name.dflt',
         'masters.0.guides.0.pos.x',
         'masters.0.format_specific.custom'
@@ -6466,7 +6467,6 @@ describe('PM-35: isOverviewOutlineUnaffectedEntry', () => {
         'masters.0',
         'masters.0.location.wght',
         'masters.0.metrics.Ascender',
-        'glyphOrder',
         'glyphs.A:',
         'glyphs.A.layers.l1.shapes.0.nodes.0.x',
         ''

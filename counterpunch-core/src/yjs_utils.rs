@@ -134,6 +134,58 @@ macro_rules! impl_v1_encoder {
 impl_v1_encoder!(CountingEncoderV1, |_: CountingEncoderV1| Vec::new());
 impl_v1_encoder!(PreSizedEncoderV1, |enc: PreSizedEncoderV1| enc.0);
 
+/// CW-82: Zero-allocation Yjs v1 encoder that counts encoded structs (`write_info` calls).
+struct StructCountEncoderV1(u32);
+
+impl yrs::encoding::write::Write for StructCountEncoderV1 {
+    #[inline]
+    fn write_all(&mut self, _buf: &[u8]) {}
+    #[inline]
+    fn write_u8(&mut self, _value: u8) {}
+}
+
+impl yrs::updates::encoder::Encoder for StructCountEncoderV1 {
+    #[inline]
+    fn to_vec(self) -> Vec<u8> {
+        Vec::new()
+    }
+    #[inline]
+    fn reset_ds_cur_val(&mut self) {}
+    #[inline]
+    fn write_ds_clock(&mut self, _clock: u32) {}
+    #[inline]
+    fn write_ds_len(&mut self, _len: u32) {}
+    #[inline]
+    fn write_left_id(&mut self, _id: &yrs::block::ID) {}
+    #[inline]
+    fn write_right_id(&mut self, _id: &yrs::block::ID) {}
+    #[inline]
+    fn write_client(&mut self, _client: ClientID) {}
+    #[inline]
+    fn write_info(&mut self, _info: u8) {
+        self.0 = self.0.saturating_add(1);
+    }
+    #[inline]
+    fn write_parent_info(&mut self, _is_y_key: bool) {}
+    #[inline]
+    fn write_type_ref(&mut self, _info: u8) {}
+    #[inline]
+    fn write_len(&mut self, _len: u32) {}
+    #[inline]
+    fn write_any(&mut self, _any: &yrs::Any) {}
+    #[inline]
+    fn write_json(&mut self, _any: &yrs::Any) {}
+    #[inline]
+    fn write_key(&mut self, _key: &str) {}
+}
+
+/// CW-82: Count the number of Yjs structs in `txn` without allocating an encoded update buffer.
+pub fn count_doc_structs<T: ReadTxn>(txn: &T) -> u32 {
+    let mut counter = StructCountEncoderV1(0);
+    txn.encode_state_as_update(&StateVector::default(), &mut counter);
+    counter.0
+}
+
 /// CW-72: Encode `txn` state diff relative to `sv` into an exact-capacity `Vec<u8>`
 /// using a zero-alloc counting pass followed by a single pre-sized encoding pass.
 pub fn encode_state_as_update_v1_presized<T: ReadTxn>(txn: &T, sv: &StateVector) -> Vec<u8> {
@@ -888,6 +940,12 @@ mod tests {
         let expected_diff = txn.encode_state_as_update_v1(&sv_after_first);
         let actual_diff = encode_state_as_update_v1_presized(&txn, &sv_after_first);
         assert_eq!(actual_diff, expected_diff);
+
+        // CW-82: zero-alloc struct count matches decoded struct count.
+        assert_eq!(
+            count_doc_structs(&txn),
+            count_encoded_structs_v1(&expected_full).unwrap()
+        );
     }
 }
 
@@ -1155,17 +1213,17 @@ impl<'a> ParsedStruct<'a> {
     }
 }
 
-struct StructPiece {
+struct StructPiece<'a> {
     client: ClientID,
     clock: u32,
     end_offset: u32,
-    bytes: Vec<u8>,
+    bytes: std::borrow::Cow<'a, [u8]>,
 }
 
-struct ClientGroup {
+struct ClientGroup<'a> {
     client: ClientID,
     first_clock: u32,
-    pieces: Vec<Vec<u8>>,
+    pieces: Vec<std::borrow::Cow<'a, [u8]>>,
 }
 
 struct DeleteRange {
@@ -1174,13 +1232,13 @@ struct DeleteRange {
     len: u32,
 }
 
-struct PartBuilder {
-    groups: Vec<ClientGroup>,
+struct PartBuilder<'a> {
+    groups: Vec<ClientGroup<'a>>,
     bytes: usize,
     deletes: Vec<DeleteRange>,
 }
 
-impl PartBuilder {
+impl<'a> PartBuilder<'a> {
     fn new() -> Self {
         Self {
             groups: Vec::new(),
@@ -1193,7 +1251,7 @@ impl PartBuilder {
         self.groups.iter().any(|g| !g.pieces.is_empty())
     }
 
-    fn append_piece(&mut self, piece: StructPiece) {
+    fn append_piece(&mut self, piece: StructPiece<'a>) {
         let need_new_group = self
             .groups
             .last()
@@ -1213,7 +1271,7 @@ impl PartBuilder {
 
     fn encode(self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.bytes + 64);
-        let non_empty_groups: Vec<ClientGroup> = self
+        let non_empty_groups: Vec<ClientGroup<'a>> = self
             .groups
             .into_iter()
             .filter(|g| !g.pieces.is_empty())
@@ -1263,14 +1321,14 @@ fn client_header_bytes(struct_count: usize, client: ClientID, clock: u32) -> usi
         + var_uint_byte_len(clock as u64)
 }
 
-fn largest_piece_that_fits(
-    parsed: &ParsedStruct<'_>,
+fn largest_piece_that_fits<'a>(
+    parsed: &ParsedStruct<'a>,
     start: u32,
     room: usize,
-) -> Option<StructPiece> {
+) -> Option<StructPiece<'a>> {
     let mut low = start + 1;
     let mut high = parsed.len;
-    let mut best: Option<StructPiece> = None;
+    let mut best: Option<StructPiece<'a>> = None;
     while low <= high {
         let mid = low + (high - low) / 2;
         let end = parsed.safe_cut(start, mid);
@@ -1287,7 +1345,7 @@ fn largest_piece_that_fits(
                 client: parsed.client,
                 clock: parsed.clock + start,
                 end_offset: end,
-                bytes,
+                bytes: std::borrow::Cow::Owned(bytes),
             });
             low = mid + 1;
         } else {
@@ -1457,15 +1515,21 @@ pub fn split_yjs_update_v1(
     }
     let (structs, delete_ranges) = parse_update_for_split(update, target_bytes).ok()?;
 
-    let mut parts: Vec<PartBuilder> = Vec::new();
-    let mut part = PartBuilder::new();
-    let start_new_part = |parts: &mut Vec<PartBuilder>, part: &mut PartBuilder| {
+    // CW-85: Encode each completed PartBuilder immediately into `encoded` instead of
+    // buffering all PartBuilders until the end, and borrow raw_bytes via Cow::Borrowed.
+    let mut encoded: Vec<Vec<u8>> = Vec::new();
+    let mut part: PartBuilder<'_> = PartBuilder::new();
+    let start_new_part = |encoded: &mut Vec<Vec<u8>>, part: &mut PartBuilder<'_>| -> bool {
         if part.has_structs() {
-            let finished = std::mem::replace(part, PartBuilder::new());
-            parts.push(finished);
+            let finished = std::mem::replace(part, PartBuilder::new()).encode();
+            if finished.len() > max_bytes {
+                return false;
+            }
+            encoded.push(finished);
         } else {
             *part = PartBuilder::new();
         }
+        true
     };
 
     for parsed in structs {
@@ -1484,7 +1548,9 @@ pub fn split_yjs_update_v1(
             };
             let room = target_bytes.saturating_sub(part.bytes + header);
             if room == 0 && !part.groups.is_empty() {
-                start_new_part(&mut parts, &mut part);
+                if !start_new_part(&mut encoded, &mut part) {
+                    return None;
+                }
                 continue;
             }
             let whole_len = if start == 0 {
@@ -1498,9 +1564,9 @@ pub fn split_yjs_update_v1(
 
             if whole_len <= room {
                 let whole = if start == 0 {
-                    parsed.raw_bytes.to_vec()
+                    std::borrow::Cow::Borrowed(parsed.raw_bytes)
                 } else {
-                    cached_whole.take().unwrap().1
+                    std::borrow::Cow::Owned(cached_whole.take().unwrap().1)
                 };
                 part.append_piece(StructPiece {
                     client: parsed.client,
@@ -1518,12 +1584,16 @@ pub fn split_yjs_update_v1(
                         let next_start = piece.end_offset;
                         part.append_piece(piece);
                         start = next_start;
-                        start_new_part(&mut parts, &mut part);
+                        if !start_new_part(&mut encoded, &mut part) {
+                            return None;
+                        }
                         continue;
                     }
                 }
                 if !part.groups.is_empty() {
-                    start_new_part(&mut parts, &mut part);
+                    if !start_new_part(&mut encoded, &mut part) {
+                        return None;
+                    }
                     continue;
                 }
                 let hard_room = max_bytes.saturating_sub(PART_HEADER_RESERVE + header);
@@ -1531,21 +1601,25 @@ pub fn split_yjs_update_v1(
                 let next_start = unit.end_offset;
                 part.append_piece(unit);
                 start = next_start;
-                start_new_part(&mut parts, &mut part);
+                if !start_new_part(&mut encoded, &mut part) {
+                    return None;
+                }
                 continue;
             }
 
             if !part.groups.is_empty() {
-                start_new_part(&mut parts, &mut part);
+                if !start_new_part(&mut encoded, &mut part) {
+                    return None;
+                }
                 continue;
             }
             if whole_len + PART_HEADER_RESERVE + header > max_bytes {
                 return None;
             }
             let whole = if start == 0 {
-                parsed.raw_bytes.to_vec()
+                std::borrow::Cow::Borrowed(parsed.raw_bytes)
             } else {
-                cached_whole.take().unwrap().1
+                std::borrow::Cow::Owned(cached_whole.take().unwrap().1)
             };
             part.append_piece(StructPiece {
                 client: parsed.client,
@@ -1554,7 +1628,9 @@ pub fn split_yjs_update_v1(
                 bytes: whole,
             });
             start = parsed.len;
-            start_new_part(&mut parts, &mut part);
+            if !start_new_part(&mut encoded, &mut part) {
+                return None;
+            }
         }
     }
 
@@ -1584,8 +1660,11 @@ pub fn split_yjs_update_v1(
             var_uint_byte_len(next_client_count as u64) + next_delete_body_bytes;
 
         if non_empty && struct_bytes + next_delete_set_bytes > target_bytes {
-            let finished = std::mem::replace(&mut part, PartBuilder::new());
-            parts.push(finished);
+            let finished = std::mem::replace(&mut part, PartBuilder::new()).encode();
+            if finished.len() > max_bytes {
+                return None;
+            }
+            encoded.push(finished);
             struct_bytes = part.bytes;
             part_has_structs = false;
             delete_counts.clear();
@@ -1600,13 +1679,13 @@ pub fn split_yjs_update_v1(
     }
 
     if part.has_structs() || !part.deletes.is_empty() {
-        parts.push(part);
+        let finished = part.encode();
+        if finished.len() > max_bytes {
+            return None;
+        }
+        encoded.push(finished);
     }
 
-    let encoded: Vec<Vec<u8>> = parts.into_iter().map(PartBuilder::encode).collect();
-    if encoded.iter().any(|b| b.len() > max_bytes) {
-        return None;
-    }
     Some(encoded)
 }
 

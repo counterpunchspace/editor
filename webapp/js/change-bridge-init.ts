@@ -2365,11 +2365,14 @@ function applyLocalUndoRedoVisualSync(
         ).length > 0;
     const deferUndoCanvasPaint =
         isSidebearingUndoRedo || deferAdvanceRefreshUntilCommittedCanvas;
-    const refreshedExactDrawing = syncImmediateUndoOutlineDrawingFromModel(
-        editedGlyphName,
-        drawingId,
-        deferUndoCanvasPaint
-    );
+    const refreshedExactDrawing =
+        !committedEntriesTouchAxes(entries) &&
+        !entriesTouchMasters(entries) &&
+        syncImmediateUndoOutlineDrawingFromModel(
+            editedGlyphName,
+            drawingId,
+            deferUndoCanvasPaint
+        );
     // PM-29: When syncImmediateUndoOutlineDrawingFromModel succeeded, it
     // already refreshed the exact edited drawing synchronously from the model.
     const skipLayerDataFetch = refreshedExactDrawing;
@@ -2583,7 +2586,8 @@ function collectChangedGlyphNamesFromEntries(
  * glyph list as a whole, makes it observe every glyph.
  */
 function markAutoQaGlyphsFromCommittedEntries(entries: ChangeLogEntry[]): void {
-    const changesGlyphList = entries.some((entry) => {
+    const flatEntries = flattenCommittedSemanticEntries(entries);
+    const changesGlyphList = flatEntries.some((entry) => {
         const path = getPathSegments(entry.path);
         return (
             path[0] === 'glyphs' &&
@@ -2603,13 +2607,16 @@ function markAutoQaGlyphsFromCommittedEntries(entries: ChangeLogEntry[]): void {
 async function refreshGlyphOverviewFromCommittedEntries(
     entries: ChangeLogEntry[]
 ): Promise<void> {
-    const hasGlyphIdentityChange = entries.some((entry) => {
+    const flatEntries = flattenCommittedSemanticEntries(entries);
+    const hasGlyphIdentityChange = flatEntries.some((entry) => {
         const path = getPathSegments(entry.path);
         return (
-            path[0] === 'glyphs' &&
-            (path[2] === 'name' ||
-                (path.length === 2 &&
-                    (entry.op === 'add' || entry.op === 'remove')))
+            path[0] === 'glyphOrder' ||
+            (path[0] === 'glyphs' &&
+                (path.length === 1 ||
+                    path[2] === 'name' ||
+                    (path.length === 2 &&
+                        (entry.op === 'add' || entry.op === 'remove'))))
         );
     });
     if (hasGlyphIdentityChange && window.glyphOverviewInstance) {
@@ -2650,6 +2657,7 @@ const OVERVIEW_OUTLINE_UNAFFECTED_ROOTS = new Set([
     'note',
     'format_specific',
     'glyphCatalog',
+    'glyphOrder',
     'custom_ot_values'
 ]);
 
@@ -2763,7 +2771,7 @@ function changesComponentReferences(entry: ChangeLogEntry): boolean {
 
 /** Detect Font Info / model axis topology edits that require slider rebuild. */
 export function committedEntriesTouchAxes(entries: ChangeLogEntry[]): boolean {
-    return entries.some((entry) => {
+    return flattenCommittedSemanticEntries(entries).some((entry) => {
         const path = entry.path ?? '';
         return path === 'axes' || path.startsWith('axes.');
     });

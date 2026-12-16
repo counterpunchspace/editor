@@ -35,6 +35,12 @@ struct TriggerRule {
 }
 
 impl GsubClosureGraph {
+    /// CW-83: Return true when `name` was present in the glyph universe used to
+    /// build this GSUB closure graph.
+    pub fn contains_glyph(&self, name: &str) -> bool {
+        self.name_to_id.contains_key(name)
+    }
+
     /// Build a precomputed closure graph from a font's features and glyph universe.
     pub fn build(font: &Font) -> Result<Self, String> {
         Self::build_with_universe(font, &[])

@@ -3897,28 +3897,17 @@ class FontManager {
         const fontModel = this.currentFont?.fontModel;
         const isSparse = this.isHydrationSparse?.() ?? false;
         const inputKey = glyphNames.join('\0');
-        const tv = (fontModel as { topologyVersion?: unknown })
-            ?.topologyVersion;
         const glyphCount = Array.isArray(fontModel?.glyphs)
             ? fontModel.glyphs.length
             : 0;
-        const cachedEntry = this._constrainedSubsetCache;
-        if (
-            fontModel &&
-            typeof tv === 'number' &&
-            tv >= 0 &&
-            cachedEntry &&
-            cachedEntry.fontRef.deref() === fontModel &&
-            cachedEntry.topologyVersion === tv &&
-            cachedEntry.sparseTopologyVersion === this._sparseTopologyVersion &&
-            cachedEntry.sparseHydrationSetVersion ===
-                this._sparseHydrationSetVersion &&
-            cachedEntry.isHydrationSparse === isSparse &&
-            cachedEntry.hydratedCount === glyphCount &&
-            cachedEntry.key === inputKey
-        ) {
-            return [...cachedEntry.result];
-        }
+        const cached = this.readSubsetCache(
+            this._constrainedSubsetCache,
+            fontModel,
+            isSparse,
+            glyphCount,
+            inputKey
+        );
+        if (cached) return cached;
         const hydratedList = this.getHydratedGlyphNames();
         const hydrated = new Set(hydratedList);
         if (!hydrated.size) return this.normalizeSubsetGlyphs(glyphNames);

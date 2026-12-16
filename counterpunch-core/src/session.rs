@@ -486,17 +486,38 @@ impl SessionArena {
     }
 
     /// Expand Glyphs 3 stroked paths into filled outlines across the font.
-    /// CW-62: Diffs each glyph against `slot.layer` and writes only changed glyphs
-    /// via `put_glyph` so `slot.layer.delta` and `FontParent` lineage are preserved.
+    /// CW-62 / CW-86: Avoids full-font `materialize_font(None)` cloning; skips glyphs
+    /// with no stroked paths on non-background layers, expands only candidate glyphs
+    /// in a minimal temporary `babelfont::Font`, and writes back changed glyphs via
+    /// `put_glyph` so `slot.layer.delta` and `FontParent` lineage are preserved.
     pub fn expand_strokes(&mut self, handle: FontHandle, remove_overlaps: bool) -> CoreResult<()> {
         use babelfont::filters::{ExpandStrokes, FontFilter};
+        const GLYPHS_ATTR_KEY: &str = "com.schriftgestalt.Glyphs.attr";
         let slot = self.slot_mut_writable(handle, "expand_strokes")?;
-        let mut font = slot.layer.materialize_font(None);
+        let mut tmp_font = babelfont::Font::new();
+        for name in slot.layer.glyph_order() {
+            let Some(old_ref) = slot.layer.get_glyph(&name) else {
+                continue;
+            };
+            let has_stroke_attr = old_ref.layers.iter().any(|l| {
+                !l.is_background
+                    && l.shapes.iter().any(|s| match s {
+                        Shape::Path(p) => p.format_specific.contains_key(GLYPHS_ATTR_KEY),
+                        _ => false,
+                    })
+            });
+            if has_stroke_attr {
+                tmp_font.glyphs.push(old_ref.clone());
+            }
+        }
+        if tmp_font.glyphs.is_empty() {
+            return Ok(());
+        }
         ExpandStrokes::with_remove_overlaps(Vec::new(), remove_overlaps)
-            .apply(&mut font)
+            .apply(&mut tmp_font)
             .map_err(|e| CoreError::InvalidArgument(e.to_string()))?;
         let mut changed_seeds: Vec<SmolStr> = Vec::new();
-        for glyph in font.glyphs.0 {
+        for glyph in tmp_font.glyphs.0 {
             let changed = slot
                 .layer
                 .get_glyph(&glyph.name)

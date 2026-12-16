@@ -774,16 +774,23 @@ export class GlyphOverviewFilterManager {
             );
             if (generation !== this.openGeneration) return;
             if (!changed) continue;
-            if (this.isActive(plugin)) this.applyCachedFilterResults(plugin);
-            else this.updatePluginCount(plugin);
-            if (
-                performance.now() - sliceStart >=
-                GlyphOverviewFilterManager.PYTHON_FILTER_SLICE_BUDGET_MS
-            ) {
-                await this.yieldToMainThread();
-                sliceStart = performance.now();
-            }
+            this.refreshPluginUi(plugin);
+            sliceStart = await this.maybeYieldFilterSlice(sliceStart);
         }
+    }
+    private refreshPluginUi(plugin: GlyphFilterPlugin): void {
+        if (this.isActive(plugin)) this.applyCachedFilterResults(plugin);
+        else this.updatePluginCount(plugin);
+    }
+    private async maybeYieldFilterSlice(sliceStart: number): Promise<number> {
+        if (
+            performance.now() - sliceStart >=
+            GlyphOverviewFilterManager.PYTHON_FILTER_SLICE_BUDGET_MS
+        ) {
+            await this.yieldToMainThread();
+            return performance.now();
+        }
+        return sliceStart;
     }
     private seedGlyphBooleanState(
         stateByName: Map<string, boolean>,
@@ -1029,15 +1036,8 @@ export class GlyphOverviewFilterManager {
                 if (cancelled) return;
             }
             this.derivePluginResults(plugin);
-            if (this.isActive(plugin)) this.applyCachedFilterResults(plugin);
-            else this.updatePluginCount(plugin);
-            if (
-                performance.now() - sliceStart >=
-                GlyphOverviewFilterManager.PYTHON_FILTER_SLICE_BUDGET_MS
-            ) {
-                await this.yieldToMainThread();
-                sliceStart = performance.now();
-            }
+            this.refreshPluginUi(plugin);
+            sliceStart = await this.maybeYieldFilterSlice(sliceStart);
         }
     }
     private getAllLoadedPlugins(): GlyphFilterPlugin[] {
@@ -3582,13 +3582,7 @@ export class GlyphOverviewFilterManager {
                 FULL_FILTER_REBUILD_BATCH,
                 generation
             );
-            if (
-                performance.now() - sliceStart >=
-                GlyphOverviewFilterManager.PYTHON_FILTER_SLICE_BUDGET_MS
-            ) {
-                await this.yieldToMainThread();
-                sliceStart = performance.now();
-            }
+            sliceStart = await this.maybeYieldFilterSlice(sliceStart);
         }
     }
     /**

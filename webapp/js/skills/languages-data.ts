@@ -37,11 +37,6 @@ export interface LanguagesPreviews {
     connSvg: Record<string, string>;
 }
 
-let catalogPromise: Promise<LanguagesCatalog> | null = null;
-let cachedCatalog: LanguagesCatalog | null = null;
-let previewsPromise: Promise<LanguagesPreviews> | null = null;
-let cachedPreviews: LanguagesPreviews | null = null;
-
 function isRecord(value: unknown): value is Record<string, unknown> {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -72,60 +67,50 @@ function parsePreviews(raw: unknown): LanguagesPreviews {
     };
 }
 
-export function getCachedLanguagesCatalog(): LanguagesCatalog | null {
-    return cachedCatalog;
+function createCachedJsonLoader<T>(
+    filename: string,
+    parse: (raw: unknown) => T
+): { load: () => Promise<T>; getCached: () => T | null } {
+    let cached: T | null = null;
+    let inflight: Promise<T> | null = null;
+    return {
+        getCached: () => cached,
+        load: () => {
+            if (cached) return Promise.resolve(cached);
+            if (!inflight) {
+                inflight = fetch(`data/${filename}`)
+                    .then((response) => {
+                        if (!response.ok) {
+                            throw new Error(
+                                `Could not load ${filename} (${response.status})`
+                            );
+                        }
+                        return response.json();
+                    })
+                    .then((raw) => {
+                        const parsed = parse(raw);
+                        cached = parsed;
+                        return parsed;
+                    })
+                    .catch((error) => {
+                        inflight = null;
+                        throw error;
+                    });
+            }
+            return inflight;
+        }
+    };
 }
 
-export function loadLanguagesCatalog(): Promise<LanguagesCatalog> {
-    if (cachedCatalog) {
-        return Promise.resolve(cachedCatalog);
-    }
-    if (!catalogPromise) {
-        catalogPromise = fetch('data/languages-catalog.json')
-            .then((response) => {
-                if (!response.ok) {
-                    throw new Error(
-                        `Could not load languages-catalog.json (${response.status})`
-                    );
-                }
-                return response.json();
-            })
-            .then((raw) => {
-                const parsed = parseCatalog(raw);
-                cachedCatalog = parsed;
-                return parsed;
-            })
-            .catch((error) => {
-                catalogPromise = null;
-                throw error;
-            });
-    }
-    return catalogPromise;
-}
+const catalogLoader = createCachedJsonLoader(
+    'languages-catalog.json',
+    parseCatalog
+);
+const previewsLoader = createCachedJsonLoader(
+    'languages-previews.json',
+    parsePreviews
+);
 
-export function loadLanguagesPreviews(): Promise<LanguagesPreviews> {
-    if (cachedPreviews) {
-        return Promise.resolve(cachedPreviews);
-    }
-    if (!previewsPromise) {
-        previewsPromise = fetch('data/languages-previews.json')
-            .then((response) => {
-                if (!response.ok) {
-                    throw new Error(
-                        `Could not load languages-previews.json (${response.status})`
-                    );
-                }
-                return response.json();
-            })
-            .then((raw) => {
-                const parsed = parsePreviews(raw);
-                cachedPreviews = parsed;
-                return parsed;
-            })
-            .catch((error) => {
-                previewsPromise = null;
-                throw error;
-            });
-    }
-    return previewsPromise;
-}
+export const getCachedLanguagesCatalog = catalogLoader.getCached;
+export const loadLanguagesCatalog = catalogLoader.load;
+export const loadLanguagesPreviews = previewsLoader.load;

@@ -2453,11 +2453,12 @@ pub fn sync_shared_font_on_worker(
     // CW-05: acquire SUBSET_FONT_CACHE alone, patch in-place or drop, then release.
     let (
         subset_cache_was_warm,
-        subset_cleared,
+        mut subset_cleared,
         patched_subset,
         patched_subset_key,
         patched_subset_names,
         subset_glyph_meta_changed,
+        newly_present_names,
     ) = {
         let mut subset_guard = lock_unpoisoned(&SUBSET_FONT_CACHE);
         match subset_guard.as_mut() {
@@ -2559,10 +2560,12 @@ pub fn sync_shared_font_on_worker(
                 {
                     must_clear = true;
                 }
+                let newly_present_owned: Vec<String> =
+                    newly_present.iter().map(|s| (*s).to_string()).collect();
                 if must_clear {
                     *subset_guard = None;
                     SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
-                    (true, true, false, None, Vec::new(), false)
+                    (true, true, false, None, Vec::new(), false, newly_present_owned)
                 } else if !patches.is_empty() {
                     let patched_names: Vec<String> =
                         patches.iter().map(|g| g.name.to_string()).collect();
@@ -2584,14 +2587,45 @@ pub fn sync_shared_font_on_worker(
                         Some(subset_key_owned),
                         patched_names,
                         glyph_meta_changed,
+                        newly_present_owned,
                     )
                 } else {
-                    (true, false, false, None, Vec::new(), false)
+                    (true, false, false, None, Vec::new(), false, newly_present_owned)
                 }
             }
-            None => (false, false, false, None, Vec::new(), false),
+            None => (
+                false,
+                false,
+                false,
+                None,
+                Vec::new(),
+                false,
+                changed_glyphs
+                    .iter()
+                    .filter(|name| shared.get_glyph(name.as_str()).is_some())
+                    .cloned()
+                    .collect(),
+            ),
         }
     };
+
+    // CW-83: After releasing SUBSET_FONT_CACHE (non-nested mutex discipline), if any
+    // newly present glyph is missing from GSUB_CLOSURE_GRAPH_CACHE, clear
+    // SUBSET_FONT_CACHE and invalidate feature/closure caches.
+    let closure_missing_new_glyph = !newly_present_names.is_empty() && {
+        let guard = lock_unpoisoned(&GSUB_CLOSURE_GRAPH_CACHE);
+        guard.as_ref().is_some_and(|graph| {
+            newly_present_names
+                .iter()
+                .any(|name| !graph.contains_glyph(name.as_str()))
+        })
+    };
+    if closure_missing_new_glyph {
+        *lock_unpoisoned(&SUBSET_FONT_CACHE) = None;
+        SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
+        subset_cleared = true;
+        invalidate_feature_and_closure_caches();
+    }
 
     glyph_outlines::clear_outline_cache_for_glyphs(changed_glyphs.iter().map(String::as_str));
     clear_preview_overlay_internal();
@@ -2614,7 +2648,7 @@ pub fn sync_shared_font_on_worker(
     FONT_CACHE_BUILT_AT_EPOCH.store(next_epoch, Ordering::Relaxed);
     rotate_debug_font_caches_for_document_epoch(next_epoch);
 
-    let mut layout_closure_cleared = false;
+    let mut layout_closure_cleared = closure_missing_new_glyph;
     if subset_untouched {
         reconcile_off_subset_compiled_caches(prev_epoch, next_epoch, &changed_glyphs);
         if deleted_glyph {
@@ -32629,6 +32663,68 @@ mod tests {
         assert!(
             res_missing_layer.is_none(),
             "CW-78: missing target layer_id must return None"
+        );
+    }
+
+    #[test]
+    fn cw83_newly_present_glyph_missing_from_gsub_closure_invalidates_subset_and_closure() {
+        let _guard = clear_font_cache();
+        let mut font = babelfont::Font::new();
+        let mut m = babelfont::Master::new("Regular", "M1", babelfont::DesignLocation::new());
+        m.id = "M1".to_string();
+        font.masters.push(m);
+
+        let mut g_b = babelfont::Glyph::new("B");
+        let mut l_b = babelfont::Layer::new(500.0);
+        l_b.id = Some("M1".to_string());
+        l_b.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        g_b.layers.push(l_b);
+        font.glyphs.push(g_b.clone());
+
+        // Populate GSUB_CLOSURE_GRAPH_CACHE with a graph containing only `B` (missing `A`).
+        let graph = Arc::new(
+            gsub_closure::GsubClosureGraph::build_with_universe(&font, &["B".to_string()]).unwrap(),
+        );
+        assert!(graph.contains_glyph("B"));
+        assert!(!graph.contains_glyph("A"));
+        *lock_unpoisoned(&GSUB_CLOSURE_GRAPH_CACHE) = Some(graph);
+
+        let subset_epoch = SUBSET_CACHE_EPOCH.load(Ordering::Relaxed);
+        *lock_unpoisoned(&SUBSET_FONT_CACHE) =
+            Some(("B".to_string(), subset_epoch, Arc::new(font.clone())));
+        SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(subset_epoch, Ordering::Relaxed);
+
+        // Now `A` is added to `SHARED_ACTIVE_FONT` and reported in `changed_glyphs`.
+        let mut g_a = babelfont::Glyph::new("A");
+        let mut l_a = babelfont::Layer::new(500.0);
+        l_a.id = Some("M1".to_string());
+        l_a.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        g_a.layers.push(l_a);
+
+        let mut header = font;
+        header.glyphs = babelfont::GlyphList::default();
+        let mut g_idx = HashMap::new();
+        g_idx.insert(SmolStr::new("B"), 0);
+        g_idx.insert(SmolStr::new("A"), 1);
+        let shared = counterpunch_core::doc_store::SharedUnifiedFont {
+            header: Arc::new(header),
+            glyphs: vec![Arc::new(g_b), Arc::new(g_a)],
+            glyph_index: Arc::new(g_idx),
+            glyph_universe: Arc::new(vec![SmolStr::new("B"), SmolStr::new("A")]),
+            revision: 2,
+        };
+        crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(shared)));
+        let _ = sync_shared_font_on_worker(r#"["A"]"#, false);
+        crate::model_bridge::SHARED_ACTIVE_FONT.store(None);
+
+        assert!(
+            lock_unpoisoned(&SUBSET_FONT_CACHE).is_none(),
+            "CW-83: SUBSET_FONT_CACHE must be cleared when newly present glyph is missing from GSUB_CLOSURE_GRAPH_CACHE"
+        );
+        assert_eq!(SUBSET_FONT_CACHE_BUILT_AT_EPOCH.load(Ordering::Relaxed), 0);
+        assert!(
+            lock_unpoisoned(&GSUB_CLOSURE_GRAPH_CACHE).is_none(),
+            "CW-83: GSUB_CLOSURE_GRAPH_CACHE must be invalidated"
         );
     }
 }

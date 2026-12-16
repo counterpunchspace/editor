@@ -16,6 +16,13 @@ const proxyLifetimeRetainer = new WeakMap<object, object>();
 
 export type RustDocBackend = typeof webWasm & {
     doc_meta_revision?(handle: number): number;
+    doc_array_splice_discard?(
+        handle: number,
+        pathJson: string,
+        start: number,
+        deleteCount: number,
+        itemsJson: string
+    ): boolean;
 };
 
 let cachedBackend: RustDocBackend | null = null;
@@ -614,41 +621,46 @@ export function runRustOutlineCompatibility(
     }
 }
 
-export function runRustRecomposeForKerningPair(
+function callOptionalMutatedGlyphs<Args extends unknown[]>(
+    handle: number,
+    method: keyof RustDocBackend,
+    ...args: Args
+): string[] | null {
+    return runRustMutatedGlyphs(handle, (backend) => {
+        const fn = backend[method] as
+            | ((handle: number, ...a: Args) => string | null | undefined)
+            | undefined;
+        return typeof fn === 'function' ? fn(handle, ...args) : undefined;
+    });
+}
+
+export const runRustRecomposeForKerningPair = (
     handle: number,
     firstKey: string,
     secondKey: string,
     stationId?: string,
     publishMode = 0
-): string[] | null {
-    return runRustMutatedGlyphs(handle, (backend) =>
-        typeof backend.doc_recompose_for_kerning_pair === 'function'
-            ? backend.doc_recompose_for_kerning_pair(
-                  handle,
-                  firstKey,
-                  secondKey,
-                  stationId,
-                  publishMode
-              )
-            : undefined
+): string[] | null =>
+    callOptionalMutatedGlyphs(
+        handle,
+        'doc_recompose_for_kerning_pair',
+        firstKey,
+        secondKey,
+        stationId,
+        publishMode
     );
-}
 
-export function runRustRecomposeForKerningGroupMembership(
+export const runRustRecomposeForKerningGroupMembership = (
     handle: number,
     glyphNames: string[],
     publishMode = 0
-): string[] | null {
-    return runRustMutatedGlyphs(handle, (backend) =>
-        typeof backend.doc_recompose_for_kerning_group_membership === 'function'
-            ? backend.doc_recompose_for_kerning_group_membership(
-                  handle,
-                  JSON.stringify(glyphNames),
-                  publishMode
-              )
-            : undefined
+): string[] | null =>
+    callOptionalMutatedGlyphs(
+        handle,
+        'doc_recompose_for_kerning_group_membership',
+        JSON.stringify(glyphNames),
+        publishMode
     );
-}
 
 function runRustMutatedGlyphs(
     handle: number,
@@ -668,7 +680,7 @@ function runRustMutatedGlyphs(
     }
 }
 
-export function runRustMoveAnchorAndCascade(
+export const runRustMoveAnchorAndCascade = (
     handle: number,
     glyphIdx: number,
     layerIdx: number,
@@ -676,83 +688,67 @@ export function runRustMoveAnchorAndCascade(
     x: number,
     y: number,
     publishMode = 0
-): string[] | null {
-    return runRustMutatedGlyphs(handle, (backend) =>
-        typeof backend.doc_move_anchor_and_cascade === 'function'
-            ? backend.doc_move_anchor_and_cascade(
-                  handle,
-                  glyphIdx,
-                  layerIdx,
-                  anchorIdx,
-                  x,
-                  y,
-                  publishMode
-              )
-            : undefined
+): string[] | null =>
+    callOptionalMutatedGlyphs(
+        handle,
+        'doc_move_anchor_and_cascade',
+        glyphIdx,
+        layerIdx,
+        anchorIdx,
+        x,
+        y,
+        publishMode
     );
-}
 
-export function runRustSetLsbAndCascade(
+export const runRustSetLsbAndCascade = (
     handle: number,
     glyphIdx: number,
     layerIdx: number,
     targetLsb: number,
     publishMode = 0
-): string[] | null {
-    return runRustMutatedGlyphs(handle, (backend) =>
-        typeof backend.doc_set_lsb_and_cascade === 'function'
-            ? backend.doc_set_lsb_and_cascade(
-                  handle,
-                  glyphIdx,
-                  layerIdx,
-                  targetLsb,
-                  publishMode
-              )
-            : undefined
+): string[] | null =>
+    callOptionalMutatedGlyphs(
+        handle,
+        'doc_set_lsb_and_cascade',
+        glyphIdx,
+        layerIdx,
+        targetLsb,
+        publishMode
     );
-}
 
-export function runRustSetRsbAndCascade(
+export const runRustSetRsbAndCascade = (
     handle: number,
     glyphIdx: number,
     layerIdx: number,
     targetRsb: number,
     publishMode = 0
-): string[] | null {
-    return runRustMutatedGlyphs(handle, (backend) =>
-        typeof backend.doc_set_rsb_and_cascade === 'function'
-            ? backend.doc_set_rsb_and_cascade(
-                  handle,
-                  glyphIdx,
-                  layerIdx,
-                  targetRsb,
-                  publishMode
-              )
-            : undefined
+): string[] | null =>
+    callOptionalMutatedGlyphs(
+        handle,
+        'doc_set_rsb_and_cascade',
+        glyphIdx,
+        layerIdx,
+        targetRsb,
+        publishMode
     );
-}
 
-export function runRustSetWidthAndCascade(
+export const runRustSetWidthAndCascade = (
     handle: number,
     glyphIdx: number,
     layerIdx: number,
     width: number,
     publishMode = 0
-): string[] | null {
-    return runRustMutatedGlyphs(handle, (backend) =>
-        typeof backend.doc_set_width_and_cascade === 'function'
-            ? backend.doc_set_width_and_cascade(
-                  handle,
-                  glyphIdx,
-                  layerIdx,
-                  width,
-                  publishMode
-              )
-            : undefined
+): string[] | null =>
+    callOptionalMutatedGlyphs(
+        handle,
+        'doc_set_width_and_cascade',
+        glyphIdx,
+        layerIdx,
+        width,
+        publishMode
     );
-}
 
-export function runRustMoveNodeAndCascade(
+export const runRustMoveNodeAndCascade = (
     handle: number,
     glyphIdx: number,
     layerIdx: number,
@@ -761,22 +757,18 @@ export function runRustMoveNodeAndCascade(
     x: number,
     y: number,
     publishMode = 0
-): string[] | null {
-    return runRustMutatedGlyphs(handle, (backend) =>
-        typeof backend.doc_move_node_and_cascade === 'function'
-            ? backend.doc_move_node_and_cascade(
-                  handle,
-                  glyphIdx,
-                  layerIdx,
-                  shapeIdx,
-                  nodeIdx,
-                  x,
-                  y,
-                  publishMode
-              )
-            : undefined
+): string[] | null =>
+    callOptionalMutatedGlyphs(
+        handle,
+        'doc_move_node_and_cascade',
+        glyphIdx,
+        layerIdx,
+        shapeIdx,
+        nodeIdx,
+        x,
+        y,
+        publishMode
     );
-}
 
 function proxyCacheKey(path: (string | number)[]): string {
     const len = path.length;
@@ -1243,15 +1235,27 @@ function patchReadWindowAfterGlyphWrite(
             }
             win.rev = nextRev;
             win.metaRev = getDocMetaRevision(backend, handle);
-        } else if (
-            path.length >= 1 &&
-            typeof path[0] === 'string' &&
-            CACHED_SMALL_META_KEYS.has(path[0])
-        ) {
-            win.metaFields.delete(path[0]);
-            win.rev = nextRev;
-            win.metaRev = getDocMetaRevision(backend, handle);
+        } else {
+            evictSmallMetaKeyFromReadWindow(backend, handle, win, path, nextRev);
         }
+    }
+}
+
+function evictSmallMetaKeyFromReadWindow(
+    backend: RustDocBackend,
+    handle: number,
+    win: { metaFields: Map<string, unknown>; rev: number; metaRev: number },
+    path: (string | number)[],
+    nextRev: number
+): void {
+    if (
+        path.length >= 1 &&
+        typeof path[0] === 'string' &&
+        CACHED_SMALL_META_KEYS.has(path[0])
+    ) {
+        win.metaFields.delete(path[0]);
+        win.rev = nextRev;
+        win.metaRev = getDocMetaRevision(backend, handle);
     }
 }
 
@@ -1281,16 +1285,105 @@ function patchReadWindowAfterSubArrayMutation(
             win.glyphNames = null;
             win.rev = nextRev;
             win.metaRev = getDocMetaRevision(backend, handle);
-        } else if (
-            basePath.length >= 1 &&
-            typeof basePath[0] === 'string' &&
-            CACHED_SMALL_META_KEYS.has(basePath[0])
-        ) {
-            win.metaFields.delete(basePath[0]);
-            win.rev = nextRev;
-            win.metaRev = getDocMetaRevision(backend, handle);
+        } else {
+            evictSmallMetaKeyFromReadWindow(
+                backend,
+                handle,
+                win,
+                basePath,
+                nextRev
+            );
         }
     }
+}
+
+function syncReadWindowAfterSplice(
+    backend: RustDocBackend,
+    handle: number,
+    prevRev: number,
+    basePath: (string | number)[],
+    start: number,
+    deleteCount: number,
+    items: unknown[]
+): void {
+    const win = glyphReadWindows.get(handle);
+    if (
+        win &&
+        win.rev === prevRev &&
+        basePath.length === 1 &&
+        basePath[0] === 'glyphs'
+    ) {
+        win.glyphs.clear();
+        win.glyphCodepoints.clear();
+        if (win.glyphNames) {
+            const insertedNames = items.map((item) =>
+                item &&
+                typeof item === 'object' &&
+                typeof (item as Record<string, unknown>).name === 'string'
+                    ? ((item as Record<string, unknown>).name as string)
+                    : ''
+            );
+            win.glyphNames.splice(start, deleteCount, ...insertedNames);
+        }
+        win.rev = backend.doc_revision(handle);
+        win.metaRev = getDocMetaRevision(backend, handle);
+    } else {
+        patchReadWindowAfterSubArrayMutation(
+            backend,
+            handle,
+            prevRev,
+            basePath
+        );
+    }
+}
+
+/**
+ * Splice an array in place while discarding the removed elements. When `arr` is
+ * a RustDoc-backed array proxy and `doc_array_splice_discard` is available,
+ * avoids serializing and `JSON.parse`-ing the removed elements across WASM (CW-80).
+ */
+export function spliceArrayDiscard(
+    arr: unknown[],
+    start: number,
+    deleteCount?: number,
+    ...items: unknown[]
+): void {
+    const rec = arr as unknown as Record<symbol, unknown>;
+    const handle = rec?.[RUST_DOC_HANDLE];
+    const basePath = rec?.[RUST_DOC_PATH];
+    if (typeof handle === 'number' && Array.isArray(basePath)) {
+        const backend = getRustDocBackend();
+        if (typeof backend.doc_array_splice_discard === 'function') {
+            const len = getArrayLengthFast(backend, handle, basePath);
+            const s =
+                start < 0 ? Math.max(len + start, 0) : Math.min(start, len);
+            const dc =
+                deleteCount === undefined
+                    ? len - s
+                    : Math.max(0, Math.min(deleteCount, len - s));
+            const prevRev = backend.doc_revision(handle);
+            invalidateProxySubtree(handle, basePath, false);
+            backend.doc_array_splice_discard(
+                handle,
+                encodePath(basePath),
+                s,
+                dc,
+                JSON.stringify(items)
+            );
+            syncReadWindowAfterSplice(
+                backend,
+                handle,
+                prevRev,
+                basePath,
+                s,
+                dc,
+                items
+            );
+            return;
+        }
+    }
+    if (deleteCount === undefined) arr.splice(start);
+    else arr.splice(start, deleteCount, ...items);
 }
 
 function writeValueAtPath(
@@ -1645,37 +1738,15 @@ function createRustDocArrayProxy(
                             ),
                         { skipPatch: true }
                     );
-                    const win = glyphReadWindows.get(handle);
-                    if (
-                        win &&
-                        win.rev === prevRev &&
-                        basePath.length === 1 &&
-                        basePath[0] === 'glyphs'
-                    ) {
-                        win.glyphs.clear();
-                        win.glyphCodepoints.clear();
-                        if (win.glyphNames) {
-                            const insertedNames = items.map((item) =>
-                                item &&
-                                typeof item === 'object' &&
-                                typeof (item as Record<string, unknown>)
-                                    .name === 'string'
-                                    ? ((item as Record<string, unknown>)
-                                          .name as string)
-                                    : ''
-                            );
-                            win.glyphNames.splice(s, dc, ...insertedNames);
-                        }
-                        win.rev = backend.doc_revision(handle);
-                        win.metaRev = getDocMetaRevision(backend, handle);
-                    } else {
-                        patchReadWindowAfterSubArrayMutation(
-                            backend,
-                            handle,
-                            prevRev,
-                            basePath
-                        );
-                    }
+                    syncReadWindowAfterSplice(
+                        backend,
+                        handle,
+                        prevRev,
+                        basePath,
+                        s,
+                        dc,
+                        items
+                    );
                     return JSON.parse(rawRemoved) as unknown[];
                 };
             }
@@ -1713,13 +1784,22 @@ function createRustDocArrayProxy(
                 if (targetLen < curLen) {
                     const prevRev = backend.doc_revision(handle);
                     invalidateProxySubtree(handle, basePath, false);
-                    backend.doc_array_splice_json(
-                        handle,
-                        getPJson(),
-                        targetLen,
-                        curLen - targetLen,
-                        '[]'
-                    );
+                    if (typeof backend.doc_array_splice_discard === 'function')
+                        backend.doc_array_splice_discard(
+                            handle,
+                            getPJson(),
+                            targetLen,
+                            curLen - targetLen,
+                            '[]'
+                        );
+                    else
+                        backend.doc_array_splice_json(
+                            handle,
+                            getPJson(),
+                            targetLen,
+                            curLen - targetLen,
+                            '[]'
+                        );
                     patchReadWindowAfterSubArrayMutation(
                         backend,
                         handle,

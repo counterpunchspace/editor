@@ -3145,42 +3145,41 @@ export class Node extends SelectableArrayElementBase<Babelfont.Node, Path> {
         }
         recomputeMetricsKeysForSelectableObject(this);
     }
-    get x(): number {
+    private _getCoordinate(axis: 'x' | 'y'): number {
         const path = this._parentObject;
         if (path instanceof Path) {
             const addr = path._getRustDocAddress();
             if (addr) {
-                const v = getRustDocBackend().doc_node_get_x(
-                    addr.handle,
-                    addr.glyphIdx,
-                    addr.layerIdx,
-                    addr.shapeIdx,
-                    this._index
-                );
+                const backend = getRustDocBackend();
+                const v =
+                    axis === 'x'
+                        ? backend.doc_node_get_x(
+                              addr.handle,
+                              addr.glyphIdx,
+                              addr.layerIdx,
+                              addr.shapeIdx,
+                              this._index
+                          )
+                        : backend.doc_node_get_y(
+                              addr.handle,
+                              addr.glyphIdx,
+                              addr.layerIdx,
+                              addr.shapeIdx,
+                              this._index
+                          );
                 if (!Number.isNaN(v)) return v;
             }
         }
-        return this.data.x;
+        return this.data[axis];
+    }
+    get x(): number {
+        return this._getCoordinate('x');
     }
     set x(value: number) {
         this._setCoordinate('x', value);
     }
     get y(): number {
-        const path = this._parentObject;
-        if (path instanceof Path) {
-            const addr = path._getRustDocAddress();
-            if (addr) {
-                const v = getRustDocBackend().doc_node_get_y(
-                    addr.handle,
-                    addr.glyphIdx,
-                    addr.layerIdx,
-                    addr.shapeIdx,
-                    this._index
-                );
-                if (!Number.isNaN(v)) return v;
-            }
-        }
-        return this.data.y;
+        return this._getCoordinate('y');
     }
     set y(value: number) {
         this._setCoordinate('y', value);
@@ -3740,14 +3739,29 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
             return insertedNodeIndex;
         });
     }
-    _closeOpenPath(): boolean {
+    private _mutateClosedPathState(
+        expectedClosed: boolean,
+        minNodes: number,
+        nextClosed: boolean,
+        buildNextNodes: (nodeArray: Babelfont.Node[]) => Babelfont.Node[] | null
+    ): boolean {
         return this.withDrawingFingerprintChangeEvent(() => {
             assertModelMutationAllowed();
-            if (this.closed) return false;
+            if (this.closed !== expectedClosed) return false;
             const nodeArray = this.getMutableNodeArray();
-            if (nodeArray.length < 3) return false;
+            if (nodeArray.length < minNodes) return false;
+            const nextNodes = buildNextNodes(nodeArray);
+            if (!nextNodes) return false;
             const oldNodes = nodeArray.map((node) => cloneNodeData(node));
-            const oldClosed = this.data.closed;
+            this._commitNodes(oldNodes, nextNodes, {
+                oldClosed: this.data.closed,
+                nextClosed
+            });
+            return true;
+        });
+    }
+    _closeOpenPath(): boolean {
+        return this._mutateClosedPathState(false, 3, true, (nodeArray) => {
             const nextNodes = nodeArray.map((node) => cloneNodeData(node));
             const normalizedFirstNodeType =
                 nextNodes[0].nodetype === 'Move'
@@ -3765,26 +3779,16 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
                         ? false
                         : Boolean(nextNodes[0].smooth)
             });
-            this._commitNodes(oldNodes, nextNodes, {
-                oldClosed,
-                nextClosed: true
-            });
-            return true;
+            return nextNodes;
         });
     }
     _closeOpenPathByMerge(): boolean {
-        return this.withDrawingFingerprintChangeEvent(() => {
-            assertModelMutationAllowed();
-            if (this.closed) return false;
-            const nodeArray = this.getMutableNodeArray();
-            if (nodeArray.length < 2) return false;
-            const oldNodes = nodeArray.map((node) => cloneNodeData(node));
-            const oldClosed = this.data.closed;
+        return this._mutateClosedPathState(false, 2, true, (nodeArray) => {
             const nextNodes = nodeArray
                 .slice(0, -1)
                 .map((node) => cloneNodeData(node));
             const normalizedNodes = normalizePathNodeArray(nextNodes, true);
-            if (!normalizedNodes.length) return false;
+            if (!normalizedNodes.length) return null;
             if (normalizedNodes[0].nodetype === 'Move') {
                 normalizedNodes[0] = cloneNodeData(normalizedNodes[0], {
                     nodetype: 'Line' as Babelfont.NodeType,
@@ -3795,33 +3799,18 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
                     smooth: false
                 });
             }
-            const finalizedNodes = promoteNodeToSmoothWhenEligible(
-                normalizedNodes,
-                0,
-                true
-            );
-            this._commitNodes(oldNodes, finalizedNodes, {
-                oldClosed,
-                nextClosed: true
-            });
-            return true;
+            return promoteNodeToSmoothWhenEligible(normalizedNodes, 0, true);
         });
     }
     _openClosedPathAtNode(nodeIndex: number): boolean {
-        return this.withDrawingFingerprintChangeEvent(() => {
-            assertModelMutationAllowed();
-            if (!this.closed) return false;
-            const nodeArray = this.getMutableNodeArray();
-            if (nodeArray.length < 3) return false;
+        return this._mutateClosedPathState(true, 3, false, (nodeArray) => {
             const targetNode = nodeArray[nodeIndex];
             if (
                 !targetNode ||
                 isOffCurveNodeType(targetNode.nodetype) ||
                 targetNode.nodetype === 'Move'
             )
-                return false;
-            const oldNodes = nodeArray.map((node) => cloneNodeData(node));
-            const oldClosed = this.data.closed;
+                return null;
             const rotated = [
                 ...nodeArray.slice(nodeIndex),
                 ...nodeArray.slice(0, nodeIndex)
@@ -3837,11 +3826,7 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
             });
             ensureNodeId(duplicatedBoundaryNode);
             rotated.push(duplicatedBoundaryNode);
-            this._commitNodes(oldNodes, rotated, {
-                oldClosed,
-                nextClosed: false
-            });
-            return true;
+            return rotated;
         });
     }
     _splitOpenPathAtNode(nodeIndex: number): Babelfont.Path | null {
@@ -4792,8 +4777,17 @@ export class Drawing extends ArrayElementBase {
         const glyph = this.parent();
         const font =
             glyph instanceof Glyph ? (glyph.parent() as Font | null) : null;
-        if (font && typeof font.invalidateReverseComponentIndex === 'function')
-            font.invalidateReverseComponentIndex();
+        if (font) {
+            if (
+                glyph instanceof Glyph &&
+                glyph.name &&
+                typeof font.invalidateReverseComponentIndexForGlyphs ===
+                    'function'
+            )
+                font.invalidateReverseComponentIndexForGlyphs([glyph.name]);
+            else if (typeof font.invalidateReverseComponentIndex === 'function')
+                font.invalidateReverseComponentIndex();
+        }
         return result;
     }
     private getSelectionSnapshotFromOutlineEditor(
@@ -6985,12 +6979,6 @@ export class Drawing extends ArrayElementBase {
                 this._shapeWrappers = null;
                 throw error;
             }
-            if (
-                removedShape &&
-                typeof removedShape === 'object' &&
-                ('reference' in removedShape || 'Component' in removedShape)
-            )
-                this.getFont()?.invalidateReverseComponentIndex();
             if (!options?.skipAutomaticRebuild) {
                 if (this.isAutomaticAlignedDrawing()) {
                     this.invalidateLayoutCache();

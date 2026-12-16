@@ -4413,16 +4413,29 @@ export class OutlineEditor {
             }
         });
     }
+    private async stageDependentGlyphsLivePreview(
+        glyphName: string | null | undefined,
+        downstreamGlyphNames: string[],
+        currentDrawingId: string | null,
+        explicitDrawingInput?: ExplicitDrawingCacheInput
+    ): Promise<void> {
+        const allGlyphNames = [
+            ...(glyphName ? [glyphName] : []),
+            ...downstreamGlyphNames
+        ];
+        if (allGlyphNames.length === 0) return;
+        await this.stageLivePreviewTargets(
+            allGlyphNames,
+            currentDrawingId,
+            explicitDrawingInput
+        );
+    }
     private async syncDependentGlyphsAfterSidebearingEdit(
         glyphName: string | null | undefined,
         affectedGlyphNames: Set<string>,
         options?: {
             liveVisibleOnly?: boolean;
-            explicitDrawingInput?: {
-                glyphName: string;
-                layerId: string;
-                layerData: Babelfont.Layer;
-            };
+            explicitDrawingInput?: ExplicitDrawingCacheInput;
         }
     ): Promise<void> {
         const downstreamGlyphNames = this.collectDownstreamGlyphNames(
@@ -4433,15 +4446,9 @@ export class OutlineEditor {
         if (!currentFont) return;
         const currentDrawingId = this.getCurrentDrawingId();
         if (options?.liveVisibleOnly) {
-            // Live drag compiles use a transient preview JSON snapshot rather
-            // than mutating the authoritative worker document before commit.
-            const allGlyphNames = [
-                ...(glyphName ? [glyphName] : []),
-                ...downstreamGlyphNames
-            ];
-            if (allGlyphNames.length === 0) return;
-            await this.stageLivePreviewTargets(
-                allGlyphNames,
+            await this.stageDependentGlyphsLivePreview(
+                glyphName,
+                downstreamGlyphNames,
                 currentDrawingId,
                 options.explicitDrawingInput
             );
@@ -5774,17 +5781,12 @@ export class OutlineEditor {
         const currentFont = fontManager.currentFont;
         if (!currentFont) return;
         if (options?.liveVisibleOnly) {
-            const previewGlyphNames = [
-                ...(glyphName ? [glyphName] : []),
-                ...downstreamGlyphNames
-            ];
-            if (previewGlyphNames.length > 0) {
-                await this.stageLivePreviewTargets(
-                    previewGlyphNames,
-                    currentDrawingId,
-                    options.explicitDrawingInput
-                );
-            }
+            await this.stageDependentGlyphsLivePreview(
+                glyphName,
+                downstreamGlyphNames,
+                currentDrawingId,
+                options.explicitDrawingInput
+            );
             return;
         }
         const refreshSourceGlyphPromise =
@@ -9966,16 +9968,49 @@ export class OutlineEditor {
             (this.isInterpolating || this.drawingData?.isInterpolated === true)
         )
             return false;
-        if (this.getCurrentDrawingModel()) {
+        let brokenStackDepth = -1;
+        if (parsedStack.length > 1) {
+            const fontModel = window.currentFontModel;
+            let walkedDrawing: any = this.getRootDrawingModel();
+            for (let i = 1; i < parsedStack.length; i++) {
+                const item = parsedStack[i];
+                const compIdx = item.componentIndex;
+                const shape =
+                    typeof compIdx === 'number'
+                        ? walkedDrawing?.shapes?.[compIdx]
+                        : null;
+                const compRef = shape?.isComponent?.()
+                    ? shape.asComponent()?.reference
+                    : (shape as { reference?: string } | null)?.reference;
+                if (!walkedDrawing || !compRef || compRef !== item.glyphName) {
+                    brokenStackDepth = i;
+                    break;
+                }
+                const nextGlyph = fontModel?.findGlyph?.(item.glyphName);
+                walkedDrawing =
+                    (item.layerId
+                        ? nextGlyph?.findDrawingById?.(item.layerId)
+                        : null) ?? null;
+            }
+        }
+        if (brokenStackDepth < 0 && this.getCurrentDrawingModel()) {
             this.selectedDrawingId = currentDrawingId;
             return false;
         }
-        const componentPath = parsedStack
+        const componentPath = (
+            brokenStackDepth >= 0
+                ? parsedStack.slice(1, brokenStackDepth)
+                : parsedStack
+        )
             .filter(
                 (item): item is typeof item & { componentIndex: number } =>
                     item.componentIndex !== undefined
             )
             .map((item) => item.componentIndex);
+        const targetDrawingId =
+            brokenStackDepth >= 0
+                ? (parsedStack[brokenStackDepth - 1]?.layerId ?? null)
+                : null;
         const pendingState = this._keyboardPreviewCommitState;
         if (pendingState.kind === 'pending' && pendingState.guard) {
             // The drawing the pending arrow-key edit belongs to is gone.
@@ -9990,7 +10025,7 @@ export class OutlineEditor {
         this.drawingData = null;
         this.renderVerticalMetrics = null;
         this.clearAllSelections();
-        this.buildGlyphStack(rootGlyphName, null, componentPath);
+        this.buildGlyphStack(rootGlyphName, targetDrawingId, componentPath);
         await this.autoSelectMatchingDrawing({
             skipRender: options?.skipRender === true
         });
@@ -12097,72 +12132,52 @@ export class OutlineEditor {
                 bestSnapYCandidate = candidate;
             }
         }
-        for (const metricY of snapCandidateCache.metricsYValues) {
-            const distY = Math.abs(naturalY - metricY);
-            if (distY < bestDistY) {
-                bestDistY = distY;
-                bestSnapY = metricY;
-                if (originPos) {
-                    const distXFromOrigin = Math.abs(naturalX - originPos.x);
-                    if (distXFromOrigin <= snapDist) {
-                        const metricCandidate: SnapCandidate = {
-                            x: originPos.x,
-                            y: metricY,
-                            source: 'metric'
-                        };
-                        bestSnapYCandidate = metricCandidate;
-                        bestSnapX = originPos.x;
-                        bestSnapXCandidate = metricCandidate;
-                        bestDistX = distXFromOrigin;
-                    } else {
-                        bestSnapYCandidate = {
-                            x: naturalX,
-                            y: metricY,
-                            source: 'metric'
-                        };
-                    }
-                } else {
-                    bestSnapYCandidate = {
-                        x: naturalX,
-                        y: metricY,
-                        source: 'metric'
-                    };
-                }
-            }
-        }
-        for (const edgeX of snapCandidateCache.edgeXValues || []) {
-            const distX = Math.abs(naturalX - edgeX);
-            if (distX < bestDistX) {
-                bestDistX = distX;
-                bestSnapX = edgeX;
-                if (originPos) {
-                    const distYFromOrigin = Math.abs(naturalY - originPos.y);
-                    if (distYFromOrigin <= snapDist) {
-                        const edgeCandidate: SnapCandidate = {
-                            x: edgeX,
-                            y: originPos.y,
-                            source: 'edge'
-                        };
-                        bestSnapXCandidate = edgeCandidate;
+        const evaluateAxisSnapValues = (
+            values: number[],
+            axis: 'x' | 'y',
+            source: 'metric' | 'edge'
+        ): void => {
+            for (const value of values) {
+                const isX = axis === 'x';
+                const dist = Math.abs((isX ? naturalX : naturalY) - value);
+                if (dist >= (isX ? bestDistX : bestDistY)) continue;
+                const crossOriginDist = originPos
+                    ? Math.abs(
+                          (isX ? naturalY : naturalX) -
+                              (isX ? originPos.y : originPos.x)
+                      )
+                    : Infinity;
+                const snapCross = originPos && crossOriginDist <= snapDist;
+                const candidate: SnapCandidate = isX
+                    ? { x: value, y: snapCross ? originPos.y : naturalY, source }
+                    : { x: snapCross ? originPos.x : naturalX, y: value, source };
+                if (isX) {
+                    bestDistX = dist;
+                    bestSnapX = value;
+                    bestSnapXCandidate = candidate;
+                    if (snapCross) {
                         bestSnapY = originPos.y;
-                        bestSnapYCandidate = edgeCandidate;
-                        bestDistY = distYFromOrigin;
-                    } else {
-                        bestSnapXCandidate = {
-                            x: edgeX,
-                            y: naturalY,
-                            source: 'edge'
-                        };
+                        bestSnapYCandidate = candidate;
+                        bestDistY = crossOriginDist;
                     }
                 } else {
-                    bestSnapXCandidate = {
-                        x: edgeX,
-                        y: naturalY,
-                        source: 'edge'
-                    };
+                    bestDistY = dist;
+                    bestSnapY = value;
+                    bestSnapYCandidate = candidate;
+                    if (snapCross) {
+                        bestSnapX = originPos.x;
+                        bestSnapXCandidate = candidate;
+                        bestDistX = crossOriginDist;
+                    }
                 }
             }
-        }
+        };
+        evaluateAxisSnapValues(snapCandidateCache.metricsYValues, 'y', 'metric');
+        evaluateAxisSnapValues(
+            snapCandidateCache.edgeXValues || [],
+            'x',
+            'edge'
+        );
         let snappedX = naturalX;
         let snappedY = naturalY;
         let xSource: SnapCandidate | null = null;
@@ -15148,6 +15163,29 @@ export class OutlineEditor {
             this.glyphCanvas.render();
         }
     }
+    private syncModifierFocusAndHover(
+        pressed: boolean,
+        refreshHover: boolean,
+        skipRenderIfSidebearingAnchor: boolean
+    ): void {
+        if (pressed) this.glyphCanvas.startModifierFocusWatch();
+        else if (!this.cmdKeyPressed && !this.altKeyPressed)
+            this.glyphCanvas.stopModifierFocusWatch();
+        if (
+            refreshHover &&
+            this.active &&
+            this.drawingData &&
+            !this.isPreviewMode
+        ) {
+            this.performHitDetection(null);
+            this.glyphCanvas.updateCursorStyle();
+            if (
+                !skipRenderIfSidebearingAnchor ||
+                !this.hasPendingSidebearingBboxCenterAnchor()
+            )
+                this.glyphCanvas.render();
+        }
+    }
     setCommandKeyPressed(pressed: boolean, refreshHover: boolean = true): void {
         if (this.cmdKeyPressed === pressed) return;
         this.cmdKeyPressed = pressed;
@@ -15161,19 +15199,8 @@ export class OutlineEditor {
             this.finalizePendingCommandPathEdit();
             if (stickyPenSession)
                 this.activePathDrawingSession = stickyPenSession;
-            if (!this.altKeyPressed) this.glyphCanvas.stopModifierFocusWatch();
-        } else this.glyphCanvas.startModifierFocusWatch();
-        if (
-            refreshHover &&
-            this.active &&
-            this.drawingData &&
-            !this.isPreviewMode
-        ) {
-            this.performHitDetection(null);
-            this.glyphCanvas.updateCursorStyle();
-            if (!this.hasPendingSidebearingBboxCenterAnchor())
-                this.glyphCanvas.render();
         }
+        this.syncModifierFocusAndHover(pressed, refreshHover, true);
         if (
             pressed &&
             this.altKeyPressed &&
@@ -15209,11 +15236,7 @@ export class OutlineEditor {
             this.hoveredCommandCurvePreview = null;
             this.finalizePendingCommandPathEdit();
         }
-        if (this.active && this.drawingData && !this.isPreviewMode) {
-            this.performHitDetection(null);
-            this.glyphCanvas.updateCursorStyle();
-            this.glyphCanvas.render();
-        }
+        this.syncModifierFocusAndHover(pressed, true, false);
         this.notifyEditToolsChanged();
     }
     private async commitHoveredAddPointPreview(): Promise<Point | null> {

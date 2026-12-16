@@ -4528,7 +4528,10 @@ test.describe('cloud collaboration fuzz', () => {
                                 scopedDocIds:
                                     allPrepUrlsMapped && touchedDocIds.size > 0
                                         ? [...touchedDocIds]
-                                        : null
+                                        : null,
+                                initialRooms: allDocsInBaseline
+                                    ? baseline.rooms
+                                    : null
                             }
                         ));
                     }
@@ -4559,7 +4562,11 @@ test.describe('cloud collaboration fuzz', () => {
                             session: cachedMainRoomSession,
                             ...(fallbackScoped
                                 ? { scopedDocIds: fallbackScoped }
-                                : {})
+                                : {}),
+                            initialRooms:
+                                baseline && allDocsInBaseline
+                                    ? baseline.rooms
+                                    : null
                         }
                     ));
                 }
@@ -12003,6 +12010,41 @@ test.describe('cloud collaboration fuzz', () => {
                 const canCheckP =
                     pContour !== undefined && pNodesBefore.length >= 3;
                 const pN2YBefore = canCheckP ? pNodesBefore[2][1] : 0;
+                // FH-36 (CT-35): Open P on O2 before O2 drops sockets so
+                // glyph:<P_id> is active on O2; after M edits P/M1 and O2's
+                // font-core reconnects and announces M's new P revision,
+                // immediately switch O2 away from P so setDesiredDocuments
+                // drops glyph:<P_id> while P remains resident.
+                let pRevBeforeOnO2: string | null = null;
+                let pGlyphIdForCt35: string | null = null;
+                if (canCheckP) {
+                    await openFuzzGlyph(
+                        ownerSecondPage,
+                        P,
+                        FUZZ_STATIONS[0].id
+                    );
+                    const pInfo = await ownerSecondPage.evaluate((name) => {
+                        const bridge = (window as any).patchSyncEngine;
+                        const docId: string | null =
+                            bridge?.glyphDocumentIdForName?.(name) ?? null;
+                        const glyphId =
+                            typeof docId === 'string' &&
+                            docId.startsWith('glyph:')
+                                ? docId.slice('glyph:'.length)
+                                : null;
+                        const rev = glyphId
+                            ? (bridge?.getGlyphRevisionToken?.(glyphId) ??
+                              (
+                                  bridge?.listGlyphRevisionTokens?.() ?? []
+                              ).find((t: any) => t?.glyphId === glyphId)
+                                  ?.revision ??
+                              null)
+                            : null;
+                        return { glyphId, rev };
+                    }, P);
+                    pGlyphIdForCt35 = pInfo.glyphId;
+                    pRevBeforeOnO2 = pInfo.rev;
+                }
                 record(
                     `mid-flight WS drop: O2 sets ${pair}/${station} ${value} and closes sockets while online`
                 );
@@ -12058,6 +12100,39 @@ test.describe('cloud collaboration fuzz', () => {
                         dx: 0,
                         dy: 7
                     });
+                    if (pGlyphIdForCt35) {
+                        await expect
+                            .poll(
+                                () =>
+                                    ownerSecondPage.evaluate((glyphId) => {
+                                        const bridge = (window as any)
+                                            .patchSyncEngine;
+                                        return (
+                                            bridge?.getGlyphRevisionToken?.(
+                                                glyphId
+                                            ) ??
+                                            (
+                                                bridge?.listGlyphRevisionTokens?.() ??
+                                                []
+                                            ).find(
+                                                (t: any) =>
+                                                    t?.glyphId === glyphId
+                                            )?.revision ??
+                                            null
+                                        );
+                                    }, pGlyphIdForCt35),
+                                { timeout: 30000, intervals: [25, 50, 100] }
+                            )
+                            .not.toBe(pRevBeforeOnO2);
+                        // Switch O2 away from P immediately so
+                        // setDesiredDocuments drops glyph:<P_id> while P stays
+                        // resident (CT-35).
+                        await openFuzzGlyph(
+                            ownerSecondPage,
+                            'a',
+                            FUZZ_STATIONS[0].id
+                        );
+                    }
                 }
                 await waitForCloudLiveIdle(ownerSecondPage, 120000);
                 const durability = await ownerSecondPage.evaluate(async () => {
@@ -37507,100 +37582,146 @@ test.describe('cloud collaboration fuzz', () => {
                     //    exceeds KERNING_PAIRS_BUCKET_BUDGET=40_000 while catalog
                     //    stays within budget at 3 buckets) and runs
                     //    _upgradeRoomLayoutOnOpen to rebase kerning to 3..8.
-                    await mainPage.evaluate(async (id) => {
-                        const w = window as any;
-                        const bridge = w.patchSyncEngine;
-                        const plugin = w.cloudPlugin;
-                        const session = plugin?._liveSession;
-                        if (!bridge || !plugin || !session) {
-                            throw new Error(
-                                'room layout rebase (FG-1): missing bridge/plugin/session on M'
-                            );
-                        }
-                        bridge.roomLayoutFill = () => ({
-                            largestCatalogBucket: 500,
-                            largestKerningBucket: 45_000,
-                            glyphs: 3000,
-                            kerningPairs: 60_000
-                        });
-                        try {
-                            await plugin._upgradeRoomLayoutOnOpen(
-                                bridge,
-                                session,
-                                id
-                            );
-                        } finally {
-                            bridge.roomLayoutFill = () => null;
-                        }
-                    }, assetId);
-
-                    // 3. Poll M, L1, I, L2 until all 4 adopt the rebased layout
-                    //    and M holds retired kerning:0..2 with forwarding active.
-                    const onlinePagesForRebase = [
-                        windows[0].page,
-                        windows[1].page,
-                        windows[3].page,
-                        windows[4].page
-                    ];
-                    await expect
-                        .poll(
-                            async () => {
-                                const layouts = await Promise.all(
-                                    onlinePagesForRebase.map((p) =>
-                                        p.evaluate(() => {
-                                            const l = (window as any)
-                                                .patchSyncEngine?.roomLayout;
-                                            return l
-                                                ? {
-                                                      version: l.version,
-                                                      catalogBuckets:
-                                                          l.catalogBuckets,
-                                                      kerningBase:
-                                                          l.kerningBase ?? 0,
-                                                      kerningBuckets:
-                                                          l.kerningBuckets
-                                                  }
-                                                : null;
-                                        })
-                                    )
+                    // FH-37: Put inviteePage (I) temporarily read-only before
+                    // M rebases so we verify I still adopts retired-layout
+                    // forwarding while read-only, then restore before step 4.
+                    await inviteePage.evaluate(() => {
+                        (window as any).patchSyncEngine?.setReadOnly?.(
+                            'offline-pause'
+                        );
+                    });
+                    try {
+                        await mainPage.evaluate(async (id) => {
+                            const w = window as any;
+                            const bridge = w.patchSyncEngine;
+                            const plugin = w.cloudPlugin;
+                            const session = plugin?._liveSession;
+                            if (!bridge || !plugin || !session) {
+                                throw new Error(
+                                    'room layout rebase (FG-1): missing bridge/plugin/session on M'
                                 );
-                                const mRetired = await mainPage.evaluate(() => {
-                                    const b = (window as any).patchSyncEngine;
-                                    return {
-                                        forwarding:
-                                            b?._retiredLayoutForwarding ===
-                                            true,
-                                        retiredIds: [
-                                            ...(b?.retiredLayoutDocumentIds?.() ??
-                                                [])
-                                        ].sort()
-                                    };
-                                });
-                                return { layouts, mRetired };
-                            },
-                            {
-                                timeout: 60000,
-                                intervals: [50, 100, 250, 500],
-                                message:
-                                    'room layout rebase (FG-1): M, L1, I, L2 adopted kerningBase=3, kerningBuckets=6 and M enabled retired forwarding on kerning:0..2'
                             }
-                        )
-                        .toEqual({
-                            layouts: [
-                                expectedRebasedLayout,
-                                expectedRebasedLayout,
-                                expectedRebasedLayout,
-                                expectedRebasedLayout
-                            ],
-                            mRetired: {
-                                forwarding: true,
-                                retiredIds: [
-                                    'kerning:0',
-                                    'kerning:1',
-                                    'kerning:2'
-                                ]
+                            bridge.roomLayoutFill = () => ({
+                                largestCatalogBucket: 500,
+                                largestKerningBucket: 45_000,
+                                glyphs: 3000,
+                                kerningPairs: 60_000
+                            });
+                            try {
+                                await plugin._upgradeRoomLayoutOnOpen(
+                                    bridge,
+                                    session,
+                                    id
+                                );
+                            } finally {
+                                bridge.roomLayoutFill = () => null;
                             }
-                        });
+                        }, assetId);
+
+                        // 3. Poll M, L1, I, L2 until all 4 adopt the rebased layout
+                        //    and both M and read-only I hold retired kerning:0..2
+                        //    with forwarding active.
+                        const onlinePagesForRebase = [
+                            windows[0].page,
+                            windows[1].page,
+                            windows[3].page,
+                            windows[4].page
+                        ];
+                        await expect
+                            .poll(
+                                async () => {
+                                    const layouts = await Promise.all(
+                                        onlinePagesForRebase.map((p) =>
+                                            p.evaluate(() => {
+                                                const l = (window as any)
+                                                    .patchSyncEngine
+                                                    ?.roomLayout;
+                                                return l
+                                                    ? {
+                                                          version: l.version,
+                                                          catalogBuckets:
+                                                              l.catalogBuckets,
+                                                          kerningBase:
+                                                              l.kerningBase ??
+                                                              0,
+                                                          kerningBuckets:
+                                                              l.kerningBuckets
+                                                      }
+                                                    : null;
+                                            })
+                                        )
+                                    );
+                                    const [mRetired, iRetired] =
+                                        await Promise.all([
+                                            mainPage.evaluate(() => {
+                                                const b = (window as any)
+                                                    .patchSyncEngine;
+                                                return {
+                                                    forwarding:
+                                                        b?._retiredLayoutForwarding ===
+                                                        true,
+                                                    retiredIds: [
+                                                        ...(b?.retiredLayoutDocumentIds?.() ??
+                                                            [])
+                                                    ].sort()
+                                                };
+                                            }),
+                                            inviteePage.evaluate(() => {
+                                                const b = (window as any)
+                                                    .patchSyncEngine;
+                                                return {
+                                                    forwarding:
+                                                        b?._retiredLayoutForwarding ===
+                                                        true,
+                                                    retiredIds: [
+                                                        ...(b?.retiredLayoutDocumentIds?.() ??
+                                                            [])
+                                                    ].sort()
+                                                };
+                                            })
+                                        ]);
+                                    return { layouts, mRetired, iRetired };
+                                },
+                                {
+                                    timeout: 60000,
+                                    intervals: [50, 100, 250, 500],
+                                    message:
+                                        'room layout rebase (FG-1 / FH-37): M, L1, I, L2 adopted kerningBase=3, kerningBuckets=6 and M + read-only I enabled retired forwarding on kerning:0..2'
+                                }
+                            )
+                            .toEqual({
+                                layouts: [
+                                    expectedRebasedLayout,
+                                    expectedRebasedLayout,
+                                    expectedRebasedLayout,
+                                    expectedRebasedLayout
+                                ],
+                                mRetired: {
+                                    forwarding: true,
+                                    retiredIds: [
+                                        'kerning:0',
+                                        'kerning:1',
+                                        'kerning:2'
+                                    ]
+                                },
+                                iRetired: {
+                                    forwarding: true,
+                                    retiredIds: [
+                                        'kerning:0',
+                                        'kerning:1',
+                                        'kerning:2'
+                                    ]
+                                }
+                            });
+                    } finally {
+                        await inviteePage
+                            .evaluate(() => {
+                                (window as any).patchSyncEngine?.setReadOnly?.(
+                                    null
+                                );
+                            })
+                            .catch(() => {});
+                    }
 
                     await Promise.all([
                         waitForCloudLiveIdle(mainPage, 60000),

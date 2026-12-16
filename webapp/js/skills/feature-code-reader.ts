@@ -399,44 +399,42 @@ function analyzeFigureFeatures(
 
     let hasFeatureRules = false;
 
-    for (const [srcSuf, dstSuf] of digitPairs('tnum')) {
-        hasFeatureRules = true;
-        const a = ensure(srcSuf);
-        const b = ensure(dstSuf);
-        a.width = a.width ?? 'proportional';
-        b.width = 'tabular';
-        a.sameHeightAs.add(dstSuf);
-        b.sameHeightAs.add(srcSuf);
-    }
-
-    for (const [srcSuf, dstSuf] of digitPairs('pnum')) {
-        hasFeatureRules = true;
-        const a = ensure(srcSuf);
-        const b = ensure(dstSuf);
-        a.width = a.width ?? 'tabular';
-        b.width = 'proportional';
-        a.sameHeightAs.add(dstSuf);
-        b.sameHeightAs.add(srcSuf);
-    }
-
-    for (const [srcSuf, dstSuf] of digitPairs('onum')) {
-        hasFeatureRules = true;
-        const a = ensure(srcSuf);
-        const b = ensure(dstSuf);
-        a.height = a.height ?? 'lining';
-        b.height = 'oldstyle';
-        a.sameWidthAs.add(dstSuf);
-        b.sameWidthAs.add(srcSuf);
-    }
-
-    for (const [srcSuf, dstSuf] of digitPairs('lnum')) {
-        hasFeatureRules = true;
-        const a = ensure(srcSuf);
-        const b = ensure(dstSuf);
-        a.height = a.height ?? 'oldstyle';
-        b.height = 'lining';
-        a.sameWidthAs.add(dstSuf);
-        b.sameWidthAs.add(srcSuf);
+    const figureTagRules: ReadonlyArray<
+        | {
+              tag: 'tnum' | 'pnum';
+              dim: 'width';
+              srcVal: FigureWidth;
+              dstVal: FigureWidth;
+              link: 'sameHeightAs';
+          }
+        | {
+              tag: 'onum' | 'lnum';
+              dim: 'height';
+              srcVal: FigureHeight;
+              dstVal: FigureHeight;
+              link: 'sameWidthAs';
+          }
+    > = [
+        { tag: 'tnum', dim: 'width', srcVal: 'proportional', dstVal: 'tabular', link: 'sameHeightAs' },
+        { tag: 'pnum', dim: 'width', srcVal: 'tabular', dstVal: 'proportional', link: 'sameHeightAs' },
+        { tag: 'onum', dim: 'height', srcVal: 'lining', dstVal: 'oldstyle', link: 'sameWidthAs' },
+        { tag: 'lnum', dim: 'height', srcVal: 'oldstyle', dstVal: 'lining', link: 'sameWidthAs' }
+    ];
+    for (const rule of figureTagRules) {
+        for (const [srcSuf, dstSuf] of digitPairs(rule.tag)) {
+            hasFeatureRules = true;
+            const a = ensure(srcSuf);
+            const b = ensure(dstSuf);
+            if (rule.dim === 'width') {
+                a.width = a.width ?? rule.srcVal;
+                b.width = rule.dstVal;
+            } else {
+                a.height = a.height ?? rule.srcVal;
+                b.height = rule.dstVal;
+            }
+            a[rule.link].add(dstSuf);
+            b[rule.link].add(srcSuf);
+        }
     }
 
     // Propagate height across tnum/pnum edges and width across onum/lnum edges.

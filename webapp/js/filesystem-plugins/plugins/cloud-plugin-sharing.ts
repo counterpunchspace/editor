@@ -44,6 +44,41 @@ async function requestShareApi<T = Record<string, unknown>>(
     return { assetId: resolvedAssetId, data };
 }
 
+async function postAndUnwrapShareRecord<
+    RK extends string,
+    UK extends string,
+    T
+>(
+    plugin: CloudPluginSharingHost,
+    pathSuffix: string,
+    options: {
+        assetId?: string;
+        body: Record<string, unknown>;
+        defaultError: string;
+        recordKey: RK;
+        urlKey: UK;
+        missingError: string;
+    }
+): Promise<{ [K in RK]: T } & { [K in UK]?: string }> {
+    const { data } = await requestShareApi<Record<string, unknown>>(
+        plugin,
+        pathSuffix,
+        {
+            assetId: options.assetId,
+            method: 'POST',
+            body: options.body,
+            defaultError: options.defaultError
+        }
+    );
+    const record = data[options.recordKey] as T | undefined;
+    if (!record) throw new Error(options.missingError);
+    const url = data[options.urlKey] as string | undefined;
+    return {
+        [options.recordKey]: record,
+        ...(url ? { [options.urlKey]: url } : {})
+    } as { [K in RK]: T } & { [K in UK]?: string };
+}
+
 export const cloudPluginSharingMethods = {
     _resolveShareAssetId(
         this: CloudPluginSharingHost,
@@ -79,24 +114,18 @@ export const cloudPluginSharingMethods = {
         invitation: CloudAssetInvitation;
         inviteUrl?: string;
     }> {
-        const { data } = await requestShareApi<{
-            invitation?: CloudAssetInvitation;
-            inviteUrl?: string;
-        }>(this, '/invitations', {
+        return postAndUnwrapShareRecord<
+            'invitation',
+            'inviteUrl',
+            CloudAssetInvitation
+        >(this, '/invitations', {
             assetId,
-            method: 'POST',
             body: { email, role },
-            defaultError: 'Failed to create invitation'
+            defaultError: 'Failed to create invitation',
+            recordKey: 'invitation',
+            urlKey: 'inviteUrl',
+            missingError: 'Invitation response missing invitation data'
         });
-
-        if (!data.invitation) {
-            throw new Error('Invitation response missing invitation data');
-        }
-
-        return {
-            invitation: data.invitation,
-            ...(data.inviteUrl ? { inviteUrl: data.inviteUrl } : {})
-        };
     },
 
     async createOwnershipTransfer(
@@ -108,26 +137,18 @@ export const cloudPluginSharingMethods = {
         ownershipTransfer: CloudOwnershipTransfer;
         transferUrl?: string;
     }> {
-        const { data } = await requestShareApi<{
-            ownershipTransfer?: CloudOwnershipTransfer;
-            transferUrl?: string;
-        }>(this, '/ownership-transfer', {
+        return postAndUnwrapShareRecord<
+            'ownershipTransfer',
+            'transferUrl',
+            CloudOwnershipTransfer
+        >(this, '/ownership-transfer', {
             assetId,
-            method: 'POST',
             body: { email, previousOwnerRole },
-            defaultError: 'Failed to create ownership transfer'
+            defaultError: 'Failed to create ownership transfer',
+            recordKey: 'ownershipTransfer',
+            urlKey: 'transferUrl',
+            missingError: 'Ownership transfer response missing transfer data'
         });
-
-        if (!data.ownershipTransfer) {
-            throw new Error(
-                'Ownership transfer response missing transfer data'
-            );
-        }
-
-        return {
-            ownershipTransfer: data.ownershipTransfer,
-            ...(data.transferUrl ? { transferUrl: data.transferUrl } : {})
-        };
     },
 
     async cancelOwnershipTransfer(

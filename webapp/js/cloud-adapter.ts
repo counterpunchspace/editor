@@ -708,10 +708,16 @@ export class CloudAdapter {
         this._initialSyncState = next;
     }
     private _resetInitialSyncToAwaitingPages(): void {
+        const prev = this._initialSyncState;
+        const needsWorkerReseed =
+            (prev.kind === 'awaiting-pages' ||
+                prev.kind === 'receiving-page') &&
+            prev.needsWorkerReseed === true;
         this._transitionInitialSync({
             kind: 'awaiting-pages',
             timer: null,
-            serverStateApplied: false
+            serverStateApplied: false,
+            ...(needsWorkerReseed ? { needsWorkerReseed: true } : {})
         });
     }
     private _currentInitialSyncTimer(): ReturnType<typeof setTimeout> | null {
@@ -2001,10 +2007,13 @@ export class CloudAdapter {
         this._pendingInboundUpdates = [];
         this._inboundFlushScheduled = false;
         if (this._initialSyncState.kind === 'receiving-page') {
+            const needsWorkerReseed =
+                this._initialSyncState.needsWorkerReseed === true;
             this._transitionInitialSync({
                 kind: 'awaiting-pages',
                 timer: null,
-                serverStateApplied: this._initialSyncState.serverStateApplied
+                serverStateApplied: this._initialSyncState.serverStateApplied,
+                ...(needsWorkerReseed ? { needsWorkerReseed: true } : {})
             });
         }
         this._outboundFlushScheduled = false;

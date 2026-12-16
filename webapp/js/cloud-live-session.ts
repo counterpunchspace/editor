@@ -2560,7 +2560,10 @@ export class CloudLiveSession {
                 )
                     return;
                 // A failed open must not lock editing for the session.
-                if (existingTimer !== null) {
+                if (
+                    existingTimer !== null &&
+                    this._timers.has(existingTimer)
+                ) {
                     this._transitionWalLoad({
                         kind: 'retry-scheduled',
                         attempts,
