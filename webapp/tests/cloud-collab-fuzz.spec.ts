@@ -4528,10 +4528,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 scopedDocIds:
                                     allPrepUrlsMapped && touchedDocIds.size > 0
                                         ? [...touchedDocIds]
-                                        : null,
-                                initialRooms: allDocsInBaseline
-                                    ? baseline.rooms
-                                    : null
+                                        : null
                             }
                         ));
                     }
