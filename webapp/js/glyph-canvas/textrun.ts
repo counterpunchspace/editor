@@ -2429,52 +2429,68 @@ export class TextRunEditor {
         this.updateCursorVisualPosition();
     }
 
+    private resolveGlyphAdvanceFromModel(
+        glyphName: string,
+        options?: { preferLiveDrawingData?: boolean; tryMatchingDrawing?: boolean }
+    ): number | null {
+        const glyphCanvas = window.glyphCanvas;
+        const outlineEditor = glyphCanvas?.outlineEditor;
+        if (
+            outlineEditor?.active &&
+            glyphCanvas?.getCurrentGlyphName?.() === glyphName
+        ) {
+            const liveWidth = options?.preferLiveDrawingData
+                ? outlineEditor.drawingData?.width
+                : (glyphCanvas as any)?.getCurrentDrawingModel?.()?.width;
+            if (typeof liveWidth === 'number' && Number.isFinite(liveWidth)) {
+                return liveWidth;
+            }
+        }
+        const modelGlyph = window.currentFontModel?.findGlyph?.(glyphName);
+        if (!modelGlyph) return null;
+        const selectedStationDrawing =
+            this.selectedStationId && modelGlyph.findDrawingByStationId
+                ? modelGlyph.findDrawingByStationId(this.selectedStationId)
+                : null;
+        if (
+            selectedStationDrawing &&
+            typeof selectedStationDrawing.width === 'number' &&
+            Number.isFinite(selectedStationDrawing.width)
+        ) {
+            return selectedStationDrawing.width;
+        }
+        if (options?.tryMatchingDrawing) {
+            const matchingDrawing =
+                outlineEditor?.findMatchingDrawing?.(glyphName);
+            if (
+                matchingDrawing &&
+                typeof matchingDrawing.width === 'number' &&
+                Number.isFinite(matchingDrawing.width)
+            ) {
+                return matchingDrawing.width;
+            }
+        }
+        const fallbackDrawing = modelGlyph.drawings?.[0];
+        if (
+            fallbackDrawing &&
+            typeof fallbackDrawing.width === 'number' &&
+            Number.isFinite(fallbackDrawing.width)
+        ) {
+            return fallbackDrawing.width;
+        }
+        return null;
+    }
+
     private resolveIntrinsicAdvanceForGlyph(
         glyphName: string,
         glyphIndex: number
     ): number | null {
-        if (!glyphName) {
-            return null;
-        }
-
+        if (!glyphName) return null;
         const glyph = this.shapedGlyphs[glyphIndex];
         if (glyph?.explicitGlyphName) {
             return this.estimateExplicitGlyphAdvance(glyph.explicitGlyphName);
         }
-
-        const glyphCanvas = window.glyphCanvas;
-        const currentGlyphName = glyphCanvas?.outlineEditor?.active
-            ? glyphCanvas.getCurrentGlyphName?.()
-            : null;
-        if (currentGlyphName === glyphName) {
-            const currentDrawing = (
-                glyphCanvas as any
-            )?.getCurrentDrawingModel?.();
-            if (currentDrawing && Number.isFinite(currentDrawing.width)) {
-                return currentDrawing.width;
-            }
-        }
-
-        const fontModel = window.currentFontModel;
-        const modelGlyph = fontModel?.findGlyph?.(glyphName);
-        if (!modelGlyph) {
-            return null;
-        }
-
-        let drawing =
-            this.selectedStationId && modelGlyph.findDrawingByStationId
-                ? modelGlyph.findDrawingByStationId(this.selectedStationId)
-                : null;
-
-        if (!drawing && modelGlyph.drawings && modelGlyph.drawings.length > 0) {
-            drawing = modelGlyph.drawings[0];
-        }
-
-        if (drawing && Number.isFinite(drawing.width)) {
-            return drawing.width;
-        }
-
-        return null;
+        return this.resolveGlyphAdvanceFromModel(glyphName);
     }
 
     /**
@@ -3320,49 +3336,10 @@ export class TextRunEditor {
     private resolveExplicitGlyphAdvanceFromModel(
         glyphName: string
     ): number | null {
-        const outlineEditor = window.glyphCanvas?.outlineEditor;
-        if (
-            outlineEditor?.active &&
-            window.glyphCanvas?.getCurrentGlyphName?.() === glyphName
-        ) {
-            const liveWidth = outlineEditor.drawingData?.width;
-            if (typeof liveWidth === 'number' && Number.isFinite(liveWidth)) {
-                return liveWidth;
-            }
-        }
-
-        const fontModel = window.currentFontModel;
-        if (!fontModel) {
-            return null;
-        }
-
-        const glyph = fontModel.findGlyph(glyphName);
-        if (!glyph) {
-            return null;
-        }
-
-        const selectedStationDrawing =
-            this.selectedStationId && glyph.findDrawingByStationId
-                ? glyph.findDrawingByStationId(this.selectedStationId)
-                : null;
-        if (
-            selectedStationDrawing &&
-            typeof selectedStationDrawing.width === 'number'
-        ) {
-            return selectedStationDrawing.width;
-        }
-
-        const matchingDrawing = outlineEditor?.findMatchingDrawing?.(glyphName);
-        if (matchingDrawing && typeof matchingDrawing.width === 'number') {
-            return matchingDrawing.width;
-        }
-
-        const fallbackDrawing = glyph.drawings?.[0];
-        if (fallbackDrawing && typeof fallbackDrawing.width === 'number') {
-            return fallbackDrawing.width;
-        }
-
-        return null;
+        return this.resolveGlyphAdvanceFromModel(glyphName, {
+            preferLiveDrawingData: true,
+            tryMatchingDrawing: true
+        });
     }
 
     estimateExplicitGlyphAdvance(glyphName: string): number {

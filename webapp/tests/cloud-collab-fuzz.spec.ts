@@ -15174,11 +15174,26 @@ test.describe('cloud collaboration fuzz', () => {
                         )
                         .toBeGreaterThanOrEqual(1);
 
-                    // 6. Release the follow-up sync-request gate so Page 2
-                    //    (`hasMore: false`) completes, deferred worker reseed
-                    //    runs, and O2 settles.
+                    // 6. FH-39 (CT-40): Drop O2's font-core WS while still in
+                    //    awaiting-pages with buffered live frames, then release
+                    //    the follow-up sync-request gate so the reconnected
+                    //    socket completes the final page (`hasMore: false`),
+                    //    deferred worker reseed runs once, and O2 settles.
                     await o2Page.evaluate(() => {
-                        (window as any).__fuzzReleaseFollowupSync?.();
+                        const w = window as any;
+                        const coreSt =
+                            w.cloudPlugin?._liveSession?.getGlyphTransportState?.(
+                                'font-core'
+                            );
+                        const core =
+                            coreSt &&
+                            (coreSt.kind === 'socket' ||
+                                coreSt.kind === 'draining' ||
+                                coreSt.kind === 'connecting')
+                                ? coreSt.adapter
+                                : null;
+                        core?._ws?.close?.(4000, 'fuzz-ct40-paged-drop');
+                        w.__fuzzReleaseFollowupSync?.();
                     });
                     await expect
                         .poll(
@@ -37370,6 +37385,142 @@ test.describe('cloud collaboration fuzz', () => {
                         currentGlyphName: compositeGlyph,
                         inTransaction: false
                     });
+
+                    // FH-40 (PM-78): O2 adds a temporary 'o' component to
+                    // adieresis/M1, M enters it in-place, then O2 undoes adding
+                    // it; verify M's reconcileSelectionAfterModelSync unwinds
+                    // cleanly to root adieresis with zero stuck state.
+                    record(
+                        `component-in-place editing (FH-40 / PM-78): O2 adds & undoes temporary 'o' component on ${compositeGlyph}/M1 while M is editing it in-place`
+                    );
+                    await ownerSecondPage.evaluate(async (compName) => {
+                        const w = window as any;
+                        const bridge = w.patchSyncEngine;
+                        bridge.beginTransaction(
+                            'FH-40 add temp component o',
+                            null,
+                            {
+                                compileChangeSource: 'component-property',
+                                compileEditType: null
+                            }
+                        );
+                        try {
+                            const m1 = w.currentFontModel
+                                .findGlyph(compName)
+                                ?.findDrawingById?.('M1');
+                            const addedComp = m1?.addComponent('o', {
+                                translation: [0, 0],
+                                scale: [1, 1],
+                                rotation: 0,
+                                skew: [0, 0]
+                            });
+                            if (addedComp) addedComp.automaticAlignment = false;
+                        } finally {
+                            bridge.endTransaction();
+                        }
+                        await bridge.waitForPendingCloudCommits?.();
+                    }, compositeGlyph);
+                    let tempCompIdx = -1;
+                    await expect
+                        .poll(
+                            async () => {
+                                tempCompIdx = await mainPage.evaluate(
+                                    (compName) => {
+                                        const m1 = (
+                                            window as any
+                                        ).currentFontModel
+                                            ?.findGlyph?.(compName)
+                                            ?.findDrawingById?.('M1');
+                                        const shapes = m1?.shapes ?? [];
+                                        for (
+                                            let i = shapes.length - 1;
+                                            i >= 0;
+                                            i--
+                                        ) {
+                                            if (
+                                                shapes[i]?.isComponent?.() &&
+                                                shapes[i].asComponent()
+                                                    ?.reference === 'o'
+                                            ) {
+                                                return i;
+                                            }
+                                        }
+                                        return -1;
+                                    },
+                                    compositeGlyph
+                                );
+                                return tempCompIdx;
+                            },
+                            {
+                                timeout: 30000,
+                                intervals: [25, 50, 100],
+                                message:
+                                    'FH-40 (PM-78): M received temporary o component on adieresis/M1'
+                            }
+                        )
+                        .toBeGreaterThanOrEqual(0);
+                    const enteredTempState = await mainPage.evaluate(
+                        async (idx) => {
+                            const w = window as any;
+                            const oe = w.glyphCanvas?.outlineEditor;
+                            await oe?.enterComponentEditing?.(idx);
+                            return {
+                                stackLen: oe?.parseGlyphStack?.()?.length ?? 0,
+                                isEditingComponent:
+                                    oe?.isEditingComponent?.() === true,
+                                currentGlyphName: oe?.currentGlyphName ?? null
+                            };
+                        },
+                        tempCompIdx
+                    );
+                    expect(
+                        enteredTempState,
+                        'FH-40 (PM-78): M entered temporary o component in-place'
+                    ).toEqual({
+                        stackLen: 2,
+                        isEditingComponent: true,
+                        currentGlyphName: 'o'
+                    });
+                    await ownerSecondPage.evaluate(async () => {
+                        const w = window as any;
+                        await w.runBridgeUndoRedo?.('undo');
+                        await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                    });
+                    await expect
+                        .poll(
+                            () =>
+                                mainPage.evaluate(() => {
+                                    const w = window as any;
+                                    const oe = w.glyphCanvas?.outlineEditor;
+                                    return {
+                                        stackLen:
+                                            oe?.parseGlyphStack?.()?.length ??
+                                            0,
+                                        componentDepth:
+                                            oe?.getComponentDepth?.() ?? 0,
+                                        isEditingComponent:
+                                            oe?.isEditingComponent?.() === true,
+                                        currentGlyphName:
+                                            oe?.currentGlyphName ?? null,
+                                        inTransaction:
+                                            w.patchSyncEngine?.inTransaction ===
+                                            true
+                                    };
+                                }),
+                            {
+                                timeout: 30000,
+                                intervals: [25, 50, 100],
+                                message:
+                                    'FH-40 (PM-78): M unwound broken component stack back to adieresis cleanly after O2 undid adding o'
+                            }
+                        )
+                        .toEqual({
+                            stackLen: 1,
+                            componentDepth: 0,
+                            isEditingComponent: false,
+                            currentGlyphName: compositeGlyph,
+                            inTransaction: false
+                        });
 
                     snapshot = await checkAll(
                         'after exiting component-in-place editing (FH-206 / FH-208d / FH-212a)',

@@ -673,9 +673,10 @@ export function computeDrawingFingerprintFromJson(
     drawingJson: unknown
 ): string | null {
     if (!drawingJson || typeof drawingJson !== 'object') return null;
+    const rec = drawingJson as Record<string, unknown>;
     return (
         getRustDocBackend().core_compute_drawing_fingerprint(
-            JSON.stringify(drawingJson)
+            JSON.stringify({ shapes: rec.shapes, anchors: rec.anchors })
         ) ?? null
     );
 }
@@ -9839,35 +9840,45 @@ export class Font extends ModelBase {
     ): Set<string> {
         return this.rebuildAutomaticComposites(changedGlyphNames, options);
     }
+    private _runKerningRecompose(
+        withDiff: () => { mutated: string[]; diffs: unknown } | null,
+        direct: () => string[] | null
+    ): Set<string> {
+        if (this._docHandle <= 0) return new Set();
+        if (!canUseDirectRustCascade(this)) {
+            const res = withDiff();
+            if (!res) return new Set();
+            this._recordRustCascadeDiffs(res.diffs as any);
+            this._invalidateLayoutCachesForGlyphs(res.mutated);
+            return new Set(res.mutated);
+        }
+        const mutated = direct();
+        if (!mutated) return new Set();
+        this._invalidateLayoutCachesForGlyphs(mutated);
+        return new Set(mutated);
+    }
     rebuildAutomaticCompositesForKerningPair(
         firstKey: string,
         secondKey: string
     ): Set<string> {
-        if (this._docHandle <= 0) return new Set();
-        const needsBridgeRecord = !canUseDirectRustCascade(this);
-        if (needsBridgeRecord) {
-            const res = runRustRecomposeForKerningPairWithDiff(
-                this._docHandle,
-                firstKey,
-                secondKey,
-                undefined,
-                0
-            );
-            if (!res) return new Set();
-            this._recordRustCascadeDiffs(res.diffs);
-            this._invalidateLayoutCachesForGlyphs(res.mutated);
-            return new Set(res.mutated);
-        }
-        const mutated = runRustRecomposeForKerningPair(
-            this._docHandle,
-            firstKey,
-            secondKey,
-            undefined,
-            0
+        return this._runKerningRecompose(
+            () =>
+                runRustRecomposeForKerningPairWithDiff(
+                    this._docHandle,
+                    firstKey,
+                    secondKey,
+                    undefined,
+                    0
+                ),
+            () =>
+                runRustRecomposeForKerningPair(
+                    this._docHandle,
+                    firstKey,
+                    secondKey,
+                    undefined,
+                    0
+                )
         );
-        if (!mutated) return new Set();
-        this._invalidateLayoutCachesForGlyphs(mutated);
-        return new Set(mutated);
     }
     rebuildAutomaticCompositesForKerningGroupMembership(
         _pairSide: 'first' | 'second',
@@ -9887,26 +9898,20 @@ export class Font extends ModelBase {
             }
         }
         if (normalizedGlyphNames.length === 0) return new Set();
-        const needsBridgeRecord = !canUseDirectRustCascade(this);
-        if (needsBridgeRecord) {
-            const res = runRustRecomposeForKerningGroupMembershipWithDiff(
-                this._docHandle,
-                normalizedGlyphNames,
-                0
-            );
-            if (!res) return new Set();
-            this._recordRustCascadeDiffs(res.diffs);
-            this._invalidateLayoutCachesForGlyphs(res.mutated);
-            return new Set(res.mutated);
-        }
-        const mutated = runRustRecomposeForKerningGroupMembership(
-            this._docHandle,
-            normalizedGlyphNames,
-            0
+        return this._runKerningRecompose(
+            () =>
+                runRustRecomposeForKerningGroupMembershipWithDiff(
+                    this._docHandle,
+                    normalizedGlyphNames,
+                    0
+                ),
+            () =>
+                runRustRecomposeForKerningGroupMembership(
+                    this._docHandle,
+                    normalizedGlyphNames,
+                    0
+                )
         );
-        if (!mutated) return new Set();
-        this._invalidateLayoutCachesForGlyphs(mutated);
-        return new Set(mutated);
     }
     preflightManualComponentConversion(): {
         convertibleGlyphNames: string[];

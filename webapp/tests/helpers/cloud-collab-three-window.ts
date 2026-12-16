@@ -1407,8 +1407,7 @@ export async function settledRoomTrafficStart(
         settlePages = [],
         session = null,
         eventDriven = false,
-        scopedDocIds = null,
-        initialRooms = null
+        scopedDocIds = null
     }: {
         quietMs?: number;
         attempts?: number;
@@ -1416,7 +1415,6 @@ export async function settledRoomTrafficStart(
         session?: RoomStatusSession | null;
         eventDriven?: boolean;
         scopedDocIds?: string[] | null;
-        initialRooms?: Record<string, RoomCounters> | null;
     } = {}
 ): Promise<{ rooms: Record<string, RoomCounters>; mark: number[][] }> {
     if (settlePages.length) {
@@ -1432,16 +1430,7 @@ export async function settledRoomTrafficStart(
     const quietTraffic = () => roomTrafficQuietSignature(recorders);
     let mark = markCloudRoomTraffic(...recorders);
     let prevTraffic = quietTraffic();
-    const canScopeInitial =
-        Boolean(initialRooms) &&
-        Boolean(scopedDocIds && scopedDocIds.length > 0) &&
-        documentIds.every((id) => id in initialRooms!);
-    let rooms = canScopeInitial
-        ? {
-              ...initialRooms!,
-              ...(await readRoomCounters(page, scopedDocIds!, session))
-          }
-        : await readRoomCounters(page, documentIds, session);
+    let rooms = await readRoomCounters(page, documentIds, session);
     for (let attempt = 0; attempt < attempts; attempt++) {
         if (eventDriven) {
             await waitForRoomTrafficQuietWindow(

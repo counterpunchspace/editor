@@ -1429,6 +1429,28 @@ fn sync_drawing_geometry_into_ymap(
         .map_err(CoreError::Hydration)
 }
 
+fn read_yarray_strings(txn: &impl ReadTxn, map: &MapRef, key: &str) -> Vec<String> {
+    match map.get(txn, key) {
+        Some(Value::YArray(arr)) => arr
+            .iter(txn)
+            .filter_map(|v| match v {
+                Value::Any(Any::String(s)) => Some(s.to_string()),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn claim_unique_id(candidate: Option<String>, used_ids: &mut HashSet<String>) -> String {
+    let mut id = candidate.unwrap_or_else(|| Uuid::new_v4().to_string());
+    if !used_ids.insert(id.clone()) {
+        id = Uuid::new_v4().to_string();
+        used_ids.insert(id.clone());
+    }
+    id
+}
+
 fn sync_indexed_items_into_ymap(
     txn: &mut TransactionMut<'_>,
     drawing_map: &MapRef,
@@ -1450,16 +1472,7 @@ fn sync_indexed_items_into_ymap(
     }
 
     // Collect existing order so we can reuse IDs when items match by name/index
-    let existing_order: Vec<String> = match drawing_map.get(txn, order_key) {
-        Some(Value::YArray(arr)) => arr
-            .iter(txn)
-            .filter_map(|v| match v {
-                Value::Any(Any::String(s)) => Some(s.to_string()),
-                _ => None,
-            })
-            .collect(),
-        _ => Vec::new(),
-    };
+    let existing_order = read_yarray_strings(txn, drawing_map, order_key);
 
     let by_id = get_or_insert_child_map(txn, drawing_map, by_id_key);
     let mut existing_by_name: HashMap<String, String> = HashMap::new();
@@ -1481,7 +1494,7 @@ fn sync_indexed_items_into_ymap(
         let Some(iobj) = item.as_object() else {
             continue;
         };
-        let mut item_id = iobj
+        let candidate = iobj
             .get("id")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
@@ -1491,12 +1504,8 @@ fn sync_indexed_items_into_ymap(
                     .and_then(|v| v.as_str())
                     .and_then(|n| existing_by_name.get(n).cloned())
             })
-            .or_else(|| existing_order.get(idx).cloned())
-            .unwrap_or_else(|| Uuid::new_v4().to_string());
-        if !used_ids.insert(item_id.clone()) {
-            item_id = Uuid::new_v4().to_string();
-            used_ids.insert(item_id.clone());
-        }
+            .or_else(|| existing_order.get(idx).cloned());
+        let item_id = claim_unique_id(candidate, &mut used_ids);
         next_order.push(item_id.clone());
 
         let item_map = get_or_insert_child_map(txn, &by_id, &item_id);
@@ -1580,16 +1589,7 @@ pub fn sync_features_into_ymap(
         if features_map.get(txn, "features").is_some() {
             features_map.remove(txn, "features");
         }
-        let existing_order: Vec<String> = match features_map.get(txn, "featureOrder") {
-            Some(Value::YArray(arr)) => arr
-                .iter(txn)
-                .filter_map(|v| match v {
-                    Value::Any(Any::String(s)) => Some(s.to_string()),
-                    _ => None,
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
+        let existing_order = read_yarray_strings(txn, features_map, "featureOrder");
         let by_id = get_or_insert_child_map(txn, features_map, "featuresById");
         let mut existing_by_tag: HashMap<String, Vec<String>> = HashMap::new();
         for fid in &existing_order {
@@ -1618,7 +1618,7 @@ pub fn sync_features_into_ymap(
             let code_val = &pair[1];
             let tag_str = tag_val.as_str().unwrap_or("");
 
-            let mut fid = existing_by_tag
+            let candidate = existing_by_tag
                 .get_mut(tag_str)
                 .and_then(|list| {
                     if list.is_empty() {
@@ -1627,12 +1627,8 @@ pub fn sync_features_into_ymap(
                         Some(list.remove(0))
                     }
                 })
-                .or_else(|| existing_order.get(idx).cloned())
-                .unwrap_or_else(|| Uuid::new_v4().to_string());
-            if !used_ids.insert(fid.clone()) {
-                fid = Uuid::new_v4().to_string();
-                used_ids.insert(fid.clone());
-            }
+                .or_else(|| existing_order.get(idx).cloned());
+            let fid = claim_unique_id(candidate, &mut used_ids);
             next_order.push(fid.clone());
 
             let entry_map = get_or_insert_child_map(txn, &by_id, &fid);
@@ -5329,6 +5325,36 @@ fn get_ordered_map_entries<T: ReadTxn>(
     entries
 }
 
+/// CW-87: Populate a `babelfont::FormatSpecific` directly from a `yrs::MapRef`
+/// without building an intermediate `serde_json::Map`.
+pub fn from_ymap_to_format_specific<T: ReadTxn>(
+    txn: &T,
+    m: &yrs::MapRef,
+) -> babelfont::FormatSpecific {
+    let mut fs = babelfont::FormatSpecific::default();
+    for (k, v) in m.iter(txn) {
+        if matches!(v, Value::Any(Any::Undefined)) {
+            continue;
+        }
+        let val = crate::ydoc::yval_to_json(txn, v);
+        fs.insert(k.to_string(), val);
+    }
+    fs
+}
+
+fn any_map_to_format_specific(
+    map: &std::collections::HashMap<String, Any>,
+) -> babelfont::FormatSpecific {
+    let mut fs = babelfont::FormatSpecific::default();
+    for (k, v) in map.iter() {
+        if matches!(v, Any::Undefined) {
+            continue;
+        }
+        fs.insert(k.clone(), any_to_json(v));
+    }
+    fs
+}
+
 /// Convert a drawing `Y.Map` back into flat Babelfont drawing JSON.
 pub fn from_ydrawing_map<T: ReadTxn>(
     txn: &T,
@@ -5336,7 +5362,33 @@ pub fn from_ydrawing_map<T: ReadTxn>(
     glyph_name: Option<&str>,
     traces: &mut Vec<SkippedPairTrace>,
 ) -> Result<JsonValue, YDocReadError> {
+    let (val, _, _) = from_ydrawing_map_inner(txn, drawing_map, glyph_name, traces, false)?;
+    Ok(val)
+}
+
+/// CW-87: Convert a drawing `Y.Map` into flat Babelfont drawing JSON with
+/// `format_specific` extracted directly into `babelfont::FormatSpecific`
+/// (avoiding intermediate `serde_json::Map` allocation for large blobs).
+/// Returns `(drawing_json_without_fs, split_fs, has_explicit_fs_key)`.
+pub fn from_ydrawing_map_split_fs<T: ReadTxn>(
+    txn: &T,
+    drawing_map: &yrs::MapRef,
+    glyph_name: Option<&str>,
+    traces: &mut Vec<SkippedPairTrace>,
+) -> Result<(JsonValue, Option<babelfont::FormatSpecific>, bool), YDocReadError> {
+    from_ydrawing_map_inner(txn, drawing_map, glyph_name, traces, true)
+}
+
+fn from_ydrawing_map_inner<T: ReadTxn>(
+    txn: &T,
+    drawing_map: &yrs::MapRef,
+    glyph_name: Option<&str>,
+    traces: &mut Vec<SkippedPairTrace>,
+    split_fs: bool,
+) -> Result<(JsonValue, Option<babelfont::FormatSpecific>, bool), YDocReadError> {
     let mut obj = JsonMap::new();
+    let mut extracted_fs: Option<babelfont::FormatSpecific> = None;
+    let mut has_fs_key = false;
     for (k, v) in drawing_map.iter(txn) {
         if matches!(v, Value::Any(Any::Undefined)) {
             continue;
@@ -5359,6 +5411,17 @@ pub fn from_ydrawing_map<T: ReadTxn>(
         if k == DRAWING_FORMAT_SPECIFIC_KEY {
             if let Value::YMap(ref fs_map) = v {
                 if fs_map.len(txn) == 0 {
+                    continue;
+                }
+                if split_fs {
+                    extracted_fs = Some(from_ymap_to_format_specific(txn, fs_map));
+                    has_fs_key = true;
+                    continue;
+                }
+            } else if split_fs {
+                if let Value::Any(Any::Map(ref any_map)) = v {
+                    extracted_fs = Some(any_map_to_format_specific(any_map));
+                    has_fs_key = true;
                     continue;
                 }
             }
@@ -5537,7 +5600,7 @@ pub fn from_ydrawing_map<T: ReadTxn>(
         );
     }
 
-    Ok(JsonValue::Object(obj))
+    Ok((JsonValue::Object(obj), extracted_fs, has_fs_key))
 }
 
 /// Convert a glyph `Y.Map` back into flat Babelfont glyph JSON.
@@ -5546,7 +5609,49 @@ pub fn from_yglyph_map<T: ReadTxn>(
     glyph_map: &yrs::MapRef,
     traces: &mut Vec<SkippedPairTrace>,
 ) -> Result<JsonValue, YDocReadError> {
+    let (val, _, _, _, _) = from_yglyph_map_inner(txn, glyph_map, traces, false)?;
+    Ok(val)
+}
+
+/// CW-87: Convert a glyph `Y.Map` into flat Babelfont glyph JSON with glyph-level
+/// and per-layer `format_specific` extracted directly into `babelfont::FormatSpecific`.
+pub fn from_yglyph_map_split_fs<T: ReadTxn>(
+    txn: &T,
+    glyph_map: &yrs::MapRef,
+    traces: &mut Vec<SkippedPairTrace>,
+) -> Result<
+    (
+        JsonValue,
+        Option<babelfont::FormatSpecific>,
+        Vec<Option<babelfont::FormatSpecific>>,
+        bool,
+        Vec<bool>,
+    ),
+    YDocReadError,
+> {
+    from_yglyph_map_inner(txn, glyph_map, traces, true)
+}
+
+fn from_yglyph_map_inner<T: ReadTxn>(
+    txn: &T,
+    glyph_map: &yrs::MapRef,
+    traces: &mut Vec<SkippedPairTrace>,
+    split_fs: bool,
+) -> Result<
+    (
+        JsonValue,
+        Option<babelfont::FormatSpecific>,
+        Vec<Option<babelfont::FormatSpecific>>,
+        bool,
+        Vec<bool>,
+    ),
+    YDocReadError,
+> {
     let mut obj = JsonMap::new();
+    let mut glyph_fs: Option<babelfont::FormatSpecific> = None;
+    let mut has_glyph_fs = false;
+    let mut layer_fs_list: Vec<Option<babelfont::FormatSpecific>> = Vec::new();
+    let mut layer_has_fs_list: Vec<bool> = Vec::new();
     let glyph_name = match glyph_map.get(txn, "name") {
         Some(Value::Any(Any::String(s))) => Some(s.to_string()),
         _ => None,
@@ -5564,6 +5669,21 @@ pub fn from_yglyph_map<T: ReadTxn>(
                 continue;
             }
         }
+        if split_fs && k == DRAWING_FORMAT_SPECIFIC_KEY {
+            match v {
+                Value::YMap(ref fs_map) => {
+                    glyph_fs = Some(from_ymap_to_format_specific(txn, fs_map));
+                    has_glyph_fs = true;
+                    continue;
+                }
+                Value::Any(Any::Map(ref any_map)) => {
+                    glyph_fs = Some(any_map_to_format_specific(any_map));
+                    has_glyph_fs = true;
+                    continue;
+                }
+                _ => {}
+            }
+        }
         obj.insert(k.to_string(), from_yval(txn, v, Some(k), traces)?);
     }
     if let Some(Value::YMap(drawings_map)) = glyph_map.get(txn, "layers") {
@@ -5576,8 +5696,13 @@ pub fn from_yglyph_map<T: ReadTxn>(
                     "Drawing “{drawing_id}” is not a map in the document."
                 )));
             };
-            let drawing_json =
-                from_ydrawing_map(txn, &drawing_map, glyph_name.as_deref(), traces)?;
+            let (drawing_json, l_fs, l_has_fs) = from_ydrawing_map_inner(
+                txn,
+                &drawing_map,
+                glyph_name.as_deref(),
+                traces,
+                split_fs,
+            )?;
             let stored_id = drawing_json
                 .as_object()
                 .and_then(|m| m.get("id"))
@@ -5592,10 +5717,20 @@ pub fn from_yglyph_map<T: ReadTxn>(
                 )));
             }
             drawings.push(drawing_json);
+            if split_fs {
+                layer_fs_list.push(l_fs);
+                layer_has_fs_list.push(l_has_fs);
+            }
         }
         obj.insert("layers".to_string(), JsonValue::Array(drawings));
     }
-    Ok(JsonValue::Object(obj))
+    Ok((
+        JsonValue::Object(obj),
+        glyph_fs,
+        layer_fs_list,
+        has_glyph_fs,
+        layer_has_fs_list,
+    ))
 }
 
 /// Convert any `yrs::MapRef` to Babelfont JSON (`fromYType` semantics).

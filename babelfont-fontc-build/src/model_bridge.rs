@@ -414,6 +414,44 @@ pub fn doc_publish_shared_active_font_delta(
 /// JSON across `postMessage`). Merges into any existing preview map so
 /// subsequent ticks that only touch a subset of targets never wipe out earlier
 /// drag targets (e.g. recomposed composites) before the worker consumes them.
+fn merge_and_store_shared_preview_glyphs<'a>(
+    doc: &RustDoc,
+    names: impl IntoIterator<Item = &'a str>,
+    clear_if_empty: bool,
+) -> usize {
+    let prev_guard = SHARED_PREVIEW_GLYPHS.load();
+    let mut map: std::collections::HashMap<String, Arc<babelfont::Glyph>> = prev_guard
+        .as_deref()
+        .map(|prev| {
+            let mut cloned = std::collections::HashMap::with_capacity(prev.glyphs.len() + 4);
+            for (k, v) in prev.glyphs.iter() {
+                cloned.insert(k.clone(), Arc::clone(v));
+            }
+            cloned
+        })
+        .unwrap_or_default();
+    let mut published = 0usize;
+    for name in names {
+        if let Some(&idx) = doc.glyph_index.get(name) {
+            if let Some(g_arc) = doc.glyphs[idx].to_babelfont_glyph_arc() {
+                map.insert(name.to_string(), g_arc);
+                published += 1;
+            }
+        }
+    }
+    if map.is_empty() {
+        if clear_if_empty {
+            SHARED_PREVIEW_GLYPHS.store(None);
+        }
+    } else {
+        SHARED_PREVIEW_GLYPHS.store(Some(Arc::new(SharedPreviewSnapshot {
+            generation: next_shared_preview_generation(),
+            glyphs: map,
+        })));
+    }
+    published
+}
+
 #[wasm_bindgen]
 pub fn doc_publish_shared_preview_glyphs(
     handle: u32,
@@ -424,41 +462,13 @@ pub fn doc_publish_shared_preview_glyphs(
         SHARED_PREVIEW_GLYPHS.store(None);
         return Ok(0);
     }
-    let prev_guard = SHARED_PREVIEW_GLYPHS.load();
-    let mut map: std::collections::HashMap<String, Arc<babelfont::Glyph>> = prev_guard
-        .as_deref()
-        .map(|prev| {
-            let mut cloned =
-                std::collections::HashMap::with_capacity(prev.glyphs.len() + names.len());
-            for (k, v) in prev.glyphs.iter() {
-                cloned.insert(k.clone(), Arc::clone(v));
-            }
-            cloned
-        })
-        .unwrap_or_else(|| std::collections::HashMap::with_capacity(names.len()));
-    let mut published = 0usize;
-    DOC_STORE.with(|cell| {
+    let published = DOC_STORE.with(|cell| {
         let store = cell.borrow();
         let Some(doc) = store.get(handle) else {
-            return;
+            return 0;
         };
-        for name in &names {
-            if let Some(&idx) = doc.glyph_index.get(name.as_str()) {
-                if let Some(g_arc) = doc.glyphs[idx].to_babelfont_glyph_arc() {
-                    map.insert(name.clone(), g_arc);
-                    published += 1;
-                }
-            }
-        }
+        merge_and_store_shared_preview_glyphs(doc, names.iter().map(String::as_str), true)
     });
-    if map.is_empty() {
-        SHARED_PREVIEW_GLYPHS.store(None);
-    } else {
-        SHARED_PREVIEW_GLYPHS.store(Some(Arc::new(SharedPreviewSnapshot {
-            generation: next_shared_preview_generation(),
-            glyphs: map,
-        })));
-    }
     Ok(published)
 }
 
@@ -1233,30 +1243,7 @@ fn publish_modified_glyphs_from_doc(doc: &RustDoc, modified: &[SmolStr], publish
         return;
     }
     if publish_mode == 1 {
-        let prev_guard = SHARED_PREVIEW_GLYPHS.load();
-        let mut map: HashMap<String, Arc<babelfont::Glyph>> = prev_guard
-            .as_deref()
-            .map(|prev| {
-                let mut cloned = HashMap::with_capacity(prev.glyphs.len() + modified.len());
-                for (k, v) in prev.glyphs.iter() {
-                    cloned.insert(k.clone(), Arc::clone(v));
-                }
-                cloned
-            })
-            .unwrap_or_else(|| HashMap::with_capacity(modified.len()));
-        for name in modified {
-            if let Some(&idx) = doc.glyph_index.get(name.as_str()) {
-                if let Some(g_arc) = doc.glyphs[idx].to_babelfont_glyph_arc() {
-                    map.insert(name.to_string(), g_arc);
-                }
-            }
-        }
-        if !map.is_empty() {
-            SHARED_PREVIEW_GLYPHS.store(Some(Arc::new(SharedPreviewSnapshot {
-                generation: next_shared_preview_generation(),
-                glyphs: map,
-            })));
-        }
+        merge_and_store_shared_preview_glyphs(doc, modified.iter().map(SmolStr::as_str), false);
     } else if publish_mode == 2 && SHARED_MEMORY_UNIFIED_MODE.load(Ordering::Relaxed) {
         if let Some(prev) = SHARED_ACTIVE_FONT.load().as_deref() {
             let mut updated_arcs = Vec::with_capacity(modified.len());
@@ -2690,17 +2677,19 @@ pub fn yrs_glyph_doc_to_rust_doc(
     let Some((prev_rev, old_name)) = prepared else {
         return Ok(false);
     };
-    let glyph_val = match YRS_DOC_ARENA.with(|arena| -> Result<serde_json::Value, JsValue> {
-        let borrow = arena.borrow();
-        let entry = borrow
-            .get(&yrs_handle)
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid YrsDoc handle: {yrs_handle}")))?;
-        let glyph_map = entry.doc.get_or_insert_map("glyph");
-        let txn = entry.doc.transact();
-        let mut traces = Vec::new();
-        counterpunch_core::ydoc_read::from_yglyph_map(&txn, &glyph_map, &mut traces)
-            .map_err(|e| JsValue::from_str(&format!("{e:?}")))
-    }) {
+    let (glyph_val, glyph_fs, layer_fs, has_glyph_fs, layer_has_fs) = match YRS_DOC_ARENA.with(
+        |arena| -> Result<_, JsValue> {
+            let borrow = arena.borrow();
+            let entry = borrow
+                .get(&yrs_handle)
+                .ok_or_else(|| JsValue::from_str(&format!("Invalid YrsDoc handle: {yrs_handle}")))?;
+            let glyph_map = entry.doc.get_or_insert_map("glyph");
+            let txn = entry.doc.transact();
+            let mut traces = Vec::new();
+            counterpunch_core::ydoc_read::from_yglyph_map_split_fs(&txn, &glyph_map, &mut traces)
+                .map_err(|e| JsValue::from_str(&format!("{e:?}")))
+        },
+    ) {
         Ok(val) => val,
         Err(err) => {
             // CW-84: Restore consistent doc state if YDoc decoding failed after
@@ -2715,7 +2704,126 @@ pub fn yrs_glyph_doc_to_rust_doc(
     with_doc_mut_result(
         doc_handle,
         || false,
-        |doc| Ok(doc.finish_glyph_slot_replace(glyph_idx, prev_rev, old_name, glyph_val)),
+        |doc| {
+            Ok(doc.finish_glyph_slot_replace_with_fs(
+                glyph_idx,
+                prev_rev,
+                old_name,
+                glyph_val,
+                glyph_fs,
+                layer_fs,
+                has_glyph_fs,
+                layer_has_fs,
+            ))
+        },
+    )
+}
+
+/// CW-87: Convert a single drawing `Y.Map` (`glyph.layers[drawing_id]`) directly
+/// into `DOC_STORE[doc_handle].glyphs[glyph_idx]` in Rust with `format_specific`
+/// split directly into `babelfont::FormatSpecific` and the old layer freed first.
+#[wasm_bindgen]
+pub fn yrs_drawing_to_rust_doc(
+    yrs_handle: u32,
+    doc_handle: u32,
+    glyph_idx: usize,
+    drawing_id: &str,
+) -> Result<bool, JsValue> {
+    use yrs::{Map, Transact};
+    let has_drawing = YRS_DOC_ARENA.with(|arena| -> Result<bool, JsValue> {
+        let borrow = arena.borrow();
+        let entry = borrow
+            .get(&yrs_handle)
+            .ok_or_else(|| JsValue::from_str(&format!("Invalid YrsDoc handle: {yrs_handle}")))?;
+        let glyph_map = entry.doc.get_or_insert_map("glyph");
+        let txn = entry.doc.transact();
+        let Some(yrs::types::Value::YMap(layers_map)) = glyph_map.get(&txn, "layers") else {
+            return Ok(false);
+        };
+        Ok(matches!(
+            layers_map.get(&txn, drawing_id),
+            Some(yrs::types::Value::YMap(_))
+        ))
+    })?;
+    if !has_drawing {
+        return Ok(false);
+    }
+    let prepared = with_doc_mut_result(
+        doc_handle,
+        || None,
+        |doc| Ok(doc.prepare_glyph_layer_replace(glyph_idx, drawing_id)),
+    )?;
+    let Some((prev_rev, layer_idx)) = prepared else {
+        return Ok(false);
+    };
+    let (layer_val, layer_fs, has_layer_fs) = match YRS_DOC_ARENA.with(
+        |arena| -> Result<_, JsValue> {
+            let borrow = arena.borrow();
+            let entry = borrow
+                .get(&yrs_handle)
+                .ok_or_else(|| JsValue::from_str(&format!("Invalid YrsDoc handle: {yrs_handle}")))?;
+            let glyph_map = entry.doc.get_or_insert_map("glyph");
+            let txn = entry.doc.transact();
+            let glyph_name = match glyph_map.get(&txn, "name") {
+                Some(yrs::types::Value::Any(yrs::Any::String(s))) => Some(s.to_string()),
+                _ => None,
+            };
+            let Some(yrs::types::Value::YMap(layers_map)) = glyph_map.get(&txn, "layers") else {
+                return Err(JsValue::from_str("Missing glyph.layers map in YrsDoc"));
+            };
+            let Some(yrs::types::Value::YMap(drawing_map)) = layers_map.get(&txn, drawing_id)
+            else {
+                return Err(JsValue::from_str(&format!(
+                    "Drawing “{drawing_id}” is not a map in the document."
+                )));
+            };
+            let mut traces = Vec::new();
+            let (d_val, d_fs, d_has_fs) =
+                counterpunch_core::ydoc_read::from_ydrawing_map_split_fs(
+                    &txn,
+                    &drawing_map,
+                    glyph_name.as_deref(),
+                    &mut traces,
+                )
+                .map_err(|e| JsValue::from_str(&format!("{e:?}")))?;
+            let stored_id = d_val
+                .as_object()
+                .and_then(|m| m.get("id"))
+                .and_then(serde_json::Value::as_str);
+            if stored_id != Some(drawing_id) {
+                let actual = match stored_id {
+                    Some(s) if !s.is_empty() => format!("the id “{s}”"),
+                    _ => "no id".to_string(),
+                };
+                return Err(JsValue::from_str(&format!(
+                    "Drawing “{drawing_id}” has {actual} in the document."
+                )));
+            }
+            Ok((d_val, d_fs, d_has_fs))
+        },
+    ) {
+        Ok(val) => val,
+        Err(err) => {
+            let _ = with_doc_mut_result(doc_handle, || (), |doc| {
+                doc.abort_glyph_slot_replace();
+                Ok(())
+            });
+            return Err(err);
+        }
+    };
+    with_doc_mut_result(
+        doc_handle,
+        || false,
+        |doc| {
+            Ok(doc.finish_glyph_layer_replace(
+                glyph_idx,
+                layer_idx,
+                prev_rev,
+                layer_val,
+                layer_fs,
+                has_layer_fs,
+            ))
+        },
     )
 }
 
@@ -2856,59 +2964,63 @@ pub fn yrs_map_item_id_json(
     })
 }
 
-#[wasm_bindgen]
-pub fn yrs_doc_apply_update_v1(handle: u32, update: &[u8]) -> Result<bool, JsValue> {
-    use yrs::updates::decoder::Decode;
-    use yrs::{ReadTxn, Transact, Update};
-    if update.is_empty() {
-        return Ok(false);
-    }
-    let decoded = Update::decode_v1(update).map_err(err_to_js)?;
+fn apply_yrs_update_in_entry<R>(
+    handle: u32,
+    f: impl FnOnce(&mut yrs::TransactionMut<'_>) -> R,
+) -> Result<(R, bool), JsValue> {
+    use yrs::{ReadTxn, Transact};
     with_yrs_entry_mut(handle, |entry| {
-        let (did_change, revs) = {
+        let (out, did_change, revs) = {
             let mut txn = entry.doc.transact_mut();
             let before_sv = txn.state_vector();
-            txn.apply_update(decoded);
+            let out = f(&mut txn);
             let did_change = txn.state_vector() != before_sv || !txn.delete_set().is_empty();
             let revs = txn
                 .store()
                 .extract_root_map_string_values_since("sync", "revision", &before_sv);
-            (did_change, revs)
+            (out, did_change, revs)
         };
         entry.last_sync_revisions = revs;
-        Ok(did_change)
+        Ok((out, did_change))
     })
+}
+
+#[wasm_bindgen]
+pub fn yrs_doc_apply_update_v1(handle: u32, update: Vec<u8>) -> Result<bool, JsValue> {
+    use yrs::updates::decoder::Decode;
+    use yrs::Update;
+    if update.is_empty() {
+        return Ok(false);
+    }
+    let decoded = Update::decode_v1(&update).map_err(err_to_js)?;
+    // CW-90: Drop raw encoded bytes immediately before mutating the yrs::Doc.
+    drop(update);
+    let (_, did_change) = apply_yrs_update_in_entry(handle, |txn| {
+        txn.apply_update(decoded);
+    })?;
+    Ok(did_change)
 }
 
 #[wasm_bindgen]
 pub fn yrs_doc_apply_update_with_integrity(
     handle: u32,
-    update: &[u8],
+    update: Vec<u8>,
     document_id: &str,
 ) -> Result<bool, JsValue> {
-    use yrs::{ReadTxn, Transact};
     if update.is_empty() {
         return Ok(false);
     }
-    let prepared = counterpunch_core::update_integrity::prepare_update_for_apply(update, document_id)
-        .map_err(err_to_js)?;
-    let (res, did_change) = with_yrs_entry_mut(handle, |entry| {
-        let (apply_res, did_change, revs) = {
-            let mut txn = entry.doc.transact_mut();
-            let before_sv = txn.state_vector();
-            let r = counterpunch_core::update_integrity::apply_prepared_update_in_txn(
-                &mut txn,
-                prepared,
-                document_id,
-            );
-            let did_change = txn.state_vector() != before_sv || !txn.delete_set().is_empty();
-            let revs = txn
-                .store()
-                .extract_root_map_string_values_since("sync", "revision", &before_sv);
-            (r, did_change, revs)
-        };
-        entry.last_sync_revisions = revs;
-        Ok((apply_res, did_change))
+    let prepared =
+        counterpunch_core::update_integrity::prepare_update_for_apply(&update, document_id)
+            .map_err(err_to_js)?;
+    // CW-90: Drop raw encoded bytes immediately after preparing the update.
+    drop(update);
+    let (res, did_change) = apply_yrs_update_in_entry(handle, |txn| {
+        counterpunch_core::update_integrity::apply_prepared_update_in_txn(
+            txn,
+            prepared,
+            document_id,
+        )
     })?;
     counterpunch_core::update_integrity::finish_prepared_apply(document_id, res)
         .map_err(err_to_js)?;
@@ -2924,54 +3036,46 @@ pub fn yrs_doc_apply_updates_with_integrity(
     updates: &js_sys::Array,
     document_id: &str,
 ) -> Result<bool, JsValue> {
-    use yrs::{ReadTxn, Transact};
     if updates.length() == 0 {
         return Ok(false);
     }
     counterpunch_core::update_integrity::assert_document_not_broken(document_id)
         .map_err(err_to_js)?;
-    let (res, did_change) = with_yrs_entry_mut(handle, |entry| {
-        let (apply_res, did_change, revs) = {
-            let mut txn = entry.doc.transact_mut();
-            let before_sv = txn.state_vector();
-            let mut outcome: Result<Result<(), counterpunch_core::update_integrity::PreparedApplyError>, String> = Ok(Ok(()));
-            for i in 0..updates.length() {
-                let val = updates.get(i);
-                let buf = js_sys::Uint8Array::new(&val).to_vec();
-                if buf.is_empty() {
-                    continue;
-                }
-                let prepared = match counterpunch_core::update_integrity::decode_prepared_update(
-                    &buf,
-                    document_id,
-                ) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        outcome = Err(e);
-                        break;
-                    }
-                };
-                drop(buf);
-                if let Err(e) = counterpunch_core::update_integrity::apply_prepared_update_in_txn(
-                    &mut txn,
-                    prepared,
-                    document_id,
-                ) {
-                    outcome = Ok(Err(e));
+    let (outcome, did_change) = apply_yrs_update_in_entry(handle, |txn| {
+        let mut outcome: Result<
+            Result<(), counterpunch_core::update_integrity::PreparedApplyError>,
+            String,
+        > = Ok(Ok(()));
+        for i in 0..updates.length() {
+            let val = updates.get(i);
+            let buf = js_sys::Uint8Array::new(&val).to_vec();
+            if buf.is_empty() {
+                continue;
+            }
+            let prepared = match counterpunch_core::update_integrity::decode_prepared_update(
+                &buf,
+                document_id,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    outcome = Err(e);
                     break;
                 }
+            };
+            drop(buf);
+            if let Err(e) = counterpunch_core::update_integrity::apply_prepared_update_in_txn(
+                txn,
+                prepared,
+                document_id,
+            ) {
+                outcome = Ok(Err(e));
+                break;
             }
-            let did_change = txn.state_vector() != before_sv || !txn.delete_set().is_empty();
-            let revs = txn
-                .store()
-                .extract_root_map_string_values_since("sync", "revision", &before_sv);
-            (outcome, did_change, revs)
-        };
-        entry.last_sync_revisions = revs;
-        let inner_res = apply_res.map_err(err_to_js)?;
-        Ok((inner_res, did_change))
+        }
+        outcome
     })?;
-    counterpunch_core::update_integrity::finish_prepared_apply(document_id, res)
+    let inner_res = outcome.map_err(err_to_js)?;
+    counterpunch_core::update_integrity::finish_prepared_apply(document_id, inner_res)
         .map_err(err_to_js)?;
     Ok(did_change)
 }
@@ -3781,6 +3885,21 @@ pub fn core_compute_drawing_fingerprint(drawing_json: &str) -> Result<Option<Str
     Ok(counterpunch_core::preflight::compute_drawing_fingerprint_from_json(&val))
 }
 
+/// CW-88: Compute the drawing fingerprint directly inside `DOC_STORE` without
+/// serializing the drawing or its `format_specific` to JSON across WASM/JS.
+#[wasm_bindgen]
+pub fn doc_compute_drawing_fingerprint(
+    handle: u32,
+    glyph_name: &str,
+    drawing_id: &str,
+) -> Option<String> {
+    DOC_STORE.with(|cell| {
+        cell.borrow()
+            .get(handle)
+            .and_then(|doc| doc.compute_drawing_fingerprint(glyph_name, drawing_id))
+    })
+}
+
 
 #[wasm_bindgen]
 pub fn get_glyph_name(font_bytes: &[u8], glyph_id: u16) -> Result<String, JsValue> {
@@ -4005,7 +4124,7 @@ mod ct4_yrs_ref_tests {
         let update_bytes =
             counterpunch_core::ydoc::encode_glyph_json_to_ydoc_v1(&mut updated, 5101)
                 .expect("encode glyph ydoc");
-        yrs_doc_apply_update_v1(yrs_handle, &update_bytes).expect("apply update");
+        yrs_doc_apply_update_v1(yrs_handle, update_bytes).expect("apply update");
 
         assert!(yrs_glyph_doc_to_rust_doc(yrs_handle, doc_handle, 0).expect("sync to rust doc"));
         let width_json =
@@ -4031,8 +4150,8 @@ mod ct4_yrs_ref_tests {
         yrs_map_set_json(src, src_map, "k", "42").unwrap();
         let add_update = yrs_doc_end_txn(src).unwrap();
 
-        assert!(yrs_doc_apply_update_v1(dst, &add_update).unwrap());
-        assert!(!yrs_doc_apply_update_v1(dst, &add_update).unwrap());
+        assert!(yrs_doc_apply_update_v1(dst, add_update.clone()).unwrap());
+        assert!(!yrs_doc_apply_update_v1(dst, add_update).unwrap());
 
         // 2. Pure-delete update -> true on first apply (delete set grew!), false on noop re-apply.
         yrs_doc_begin_txn(src).unwrap();
@@ -4040,11 +4159,11 @@ mod ct4_yrs_ref_tests {
         let del_update = yrs_doc_end_txn(src).unwrap();
 
         assert!(
-            yrs_doc_apply_update_with_integrity(dst, &del_update, "cw59-doc").unwrap(),
+            yrs_doc_apply_update_with_integrity(dst, del_update.clone(), "cw59-doc").unwrap(),
             "CW-59: pure-delete update must return true"
         );
         assert!(
-            !yrs_doc_apply_update_with_integrity(dst, &del_update, "cw59-doc").unwrap(),
+            !yrs_doc_apply_update_with_integrity(dst, del_update, "cw59-doc").unwrap(),
             "CW-59: re-applying already-applied pure-delete update must return false"
         );
 

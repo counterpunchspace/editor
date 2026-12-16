@@ -86,6 +86,7 @@ import type { Babelfont } from './babelfont';
 import { Logger } from './logger';
 import {
     closeRustDoc,
+    computeRustDocDrawingFingerprint,
     copyRustDoc,
     createRustDocRootView,
     getRustDocBackend,
@@ -95,7 +96,8 @@ import {
     hydrateLocalGlyphsFromSharedWorkerInRust,
     openRustDoc,
     spliceArrayDiscard,
-    syncReadWindowAfterDirectGlyphWrite
+    syncReadWindowAfterDirectGlyphWrite,
+    yrsDrawingToRustDoc
 } from './rust-doc-store';
 import {
     canonicalDrawing,
@@ -2361,6 +2363,19 @@ export class PatchSyncEngine {
                 );
                 if (dedupe.has(targetKey)) continue;
                 dedupe.add(targetKey);
+                const directFp = computeRustDocDrawingFingerprint(
+                    glyphs,
+                    glyphName,
+                    drawingId
+                );
+                if (directFp !== null) {
+                    snapshot.set(targetKey, {
+                        glyphName,
+                        layerId: drawingId,
+                        fingerprint: directFp
+                    });
+                    continue;
+                }
                 const glyph = this._findFontJsonGlyphByName(glyphs, glyphName);
                 if (!glyph) continue;
                 const drawings = Array.isArray(glyph.layers)
@@ -8911,6 +8926,40 @@ export class PatchSyncEngine {
      * RPCs or JS JSON round-trips. Returns `null` when unavailable (caller falls
      * back to `requestGlyphsJsonBatch` + `hydrateLocalGlyphsFromWorker`).
      */
+    private _runLocalGlyphHydration(
+        populate: (
+            encodedShards: EncodedShard[],
+            hydratedNames: string[]
+        ) => void,
+        patchFromYDocOnFallback = false
+    ): EncodedShard[] {
+        const encodedShards: EncodedShard[] = [];
+        const hydratedNames: string[] = [];
+        return this._withGlyphEvictionSuspended(() => {
+            this._pushApplyKind(ApplyKind.ManualEmit);
+            this._isSyncing = true;
+            try {
+                populate(encodedShards, hydratedNames);
+            } finally {
+                this._isSyncing = false;
+                this._popApplyKind();
+            }
+            if (encodedShards.length) {
+                this._withGlyphModelRebuild(
+                    'hydrate',
+                    hydratedNames,
+                    patchFromYDocOnFallback && this._docHandle === null
+                        ? () => {
+                              for (const glyphName of hydratedNames)
+                                  this._patchGlyphFromYDoc(glyphName);
+                          }
+                        : () => {},
+                    { silent: true }
+                );
+            }
+            return encodedShards;
+        });
+    }
     hydrateLocalGlyphsFromSharedWorker(
         pairs: Array<{ glyphId: string; glyphName: string }>
     ): EncodedShard[] | null {
@@ -8933,31 +8982,13 @@ export class PatchSyncEngine {
             clientIdBase
         );
         if (batchResults === null) return null;
-        const encodedShards: EncodedShard[] = [];
-        const hydratedNames: string[] = [];
-        return this._withGlyphEvictionSuspended(() => {
-            this._pushApplyKind(ApplyKind.ManualEmit);
-            this._isSyncing = true;
-            try {
-                this._commitRustHydratedGlyphShards(
-                    pending,
-                    batchResults,
-                    encodedShards,
-                    hydratedNames
-                );
-            } finally {
-                this._isSyncing = false;
-                this._popApplyKind();
-            }
-            if (encodedShards.length) {
-                this._withGlyphModelRebuild(
-                    'hydrate',
-                    hydratedNames,
-                    () => {},
-                    { silent: true }
-                );
-            }
-            return encodedShards;
+        return this._runLocalGlyphHydration((encodedShards, hydratedNames) => {
+            this._commitRustHydratedGlyphShards(
+                pending,
+                batchResults,
+                encodedShards,
+                hydratedNames
+            );
         });
     }
     private _commitRustHydratedGlyphShards(
@@ -9006,92 +9037,61 @@ export class PatchSyncEngine {
         }>
     ): EncodedShard[] {
         if (!items.length) return [];
-        const encodedShards: EncodedShard[] = [];
-        const hydratedNames: string[] = [];
-        return this._withGlyphEvictionSuspended(() => {
-            this._pushApplyKind(ApplyKind.ManualEmit);
-            this._isSyncing = true;
-            try {
-                const pending: Array<{
-                    glyphId: string;
-                    glyphName: string;
-                    glyphJson: Record<string, unknown>;
-                }> = [];
-                for (const { glyphId, glyphName, glyphJson } of items) {
+        return this._runLocalGlyphHydration((encodedShards, hydratedNames) => {
+            const pending: Array<{
+                glyphId: string;
+                glyphName: string;
+                glyphJson: Record<string, unknown>;
+            }> = [];
+            for (const { glyphId, glyphName, glyphJson } of items) {
+                const documentId = glyphDocumentId(glyphId);
+                if (
+                    this._hasHeldGlyphDoc(glyphId) ||
+                    this._isTombstonedGlyphDocument(documentId)
+                )
+                    continue;
+                sanitizeGlyphEmptyReferenceComponents(glyphJson);
+                glyphJson.id = glyphId;
+                pending.push({ glyphId, glyphName, glyphJson });
+            }
+            if (pending.length && this._docHandle !== null) {
+                const clientIdBase =
+                    Math.floor(Math.random() * 0x7fff_0000) + 1;
+                const batchResults = hydrateLocalGlyphsBatchInRust(
+                    this._docHandle,
+                    pending,
+                    clientIdBase
+                );
+                this._commitRustHydratedGlyphShards(
+                    pending,
+                    batchResults,
+                    encodedShards,
+                    hydratedNames
+                );
+            } else {
+                for (const { glyphId, glyphName, glyphJson } of pending) {
                     const documentId = glyphDocumentId(glyphId);
-                    if (
-                        this._hasHeldGlyphDoc(glyphId) ||
-                        this._isTombstonedGlyphDocument(documentId)
-                    )
-                        continue;
-                    sanitizeGlyphEmptyReferenceComponents(glyphJson);
-                    glyphJson.id = glyphId;
-                    pending.push({ glyphId, glyphName, glyphJson });
-                }
-                if (pending.length && this._docHandle !== null) {
-                    const clientIdBase =
-                        Math.floor(Math.random() * 0x7fff_0000) + 1;
-                    const batchResults = hydrateLocalGlyphsBatchInRust(
-                        this._docHandle,
-                        pending,
-                        clientIdBase
+                    const doc = this._ensureGlyphDoc(
+                        glyphId,
+                        glyphName,
+                        glyphJson
                     );
-                    this._commitRustHydratedGlyphShards(
-                        pending,
-                        batchResults,
-                        encodedShards,
-                        hydratedNames
+                    this._sparseWorkingGlyphIds.add(glyphId);
+                    this._noteWholeStateDelivered(documentId);
+                    this._stateLoadedDocumentIds.add(documentId);
+                    const bytes = Y.encodeStateAsUpdate(doc);
+                    this._lastEncodedShardBytes.set(
+                        documentId,
+                        bytes.byteLength
                     );
-                } else {
-                    for (const { glyphId, glyphName, glyphJson } of pending) {
-                        const documentId = glyphDocumentId(glyphId);
-                        const doc = this._ensureGlyphDoc(
-                            glyphId,
-                            glyphName,
-                            glyphJson
-                        );
-                        this._sparseWorkingGlyphIds.add(glyphId);
-                        this._noteWholeStateDelivered(documentId);
-                        this._stateLoadedDocumentIds.add(documentId);
-                        const bytes = Y.encodeStateAsUpdate(doc);
-                        this._lastEncodedShardBytes.set(
-                            documentId,
-                            bytes.byteLength
-                        );
-                        encodedShards.push({
-                            documentId,
-                            bytes: bytes.slice()
-                        });
-                        hydratedNames.push(glyphName);
-                    }
-                }
-            } finally {
-                this._isSyncing = false;
-                this._popApplyKind();
-            }
-            if (encodedShards.length) {
-                if (this._docHandle !== null) {
-                    // Rust batch already upserted every glyph directly into RustDocStore.
-                    this._withGlyphModelRebuild(
-                        'hydrate',
-                        hydratedNames,
-                        () => {},
-                        { silent: true }
-                    );
-                } else {
-                    this._withGlyphModelRebuild(
-                        'hydrate',
-                        hydratedNames,
-                        () => {
-                            for (const glyphName of hydratedNames)
-                                this._patchGlyphFromYDoc(glyphName);
-                        },
-                        { silent: true }
-                    );
+                    encodedShards.push({
+                        documentId,
+                        bytes: bytes.slice()
+                    });
+                    hydratedNames.push(glyphName);
                 }
             }
-            return encodedShards;
-        });
+        }, true);
     }
     /**
      * Set the font JSON reference without populating the Y.Doc.
@@ -15582,6 +15582,38 @@ export class PatchSyncEngine {
             ? this._findFontJsonGlyphIndexByName(glyphs, scopeHint.glyphName)
             : -1;
         if (glyphIdx < 0 || !glyphs) return false;
+        // CW-87: Direct Rust YrsDoc -> RustDocStore single-drawing sync before
+        // touching `glyphs[glyphIdx].layers` (avoids readCachedGlyphObject + JS JSON).
+        const directDocHandle = getRustDocHandle(glyphs);
+        if (directDocHandle !== null) {
+            const directGlyphId = this._glyphIdByName.get(scopeHint.glyphName);
+            const liveGlyphDoc = directGlyphId
+                ? this._liveGlyphDoc(directGlyphId)
+                : null;
+            if (
+                directGlyphId &&
+                liveGlyphDoc &&
+                !liveGlyphDoc._isDestroyed &&
+                !this._docGlyphDuplicateIds?.has(directGlyphId)
+            ) {
+                const prevRev =
+                    getRustDocBackend().doc_revision(directDocHandle);
+                const applied = yrsDrawingToRustDoc(
+                    liveGlyphDoc.handle,
+                    directDocHandle,
+                    glyphIdx,
+                    scopeHint.layerId
+                );
+                if (applied === true) {
+                    syncReadWindowAfterDirectGlyphWrite(
+                        directDocHandle,
+                        glyphIdx,
+                        prevRev
+                    );
+                    return true;
+                }
+            }
+        }
         const drawings = glyphs[glyphIdx].layers as Unsafe[] | undefined;
         const drawingIdx =
             drawings?.findIndex((l: Unsafe) => l.id === scopeHint.layerId) ??

@@ -204,6 +204,7 @@ type SyncTransactionOptions = {
     onlyIfNotInTransaction?: boolean;
     compileChangeSource?: string | null;
     compileEditType?: string | null;
+    extraAbortGlyphNames?: string[];
 };
 type SnapCandidate = {
     x: number;
@@ -1855,7 +1856,12 @@ export class OutlineEditor {
             failed = true;
             throw error;
         } finally {
-            this.finishSyncTransactionIfNeeded(bridge, shouldStart, failed);
+            this.finishSyncTransactionIfNeeded(
+                bridge,
+                shouldStart,
+                failed,
+                options?.extraAbortGlyphNames
+            );
         }
     }
     private async withSyncTransactionAsync<T>(
@@ -1874,7 +1880,12 @@ export class OutlineEditor {
             failed = true;
             throw error;
         } finally {
-            this.finishSyncTransactionIfNeeded(bridge, shouldStart, failed);
+            this.finishSyncTransactionIfNeeded(
+                bridge,
+                shouldStart,
+                failed,
+                options?.extraAbortGlyphNames
+            );
         }
     }
     marqueeInitialPoints: Point[] = [];
@@ -2703,57 +2714,12 @@ export class OutlineEditor {
             return false;
         }
         const pathSets = serialized as BooleanPathJson[][];
-        const backingOf = (obj: any) => obj?.data ?? obj;
-        const glyphBackingOf = (glyph: any) =>
-            glyph?.data ?? glyph?.sourceGlyph?.data ?? glyph;
-        const fontBefore = window.currentFontModel;
-        const expectedGlyphBacking = glyphBackingOf(currentGlyph);
-        const expectedGlyphName = currentGlyph?.name;
-        const expectedGlyphId = currentGlyph?.id;
-        const expectedDrawingIds = drawings.map((drawing) => drawing.id);
-        const expectedDrawingBackings = drawings.map((drawing) =>
-            backingOf(drawing)
+        const resolveValidatedLiveDrawings = this.captureSelectedPathSnapshot(
+            currentGlyph,
+            drawings,
+            pathShapeIndexes,
+            true
         );
-        const expectedShapeBackings = drawings.map((drawing) =>
-            pathShapeIndexes.map((index) => backingOf(drawing.shapes?.[index]))
-        );
-        const resolveValidatedLiveDrawings = (): any[] | null => {
-            if (window.currentFontModel !== fontBefore || !this.active)
-                return null;
-            const liveDrawingData = this.getCurrentDrawingDataFromStack();
-            const liveCtx = this.getActiveDrawingContext();
-            if (
-                !liveCtx ||
-                liveDrawingData?.isInterpolated ||
-                glyphBackingOf(liveCtx.glyph) !== expectedGlyphBacking ||
-                liveCtx.glyph?.name !== expectedGlyphName ||
-                liveCtx.glyph?.id !== expectedGlyphId
-            )
-                return null;
-            const liveDrawings = [liveCtx.drawing, ...liveCtx.linkedDrawings];
-            if (
-                liveDrawings.length !== drawings.length ||
-                liveDrawings.some(
-                    (drawing, index) =>
-                        backingOf(drawing) !== expectedDrawingBackings[index] ||
-                        drawing?.id !== expectedDrawingIds[index]
-                )
-            )
-                return null;
-            const shapesMatch = liveDrawings.every(
-                (liveDrawing, drawingIndex) =>
-                    pathShapeIndexes.every((shapeIndex, indexOffset) => {
-                        const expectedShapeBacking =
-                            expectedShapeBackings[drawingIndex][indexOffset];
-                        return (
-                            expectedShapeBacking !== undefined &&
-                            backingOf(liveDrawing.shapes?.[shapeIndex]) ===
-                                expectedShapeBacking
-                        );
-                    })
-            );
-            return shapesMatch ? liveDrawings : null;
-        };
         this.pathBooleanInFlight = true;
         try {
             let results: BooleanPathJson[][];
@@ -2781,74 +2747,54 @@ export class OutlineEditor {
             }
             const label = pathBooleanLabel(op);
             if (!this.checkOutlineWriteAllowed(label)) return false;
-            const bridge = window.patchSyncEngine;
             const insertAt = pathShapeIndexes[0];
-            const hasTransaction =
-                typeof bridge?.beginTransaction === 'function';
-            if (hasTransaction) {
-                bridge.beginTransaction(label, null, {
-                    compileChangeSource: 'keyboard-outline',
-                    compileEditType: null
-                });
-            }
             try {
-                let transactionFailed = false;
-                try {
-                    withSuppressedModelRecording(() => {
-                        liveDrawings.forEach((drawing, drawingIndex) => {
-                            const produced = results[drawingIndex] || [];
-                            for (const shapeIndex of [
-                                ...pathShapeIndexes
-                            ].reverse())
-                                drawing.removeShape(shapeIndex);
-                            produced.forEach((path, offset) => {
-                                drawing.insertShapeAt(
-                                    insertAt + offset,
-                                    this.booleanPathToShape(path)
-                                );
+                this.withSyncTransaction(
+                    label,
+                    () => {
+                        withSuppressedModelRecording(() => {
+                            liveDrawings!.forEach((drawing, drawingIndex) => {
+                                const produced = results[drawingIndex] || [];
+                                for (const shapeIndex of [
+                                    ...pathShapeIndexes
+                                ].reverse())
+                                    drawing.removeShape(shapeIndex);
+                                produced.forEach((path, offset) => {
+                                    drawing.insertShapeAt(
+                                        insertAt + offset,
+                                        this.booleanPathToShape(path)
+                                    );
+                                });
                             });
                         });
-                    });
-                    this.syncCurrentExactDrawingDataFromModel();
-                    this.selectedPoints = [];
-                    const activeResult = results[0] || [];
-                    activeResult.forEach((path, offset) => {
-                        const contourIndex = insertAt + offset;
-                        path.nodes.forEach((_node, nodeIndex) => {
-                            this.selectedPoints.push({
-                                contourIndex,
-                                nodeIndex
+                        this.syncCurrentExactDrawingDataFromModel();
+                        this.selectedPoints = [];
+                        const activeResult = results[0] || [];
+                        activeResult.forEach((path, offset) => {
+                            const contourIndex = insertAt + offset;
+                            path.nodes.forEach((_node, nodeIndex) => {
+                                this.selectedPoints.push({
+                                    contourIndex,
+                                    nodeIndex
+                                });
                             });
                         });
-                    });
-                    this.commitStructuralOutlineChange(label, {
-                        reuseTransaction: true,
-                        layerTargets: normalizeWorkerReplayTargets(
-                            liveDrawings.map((drawing) => ({
-                                glyphName: currentGlyph.name,
-                                layerId: String(drawing?.id || '')
-                            }))
-                        )
-                    });
-                } catch (error) {
-                    transactionFailed = true;
-                    throw error;
-                } finally {
-                    if (hasTransaction) {
-                        if (
-                            transactionFailed &&
-                            typeof bridge.abortTransaction === 'function'
-                        ) {
-                            bridge.abortTransaction({
-                                restoreModel: true,
-                                glyphNames:
-                                    this.getActiveTransactionAbortGlyphNames([
-                                        currentGlyph.name
-                                    ])
-                            });
-                        } else bridge.endTransaction?.();
+                        this.commitStructuralOutlineChange(label, {
+                            reuseTransaction: true,
+                            layerTargets: normalizeWorkerReplayTargets(
+                                liveDrawings!.map((drawing) => ({
+                                    glyphName: currentGlyph.name,
+                                    layerId: String(drawing?.id || '')
+                                }))
+                            )
+                        });
+                    },
+                    {
+                        compileChangeSource: 'keyboard-outline',
+                        compileEditType: null,
+                        extraAbortGlyphNames: [currentGlyph.name]
                     }
-                }
+                );
             } catch (error) {
                 this.selectedPoints = [];
                 recoverRefusedEdit(this, error, { hitDetect: true });
@@ -2861,6 +2807,74 @@ export class OutlineEditor {
         } finally {
             this.pathBooleanInFlight = false;
         }
+    }
+    private captureSelectedPathSnapshot(
+        glyph: any,
+        drawings: any[],
+        pathShapeIndexes: number[],
+        includeLinkedDrawings: boolean
+    ): () => any[] | null {
+        const backingOf = (obj: any) => obj?.data ?? obj;
+        const glyphBackingOf = (targetGlyph: any) =>
+            targetGlyph?.data ?? targetGlyph?.sourceGlyph?.data ?? targetGlyph;
+        const fontAtStart =
+            fontManager.currentFont?.fontModel ?? window.currentFontModel;
+        const windowFontAtStart = window.currentFontModel;
+        const expectedGlyphBacking = glyphBackingOf(glyph);
+        const expectedGlyphName = glyph?.name;
+        const expectedGlyphId = glyph?.id;
+        const expectedDrawingIds = drawings.map((drawing) => drawing.id);
+        const expectedDrawingBackings = drawings.map((drawing) =>
+            backingOf(drawing)
+        );
+        const expectedShapeBackings = drawings.map((drawing) =>
+            pathShapeIndexes.map((index) => backingOf(drawing.shapes?.[index]))
+        );
+        return () => {
+            const currentFont =
+                fontManager.currentFont?.fontModel ?? window.currentFontModel;
+            if (
+                currentFont !== fontAtStart ||
+                window.currentFontModel !== windowFontAtStart ||
+                !this.active
+            )
+                return null;
+            const liveDrawingData = this.getCurrentDrawingDataFromStack();
+            const liveCtx = this.getActiveDrawingContext();
+            if (
+                !liveCtx ||
+                liveDrawingData?.isInterpolated ||
+                glyphBackingOf(liveCtx.glyph) !== expectedGlyphBacking ||
+                liveCtx.glyph?.name !== expectedGlyphName ||
+                liveCtx.glyph?.id !== expectedGlyphId
+            )
+                return null;
+            const liveDrawings = includeLinkedDrawings
+                ? [liveCtx.drawing, ...liveCtx.linkedDrawings]
+                : [liveCtx.drawing];
+            if (
+                liveDrawings.length !== drawings.length ||
+                liveDrawings.some(
+                    (drawing, index) =>
+                        backingOf(drawing) !== expectedDrawingBackings[index] ||
+                        drawing?.id !== expectedDrawingIds[index]
+                )
+            )
+                return null;
+            const shapesMatch = liveDrawings.every(
+                (liveDrawing, drawingIndex) =>
+                    pathShapeIndexes.every((shapeIndex, indexOffset) => {
+                        const expectedShapeBacking =
+                            expectedShapeBackings[drawingIndex][indexOffset];
+                        return (
+                            expectedShapeBacking !== undefined &&
+                            backingOf(liveDrawing.shapes?.[shapeIndex]) ===
+                                expectedShapeBacking
+                        );
+                    })
+            );
+            return shapesMatch ? liveDrawings : null;
+        };
     }
     private booleanPathToShape(path: BooleanPathJson): Babelfont.Path {
         return {
@@ -3342,19 +3356,11 @@ export class OutlineEditor {
                     !!activeDrawing.anchors![index]?.name
             )
             .map((index) => activeDrawing.anchors![index].name as string);
-        const backingOf = (obj: any) => obj?.data ?? obj;
-        const glyphBackingOf = (targetGlyph: any) =>
-            targetGlyph?.data ?? targetGlyph?.sourceGlyph?.data ?? targetGlyph;
-        const fontAtStart =
-            fontManager.currentFont?.fontModel ?? window.currentFontModel;
-        const windowFontAtStart = window.currentFontModel;
-        const expectedGlyphBacking = glyphBackingOf(glyph);
-        const expectedGlyphName = glyph.name;
-        const expectedGlyphId = glyph.id;
-        const expectedDrawingBacking = backingOf(activeDrawing);
-        const expectedDrawingId = activeDrawing.id;
-        const expectedShapeBackings = selectedPathIndexes.map((idx) =>
-            backingOf(shapes[idx])
+        const resolveValidatedLiveDrawings = this.captureSelectedPathSnapshot(
+            glyph,
+            [activeDrawing],
+            selectedPathIndexes,
+            false
         );
         let payloads;
         try {
@@ -3364,34 +3370,9 @@ export class OutlineEditor {
             window.alert?.('Unable to read the clipboard.');
             return false;
         }
-        const currentFont =
-            fontManager.currentFont?.fontModel ?? window.currentFontModel;
-        if (
-            currentFont !== fontAtStart ||
-            window.currentFontModel !== windowFontAtStart ||
-            !this.active ||
-            this.getCurrentDrawingDataFromStack()?.isInterpolated
-        )
-            return false;
-        const liveCtx = this.getActiveDrawingContext();
-        if (
-            !liveCtx ||
-            glyphBackingOf(liveCtx.glyph) !== expectedGlyphBacking ||
-            liveCtx.glyph?.name !== expectedGlyphName ||
-            liveCtx.glyph?.id !== expectedGlyphId ||
-            backingOf(liveCtx.drawing) !== expectedDrawingBacking ||
-            liveCtx.drawing?.id !== expectedDrawingId
-        )
-            return false;
+        if (!resolveValidatedLiveDrawings()) return false;
+        const liveCtx = this.getActiveDrawingContext()!;
         const liveShapes = liveCtx.drawing.shapes || [];
-        const shapesMatch = selectedPathIndexes.every((shapeIndex, offset) => {
-            const expectedShapeBacking = expectedShapeBackings[offset];
-            return (
-                expectedShapeBacking !== undefined &&
-                backingOf(liveShapes[shapeIndex]) === expectedShapeBacking
-            );
-        });
-        if (!shapesMatch) return false;
         const parsed = parseClipboardPayloads(payloads);
         if (!parsed) {
             window.alert?.(
@@ -6836,42 +6817,35 @@ export class OutlineEditor {
             ...structuralTargets,
             ...workerReplayTargets
         ]);
-        const startedTransaction = !options?.reuseTransaction;
-        if (startedTransaction) {
-            bridge.beginTransaction(label, null, {
+        this.withSyncTransaction(
+            label,
+            () => {
+                this._syncCurrentGlyphToYDoc(
+                    label,
+                    undefined,
+                    undefined,
+                    null,
+                    {
+                        changedDrawingTargets: finalChangedDrawingTargets,
+                        workerReplayTargets: finalWorkerReplayTargets,
+                        ...(options?.authoritativeOptionalDrawingFields !==
+                            undefined && {
+                            authoritativeOptionalDrawingFields:
+                                options.authoritativeOptionalDrawingFields
+                        })
+                    },
+                    this.getCommittedCompileMetadata(compileChangeSource)
+                );
+            },
+            {
+                reuseTransaction: options?.reuseTransaction,
                 compileChangeSource: 'keyboard-outline',
-                compileEditType: null
-            });
-        }
-        let failed = false;
-        try {
-            this._syncCurrentGlyphToYDoc(
-                label,
-                undefined,
-                undefined,
-                null,
-                {
-                    changedDrawingTargets: finalChangedDrawingTargets,
-                    workerReplayTargets: finalWorkerReplayTargets,
-                    ...(options?.authoritativeOptionalDrawingFields !==
-                        undefined && {
-                        authoritativeOptionalDrawingFields:
-                            options.authoritativeOptionalDrawingFields
-                    })
-                },
-                this.getCommittedCompileMetadata(compileChangeSource)
-            );
-        } catch (error) {
-            failed = true;
-            throw error;
-        } finally {
-            this.finishSyncTransactionIfNeeded(
-                bridge,
-                startedTransaction,
-                failed,
-                finalChangedDrawingTargets.map((target) => target.glyphName)
-            );
-        }
+                compileEditType: null,
+                extraAbortGlyphNames: finalChangedDrawingTargets.map(
+                    (target) => target.glyphName
+                )
+            }
+        );
         this.syncEditToolAvailability();
     }
     private getCurrentGlyphStructuralDrawingTargets(): Array<{
@@ -19930,10 +19904,11 @@ export class OutlineEditor {
             this.selectedDrawingId ??
             drawingSyncTargets?.fallbackDrawingId ??
             null;
-        const editedGlyphName =
+        const rawEditedGlyphName =
             parsed.length > 0
                 ? parsed[parsed.length - 1].glyphName
                 : this.glyphCanvas.getCurrentGlyphName();
+        const editedGlyphName = this.getAuthoringGlyphName(rawEditedGlyphName);
         if (!editedGlyphName) return;
         const activeModelDrawing = activeDrawingId
             ? fontManager.currentFont?.fontModel

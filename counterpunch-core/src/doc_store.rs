@@ -684,6 +684,62 @@ impl GlyphSlot {
         Self::Raw(Arc::new(Value::Object(obj)))
     }
 
+    /// CW-87: Construct a `GlyphSlot` from a glyph JSON value whose glyph-level and
+    /// per-layer `format_specific` maps were already extracted directly into
+    /// `babelfont::FormatSpecific` (avoiding intermediate `serde_json::Map` copies).
+    pub fn from_value_with_fs(
+        value: Value,
+        glyph_fs: Option<babelfont::FormatSpecific>,
+        layer_fs: Vec<Option<babelfont::FormatSpecific>>,
+        has_glyph_fs: bool,
+        layer_has_fs: Vec<bool>,
+    ) -> Self {
+        let mut slot = Self::from_value(value);
+        match &mut slot {
+            Self::Typed(t) => {
+                if has_glyph_fs {
+                    t.json_flags |= FLAG_EMIT_EMPTY_GLYPH_FORMAT_SPECIFIC;
+                }
+                if layer_has_fs.iter().any(|&b| b) {
+                    t.json_flags |= FLAG_EMIT_EMPTY_LAYER_FORMAT_SPECIFIC;
+                }
+                if glyph_fs.is_some() || layer_fs.iter().any(Option::is_some) {
+                    let g_mut = Arc::make_mut(&mut t.glyph);
+                    if let Some(fs) = glyph_fs {
+                        g_mut.format_specific = fs;
+                    }
+                    for (layer, fs_opt) in g_mut.layers.iter_mut().zip(layer_fs.into_iter()) {
+                        if let Some(fs) = fs_opt {
+                            layer.format_specific = fs;
+                        }
+                    }
+                }
+            }
+            Self::Raw(arc_v) => {
+                if glyph_fs.is_some() || layer_fs.iter().any(Option::is_some) {
+                    let v_mut = Arc::make_mut(arc_v);
+                    if let Some(obj) = v_mut.as_object_mut() {
+                        if let Some(fs) = glyph_fs {
+                            if let Ok(fv) = serde_json::to_value(fs) {
+                                obj.insert("format_specific".to_string(), fv);
+                            }
+                        }
+                        if let Some(layers) = obj.get_mut("layers").and_then(Value::as_array_mut) {
+                            for (layer, fs_opt) in layers.iter_mut().zip(layer_fs.into_iter()) {
+                                if let (Some(lo), Some(fs)) = (layer.as_object_mut(), fs_opt) {
+                                    if let Ok(fv) = serde_json::to_value(fs) {
+                                        lo.insert("format_specific".to_string(), fv);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        slot
+    }
+
     pub fn name(&self) -> Option<&str> {
         match self {
             Self::Typed(t) => Some(t.glyph.name.as_str()),
@@ -1133,6 +1189,33 @@ impl RustDoc {
         Ok(strip_non_compile_format_specific_for_shared(&shared))
     }
 
+    /// Detach `self.cached_shared`'s `Arc<babelfont::Glyph>` reference for `g_idx`
+    /// so `self.glyphs[g_idx]` has `Arc::strong_count == 1` (enabling in-place
+    /// mutation or immediate drop before allocating replacement data).
+    /// When `clear_if_shared` is true (`CW-81`), drops `self.cached_shared` if
+    /// `Arc::get_mut` returns `None`; when false (`CW-50` / `CW-89`), leaves it
+    /// intact so `update_cached_shared_glyph` keeps `cached_shared` warm.
+    fn detach_cached_shared_glyph(&mut self, prev_rev: u64, g_idx: usize, clear_if_shared: bool) {
+        let old_name = self.glyphs.get(g_idx).and_then(|s| s.name()).map(SmolStr::new);
+        let mut clear_cached = false;
+        if let Some((crev, cached)) = self.cached_shared.as_mut() {
+            if *crev != prev_rev {
+                clear_cached = true;
+            } else if let Some(name) = old_name.as_deref() {
+                if let Some(&s_idx) = cached.glyph_index.get(name) {
+                    if let Some(shared_mut) = Arc::get_mut(cached) {
+                        shared_mut.glyphs[s_idx] = Arc::new(babelfont::Glyph::new(""));
+                    } else if clear_if_shared {
+                        clear_cached = true;
+                    }
+                }
+            }
+        }
+        if clear_cached {
+            self.cached_shared = None;
+        }
+    }
+
     /// CW-74 / CW-81: Release the old `Arc<babelfont::Glyph>` from both `self.glyphs[i]`
     /// and `self.cached_shared` BEFORE allocating a replacement glyph, returning
     /// `(prev_rev, old_name)` so `finish_glyph_slot_replace` can swap the new `Arc`
@@ -1143,23 +1226,7 @@ impl RustDoc {
         }
         let prev_rev = self.revision;
         let old_name = self.glyphs[i].name().map(SmolStr::new);
-        let mut clear_cached = false;
-        if let Some((crev, cached)) = self.cached_shared.as_mut() {
-            if *crev != prev_rev {
-                clear_cached = true;
-            } else if let Some(name) = old_name.as_deref() {
-                if let Some(&s_idx) = cached.glyph_index.get(name) {
-                    if let Some(shared_mut) = Arc::get_mut(cached) {
-                        shared_mut.glyphs[s_idx] = Arc::new(babelfont::Glyph::new(""));
-                    } else {
-                        clear_cached = true;
-                    }
-                }
-            }
-        }
-        if clear_cached {
-            self.cached_shared = None;
-        }
+        self.detach_cached_shared_glyph(prev_rev, i, true);
         self.glyphs[i] = GlyphSlot::Raw(Arc::new(Value::Null));
         Some((prev_rev, old_name))
     }
@@ -1181,10 +1248,36 @@ impl RustDoc {
         old_name: Option<SmolStr>,
         value: Value,
     ) -> bool {
+        self.finish_glyph_slot_replace_inner(i, prev_rev, old_name, GlyphSlot::from_value(value))
+    }
+
+    /// CW-87: Complete a glyph slot replacement with pre-extracted `FormatSpecific`.
+    pub fn finish_glyph_slot_replace_with_fs(
+        &mut self,
+        i: usize,
+        prev_rev: u64,
+        old_name: Option<SmolStr>,
+        value: Value,
+        glyph_fs: Option<babelfont::FormatSpecific>,
+        layer_fs: Vec<Option<babelfont::FormatSpecific>>,
+        has_glyph_fs: bool,
+        layer_has_fs: Vec<bool>,
+    ) -> bool {
+        let slot =
+            GlyphSlot::from_value_with_fs(value, glyph_fs, layer_fs, has_glyph_fs, layer_has_fs);
+        self.finish_glyph_slot_replace_inner(i, prev_rev, old_name, slot)
+    }
+
+    fn finish_glyph_slot_replace_inner(
+        &mut self,
+        i: usize,
+        prev_rev: u64,
+        old_name: Option<SmolStr>,
+        slot: GlyphSlot,
+    ) -> bool {
         if i >= self.glyphs.len() {
             return false;
         }
-        let slot = GlyphSlot::from_value(value);
         let new_name = slot.name().map(SmolStr::new);
         self.glyphs[i] = slot;
         let renamed = old_name != new_name;
@@ -1198,6 +1291,115 @@ impl RustDoc {
         }
         self.bump_topology_revision();
         true
+    }
+
+    /// CW-87: Release `cached_shared`'s `Arc` ref and swap `layers[layer_idx]` to a tiny
+    /// default `babelfont::Layer` BEFORE reading the drawing from `yrs::Doc`, so the old
+    /// layer's `format_specific` and geometry are freed before allocating the new one.
+    pub fn prepare_glyph_layer_replace(
+        &mut self,
+        glyph_idx: usize,
+        drawing_id: &str,
+    ) -> Option<(u64, usize)> {
+        let layer_idx = match self.glyphs.get(glyph_idx)? {
+            GlyphSlot::Typed(t) => t
+                .glyph
+                .layers
+                .iter()
+                .position(|l| l.id.as_deref() == Some(drawing_id))?,
+            GlyphSlot::Raw(_) => return None,
+        };
+        let prev_rev = self.revision;
+        self.detach_cached_shared_glyph(prev_rev, glyph_idx, true);
+        if let GlyphSlot::Typed(t) = &mut self.glyphs[glyph_idx] {
+            Arc::make_mut(&mut t.glyph).layers[layer_idx] = babelfont::Layer::default();
+        }
+        Some((prev_rev, layer_idx))
+    }
+
+    /// CW-87: Complete a single-layer replacement prepared by `prepare_glyph_layer_replace`.
+    pub fn finish_glyph_layer_replace(
+        &mut self,
+        glyph_idx: usize,
+        layer_idx: usize,
+        prev_rev: u64,
+        mut layer_val: Value,
+        mut layer_fs: Option<babelfont::FormatSpecific>,
+        has_layer_fs: bool,
+    ) -> bool {
+        let Some(slot) = self.glyphs.get_mut(glyph_idx) else {
+            return false;
+        };
+        let mut parsed_fast = false;
+        if let GlyphSlot::Typed(t) = slot {
+            if layer_idx < t.glyph.layers.len() {
+                if let Some(lo) = layer_val.as_object() {
+                    if lo.contains_key("shapes")
+                        && !lo.keys().any(|key| !is_known_babelfont_layer_key(key))
+                        && !guides_have_legacy_shape(lo)
+                    {
+                        if let Ok(mut layer) =
+                            serde_json::from_value::<babelfont::Layer>(layer_val.clone())
+                        {
+                            if layer.shapes.iter().all(is_non_opaque_shape) {
+                                update_layer_json_flags(lo, &mut t.json_flags);
+                                if has_layer_fs {
+                                    t.json_flags |= FLAG_EMIT_EMPTY_LAYER_FORMAT_SPECIFIC;
+                                }
+                                if let Some(fs) = layer_fs.take() {
+                                    layer.format_specific = fs;
+                                }
+                                Arc::make_mut(&mut t.glyph).layers[layer_idx] = layer;
+                                parsed_fast = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !parsed_fast {
+            if let (Some(lo), Some(fs)) = (layer_val.as_object_mut(), layer_fs) {
+                if let Ok(fv) = serde_json::to_value(fs) {
+                    lo.insert("format_specific".to_string(), fv);
+                }
+            }
+            let sub = [PathSeg::Key("layers".to_string()), PathSeg::Index(layer_idx)];
+            if !set_glyph_slot_path(&mut self.glyphs[glyph_idx], &sub, layer_val) {
+                return false;
+            }
+            self.cached_shared = None;
+        }
+        self.revision += 1;
+        if parsed_fast {
+            self.update_cached_shared_glyph(prev_rev, glyph_idx);
+        }
+        self.bump_topology_revision();
+        true
+    }
+
+    /// CW-88: Compute the drawing fingerprint directly from a typed `babelfont::Layer`
+    /// (zero JSON serialization) or fall back to JSON for `GlyphSlot::Raw`.
+    pub fn compute_drawing_fingerprint(&self, glyph_name: &str, drawing_id: &str) -> Option<String> {
+        let &g_idx = self.glyph_index.get(glyph_name)?;
+        match &self.glyphs[g_idx] {
+            GlyphSlot::Typed(t) => {
+                let layer = t
+                    .glyph
+                    .layers
+                    .iter()
+                    .find(|l| l.id.as_deref() == Some(drawing_id))?;
+                Some(crate::preflight::compute_drawing_fingerprint_from_layer(
+                    layer,
+                ))
+            }
+            GlyphSlot::Raw(v) => {
+                let layers = v.get("layers")?.as_array()?;
+                let layer = layers.iter().find(|l| {
+                    l.get("id").and_then(Value::as_str) == Some(drawing_id)
+                })?;
+                crate::preflight::compute_drawing_fingerprint_from_json(layer)
+            }
+        }
     }
 
     /// CW-50: Update a single glyph slot in `self.cached_shared` in place when
@@ -2053,6 +2255,9 @@ impl RustDoc {
                     return false;
                 };
                 let prev_rev = self.revision;
+                // CW-89: Detach `cached_shared`'s Arc ref for `g_idx` before mutating
+                // so `Arc::make_mut(&mut t.glyph)` mutates in place with 0 bytes cloned.
+                self.detach_cached_shared_glyph(prev_rev, g_idx, false);
                 let ok = set_glyph_slot_path(&mut self.glyphs[g_idx], &path[2..], value);
                 if ok {
                     let mut renamed = false;
@@ -2067,7 +2272,11 @@ impl RustDoc {
                     self.revision += 1;
                     if !renamed {
                         self.update_cached_shared_glyph(prev_rev, g_idx);
+                    } else {
+                        self.cached_shared = None;
                     }
+                } else {
+                    self.update_cached_shared_glyph(prev_rev, g_idx);
                 }
                 return ok;
             }
@@ -2236,8 +2445,8 @@ impl RustDoc {
         (s, end)
     }
 
-    /// CW-80: Splice an array in place and discard removed elements directly without
-    /// converting spliced-out `GlyphSlot`s to `serde_json::Value` or JSON.
+    /// CW-80 / CW-94: Splice an array in place and discard removed elements directly
+    /// without converting spliced-out `GlyphSlot`s to `serde_json::Value` or JSON.
     pub fn array_splice_discard(
         &mut self,
         path: &[PathSeg],
@@ -2245,59 +2454,13 @@ impl RustDoc {
         delete_count: Option<usize>,
         items: Vec<Value>,
     ) -> Result<bool, String> {
-        let ok = if let Some(PathSeg::Key(k)) = path.first() {
-            if k == "glyphs" {
-                if path.len() == 1 {
-                    self.cached_shared = None;
-                    let (s, end) = Self::resolve_splice_bounds(self.glyphs.len(), start, delete_count);
-                    let replacement: Vec<GlyphSlot> =
-                        items.into_iter().map(GlyphSlot::from_value).collect();
-                    drop(self.glyphs.splice(s..end, replacement));
-                    self.rebuild_glyph_index();
-                    self.revision += 1;
-                    true
-                } else {
-                    let Some(g_idx) = self.resolve_glyph_index(&path[1]) else {
-                        return Ok(false);
-                    };
-                    let len = self
-                        .get_path(path)
-                        .and_then(|v| v.as_array().map(|a| a.len()))
-                        .unwrap_or(0);
-                    let (s, end) = Self::resolve_splice_bounds(len, start, delete_count);
-                    let prev_rev = self.revision;
-                    if splice_glyph_slot_array(
-                        &mut self.glyphs[g_idx],
-                        &path[2..],
-                        s,
-                        end - s,
-                        items,
-                    )
-                    .is_none()
-                    {
-                        return Ok(false);
-                    }
-                    self.revision += 1;
-                    self.update_cached_shared_glyph(prev_rev, g_idx);
-                    true
-                }
-            } else {
-                let Some(arr) = self.get_meta_array_mut(path) else {
-                    return Ok(false);
-                };
-                let (s, end) = Self::resolve_splice_bounds(arr.len(), start, delete_count);
-                drop(arr.splice(s..end, items));
-                self.revision += 1;
-                self.meta_revision += 1;
-                true
-            }
-        } else {
+        let Some(_) = self.array_splice_core(path, start, delete_count, items, false) else {
             return Ok(false);
         };
-        if ok && path_may_affect_topology(path) {
+        if path_may_affect_topology(path) {
             self.bump_topology_revision();
         }
-        Ok(ok)
+        Ok(true)
     }
 
     pub fn array_splice(
@@ -2307,19 +2470,21 @@ impl RustDoc {
         delete_count: usize,
         items: Vec<Value>,
     ) -> Option<Vec<Value>> {
-        let removed = self.array_splice_inner(path, start, delete_count, items)?;
+        let removed =
+            self.array_splice_core(path, start as isize, Some(delete_count), items, true)?;
         if path_may_affect_topology(path) {
             self.bump_topology_revision();
         }
         Some(removed)
     }
 
-    fn array_splice_inner(
+    fn array_splice_core(
         &mut self,
         path: &[PathSeg],
-        start: usize,
-        delete_count: usize,
+        start: isize,
+        delete_count: Option<usize>,
         items: Vec<Value>,
+        collect_removed: bool,
     ) -> Option<Vec<Value>> {
         if let Some(PathSeg::Key(k)) = path.first() {
             if k == "glyphs" {
@@ -2327,37 +2492,49 @@ impl RustDoc {
                     // CW-80: Release cached_shared BEFORE splicing `self.glyphs` so old
                     // glyph Arcs can drop immediately instead of overlapping in memory.
                     self.cached_shared = None;
-                    let s = start.min(self.glyphs.len());
-                    let end = s.saturating_add(delete_count).min(self.glyphs.len());
+                    let (s, end) =
+                        Self::resolve_splice_bounds(self.glyphs.len(), start, delete_count);
                     let replacement: Vec<GlyphSlot> =
                         items.into_iter().map(GlyphSlot::from_value).collect();
-                    let removed: Vec<Value> = self
-                        .glyphs
-                        .splice(s..end, replacement)
-                        .map(|g| g.to_value())
-                        .collect();
+                    let removed = if collect_removed {
+                        self.glyphs
+                            .splice(s..end, replacement)
+                            .map(|g| g.to_value())
+                            .collect()
+                    } else {
+                        drop(self.glyphs.splice(s..end, replacement));
+                        Vec::new()
+                    };
                     self.rebuild_glyph_index();
                     self.revision += 1;
                     return Some(removed);
                 }
                 let g_idx = self.resolve_glyph_index(&path[1])?;
+                // CW-94: Read sub-array length in O(1) via `array_len` without `get_path`.
+                let len = self.array_len(path).max(0) as usize;
+                let (s, end) = Self::resolve_splice_bounds(len, start, delete_count);
                 let prev_rev = self.revision;
+                self.detach_cached_shared_glyph(prev_rev, g_idx, false);
                 let removed = splice_glyph_slot_array(
                     &mut self.glyphs[g_idx],
                     &path[2..],
-                    start,
-                    delete_count,
+                    s,
+                    end - s,
                     items,
                 )?;
                 self.revision += 1;
                 self.update_cached_shared_glyph(prev_rev, g_idx);
-                return Some(removed);
+                return Some(if collect_removed { removed } else { Vec::new() });
             }
         }
         let arr = self.get_meta_array_mut(path)?;
-        let s = start.min(arr.len());
-        let end = s.saturating_add(delete_count).min(arr.len());
-        let removed: Vec<Value> = arr.splice(s..end, items).collect();
+        let (s, end) = Self::resolve_splice_bounds(arr.len(), start, delete_count);
+        let removed = if collect_removed {
+            arr.splice(s..end, items).collect()
+        } else {
+            drop(arr.splice(s..end, items));
+            Vec::new()
+        };
         self.revision += 1;
         self.meta_revision += 1;
         Some(removed)
@@ -3766,7 +3943,7 @@ fn path_may_affect_topology(path: &[PathSeg]) -> bool {
     )
 }
 
-fn set_glyph_slot_path(slot: &mut GlyphSlot, sub: &[PathSeg], value: Value) -> bool {
+fn set_glyph_slot_path(slot: &mut GlyphSlot, sub: &[PathSeg], mut value: Value) -> bool {
     match slot {
         GlyphSlot::Raw(v) => set_nested(Arc::make_mut(v), sub, value),
         GlyphSlot::Typed(t) => {
@@ -3786,18 +3963,45 @@ fn set_glyph_slot_path(slot: &mut GlyphSlot, sub: &[PathSeg], value: Value) -> b
                 }
                 [PathSeg::Key(k), PathSeg::Index(l)] if k == "layers" => {
                     if *l < t.glyph.layers.len() {
-                        if let Some(lo) = value.as_object() {
+                        if let Some(lo) = value.as_object_mut() {
                             if lo.contains_key("shapes")
                                 && !lo.keys().any(|key| !is_known_babelfont_layer_key(key))
                                 && !guides_have_legacy_shape(lo)
                             {
-                                if let Ok(layer) =
-                                    serde_json::from_value::<babelfont::Layer>(value.clone())
-                                {
+                                // CW-89: Stash `format_specific` before cloning `value` for
+                                // `babelfont::Layer` parse, drop old layer first, then move
+                                // `format_specific` by value (CW-79 pattern).
+                                let stashed_fs = lo.remove("format_specific");
+                                let fs_is_valid = stashed_fs.as_ref().is_none_or(Value::is_object);
+                                let parsed_layer = if fs_is_valid {
+                                    serde_json::from_value::<babelfont::Layer>(value.clone()).ok()
+                                } else {
+                                    None
+                                };
+                                if let Some(mut layer) = parsed_layer {
                                     if layer.shapes.iter().all(is_non_opaque_shape) {
-                                        update_layer_json_flags(lo, &mut t.json_flags);
+                                        if let Some(lo_ref) = value.as_object() {
+                                            update_layer_json_flags(lo_ref, &mut t.json_flags);
+                                        }
+                                        if stashed_fs.is_some() {
+                                            t.json_flags |= FLAG_EMIT_EMPTY_LAYER_FORMAT_SPECIFIC;
+                                        }
+                                        Arc::make_mut(&mut t.glyph).layers[*l] =
+                                            babelfont::Layer::default();
+                                        if let Some(fs_val) = stashed_fs {
+                                            layer.format_specific =
+                                                serde_json::from_value::<babelfont::FormatSpecific>(
+                                                    fs_val,
+                                                )
+                                                .expect("validated JSON object converts to FormatSpecific");
+                                        }
                                         Arc::make_mut(&mut t.glyph).layers[*l] = layer;
                                         return true;
+                                    }
+                                }
+                                if let Some(fs_val) = stashed_fs {
+                                    if let Some(lo_mut) = value.as_object_mut() {
+                                        lo_mut.insert("format_specific".to_string(), fs_val);
                                     }
                                 }
                             }
@@ -3857,13 +4061,15 @@ fn set_glyph_slot_path(slot: &mut GlyphSlot, sub: &[PathSeg], value: Value) -> b
                         }
                         "format_specific" => {
                             if value.is_object() {
-                                if let Ok(fs) = serde_json::from_value::<babelfont::FormatSpecific>(
-                                    value.clone(),
-                                ) {
-                                    t.json_flags |= FLAG_EMIT_EMPTY_LAYER_FORMAT_SPECIFIC;
-                                    Arc::make_mut(&mut t.glyph).layers[*l].format_specific = fs;
-                                    return true;
-                                }
+                                // CW-89: Drop old `format_specific` before moving `value` by value.
+                                std::mem::take(
+                                    &mut Arc::make_mut(&mut t.glyph).layers[*l].format_specific,
+                                );
+                                let fs = serde_json::from_value::<babelfont::FormatSpecific>(value)
+                                    .expect("validated JSON object converts to FormatSpecific");
+                                t.json_flags |= FLAG_EMIT_EMPTY_LAYER_FORMAT_SPECIFIC;
+                                Arc::make_mut(&mut t.glyph).layers[*l].format_specific = fs;
+                                return true;
                             }
                         }
                         _ => {}
@@ -5894,5 +6100,74 @@ mod tests {
             !doc.glyph_index.contains_key("A"),
             "CW-84: abort must rebuild glyph_index after placeholder slot"
         );
+    }
+
+    #[cfg(feature = "ydoc")]
+    #[test]
+    fn cw87_split_fs_ydoc_and_layer_replace_match_full_json_parity() {
+        use yrs::{Doc, Map, ReadTxn, Transact, WriteTxn};
+        let glyph_json = serde_json::json!({
+            "name": "A",
+            "category": "Base",
+            "format_specific": {"metric_left": "=H", "fuzz.blob": "glyph-data"},
+            "layers": [{
+                "id": "M1",
+                "width": 600,
+                "master": {"type": "DefaultForMaster", "master": "M1"},
+                "shapes": [{
+                    "id": "s1",
+                    "closed": true,
+                    "nodes": [
+                        {"id": "n1", "x": 10.0, "y": 20.0, "nodetype": "Line", "smooth": false},
+                        {"id": "n2", "x": 110.0, "y": 20.0, "nodetype": "Line", "smooth": false}
+                    ]
+                }],
+                "anchors": [{"id": "a1", "name": "top", "x": 60.0, "y": 500.0}],
+                "format_specific": {"com.schriftgestalt.Glyphs.alignment": 1, "fuzz.layer": "layer-data"}
+            }]
+        });
+        let ydoc = Doc::with_client_id(1);
+        {
+            let mut txn = ydoc.transact_mut();
+            let gmap = txn.get_or_insert_map("glyph");
+            crate::ydoc::sync_glyph_json_into_ymap(&mut txn, &gmap, &glyph_json).unwrap();
+        }
+        let txn = ydoc.transact();
+        let gmap = txn.get_map("glyph").unwrap();
+
+        let mut t1 = Vec::new();
+        let full_val = crate::ydoc_read::from_yglyph_map(&txn, &gmap, &mut t1).unwrap();
+        let mut t2 = Vec::new();
+        let (split_val, g_fs, l_fs, has_g_fs, l_has_fs) =
+            crate::ydoc_read::from_yglyph_map_split_fs(&txn, &gmap, &mut t2).unwrap();
+
+        let slot_full = GlyphSlot::from_value(full_val);
+        let slot_split = GlyphSlot::from_value_with_fs(split_val, g_fs, l_fs, has_g_fs, l_has_fs);
+        assert_eq!(slot_split.to_value(), slot_full.to_value());
+
+        // Also test single-layer prepare + finish replace parity and CW-88 fingerprint.
+        let mut doc = RustDoc::from_value(serde_json::json!({
+            "upm": 1000,
+            "masters": [{"id": "M1", "name": {"dflt": "Regular"}, "location": {}}],
+            "glyphs": [slot_full.to_value()]
+        }))
+        .unwrap();
+        let fp_before = doc.compute_drawing_fingerprint("A", "M1").unwrap();
+        let layers_map = match gmap.get(&txn, "layers") {
+            Some(yrs::types::Value::YMap(m)) => m,
+            _ => panic!("expected layers map"),
+        };
+        let drawing_map = match layers_map.get(&txn, "M1") {
+            Some(yrs::types::Value::YMap(m)) => m,
+            _ => panic!("expected M1 drawing map"),
+        };
+        let (prev_rev, l_idx) = doc.prepare_glyph_layer_replace(0, "M1").unwrap();
+        let mut t3 = Vec::new();
+        let (d_val, d_fs, d_has_fs) =
+            crate::ydoc_read::from_ydrawing_map_split_fs(&txn, &drawing_map, Some("A"), &mut t3)
+                .unwrap();
+        assert!(doc.finish_glyph_layer_replace(0, l_idx, prev_rev, d_val, d_fs, d_has_fs));
+        assert_eq!(doc.compute_drawing_fingerprint("A", "M1").unwrap(), fp_before);
+        assert_eq!(doc.glyphs[0].to_value(), slot_full.to_value());
     }
 }

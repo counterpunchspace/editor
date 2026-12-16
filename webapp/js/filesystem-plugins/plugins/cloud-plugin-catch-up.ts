@@ -727,6 +727,8 @@ export const cloudPluginCatchUpMethods = {
             })
             .catch((error) => {
                 failure = error;
+                const partial = catchUpBatchOutcome(error);
+                if (partial) reachedTail = new Set(partial.succeeded);
                 console.error(
                     '[CloudPlugin] Failed to catch up glyphs outside the live subset:',
                     error
@@ -755,6 +757,8 @@ export const cloudPluginCatchUpMethods = {
                                     target.documentId,
                                     false
                                 );
+                            }
+                            if (hadAgain || !reachedTail.has(target.documentId)) {
                                 const glyphId = glyphIdFromDocumentId(
                                     target.documentId
                                 );

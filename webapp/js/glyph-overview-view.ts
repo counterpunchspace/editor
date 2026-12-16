@@ -2652,7 +2652,7 @@ export class GlyphOverviewView {
             const dims = this.getTileDimensions();
             for (const outline of freshOutlines) {
                 const tile = outline?.name
-                    ? glyphNameToTile.get(outline.name)
+                    ? this.getTileByGlyphName(outline.name)
                     : undefined;
                 if (tile)
                     this.renderTile(tile, outline, dims.width, dims.height);

@@ -6,7 +6,7 @@ use crate::handles::{generate_stable_id, FontHandle, FontOpenOptions};
 use crate::kerning::parse_pair_key;
 use crate::layer::{DirtyReport, FontLayer};
 use crate::metrics::{
-    apply_direct_lsb, apply_direct_rsb, drawing_lsb, drawing_rsb, drawing_station_id,
+    apply_direct_rsb, drawing_lsb, drawing_rsb, drawing_station_id,
     find_station_drawing, round_metric, to_compile_drawing,
 };
 use crate::preflight::{
@@ -936,7 +936,8 @@ impl SessionArena {
         )
     }
 
-    /// 2b. Set drawing `lsb` -> shifts geometry, updates width, eager cascade when `automatics=True`.
+    /// 2b. Set drawing `lsb` -> shifts geometry (and linked background drawing),
+    /// updates width, eager cascade when `automatics=True`.
     pub fn set_drawing_lsb(
         &mut self,
         handle: FontHandle,
@@ -947,16 +948,44 @@ impl SessionArena {
         if !target_lsb.is_finite() {
             return Err(CoreError::InvalidArgument("lsb must be finite".into()));
         }
-        self.mutate_drawing_with_snapshot(
-            handle,
-            "set_drawing_lsb",
-            glyph_name,
-            drawing_id,
-            true,
-            |read_layer, drawing| {
-                apply_direct_lsb(read_layer, drawing, target_lsb);
-            },
-        )
+        let read_layer = self
+            .slot_mut_writable(handle, "set_drawing_lsb")?
+            .layer
+            .clone();
+        let slot = self.slot_mut_writable(handle, "set_drawing_lsb")?;
+        let station_id = {
+            let glyph = slot
+                .layer
+                .get_glyph_mut(glyph_name)
+                .ok_or_else(|| CoreError::GlyphNotFound(glyph_name.to_string()))?;
+            let drawing_idx = glyph
+                .layers
+                .iter()
+                .position(|d| d.id.as_deref() == Some(drawing_id))
+                .ok_or_else(|| CoreError::DrawingNotFound(drawing_id.to_string()))?;
+            let station_id = drawing_station_id(&glyph.layers[drawing_idx]).map(str::to_string);
+            let bg_id = glyph.layers[drawing_idx].background_layer_id.clone();
+            let dx = crate::metrics::apply_direct_lsb_at_y_delta(
+                &read_layer,
+                &mut glyph.layers[drawing_idx],
+                target_lsb,
+                None,
+            );
+            // CW-93: Shift the linked background drawing by the same dx before automatics.
+            if let (Some(bg_id), Some(dx)) = (bg_id, dx) {
+                if let Some(bg) = glyph
+                    .layers
+                    .iter_mut()
+                    .find(|d| d.id.as_deref() == Some(bg_id.as_str()))
+                {
+                    crate::metrics::translate_drawing_contents_x(bg, dx);
+                }
+            }
+            station_id
+        };
+        let seeds = [SmolStr::new(glyph_name)];
+        Self::run_automatics_for_glyphs_preserving_self(slot, &seeds, station_id.as_deref());
+        Ok(())
     }
 
     /// 2c. Set drawing `rsb` -> adjusts width, eager cascade when `automatics=True`.
@@ -2613,6 +2642,59 @@ mod tests {
         arena.apply_delta(h_root, h_fork).expect("CW-62: apply_delta must preserve fork lineage");
         let root_font = arena.materialize_font(h_root, None).unwrap();
         assert_eq!(root_font.glyphs.get("B").unwrap().layers[0].width, 450.0);
+    }
+
+    #[test]
+    fn cw93_set_drawing_lsb_shifts_linked_background_drawing() {
+        use crate::session::{FontOpenOptions, SessionArena};
+        let mut font = babelfont::Font::new();
+        let mut m = babelfont::Master::new("Regular", "m1", babelfont::DesignLocation::new());
+        m.id = "m1".to_string();
+        font.masters.push(m);
+
+        let mut g = babelfont::Glyph::new("A");
+        let mut fg = babelfont::Layer::new(500.0);
+        fg.id = Some("m1".to_string());
+        fg.master = babelfont::LayerType::DefaultForMaster("m1".to_string());
+        fg.background_layer_id = Some("m1_bg".to_string());
+        fg.shapes.push(babelfont::Shape::Path(babelfont::Path {
+            nodes: vec![
+                babelfont::Node { x: 50.0, y: 0.0, nodetype: babelfont::NodeType::Line, smooth: false, id: None, format_specific: Default::default() },
+                babelfont::Node { x: 250.0, y: 0.0, nodetype: babelfont::NodeType::Line, smooth: false, id: None, format_specific: Default::default() },
+                babelfont::Node { x: 250.0, y: 500.0, nodetype: babelfont::NodeType::Line, smooth: false, id: None, format_specific: Default::default() },
+            ],
+            closed: true,
+            ..Default::default()
+        }));
+        let mut bg = babelfont::Layer::new(500.0);
+        bg.id = Some("m1_bg".to_string());
+        bg.master = babelfont::LayerType::AssociatedWithMaster("m1".to_string());
+        bg.is_background = true;
+        bg.shapes.push(babelfont::Shape::Path(babelfont::Path {
+            nodes: vec![
+                babelfont::Node { x: 60.0, y: 10.0, nodetype: babelfont::NodeType::Line, smooth: false, id: None, format_specific: Default::default() },
+                babelfont::Node { x: 260.0, y: 10.0, nodetype: babelfont::NodeType::Line, smooth: false, id: None, format_specific: Default::default() },
+            ],
+            closed: false,
+            ..Default::default()
+        }));
+        g.layers.push(fg);
+        g.layers.push(bg);
+        font.glyphs.push(g);
+
+        let mut arena = SessionArena::new();
+        let h = arena.open_font(font, FontOpenOptions::speculative_clone(true));
+        // Current LSB is 50; target 80 -> dx = +30.
+        arena.set_drawing_lsb(h, "A", "m1", 80.0).unwrap();
+        let out = arena.materialize_font(h, None).unwrap();
+        let out_g = out.glyphs.get("A").unwrap();
+        let bg_layer = out_g.layers.iter().find(|l| l.id.as_deref() == Some("m1_bg")).unwrap();
+        if let babelfont::Shape::Path(p) = &bg_layer.shapes[0] {
+            assert_eq!(p.nodes[0].x, 90.0, "CW-93: background drawing must shift by +30");
+            assert_eq!(p.nodes[1].x, 290.0);
+        } else {
+            panic!("expected path in background drawing");
+        }
     }
 }
 

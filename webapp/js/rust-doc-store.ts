@@ -23,6 +23,17 @@ export type RustDocBackend = typeof webWasm & {
         deleteCount: number,
         itemsJson: string
     ): boolean;
+    yrs_drawing_to_rust_doc?(
+        yrsHandle: number,
+        docHandle: number,
+        glyphIdx: number,
+        drawingId: string
+    ): boolean;
+    doc_compute_drawing_fingerprint?(
+        handle: number,
+        glyphName: string,
+        drawingId: string
+    ): string | undefined | null;
 };
 
 let cachedBackend: RustDocBackend | null = null;
@@ -1384,6 +1395,48 @@ export function spliceArrayDiscard(
     }
     if (deleteCount === undefined) arr.splice(start);
     else arr.splice(start, deleteCount, ...items);
+}
+
+/**
+ * Direct Rust YrsDoc -> RustDocStore single-drawing sync (CW-87).
+ * Returns `null` when the WASM export is unavailable so the caller falls back to JS.
+ */
+export function yrsDrawingToRustDoc(
+    yrsHandle: number,
+    docHandle: number,
+    glyphIdx: number,
+    drawingId: string
+): boolean | null {
+    const backend = getRustDocBackend();
+    if (typeof backend.yrs_drawing_to_rust_doc !== 'function') return null;
+    return backend.yrs_drawing_to_rust_doc(
+        yrsHandle,
+        docHandle,
+        glyphIdx,
+        drawingId
+    );
+}
+
+/**
+ * Compute a drawing's canonical fingerprint directly in RustDocStore without
+ * materializing full glyph/drawing JSON on the JS heap (CW-88).
+ */
+export function computeRustDocDrawingFingerprint(
+    glyphs: unknown,
+    glyphName: string,
+    drawingId: string
+): string | null {
+    const handle = getRustDocHandle(glyphs);
+    if (handle === null) return null;
+    const backend = getRustDocBackend();
+    if (typeof backend.doc_compute_drawing_fingerprint !== 'function')
+        return null;
+    const fp = backend.doc_compute_drawing_fingerprint(
+        handle,
+        glyphName,
+        drawingId
+    );
+    return typeof fp === 'string' && fp.length > 0 ? fp : null;
 }
 
 function writeValueAtPath(

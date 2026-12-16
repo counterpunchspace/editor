@@ -502,6 +502,68 @@ pub fn preflight_delete_glyphs_detailed(
     out
 }
 
+/// CW-88: Compute the exact `"components[...];paths[...];anchors[...]"` drawing
+/// fingerprint directly from a typed `&babelfont::Layer` with zero JSON or
+/// `format_specific` serialization.
+pub fn compute_drawing_fingerprint_from_layer(layer: &babelfont::Layer) -> String {
+    let mut comp_sigs = Vec::new();
+    let mut path_sigs = Vec::new();
+    for shape in &layer.shapes {
+        match shape {
+            babelfont::Shape::Component(c) => {
+                comp_sigs.push(format!("C:{}", c.reference));
+            }
+            babelfont::Shape::Path(p) => {
+                let ntypes: Vec<&'static str> = p
+                    .nodes
+                    .iter()
+                    .map(|n| match n.nodetype {
+                        babelfont::NodeType::Move | babelfont::NodeType::Line => "Line",
+                        babelfont::NodeType::OffCurve => "OffCurve",
+                        babelfont::NodeType::Curve => "Curve",
+                        babelfont::NodeType::QCurve => "QCurve",
+                        babelfont::NodeType::Quartic => "Quartic",
+                        babelfont::NodeType::Hobby => "Hobby",
+                        babelfont::NodeType::Spiro => "Spiro",
+                        babelfont::NodeType::RaphNewSpiral => "RaphNewSpiral",
+                    })
+                    .collect();
+                let closed = if p.closed { "1" } else { "0" };
+                let is_sub = p
+                    .format_specific
+                    .get("fip001-boolean")
+                    .and_then(|v| v.as_str())
+                    == Some("subtraction")
+                    || p.format_specific
+                        .get("com.schriftgestalt.Glyphs.attr")
+                        .and_then(|v| v.as_object())
+                        .and_then(|a| a.get("fip001-boolean"))
+                        .and_then(|v| v.as_str())
+                        == Some("subtraction");
+                let sub_suffix = if is_sub { ":subtraction" } else { "" };
+                path_sigs.push(format!(
+                    "P:{closed}:{}:{}{sub_suffix}",
+                    ntypes.len(),
+                    ntypes.join(",")
+                ));
+            }
+            _ => {}
+        }
+    }
+    let mut anchor_sigs: Vec<String> = layer
+        .anchors
+        .iter()
+        .map(|a| format!("A:{}", a.name))
+        .collect();
+    anchor_sigs.sort();
+    format!(
+        "components[{}];paths[{}];anchors[{}]",
+        comp_sigs.join("|"),
+        path_sigs.join("|"),
+        anchor_sigs.join("|")
+    )
+}
+
 pub fn compute_drawing_fingerprint_from_json(drawing: &serde_json::Value) -> Option<String> {
     let rec = drawing.as_object()?;
     let shapes = rec.get("shapes").and_then(|v| v.as_array());
@@ -1015,5 +1077,78 @@ mod tests {
             matches!(err, CoreError::InvalidArgument(_)),
             "expected InvalidArgument for duplicate rename targets, got: {err:?}"
         );
+    }
+
+    #[test]
+    fn cw88_compute_drawing_fingerprint_from_layer_matches_json_exactly() {
+        let mut layer = babelfont::Layer::new(600.0);
+        layer.id = Some("M1".to_string());
+        layer.shapes.push(babelfont::Shape::Component(babelfont::Component {
+            reference: SmolStr::new("acute"),
+            transform: Default::default(),
+            location: Default::default(),
+            id: None,
+            format_specific: Default::default(),
+        }));
+        let mut p1 = babelfont::Path::default();
+        p1.closed = true;
+        p1.nodes.push(babelfont::Node {
+            x: 0.0,
+            y: 0.0,
+            nodetype: babelfont::NodeType::Move,
+            smooth: false,
+            id: None,
+            format_specific: Default::default(),
+        });
+        p1.nodes.push(babelfont::Node {
+            x: 100.0,
+            y: 0.0,
+            nodetype: babelfont::NodeType::OffCurve,
+            smooth: false,
+            id: None,
+            format_specific: Default::default(),
+        });
+        p1.nodes.push(babelfont::Node {
+            x: 100.0,
+            y: 100.0,
+            nodetype: babelfont::NodeType::Curve,
+            smooth: true,
+            id: None,
+            format_specific: Default::default(),
+        });
+        p1.format_specific.insert(
+            "fip001-boolean".to_string(),
+            serde_json::json!("subtraction"),
+        );
+        layer.shapes.push(babelfont::Shape::Path(p1));
+        let mut p2 = babelfont::Path::default();
+        p2.closed = false;
+        p2.nodes.push(babelfont::Node {
+            x: 10.0,
+            y: 20.0,
+            nodetype: babelfont::NodeType::QCurve,
+            smooth: false,
+            id: None,
+            format_specific: Default::default(),
+        });
+        layer.shapes.push(babelfont::Shape::Path(p2));
+        layer.anchors.push(babelfont::Anchor {
+            x: 200.0,
+            y: 500.0,
+            name: "top".to_string(),
+            id: None,
+            format_specific: Default::default(),
+        });
+        layer.anchors.push(babelfont::Anchor {
+            x: 200.0,
+            y: 0.0,
+            name: "bottom".to_string(),
+            id: None,
+            format_specific: Default::default(),
+        });
+        let json_val = serde_json::to_value(&layer).unwrap();
+        let expected = compute_drawing_fingerprint_from_json(&json_val).unwrap();
+        let actual = compute_drawing_fingerprint_from_layer(&layer);
+        assert_eq!(actual, expected);
     }
 }

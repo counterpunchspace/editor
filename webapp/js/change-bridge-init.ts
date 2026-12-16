@@ -24,6 +24,7 @@ import {
     cloneJsonValue,
     Font,
     isDeepEqual,
+    parseFeatureVariationGlyphName,
     withSuppressedModelRecording
 } from './babelfont-model';
 import {
@@ -1049,16 +1050,23 @@ function refreshLiveTextRunAdvances(
     }
 }
 
+function unwrapAuthoringGlyphName(
+    name: string | null | undefined
+): string | null {
+    if (!name || name === 'undefined') return null;
+    return parseFeatureVariationGlyphName(name)?.baseName ?? name;
+}
+
 function getActiveEditedGlyphName(): string | null {
     const gc = window.glyphCanvas;
     const stackGlyphName = gc?.outlineEditor?.active
         ? gc.outlineEditor.parseGlyphStack()?.slice(-1)[0]?.glyphName
         : null;
     const currentGlyphName = gc?.getCurrentGlyphName?.();
-    if (stackGlyphName) return stackGlyphName;
+    if (stackGlyphName) return unwrapAuthoringGlyphName(stackGlyphName);
     if (currentGlyphName && currentGlyphName !== 'undefined')
-        return currentGlyphName;
-    return stackGlyphName ?? null;
+        return unwrapAuthoringGlyphName(currentGlyphName);
+    return unwrapAuthoringGlyphName(stackGlyphName);
 }
 
 /**
@@ -2904,7 +2912,9 @@ export async function handleCommittedChangeRefresh(
         const changedGlyphNames = collectChangedGlyphNamesFromEntries(entries);
         const parsedStack =
             window.glyphCanvas?.outlineEditor?.parseGlyphStack?.() || [];
-        const openRootGlyphName = parsedStack[0]?.glyphName ?? null;
+        const openRootGlyphName = unwrapAuthoringGlyphName(
+            parsedStack[0]?.glyphName ?? null
+        );
         let isUnrelatedGlyphOnlyCommit = false;
         if (
             changedGlyphNames.size > 0 &&
@@ -3006,7 +3016,9 @@ export async function handleCommittedChangeRefresh(
             workerSyncAllowsPipeline &&
             (activePendingUnifiedWorkerBatches?.size ?? 0) === 0 &&
             workerCacheAllowsPipeline &&
-            window.fontCompilation?.hasWorkerCacheDocument?.() === true &&
+            (window.fontCompilation?.hasWorkerCacheDocument?.() === true ||
+                window.fontCompilation?.canPipelineBehindPostedSyncSharedFont?.() ===
+                    true) &&
             typeof window.fontCompilation?.isSharedMemoryUnifiedMode ===
                 'function' &&
             window.fontCompilation.isSharedMemoryUnifiedMode() === true;

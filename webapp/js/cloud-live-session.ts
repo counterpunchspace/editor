@@ -1377,9 +1377,7 @@ export class CloudLiveSession {
                     documentId !== FONT_CORE_DOCUMENT_ID &&
                     !this._liveOrConnectingAdapter(documentId)
                 ) {
-                    void this._connectDocument(documentId, {
-                        loadRoomState: isLayoutDocumentId(documentId)
-                    });
+                    void this._connectAndCatchUpLayoutRoom(documentId);
                 }
             }
             this._pumpHttpPublishQueue();
@@ -3209,6 +3207,15 @@ export class CloudLiveSession {
                         this._httpPublishedGlyphIdsNeedingCatchUp.add(
                             documentId
                         );
+                        const glyphId = documentId.startsWith('glyph:')
+                            ? documentId.slice('glyph:'.length)
+                            : null;
+                        const expectedRevision = glyphId
+                            ? this._options.bridge
+                                  .listGlyphRevisionTokens?.()
+                                  ?.find((t) => t?.glyphId === glyphId)
+                                  ?.revision
+                            : undefined;
                         void this.catchUpDocuments([{ documentId }], {
                             includeLiveDocuments: false,
                             matchCoreRevision: false
@@ -3218,6 +3225,12 @@ export class CloudLiveSession {
                                     this._httpPublishedGlyphIdsNeedingCatchUp.delete(
                                         documentId
                                     );
+                                    if (glyphId && expectedRevision) {
+                                        this._options.bridge.noteGlyphRevisionFetched?.(
+                                            glyphId,
+                                            expectedRevision
+                                        );
+                                    }
                                 }
                             })
                             .catch(() => undefined);
@@ -3475,24 +3488,28 @@ export class CloudLiveSession {
                 latest?.kind === 'draining'
             )
                 return;
-            void this._connectDocument(documentId, {
-                loadRoomState: isLayoutDocumentId(documentId)
-            }).then(() => {
-                const adapter = this._liveAdapterOfState(
-                    this._transportStates.get(documentId)
-                );
-                if (
-                    isLayoutDocumentId(documentId) &&
-                    adapter &&
-                    adapter.didBootstrapRoomState?.() !== true
-                )
-                    this._catchUpJoinedLayoutRooms([documentId]);
-            });
+            void this._connectAndCatchUpLayoutRoom(documentId);
         }, cloudReconnectDelayMs(attempt));
         if (timer) {
             retryState.retryTimer = timer;
             this._transportStates.set(documentId, retryState);
         }
+    }
+    private _connectAndCatchUpLayoutRoom(documentId: string): Promise<void> {
+        const isLayout = isLayoutDocumentId(documentId);
+        return this._connectDocument(documentId, {
+            loadRoomState: isLayout
+        }).then(() => {
+            const adapter = this._liveAdapterOfState(
+                this._transportStates.get(documentId)
+            );
+            if (
+                isLayout &&
+                adapter &&
+                adapter.didBootstrapRoomState?.() !== true
+            )
+                this._catchUpJoinedLayoutRooms([documentId]);
+        });
     }
     /**
      * Open `documentId`'s room socket. `loadRoomState` loads the room's own
@@ -4876,35 +4893,41 @@ export class CloudLiveSession {
                 }
             }
         }
+        const settleSucceeded = (ids: Iterable<string>): void => {
+            for (const documentId of ids) {
+                this._httpPublishedGlyphIdsNeedingCatchUp.delete(documentId);
+                // CT-42: A glyph brought to the room's tail here holds
+                // every write up to the pre-fetch feed revision (even when
+                // a concurrent writer's stamp won in the Y.Doc), so settle
+                // its awaiting-fetch entry without clearing any newer
+                // revision that arrived while catch-up was in flight.
+                const glyphId = documentId.startsWith('glyph:')
+                    ? documentId.slice('glyph:'.length)
+                    : null;
+                const expectedRevision = expectedRevisionByDoc.get(documentId);
+                if (glyphId && expectedRevision) {
+                    this._options.bridge.noteGlyphRevisionFetched?.(
+                        glyphId,
+                        expectedRevision
+                    );
+                }
+            }
+        };
         try {
             if (glyphTargets.length) {
                 // Reconnect must pull the room's glyph bytes. A matching
                 // local revision token can still sit on a stale outline
                 // when the peer missed the live update while offline.
-                const succeeded = await this.catchUpDocuments(glyphTargets, {
-                    includeLiveDocuments: true,
-                    matchCoreRevision: false
-                });
-                for (const documentId of succeeded) {
-                    this._httpPublishedGlyphIdsNeedingCatchUp.delete(
-                        documentId
-                    );
-                    // CT-42: A glyph brought to the room's tail here holds
-                    // every write up to the pre-fetch feed revision (even when
-                    // a concurrent writer's stamp won in the Y.Doc), so settle
-                    // its awaiting-fetch entry without clearing any newer
-                    // revision that arrived while catch-up was in flight.
-                    const glyphId = documentId.startsWith('glyph:')
-                        ? documentId.slice('glyph:'.length)
-                        : null;
-                    const expectedRevision =
-                        expectedRevisionByDoc.get(documentId);
-                    if (glyphId && expectedRevision) {
-                        this._options.bridge.noteGlyphRevisionFetched?.(
-                            glyphId,
-                            expectedRevision
-                        );
-                    }
+                try {
+                    const succeeded = await this.catchUpDocuments(glyphTargets, {
+                        includeLiveDocuments: true,
+                        matchCoreRevision: false
+                    });
+                    settleSucceeded(succeeded);
+                } catch (error) {
+                    const partial = catchUpBatchOutcome(error)?.succeeded;
+                    if (partial?.length) settleSucceeded(partial);
+                    throw error;
                 }
             }
             if (
