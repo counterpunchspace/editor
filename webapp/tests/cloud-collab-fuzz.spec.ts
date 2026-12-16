@@ -37398,7 +37398,7 @@ test.describe('cloud collaboration fuzz', () => {
                         const bridge = w.patchSyncEngine;
                         bridge.beginTransaction(
                             'FH-40 add temp component o',
-                            null,
+                            compName,
                             {
                                 compileChangeSource: 'component-property',
                                 compileEditType: null
@@ -37481,11 +37481,16 @@ test.describe('cloud collaboration fuzz', () => {
                         isEditingComponent: true,
                         currentGlyphName: 'o'
                     });
-                    await o2Page.evaluate(async () => {
+                    await o2Page.evaluate(async (compName) => {
                         const w = window as any;
-                        await w.runBridgeUndoRedo?.('undo');
+                        await w.runBridgeUndoRedo?.(
+                            'undo',
+                            compName,
+                            compName,
+                            'M1'
+                        );
                         await w.patchSyncEngine?.waitForPendingCloudCommits?.();
-                    });
+                    }, compositeGlyph);
                     await expect
                         .poll(
                             () =>
