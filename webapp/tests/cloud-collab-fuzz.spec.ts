@@ -27586,11 +27586,19 @@ test.describe('cloud collaboration fuzz', () => {
                         )
                         .toBe(varSetup!.n1X + 6);
 
-                    await mainPage.evaluate(async () => {
-                        const w = window as any;
-                        await w.runBridgeUndoRedo?.('undo');
-                        await w.patchSyncEngine?.waitForPendingCloudCommits?.();
-                    });
+                    await mainPage.evaluate(
+                        async ({ drawingId }) => {
+                            const w = window as any;
+                            await w.runBridgeUndoRedo?.(
+                                'undo',
+                                'p.feaVar.0',
+                                'p.feaVar.0',
+                                drawingId
+                            );
+                            await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                        },
+                        { drawingId: varSetup!.varDrawingId }
+                    );
                     const afterUndo = await mainPage.evaluate(
                         ({ drawingId, pathIdx }) => {
                             const d = (window as any).currentFontModel
@@ -27616,11 +27624,19 @@ test.describe('cloud collaboration fuzz', () => {
                         n1X: varSetup!.n1X + 6
                     });
 
-                    await mainPage.evaluate(async () => {
-                        const w = window as any;
-                        await w.runBridgeUndoRedo?.('redo');
-                        await w.patchSyncEngine?.waitForPendingCloudCommits?.();
-                    });
+                    await mainPage.evaluate(
+                        async ({ drawingId }) => {
+                            const w = window as any;
+                            await w.runBridgeUndoRedo?.(
+                                'redo',
+                                'p.feaVar.0',
+                                'p.feaVar.0',
+                                drawingId
+                            );
+                            await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                        },
+                        { drawingId: varSetup!.varDrawingId }
+                    );
                     const afterRedo = await mainPage.evaluate(
                         ({ drawingId, pathIdx }) => {
                             const d = (window as any).currentFontModel
