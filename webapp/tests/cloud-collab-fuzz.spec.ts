@@ -25531,6 +25531,25 @@ test.describe('cloud collaboration fuzz', () => {
                     release403 = r;
                 });
                 let viewerTokenIntercepted = false;
+                let revokedTokenHits = 0;
+                const o2RevokedTokenHandler = async (route: any) => {
+                    try {
+                        if (route.request().method() === 'OPTIONS') {
+                            await route.fallback();
+                            return;
+                        }
+                        revokedTokenHits += 1;
+                        await route.fulfill({
+                            status: 403,
+                            contentType: 'application/json',
+                            body: JSON.stringify({ error: 'Access revoked' })
+                        });
+                    } catch (err) {
+                        if (!isBenignDemotionRouteError(err)) {
+                            throw err;
+                        }
+                    }
+                };
                 let mouseDown = false;
                 let aWidthBefore = 0;
                 const isBenignDemotionRouteError = (err: unknown) => {
@@ -26144,6 +26163,13 @@ test.describe('cloud collaboration fuzz', () => {
                         lostCalls: 0,
                         readOnlyCalls: 0
                     });
+                    // FG-2 (Cycle 92): mount 403 /room-token handler BEFORE
+                    // unrouting viewer-token handler so no in-flight 401 retry
+                    // can fetch an editor token and trigger CT-53 promotion.
+                    await o2Page.route(
+                        '**/api/cloud/assets/*/room-token*',
+                        o2RevokedTokenHandler
+                    );
                 } finally {
                     release403();
                     if (mouseDown) {
@@ -26152,30 +26178,6 @@ test.describe('cloud collaboration fuzz', () => {
                     }
                     await o2Page
                         .unroute('**/live*', o2Live403Handler)
-                        .catch(() => {});
-                    // Wait for any in-flight /room-token refresh from role
-                    // demotion to settle while the viewer intercept is still
-                    // active so CT-53 does not promote O2 back to editor and
-                    // drain the preserved WAL row before the 403 access-revoked
-                    // check below.
-                    await expect
-                        .poll(
-                            () =>
-                                o2Page
-                                    .evaluate(
-                                        () =>
-                                            (window as any).cloudPlugin
-                                                ?._liveSession
-                                                ?._credentialRefreshState
-                                                ?.kind ?? 'idle'
-                                    )
-                                    .catch(() => 'idle'),
-                            {
-                                timeout: 15000,
-                                intervals: [25, 50, 100, 200]
-                            }
-                        )
-                        .toBe('idle')
                         .catch(() => {});
                     await o2Page
                         .unroute(
@@ -26188,33 +26190,12 @@ test.describe('cloud collaboration fuzz', () => {
                     live403Left === 0 && viewerTokenIntercepted,
                     'role demotion (FG-4): both HTTP 403 and /room-token viewer-role intercepts fired'
                 ).toBe(true);
-                // FG-2 (Cycle 92): terminal 403 `/room-token` → `access-revoked`
-                // lifecycle, WS halt, `resumeAfterSignIn()` no-op, & WAL preservation.
                 record(
                     'access-revoked terminal 403 (FG-2): O2 /room-token 403 → access-revoked lifecycle, stopped WS, resumeAfterSignIn() no-op, WAL preserved'
                 );
-                let revokedTokenHits = 0;
-                const o2RevokedTokenHandler = async (route: any) => {
-                    try {
-                        if (route.request().method() === 'OPTIONS') {
-                            await route.fallback();
-                            return;
-                        }
-                        revokedTokenHits += 1;
-                        await route.fulfill({
-                            status: 403,
-                            contentType: 'application/json',
-                            body: JSON.stringify({ error: 'Access revoked' })
-                        });
-                    } catch (err) {
-                        if (!isBenignDemotionRouteError(err)) {
-                            throw err;
-                        }
-                    }
-                };
                 // Ensure any in-flight credential refresh from the preceding
-                // role-demotion phase settles before mounting the terminal 403
-                // `/room-token` intercept so `_refreshCredentialsOnce` starts a
+                // role-demotion phase settles before triggering the terminal 403
+                // `/room-token` check so `_refreshCredentialsOnce` starts a
                 // fresh request instead of joining the prior refresh (FH-211b).
                 await expect
                     .poll(
@@ -26233,10 +26214,6 @@ test.describe('cloud collaboration fuzz', () => {
                         }
                     )
                     .toBe('idle');
-                await o2Page.route(
-                    '**/api/cloud/assets/*/room-token*',
-                    o2RevokedTokenHandler
-                );
                 try {
                     // FH-217c: A background credential refresh can start in the
                     // ~1ms window between the idle poll above and route() mount.
