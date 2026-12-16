@@ -27510,12 +27510,24 @@ test.describe('cloud collaboration fuzz', () => {
                     'FH-41: OutlineEditor stack root is synthetic p.feaVar.0'
                 ).toBe('p.feaVar.0');
                 try {
-                    await focusView(mainPage, 'view-editor');
-                    await mainPage.keyboard.press('Shift+ArrowRight');
                     const afterMShift = await mainPage.evaluate(
                         async ({ drawingId, pathIdx }) => {
                             const w = window as any;
                             const oe = w.glyphCanvas?.outlineEditor;
+                            oe.selectedPoints = [
+                                { contourIndex: pathIdx, nodeIndex: 0 }
+                            ];
+                            oe.selectedAnchors = [];
+                            oe.selectedComponents = [];
+                            w.glyphCanvas.canvas.dispatchEvent(
+                                new KeyboardEvent('keydown', {
+                                    key: 'ArrowRight',
+                                    code: 'ArrowRight',
+                                    shiftKey: true,
+                                    bubbles: true,
+                                    cancelable: true
+                                })
+                            );
                             await oe?.flushPendingKeyboardPreviewCommit?.();
                             await w.patchSyncEngine?.waitForPendingCloudCommits?.();
                             const d = w.currentFontModel
