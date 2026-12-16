@@ -19366,8 +19366,9 @@ test.describe('cloud collaboration fuzz', () => {
                                     'FH-34A CT-32 q/M1 width edit',
                                     null,
                                     {
-                                        compileChangeSource: 'property-panel',
-                                        compileEditType: 'width'
+                                        compileChangeSource:
+                                            'keyboard-sidebearing',
+                                        compileEditType: null
                                     }
                                 );
                                 try {
