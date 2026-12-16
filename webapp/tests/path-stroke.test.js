@@ -226,4 +226,99 @@ describe('Glyphs 3 path stroking', () => {
         drawing.paths[0].stroke.clear();
         expect(drawing.paths[0].stroke.enabled).toBe(false);
     });
+
+    test('Glyphs 4 Node.penPoints layer on top of Path.stroke with incoming-segment ownership', () => {
+        const font = Font.fromData({
+            upm: 1000,
+            axes: [],
+            masters: [{ id: 'm1', name: 'Regular', location: {} }],
+            glyphs: [
+                {
+                    name: 'A',
+                    exported: true,
+                    layers: [
+                        {
+                            width: 500,
+                            master: { type: 'DefaultForMaster', master: 'm1' },
+                            shapes: [
+                                {
+                                    nodes: [
+                                        { x: 100, y: 100, nodetype: 'Line' },
+                                        { x: 400, y: 100, nodetype: 'Line' }
+                                    ],
+                                    closed: false
+                                }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        });
+        const path = font.glyphs[0].drawings[0].shapes[0].asPath();
+        const n1 = path.nodes[1];
+
+        expect(n1.penPoint).toBeNull();
+        expect(n1.penPoints).toEqual([]);
+
+        // Glyphs 4: pen points require base path.stroke (Kontur) and live on the segment's end node
+        const ppStart = n1.addPenPoint({
+            t: 0,
+            width: 80,
+            height: 20,
+            angle: 30
+        });
+        const ppEnd = n1.addPenPoint({
+            t: 1,
+            width: 80,
+            height: 20,
+            angle: 30,
+            progIn: 0.5,
+            progOut: 1.5
+        });
+        expect(n1.penPoint).not.toBeNull();
+        expect(ppStart.width).toBe(80);
+        expect(ppStart.height).toBe(20);
+        expect(ppStart.angle).toBe(30);
+        expect(ppEnd.width).toBe(80);
+        expect(ppEnd.progIn).toBeCloseTo(0.5, 4);
+        expect(ppEnd.progOut).toBeCloseTo(1.5, 4);
+
+        const readNodes = () =>
+            path.nodes.map((n) => ({
+                x: n.x,
+                y: n.y,
+                nodetype: n.nodetype,
+                format_specific: n.format_specific
+            }));
+
+        // Without path.stroke.width > 0, expansion returns null (matches Glyphs 4 Kontur=0)
+        expect(
+            expandStrokedPathContours(readNodes(), false, path.format_specific)
+        ).toBeNull();
+
+        // Enable base path.stroke alongside penPoints (no mutual exclusion!)
+        path.stroke.width = 40;
+        expect(path.stroke.enabled).toBe(true);
+
+        const out = expandStrokedPathContours(
+            readNodes(),
+            false,
+            path.format_specific
+        );
+        expect(out).toHaveLength(1);
+        const b = bboxOf(out);
+        expect(b.x0).toBeCloseTo(80, 0);
+        expect(b.x1).toBeCloseTo(420, 0);
+        expect(b.y0).toBeCloseTo(65.36, 0);
+        expect(b.y1).toBeCloseTo(134.64, 0);
+
+        // Mid-segment swell and removal
+        const mid = n1.addPenPoint({ t: 0.5, width: 140 });
+        expect(n1.penPoints).toHaveLength(3);
+        expect(mid.t).toBeCloseTo(0.5, 4);
+        mid.remove();
+        expect(n1.penPoints).toHaveLength(2);
+        n1.clearPenPoints();
+        expect(n1.penPoints).toHaveLength(0);
+    });
 });

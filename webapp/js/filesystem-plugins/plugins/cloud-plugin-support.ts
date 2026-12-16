@@ -776,6 +776,12 @@ export async function flushPendingCloudSaveMutations(): Promise<void> {
         window as Window & {
             glyphCanvas?: {
                 flushLiveKerningPreview?: () => void;
+                editorTabs?: {
+                    flushToFont?: (options?: {
+                        markDirty?: boolean;
+                        force?: boolean;
+                    }) => boolean;
+                };
                 outlineEditor?: {
                     flushPendingKeyboardPreviewCommit?: () => Promise<void>;
                 };
@@ -783,6 +789,7 @@ export async function flushPendingCloudSaveMutations(): Promise<void> {
         }
     ).glyphCanvas;
     glyphCanvas?.flushLiveKerningPreview?.();
+    glyphCanvas?.editorTabs?.flushToFont?.({ force: true });
     await glyphCanvas?.outlineEditor?.flushPendingKeyboardPreviewCommit?.();
 }
 

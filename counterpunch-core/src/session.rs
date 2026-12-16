@@ -1336,6 +1336,57 @@ impl SessionArena {
         )
     }
 
+    /// Replace or clear Glyphs 4 `penPoints` on a `Node` (`userData.penPoints`).
+    pub fn set_node_pen_points_json(
+        &mut self,
+        handle: FontHandle,
+        glyph_name: &str,
+        drawing_id: &str,
+        shape_index: usize,
+        node_index: usize,
+        pen_points_json: Option<&str>,
+    ) -> CoreResult<()> {
+        let parsed: Vec<serde_json::Value> = match pen_points_json {
+            None => Vec::new(),
+            Some(s) => serde_json::from_str(s).map_err(|e| {
+                CoreError::InvalidArgument(format!("invalid penPoints JSON: {e}"))
+            })?,
+        };
+        self.mutate_drawing(
+            handle,
+            "set_node_pen_points",
+            glyph_name,
+            drawing_id,
+            false,
+            |drawing| {
+                let path = Self::find_path_mut(drawing, shape_index)?;
+                let node = path.nodes.get_mut(node_index).ok_or_else(|| {
+                    CoreError::NodeNotFound(format!("node index {node_index}"))
+                })?;
+                let ud_key = crate::expand_strokes::GLYPHS_USER_DATA_KEY;
+                let pp_key = crate::expand_strokes::PEN_POINTS_KEY;
+                let mut ud = node
+                    .format_specific
+                    .get(ud_key)
+                    .and_then(|v| v.as_object())
+                    .cloned()
+                    .unwrap_or_default();
+                if parsed.is_empty() {
+                    ud.remove(pp_key);
+                } else {
+                    ud.insert(pp_key.to_string(), serde_json::Value::Array(parsed));
+                }
+                if ud.is_empty() {
+                    node.format_specific.remove(ud_key);
+                } else {
+                    node.format_specific
+                        .insert(ud_key.to_string(), serde_json::Value::Object(ud));
+                }
+                Ok(())
+            },
+        )
+    }
+
     /// Update decomposed transform fields (`translation`, `scale`, `rotation`, `skew`)
     /// on a `Component` shape.
     #[allow(clippy::too_many_arguments)]

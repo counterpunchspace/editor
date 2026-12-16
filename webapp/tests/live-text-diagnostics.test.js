@@ -75,4 +75,36 @@ describe('live text diagnostics', () => {
             window.removeEventListener('liveTextDiagnosticsRecorded', recorded);
         }
     });
+
+    test('skips high-frequency canvas.render snapshots on large runs in dev mode', () => {
+        window.isDevelopment = () => true;
+        window.isTest = () => false;
+        const largeGlyphs = Array.from({ length: 500 }, () => ({
+            ax: 500,
+            dx: 0
+        }));
+
+        recordLiveTextDiagnostic('canvas.render', {
+            textBuffer: 'a'.repeat(500),
+            selectedGlyphIndex: -1,
+            glyphNameBuffer: Array(500).fill('a'),
+            shapedGlyphs: largeGlyphs
+        });
+        expect(window.__liveTextDiagnostics.entries).toHaveLength(0);
+
+        // Non-render diagnostics still record with capped glyph snapshot + exact totalAdvance
+        recordLiveTextDiagnostic('text.reshape.completed', {
+            textBuffer: 'a'.repeat(500),
+            selectedGlyphIndex: -1,
+            glyphNameBuffer: Array(500).fill('a'),
+            shapedGlyphs: largeGlyphs
+        });
+        expect(window.__liveTextDiagnostics.entries).toHaveLength(1);
+        expect(window.__liveTextDiagnostics.entries[0].totalAdvance).toBe(
+            250000
+        );
+        expect(
+            window.__liveTextDiagnostics.entries[0].glyphs.length
+        ).toBeLessThanOrEqual(120);
+    });
 });

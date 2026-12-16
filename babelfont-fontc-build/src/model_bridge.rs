@@ -547,6 +547,11 @@ pub fn doc_meta_revision(handle: u32) -> f64 {
 }
 
 #[wasm_bindgen]
+pub fn doc_topology_revision(handle: u32) -> f64 {
+    with_doc(handle, |d| d.topology_revision as f64).unwrap_or(0.0)
+}
+
+#[wasm_bindgen]
 pub fn doc_get_path_json(handle: u32, path_json: &str) -> Result<String, JsValue> {
     let segs = parse_path_segs(path_json)?;
     with_doc_result(handle, String::new, |doc| {

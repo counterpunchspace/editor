@@ -12,6 +12,7 @@ import {
     viewportScaleToPointSize
 } from './point-size';
 import { showScreenCalibrationDialog } from './screen-calibration-dialog';
+import { editorTabsMenuControl } from './editor-tabs-menu';
 
 const ALIGN_BAR_WIDTHS = [14, 10, 14, 8];
 const ALIGN_BAR_XS: Record<TextAlign, number[]> = {
@@ -68,22 +69,52 @@ function restoreCanvasAfterTextLayoutField(
     }, 0);
 }
 
-function createNumericLayoutField(config: {
+export function createPointSizeActionButton(config: {
+    id?: string;
+    icon: string;
+    label: string;
+    onClick: () => void;
+}): HTMLButtonElement {
+    const button = document.createElement('button');
+    button.type = 'button';
+    if (config.id) {
+        button.id = config.id;
+    }
+    button.className = 'text-layout-calibrate-btn';
+    button.setAttribute('aria-label', config.label);
+    button.title = config.label;
+    button.innerHTML = iconLabelHtml(config.icon);
+    button.addEventListener('click', (event) => {
+        event.stopPropagation();
+        config.onClick();
+    });
+    return button;
+}
+
+export function createNumericLayoutField(config: {
     id: string;
     label: string;
     icon: string;
     value: string;
     suffix: string;
+    inputClassName?: string;
     commit: (input: HTMLInputElement) => void;
     getValue: () => number;
     applyValue: (value: number, input: HTMLInputElement) => void;
-    extra?: HTMLElement;
-}): HTMLDivElement {
+    extra?: HTMLElement | HTMLElement[];
+}): {
+    field: HTMLDivElement;
+    input: HTMLInputElement;
+    arrowInput: ArrowAdjustableTextInput;
+} {
     const field = document.createElement('div');
     field.className = 'view-title-field text-layout-field';
+    const inputClass = config.inputClassName
+        ? `text-layout-input ${config.inputClassName}`
+        : 'text-layout-input';
     field.innerHTML =
         `<label class="text-layout-icon-label" for="${config.id}" title="${config.label}" aria-label="${config.label}">${iconLabelHtml(config.icon)}</label>` +
-        `<input id="${config.id}" type="text" inputmode="decimal" class="text-layout-input" aria-label="${config.label}" title="${config.label}">` +
+        `<input id="${config.id}" type="text" inputmode="decimal" class="${inputClass}" aria-label="${config.label}" title="${config.label}">` +
         `<span class="text-layout-suffix">${config.suffix}</span>`;
     const input = field.querySelector('input') as HTMLInputElement;
     input.value = config.value;
@@ -106,13 +137,24 @@ function createNumericLayoutField(config: {
         commit();
         restoreCanvasAfterTextLayoutField(arrowInput, event.relatedTarget);
     });
-    if (config.extra) field.appendChild(config.extra);
-    return field;
+    if (config.extra) {
+        const extras = Array.isArray(config.extra)
+            ? config.extra
+            : [config.extra];
+        for (const extraEl of extras) {
+            field.appendChild(extraEl);
+        }
+    }
+    return { field, input, arrowInput };
 }
 
 export class TextLayoutControls {
     section: HTMLElement | null = null;
+    private lineHeightInput: HTMLInputElement | null = null;
     private pointSizeInput: HTMLInputElement | null = null;
+    private addPreviewSplitButton: HTMLButtonElement | null = null;
+    private arrowInput: ArrowAdjustableTextInput | null = null;
+    private pointSizeArrowInput: ArrowAdjustableTextInput | null = null;
     private listenersBound = false;
 
     constructor() {
@@ -159,6 +201,15 @@ export class TextLayoutControls {
         }
     }
 
+    syncPreviewSplitButton(): void {
+        const button = this.addPreviewSplitButton;
+        if (!button) {
+            return;
+        }
+        const panelCount = window.glyphCanvas?.previewSplit?.panelCount() ?? 1;
+        button.hidden = panelCount >= 2;
+    }
+
     applyPointSize(pointSize: number): void {
         const scale = pointSizeToViewportScale(
             pointSize,
@@ -170,10 +221,14 @@ export class TextLayoutControls {
     }
 
     createSection(): HTMLElement {
+        const host = document.getElementById('editor-text-layout');
+        if (host && !host.querySelector('#editor-tabs-dropdown-btn')) {
+            host.appendChild(editorTabsMenuControl.createTriggerButton());
+        }
         const section = document.createElement('div');
         section.id = 'glyph-text-layout-section';
         this.section = section;
-        document.getElementById('editor-text-layout')?.appendChild(section);
+        host?.appendChild(section);
         this.render();
         return section;
     }
@@ -190,7 +245,7 @@ export class TextLayoutControls {
         const pointSize = this.currentPointSize();
 
         const temp = document.createElement('div');
-        const lineHeightField = createNumericLayoutField({
+        const lineHeightSpec = createNumericLayoutField({
             id: 'glyph-line-height-input',
             label: 'Line height',
             icon: 'format_line_spacing',
@@ -219,24 +274,32 @@ export class TextLayoutControls {
                 );
             }
         });
+        this.arrowInput = lineHeightSpec.arrowInput;
 
-        const calibrateButton = document.createElement('button');
-        calibrateButton.type = 'button';
-        calibrateButton.className = 'text-layout-calibrate-btn';
-        calibrateButton.setAttribute('aria-label', 'Calibrate screen');
-        calibrateButton.title = 'Calibrate screen';
-        calibrateButton.innerHTML = iconLabelHtml('straighten');
-        calibrateButton.addEventListener('click', () =>
-            showScreenCalibrationDialog()
-        );
+        const calibrateButton = createPointSizeActionButton({
+            icon: 'straighten',
+            label: 'Calibrate screen',
+            onClick: () => showScreenCalibrationDialog()
+        });
+        const addPreviewButton = createPointSizeActionButton({
+            id: 'glyph-preview-split-add-btn',
+            icon: 'add',
+            label: 'Add preview panel',
+            onClick: () => {
+                window.glyphCanvas?.previewSplit?.addPanel();
+            }
+        });
+        addPreviewButton.hidden =
+            (window.glyphCanvas?.previewSplit?.panelCount() ?? 1) >= 2;
 
-        const pointSizeField = createNumericLayoutField({
+        const pointSizeSpec = createNumericLayoutField({
             id: 'glyph-point-size-input',
             label: 'Point size',
             icon: 'format_size',
             value: pointSize === null ? '' : formatPointSize(pointSize),
             suffix: 'pt',
-            extra: calibrateButton,
+            inputClassName: 'text-layout-point-size-input',
+            extra: [calibrateButton, addPreviewButton],
             getValue: () => this.currentPointSize() ?? 12,
             commit: (input) => {
                 const parsed = parsePointSize(input.value);
@@ -261,7 +324,8 @@ export class TextLayoutControls {
                 }
             }
         });
-        temp.append(lineHeightField, pointSizeField);
+        this.pointSizeArrowInput = pointSizeSpec.arrowInput;
+        temp.append(lineHeightSpec.field, pointSizeSpec.field);
 
         const alignRow = document.createElement('div');
         alignRow.className = 'text-layout-align';
@@ -312,9 +376,16 @@ export class TextLayoutControls {
                 return;
             }
             this.section.replaceChildren(...Array.from(temp.childNodes));
+            this.lineHeightInput = this.section.querySelector(
+                '#glyph-line-height-input'
+            );
             this.pointSizeInput = this.section.querySelector(
                 '#glyph-point-size-input'
             );
+            this.addPreviewSplitButton = this.section.querySelector(
+                '#glyph-preview-split-add-btn'
+            );
+            this.syncPreviewSplitButton();
         });
     }
 }

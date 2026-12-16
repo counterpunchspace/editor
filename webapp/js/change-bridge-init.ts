@@ -811,6 +811,16 @@ function kerningHintFromPath(path: string): CommittedCompileEditType {
     return null;
 }
 
+function isEditorTabsFormatSpecificPath(path: string | undefined): boolean {
+    if (!path) return false;
+    const segments = getPathSegments(path);
+    if (segments[0] !== 'format_specific' || segments.length < 2) return false;
+    return (
+        segments[1] === 'com.counterpunch.tabs' ||
+        segments[1] === 'com.schriftgestalt.Glyphs.displayStrings'
+    );
+}
+
 function collectNonGlyphChangeHints(
     entries: ChangeLogEntry[]
 ): NonGlyphChangeHint[] {
@@ -820,7 +830,10 @@ function collectNonGlyphChangeHints(
         if (
             path === 'glyphRevisions' ||
             path.startsWith('glyphRevisions.') ||
-            path === FONT_DEPS_ENTRY_PATH
+            path === FONT_DEPS_ENTRY_PATH ||
+            isEditorTabsFormatSpecificPath(path) ||
+            entry.compileChangeSource === 'editor-tabs' ||
+            entry.compileChangeSource === 'editor-tabs-passive'
         ) {
             // The worker still applies it, so its copy has no gap; no
             // compile cache reads these keys.
@@ -3539,7 +3552,10 @@ function initializeBridge(detail: FontModelReadyDetail): void {
         const entries = allEntries.filter(
             (entry) =>
                 entry.path !== FONT_DEPS_ENTRY_PATH &&
-                !isGlyphRevisionPath(entry.path)
+                !isGlyphRevisionPath(entry.path) &&
+                !isEditorTabsFormatSpecificPath(entry.path) &&
+                entry.compileChangeSource !== 'editor-tabs' &&
+                entry.compileChangeSource !== 'editor-tabs-passive'
         );
         const skipped = allEntries.length > 0 && entries.length === 0;
         if (!skipped) markAutoQaGlyphsFromCommittedEntries(entries);

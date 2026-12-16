@@ -42,6 +42,7 @@ export type RustDocBackend = typeof webWasm & {
         handle: number,
         glyphIndex: number
     ): boolean;
+    doc_topology_revision?(handle: number): number;
 };
 
 let cachedBackend: RustDocBackend | null = null;
@@ -271,6 +272,36 @@ export function getRustDocPath(value: unknown): (string | number)[] | null {
         if (Array.isArray(p)) return p as (string | number)[];
     }
     return null;
+}
+
+export function getRustDocRevision(handle: number): number {
+    try {
+        return getRustDocBackend().doc_revision(handle);
+    } catch {
+        return 0;
+    }
+}
+
+export function getRustDocMetaRevision(handle: number): number {
+    try {
+        const backend = getRustDocBackend();
+        return typeof backend.doc_meta_revision === 'function'
+            ? backend.doc_meta_revision(handle)
+            : backend.doc_revision(handle);
+    } catch {
+        return 0;
+    }
+}
+
+export function getRustDocTopologyRevision(handle: number): number {
+    try {
+        const backend = getRustDocBackend();
+        return typeof backend.doc_topology_revision === 'function'
+            ? backend.doc_topology_revision(handle)
+            : backend.doc_revision(handle);
+    } catch {
+        return 0;
+    }
 }
 
 export function isSharedMemoryUnifiedMode(): boolean {

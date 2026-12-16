@@ -267,6 +267,7 @@ function tsToPythonType(tsType) {
     // Class types - wrap in markdown link if it's a known class
     const knownClasses = [
         "Node",
+        "PenPoint",
         "Path",
         "PathStroke",
         "PathBoolean",
@@ -324,6 +325,7 @@ function generateClassDocs(classInfo) {
         PathBoolean: "```python\nboolean = path.boolean\n```",
         Component: "```python\ncomponent = drawing.components[0]\n```",
         Node: "```python\nnode = path.nodes[0]\n```",
+        PenPoint: "```python\npp = node.penPoint  # or node.penPoints[0]\n```",
         Anchor: "```python\nanchor = drawing.anchors[0]\n```",
         Guide: "```python\nguide = drawing.guides[0]\n# or\nguide = station.guides[0]\n```",
         Shape: "```python\npath = drawing.paths[0]\nshape = path.parent()\n```",
@@ -457,6 +459,7 @@ function generateAPIDocs(version = null) {
         "PathStroke",
         "PathBoolean",
         "Node",
+        "PenPoint",
         "Component",
         "Anchor",
         "Guide",

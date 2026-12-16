@@ -141,3 +141,41 @@ describe('applyFontPointScreenLock', () => {
         });
     });
 });
+
+describe('ViewportManager animateZoomAndPan cancellation', () => {
+    test('cancels in-flight animation when a new animation or pan starts', () => {
+        const queued = new Map();
+        let nextId = 1;
+        const origRaf = global.requestAnimationFrame;
+        const origCancel = global.cancelAnimationFrame;
+        global.requestAnimationFrame = jest.fn((cb) => {
+            const id = nextId++;
+            queued.set(id, cb);
+            return id;
+        });
+        global.cancelAnimationFrame = jest.fn((id) => {
+            queued.delete(id);
+        });
+        try {
+            const viewport = new ViewportManager(1, 0, 0);
+            const render = jest.fn();
+            viewport.animatePan(1000, 0, render);
+            expect(queued.size).toBe(1);
+            const firstId = Array.from(queued.keys())[0];
+
+            // Starting a second animation cancels the first
+            viewport.animatePan(500, 0, render);
+            expect(global.cancelAnimationFrame).toHaveBeenCalledWith(firstId);
+            expect(queued.size).toBe(1);
+
+            // User pan cancels any remaining animation
+            const secondId = Array.from(queued.keys())[0];
+            viewport.pan(10, 0);
+            expect(global.cancelAnimationFrame).toHaveBeenCalledWith(secondId);
+            expect(queued.size).toBe(0);
+        } finally {
+            global.requestAnimationFrame = origRaf;
+            global.cancelAnimationFrame = origCancel;
+        }
+    });
+});

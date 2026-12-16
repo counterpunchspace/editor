@@ -4735,6 +4735,7 @@ pub fn split_shapes_for_ydoc(
             let mut node_ids = Vec::with_capacity(nodes.len());
             let mut types = Vec::with_capacity(nodes.len());
             let mut smooth = Vec::with_capacity(nodes.len());
+            let mut node_format_specific = JsonMap::new();
             for (node_index, node) in nodes.iter().enumerate() {
                 let JsonValue::Object(node) = node else {
                     return Err("Path nodes must be objects.".to_string());
@@ -4767,6 +4768,12 @@ pub fn split_shapes_for_ydoc(
                 ));
                 types.push(node_type.to_string());
                 smooth.push(node.get("smooth") == Some(&JsonValue::Bool(true)));
+                if let Some(JsonValue::Object(fs)) = node.get("format_specific") {
+                    if !fs.is_empty() {
+                        node_format_specific
+                            .insert(node_id.clone(), JsonValue::Object(fs.clone()));
+                    }
+                }
                 node_ids.push(node_id);
             }
             topology.shapes.push(TopologyShape::Path {
@@ -4781,6 +4788,14 @@ pub fn split_shapes_for_ydoc(
             rest.remove("id");
             rest.remove("nodes");
             rest.remove("closed");
+            if node_format_specific.is_empty() {
+                rest.remove("_nodeFormatSpecific");
+            } else {
+                rest.insert(
+                    "_nodeFormatSpecific".to_string(),
+                    JsonValue::Object(node_format_specific),
+                );
+            }
             shape_data.push((id, rest));
         } else if shape
             .get("reference")
@@ -4890,6 +4905,12 @@ pub fn reconstruct_shapes_from_geometry(
         let mut obj = stored_data.clone();
         match entry {
             TopologyShape::Path { id, c, n, t, s, .. } => {
+                let node_fs_map = obj
+                    .remove("_nodeFormatSpecific")
+                    .and_then(|v| match v {
+                        JsonValue::Object(m) => Some(m),
+                        _ => None,
+                    });
                 let mut nodes = Vec::with_capacity(n.len());
                 for (index, node_id) in n.iter().enumerate() {
                     let Some(packed_val) = positions.get(node_id) else {
@@ -4909,6 +4930,13 @@ pub fn reconstruct_shapes_from_geometry(
                     node_obj.insert("y".to_string(), serde_json::json!(y));
                     node_obj.insert("nodetype".to_string(), JsonValue::String(t[index].clone()));
                     node_obj.insert("smooth".to_string(), JsonValue::Bool(s[index]));
+                    if let Some(fs) = node_fs_map
+                        .as_ref()
+                        .and_then(|m| m.get(node_id))
+                        .filter(|v| v.as_object().is_some_and(|o| !o.is_empty()))
+                    {
+                        node_obj.insert("format_specific".to_string(), fs.clone());
+                    }
                     nodes.push(JsonValue::Object(node_obj));
                 }
                 obj.insert("id".to_string(), JsonValue::String(id.clone()));

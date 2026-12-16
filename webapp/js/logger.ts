@@ -40,6 +40,7 @@ export const FACILITY_REGISTRY: Record<string, boolean> = {
     Design: false,
     DocsViewer: false,
     EditBurst: false,
+    EditorTabs: false,
     Features: false,
     FeatureGenerators: false,
     FeatureChangeAnimator: false,

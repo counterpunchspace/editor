@@ -7,6 +7,7 @@ import type { GlyphCanvas } from './glyph-canvas';
 import { userspaceLocationsEqual, type UserspaceLocation } from './locations';
 import { enableSync, initStateSync, disableSync } from './state-sync';
 import { textLayoutControls } from './glyph-canvas/text-layout-controls';
+import { isTextAlign } from './glyph-canvas/text-run-layout';
 import { userTextBufferHasBeenWritten } from './glyph-canvas/text-buffer-session';
 import { waitForNextAnimationFrame } from './yield-to-ui';
 
@@ -66,6 +67,70 @@ export async function ensureStartupStateReady(
                 initStateSync(glyphCanvas);
             }
 
+            // Load saved tabs from the opened font before URL overrides apply.
+            const urlState = readUrlState();
+            const fontFormatSpecific = window.fontManager?.currentFont
+                ?.babelfontData?.format_specific as
+                Record<string, unknown> | undefined;
+            const userAlreadyWroteText = userTextBufferHasBeenWritten();
+            const fallbackText =
+                glyphCanvas.textRunEditor?.textBuffer ||
+                window.stateManager?.editor_text_buffer ||
+                'Hamburgevons';
+            const loadedTabs = glyphCanvas.editorTabs?.loadFromFont(
+                fontFormatSpecific,
+                {
+                    fallbackText,
+                    applyToCanvas: true,
+                    urlOverrides: {
+                        ...(urlState.text && !userAlreadyWroteText
+                            ? { text: urlState.text }
+                            : userAlreadyWroteText
+                              ? { text: glyphCanvas.textRunEditor?.textBuffer }
+                              : {}),
+                        ...(urlState.sparse === true && !userAlreadyWroteText
+                            ? { sparse: true }
+                            : {}),
+                        ...(urlState.lineheight !== null &&
+                        urlState.lineheight !== undefined
+                            ? { lineHeight: urlState.lineheight }
+                            : {}),
+                        ...(isTextAlign(urlState.align)
+                            ? { textAlign: urlState.align }
+                            : {})
+                    }
+                }
+            );
+            if (loadedTabs && window.stateManager && glyphCanvas.editorTabs) {
+                const activeTab = glyphCanvas.editorTabs.getActiveTab();
+                if (
+                    loadedTabs.source !== 'default' &&
+                    !urlState.text &&
+                    !urlState.sparse &&
+                    !userAlreadyWroteText
+                ) {
+                    window.stateManager.editor_text_buffer = activeTab.text;
+                    if (
+                        urlState.cursor === null ||
+                        urlState.cursor === undefined
+                    ) {
+                        window.stateManager.editor_cursor_position =
+                            activeTab.cursorPosition ?? 0;
+                    }
+                }
+                if (
+                    urlState.lineheight === null ||
+                    urlState.lineheight === undefined
+                ) {
+                    window.stateManager.editor_line_height =
+                        activeTab.layout.lineHeightPercent;
+                }
+                if (!urlState.align) {
+                    window.stateManager.editor_text_align =
+                        activeTab.layout.textAlign;
+                }
+            }
+
             await restoreStateFromUrl(glyphCanvas, epoch);
             if (epoch !== startupStateEpoch) {
                 return;
@@ -79,7 +144,19 @@ export async function ensureStartupStateReady(
                 return;
             }
 
-            if (typeof glyphCanvas.applyInitialViewportFit === 'function') {
+            const savedViewport =
+                loadedTabs?.hasSavedViewport &&
+                !urlState.text &&
+                !urlState.sparse &&
+                !userAlreadyWroteText
+                    ? glyphCanvas.editorTabs?.getActiveTab()?.layout.viewport
+                    : undefined;
+            if (savedViewport && glyphCanvas.editorTabs) {
+                glyphCanvas.editorTabs.applyViewportSnapshot(savedViewport);
+                glyphCanvas.render();
+            } else if (
+                typeof glyphCanvas.applyInitialViewportFit === 'function'
+            ) {
                 await glyphCanvas.applyInitialViewportFit();
                 if (epoch !== startupStateEpoch) {
                     return;

@@ -76,15 +76,25 @@ export function applyFontPointScreenLock(
 
 export class ViewportManager {
     private _scale: number;
+    private readonly emitGlobalEvent: boolean;
+    private readonly minScale: number;
     panX: number;
     panY: number;
     lastWheelTime: number;
     wheelTimeout: NodeJS.Timeout | null;
     detectedDevice: string | null;
     deviceLockDuration: number;
+    private _animationRafId: number | null = null;
 
-    constructor(initialScale: number, panX: number = 0, panY: number = 0) {
+    constructor(
+        initialScale: number,
+        panX: number = 0,
+        panY: number = 0,
+        options?: { emitGlobalEvent?: boolean; minScale?: number }
+    ) {
         this._scale = initialScale;
+        this.emitGlobalEvent = options?.emitGlobalEvent ?? true;
+        this.minScale = options?.minScale ?? MIN_VIEWPORT_SCALE;
         this.panX = panX;
         this.panY = panY;
 
@@ -104,6 +114,9 @@ export class ViewportManager {
             return;
         }
         this._scale = value;
+        if (!this.emitGlobalEvent) {
+            return;
+        }
         // Canvas zoom (viewport.scale) changed. Detail keys: scale.
         window.dispatchEvent(
             new CustomEvent('glyphCanvasViewportChanged', {
@@ -191,10 +204,11 @@ export class ViewportManager {
      * @returns {boolean} - True if zoom happened, false otherwise.
      */
     zoom(zoomFactor: number, mouseX: number, mouseY: number) {
+        this.cancelAnimation();
         const newScale = this.scale * zoomFactor;
 
         // Limit zoom range
-        if (newScale < MIN_VIEWPORT_SCALE || newScale > MAX_VIEWPORT_SCALE)
+        if (newScale < this.minScale || newScale > MAX_VIEWPORT_SCALE)
             return false;
 
         // Adjust pan to zoom toward mouse position
@@ -211,8 +225,18 @@ export class ViewportManager {
      * @param {number} dy - The change in y.
      */
     pan(dx: number, dy: number) {
+        this.cancelAnimation();
         this.panX += dx;
         this.panY += dy;
+    }
+
+    cancelAnimation(): void {
+        if (this._animationRafId !== null) {
+            if (typeof cancelAnimationFrame === 'function') {
+                cancelAnimationFrame(this._animationRafId);
+            }
+            this._animationRafId = null;
+        }
     }
 
     animateZoomAndPan(
@@ -222,6 +246,7 @@ export class ViewportManager {
         renderCallback: Function,
         onComplete?: () => void
     ) {
+        this.cancelAnimation();
         // Animate zoom and pan together
         const startScale = this.scale;
         const startPanX = this.panX;
@@ -230,6 +255,7 @@ export class ViewportManager {
         let currentFrame = 0;
 
         const animate = () => {
+            this._animationRafId = null;
             currentFrame++;
             const progress = Math.min(currentFrame / frames, 1.0);
 
@@ -245,7 +271,7 @@ export class ViewportManager {
             renderCallback();
 
             if (progress < 1.0) {
-                requestAnimationFrame(animate);
+                this._animationRafId = requestAnimationFrame(animate);
             } else {
                 // Ensure we end exactly at target
                 this.scale = targetScale;
@@ -529,20 +555,6 @@ export class ViewportManager {
             this.detectedDevice = null;
         }, this.deviceLockDuration);
 
-        console.log('[Viewport]', 'handleWheel:', {
-            deltaX: e.deltaX,
-            deltaY: e.deltaY,
-            deltaMode: e.deltaMode,
-            maxDelta: Math.max(Math.abs(e.deltaX), Math.abs(e.deltaY)).toFixed(
-                2
-            ),
-            isTrackpad,
-            detectedDevice: this.detectedDevice,
-            shiftKey: e.shiftKey,
-            altKey: e.altKey,
-            ctrlKey: e.ctrlKey
-        });
-
         const clampMagnitude = (value: number, max: number) =>
             Math.sign(value) * Math.min(Math.abs(value), max);
 
@@ -567,16 +579,6 @@ export class ViewportManager {
             // deltaY < 0 means scrolling up = zoom out
             const zoomDelta = -normalizedDeltaY * zoomSpeed;
             const zoomFactor = Math.exp(zoomDelta);
-
-            console.log('[Viewport]', 'zoom:', {
-                rawDeltaY: e.deltaY,
-                normalizedDeltaY,
-                zoomSpeed,
-                zoomDelta,
-                zoomFactor: zoomFactor.toFixed(4),
-                isPinch: e.ctrlKey,
-                isTrackpad
-            });
 
             if (this.zoom(zoomFactor, mouseX, mouseY)) {
                 renderCallback();

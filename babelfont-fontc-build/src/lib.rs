@@ -9963,6 +9963,7 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
             renamed_glyph_snapshots,
             mut masters_json,
             format_specific_json,
+            cache_neutral_tabs_fs,
             first_kern_groups_json,
             second_kern_groups_json,
             mut features_json,
@@ -10050,6 +10051,11 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
             } else {
                 None
             };
+            let cache_neutral_tabs_fs = if is_purely_cache_neutral {
+                read_editor_tabs_format_specific_from_core_txn(&txn)
+            } else {
+                None
+            };
             let first_kern_groups_json = if refresh_kern_groups {
                 top_level_core_json_or_js("first_kern_groups", &txn)?
             } else {
@@ -10126,6 +10132,7 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                 renamed_glyph_snapshots,
                 masters_json,
                 format_specific_json,
+                cache_neutral_tabs_fs,
                 first_kern_groups_json,
                 second_kern_groups_json,
                 features_json,
@@ -10255,6 +10262,9 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                 false,
                 "apply_yjs_update.top_level_refresh",
             )?;
+            if let Some((tabs_val, display_strings_val)) = cache_neutral_tabs_fs {
+                patch_editor_tabs_format_specific_in_font_cache(tabs_val, display_strings_val);
+            }
             // A packet of keys no compile cache reads (revision stamps,
             // font dependencies) says so explicitly; it is applied above so
             // the worker's copy has no gap. Anything else without metadata
@@ -11245,6 +11255,21 @@ fn resolve_outline_font_for_missing(missing: &[String]) -> Result<Arc<babelfont:
     } else {
         get_or_rebuild_font_cache()
     }
+}
+
+#[wasm_bindgen]
+pub fn expand_path_stroke_json(
+    path_json: &str,
+    remove_overlaps: bool,
+) -> Result<String, JsValue> {
+    counterpunch_core::expand_strokes::expand_path_stroke_json(path_json, remove_overlaps)
+        .map_err(|e| JsValue::from_str(&e))
+}
+
+#[wasm_bindgen]
+pub fn evaluate_pen_point_handles_json(path_json: &str) -> Result<String, JsValue> {
+    counterpunch_core::expand_strokes::evaluate_pen_point_handles_json(path_json)
+        .map_err(|e| JsValue::from_str(&e))
 }
 
 #[wasm_bindgen]
@@ -12377,8 +12402,17 @@ fn compile_preview_cached_font_from_last_layout_closure_with_options_and_flags(
     let mut preview_dirty_glyphs_for_cache: Option<Vec<SmolStr>> = None;
     let mut gpos_or_variation_mutated_by_preview = !kerning_overlay_entries.is_empty();
     let mut preview_touches_feature_variation = false;
-    let (overlay_layers, overlay_is_compile_filter) =
+    let (raw_overlay_layers, overlay_is_compile_filter) =
         snapshot_active_preview_layer_overrides_with_flags(current_base_epoch);
+    // Out-of-subset overlay layers (e.g. accented composites not present in the
+    // compiled editing text) can never affect the subset TTF; drop them before
+    // `fast_ttf_patch` eligibility checks so they never force a full-subset
+    // `fontc` fallback.
+    let closure_set: HashSet<&str> = closure_subset.iter().map(String::as_str).collect();
+    let overlay_layers: Vec<(LayerTarget, PreviewOverlayLayer)> = raw_overlay_layers
+        .into_iter()
+        .filter(|(target, _)| closure_set.contains(target.glyph_name.as_str()))
+        .collect();
 
     let mut filtered_font = {
         if !overlay_layers.is_empty() {
@@ -12455,6 +12489,16 @@ fn compile_preview_cached_font_from_last_layout_closure_with_options_and_flags(
             );
             kerning_font
         } else {
+            let current_compile_fp = options_compile_fingerprint(&compilation_options);
+            if let Some((base_ttf, _, _)) = lookup_patchable_ttf_base(
+                &prepared_subset_key,
+                current_base_epoch,
+                current_compile_fp,
+                None,
+                overlay_is_compile_filter,
+            ) {
+                return Ok(base_ttf.as_ref().clone());
+            }
             let (base_filtered_arc, _) = get_or_populate_filtered_base_font(
                 &prepared_subset_key,
                 current_filter_epoch,
@@ -13010,8 +13054,13 @@ fn compile_cached_font_from_last_layout_closure_with_options(
     // correct without relying on overlay retention.
     let current_filter_epoch = FILTER_EPOCH.load(Ordering::Relaxed);
     let current_cache_epoch = FONT_CACHE_EPOCH.load(Ordering::Relaxed);
-    let (overlay_layers, overlay_is_compile_filter) =
+    let (raw_overlay_layers, overlay_is_compile_filter) =
         snapshot_active_preview_layer_overrides_with_flags(current_cache_epoch);
+    let closure_set: HashSet<&str> = closure_subset.iter().map(String::as_str).collect();
+    let overlay_layers: Vec<(LayerTarget, PreviewOverlayLayer)> = raw_overlay_layers
+        .into_iter()
+        .filter(|(target, _)| closure_set.contains(target.glyph_name.as_str()))
+        .collect();
 
     let mut overlay_dirty_glyphs_for_cache: Option<Vec<SmolStr>> = None;
     let mut overlay_mutates_anchors = false;
@@ -13483,8 +13532,82 @@ fn compile_cached_font_inner(
     Ok(compiled_font)
 }
 
+const COUNTERPUNCH_TABS_FORMAT_KEY: &str = "com.counterpunch.tabs";
+const GLYPHS_DISPLAY_STRINGS_KEY: &str = "com.schriftgestalt.Glyphs.displayStrings";
+const GLYPHS_USER_DATA_FORMAT_KEY: &str = "com.schriftgestalt.Glyphs.userData";
+const UFO_LIB_FORMAT_KEY: &str = "norad.lib";
+
+/// Read the editor tab keys from `Y_DOC` `format_specific` without cloning the
+/// rest of `format_specific`.
+fn read_editor_tabs_format_specific_from_core_txn(
+    txn: &yrs::TransactionMut<'_>,
+) -> Option<(Option<serde_json::Value>, Option<serde_json::Value>)> {
+    let font_map = txn.get_map("font")?;
+    let fs_val = font_map.get(txn, "format_specific")?;
+    let yrs::types::Value::YMap(fs_map) = fs_val else {
+        return None;
+    };
+    let tabs = fs_map
+        .get(txn, COUNTERPUNCH_TABS_FORMAT_KEY)
+        .and_then(|v| yrs_value_to_json(v, txn).ok());
+    let display_strings = fs_map
+        .get(txn, GLYPHS_DISPLAY_STRINGS_KEY)
+        .and_then(|v| yrs_value_to_json(v, txn).ok());
+    if tabs.is_none() && display_strings.is_none() {
+        return None;
+    }
+    Some((tabs, display_strings))
+}
+
+/// Patch only the editor tab metadata keys in `FONT_CACHE.format_specific` so
+/// source saves (`save_cached_font_as_glyphs`, `export_cached_font_as_babelfont_json`,
+/// `save_cached_font_source_entries`) stay current without invalidating any
+/// compile cache or preview overlay.
+fn patch_editor_tabs_format_specific_in_font_cache(
+    tabs: Option<serde_json::Value>,
+    display_strings: Option<serde_json::Value>,
+) {
+    let mut cache = lock_unpoisoned(&FONT_CACHE);
+    let Some(font_arc) = cache.as_mut() else {
+        return;
+    };
+    let font = Arc::make_mut(font_arc);
+    if let Some(val) = tabs {
+        font.format_specific
+            .insert(COUNTERPUNCH_TABS_FORMAT_KEY.to_string(), val);
+    }
+    if let Some(val) = display_strings {
+        font.format_specific
+            .insert(GLYPHS_DISPLAY_STRINGS_KEY.to_string(), val);
+    }
+}
+
+/// Mirror `format_specific["com.counterpunch.tabs"]` into a format-native bag
+/// (`com.schriftgestalt.Glyphs.userData` for Glyphs or `norad.lib` for UFO /
+/// Designspace) right before serialization so tab data round-trips cleanly.
+fn font_with_mirrored_tabs_for_bag<'a>(
+    font: &'a babelfont::Font,
+    bag_key: &str,
+) -> std::borrow::Cow<'a, babelfont::Font> {
+    let Some(tabs_val) = font.format_specific.get(COUNTERPUNCH_TABS_FORMAT_KEY) else {
+        return std::borrow::Cow::Borrowed(font);
+    };
+    let mut cloned = font.clone();
+    let mut bag = match cloned.format_specific.get(bag_key) {
+        Some(serde_json::Value::Object(map)) => map.clone(),
+        _ => serde_json::Map::new(),
+    };
+    bag.insert(COUNTERPUNCH_TABS_FORMAT_KEY.to_string(), tabs_val.clone());
+    cloned
+        .format_specific
+        .insert(bag_key.to_string(), serde_json::Value::Object(bag));
+    std::borrow::Cow::Owned(cloned)
+}
+
 fn font_to_glyphs_string(font: &babelfont::Font) -> Result<String, JsValue> {
-    font.as_glyphslib()
+    let prepared = font_with_mirrored_tabs_for_bag(font, GLYPHS_USER_DATA_FORMAT_KEY);
+    prepared
+        .as_glyphslib()
         .map_err(|e| JsValue::from_str(&format!("Failed to convert font to Glyphs: {:?}", e)))?
         .to_string()
         .map_err(|e| JsValue::from_str(&format!("Failed to serialize Glyphs file: {}", e)))
@@ -13612,11 +13735,12 @@ fn save_font_source_entries_for_font(
     }
     let result = match format {
         "ufo" => {
+            let prepared = font_with_mirrored_tabs_for_bag(font, UFO_LIB_FORMAT_KEY);
             let layout =
                 babelfont::convertors::ufo::UfoLayout::from_entries(&request.layout_entries)
                     .map_err(js_error("Failed to read UFO layout"))?;
             let save = babelfont::convertors::ufo::save_entries(
-                font,
+                &prepared,
                 babelfont::convertors::ufo::UfoSaveRequest {
                     layout: Some(&layout),
                     glyphs: request.glyphs.as_deref(),
@@ -13627,11 +13751,14 @@ fn save_font_source_entries_for_font(
             serialize_ufo_save(save)
         }
         "designspace" => {
-            let layouts =
-                babelfont::convertors::designspace::layouts_for_font(font, &request.layout_entries)
-                    .map_err(js_error("Failed to read UFO layouts"))?;
+            let prepared = font_with_mirrored_tabs_for_bag(font, UFO_LIB_FORMAT_KEY);
+            let layouts = babelfont::convertors::designspace::layouts_for_font(
+                &prepared,
+                &request.layout_entries,
+            )
+            .map_err(js_error("Failed to read UFO layouts"))?;
             let save = babelfont::convertors::designspace::save_entries(
-                font,
+                &prepared,
                 babelfont::convertors::designspace::DesignspaceSaveRequest {
                     document: &request.document,
                     layouts: &layouts,
@@ -13644,9 +13771,11 @@ fn save_font_source_entries_for_font(
         }
         "glyphspackage" => {
             let versioned = font_with_glyphs_save_version(font, request.glyphs_save_version);
+            let prepared =
+                font_with_mirrored_tabs_for_bag(&versioned, GLYPHS_USER_DATA_FORMAT_KEY);
             serde_json::to_string(
                 &babelfont::convertors::glyphs3::save_package_entries(
-                    &versioned,
+                    &prepared,
                     babelfont::convertors::glyphs3::PackageSaveRequest {
                         glyphs: request.glyphs.as_deref(),
                         font_level: request.font_level,
@@ -33136,5 +33265,233 @@ mod tests {
             subset_outline, full_outline,
             "CW-102: subset compile must expand dropped stroked component before RetainGlyphs identically to full compile"
         );
+    }
+
+    #[test]
+    fn fast_ttf_patch_ignores_out_of_subset_overlay_layers() {
+        use read_fonts::TableProvider as _;
+
+        reset_ydoc_set();
+        let (mut font, _, _) = cw256_one_axis_font();
+        let mut glyph_b = babelfont::Glyph::new("B");
+        glyph_b.exported = true;
+        glyph_b.codepoints = vec![0x42];
+        let mut b0 = babelfont::Layer::new(500.0);
+        b0.id = Some("l-b-0".to_string());
+        b0.master = babelfont::LayerType::DefaultForMaster("m0".to_string());
+        b0.shapes.push(cw256_square_path(300.0));
+        let mut b1 = babelfont::Layer::new(700.0);
+        b1.id = Some("l-b-1".to_string());
+        b1.master = babelfont::LayerType::DefaultForMaster("m1".to_string());
+        b1.shapes.push(cw256_square_path(500.0));
+        glyph_b.layers = vec![b0, b1];
+        font.glyphs.push(glyph_b);
+
+        let subset_key = "test-off-subset-overlay";
+        let closure_subset = vec![".notdef".to_string(), "A".to_string()];
+        let edit_opts = CompilationOptions {
+            drop_incompatible_paths: true,
+            dont_use_production_names: true,
+            ..Default::default()
+        };
+        let mut subset_font = font.clone();
+        subset_font
+            .glyphs
+            .0
+            .retain(|g| closure_subset.contains(&g.name.to_string()));
+        for (idx, layer) in subset_font
+            .glyphs
+            .get_mut("A")
+            .unwrap()
+            .layers
+            .iter_mut()
+            .enumerate()
+        {
+            if layer.id.is_none() {
+                layer.id = Some(format!("l-a-{idx}"));
+            }
+        }
+        let filtered_base =
+            apply_filter_pipeline_inner(subset_font.clone(), &edit_opts, true, false)
+                .expect("base filter pipeline");
+        let base_ttf =
+            compile_with_feature_debug_context(filtered_base, &edit_opts, "off_subset_base")
+                .expect("base subset compile");
+        let epoch = FONT_CACHE_EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
+        SUBSET_CACHE_EPOCH.store(epoch, Ordering::SeqCst);
+        SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(epoch, Ordering::SeqCst);
+        store_last_compiled_ttf(subset_key, epoch, &edit_opts, &base_ttf);
+        *lock_unpoisoned(&SUBSET_FONT_CACHE) = Some((
+            subset_key.to_string(),
+            epoch,
+            Arc::new(subset_font.clone()),
+        ));
+
+        // Build an edited layer for in-subset glyph `A` AND an unrelated layer for
+        // off-subset glyph `B` (which is NOT in `closure_subset`).
+        let mut edited_a_layer = subset_font.glyphs.get("A").unwrap().layers[0].clone();
+        edited_a_layer.width = 610.0;
+        let a_layer_id = edited_a_layer
+            .id
+            .clone()
+            .unwrap_or_else(|| "m0".to_string());
+        let off_subset_b_layer = font.glyphs.get("B").unwrap().layers[0].clone();
+
+        let raw_overlay_layers = vec![
+            (
+                LayerTarget {
+                    glyph_name: "A".to_string(),
+                    layer_id: a_layer_id,
+                },
+                PreviewOverlayLayer::Typed(Arc::new(edited_a_layer)),
+            ),
+            (
+                LayerTarget {
+                    glyph_name: "B".to_string(),
+                    layer_id: off_subset_b_layer.id.clone().unwrap(),
+                },
+                PreviewOverlayLayer::Typed(Arc::new(off_subset_b_layer)),
+            ),
+        ];
+
+        // Filtering against `closure_subset` drops `B` so `fast_ttf_patch` succeeds
+        // instead of returning `Ineligible` and falling back to a full compile.
+        let closure_set: HashSet<&str> = closure_subset.iter().map(String::as_str).collect();
+        let filtered_overlay: Vec<(LayerTarget, PreviewOverlayLayer)> = raw_overlay_layers
+            .into_iter()
+            .filter(|(target, _)| closure_set.contains(target.glyph_name.as_str()))
+            .collect();
+        assert_eq!(filtered_overlay.len(), 1);
+        assert_eq!(filtered_overlay[0].0.glyph_name, "A");
+
+        let filter_epoch = FILTER_EPOCH.load(Ordering::Relaxed);
+        let (skip_layers, anchors_changed, touches_variation) =
+            inspect_overlay_layers(subset_key, filter_epoch, epoch, &filtered_overlay, false);
+        let outcome = try_fast_patch_or_build_filtered_overlay(
+            subset_key,
+            filter_epoch,
+            epoch,
+            &edit_opts,
+            &closure_subset,
+            &filtered_overlay,
+            &[],
+            &skip_layers,
+            anchors_changed,
+            touches_variation,
+            false,
+        )
+        .expect("fast_ttf_patch should succeed");
+        let patched_ttf = match outcome {
+            OverlayCompileOutcome::Patched(bytes) => bytes,
+            OverlayCompileOutcome::Filtered(_, _) => {
+                panic!("expected fast_ttf_patch Patched outcome, got full Filtered fallback")
+            }
+        };
+        let parsed = read_fonts::FontRef::new(&patched_ttf).expect("patched TTF should parse");
+        let hmtx = parsed.hmtx().expect("hmtx");
+        let base_order = font_reader::get_glyph_order(&base_ttf).expect("glyph order");
+        let a_gid = base_order.iter().position(|n| n == "A").unwrap() as u16;
+        assert_eq!(
+            hmtx.advance(read_fonts::types::GlyphId::from(a_gid)),
+            Some(610)
+        );
+        reset_ydoc_set();
+    }
+
+    #[test]
+    fn editor_tabs_roundtrip_in_glyphs_and_ufo() {
+        let mut font = babelfont::Font::default();
+        font.upm = 1000;
+        let master =
+            babelfont::Master::new("Regular", "m01", fontdrasil::coords::Location::new());
+        font.masters.push(master);
+        let tabs_json = serde_json::json!({
+            "version": 1,
+            "activeTabId": "tab-2",
+            "tabs": [
+                {
+                    "id": "tab-1",
+                    "text": "Hello world",
+                    "layout": {
+                        "lineHeightPercent": 120,
+                        "textAlign": "left",
+                        "paragraphWidth": 4200,
+                        "paragraphOriginX": 150,
+                        "viewport": {
+                            "scale": 0.25,
+                            "panX": 120,
+                            "panY": 340,
+                            "centerX": 2000,
+                            "centerY": -300,
+                            "pointSize": 48
+                        },
+                        "previewSplit": {
+                            "ratios": [0.6, 0.4],
+                            "panels": [{ "pointSize": 18 }]
+                        }
+                    }
+                },
+                {
+                    "id": "tab-2",
+                    "text": "Second\nParagraph",
+                    "cursorPosition": 6,
+                    "layout": {
+                        "lineHeightPercent": 100,
+                        "textAlign": "center"
+                    }
+                }
+            ]
+        });
+        let display_strings = serde_json::json!(["Hello world", "Second\nParagraph"]);
+        font.format_specific.insert(
+            COUNTERPUNCH_TABS_FORMAT_KEY.to_string(),
+            tabs_json.clone(),
+        );
+        font.format_specific.insert(
+            GLYPHS_DISPLAY_STRINGS_KEY.to_string(),
+            display_strings.clone(),
+        );
+
+        // 1. Round-trip through .glyphs: both DisplayStrings and userData["com.counterpunch.tabs"] survive.
+        let glyphs_str = font_to_glyphs_string(&font).expect("font_to_glyphs_string");
+        assert!(
+            glyphs_str.contains("DisplayStrings"),
+            "saved .glyphs must contain DisplayStrings"
+        );
+        assert!(
+            glyphs_str.contains("com.counterpunch.tabs"),
+            "saved .glyphs must contain com.counterpunch.tabs in userData"
+        );
+        let reloaded_glyphs = babelfont::convertors::glyphs3::load_str(&glyphs_str, "test.glyphs".into())
+            .expect("reload saved .glyphs");
+        assert_eq!(
+            reloaded_glyphs.format_specific.get(GLYPHS_DISPLAY_STRINGS_KEY),
+            Some(&display_strings),
+            "DisplayStrings must round-trip in .glyphs"
+        );
+        let reloaded_user_data = reloaded_glyphs
+            .format_specific
+            .get(GLYPHS_USER_DATA_FORMAT_KEY)
+            .and_then(|v| v.as_object())
+            .expect("userData object must exist after .glyphs reload");
+        let reloaded_tabs = reloaded_user_data
+            .get(COUNTERPUNCH_TABS_FORMAT_KEY)
+            .expect("com.counterpunch.tabs must exist in userData");
+        assert_eq!(reloaded_tabs["version"], serde_json::json!(1));
+        assert_eq!(reloaded_tabs["activeTabId"], serde_json::json!("tab-2"));
+        assert_eq!(reloaded_tabs["tabs"][0]["layout"]["paragraphWidth"], serde_json::json!(4200));
+        assert_eq!(
+            reloaded_tabs["tabs"][0]["layout"]["previewSplit"]["panels"][0]["pointSize"],
+            serde_json::json!(18)
+        );
+
+        // 2. Mirroring for UFO writes com.counterpunch.tabs into norad.lib.
+        let prepared_ufo = font_with_mirrored_tabs_for_bag(&font, UFO_LIB_FORMAT_KEY);
+        let ufo_lib = prepared_ufo
+            .format_specific
+            .get(UFO_LIB_FORMAT_KEY)
+            .and_then(|v| v.as_object())
+            .expect("norad.lib object must exist");
+        assert_eq!(ufo_lib.get(COUNTERPUNCH_TABS_FORMAT_KEY), Some(&tabs_json));
     }
 }

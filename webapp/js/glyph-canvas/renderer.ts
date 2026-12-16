@@ -12,7 +12,10 @@ import {
     fillPunchFillContoursOnContext,
     type PunchFillContour
 } from '../punch-fill-contours';
-import { expandStrokedPathContours } from '../path-stroke';
+import {
+    evaluatePathPenPointHandles,
+    expandStrokedPathContours
+} from '../path-stroke';
 import { Logger } from '../logger';
 import { isViewFocused } from '../undo-redo-context';
 import { getPathFillOpacity } from '../path-fill-opacity-pref';
@@ -20,6 +23,7 @@ import { get_glyph_name } from '../opentype-table-reader';
 import { isCcmpShellGlyph } from '../skills/ccmp-shells';
 import {
     buildPlaceholderPath,
+    glyphMayNeedPlaceholder,
     paintPlaceholderGlyph,
     placeholderCcmpParts,
     placeholderContoursForReference,
@@ -37,6 +41,30 @@ import {
     invertAffine,
     invertLinearAffine
 } from '../glyph-path-geometry';
+import {
+    computeViewportFrameStyle,
+    projectFontBoundsToScreen
+} from './preview-split';
+import type { Rect, ViewportFrame } from './viewport';
+import type {
+    ParagraphWidthHandleSide,
+    VisibleParagraphWidthHandle
+} from './paragraph-width-handles';
+
+export interface PassivePreviewRenderOptions {
+    clipRect?: ViewportFrame;
+    showViewportFrame?: boolean;
+    drawTopDividerLine?: boolean;
+    paragraphHandles?: VisibleParagraphWidthHandle[];
+    hoveredParagraphHandle?: {
+        paragraphIndex: number;
+        side: ParagraphWidthHandleSide;
+    } | null;
+    draggedParagraphHandle?: {
+        paragraphIndex: number;
+        side: ParagraphWidthHandleSide;
+    } | null;
+}
 
 const console = new Logger('Renderer');
 
@@ -79,7 +107,7 @@ import {
     type MetricLineEntry,
     type MetricLineFamily
 } from './vertical-metrics';
-import { isShowAllMetricsEnabled } from '../window-ui-state';
+import { getPreviewArea, isShowAllMetricsEnabled } from '../window-ui-state';
 import type { Babelfont } from '../babelfont';
 
 const DUPLICATE_NODE_WARNING_COLOR = '#ff3b30';
@@ -246,6 +274,7 @@ export interface RendererThemePalette {
     accentGreen: string;
     accentRed: string;
     accentMagenta: string;
+    accentCyan: string;
     kerningAccentFirst: string;
     kerningAccentSecond: string;
 }
@@ -308,6 +337,7 @@ export class GlyphCanvasRenderer {
             accentGreen: read('--accent-green'),
             accentRed: read('--accent-red'),
             accentMagenta: read('--accent-magenta'),
+            accentCyan: read('--accent-cyan') || read('--accent-yellow'),
             kerningAccentFirst: read('--kerning-accent-first'),
             kerningAccentSecond: read('--kerning-accent-second')
         };
@@ -367,6 +397,30 @@ export class GlyphCanvasRenderer {
             : 'rgba(0, 0, 0, 1.0)';
         this.ctx.fillText(text, textX, textY);
     }
+    private computeVisibleFontBounds(
+        viewport: ViewportManager,
+        cssWidth: number,
+        cssHeight: number
+    ): { minX: number; maxX: number; minY: number; maxY: number } | null {
+        if (!(cssWidth > 0) || !(cssHeight > 0) || !(viewport.scale > 0)) {
+            return null;
+        }
+        const upm = Math.max(250, Number(window.currentFontModel?.upm) || 1000);
+        // Generous overhang margin (2.5x UPM) so wide swashes, italic side
+        // overhangs, and tall marks never clip at viewport edges.
+        const margin = upm * 2.5;
+        const topLeft = viewport.getFontSpaceCoordinates(0, 0);
+        const bottomRight = viewport.getFontSpaceCoordinates(
+            cssWidth,
+            cssHeight
+        );
+        return {
+            minX: Math.min(topLeft.x, bottomRight.x) - margin,
+            maxX: Math.max(topLeft.x, bottomRight.x) + margin,
+            minY: Math.min(topLeft.y, bottomRight.y) - margin,
+            maxY: Math.max(topLeft.y, bottomRight.y) + margin
+        };
+    }
     private forEachShapedGlyph(
         fn: (info: {
             glyph: any;
@@ -375,28 +429,75 @@ export class GlyphCanvasRenderer {
             xAdvance: number;
             x: number;
             y: number;
-        }) => void
+        }) => void,
+        options?: {
+            resetGlyphBounds?: boolean;
+            cullBounds?: {
+                minX: number;
+                maxX: number;
+                minY: number;
+                maxY: number;
+            } | null;
+        }
     ): boolean {
+        const shapedGlyphs = this.textRunEditor.shapedGlyphs;
         if (
-            !this.textRunEditor.shapedGlyphs ||
-            this.textRunEditor.shapedGlyphs.length === 0 ||
+            !shapedGlyphs ||
+            shapedGlyphs.length === 0 ||
             !this.textRunEditor.hbFont
         )
             return false;
-        this.glyphCanvas.glyphBounds = [];
-        this.textRunEditor.shapedGlyphs.forEach(
-            (glyph: any, glyphIndex: number) => {
-                const pos = this.textRunEditor._getGlyphPosition(glyphIndex);
-                fn({
-                    glyph,
-                    glyphIndex,
-                    glyphId: glyph.g,
-                    xAdvance: glyph.ax || 0,
-                    x: pos.xPosition + (glyph.dx || 0),
-                    y: pos.yOffset
-                });
+        const shouldResetBounds = options?.resetGlyphBounds !== false;
+        if (shouldResetBounds) {
+            this.glyphCanvas.glyphBounds = new Array(shapedGlyphs.length);
+        }
+        const cull = options?.cullBounds ?? null;
+        const penXByLine: number[] = [];
+        for (
+            let glyphIndex = 0;
+            glyphIndex < shapedGlyphs.length;
+            glyphIndex++
+        ) {
+            const glyph = shapedGlyphs[glyphIndex];
+            const lineIndex = glyph.lineIndex ?? 0;
+            const xAdvance = glyph.ax || 0;
+            let baseX: number;
+            if (
+                typeof glyph.xPosition === 'number' &&
+                Number.isFinite(glyph.xPosition)
+            ) {
+                baseX = glyph.xPosition;
+            } else {
+                let penX = penXByLine[lineIndex];
+                if (penX === undefined) {
+                    penX = glyph.lineOriginX ?? 0;
+                }
+                baseX = penX;
+                penXByLine[lineIndex] = penX + xAdvance;
             }
-        );
+            const x = baseX + (glyph.dx || 0);
+            const y = (glyph.dy || 0) + (glyph.baselineY ?? 0);
+            if (cull) {
+                const glyphMinX = xAdvance >= 0 ? x : x + xAdvance;
+                const glyphMaxX = xAdvance >= 0 ? x + xAdvance : x;
+                if (
+                    glyphMaxX < cull.minX ||
+                    glyphMinX > cull.maxX ||
+                    y < cull.minY ||
+                    y > cull.maxY
+                ) {
+                    continue;
+                }
+            }
+            fn({
+                glyph,
+                glyphIndex,
+                glyphId: glyph.g,
+                xAdvance,
+                x,
+                y
+            });
+        }
         return true;
     }
     /**
@@ -507,6 +608,7 @@ export class GlyphCanvasRenderer {
             // Draw cursor
             this.drawCursor();
             this.drawTextModeKerningHandle();
+            this.drawParagraphWidthHandles();
             this.ctx.restore();
             // Draw UI overlay (zoom level, etc.)
             this.drawUIOverlay();
@@ -516,6 +618,242 @@ export class GlyphCanvasRenderer {
             this._frameContentFrame = undefined;
             this._frameThemePalette = null;
         }
+    }
+    /**
+     * Render a passive preview copy of the current text run onto an auxiliary
+     * canvas (or a clipped band of the full-window canvas during Medium/Full
+     * Space preview), with an optional viewport representation box (hidden on
+     * Space preview) and hover-only paragraph column handles.
+     */
+    renderPassivePreview(
+        targetCanvas: HTMLCanvasElement,
+        viewport: ViewportManager,
+        upperFrameFontBounds: Rect | null,
+        options?: PassivePreviewRenderOptions
+    ): void {
+        const targetCtx = targetCanvas.getContext('2d');
+        if (!targetCtx) return;
+
+        const prevCanvas = this.canvas;
+        const prevCtx = this.ctx;
+        const prevFramePalette = this._frameThemePalette;
+
+        const cssWidth = targetCanvas.clientWidth || 0;
+        const cssHeight = targetCanvas.clientHeight || 0;
+        if (cssWidth <= 0 || cssHeight <= 0) return;
+
+        const cssToCanvasX = targetCanvas.width / cssWidth;
+        const cssToCanvasY = targetCanvas.height / cssHeight;
+        const cssToCanvas = cssToCanvasX;
+
+        const clipRect = options?.clipRect;
+        if (clipRect && (clipRect.width <= 0 || clipRect.height <= 0)) {
+            return;
+        }
+
+        const palette = this.getThemePalette();
+        const isDarkTheme = this.isDarkTheme();
+        const colors = this.getOutlineEditorColors(isDarkTheme);
+        const isEditorViewFocused = isViewFocused('view-editor');
+        const advertisingBackground = advertisingCanvasBackground();
+        const chromeOpacity = this.glyphCanvas.previewChromeOpacity ?? 1;
+        const showViewportFrame =
+            options?.showViewportFrame !== false &&
+            chromeOpacity > 0 &&
+            !this.glyphCanvas.outlineEditor?.isPreviewMode;
+        const frameRect =
+            showViewportFrame && upperFrameFontBounds
+                ? projectFontBoundsToScreen(upperFrameFontBounds, viewport)
+                : null;
+        const frameStyle =
+            frameRect && frameRect.width > 0 && frameRect.height > 0
+                ? computeViewportFrameStyle(frameRect)
+                : null;
+
+        this.canvas = targetCanvas;
+        this.ctx = targetCtx;
+        this._frameThemePalette = palette;
+
+        try {
+            targetCtx.save();
+            targetCtx.setTransform(1, 0, 0, 1, 0, 0);
+
+            const fillX = clipRect ? clipRect.left * cssToCanvasX : 0;
+            const fillY = clipRect ? clipRect.top * cssToCanvasY : 0;
+            const fillW = clipRect
+                ? clipRect.width * cssToCanvasX
+                : targetCanvas.width;
+            const fillH = clipRect
+                ? clipRect.height * cssToCanvasY
+                : targetCanvas.height;
+
+            if (clipRect) {
+                targetCtx.beginPath();
+                targetCtx.rect(fillX, fillY, fillW, fillH);
+                targetCtx.clip();
+            } else {
+                targetCtx.clearRect(
+                    0,
+                    0,
+                    targetCanvas.width,
+                    targetCanvas.height
+                );
+            }
+
+            // Match primary editor background
+            if (advertisingBackground) {
+                targetCtx.fillStyle = advertisingBackground;
+            } else if (isEditorViewFocused) {
+                targetCtx.fillStyle = palette.backgroundPrimary;
+            } else {
+                targetCtx.fillStyle = palette.backgroundEditorSidebar;
+            }
+            targetCtx.fillRect(fillX, fillY, fillW, fillH);
+
+            // Viewport representation fill for the upper panel's viewport frame
+            // (darker than before, outline more prominent than fill; hidden on Space preview)
+            if (frameRect && frameStyle) {
+                targetCtx.save();
+                targetCtx.fillStyle = palette.textMuted;
+                targetCtx.globalAlpha = frameStyle.fillAlpha * chromeOpacity;
+                targetCtx.fillRect(
+                    frameRect.left * cssToCanvasX,
+                    frameRect.top * cssToCanvasY,
+                    frameRect.width * cssToCanvasX,
+                    frameRect.height * cssToCanvasY
+                );
+                targetCtx.restore();
+            }
+
+            // Render shaped glyphs in pure preview mode (no edit chrome)
+            targetCtx.save();
+            targetCtx.setTransform(cssToCanvasX, 0, 0, cssToCanvasY, 0, 0);
+            this.applyMatrixTransform(
+                viewport.getTransformMatrix(),
+                'multiply'
+            );
+            const previewCullBounds = clipRect
+                ? this.computeVisibleFontBoundsInRect(viewport, clipRect)
+                : this.computeVisibleFontBounds(viewport, cssWidth, cssHeight);
+            let lastPreviewFillStyle = '';
+            this.forEachShapedGlyph(
+                ({ glyph, glyphId, x, y }) => {
+                    const {
+                        glyphData,
+                        glyphPath2D,
+                        explicitOutline,
+                        useExplicitOutline,
+                        isNotdef
+                    } = this.resolveShapedGlyphOutline(
+                        glyphId,
+                        glyph.explicitGlyphName
+                    );
+                    const nextFill = isNotdef
+                        ? colors.GLYPH_NOTDEF
+                        : colors.GLYPH_NORMAL;
+                    if (nextFill !== lastPreviewFillStyle) {
+                        targetCtx.fillStyle = nextFill;
+                        lastPreviewFillStyle = nextFill;
+                    }
+                    this.paintShapedGlyphOutline(
+                        glyphData,
+                        glyphPath2D,
+                        explicitOutline,
+                        useExplicitOutline,
+                        x,
+                        y,
+                        false
+                    );
+                },
+                {
+                    resetGlyphBounds: false,
+                    cullBounds: previewCullBounds
+                }
+            );
+
+            // Hover-only paragraph column width handles on preview panels
+            if (
+                options?.paragraphHandles &&
+                options.paragraphHandles.length > 0 &&
+                chromeOpacity > 0 &&
+                !this.glyphCanvas.outlineEditor?.isPreviewMode
+            ) {
+                const invScale =
+                    viewport.scale > 0
+                        ? canvasChromeScale() / viewport.scale
+                        : 1;
+                this.paintParagraphWidthHandles(
+                    options.paragraphHandles,
+                    invScale,
+                    options.hoveredParagraphHandle ?? null,
+                    options.draggedParagraphHandle ?? null,
+                    chromeOpacity
+                );
+            }
+            targetCtx.restore();
+
+            // Viewport representation dashed outline (darker and finer dashes for smaller frames; hidden on Space preview)
+            if (frameRect && frameStyle) {
+                targetCtx.save();
+                targetCtx.setTransform(1, 0, 0, 1, 0, 0);
+                targetCtx.strokeStyle = palette.textMuted;
+                targetCtx.globalAlpha = frameStyle.strokeAlpha * chromeOpacity;
+                targetCtx.lineWidth = 1 * cssToCanvas;
+                targetCtx.setLineDash([
+                    frameStyle.dashOnPx * cssToCanvas,
+                    frameStyle.dashOffPx * cssToCanvas
+                ]);
+                targetCtx.strokeRect(
+                    frameRect.left * cssToCanvasX,
+                    frameRect.top * cssToCanvasY,
+                    frameRect.width * cssToCanvasX,
+                    frameRect.height * cssToCanvasY
+                );
+                targetCtx.restore();
+            }
+
+            // Light divider line separating split preview fields in Medium/Full preview
+            if (options?.drawTopDividerLine && clipRect) {
+                targetCtx.save();
+                targetCtx.setTransform(1, 0, 0, 1, 0, 0);
+                targetCtx.strokeStyle = palette.textMuted;
+                targetCtx.globalAlpha = 0.25;
+                targetCtx.lineWidth = Math.max(1, cssToCanvas);
+                const dividerY = Math.round(fillY) + 0.5;
+                targetCtx.beginPath();
+                targetCtx.moveTo(fillX, dividerY);
+                targetCtx.lineTo(fillX + fillW, dividerY);
+                targetCtx.stroke();
+                targetCtx.restore();
+            }
+
+            targetCtx.restore();
+        } finally {
+            this.canvas = prevCanvas;
+            this.ctx = prevCtx;
+            this._frameThemePalette = prevFramePalette;
+        }
+    }
+    private computeVisibleFontBoundsInRect(
+        viewport: ViewportManager,
+        rect: ViewportFrame
+    ): { minX: number; maxX: number; minY: number; maxY: number } | null {
+        if (!(rect.width > 0) || !(rect.height > 0) || !(viewport.scale > 0)) {
+            return null;
+        }
+        const upm = Math.max(250, Number(window.currentFontModel?.upm) || 1000);
+        const margin = upm * 2.5;
+        const topLeft = viewport.getFontSpaceCoordinates(rect.left, rect.top);
+        const bottomRight = viewport.getFontSpaceCoordinates(
+            rect.left + rect.width,
+            rect.top + rect.height
+        );
+        return {
+            minX: Math.min(topLeft.x, bottomRight.x) - margin,
+            maxX: Math.max(topLeft.x, bottomRight.x) + margin,
+            minY: Math.min(topLeft.y, bottomRight.y) - margin,
+            maxY: Math.max(topLeft.y, bottomRight.y) + margin
+        };
     }
     private withEditOverlayFade(alpha: number, draw: () => void): void {
         if (alpha <= 0) return;
@@ -778,14 +1116,18 @@ export class GlyphCanvasRenderer {
         x: number,
         y: number,
         xAdvance: number,
-        pathBounds: Bounds2D | null
+        pathBounds: Bounds2D | null,
+        cachedMetricsBand?: { lowest: number; highest: number } | null
     ): boolean {
-        const isVisuallyEmpty =
-            this.glyphCanvas.isShapedGlyphVisuallyEmpty(glyphIndex);
+        const isVisuallyEmpty = pathBounds
+            ? pathBounds.maxX <= pathBounds.minX &&
+              pathBounds.maxY <= pathBounds.minY
+            : this.glyphCanvas.isShapedGlyphVisuallyEmpty(glyphIndex);
         const metricsBand = isVisuallyEmpty
-            ? this.glyphCanvas.getTextModeVerticalMetricsBand()
+            ? (cachedMetricsBand ??
+              this.glyphCanvas.getTextModeVerticalMetricsBand())
             : null;
-        this.glyphCanvas.glyphBounds.push({
+        this.glyphCanvas.glyphBounds[glyphIndex] = {
             x,
             y,
             width: xAdvance,
@@ -805,7 +1147,7 @@ export class GlyphCanvasRenderer {
                   ? (metricsBand?.highest ?? 1000)
                   : 1000,
             isEmpty: isVisuallyEmpty
-        });
+        };
         return isVisuallyEmpty;
     }
     drawShapedGlyphs() {
@@ -815,6 +1157,16 @@ export class GlyphCanvasRenderer {
         const featureChangeDraw =
             this.glyphCanvas.featureChangeAnimator?.getDrawState() ?? null;
         const previewFillAlpha = this.glyphCanvas.getPreviewFillAlpha();
+        const canvasRect = this.getFrameCanvasRect();
+        const cullBounds = featureChangeDraw
+            ? null
+            : this.computeVisibleFontBounds(
+                  this.viewportManager,
+                  canvasRect.width,
+                  canvasRect.height
+              );
+        let lastFillColor = '';
+        let frameMetricsBand: { lowest: number; highest: number } | null = null;
         if (
             !this.forEachShapedGlyph(
                 ({ glyph, glyphIndex, glyphId, xAdvance, x, y }) => {
@@ -841,13 +1193,23 @@ export class GlyphCanvasRenderer {
                                 maxY: explicitOutline.bounds.yMax
                             }
                           : null;
+                    if (
+                        frameMetricsBand === null &&
+                        (!pathBounds ||
+                            (pathBounds.maxX <= pathBounds.minX &&
+                                pathBounds.maxY <= pathBounds.minY))
+                    ) {
+                        frameMetricsBand =
+                            this.glyphCanvas.getTextModeVerticalMetricsBand();
+                    }
                     // Store bounds for hit testing and tooltip positioning
                     const isVisuallyEmpty = this.pushShapedGlyphBounds(
                         glyphIndex,
                         x,
                         y,
                         xAdvance,
-                        pathBounds
+                        pathBounds,
+                        frameMetricsBand
                     );
                     if (featureChangeDraw) return;
                     // Set color based on hover, selection state, and edit mode
@@ -895,6 +1257,22 @@ export class GlyphCanvasRenderer {
                             alpha: number
                         ): void => {
                             if (alpha <= 0) return;
+                            if (alpha >= 1) {
+                                if (color !== lastFillColor) {
+                                    this.ctx.fillStyle = color;
+                                    lastFillColor = color;
+                                }
+                                this.paintShapedGlyphOutline(
+                                    glyphData,
+                                    glyphPath2D,
+                                    explicitOutline,
+                                    useExplicitOutline,
+                                    x,
+                                    y,
+                                    isVisuallyEmpty
+                                );
+                                return;
+                            }
                             this.ctx.save();
                             this.ctx.globalAlpha *= alpha;
                             this.ctx.fillStyle = color;
@@ -908,6 +1286,7 @@ export class GlyphCanvasRenderer {
                                 isVisuallyEmpty
                             );
                             this.ctx.restore();
+                            lastFillColor = '';
                         };
                         const blending =
                             previewFillAlpha > 0 && previewFillAlpha < 1;
@@ -932,7 +1311,11 @@ export class GlyphCanvasRenderer {
                             paintFill(fillColor, fillAlpha);
                         }
                     }
-                    if (placeholderName && !skipHarfBuzz) {
+                    if (
+                        placeholderName &&
+                        !skipHarfBuzz &&
+                        glyphMayNeedPlaceholder(placeholderName)
+                    ) {
                         const emphasis: PlaceholderEmphasis = isSelected
                             ? 'active'
                             : isHovered
@@ -948,13 +1331,17 @@ export class GlyphCanvasRenderer {
                                 !this.glyphCanvas.outlineEditor.isPreviewMode &&
                                 !isSelected
                         );
+                        lastFillColor = '';
                     }
                     if (
                         explicitGlyphName &&
                         isCcmpShellGlyph(explicitGlyphName)
-                    )
+                    ) {
                         this.drawCcmpShellNotice(x, xAdvance, y);
-                }
+                        lastFillColor = '';
+                    }
+                },
+                { cullBounds }
             )
         )
             return;
@@ -1537,9 +1924,24 @@ export class GlyphCanvasRenderer {
         const positiveColor = palette.accentGreen;
         const negativeColor = palette.accentRed;
         const markerHeight = 20;
+        const canvasRect = this.getFrameCanvasRect();
+        const cull = this.computeVisibleFontBounds(
+            this.viewportManager,
+            canvasRect.width,
+            canvasRect.height
+        );
         this.ctx.save();
         for (const overlay of markerOverlays) {
             if (overlay.maxX <= overlay.minX) continue;
+            if (
+                cull &&
+                (overlay.maxX < cull.minX ||
+                    overlay.minX > cull.maxX ||
+                    overlay.bottomY + markerHeight < cull.minY ||
+                    overlay.bottomY > cull.maxY)
+            ) {
+                continue;
+            }
             this.ctx.fillStyle =
                 overlay.value > 0 ? positiveColor : negativeColor;
             this.ctx.fillRect(
@@ -2419,6 +2821,132 @@ export class GlyphCanvasRenderer {
         }
         this.ctx.restore();
     }
+    private drawStrokedPathPenPointHandles(
+        drawingData: { shapes?: unknown[] },
+        isDarkTheme: boolean,
+        invScale: number
+    ): void {
+        const shapes = drawingData?.shapes;
+        if (!Array.isArray(shapes) || shapes.length === 0) return;
+        const editor = this.glyphCanvas.outlineEditor;
+        const hovered = editor.hoveredPenPointHandle;
+        const dragging = editor.draggingPenPoint;
+        const accent = this.getActiveThemePalette().kerningAccentFirst;
+        const mutedStroke = isDarkTheme
+            ? 'rgba(255, 255, 255, 0.45)'
+            : 'rgba(0, 0, 0, 0.45)';
+        const diamondFill = isDarkTheme ? '#1e1e1e' : '#ffffff';
+        const diamondRadius = 4 * invScale;
+        const ringRadius = 5 * invScale;
+
+        this.ctx.save();
+        for (let ci = 0; ci < shapes.length; ci++) {
+            const shape = shapes[ci];
+            if (!shape || typeof shape !== 'object') continue;
+            if ('reference' in shape || 'Component' in shape) continue;
+            const nodes = getNodesFromOutlineShape(shape);
+            if (!nodes || nodes.length === 0) continue;
+            const closed = getClosedFromOutlineShape(shape);
+            const fs = getOutlineShapeFormatSpecific(shape);
+            const selectedNodes = new Set<number>();
+            for (const sp of editor.selectedPoints) {
+                if (sp.contourIndex === ci) selectedNodes.add(sp.nodeIndex);
+            }
+            const handles = evaluatePathPenPointHandles(
+                nodes as any,
+                closed,
+                fs
+            );
+            const selectedPp = editor.selectedPenPoint;
+            for (const h of handles) {
+                const isSelectedPp = Boolean(
+                    selectedPp &&
+                    selectedPp.contourIndex === ci &&
+                    selectedPp.nodeIndex === h.nodeIndex &&
+                    Math.abs(selectedPp.t - h.t) < 1e-4
+                );
+                const isActive =
+                    isSelectedPp ||
+                    (dragging &&
+                        dragging.contourIndex === ci &&
+                        dragging.nodeIndex === h.nodeIndex &&
+                        Math.abs(dragging.t - h.t) < 1e-4) ||
+                    (hovered &&
+                        hovered.contourIndex === ci &&
+                        hovered.nodeIndex === h.nodeIndex &&
+                        Math.abs(hovered.t - h.t) < 1e-4) ||
+                    selectedNodes.has(h.nodeIndex);
+
+                // Center ring on pen points (draggable along the segment to slide `t`)
+                const centerHot =
+                    (dragging &&
+                        dragging.contourIndex === ci &&
+                        dragging.nodeIndex === h.nodeIndex &&
+                        Math.abs(dragging.t - h.t) < 1e-4 &&
+                        dragging.side === 'center') ||
+                    (hovered &&
+                        hovered.contourIndex === ci &&
+                        hovered.nodeIndex === h.nodeIndex &&
+                        Math.abs(hovered.t - h.t) < 1e-4 &&
+                        hovered.side === 'center');
+                this.ctx.beginPath();
+                this.ctx.arc(
+                    h.center.x,
+                    h.center.y,
+                    centerHot ? ringRadius * 1.25 : ringRadius,
+                    0,
+                    Math.PI * 2
+                );
+                if (centerHot || isSelectedPp) {
+                    this.ctx.fillStyle = accent;
+                    this.ctx.fill();
+                }
+                this.ctx.strokeStyle = isActive ? accent : mutedStroke;
+                this.ctx.lineWidth = 1.25 * invScale;
+                this.ctx.stroke();
+
+                // Width bar spanning left <-> right
+                this.ctx.save();
+                this.ctx.beginPath();
+                this.ctx.moveTo(h.left.x, h.left.y);
+                this.ctx.lineTo(h.right.x, h.right.y);
+                this.ctx.strokeStyle = isActive ? accent : mutedStroke;
+                this.ctx.lineWidth = 1 * invScale;
+                this.ctx.setLineDash([3 * invScale, 2 * invScale]);
+                this.ctx.stroke();
+                this.ctx.restore();
+
+                // Edge diamond handles at left & right stroke boundaries
+                for (const side of ['left', 'right'] as const) {
+                    const pt = side === 'left' ? h.left : h.right;
+                    const sideHot =
+                        (dragging &&
+                            dragging.contourIndex === ci &&
+                            dragging.nodeIndex === h.nodeIndex &&
+                            Math.abs(dragging.t - h.t) < 1e-4 &&
+                            dragging.side === side) ||
+                        (hovered &&
+                            hovered.contourIndex === ci &&
+                            hovered.nodeIndex === h.nodeIndex &&
+                            Math.abs(hovered.t - h.t) < 1e-4 &&
+                            hovered.side === side);
+                    const r = sideHot ? diamondRadius * 1.25 : diamondRadius;
+                    this.ctx.beginPath();
+                    this.ctx.moveTo(pt.x, pt.y - r);
+                    this.ctx.lineTo(pt.x + r, pt.y);
+                    this.ctx.lineTo(pt.x, pt.y + r);
+                    this.ctx.lineTo(pt.x - r, pt.y);
+                    this.ctx.closePath();
+                    this.ctx.fillStyle = sideHot ? accent : diamondFill;
+                    this.ctx.fill();
+                    this.ctx.strokeStyle = isActive ? accent : mutedStroke;
+                    this.ctx.lineWidth = 1.25 * invScale;
+                    this.ctx.stroke();
+                }
+            }
+        }
+        this.ctx.restore();
+    }
     private placeholderGlyphName(): string {
         const stack = this.glyphCanvas.outlineEditor.parseGlyphStack();
         if (stack.length) return stack[stack.length - 1].glyphName || '';
@@ -2834,6 +3362,13 @@ export class GlyphCanvasRenderer {
             isDarkTheme,
             invScale
         );
+        if (!this.glyphCanvas.outlineEditor.isPreviewMode) {
+            this.drawStrokedPathPenPointHandles(
+                currentDrawingData,
+                isDarkTheme,
+                invScale
+            );
+        }
         // Draw parent glyph outlines in background if editing a component
         if (this.glyphCanvas.outlineEditor.isEditingComponent()) {
             this.ctx.save();
@@ -3960,52 +4495,27 @@ export class GlyphCanvasRenderer {
         this.ctx.restore();
     }
     drawUIOverlay() {
-        const showDebugHud = Boolean(
-            window.isDevelopment?.() && !window.isTestMode?.()
-        );
         const previewGuide = this.glyphCanvas.previewViewportGuide;
         const showPreviewGuide = Boolean(
-            previewGuide && this.glyphCanvas.previewChromeOpacity < 1
+            previewGuide &&
+            this.glyphCanvas.previewChromeOpacity < 1 &&
+            getPreviewArea() === 'small'
         );
         const showMeasurement =
             this.glyphCanvas.measurementTool.shouldDrawVisuals();
-        if (!showDebugHud && !showPreviewGuide && !showMeasurement) return;
+        if (!showPreviewGuide && !showMeasurement) return;
         this.ctx.save();
         this.ctx.setTransform(1, 0, 0, 1, 0, 0);
         const rect = this.getFrameCanvasRect();
-        const contentFrame =
-            showDebugHud || showMeasurement
-                ? this.getFrameContentFrame()
-                : null;
+        const contentFrame = showMeasurement
+            ? this.getFrameContentFrame()
+            : null;
         const cssToCanvasX =
             rect.width > 0 ? this.canvas.width / rect.width : 1;
         const cssToCanvasY =
             rect.height > 0 ? this.canvas.height / rect.height : 1;
         const overlayLeft = (contentFrame?.left ?? 0) * cssToCanvasX;
         const overlayTop = (contentFrame?.top ?? 0) * cssToCanvasY;
-        // Debug HUD (top left of the drawing slot) — development only;
-        // skip in test mode for screenshot diffs
-        if (showDebugHud) {
-            const isDarkTheme = this.isDarkTheme();
-            this.ctx.fillStyle = isDarkTheme
-                ? 'rgba(255, 255, 255, 0.7)'
-                : 'rgba(0, 0, 0, 0.7)';
-            this.ctx.font = `${12 * cssToCanvasY}px monospace`;
-            const hudX = overlayLeft + 10 * cssToCanvasX;
-            const hudY = overlayTop;
-            if (this.textRunEditor.textBuffer) {
-                const textInfo = `Text: "${this.textRunEditor.textBuffer}" (${this.textRunEditor.shapedGlyphs.length} glyphs)`;
-                this.ctx.fillText(textInfo, hudX, hudY + 20 * cssToCanvasY);
-            }
-            const panText = `Pan: (${Math.round(this.viewportManager.panX)}, ${Math.round(this.viewportManager.panY)})`;
-            this.ctx.fillText(panText, hudX, hudY + 35 * cssToCanvasY);
-            const zoomText = `Zoom: ${(this.viewportManager.scale * 100).toFixed(1)}%`;
-            this.ctx.fillText(zoomText, hudX, hudY + 50 * cssToCanvasY);
-            if (this.fps > 0) {
-                const fpsText = `FPS: ${Math.round(this.fps)}`;
-                this.ctx.fillText(fpsText, hudX, hudY + 65 * cssToCanvasY);
-            }
-        }
         if (
             showPreviewGuide &&
             previewGuide &&
@@ -4934,6 +5444,109 @@ export class GlyphCanvasRenderer {
             fillColor,
             APP_SETTINGS.OUTLINE_EDITOR.NODE_CHROME_STROKE_WIDTH * invScale
         );
+        this.ctx.restore();
+    }
+    /**
+     * Paragraph column width handles sit slightly above each paragraph and
+     * slide down inside the visible viewport margin frame.
+     */
+    private drawParagraphWidthHandles(): void {
+        const handles = this.glyphCanvas.getVisibleParagraphWidthHandles?.();
+        if (!handles || handles.length === 0) return;
+        const chromeOpacity = this.glyphCanvas.previewChromeOpacity ?? 1;
+        if (chromeOpacity <= 0) return;
+
+        this.paintParagraphWidthHandles(
+            handles,
+            this.chromeInvScale(),
+            this.glyphCanvas.paragraphWidthHandleHovered,
+            this.glyphCanvas.paragraphWidthHandleDrag,
+            chromeOpacity
+        );
+    }
+    private paintParagraphWidthHandles(
+        handles: VisibleParagraphWidthHandle[],
+        invScale: number,
+        hovered: {
+            paragraphIndex: number;
+            side: ParagraphWidthHandleSide;
+        } | null,
+        drag: {
+            paragraphIndex: number;
+            side: ParagraphWidthHandleSide;
+        } | null,
+        chromeOpacity: number
+    ): void {
+        const palette = this.getActiveThemePalette();
+        const isAnyActive = drag !== null || hovered !== null;
+        const isExplicit = this.textRunEditor.paragraphWidth !== null;
+        const baseAccent =
+            isAnyActive || isExplicit
+                ? palette.accentCyan
+                : palette.textSecondary;
+        const fillAlpha =
+            APP_SETTINGS.OUTLINE_EDITOR.SIDEBEARING_HANDLE_FILL_ALPHA;
+        const strokeWidth =
+            APP_SETTINGS.OUTLINE_EDITOR.NODE_CHROME_STROKE_WIDTH * invScale;
+
+        this.ctx.save();
+        if (chromeOpacity < 1) {
+            this.ctx.globalAlpha *= chromeOpacity;
+        }
+
+        // Draw subtle dashed vertical column boundaries while hovering or
+        // dragging either paragraph width handle so both edges stay visible.
+        if (isAnyActive) {
+            this.ctx.save();
+            this.ctx.strokeStyle = withColorAlpha(palette.accentCyan, 0.45);
+            this.ctx.lineWidth = 1 * invScale;
+            this.ctx.setLineDash([4 * invScale, 4 * invScale]);
+            this.ctx.beginPath();
+            for (let i = 0; i < handles.length; i++) {
+                const handle = handles[i];
+                this.ctx.moveTo(handle.x, handle.y);
+                this.ctx.lineTo(handle.x, handle.bottomFontY);
+            }
+            this.ctx.stroke();
+            this.ctx.restore();
+        }
+
+        for (let i = 0; i < handles.length; i++) {
+            const handle = handles[i];
+            const isDraggingThis =
+                drag !== null &&
+                drag.paragraphIndex === handle.paragraphIndex &&
+                drag.side === handle.side;
+            const isHoveredThis =
+                isDraggingThis ||
+                (hovered !== null &&
+                    hovered.paragraphIndex === handle.paragraphIndex &&
+                    hovered.side === handle.side);
+            const accent =
+                isDraggingThis || isHoveredThis
+                    ? palette.accentCyan
+                    : baseAccent;
+            const fillColor = isDraggingThis
+                ? accent
+                : isHoveredThis
+                  ? withColorAlpha(accent, fillAlpha)
+                  : `rgba(255, 255, 255, ${fillAlpha})`;
+            const radius =
+                6 *
+                invScale *
+                outlineChromeStateScale(isDraggingThis, isHoveredThis);
+            this.ctx.save();
+            this.ctx.translate(handle.x, handle.y);
+            this.paintOutlineChrome(
+                'circle',
+                radius,
+                accent,
+                fillColor,
+                strokeWidth
+            );
+            this.ctx.restore();
+        }
+
         this.ctx.restore();
     }
     drawCursor() {

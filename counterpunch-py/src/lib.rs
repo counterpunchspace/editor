@@ -495,6 +495,28 @@ arena_pyfn!(fn remove_anchor(handle: u32, glyph_name: &str, drawing_id: &str, an
 arena_pyfn!(fn set_glyph_codepoints(handle: u32, glyph_name: &str, codepoints: Vec<u32>) -> ());
 arena_pyfn!(fn set_path_is_subtraction(handle: u32, glyph_name: &str, drawing_id: &str, shape_index: usize, is_subtraction: bool) -> ());
 #[pyfunction]
+#[pyo3(signature = (handle, glyph_name, drawing_id, shape_index, node_index, pen_points_json=None))]
+fn set_node_pen_points_json(
+    handle: u32,
+    glyph_name: &str,
+    drawing_id: &str,
+    shape_index: usize,
+    node_index: usize,
+    pen_points_json: Option<String>,
+) -> PyResult<()> {
+    lock_arena()
+        .set_node_pen_points_json(
+            FontHandle(handle),
+            glyph_name,
+            drawing_id,
+            shape_index,
+            node_index,
+            pen_points_json.as_deref(),
+        )
+        .map_err(map_err)
+}
+
+#[pyfunction]
 #[pyo3(signature = (handle, glyph_name, drawing_id, shape_index, patch_json=None))]
 fn set_path_stroke_json(
     handle: u32,
@@ -736,6 +758,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(set_glyph_codepoints, m)?)?;
     m.add_function(wrap_pyfunction!(set_path_is_subtraction, m)?)?;
     m.add_function(wrap_pyfunction!(set_path_stroke_json, m)?)?;
+    m.add_function(wrap_pyfunction!(set_node_pen_points_json, m)?)?;
     m.add_function(wrap_pyfunction!(expand_path_stroke, m)?)?;
     m.add_function(wrap_pyfunction!(expand_drawing_strokes, m)?)?;
     m.add_function(wrap_pyfunction!(set_component_transform, m)?)?;
