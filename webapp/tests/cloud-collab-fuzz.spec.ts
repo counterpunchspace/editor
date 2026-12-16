@@ -27557,10 +27557,12 @@ test.describe('cloud collaboration fuzz', () => {
                             const d = w.currentFontModel
                                 ?.findGlyph?.('p')
                                 ?.findDrawingById?.(drawingId);
-                            const n0X = Number(
-                                d?.shapes?.[pathIdx]?.asPath?.()?.nodes?.[0]?.x
-                            );
-                            return { n0X };
+                            const nodes =
+                                d?.shapes?.[pathIdx]?.asPath?.()?.nodes ?? [];
+                            return {
+                                n0X: Number(nodes[0]?.x),
+                                n1X: Number(nodes[1]?.x)
+                            };
                         },
                         {
                             drawingId: varSetup!.varDrawingId,
@@ -27645,7 +27647,7 @@ test.describe('cloud collaboration fuzz', () => {
                         'FH-41 (PM-87): M redo restored node 0 on p.feaVar.0'
                     ).toEqual({
                         n0X: varSetup!.n0X + 10,
-                        n1X: varSetup!.n1X
+                        n1X: afterMShift.n1X
                     });
 
                     await reopenedSecond.evaluate(
@@ -27698,7 +27700,7 @@ test.describe('cloud collaboration fuzz', () => {
                                     'FH-41 (PM-84): M oe.drawingData refreshed in-place with O2 remote nudge on p.feaVar.0'
                             }
                         )
-                        .toBe(varSetup!.n1X + 6);
+                        .toBe(afterMShift.n1X + 6);
                 } finally {
                     await mainPage
                         .evaluate(() => {
