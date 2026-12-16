@@ -27477,6 +27477,7 @@ test.describe('cloud collaboration fuzz', () => {
                     oe.selectRootFeatureVariationForDrawing(varDrawing.id);
                     await oe.selectDrawing(varDrawing);
                     await w.glyphCanvas?.axesManager?.finishAnimations?.();
+                    if (!oe.drawingData) await oe.fetchDrawingData?.(true);
                     const firstPathIdx = (varDrawing.shapes ?? []).findIndex(
                         (s: any) =>
                             s?.isPath?.() &&
@@ -27509,6 +27510,7 @@ test.describe('cloud collaboration fuzz', () => {
                     'FH-41: OutlineEditor stack root is synthetic p.feaVar.0'
                 ).toBe('p.feaVar.0');
                 try {
+                    await focusView(mainPage, 'editor');
                     await mainPage.keyboard.press('Shift+ArrowRight');
                     const afterMShift = await mainPage.evaluate(
                         async ({ drawingId, pathIdx }) => {
