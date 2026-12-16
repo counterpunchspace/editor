@@ -1725,10 +1725,50 @@ impl RustDoc {
             .unwrap_or(f64::NAN)
     }
 
+    fn snapshot_single_glyph_for_topology(
+        &self,
+        path: &[PathSeg],
+    ) -> Option<(usize, usize, Arc<babelfont::Glyph>)> {
+        if !path_may_affect_topology(path) {
+            return None;
+        }
+        if matches!(path.first(), Some(PathSeg::Key(k)) if k == "glyphs") && path.len() >= 2 {
+            if matches!(path.get(2), Some(PathSeg::Key(k)) if k == "id" || k == "name") {
+                return None;
+            }
+            let g_idx = self.resolve_glyph_index(&path[1])?;
+            if let GlyphSlot::Typed(t) = &self.glyphs[g_idx] {
+                return Some((self.glyphs.len(), g_idx, Arc::clone(&t.glyph)));
+            }
+        }
+        None
+    }
+
+    fn finish_topology_check(
+        &mut self,
+        path: &[PathSeg],
+        prev_glyph: Option<(usize, usize, Arc<babelfont::Glyph>)>,
+    ) {
+        if !path_may_affect_topology(path) {
+            return;
+        }
+        if let Some((prev_len, g_idx, old_arc)) = prev_glyph {
+            if self.glyphs.len() == prev_len {
+                if let Some(GlyphSlot::Typed(t)) = self.glyphs.get(g_idx) {
+                    if t.glyph.name == old_arc.name && !glyph_topology_changed(&old_arc, &t.glyph) {
+                        return;
+                    }
+                }
+            }
+        }
+        self.bump_topology_revision();
+    }
+
     pub fn set_path(&mut self, path: &[PathSeg], value: Value) -> bool {
+        let prev_glyph = self.snapshot_single_glyph_for_topology(path);
         let ok = self.set_path_inner(path, value);
-        if ok && path_may_affect_topology(path) {
-            self.bump_topology_revision();
+        if ok {
+            self.finish_topology_check(path, prev_glyph);
         }
         ok
     }
@@ -1798,16 +1838,33 @@ impl RustDoc {
                 let Some(g_idx) = self.resolve_glyph_index(&path[1]) else {
                     return false;
                 };
+                let is_rename =
+                    path.len() == 3 && matches!(&path[2], PathSeg::Key(field) if field == "name");
                 let ok = set_glyph_slot_path(&mut self.glyphs[g_idx], &path[2..], value);
                 if ok {
-                    if path.len() == 3 {
-                        if let PathSeg::Key(field) = &path[2] {
-                            if field == "name" {
-                                self.rebuild_glyph_index();
+                    let prev_rev = self.revision;
+                    if is_rename {
+                        self.rebuild_glyph_index();
+                    }
+                    self.revision += 1;
+                    // Fast path: keep cached_shared warm in O(1) on single-glyph edits
+                    // so live drag recomposition doesn't rebuild the 1,000+ glyph Vec/HashMap.
+                    if !is_rename {
+                        if let Some((ref mut rev, ref mut shared_arc)) = self.cached_shared {
+                            if *rev == prev_rev {
+                                if let GlyphSlot::Typed(t) = &self.glyphs[g_idx] {
+                                    if let Some(&s_idx) =
+                                        shared_arc.glyph_index.get(t.glyph.name.as_str())
+                                    {
+                                        let shared_mut = Arc::make_mut(shared_arc);
+                                        shared_mut.glyphs[s_idx] = Arc::clone(&t.glyph);
+                                        shared_mut.revision = self.revision;
+                                        *rev = self.revision;
+                                    }
+                                }
                             }
                         }
                     }
-                    self.revision += 1;
                 }
                 return ok;
             }
@@ -1833,9 +1890,10 @@ impl RustDoc {
     }
 
     pub fn delete_path(&mut self, path: &[PathSeg]) -> bool {
+        let prev_glyph = self.snapshot_single_glyph_for_topology(path);
         let ok = self.delete_path_inner(path);
-        if ok && path_may_affect_topology(path) {
-            self.bump_topology_revision();
+        if ok {
+            self.finish_topology_check(path, prev_glyph);
         }
         ok
     }
@@ -1915,9 +1973,10 @@ impl RustDoc {
     }
 
     pub fn array_push(&mut self, path: &[PathSeg], value: Value) -> i32 {
+        let prev_glyph = self.snapshot_single_glyph_for_topology(path);
         let len = self.array_push_inner(path, value);
-        if len >= 0 && path_may_affect_topology(path) {
-            self.bump_topology_revision();
+        if len >= 0 {
+            self.finish_topology_check(path, prev_glyph);
         }
         len
     }
@@ -1962,10 +2021,9 @@ impl RustDoc {
         delete_count: usize,
         items: Vec<Value>,
     ) -> Option<Vec<Value>> {
+        let prev_glyph = self.snapshot_single_glyph_for_topology(path);
         let removed = self.array_splice_inner(path, start, delete_count, items)?;
-        if path_may_affect_topology(path) {
-            self.bump_topology_revision();
-        }
+        self.finish_topology_check(path, prev_glyph);
         Some(removed)
     }
 
@@ -3343,7 +3401,7 @@ fn path_may_affect_topology(path: &[PathSeg]) -> bool {
             return true;
         };
         return match field.as_str() {
-            "name" | "format_specific" => true,
+            "name" | "id" | "format_specific" => true,
             "layers" => {
                 if path.len() <= 4 {
                     return true;
@@ -3354,8 +3412,13 @@ fn path_may_affect_topology(path: &[PathSeg]) -> bool {
                 match layer_field.as_str() {
                     "width" | "height" | "anchors" | "guides" => false,
                     "shapes" => {
-                        // Editing a path's `nodes` does not alter component references or metrics keys.
-                        !matches!(path.get(6), Some(PathSeg::Key(k)) if k == "nodes")
+                        // Editing a path's nodes/closed or a component's transform/location
+                        // does not alter component references or metrics keys.
+                        !matches!(
+                            path.get(6),
+                            Some(PathSeg::Key(k))
+                                if matches!(k.as_str(), "nodes" | "transform" | "closed" | "location")
+                        )
                     }
                     _ => true,
                 }
@@ -4964,5 +5027,146 @@ mod tests {
         assert_eq!(header2.features.features.len(), 2);
         assert_eq!(header2.features.features[0].1.code, "");
         assert_eq!(header2.features.features[1].1.code, "");
+    }
+
+    #[test]
+    fn set_path_shapes_preserves_topology_and_cached_shared() {
+        let font_json = serde_json::json!({
+            "upm": 1000,
+            "version": [1, 0],
+            "date": "2026-01-01 00:00:00 +00:00",
+            "names": {},
+            "axes": [],
+            "masters": [{ "name": { "dflt": "Regular" }, "id": "m1", "location": {}, "metrics": {}, "kerning": {}, "guides": [] }],
+            "glyphs": [
+                {
+                    "name": "a",
+                    "category": "Base",
+                    "exported": true,
+                    "layers": [{
+                        "id": "l-a",
+                        "master": { "type": "DefaultForMaster", "master": "m1" },
+                        "width": 500.0,
+                        "shapes": [{
+                            "nodes": [
+                                { "x": 10.0, "y": 0.0, "nodetype": "Line" },
+                                { "x": 100.0, "y": 0.0, "nodetype": "Line" },
+                                { "x": 100.0, "y": 500.0, "nodetype": "Line" }
+                            ],
+                            "closed": true
+                        }],
+                        "anchors": []
+                    }]
+                },
+                {
+                    "name": "adieresis",
+                    "category": "Base",
+                    "exported": true,
+                    "layers": [{
+                        "id": "l-ad",
+                        "master": { "type": "DefaultForMaster", "master": "m1" },
+                        "width": 500.0,
+                        "shapes": [{
+                            "reference": "a",
+                            "transform": {"translation": [0.0, 0.0], "scale": [1.0, 1.0], "rotation": 0.0, "skew": [0.0, 0.0], "tcenter": [0.0, 0.0]}
+                        }],
+                        "anchors": []
+                    }]
+                }
+            ]
+        });
+        let mut doc = RustDoc::from_value(font_json).expect("open doc");
+        assert!(doc.glyphs[0].as_typed_arc().is_some(), "glyph a must be Typed");
+        assert!(doc.glyphs[1].as_typed_arc().is_some(), "glyph adieresis must be Typed");
+        let maps1 = doc.dependency_maps().expect("initial dep maps");
+        let shared1 = doc.to_shared_unified_arc().expect("initial shared");
+        assert_eq!(shared1.revision, doc.revision);
+        let topo1 = doc.topology_revision;
+
+        // 1. Replacing layers[0].shapes with updated path node coords must NOT bump topology_revision
+        //    and MUST keep cached_shared up to date at the new revision.
+        let path_shapes = vec![
+            PathSeg::Key("glyphs".into()),
+            PathSeg::Key("a".into()),
+            PathSeg::Key("layers".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("shapes".into()),
+        ];
+        assert!(doc.set_path(
+            &path_shapes,
+            serde_json::json!([{
+                "nodes": [
+                    { "x": 25.0, "y": 0.0, "nodetype": "Line" },
+                    { "x": 115.0, "y": 0.0, "nodetype": "Line" },
+                    { "x": 115.0, "y": 500.0, "nodetype": "Line" }
+                ],
+                "closed": true
+            }])
+        ));
+        assert_eq!(
+            doc.topology_revision, topo1,
+            "path-only shapes rewrite must preserve topology_revision"
+        );
+        let maps2 = doc.dependency_maps().expect("dep maps still cached");
+        assert!(Arc::ptr_eq(&maps1, &maps2), "cached_dep_maps Arc must stay warm");
+        assert_eq!(
+            doc.cached_shared.as_ref().map(|(r, _)| *r),
+            Some(doc.revision),
+            "cached_shared must stay warm in O(1) across single-glyph set_path"
+        );
+        let shared2 = doc.to_shared_unified_arc().expect("warm shared");
+        let a_idx = shared2.glyph_index["a"];
+        match &shared2.glyphs[a_idx].layers[0].shapes[0] {
+            babelfont::Shape::Path(p) => assert_eq!(p.nodes[0].x, 25.0),
+            other => panic!("expected Path, got {:?}", other),
+        }
+
+        // 2. Updating a component's transform (same reference) must NOT bump topology_revision.
+        let ad_shapes = vec![
+            PathSeg::Key("glyphs".into()),
+            PathSeg::Key("adieresis".into()),
+            PathSeg::Key("layers".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("shapes".into()),
+        ];
+        assert!(doc.set_path(
+            &ad_shapes,
+            serde_json::json!([{
+                "reference": "a",
+                "transform": {"translation": [10.0, 0.0], "scale": [1.0, 1.0], "rotation": 0.0, "skew": [0.0, 0.0], "tcenter": [0.0, 0.0]}
+            }])
+        ));
+        assert_eq!(
+            doc.topology_revision, topo1,
+            "component transform-only rewrite must preserve topology_revision"
+        );
+
+        // 3. Changing component references MUST bump topology_revision and refresh dep maps.
+        assert!(doc.set_path(
+            &ad_shapes,
+            serde_json::json!([
+                {
+                    "reference": "a",
+                    "transform": {"translation": [0.0, 0.0], "scale": [1.0, 1.0], "rotation": 0.0, "skew": [0.0, 0.0], "tcenter": [0.0, 0.0]}
+                },
+                {
+                    "reference": "dieresiscomb",
+                    "transform": {"translation": [0.0, 0.0], "scale": [1.0, 1.0], "rotation": 0.0, "skew": [0.0, 0.0], "tcenter": [0.0, 0.0]}
+                }
+            ])
+        ));
+        assert_eq!(
+            doc.topology_revision,
+            topo1 + 1,
+            "adding a component reference must bump topology_revision"
+        );
+        let maps3 = doc.dependency_maps().expect("rebuilt dep maps");
+        assert!(!Arc::ptr_eq(&maps1, &maps3));
+        assert!(
+            maps3
+                .comp_rev
+                .get("dieresiscomb")
+                .is_some_and(|v| v.iter().any(|g| g == "adieresis"))
+        );
     }
 }

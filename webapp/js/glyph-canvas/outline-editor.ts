@@ -28,6 +28,11 @@ import { isViewFocused } from '../undo-redo-context';
 import { parseGlyphStackSegment } from '../rename-glyphs-ui-context';
 import { isPointerCommandModifier } from '../keyboard-shortcut-display';
 import { normalizeWorkerReplayTargets } from '../change-log';
+import {
+    getRustDocHandle,
+    getRustDocRevision,
+    getRustDocTopologyRevision
+} from '../rust-doc-store';
 import { recordLiveTextDiagnostic } from '../live-text-diagnostics';
 import {
     Drawing,
@@ -4415,29 +4420,45 @@ export class OutlineEditor {
     ): Record<string, number> {
         const fontModel = fontManager.currentFont?.fontModel;
         if (!fontModel) return {};
-        const uniqueGlyphNames = Array.from(
-            new Set(
-                Array.from(glyphNames || []).filter(
-                    (glyphName): glyphName is string =>
-                        typeof glyphName === 'string' && glyphName.length > 0
-                )
-            )
-        );
-        const sourceDrawing = uniqueGlyphNames
-            .map((glyphName) =>
-                fontModel.findGlyph(glyphName)?.findDrawingById(drawingId)
-            )
-            .find((drawing) => drawing !== undefined);
+        const uniqueGlyphNames: string[] = [];
+        const seen = new Set<string>();
+        for (const glyphName of glyphNames || []) {
+            if (
+                typeof glyphName === 'string' &&
+                glyphName.length > 0 &&
+                !seen.has(glyphName)
+            ) {
+                seen.add(glyphName);
+                uniqueGlyphNames.push(glyphName);
+            }
+        }
+        if (uniqueGlyphNames.length === 0) return {};
+        let sourceDrawing: Drawing | undefined;
+        let sourceGlyphName: string | null = null;
+        for (const glyphName of uniqueGlyphNames) {
+            const drawing = fontModel
+                .findGlyph(glyphName)
+                ?.findDrawingById(drawingId);
+            if (drawing !== undefined) {
+                sourceDrawing = drawing;
+                sourceGlyphName = glyphName;
+                break;
+            }
+        }
         const glyphAdvances: Record<string, number> = {};
         for (const glyphName of uniqueGlyphNames) {
-            if (glyphName in glyphAdvances) continue;
-            const glyph = fontModel.findGlyph(glyphName);
-            const drawing =
-                glyph?.findDrawingById(drawingId) ||
-                sourceDrawing?.getMatchingDrawingOnGlyph?.(glyphName) ||
-                (stationId
-                    ? glyph?.findDrawingByStationId(stationId)
-                    : undefined);
+            let drawing: Drawing | undefined;
+            if (glyphName === sourceGlyphName && sourceDrawing) {
+                drawing = sourceDrawing;
+            } else {
+                const glyph = fontModel.findGlyph(glyphName);
+                drawing =
+                    glyph?.findDrawingById(drawingId) ||
+                    sourceDrawing?.getMatchingDrawingOnGlyph?.(glyphName) ||
+                    (stationId
+                        ? glyph?.findDrawingByStationId(stationId)
+                        : undefined);
+            }
             if (!drawing || !Number.isFinite(drawing.width)) continue;
             glyphAdvances[glyphName] = drawing.width;
         }
@@ -4628,17 +4649,34 @@ export class OutlineEditor {
             typeof rawDrawing.master === 'object' && rawDrawing.master
                 ? rawDrawing.master.master || null
                 : null;
-        const advanceSnapshotGlyphNames = new Set<string>(
-            allowedGlyphNames || [glyphName]
-        );
+        // Seed advance snapshots ONLY from the edited glyph and its actual
+        // transitive component + metrics-key dependents (never from every
+        // unrelated visible glyph in a long paragraph).
+        const advanceSnapshotGlyphNames = new Set<string>([glyphName]);
         for (const dependentGlyphName of fontModel.collectMetricsKeyDependentGlyphs?.(
-            advanceSnapshotGlyphNames
+            [glyphName]
         ) || [])
             advanceSnapshotGlyphNames.add(dependentGlyphName);
-        for (const dependentGlyphName of fontModel.findGlyphsUsingComponent?.(
-            glyphName
-        ) || [])
-            advanceSnapshotGlyphNames.add(dependentGlyphName);
+        const componentDependents =
+            typeof fontModel.collectComponentDependentGlyphs === 'function'
+                ? fontModel.collectComponentDependentGlyphs(
+                      advanceSnapshotGlyphNames,
+                      { includeSourceGlyphNames: false }
+                  )
+                : fontModel.findGlyphsUsingComponent?.(glyphName) || [];
+        let addedComponentDependent = false;
+        for (const dependentGlyphName of componentDependents) {
+            if (!advanceSnapshotGlyphNames.has(dependentGlyphName)) {
+                advanceSnapshotGlyphNames.add(dependentGlyphName);
+                addedComponentDependent = true;
+            }
+        }
+        if (addedComponentDependent) {
+            for (const dependentGlyphName of fontModel.collectMetricsKeyDependentGlyphs?.(
+                advanceSnapshotGlyphNames
+            ) || [])
+                advanceSnapshotGlyphNames.add(dependentGlyphName);
+        }
         const previousGlyphAdvances = this.collectLiveAdvanceWidths(
             advanceSnapshotGlyphNames,
             currentDrawingId,
@@ -10495,6 +10533,17 @@ export class OutlineEditor {
             this.getNodeHitRadiusScreen() + settings.ANCHOR_COINCIDENT_HIT_EXTRA
         );
     }
+    private _sidebearingHandleMetaCache: {
+        docHandle: number;
+        cacheRevision: number;
+        hasComponents: boolean;
+        glyphName: string;
+        drawingId: string;
+        leftVisible: boolean;
+        leftEditable: boolean;
+        rightVisible: boolean;
+        rightEditable: boolean;
+    } | null = null;
     getVisibleSidebearingHandles(): VisibleSidebearingHandle[] {
         if (
             !this.selectedDrawingId ||
@@ -10504,13 +10553,7 @@ export class OutlineEditor {
         )
             return [];
         const currentDrawingData = this.getCurrentDrawingDataFromStack();
-        const currentDrawingModel = this.getCurrentDrawingModel();
-        if (
-            !currentDrawingData ||
-            currentDrawingData.isInterpolated ||
-            !currentDrawingModel
-        )
-            return [];
+        if (!currentDrawingData || currentDrawingData.isInterpolated) return [];
         const scale = this.glyphCanvas.viewportManager!.scale;
         const lowestMetricY =
             getLowestVisibleVerticalMetricValue(this.renderVerticalMetrics) ??
@@ -10557,30 +10600,99 @@ export class OutlineEditor {
         const handleY = screenYToFontY(clampedHandleScreenY);
         const width = Number(currentDrawingData.width);
         const handles: VisibleSidebearingHandle[] = [];
-        const automaticDrawing =
-            currentDrawingModel.isAutomaticAlignedDrawing();
-        const leftResolution = currentDrawingModel.resolveMetricsKey('left');
-        if (!leftResolution.error && leftResolution.value !== null) {
+        const docHandle = getRustDocHandle(
+            fontManager.currentFont?.babelfontData
+        );
+        const hasComponents = Boolean(
+            currentDrawingData.shapes?.some(
+                (shape) =>
+                    shape &&
+                    typeof shape === 'object' &&
+                    ('reference' in shape || 'Component' in shape)
+            )
+        );
+        // For path-only drawings, handle visibility/editability depends only on
+        // metrics keys and topology (not node coordinates), so keying on
+        // docTopologyRevision keeps the cache warm across every drag/nudge frame.
+        const cacheRevision =
+            docHandle !== null && docHandle > 0
+                ? hasComponents
+                    ? getRustDocRevision(docHandle)
+                    : getRustDocTopologyRevision(docHandle)
+                : 0;
+        const parsedStack = this.parseGlyphStack();
+        const glyphName =
+            parsedStack.length > 0
+                ? parsedStack[parsedStack.length - 1].glyphName
+                : this.glyphCanvas.getCurrentGlyphName() || '';
+        const drawingId =
+            this.getCurrentDrawingId() || this.selectedDrawingId || '';
+        let leftVisible: boolean;
+        let leftEditable: boolean;
+        let rightVisible: boolean;
+        let rightEditable: boolean;
+        const cachedMeta = this._sidebearingHandleMetaCache;
+        if (
+            docHandle !== null &&
+            docHandle > 0 &&
+            glyphName &&
+            drawingId &&
+            cachedMeta &&
+            cachedMeta.docHandle === docHandle &&
+            cachedMeta.cacheRevision === cacheRevision &&
+            cachedMeta.hasComponents === hasComponents &&
+            cachedMeta.glyphName === glyphName &&
+            cachedMeta.drawingId === drawingId
+        ) {
+            leftVisible = cachedMeta.leftVisible;
+            leftEditable = cachedMeta.leftEditable;
+            rightVisible = cachedMeta.rightVisible;
+            rightEditable = cachedMeta.rightEditable;
+        } else {
+            const currentDrawingModel = this.getCurrentDrawingModel();
+            if (!currentDrawingModel) return [];
+            const automaticDrawing =
+                currentDrawingModel.isAutomaticAlignedDrawing();
+            const leftResolution =
+                currentDrawingModel.resolveMetricsKey('left');
+            leftVisible =
+                !leftResolution.error && leftResolution.value !== null;
+            leftEditable = !automaticDrawing && !leftResolution.input;
+            const rightResolution =
+                currentDrawingModel.resolveMetricsKey('right');
+            rightVisible =
+                !rightResolution.error && rightResolution.value !== null;
+            rightEditable = !automaticDrawing && !rightResolution.input;
+            if (docHandle !== null && docHandle > 0 && glyphName && drawingId) {
+                this._sidebearingHandleMetaCache = {
+                    docHandle,
+                    cacheRevision,
+                    hasComponents,
+                    glyphName,
+                    drawingId,
+                    leftVisible,
+                    leftEditable,
+                    rightVisible,
+                    rightEditable
+                };
+            }
+        }
+        if (leftVisible) {
             handles.push({
                 side: 'left',
                 x: 0,
                 y: handleY,
                 metricY: lowestMetricY,
-                editable: !automaticDrawing && !leftResolution.input
+                editable: leftEditable
             });
         }
-        const rightResolution = currentDrawingModel.resolveMetricsKey('right');
-        if (
-            !rightResolution.error &&
-            rightResolution.value !== null &&
-            Number.isFinite(width)
-        ) {
+        if (rightVisible && Number.isFinite(width)) {
             handles.push({
                 side: 'right',
                 x: width,
                 y: handleY,
                 metricY: lowestMetricY,
-                editable: !automaticDrawing && !rightResolution.input
+                editable: rightEditable
             });
         }
         return handles;
@@ -18328,6 +18440,7 @@ export class OutlineEditor {
         options?: {
             deferRender?: boolean;
             deferAdvanceRefreshUntilCompile?: boolean;
+            useVisibleDragScope?: boolean;
         }
     ): Set<string> | null {
         // Move all selected points by the given delta
@@ -18349,10 +18462,12 @@ export class OutlineEditor {
     private finalizeSelectedGeometryMove(options?: {
         deferRender?: boolean;
         deferAdvanceRefreshUntilCompile?: boolean;
+        useVisibleDragScope?: boolean;
     }): Set<string> {
         const metricsUpdate = this.applyMetricsKeysToCurrentEditedDrawing(
             true,
             {
+                useVisibleDragScope: options?.useVisibleDragScope === true,
                 rebuildAutomaticComposites: true,
                 deferAdvanceRefreshUntilCompile:
                     options?.deferAdvanceRefreshUntilCompile === true
@@ -18369,7 +18484,14 @@ export class OutlineEditor {
             )
         );
     }
-    moveSelectedAnchors(deltaX: number, deltaY: number): boolean {
+    moveSelectedAnchors(
+        deltaX: number,
+        deltaY: number,
+        options?: {
+            limitToDragVisibleGlyphs?: boolean;
+            deferRender?: boolean;
+        }
+    ): boolean {
         // Move all selected anchors by the given delta
         const currentDrawingData = this.getCurrentDrawingDataFromStack();
         if (
@@ -18389,8 +18511,12 @@ export class OutlineEditor {
         // is current when the preview overlay is staged and when the
         // debounced Yjs history entry is finally recorded.
         this._anchorAffectedGlyphNames =
-            this.rebuildAutomaticCompositesForCurrentEditedGlyph();
-        this.glyphCanvas.render();
+            this.rebuildAutomaticCompositesForCurrentEditedGlyph(
+                options?.limitToDragVisibleGlyphs
+                    ? { limitToDragVisibleGlyphs: true }
+                    : undefined
+            );
+        if (!options?.deferRender) this.glyphCanvas.render();
         return true;
     }
     moveSelectedComponents(
@@ -18399,6 +18525,7 @@ export class OutlineEditor {
         options?: {
             deferRender?: boolean;
             deferAdvanceRefreshUntilCompile?: boolean;
+            useVisibleDragScope?: boolean;
         }
     ): Set<string> | null {
         // Move all selected components by the given delta.
@@ -19883,27 +20010,36 @@ export class OutlineEditor {
                     if (this.selectedPoints.length > 0) {
                         this.mergeGlyphNames(
                             outlineAffectedGlyphNames,
-                            deferCascadingOutlinePresentation
-                                ? this.moveSelectedPoints(dx, dy, e.altKey, {
-                                      deferRender: true,
-                                      deferAdvanceRefreshUntilCompile: true
-                                  })
-                                : this.moveSelectedPoints(dx, dy, e.altKey)
+                            this.moveSelectedPoints(dx, dy, e.altKey, {
+                                useVisibleDragScope: true,
+                                ...(deferCascadingOutlinePresentation
+                                    ? {
+                                          deferRender: true,
+                                          deferAdvanceRefreshUntilCompile: true
+                                      }
+                                    : undefined)
+                            })
                         );
                     }
                     if (this.selectedAnchors.length > 0) {
                         anchorMoved =
-                            this.moveSelectedAnchors(dx, dy) || anchorMoved;
+                            this.moveSelectedAnchors(dx, dy, {
+                                limitToDragVisibleGlyphs: true,
+                                deferRender: deferCascadingOutlinePresentation
+                            }) || anchorMoved;
                     }
                     if (this.selectedComponents.length > 0) {
                         this.mergeGlyphNames(
                             outlineAffectedGlyphNames,
-                            deferCascadingOutlinePresentation
-                                ? this.moveSelectedComponents(dx, dy, {
-                                      deferRender: true,
-                                      deferAdvanceRefreshUntilCompile: true
-                                  })
-                                : this.moveSelectedComponents(dx, dy)
+                            this.moveSelectedComponents(dx, dy, {
+                                useVisibleDragScope: true,
+                                ...(deferCascadingOutlinePresentation
+                                    ? {
+                                          deferRender: true,
+                                          deferAdvanceRefreshUntilCompile: true
+                                      }
+                                    : undefined)
+                            })
                         );
                     }
                     if (

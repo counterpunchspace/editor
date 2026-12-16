@@ -18,6 +18,8 @@ import {
 import {
     getRustDocBackend,
     getRustDocHandle,
+    getRustDocMetaRevision,
+    getRustDocTopologyRevision,
     publishSharedPreviewGlyphs,
     unwrapRustDocProxiesForStructuredClone
 } from './rust-doc-store';
@@ -1373,6 +1375,7 @@ export function materializeMixedFusedPreviewOverlay(
 function expandComponentReferences(
     fontModel:
         | {
+              getForwardComponentIndex?: () => Map<string, Set<string>>;
               findGlyph?: (name: string) =>
                   | {
                         drawings?: Array<{
@@ -1390,6 +1393,26 @@ function expandComponentReferences(
     initialQueue?: string[]
 ): void {
     const queue = initialQueue ? [...initialQueue] : [...included];
+    const forwardIndex =
+        typeof fontModel?.getForwardComponentIndex === 'function'
+            ? fontModel.getForwardComponentIndex()
+            : null;
+    if (forwardIndex) {
+        for (let index = 0; index < queue.length; index += 1) {
+            const current = queue[index];
+            if (!current) continue;
+            const refs = forwardIndex.get(current);
+            if (!refs) continue;
+            for (const reference of refs) {
+                if (allowReference(reference) && !included.has(reference)) {
+                    if (onAdd) onAdd(reference);
+                    else included.add(reference);
+                    queue.push(reference);
+                }
+            }
+        }
+        return;
+    }
     for (let index = 0; index < queue.length; index += 1) {
         const current = queue[index];
         if (!current) continue;
@@ -3707,8 +3730,62 @@ class FontManager {
             })
         );
     }
+    private _hydratedGlyphNamesCache: {
+        fontRef: WeakRef<object>;
+        docHandle: number;
+        topologyVersion: number;
+        rustTopologyRevision: number;
+        sparseHydrationSetVersion: number;
+        names: string[];
+    } | null = null;
+    private _catalogCountCache: {
+        docHandle: number;
+        metaRevision: number;
+        count: number;
+    } | null = null;
     getHydratedGlyphNames(): string[] {
-        const glyphs = this.currentFont?.fontModel?.glyphs;
+        const fontModel = this.currentFont?.fontModel;
+        if (!fontModel) return [];
+        const docHandle = getRustDocHandle(this.currentFont?.babelfontData);
+        const tv = (fontModel as { topologyVersion?: unknown })
+            ?.topologyVersion;
+        if (
+            docHandle !== null &&
+            docHandle > 0 &&
+            typeof tv === 'number' &&
+            tv >= 0
+        ) {
+            const rustTopologyRevision = getRustDocTopologyRevision(docHandle);
+            const cached = this._hydratedGlyphNamesCache;
+            if (
+                cached &&
+                cached.fontRef.deref() === fontModel &&
+                cached.docHandle === docHandle &&
+                cached.topologyVersion === tv &&
+                cached.rustTopologyRevision === rustTopologyRevision &&
+                cached.sparseHydrationSetVersion ===
+                    this._sparseHydrationSetVersion
+            ) {
+                return [...cached.names];
+            }
+            const glyphs = fontModel.glyphs;
+            if (!Array.isArray(glyphs)) return [];
+            const names = this.normalizeSubsetGlyphs(
+                glyphs
+                    .map((glyph) => glyph?.name)
+                    .filter((name): name is string => !!name)
+            );
+            this._hydratedGlyphNamesCache = {
+                fontRef: new WeakRef(fontModel),
+                docHandle,
+                topologyVersion: tv,
+                rustTopologyRevision,
+                sparseHydrationSetVersion: this._sparseHydrationSetVersion,
+                names
+            };
+            return [...names];
+        }
+        const glyphs = fontModel.glyphs;
         if (!Array.isArray(glyphs)) return [];
         return this.normalizeSubsetGlyphs(
             glyphs
@@ -3730,18 +3807,51 @@ class FontManager {
         const hydratedCount = this.getHydratedGlyphNames().length;
         const fontJson = this.currentFont?.babelfontData as
             Record<string, unknown> | undefined;
-        const catalogObject =
-            fontJson?.glyphCatalog &&
-            typeof fontJson.glyphCatalog === 'object' &&
-            !Array.isArray(fontJson.glyphCatalog)
-                ? (fontJson.glyphCatalog as Record<string, unknown>)
-                : null;
-        const catalogCount = catalogObject
-            ? Object.values(catalogObject).filter((entry) => {
-                  if (!entry || typeof entry !== 'object') return false;
-                  return (entry as { deleted?: unknown }).deleted !== true;
-              }).length
-            : 0;
+        const docHandle = getRustDocHandle(fontJson);
+        let catalogCount = 0;
+        if (docHandle !== null && docHandle > 0) {
+            const metaRevision = getRustDocMetaRevision(docHandle);
+            if (
+                this._catalogCountCache &&
+                this._catalogCountCache.docHandle === docHandle &&
+                this._catalogCountCache.metaRevision === metaRevision
+            ) {
+                catalogCount = this._catalogCountCache.count;
+            } else {
+                const catalogObject =
+                    fontJson?.glyphCatalog &&
+                    typeof fontJson.glyphCatalog === 'object' &&
+                    !Array.isArray(fontJson.glyphCatalog)
+                        ? (fontJson.glyphCatalog as Record<string, unknown>)
+                        : null;
+                catalogCount = catalogObject
+                    ? Object.values(catalogObject).filter((entry) => {
+                          if (!entry || typeof entry !== 'object') return false;
+                          return (
+                              (entry as { deleted?: unknown }).deleted !== true
+                          );
+                      }).length
+                    : 0;
+                this._catalogCountCache = {
+                    docHandle,
+                    metaRevision,
+                    count: catalogCount
+                };
+            }
+        } else {
+            const catalogObject =
+                fontJson?.glyphCatalog &&
+                typeof fontJson.glyphCatalog === 'object' &&
+                !Array.isArray(fontJson.glyphCatalog)
+                    ? (fontJson.glyphCatalog as Record<string, unknown>)
+                    : null;
+            catalogCount = catalogObject
+                ? Object.values(catalogObject).filter((entry) => {
+                      if (!entry || typeof entry !== 'object') return false;
+                      return (entry as { deleted?: unknown }).deleted !== true;
+                  }).length
+                : 0;
+        }
         const tokenCount =
             window.patchSyncEngine?.listGlyphRevisionTokens?.()?.length ?? 0;
         const yGlyphOrder =
@@ -3749,10 +3859,13 @@ class FontManager {
         const coreOrderCount = Array.isArray(yGlyphOrder)
             ? yGlyphOrder.length
             : yGlyphOrder &&
-                typeof (yGlyphOrder as { toArray?: () => unknown[] })
-                    .toArray === 'function'
-              ? (yGlyphOrder as { toArray: () => unknown[] }).toArray().length
-              : 0;
+                typeof (yGlyphOrder as { length?: unknown }).length === 'number'
+              ? (yGlyphOrder as { length: number }).length
+              : yGlyphOrder &&
+                  typeof (yGlyphOrder as { toArray?: () => unknown[] })
+                      .toArray === 'function'
+                ? (yGlyphOrder as { toArray: () => unknown[] }).toArray().length
+                : 0;
         const universe = Math.max(catalogCount, tokenCount, coreOrderCount);
         return {
             resident: hydratedCount,
@@ -5368,6 +5481,7 @@ class FontManager {
             pushGlyph(glyph.name);
             if (glyph.exported === false) pushGlyph(notdefName);
         };
+        const seenCodepoints = new Set<number>();
         let index = 0;
         while (index < text.length) {
             const char = text[index];
@@ -5376,10 +5490,13 @@ class FontManager {
                 index + 1 < text.length &&
                 text[index + 1] === '/'
             ) {
-                const slashGlyph = fontModel.findGlyphByCodepoint(
-                    '/'.codePointAt(0)!
-                );
-                pushMappedGlyph(slashGlyph);
+                const slashCodepoint = '/'.codePointAt(0)!;
+                if (!seenCodepoints.has(slashCodepoint)) {
+                    seenCodepoints.add(slashCodepoint);
+                    const slashGlyph =
+                        fontModel.findGlyphByCodepoint(slashCodepoint);
+                    pushMappedGlyph(slashGlyph);
+                }
                 index += 2;
                 continue;
             }
@@ -5412,12 +5529,15 @@ class FontManager {
             }
             const codepoint = text.codePointAt(index);
             if (codepoint !== undefined) {
-                const glyph =
-                    fontModel.findGlyphByCodepoint(codepoint) ??
-                    (typeof this.findCatalogGlyphByCodepoint === 'function'
-                        ? this.findCatalogGlyphByCodepoint(codepoint)
-                        : null);
-                pushMappedGlyph(glyph);
+                if (!seenCodepoints.has(codepoint)) {
+                    seenCodepoints.add(codepoint);
+                    const glyph =
+                        fontModel.findGlyphByCodepoint(codepoint) ??
+                        (typeof this.findCatalogGlyphByCodepoint === 'function'
+                            ? this.findCatalogGlyphByCodepoint(codepoint)
+                            : null);
+                    pushMappedGlyph(glyph);
+                }
                 index += codepoint > 0xffff ? 2 : 1;
             } else index += 1;
         }
@@ -5444,7 +5564,11 @@ class FontManager {
                 seedNames: subset.filter((name) => name !== notdefName)
             }))
                 pushGlyph(name);
-            if (hasSparseCatalog) {
+            if (
+                hasSparseCatalog &&
+                typeof (fontModel as { getForwardComponentIndex?: unknown })
+                    .getForwardComponentIndex !== 'function'
+            ) {
                 for (const name of closeComponentNamesFromFontJson({
                     fontJson,
                     seedNames: subset.filter((name) => name !== notdefName)

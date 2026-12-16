@@ -15,8 +15,9 @@ import {
 } from './cloud-glyph-catalog';
 import { getPathSegments } from '../change-log';
 import {
-    getRustDocBackend,
     getRustDocHandle,
+    getRustDocMetaRevision,
+    getRustDocTopologyRevision,
     parseMetricsKeyText,
     type GlyphNameLookup
 } from '../rust-doc-store';
@@ -97,7 +98,8 @@ export function parseMetricsKeyReferencedNames(
 
 let catalogEntriesMemo: {
     docHandle: number;
-    docRevision: number;
+    metaRevision: number;
+    topologyRevision: number;
     entries: Array<{ glyphId: string; name: string; componentIds?: string[] }>;
 } | null = null;
 
@@ -105,18 +107,16 @@ export function catalogEntriesForDepsParse(
     fontJson: Record<string, unknown>
 ): Array<{ glyphId: string; name: string; componentIds?: string[] }> {
     const docHandle = getRustDocHandle(fontJson);
-    let docRevision: number | null = null;
-    if (docHandle !== null) {
-        try {
-            docRevision = getRustDocBackend().doc_revision(docHandle);
-        } catch {
-            docRevision = null;
-        }
+    let metaRevision: number | null = null;
+    let topologyRevision: number | null = null;
+    if (docHandle !== null && docHandle > 0) {
+        metaRevision = getRustDocMetaRevision(docHandle);
+        topologyRevision = getRustDocTopologyRevision(docHandle);
         if (
             catalogEntriesMemo &&
             catalogEntriesMemo.docHandle === docHandle &&
-            docRevision !== null &&
-            catalogEntriesMemo.docRevision === docRevision
+            catalogEntriesMemo.metaRevision === metaRevision &&
+            catalogEntriesMemo.topologyRevision === topologyRevision
         ) {
             return catalogEntriesMemo.entries;
         }
@@ -151,8 +151,18 @@ export function catalogEntriesForDepsParse(
             }))
             .filter((entry) => entry.name);
     }
-    if (docHandle !== null && docRevision !== null) {
-        catalogEntriesMemo = { docHandle, docRevision, entries };
+    if (
+        docHandle !== null &&
+        docHandle > 0 &&
+        metaRevision !== null &&
+        topologyRevision !== null
+    ) {
+        catalogEntriesMemo = {
+            docHandle,
+            metaRevision,
+            topologyRevision,
+            entries
+        };
     }
     return entries;
 }
@@ -1252,6 +1262,11 @@ function feaBlockCode(value: unknown): string {
     return '';
 }
 
+const afdkoFeatureCodeCache = new Map<
+    number,
+    { metaRevision: number; code: string }
+>();
+
 /**
  * AFDKO text from babelfont `features`. Y.Doc snapshots store
  * `features.features` as `[tag, codeString]` (see `fromYType`); on-disk JSON
@@ -1260,8 +1275,29 @@ function feaBlockCode(value: unknown): string {
 export function afdkoFeatureCodeFromFontJson(
     fontJson: Record<string, unknown>
 ): string {
+    const docHandle = getRustDocHandle(fontJson);
+    const metaRevision =
+        docHandle !== null && docHandle > 0
+            ? getRustDocMetaRevision(docHandle)
+            : null;
+    if (docHandle !== null && metaRevision !== null) {
+        const hit = afdkoFeatureCodeCache.get(docHandle);
+        if (hit && hit.metaRevision === metaRevision) {
+            return hit.code;
+        }
+    }
     const features = fontJson.features;
     if (typeof features === 'string') {
+        if (docHandle !== null && metaRevision !== null) {
+            afdkoFeatureCodeCache.set(docHandle, {
+                metaRevision,
+                code: features
+            });
+            if (afdkoFeatureCodeCache.size > 8) {
+                const oldest = afdkoFeatureCodeCache.keys().next().value;
+                if (oldest !== undefined) afdkoFeatureCodeCache.delete(oldest);
+            }
+        }
         return features;
     }
     if (!features || typeof features !== 'object' || Array.isArray(features)) {
@@ -1303,7 +1339,15 @@ export function afdkoFeatureCodeFromFontJson(
         }
         parts.push(`feature ${tag} {\n${code}\n} ${tag};\n`);
     }
-    return parts.join('');
+    const code = parts.join('');
+    if (docHandle !== null && metaRevision !== null) {
+        afdkoFeatureCodeCache.set(docHandle, { metaRevision, code });
+        if (afdkoFeatureCodeCache.size > 8) {
+            const oldest = afdkoFeatureCodeCache.keys().next().value;
+            if (oldest !== undefined) afdkoFeatureCodeCache.delete(oldest);
+        }
+    }
+    return code;
 }
 
 const LAYOUT_CLOSE_CACHE_LIMIT = 32;
@@ -1430,16 +1474,36 @@ export function layoutGlyphIdsFromFeatureCode(options: {
  * Catalog glyph IDs encoded by `text=` characters (Unicode cmap), in first
  * appearance order. Unmapped codepoints are skipped.
  */
-export function seedGlyphIdsFromText(
-    fontJson: Record<string, unknown>,
-    text: string
-): string[] {
-    if (!text) {
-        return [];
+let seedCatalogMemo: {
+    docHandle: number;
+    metaRevision: number;
+    liveIds: Set<string>;
+    nameToId: Map<string, string>;
+    codepointIndex: Record<string, string[]>;
+} | null = null;
+
+function resolveSeedCatalogTables(fontJson: Record<string, unknown>): {
+    liveIds: Set<string>;
+    nameToId: Map<string, string>;
+    codepointIndex: Record<string, string[]>;
+} | null {
+    const docHandle = getRustDocHandle(fontJson);
+    const metaRevision =
+        docHandle !== null && docHandle > 0
+            ? getRustDocMetaRevision(docHandle)
+            : null;
+    if (
+        docHandle !== null &&
+        metaRevision !== null &&
+        seedCatalogMemo &&
+        seedCatalogMemo.docHandle === docHandle &&
+        seedCatalogMemo.metaRevision === metaRevision
+    ) {
+        return seedCatalogMemo;
     }
     const owned = catalogFromCoreJson(fontJson);
     if (!owned) {
-        return [];
+        return null;
     }
     const liveIds = new Set(liveCatalogGlyphIds(owned.glyphCatalog));
     const nameToId = new Map(
@@ -1447,8 +1511,32 @@ export function seedGlyphIdsFromText(
             .filter((entry) => entry.deleted !== true && entry.name)
             .map((entry) => [entry.name, entry.glyphId])
     );
+    const result = {
+        liveIds,
+        nameToId,
+        codepointIndex: owned.codepointIndex
+    };
+    if (docHandle !== null && metaRevision !== null) {
+        seedCatalogMemo = { docHandle, metaRevision, ...result };
+    }
+    return result;
+}
+
+export function seedGlyphIdsFromText(
+    fontJson: Record<string, unknown>,
+    text: string
+): string[] {
+    if (!text) {
+        return [];
+    }
+    const tables = resolveSeedCatalogTables(fontJson);
+    if (!tables) {
+        return [];
+    }
+    const { liveIds, nameToId, codepointIndex } = tables;
     const ids: string[] = [];
     const seen = new Set<string>();
+    const seenCodepoints = new Set<number>();
     const addGlyph = (glyphId: string) => {
         if (liveIds.has(glyphId) && !seen.has(glyphId)) {
             seen.add(glyphId);
@@ -1456,7 +1544,11 @@ export function seedGlyphIdsFromText(
         }
     };
     const addCodepoint = (codepoint: number) => {
-        const members = owned.codepointIndex[String(codepoint)] || [];
+        if (seenCodepoints.has(codepoint)) {
+            return;
+        }
+        seenCodepoints.add(codepoint);
+        const members = codepointIndex[String(codepoint)] || [];
         for (const glyphId of members) {
             addGlyph(glyphId);
         }

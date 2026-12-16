@@ -131,6 +131,7 @@ export const doc_set_rsb_and_cascade: (a: number, b: number, c: number, d: numbe
 export const doc_set_width_and_cascade: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
 export const doc_shape: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
 export const doc_to_json: (a: number) => [number, number, number, number];
+export const doc_topology_revision: (a: number) => number;
 export const doc_value_kind: (a: number, b: number, c: number) => [number, number, number];
 export const get_font_axes: (a: number, b: number) => [number, number, number, number];
 export const get_font_features_with_tables: (a: number, b: number) => [number, number, number, number];

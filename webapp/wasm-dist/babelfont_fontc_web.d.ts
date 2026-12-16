@@ -336,6 +336,8 @@ export function doc_shape(handle: number, text: string, location_json: string, f
 
 export function doc_to_json(handle: number): string;
 
+export function doc_topology_revision(handle: number): number;
+
 export function doc_value_kind(handle: number, path_json: string): number;
 
 export function dump_layer_state_json(layer_targets_json: string): string;
@@ -1087,6 +1089,7 @@ export interface InitOutput {
     readonly doc_set_width_and_cascade: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly doc_shape: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
     readonly doc_to_json: (a: number) => [number, number, number, number];
+    readonly doc_topology_revision: (a: number) => number;
     readonly doc_value_kind: (a: number, b: number, c: number) => [number, number, number];
     readonly get_font_axes: (a: number, b: number) => [number, number, number, number];
     readonly get_font_features_with_tables: (a: number, b: number) => [number, number, number, number];

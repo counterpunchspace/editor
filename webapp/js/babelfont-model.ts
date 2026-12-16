@@ -11,6 +11,7 @@ import {
     getRustDocBackend,
     getRustDocHandle,
     getRustDocPath,
+    getRustDocTopologyRevision,
     openRustDoc,
     registerRustDocForGC,
     retainRustDocToken,
@@ -10892,6 +10893,7 @@ export class Font extends ModelBase {
     private _reverseComponentIndex: Map<string, Set<string>> | null = null;
     /** Forward index: ownerGlyphName → Set of componentGlyphNames it uses */
     private _forwardComponentIndex: Map<string, Set<string>> | null = null;
+    private _componentIndexTopologyRev: number = -1;
     /**
      * Cached metrics-key dependency graph. Rebuilding it walks every
      * glyph × drawing × side and parses each key, which is O(font) — and
@@ -12510,17 +12512,35 @@ export class Font extends ModelBase {
             }
         }
         this._forwardComponentIndex = forward;
+        this._componentIndexTopologyRev =
+            this._docHandle > 0
+                ? getRustDocTopologyRevision(this._docHandle)
+                : -1;
         return index;
     }
     private _ensureReverseComponentIndex(): Map<string, Set<string>> {
+        if (
+            this._reverseComponentIndex &&
+            this._docHandle > 0 &&
+            this._componentIndexTopologyRev !==
+                getRustDocTopologyRevision(this._docHandle)
+        ) {
+            this._reverseComponentIndex = null;
+            this._forwardComponentIndex = null;
+        }
         if (!this._reverseComponentIndex)
             this._reverseComponentIndex = this._buildReverseComponentIndex();
         return this._reverseComponentIndex;
+    }
+    getForwardComponentIndex(): Map<string, Set<string>> {
+        this._ensureReverseComponentIndex();
+        return this._forwardComponentIndex!;
     }
     invalidateReverseComponentIndex(): void {
         this._topologyVersion += 1;
         this._reverseComponentIndex = null;
         this._forwardComponentIndex = null;
+        this._componentIndexTopologyRev = -1;
         this._glyphNamesByLengthDesc = null;
         this._glyphNameSet = null;
         this._metricsKeyDependencyEntries = null;
@@ -12540,6 +12560,7 @@ export class Font extends ModelBase {
         if (prev._reverseComponentIndex && prev._forwardComponentIndex) {
             this._reverseComponentIndex = prev._reverseComponentIndex;
             this._forwardComponentIndex = prev._forwardComponentIndex;
+            this._componentIndexTopologyRev = prev._componentIndexTopologyRev;
         }
         if (prev._glyphNamesByLengthDesc)
             this._glyphNamesByLengthDesc = prev._glyphNamesByLengthDesc;
@@ -12568,6 +12589,10 @@ export class Font extends ModelBase {
                 return;
             }
             if (this._reverseComponentIndex && this._forwardComponentIndex) {
+                if (this._docHandle > 0) {
+                    this._componentIndexTopologyRev =
+                        getRustDocTopologyRevision(this._docHandle);
+                }
                 const prevRefs = this._forwardComponentIndex.get(glyphName);
                 if (prevRefs) {
                     for (const ref of prevRefs) {

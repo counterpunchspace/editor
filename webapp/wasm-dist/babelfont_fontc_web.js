@@ -1841,6 +1841,15 @@ export function doc_to_json(handle) {
 
 /**
  * @param {number} handle
+ * @returns {number}
+ */
+export function doc_topology_revision(handle) {
+    const ret = wasm.doc_topology_revision(handle);
+    return ret;
+}
+
+/**
+ * @param {number} handle
  * @param {string} path_json
  * @returns {number}
  */
