@@ -27650,6 +27650,35 @@ test.describe('cloud collaboration fuzz', () => {
                         n1X: afterMShift.n1X
                     });
 
+                    await expect
+                        .poll(
+                            () =>
+                                reopenedSecond.evaluate(
+                                    ({ drawingId, pathIdx }) => {
+                                        const d = (
+                                            window as any
+                                        ).currentFontModel
+                                            ?.findGlyph?.('p')
+                                            ?.findDrawingById?.(drawingId);
+                                        return Number(
+                                            d?.shapes?.[pathIdx]?.asPath?.()
+                                                ?.nodes?.[1]?.x
+                                        );
+                                    },
+                                    {
+                                        drawingId: varSetup!.varDrawingId,
+                                        pathIdx: varSetup!.pathIdx
+                                    }
+                                ),
+                            {
+                                timeout: 30000,
+                                intervals: [25, 50, 100],
+                                message:
+                                    'FH-41: O2 converged M redo on p.feaVar.0 before O2 remote nudge'
+                            }
+                        )
+                        .toBe(afterMShift.n1X);
+
                     await reopenedSecond.evaluate(
                         async ({ drawingId, pathIdx }) => {
                             const w = window as any;
