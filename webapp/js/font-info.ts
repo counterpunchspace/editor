@@ -2797,6 +2797,14 @@ class FontInfoManager {
             target
         );
     }
+    private resolveCurrentFeatureErrorSpan() {
+        if (!this.featureErrorIssue) return null;
+        return this.resolveFeatureSpanTarget(
+            this.featureErrorIssue.start,
+            this.featureErrorIssue.end,
+            this.featureErrorIssue.message
+        );
+    }
     openFeatureCompilationError(errorInput: unknown) {
         this.showFeatureCompilationError(errorInput);
         if (!this.featureErrorIssue || !this.featureErrorTarget) return;
@@ -2808,11 +2816,7 @@ class FontInfoManager {
             this.featureErrorTarget.key,
             true
         );
-        const resolved = this.resolveFeatureSpanTarget(
-            this.featureErrorIssue.start,
-            this.featureErrorIssue.end,
-            this.featureErrorIssue.message
-        );
+        const resolved = this.resolveCurrentFeatureErrorSpan();
         const target = resolved?.target || null;
         if (!target || !this.featuresEditor) return;
         const coordinateMode =
@@ -2833,27 +2837,16 @@ class FontInfoManager {
     private updateFeatureErrorDisplayForSelection() {
         if (
             !this.featuresEditor ||
-            this._featureCodeEdit.kind === 'unselected'
-        ) {
-            this.clearFeatureErrorMarker();
-            return;
-        }
-        if (!this.featureErrorIssue || !this.featureErrorTarget) {
-            this.clearFeatureErrorMarker();
-            return;
-        }
-        if (
+            this._featureCodeEdit.kind === 'unselected' ||
+            !this.featureErrorIssue ||
+            !this.featureErrorTarget ||
             this._featureCodeEdit.item.type !== this.featureErrorTarget.type ||
             this._featureCodeEdit.item.key !== this.featureErrorTarget.key
         ) {
             this.clearFeatureErrorMarker();
             return;
         }
-        const resolved = this.resolveFeatureSpanTarget(
-            this.featureErrorIssue.start,
-            this.featureErrorIssue.end,
-            this.featureErrorIssue.message
-        );
+        const resolved = this.resolveCurrentFeatureErrorSpan();
         const target = resolved?.target || null;
         if (!target) {
             this.clearFeatureErrorMarker();
@@ -3887,6 +3880,23 @@ class FontInfoManager {
             input.blur();
         });
     }
+    private bindTrackedFieldCommit(
+        input: HTMLInputElement | HTMLTextAreaElement,
+        onCommit: (rawValue: string, lastCommittedValue: string) => string
+    ): void {
+        let lastCommittedValue = input.value;
+        this.bindFieldCommitKeydown(
+            input,
+            () => {
+                const nextValue = onCommit(input.value, lastCommittedValue);
+                lastCommittedValue = nextValue;
+                input.value = nextValue;
+            },
+            () => {
+                input.value = lastCommittedValue;
+            }
+        );
+    }
     private createSimpleFieldEditor(options: {
         label: string;
         value: string;
@@ -3919,18 +3929,7 @@ class FontInfoManager {
         wrapper.appendChild(input);
         if (options.helperText)
             wrapper.appendChild(this.createHelperText(options.helperText));
-        let lastCommittedValue = options.value;
-        this.bindFieldCommitKeydown(
-            input,
-            () => {
-                const normalizedValue = options.onCommit(input.value);
-                lastCommittedValue = normalizedValue;
-                input.value = normalizedValue;
-            },
-            () => {
-                input.value = lastCommittedValue;
-            }
-        );
+        this.bindTrackedFieldCommit(input, (raw) => options.onCommit(raw));
         return wrapper;
     }
     private createCreatedFieldEditor(date?: Date | string): HTMLElement {
@@ -4576,25 +4575,13 @@ class FontInfoManager {
         input.value = options.value === undefined ? '' : String(options.value);
         if (options.placeholder) input.placeholder = options.placeholder;
         input.disabled = Boolean(options.disabled);
-        let lastCommittedValue = input.value;
-        this.bindFieldCommitKeydown(
-            input,
-            () => {
-                if (input.value === lastCommittedValue) return;
-                const parsedValue = parseNumericInput(input.value);
-                if (parsedValue === null) {
-                    input.value = lastCommittedValue;
-                    return;
-                }
-                lastCommittedValue =
-                    parsedValue === undefined ? '' : String(parsedValue);
-                input.value = lastCommittedValue;
-                options.onCommit(parsedValue);
-            },
-            () => {
-                input.value = lastCommittedValue;
-            }
-        );
+        this.bindTrackedFieldCommit(input, (raw, prev) => {
+            if (raw === prev) return prev;
+            const parsedValue = parseNumericInput(raw);
+            if (parsedValue === null) return prev;
+            options.onCommit(parsedValue);
+            return parsedValue === undefined ? '' : String(parsedValue);
+        });
         wrapper.appendChild(input);
         return wrapper;
     }
@@ -6943,6 +6930,34 @@ class FontInfoManager {
         );
     }
     // ── Axes individual field commits ────────────────────────────────────────
+    private commitAxisFieldChanges(
+        axisIndex: number,
+        options: {
+            label: string;
+            changes: Array<{
+                op?: 'set' | 'remove';
+                path: (string | number)[];
+                oldValue: unknown;
+                newValue: unknown;
+            }>;
+            applyAxis: (liveAxis: any) => void;
+            markDirtyKey: string;
+            refresh?: () => void;
+        }
+    ) {
+        this.commitMultipleFontPathChanges({
+            label: options.label,
+            changes: options.changes,
+            applyLocal: () => {
+                const liveAxis = (window.currentFontModel ?? undefined)?.axes?.[
+                    axisIndex
+                ] as any;
+                if (liveAxis) options.applyAxis(liveAxis);
+            },
+            markDirtyKey: options.markDirtyKey,
+            refresh: options.refresh
+        });
+    }
     private commitAxisSingleField(
         axisIndex: number,
         field: 'name' | 'hidden',
@@ -6954,16 +6969,17 @@ class FontInfoManager {
             refresh?: () => void;
         }
     ) {
-        this.commitFontPathChange({
+        this.commitAxisFieldChanges(axisIndex, {
             label: options.label,
-            path: ['axes', axisIndex, field],
-            oldValue: options.oldValue,
-            newValue: options.newValue,
-            applyLocal: () => {
-                const liveAxis = (window.currentFontModel ?? undefined)?.axes?.[
-                    axisIndex
-                ] as any;
-                if (liveAxis) liveAxis[field] = options.newValue;
+            changes: [
+                {
+                    path: ['axes', axisIndex, field],
+                    oldValue: options.oldValue,
+                    newValue: options.newValue
+                }
+            ],
+            applyAxis: (liveAxis) => {
+                liveAxis[field] = options.newValue;
             },
             markDirtyKey: options.markDirtyKey,
             refresh: options.refresh
@@ -7032,14 +7048,11 @@ class FontInfoManager {
             changes,
             locationMutations
         );
-        this.commitMultipleFontPathChanges({
+        this.commitAxisFieldChanges(axisIndex, {
             label: 'Edit axis tag',
             changes,
-            applyLocal: () => {
-                const liveAxis = (window.currentFontModel ?? undefined)?.axes?.[
-                    axisIndex
-                ] as any;
-                if (liveAxis) liveAxis.tag = nextValue;
+            applyAxis: (liveAxis) => {
+                liveAxis.tag = nextValue;
                 for (const mutate of locationMutations) mutate();
             },
             markDirtyKey: 'font-info-axis-tag',
@@ -7099,14 +7112,10 @@ class FontInfoManager {
                 });
             }
         }
-        this.commitMultipleFontPathChanges({
+        this.commitAxisFieldChanges(axisIndex, {
             label: `Edit axis ${field}`,
             changes,
-            applyLocal: () => {
-                const liveAxis = (window.currentFontModel ?? undefined)?.axes?.[
-                    axisIndex
-                ] as any;
-                if (!liveAxis) return;
+            applyAxis: (liveAxis) => {
                 liveAxis[field] = nextValue;
                 const mapChange = changes.find(
                     (change) =>
@@ -7222,14 +7231,10 @@ class FontInfoManager {
                 nextMax = mapMax;
             }
         }
-        this.commitMultipleFontPathChanges({
+        this.commitAxisFieldChanges(axisIndex, {
             label,
             changes,
-            applyLocal: () => {
-                const liveAxis = (window.currentFontModel ?? undefined)?.axes?.[
-                    axisIndex
-                ] as any;
-                if (!liveAxis) return;
+            applyAxis: (liveAxis) => {
                 liveAxis.map = newMap;
                 if (typeof nextMin === 'number') liveAxis.min = nextMin;
                 if (typeof nextMax === 'number') liveAxis.max = nextMax;

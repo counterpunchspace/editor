@@ -1719,10 +1719,20 @@ impl SessionArena {
                     .as_deref()
                     == Some(family_id);
                 if matches {
-                    d.format_specific.insert(
-                        babelfont::FEATURE_VARIATION_ATTRIBUTES_KEY.to_string(),
-                        serde_json::json!({ "axisRules": new_axis_rules }),
-                    );
+                    // CW-98: Update only `axisRules` in place so sibling layer attributes
+                    // (`coordinates`, `color`, `scale`, `reverse`, `mask`, etc.) survive.
+                    let entry = d
+                        .format_specific
+                        .entry(babelfont::FEATURE_VARIATION_ATTRIBUTES_KEY.to_string())
+                        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+                    if let Some(obj) = entry.as_object_mut() {
+                        obj.insert(
+                            "axisRules".to_string(),
+                            serde_json::Value::Array(new_axis_rules.clone()),
+                        );
+                    } else {
+                        *entry = serde_json::json!({ "axisRules": new_axis_rules });
+                    }
                 }
             }
         }
@@ -2695,6 +2705,57 @@ mod tests {
         } else {
             panic!("expected path in background drawing");
         }
+    }
+
+    #[test]
+    fn cw98_set_feature_variation_axis_rules_preserves_sibling_attribute_keys() {
+        use crate::session::{FontOpenOptions, SessionArena};
+        let mut font = babelfont::Font::new();
+        let mut m = babelfont::Master::new("Regular", "m1", babelfont::DesignLocation::new());
+        m.id = "m1".to_string();
+        font.masters.push(m);
+
+        let mut g = babelfont::Glyph::new("A");
+        let mut fv = babelfont::Layer::new(500.0);
+        fv.id = Some("fv1".to_string());
+        fv.master = babelfont::LayerType::AssociatedWithMaster("m1".to_string());
+        fv.format_specific.insert(
+            babelfont::FEATURE_VARIATION_ATTRIBUTES_KEY.to_string(),
+            serde_json::json!({
+                "axisRules": [{"min": 500, "max": 900}],
+                "coordinates": {"wght": 700},
+                "color": true,
+                "scale": [1.0, 1.0],
+                "reverse": true
+            }),
+        );
+        let old_family_id = serde_json::to_string(fv.feature_variation_rules().unwrap()).unwrap();
+        g.layers.push(fv);
+        font.glyphs.push(g);
+
+        let mut arena = SessionArena::new();
+        let h = arena.open_font(font, FontOpenOptions::speculative_clone(false));
+        let new_rules = vec![serde_json::json!({"min": 600, "max": 1000})];
+        arena
+            .set_feature_variation_axis_rules(h, "A", &old_family_id, new_rules.clone())
+            .unwrap();
+
+        let out = arena.materialize_font(h, None).unwrap();
+        let attrs = out
+            .glyphs
+            .get("A")
+            .unwrap()
+            .layers[0]
+            .format_specific
+            .get(babelfont::FEATURE_VARIATION_ATTRIBUTES_KEY)
+            .unwrap()
+            .as_object()
+            .unwrap();
+        assert_eq!(attrs.get("axisRules"), Some(&serde_json::Value::Array(new_rules)));
+        assert_eq!(attrs.get("coordinates"), Some(&serde_json::json!({"wght": 700})));
+        assert_eq!(attrs.get("color"), Some(&serde_json::json!(true)));
+        assert_eq!(attrs.get("scale"), Some(&serde_json::json!([1.0, 1.0])));
+        assert_eq!(attrs.get("reverse"), Some(&serde_json::json!(true)));
     }
 }
 

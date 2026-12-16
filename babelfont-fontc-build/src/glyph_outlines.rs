@@ -880,6 +880,33 @@ where
     )
 }
 
+/// Cycle-guarded component-layer lookup helper shared by outline flattening and
+/// overview binary traversal. Inserts `ref_key` into `visited`, resolves its
+/// interpolated layer via `layer_cache`, invokes `f`, and always removes `ref_key`
+/// from `visited` before returning.
+fn with_resolved_component_layer<R>(
+    font: &babelfont::Font,
+    ref_key: &SmolStr,
+    location: &DesignLocation,
+    layer_cache: &RefCell<HashMap<String, Arc<Layer>>>,
+    visited: &mut HashSet<SmolStr>,
+    f: impl FnOnce(Result<(Arc<Layer>, bool), String>, &mut HashSet<SmolStr>) -> R,
+) -> Option<R> {
+    if !visited.insert(ref_key.clone()) {
+        return None;
+    }
+    let lookup = get_or_interpolate_cached_layer(
+        font,
+        ref_key.as_str(),
+        location,
+        false,
+        layer_cache,
+    );
+    let res = f(lookup, visited);
+    visited.remove(ref_key);
+    Some(res)
+}
+
 /// Flatten all components in a layer into paths, using a cache for interpolated layers
 /// and cycle/depth guards so cyclic component references never overflow the stack.
 /// Returns (flattened_shapes, component_cache_hits, component_cache_misses)
@@ -906,46 +933,41 @@ fn flatten_layer_components_cached(
             // Opaque format-specific data has no outline.
             Shape::FormatSpecific(_) => {}
             Shape::Component(component) => {
-                let ref_key = &component.reference;
-                if !visited.insert(ref_key.clone()) {
-                    continue;
-                }
-                let ref_layer = match get_or_interpolate_cached_layer(
+                let Some(flatten_res) = with_resolved_component_layer(
                     font,
-                    ref_key.as_str(),
-                    location,
-                    false,
-                    layer_cache,
-                ) {
-                    Ok((layer, was_hit)) => {
-                        if was_hit {
-                            comp_hits += 1;
-                        } else {
-                            comp_misses += 1;
-                        }
-                        layer
-                    }
-                    Err(e) => {
-                        comp_misses += 1;
-                        visited.remove(ref_key);
-                        web_sys::console::warn_1(&JsValue::from_str(&format!(
-                            "Failed to interpolate component '{}': {}",
-                            component.reference, e
-                        )));
-                        continue;
-                    }
-                };
-
-                // Recursively flatten components in the referenced glyph
-                let flatten_res = flatten_layer_components_cached(
-                    font,
-                    &ref_layer,
+                    &component.reference,
                     location,
                     layer_cache,
                     visited,
-                    depth + 1,
-                );
-                visited.remove(ref_key);
+                    |lookup, visited| match lookup {
+                        Ok((ref_layer, was_hit)) => {
+                            if was_hit {
+                                comp_hits += 1;
+                            } else {
+                                comp_misses += 1;
+                            }
+                            Some(flatten_layer_components_cached(
+                                font,
+                                &ref_layer,
+                                location,
+                                layer_cache,
+                                visited,
+                                depth + 1,
+                            ))
+                        }
+                        Err(e) => {
+                            comp_misses += 1;
+                            web_sys::console::warn_1(&JsValue::from_str(&format!(
+                                "Failed to interpolate component '{}': {}",
+                                component.reference, e
+                            )));
+                            None
+                        }
+                    },
+                )
+                .flatten() else {
+                    continue;
+                };
                 let (ref_shapes, sub_hits, sub_misses) = flatten_res?;
                 comp_hits += sub_hits;
                 comp_misses += sub_misses;
@@ -1329,38 +1351,31 @@ fn collect_overview_binary_shapes(
             Shape::FormatSpecific(_) => {}
             Shape::Component(component) => {
                 builder.has_components = true;
-                let ref_key = &component.reference;
-                if !visited.insert(ref_key.clone()) {
-                    continue;
-                }
-                let ref_layer = get_or_interpolate_cached_layer(
-                    font,
-                    ref_key.as_str(),
-                    location,
-                    false,
-                    layer_cache,
-                )
-                .ok()
-                .map(|(layer, _)| layer);
-                let Some(ref_layer) = ref_layer else {
-                    visited.remove(ref_key);
-                    builder.has_empty_component = true;
-                    continue;
-                };
                 let child_affine = affine * component.transform.as_affine();
                 let child_fill = component_fill_kind(component, fill_kind);
-                let child_count = collect_overview_binary_shapes(
+                let Some(child_count) = with_resolved_component_layer(
                     font,
-                    &ref_layer,
+                    &component.reference,
                     location,
                     layer_cache,
-                    child_affine,
-                    child_fill,
                     visited,
-                    depth + 1,
-                    builder,
-                );
-                visited.remove(ref_key);
+                    |lookup, visited| match lookup {
+                        Ok((ref_layer, _)) => collect_overview_binary_shapes(
+                            font,
+                            &ref_layer,
+                            location,
+                            layer_cache,
+                            child_affine,
+                            child_fill,
+                            visited,
+                            depth + 1,
+                            builder,
+                        ),
+                        Err(_) => 0,
+                    },
+                ) else {
+                    continue;
+                };
                 if child_count == 0 {
                     builder.has_empty_component = true;
                 } else {

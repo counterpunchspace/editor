@@ -247,6 +247,22 @@ export function resolveFeatureUiName(
     };
 }
 
+export function registerCallback(
+    callbacks: Record<string, Function[]>,
+    event: string,
+    callback: Function
+): void {
+    (callbacks[event] ??= []).push(callback);
+}
+
+export function emitCallbacks(
+    callbacks: Record<string, Function[]>,
+    event: string,
+    args: any[]
+): void {
+    for (const callback of callbacks[event] || []) callback(...args);
+}
+
 export class FeaturesManager {
     featureSettings: Record<string, boolean>;
     defaultFeatureSettings: Record<string, boolean>;
@@ -259,28 +275,21 @@ export class FeaturesManager {
     private lastRenderedFeaturesSignature: string | null = null;
 
     constructor() {
+        this.callbacks = {};
         this.featureSettings = {}; // Store OpenType feature on/off states
         this.defaultFeatureSettings = {}; // Store default states for reset
         this.featureAvailabilityInEditingSubset = {}; // Store if feature is available in current editing subset
         this.editingFontBytes = null; // Editing font bytes (subset with closure)
         this.featuresSection = null;
         this.featureResetButton = null;
-        this.callbacks = {}; // Optional callbacks for interaction with GlyphCanvas
     }
 
     on(event: string, callback: Function) {
-        if (!this.callbacks[event]) {
-            this.callbacks[event] = [];
-        }
-        this.callbacks[event].push(callback);
+        registerCallback(this.callbacks, event, callback);
     }
 
     call(event: string, ...args: any[]) {
-        if (this.callbacks[event]) {
-            for (const callback of this.callbacks[event]) {
-                callback(...args);
-            }
-        }
+        emitCallbacks(this.callbacks, event, args);
     }
 
     createFeaturesSection() {

@@ -4168,10 +4168,10 @@ class FontManager {
         }
         return [];
     }
-    async ensureSparseHydrationForCompile(
+    ensureSparseHydrationForCompile(
         textOverride?: string,
         explicitGlyphNames?: string[]
-    ): Promise<void> {
+    ): void | Promise<void> {
         if (!this.isHydrationSparse()) return;
         const isLocal = this.localSparseHydrator?.isActive() === true;
         const plugin = window.cloudPlugin as
@@ -4257,8 +4257,7 @@ class FontManager {
             currentHydrationState.kind === 'hydrating' &&
             currentHydrationState.key === coverageKey
         ) {
-            await currentHydrationState.promise;
-            return;
+            return currentHydrationState.promise;
         }
         const request = {
             text,
@@ -4309,9 +4308,7 @@ class FontManager {
             promise: run,
             covered: existingCoverage
         };
-        try {
-            await run;
-        } finally {
+        return run.finally(() => {
             if (
                 this._sparseHydrationState.kind === 'hydrating' &&
                 this._sparseHydrationState.promise === run
@@ -4322,7 +4319,7 @@ class FontManager {
                     ? { kind: 'covered', covered: nextCoverage }
                     : { kind: 'idle' };
             }
-        }
+        });
     }
     getAutomaticCompositionDragScopeGlyphNames(
         sourceGlyphName: string,
@@ -5326,9 +5323,8 @@ class FontManager {
                 const bgText = resolvedText;
                 const bgGlyphs = glyphsToInclude;
                 window.setTimeout(() => {
-                    void this.ensureSparseHydrationForCompile(
-                        bgText,
-                        bgGlyphs
+                    void Promise.resolve(
+                        this.ensureSparseHydrationForCompile(bgText, bgGlyphs)
                     ).catch(() => undefined);
                 }, 0);
             }
@@ -5608,7 +5604,8 @@ class FontManager {
         const textBuffer = this.resolveEditingTextForCompile(
             this.currentText || ''
         );
-        await this.ensureSparseHydrationForCompile();
+        const sparseHydrationWork = this.ensureSparseHydrationForCompile();
+        if (sparseHydrationWork) await sparseHydrationWork;
         if (isSupersededSession())
             return Boolean(this.currentFont?.needsRecompile);
         subsetGlyphs = this.normalizeSubsetGlyphs([

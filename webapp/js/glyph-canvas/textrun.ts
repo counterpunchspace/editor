@@ -7,7 +7,11 @@
 
 import { Logger } from '../logger';
 import { isViewFocused } from '../undo-redo-context';
-import type { FeaturesManager } from './features';
+import {
+    emitCallbacks,
+    registerCallback,
+    type FeaturesManager
+} from './features';
 import type { AxesManager } from './variations';
 import type { UserspaceLocation } from '../locations';
 import APP_SETTINGS from '../settings';
@@ -220,6 +224,7 @@ export class TextRunEditor {
     }
 
     constructor(featuresManager: FeaturesManager, axesManager: AxesManager) {
+        this.callbacks = {};
         this.featuresManager = featuresManager;
         this.axesManager = axesManager;
         // Default text buffer - will be overridden by font's display_string if available
@@ -280,24 +285,15 @@ export class TextRunEditor {
         this.cursorStyleBeforePreview = null;
 
         this.selectedStationId = null; // No station selected by default
-
-        this.callbacks = {}; // For notifying GlyphCanvas of updates
         this.applyLayoutSettingsFromState();
     }
 
     on(event: string, callback: Function) {
-        if (!this.callbacks[event]) {
-            this.callbacks[event] = [];
-        }
-        this.callbacks[event].push(callback);
+        registerCallback(this.callbacks, event, callback);
     }
 
     call(event: string, ...args: any[]) {
-        if (this.callbacks[event]) {
-            for (const callback of this.callbacks[event]) {
-                callback(...args);
-            }
-        }
+        emitCallbacks(this.callbacks, event, args);
     }
 
     init() {

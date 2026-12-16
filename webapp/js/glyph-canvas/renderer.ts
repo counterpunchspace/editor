@@ -2733,21 +2733,11 @@ export class GlyphCanvasRenderer {
                 !hasPairedGhost)
         ) {
             this.paintPlaceholderForSelectedGlyph(currentDrawingData);
-            console.log(
-                '[Renderer]',
-                'Skipping drawOutlineEditor: no shapes, anchors, or guides at current stack position'
-            );
             return;
         }
         // Get the position of the selected glyph
         const origin = this.selectedGlyphOrigin();
-        if (!origin) {
-            console.log(
-                '[Renderer]',
-                'Skipping drawOutlineEditor: invalid selectedGlyphIndex'
-            );
-            return;
-        }
+        if (!origin) return;
         const { x, y } = origin;
         const invScale = this.chromeInvScale();
         const isDarkTheme = this.isDarkTheme();
@@ -2760,10 +2750,6 @@ export class GlyphCanvasRenderer {
         const transform =
             this.glyphCanvas.outlineEditor.getAccumulatedTransform();
         if (this.glyphCanvas.outlineEditor.isEditingComponent()) {
-            console.log(
-                '[Renderer] Applying accumulated transform:',
-                transform
-            );
             this.applyAffineTransform(transform);
         }
         if (!this.drawingHasPathInk(currentDrawingData)) {
@@ -2895,14 +2881,6 @@ export class GlyphCanvasRenderer {
             this.ctx.stroke();
             if (!rgbaMatch) this.ctx.restore();
         }
-        // Draw each shape (contour or component)
-        console.log(
-            '[Renderer]',
-            'Drawing shapes. Component stack depth:',
-            this.glyphCanvas.outlineEditor.getComponentDepth(),
-            'currentDrawingData.shapes.length:',
-            currentDrawingData?.shapes?.length
-        );
         // Collect component labels to draw at the end (on top of everything)
         const componentLabels: Array<{
             componentName: string;
@@ -3291,16 +3269,6 @@ export class GlyphCanvasRenderer {
     ) {
         const invScale = this.chromeInvScale();
         const isDarkTheme = this.isDarkTheme();
-        console.log(
-            '[Renderer]',
-            'Drawing shape',
-            contourIndex,
-            ':',
-            'reference' in shape ? 'Component' : 'Path',
-            'reference' in shape
-                ? `ref=${shape.reference}`
-                : `nodes=${'nodes' in shape ? (shape.nodes as Babelfont.Node[] | undefined)?.length || 0 : 0}`
-        );
         if ('reference' in shape) {
             // Component - will be drawn separately as markers
             return;
@@ -3308,12 +3276,6 @@ export class GlyphCanvasRenderer {
         // Handle Path object from to_dict() - nodes might be in shape.Path.nodes
         const nodes = getNodesFromShape(shape);
         if (!nodes || nodes.length === 0) return;
-        // Log first node coordinates to track interpolation
-        console.log(
-            '[Renderer] Final nodes to render, first coords:',
-            nodes[0]?.x,
-            nodes[0]?.y
-        );
         const addPointPreview =
             !isInterpolated &&
             this.glyphCanvas.outlineEditor.hoveredAddPointPreview &&
@@ -4230,45 +4192,23 @@ export class GlyphCanvasRenderer {
      * Internal method to draw canvas plugins at a specific position.
      */
     private _drawCanvasPlugins(position: 'above' | 'below') {
-        console.log(
-            `[Renderer] drawCanvasPlugins${position === 'above' ? 'Above' : 'Below'} called`
-        );
         // Only draw plugins when we have an active outline editor with drawing data
         if (
             !this.glyphCanvas.outlineEditor.drawingData ||
             !window.canvasPluginManager ||
             !window.canvasPluginManager.isLoaded()
-        ) {
-            console.log('[Renderer] Early return:', {
-                hasDrawingData: !!this.glyphCanvas.outlineEditor.drawingData,
-                hasPluginManager: !!window.canvasPluginManager,
-                isLoaded: window.canvasPluginManager?.isLoaded()
-            });
+        )
             return;
-        }
         // Get the current glyph position and name
         const pos = this.getSelectedGlyphWorldPosition();
-        if (!pos) {
-            console.log(
-                '[Renderer] Invalid glyph index:',
-                this.textRunEditor.selectedGlyphIndex
-            );
-            return;
-        }
+        if (!pos) return;
         // Get glyph name from glyphNameBuffer (current shaped output)
         // instead of looking up GID in font manager (which uses full font glyph order)
         const glyphName = this.textRunEditor.glyphNameBuffer[pos.index] || '';
         // Get the current drawing data
         const drawingData =
             this.glyphCanvas.outlineEditor.getCurrentDrawingDataFromStack();
-        if (!drawingData) {
-            console.log('[Renderer] No drawing data from stack');
-            return;
-        }
-        console.log(
-            `[Renderer] Calling ${position} plugins for glyph:`,
-            glyphName
-        );
+        if (!drawingData) return;
         // Save context and translate to glyph position
         this.ctx.save();
         this.ctx.translate(pos.x, pos.y);
@@ -5012,13 +4952,6 @@ export class GlyphCanvasRenderer {
         const range = this.textRunEditor.getSelectionRange();
         const selectionFill = 'rgba(100, 150, 255, 0.3)';
         const isEditorViewFocused = isViewFocused('view-editor');
-        console.log('[Renderer]', '=== Drawing Selection ===');
-        console.log('[Renderer]', 'Selection range:', range);
-        console.log(
-            '[Renderer]',
-            'Text:',
-            `"${this.textRunEditor.textBuffer.slice(range.start, range.end)}"`
-        );
         // Draw selection highlight for each cluster in range
         this.ctx.fillStyle = isEditorViewFocused
             ? selectionFill
@@ -5030,18 +4963,10 @@ export class GlyphCanvasRenderer {
             // Skip if cluster is completely outside selection
             if (clusterEnd <= range.start || clusterStart >= range.end)
                 continue;
-            console.log(
-                '[Renderer]',
-                `Drawing selection for cluster [${clusterStart}-${clusterEnd}), RTL=${cluster.isRTL}, x=${cluster.x.toFixed(0)}, width=${cluster.width.toFixed(0)}`
-            );
             // Calculate which part of the cluster is selected
             // Use the actual overlap, not interpolated positions
             const selStart = Math.max(range.start, clusterStart);
             const selEnd = Math.min(range.end, clusterEnd);
-            console.log(
-                '[Renderer]',
-                `  Selection overlap: [${selStart}-${selEnd})`
-            );
             // Calculate visual position and width for selected portion
             const clusterLen = clusterEnd - clusterStart;
             const isPartialMultiChar =
@@ -5068,7 +4993,6 @@ export class GlyphCanvasRenderer {
                 1300
             );
         }
-        console.log('[Renderer]', '========================');
     }
     /**
      * Draw measurement tool for text mode
@@ -5086,11 +5010,6 @@ export class GlyphCanvasRenderer {
             !window.currentFontModel
         )
             return;
-        console.log(
-            '[TextMeasure] Drawing measurements, mouse at',
-            this.glyphCanvas.mouseX,
-            this.glyphCanvas.mouseY
-        );
         const isDarkTheme = this.isDarkTheme();
         const colors = this.getOutlineEditorColors(isDarkTheme);
         // Get mouse position in font space (using mouseX/mouseY which are in screen pixels)
@@ -5099,17 +5018,6 @@ export class GlyphCanvasRenderer {
                 this.glyphCanvas.mouseX,
                 this.glyphCanvas.mouseY
             );
-        console.log(
-            '[TextMeasure] Mouse coordinates:',
-            'screen:',
-            { x: this.glyphCanvas.mouseX, y: this.glyphCanvas.mouseY },
-            'font space:',
-            { x: mouseGlyphX, y: mouseGlyphY },
-            'pan:',
-            { x: this.viewportManager.panX, y: this.viewportManager.panY },
-            'scale:',
-            this.viewportManager.scale
-        );
         // Draw horizontal line across entire viewport at mouse Y position
         // Style it like the edit mode crosshair (solid line, 1px canvas width)
         this.ctx.save();
@@ -5171,12 +5079,6 @@ export class GlyphCanvasRenderer {
         const invScale = this.chromeInvScale();
         // Track previous right label position for overlap detection
         let previousRightLabelEnd: number | null = null;
-        console.log(
-            '[TextMeasure] Processing',
-            this.textRunEditor.shapedGlyphs.length,
-            'glyphs, stationId=',
-            stationId
-        );
         this.textRunEditor.shapedGlyphs.forEach(
             (glyph: any, glyphIndex: number) => {
                 const xAdvance = glyph.ax || 0;
@@ -5285,7 +5187,6 @@ export class GlyphCanvasRenderer {
      * Render stack preview mode showing component nesting layers
      */
     drawStackPreview(): void {
-        console.log('[StackPreview] Rendering stack preview');
         const frame = this.getStackPreviewFrame(false);
         if (!frame) return;
         const {
@@ -5374,11 +5275,6 @@ export class GlyphCanvasRenderer {
                     }
                 }
             });
-        });
-        // Draw guide lines from top positions down to base positions (45° downward)
-        console.log('[StackPreview] Guide lines:', {
-            lineCount: guideLines.length,
-            easedProgress
         });
         if (guideLines.length > 0) {
             const invScale = this.chromeInvScale();

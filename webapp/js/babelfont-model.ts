@@ -7666,6 +7666,9 @@ export class Glyph extends ArrayElementBase {
             this._drawingWrappers = null;
             throw error;
         }
+        (this.parent() as Font | null)?.invalidateReverseComponentIndexForGlyphs([
+            this.name
+        ]);
         return new Drawing(this.data.layers, index, this);
     }
     getFeatureVariationDrawingEntries(
@@ -8330,6 +8333,9 @@ export class Glyph extends ArrayElementBase {
                 this._drawingWrappers = null;
                 throw error;
             }
+            (
+                this.parent() as Font | null
+            )?.invalidateReverseComponentIndexForGlyphs([this.name]);
         }
     }
     _replaceDrawingRecord(id: string, drawingData: Babelfont.Layer): Drawing {
@@ -8371,6 +8377,9 @@ export class Glyph extends ArrayElementBase {
             this._drawingWrappers = null;
             throw error;
         }
+        (this.parent() as Font | null)?.invalidateReverseComponentIndexForGlyphs([
+            this.name
+        ]);
         return new Drawing(layers, index, this);
     }
     removeDrawingById(id: string): void {
@@ -11151,12 +11160,6 @@ export class Font extends ModelBase {
             },
             this
         );
-    }
-    findAxis(id: string): Axis | undefined {
-        const axes = this.axes;
-        if (!axes) return undefined;
-        const index = this._doc().axes.findIndex((a: Unsafe) => a.id === id);
-        return index >= 0 ? axes[index] : undefined;
     }
     findAxisByTag(tag: string): Axis | undefined {
         const axes = this.axes;

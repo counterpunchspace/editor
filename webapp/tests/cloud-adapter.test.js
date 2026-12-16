@@ -7305,4 +7305,49 @@ describe('CloudAdapter reconnect & rebind hardening', () => {
             adapter.disconnect();
         }
     });
+
+    it('CT-48: _pendingWorkerReseed survives reconnect/abandon/reset and clears only on worker reseed or disconnect', () => {
+        const adapter = new CloudAdapter({
+            assetId: 'asset-ct48',
+            documentId: 'font-core'
+        });
+        adapter._pendingWorkerReseed = true;
+        adapter._resetBootstrapStateForReconnect(true);
+        expect(adapter._pendingWorkerReseed).toBe(true);
+        adapter._abandonSocketState();
+        expect(adapter._pendingWorkerReseed).toBe(true);
+        adapter._resetInitialSyncToAwaitingPages();
+        expect(adapter._pendingWorkerReseed).toBe(true);
+
+        // Clearing via _scheduleWorkerBridgeSyncAfterServerState
+        adapter._scheduleWorkerBridgeSyncAfterServerState();
+        expect(adapter._pendingWorkerReseed).toBe(false);
+
+        // Clearing via disconnect()
+        adapter._pendingWorkerReseed = true;
+        adapter.disconnect();
+        expect(adapter._pendingWorkerReseed).toBe(false);
+    });
+
+    it('CT-49: updateDirectToken caches token role and resumeAfterSignIn clears read-only-kept when writable', () => {
+        const adapter = new CloudAdapter({ assetId: 'asset-ct49' });
+        const payload = Buffer.from(JSON.stringify({ role: 'editor' }))
+            .toString('base64')
+            .replace(/\+/g, '-')
+            .replace(/\//g, '_')
+            .replace(/=+$/g, '');
+        const editorToken = `hdr.${payload}.sig`;
+
+        adapter.cacheAssetRole('asset-ct49', 'viewer');
+        adapter._transitionOutboundQueue({
+            kind: 'read-only-kept',
+            kept: 2
+        });
+        adapter.updateDirectToken(editorToken);
+        expect(adapter.getCachedAssetRole('asset-ct49')).toBe('editor');
+
+        adapter.resumeAfterSignIn();
+        expect(adapter._outboundQueueState.kind).toBe('idle');
+        adapter.disconnect();
+    });
 });

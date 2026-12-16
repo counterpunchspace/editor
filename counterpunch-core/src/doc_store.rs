@@ -1365,6 +1365,7 @@ impl RustDoc {
             }
             let sub = [PathSeg::Key("layers".to_string()), PathSeg::Index(layer_idx)];
             if !set_glyph_slot_path(&mut self.glyphs[glyph_idx], &sub, layer_val) {
+                self.abort_glyph_slot_replace();
                 return false;
             }
             self.cached_shared = None;
@@ -2069,6 +2070,140 @@ impl RustDoc {
         None
     }
 
+    /// CW-100: Reorder/filter `self.glyphs` in place by moving kept `GlyphSlot`s by
+    /// value and dropping removed slots without JSON serialization.
+    /// Short-circuits in O(N) with zero mutation when `keep_indices == [0..len)`.
+    pub fn reorder_glyphs(&mut self, keep_indices: &[usize]) -> bool {
+        if keep_indices.len() == self.glyphs.len()
+            && keep_indices
+                .iter()
+                .enumerate()
+                .all(|(i, &idx)| i == idx)
+        {
+            return false;
+        }
+        self.cached_shared = None;
+        let mut slots: Vec<Option<GlyphSlot>> = std::mem::take(&mut self.glyphs)
+            .into_iter()
+            .map(Some)
+            .collect();
+        let mut next = Vec::with_capacity(keep_indices.len());
+        for &idx in keep_indices {
+            if let Some(slot) = slots.get_mut(idx).and_then(Option::take) {
+                next.push(slot);
+            }
+        }
+        drop(slots);
+        self.glyphs = next;
+        self.rebuild_glyph_index();
+        self.revision += 1;
+        self.bump_topology_revision();
+        true
+    }
+
+    /// CW-100: Check whether `path` exists without serializing typed `format_specific`
+    /// maps to `serde_json::Value`.
+    pub fn has_path_fast(&self, path: &[PathSeg]) -> bool {
+        if path.is_empty() {
+            return true;
+        }
+        if let PathSeg::Key(k) = &path[0] {
+            if k == "glyphs" {
+                if path.len() == 1 {
+                    return true;
+                }
+                let Some(g_idx) = self.resolve_glyph_index(&path[1]) else {
+                    return false;
+                };
+                if let GlyphSlot::Typed(t) = &self.glyphs[g_idx] {
+                    match &path[2..] {
+                        [] => return true,
+                        [PathSeg::Key(f)] if f == "format_specific" => {
+                            return !babelfont::FormatSpecific::is_empty(&t.glyph.format_specific)
+                                || (t.json_flags & FLAG_EMIT_EMPTY_GLYPH_FORMAT_SPECIFIC) != 0;
+                        }
+                        [PathSeg::Key(f), PathSeg::Key(fk)] if f == "format_specific" => {
+                            return t.glyph.format_specific.contains_key(fk.as_str());
+                        }
+                        [PathSeg::Key(l), PathSeg::Index(li), PathSeg::Key(f)]
+                            if l == "layers" && f == "format_specific" =>
+                        {
+                            return t.glyph.layers.get(*li).is_some_and(|ly| {
+                                !babelfont::FormatSpecific::is_empty(&ly.format_specific)
+                                    || (t.json_flags & FLAG_EMIT_EMPTY_LAYER_FORMAT_SPECIFIC) != 0
+                            });
+                        }
+                        [PathSeg::Key(l), PathSeg::Index(li), PathSeg::Key(f), PathSeg::Key(fk)]
+                            if l == "layers" && f == "format_specific" =>
+                        {
+                            return t
+                                .glyph
+                                .layers
+                                .get(*li)
+                                .is_some_and(|ly| ly.format_specific.contains_key(fk.as_str()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        self.get_path(path).is_some()
+    }
+
+    /// CW-100: List object keys at `path` without serializing typed `format_specific`
+    /// maps to `serde_json::Value`.
+    pub fn object_keys_fast(&self, path: &[PathSeg]) -> Option<Vec<String>> {
+        if path.is_empty() {
+            let mut keys: Vec<String> = self.meta.keys().cloned().collect();
+            keys.push("glyphs".to_string());
+            return Some(keys);
+        }
+        if let PathSeg::Key(k) = &path[0] {
+            if k == "glyphs" && path.len() >= 3 {
+                let g_idx = self.resolve_glyph_index(&path[1])?;
+                if let GlyphSlot::Typed(t) = &self.glyphs[g_idx] {
+                    match &path[2..] {
+                        [PathSeg::Key(f)] if f == "format_specific" => {
+                            if !babelfont::FormatSpecific::is_empty(&t.glyph.format_specific)
+                                || (t.json_flags & FLAG_EMIT_EMPTY_GLYPH_FORMAT_SPECIFIC) != 0
+                            {
+                                return Some(
+                                    t.glyph
+                                        .format_specific
+                                        .iter()
+                                        .map(|(k, _)| k.clone())
+                                        .collect(),
+                                );
+                            }
+                            return None;
+                        }
+                        [PathSeg::Key(l), PathSeg::Index(li), PathSeg::Key(f)]
+                            if l == "layers" && f == "format_specific" =>
+                        {
+                            let ly = t.glyph.layers.get(*li)?;
+                            if !babelfont::FormatSpecific::is_empty(&ly.format_specific)
+                                || (t.json_flags & FLAG_EMIT_EMPTY_LAYER_FORMAT_SPECIFIC) != 0
+                            {
+                                return Some(
+                                    ly.format_specific
+                                        .iter()
+                                        .map(|(k, _)| k.clone())
+                                        .collect(),
+                                );
+                            }
+                            return None;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        self.get_path(path)
+            .as_deref()
+            .and_then(Value::as_object)
+            .map(|o| o.keys().cloned().collect())
+    }
+
     /// Stream JSON directly from `TypedGlyph`, `TypedLayerSliceSer`,
     /// `TypedLayerSer`, `TypedShapeSliceSer`, `TypedShapeSer`,
     /// `TypedNodeSliceSer`, and `TypedGuideSliceSer` with zero intermediate
@@ -2084,7 +2219,7 @@ impl RustDoc {
         if let PathSeg::Key(k) = &path[0] {
             if k == "glyphs" {
                 if path.len() == 1 {
-                    return Ok(Some(serde_json::to_string(&self.glyphs)?));
+                    return Ok(Some(to_json_string_presized(&self.glyphs)?));
                 }
                 let Some(g_idx) = self.resolve_glyph_index(&path[1]) else {
                     return Ok(None);
@@ -2097,7 +2232,7 @@ impl RustDoc {
             }
         }
         match self.get_path(path) {
-            Some(v) => Ok(Some(serde_json::to_string(v.as_ref())?)),
+            Some(v) => Ok(Some(to_json_string_presized(v.as_ref())?)),
             None => Ok(None),
         }
     }
@@ -2194,6 +2329,9 @@ impl RustDoc {
             if k == "glyphs" {
                 if path.len() == 1 {
                     if let Value::Array(arr) = value {
+                        // CW-100: Drop old cached_shared and glyphs before allocating replacements.
+                        self.cached_shared = None;
+                        self.glyphs.clear();
                         self.glyphs = arr.into_iter().map(GlyphSlot::from_value).collect();
                         self.rebuild_glyph_index();
                         self.revision += 1;
@@ -6169,5 +6307,97 @@ mod tests {
         assert!(doc.finish_glyph_layer_replace(0, l_idx, prev_rev, d_val, d_fs, d_has_fs));
         assert_eq!(doc.compute_drawing_fingerprint("A", "M1").unwrap(), fp_before);
         assert_eq!(doc.glyphs[0].to_value(), slot_full.to_value());
+
+        // CW-99: Streaming from_ymap / from_ydrawing_map matches DOM serialization byte-for-byte.
+        let mut t4 = Vec::new();
+        let dom_glyph_str = serde_json::to_string(
+            &crate::ydoc_read::from_ymap(&txn, &gmap, None, false, None, &mut t4).unwrap(),
+        )
+        .unwrap();
+        let mut t5 = Vec::new();
+        let stream_glyph_str = crate::ydoc::to_json_string_presized(
+            &crate::ydoc_read::from_ymap_streamable(&txn, &gmap, None, false, None, &mut t5)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stream_glyph_str, dom_glyph_str);
+
+        let mut t6 = Vec::new();
+        let dom_drawing_str = serde_json::to_string(
+            &crate::ydoc_read::from_ydrawing_map(&txn, &drawing_map, Some("A"), &mut t6).unwrap(),
+        )
+        .unwrap();
+        let mut t7 = Vec::new();
+        let stream_drawing_str = crate::ydoc::to_json_string_presized(
+            &crate::ydoc_read::from_ydrawing_map_streamable(
+                &txn,
+                &drawing_map,
+                Some("A"),
+                &mut t7,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stream_drawing_str, dom_drawing_str);
+    }
+
+    #[test]
+    fn cw100_reorder_glyphs_and_fast_format_specific_queries() {
+        let mut doc = RustDoc::from_value(serde_json::json!({
+            "upm": 1000,
+            "masters": [{"id": "M1", "name": {"dflt": "Regular"}, "location": {}}],
+            "glyphs": [
+                {
+                    "name": "A",
+                    "category": "Base",
+                    "format_specific": {"k1": 1, "k2": 2},
+                    "layers": [{"id": "M1", "width": 600, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": [], "format_specific": {"lk": "v"}}]
+                },
+                {
+                    "name": "B",
+                    "category": "Base",
+                    "layers": [{"id": "M1", "width": 500, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": []}]
+                },
+                {
+                    "name": "C",
+                    "category": "Base",
+                    "layers": [{"id": "M1", "width": 400, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": []}]
+                }
+            ]
+        }))
+        .unwrap();
+
+        // Fast format_specific has_path & object_keys
+        assert!(doc.has_path_fast(&[PathSeg::Key("glyphs".into()), PathSeg::Index(0), PathSeg::Key("format_specific".into())]));
+        assert!(doc.has_path_fast(&[PathSeg::Key("glyphs".into()), PathSeg::Index(0), PathSeg::Key("format_specific".into()), PathSeg::Key("k1".into())]));
+        assert!(!doc.has_path_fast(&[PathSeg::Key("glyphs".into()), PathSeg::Index(0), PathSeg::Key("format_specific".into()), PathSeg::Key("missing".into())]));
+        assert!(!doc.has_path_fast(&[PathSeg::Key("glyphs".into()), PathSeg::Index(1), PathSeg::Key("format_specific".into())]));
+        assert_eq!(
+            doc.object_keys_fast(&[PathSeg::Key("glyphs".into()), PathSeg::Index(0), PathSeg::Key("format_specific".into())]),
+            Some(vec!["k1".to_string(), "k2".to_string()])
+        );
+        assert_eq!(
+            doc.object_keys_fast(&[PathSeg::Key("glyphs".into()), PathSeg::Index(0), PathSeg::Key("layers".into()), PathSeg::Index(0), PathSeg::Key("format_specific".into())]),
+            Some(vec!["lk".to_string()])
+        );
+
+        // Identity reorder is a no-op
+        let rev0 = doc.revision;
+        assert!(!doc.reorder_glyphs(&[0, 1, 2]));
+        assert_eq!(doc.revision, rev0);
+
+        // Reorder & filter drops B immediately
+        let weak_b = {
+            let s = doc.to_shared_unified_arc().unwrap();
+            Arc::downgrade(&s.glyphs[1])
+        };
+        assert!(doc.reorder_glyphs(&[2, 0]));
+        assert!(weak_b.upgrade().is_none());
+        assert_eq!(doc.glyphs.len(), 2);
+        assert_eq!(doc.glyphs[0].name(), Some("C"));
+        assert_eq!(doc.glyphs[1].name(), Some("A"));
+        assert_eq!(doc.glyph_index.get("C"), Some(&0));
+        assert_eq!(doc.glyph_index.get("A"), Some(&1));
+        assert_eq!(doc.glyph_index.get("B"), None);
     }
 }

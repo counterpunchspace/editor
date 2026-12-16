@@ -4461,11 +4461,17 @@ test.describe('cloud collaboration fuzz', () => {
                             i < traffic.requests.length;
                             i += 1
                         ) {
-                            const method = traffic.requests[i]?.method;
+                            const req = traffic.requests[i];
+                            const method = req?.method;
+                            const isRoomTokenPost =
+                                method === 'POST' &&
+                                typeof req?.url === 'string' &&
+                                req.url.includes('/room-token');
                             if (
                                 method &&
                                 method !== 'GET' &&
-                                method !== 'HEAD'
+                                method !== 'HEAD' &&
+                                !isRoomTokenPost
                             ) {
                                 return false;
                             }
@@ -4640,7 +4646,7 @@ test.describe('cloud collaboration fuzz', () => {
                 const useShortQuietWindow =
                     !options?.fullSweep &&
                     options?.step !== undefined &&
-                    lastCheckAllCleanAndNoPoll &&
+                    options.step % 10 !== 0 &&
                     preSleepTrafficSig === lastConvergedTrafficSig;
                 const quietWindowMs = useShortQuietWindow ? 300 : 1000;
                 const remainingWaitMs = Math.max(
@@ -12080,6 +12086,57 @@ test.describe('cloud collaboration fuzz', () => {
                     closedSockets,
                     'mid-flight WS drop: closed at least one open socket on O2'
                 ).toBeGreaterThan(0);
+                // FH-42 (CT-43): Resolve `l`'s glyphId and install a 1-shot 503
+                // on O2's GET /live for `glyph:<l_id>` only so `P` succeeds
+                // while `l` fails in the same `_catchUpLiveSubsetAndDeps` batch.
+                const lInfoForCt43 = await mainPage.evaluate(() => {
+                    const w = window as any;
+                    const docId: string | null =
+                        w.patchSyncEngine?.glyphDocumentIdForName?.('l') ??
+                        null;
+                    const glyphId =
+                        typeof docId === 'string' && docId.startsWith('glyph:')
+                            ? docId.slice('glyph:'.length)
+                            : null;
+                    const lWidthBefore =
+                        w.currentFontModel
+                            ?.findGlyph?.('l')
+                            ?.findDrawingById?.('M1')?.width ?? null;
+                    return { glyphId, lWidthBefore };
+                });
+                let l503Fired = 0;
+                const l503RoutePattern = lInfoForCt43.glyphId
+                    ? `**/shards/glyph/${lInfoForCt43.glyphId}/live*`
+                    : null;
+                const l503RouteHandler = async (route: any) => {
+                    if (
+                        l503Fired === 0 &&
+                        route.request().method() === 'GET'
+                    ) {
+                        l503Fired += 1;
+                        await route.fulfill({
+                            status: 503,
+                            contentType: 'application/json',
+                            body: JSON.stringify({
+                                code: 'temporarily_unavailable',
+                                retryable: true
+                            })
+                        });
+                        return;
+                    }
+                    await route.continue();
+                };
+                if (l503RoutePattern) {
+                    await ownerSecondPage.route(
+                        l503RoutePattern,
+                        l503RouteHandler
+                    );
+                }
+                const expectedLWidthAfterCt43 =
+                    typeof lInfoForCt43.lWidthBefore === 'number'
+                        ? lInfoForCt43.lWidthBefore + 3
+                        : null;
+                try {
                 if (canCheckP) {
                     record(
                         `mid-flight WS drop: M moves ${P}/M1 node 2 by (0, 7)`
@@ -12093,6 +12150,17 @@ test.describe('cloud collaboration fuzz', () => {
                         dx: 0,
                         dy: 7
                     });
+                    if (expectedLWidthAfterCt43 !== null) {
+                        record(
+                            `mid-flight WS drop (FH-42 / CT-43): M sets l/M1 width to ${expectedLWidthAfterCt43} with 1-shot 503 on O2 GET /live`
+                        );
+                        await applyFuzzEdit(mainPage, {
+                            kind: 'width',
+                            glyph: 'l',
+                            master: 'M1',
+                            width: expectedLWidthAfterCt43
+                        });
+                    }
                     if (pGlyphIdForCt35) {
                         await expect
                             .poll(
@@ -12128,6 +12196,13 @@ test.describe('cloud collaboration fuzz', () => {
                     }
                 }
                 await waitForCloudLiveIdle(ownerSecondPage, 120000);
+                } finally {
+                    if (l503RoutePattern) {
+                        await ownerSecondPage
+                            .unroute(l503RoutePattern, l503RouteHandler)
+                            .catch(() => {});
+                    }
+                }
                 const durability = await ownerSecondPage.evaluate(async () => {
                     const session = (window as any).cloudPlugin?._liveSession;
                     return (
@@ -12141,6 +12216,12 @@ test.describe('cloud collaboration fuzz', () => {
                     durability.durable,
                     'mid-flight WS drop: O2 durability settled after reconnect'
                 ).toBe(true);
+                if (l503RoutePattern && expectedLWidthAfterCt43 !== null) {
+                    expect(
+                        l503Fired,
+                        'mid-flight WS drop (FH-42 / CT-43): 1-shot 503 fired on O2 GET /live for l'
+                    ).toBe(1);
+                }
                 snapshot = await checkAll('after mid-flight WS drop', {
                     convergeTimeout: 180000,
                     expectChange: true
@@ -12155,6 +12236,12 @@ test.describe('cloud collaboration fuzz', () => {
                             .nodes[2][1],
                         'mid-flight WS drop: M node 2 Y survived'
                     ).toBe(pN2YBefore + 7);
+                }
+                if (expectedLWidthAfterCt43 !== null) {
+                    expect(
+                        Number((snapshot.glyphs.l as any)?.M1?.width),
+                        'mid-flight WS drop (FH-42 / CT-43): M width edit on l converged across all windows after 503 retry'
+                    ).toBe(expectedLWidthAfterCt43);
                 }
                 step++;
             }
@@ -27369,6 +27456,209 @@ test.describe('cloud collaboration fuzz', () => {
             snapshot = await checkAll('multi-axis variation added', {
                 expectChange: true
             });
+
+            // FH-41 (PM-83 / PM-84 / PM-86 / PM-87): Open p's 2-axis Variation
+            // in M's OutlineEditor (`p.feaVar.0`), nudge node 0 via
+            // Shift+ArrowRight + flush, have O2 nudge node 1 and assert M's
+            // oe.drawingData refreshes in-place, then author-only undo + redo
+            // on M and verify full parity.
+            {
+                record(
+                    'FH-41 (PM-83/84/86/87): edit, remote-sync, undo & redo on p.feaVar.0 Variation drawing'
+                );
+                await openFuzzGlyph(mainPage, 'p', FUZZ_STATIONS[0].id);
+                const varSetup = await mainPage.evaluate(async () => {
+                    const w = window as any;
+                    const oe = w.glyphCanvas?.outlineEditor;
+                    const pGlyph = w.currentFontModel?.findGlyph?.('p');
+                    const fv = pGlyph?.featureVariations?.[0];
+                    const varDrawing = fv?.drawings?.[0];
+                    if (!oe || !fv || !varDrawing) return null;
+                    oe.selectRootFeatureVariationForDrawing(varDrawing.id);
+                    await oe.selectDrawing(varDrawing);
+                    await w.glyphCanvas?.axesManager?.finishAnimations?.();
+                    const firstPathIdx = (varDrawing.shapes ?? []).findIndex(
+                        (s: any) =>
+                            s?.isPath?.() &&
+                            (s.asPath()?.nodes?.length ?? 0) >= 2
+                    );
+                    if (firstPathIdx < 0) return null;
+                    const nodes = varDrawing.shapes[firstPathIdx].asPath().nodes;
+                    oe.selectedPoints = [
+                        { contourIndex: firstPathIdx, nodeIndex: 0 }
+                    ];
+                    oe.selectedPointIndex = {
+                        contourIndex: firstPathIdx,
+                        nodeIndex: 0
+                    };
+                    w.glyphCanvas?.canvas?.focus?.();
+                    return {
+                        stackRoot: oe.parseGlyphStack?.()?.[0]?.glyphName ?? null,
+                        varDrawingId: String(varDrawing.id),
+                        pathIdx: firstPathIdx,
+                        n0X: Number(nodes[0].x),
+                        n1X: Number(nodes[1].x)
+                    };
+                });
+                expect(
+                    varSetup,
+                    'FH-41: opened p 2-axis Variation drawing in OutlineEditor'
+                ).not.toBeNull();
+                expect(
+                    varSetup!.stackRoot,
+                    'FH-41: OutlineEditor stack root is synthetic p.feaVar.0'
+                ).toBe('p.feaVar.0');
+                try {
+                    await mainPage.keyboard.press('Shift+ArrowRight');
+                    const afterMShift = await mainPage.evaluate(
+                        async ({ drawingId, pathIdx }) => {
+                            const w = window as any;
+                            const oe = w.glyphCanvas?.outlineEditor;
+                            await oe?.flushPendingKeyboardPreviewCommit?.();
+                            await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                            const d = w.currentFontModel
+                                ?.findGlyph?.('p')
+                                ?.findDrawingById?.(drawingId);
+                            const n0X = Number(
+                                d?.shapes?.[pathIdx]?.asPath?.()?.nodes?.[0]?.x
+                            );
+                            return { n0X };
+                        },
+                        {
+                            drawingId: varSetup!.varDrawingId,
+                            pathIdx: varSetup!.pathIdx
+                        }
+                    );
+                    expect(
+                        afterMShift.n0X,
+                        'FH-41 (PM-83/PM-86): Shift+ArrowRight persisted +10 X on p.feaVar.0 drawing'
+                    ).toBe(varSetup!.n0X + 10);
+
+                    await reopenedSecond.evaluate(
+                        async ({ drawingId, pathIdx }) => {
+                            const w = window as any;
+                            const bridge = w.patchSyncEngine;
+                            bridge.beginTransaction(
+                                'FH-41 O2 variation node 1 nudge',
+                                null,
+                                {
+                                    compileChangeSource: 'keyboard-outline',
+                                    compileEditType: 'outline'
+                                }
+                            );
+                            try {
+                                const d = w.currentFontModel
+                                    ?.findGlyph?.('p')
+                                    ?.findDrawingById?.(drawingId);
+                                const node =
+                                    d?.shapes?.[pathIdx]?.asPath?.()?.nodes?.[1];
+                                if (node) node.x = Number(node.x) + 6;
+                            } finally {
+                                bridge.endTransaction();
+                            }
+                            await bridge.waitForPendingCloudCommits?.();
+                        },
+                        {
+                            drawingId: varSetup!.varDrawingId,
+                            pathIdx: varSetup!.pathIdx
+                        }
+                    );
+                    await expect
+                        .poll(
+                            () =>
+                                mainPage.evaluate(
+                                    ({ pathIdx }) => {
+                                        const oe = (window as any).glyphCanvas
+                                            ?.outlineEditor;
+                                        return Number(
+                                            oe?.drawingData?.shapes?.[pathIdx]
+                                                ?.nodes?.[1]?.x
+                                        );
+                                    },
+                                    { pathIdx: varSetup!.pathIdx }
+                                ),
+                            {
+                                timeout: 30000,
+                                intervals: [25, 50, 100],
+                                message:
+                                    'FH-41 (PM-84): M oe.drawingData refreshed in-place with O2 remote nudge on p.feaVar.0'
+                            }
+                        )
+                        .toBe(varSetup!.n1X + 6);
+
+                    await mainPage.evaluate(async () => {
+                        const w = window as any;
+                        await w.runBridgeUndoRedo?.('undo');
+                        await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                    });
+                    const afterUndo = await mainPage.evaluate(
+                        ({ drawingId, pathIdx }) => {
+                            const d = (window as any).currentFontModel
+                                ?.findGlyph?.('p')
+                                ?.findDrawingById?.(drawingId);
+                            const nodes =
+                                d?.shapes?.[pathIdx]?.asPath?.()?.nodes ?? [];
+                            return {
+                                n0X: Number(nodes[0]?.x),
+                                n1X: Number(nodes[1]?.x)
+                            };
+                        },
+                        {
+                            drawingId: varSetup!.varDrawingId,
+                            pathIdx: varSetup!.pathIdx
+                        }
+                    );
+                    expect(
+                        afterUndo,
+                        'FH-41 (PM-87): M author-only undo reverted node 0 while preserving O2 node 1'
+                    ).toEqual({
+                        n0X: varSetup!.n0X,
+                        n1X: varSetup!.n1X + 6
+                    });
+
+                    await mainPage.evaluate(async () => {
+                        const w = window as any;
+                        await w.runBridgeUndoRedo?.('redo');
+                        await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                    });
+                    const afterRedo = await mainPage.evaluate(
+                        ({ drawingId, pathIdx }) => {
+                            const d = (window as any).currentFontModel
+                                ?.findGlyph?.('p')
+                                ?.findDrawingById?.(drawingId);
+                            const nodes =
+                                d?.shapes?.[pathIdx]?.asPath?.()?.nodes ?? [];
+                            return {
+                                n0X: Number(nodes[0]?.x),
+                                n1X: Number(nodes[1]?.x)
+                            };
+                        },
+                        {
+                            drawingId: varSetup!.varDrawingId,
+                            pathIdx: varSetup!.pathIdx
+                        }
+                    );
+                    expect(
+                        afterRedo,
+                        'FH-41 (PM-87): M author-only redo restored node 0 while preserving O2 node 1'
+                    ).toEqual({
+                        n0X: varSetup!.n0X + 10,
+                        n1X: varSetup!.n1X + 6
+                    });
+                } finally {
+                    await mainPage
+                        .evaluate(() => {
+                            const oe = (window as any).glyphCanvas
+                                ?.outlineEditor;
+                            oe?.setRootFeatureVariationSelection?.(null);
+                        })
+                        .catch(() => {});
+                }
+                snapshot = await checkAll(
+                    'FH-41: variation edit/remote/undo/redo',
+                    { expectChange: true }
+                );
+            }
 
             // FG-1 (CC-1): concurrent Axis.map (font-core) and
             // featureVariation.axisRules (glyph:p) writes from online M and

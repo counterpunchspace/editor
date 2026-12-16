@@ -127,6 +127,7 @@ import {
     CloudProtocolError,
     CloudRefusalError,
     CloudRoomHttpError,
+    extractRoleFromRoomToken,
     abortSignalWithTimeout,
     ackIsDurable,
     assertAndAssembleContiguousTailFrames,
@@ -402,7 +403,6 @@ export type InitialSyncState =
           kind: 'awaiting-pages';
           timer: ReturnType<typeof setTimeout> | null;
           serverStateApplied: boolean;
-          needsWorkerReseed?: boolean;
       }
     | {
           kind: 'receiving-page';
@@ -411,7 +411,6 @@ export type InitialSyncState =
           tailFrames: SyncTailFrame[];
           checkpointLogId: number;
           serverStateApplied: boolean;
-          needsWorkerReseed?: boolean;
       }
     | { kind: 'synced'; serverStateApplied: boolean }
     | { kind: 'halted' };
@@ -471,6 +470,8 @@ export class CloudAdapter {
         generation: 0
     };
     private _outboundQueueState: OutboundQueueState = { kind: 'idle' };
+    /** Independent flag so mid-paging drops/resets never lose a deferred worker reseed (CT-48). */
+    private _pendingWorkerReseed = false;
     /** Consecutive transient refusals since the last durable ack. */
     private _consecutiveTransientFailures = 0;
     private _localUpdateUnsubscribe: (() => void) | null = null;
@@ -708,16 +709,10 @@ export class CloudAdapter {
         this._initialSyncState = next;
     }
     private _resetInitialSyncToAwaitingPages(): void {
-        const prev = this._initialSyncState;
-        const needsWorkerReseed =
-            (prev.kind === 'awaiting-pages' ||
-                prev.kind === 'receiving-page') &&
-            prev.needsWorkerReseed === true;
         this._transitionInitialSync({
             kind: 'awaiting-pages',
             timer: null,
-            serverStateApplied: false,
-            ...(needsWorkerReseed ? { needsWorkerReseed: true } : {})
+            serverStateApplied: false
         });
     }
     private _currentInitialSyncTimer(): ReturnType<typeof setTimeout> | null {
@@ -1161,6 +1156,7 @@ export class CloudAdapter {
         this._stopLiveness();
         this._clearAuthenticationTimeout();
         this._clearInitialSyncTimeout();
+        this._pendingWorkerReseed = false;
         this._clearOutboundAckTimeout();
         const ws = this._ws;
         if (ws) this._markVisibleRebaselineNeeded();
@@ -1183,6 +1179,10 @@ export class CloudAdapter {
                 token
             };
         }
+        if (token) {
+            const role = extractRoleFromRoomToken(token);
+            if (role !== null) this.cacheAssetRole(this._assetId, role);
+        }
     }
     markAccessRevoked(detail = 'Access revoked'): void {
         this._stopForAccessLoss('access-revoked', detail, true);
@@ -1198,6 +1198,13 @@ export class CloudAdapter {
     }
     /** Reconnect after the user signed in again. */
     resumeAfterSignIn(): void {
+        if (
+            this._outboundQueueState.kind === 'read-only-kept' &&
+            this._isReadOnlyOption?.() !== true &&
+            this.getCachedAssetRole(this._assetId) !== 'viewer'
+        ) {
+            this._transitionOutboundQueue({ kind: 'idle' });
+        }
         if (
             this._lifecycleState.kind !== 'stopped' ||
             this._lifecycleState.reason !== 'signed-out'
@@ -1423,6 +1430,7 @@ export class CloudAdapter {
         this._stopLiveness();
         this._clearAuthenticationTimeout();
         this._clearInitialSyncTimeout();
+        this._pendingWorkerReseed = false;
         this._resetLiveAckTracking();
         this._consecutiveTransientFailures = 0;
         this._transitionOutboundQueue({ kind: 'idle' });
@@ -2009,13 +2017,10 @@ export class CloudAdapter {
         this._pendingInboundUpdates = [];
         this._inboundFlushScheduled = false;
         if (this._initialSyncState.kind === 'receiving-page') {
-            const needsWorkerReseed =
-                this._initialSyncState.needsWorkerReseed === true;
             this._transitionInitialSync({
                 kind: 'awaiting-pages',
                 timer: null,
-                serverStateApplied: this._initialSyncState.serverStateApplied,
-                ...(needsWorkerReseed ? { needsWorkerReseed: true } : {})
+                serverStateApplied: this._initialSyncState.serverStateApplied
             });
         }
         this._outboundFlushScheduled = false;
@@ -2097,6 +2102,7 @@ export class CloudAdapter {
         this._clearTransientHold();
         this._clearPartedOutbound();
         this._transitionInitialSync({ kind: 'halted' });
+        this._pendingWorkerReseed = false;
         this._pendingInboundUpdates = [];
         this._pendingTerminalCloseDetail = error.message;
         this._localUpdateUnsubscribe?.();
@@ -2474,12 +2480,8 @@ export class CloudAdapter {
     ): void {
         if (!this._isInitialServerStateApplied())
             this._markInitialServerStateApplied();
-        const deferredWorkerReseed =
-            (this._initialSyncState.kind === 'awaiting-pages' ||
-                this._initialSyncState.kind === 'receiving-page') &&
-            this._initialSyncState.needsWorkerReseed === true;
         if (
-            deferredWorkerReseed &&
+            this._pendingWorkerReseed &&
             this._shouldReseedWorkerAfterServerState()
         ) {
             if (!this._scheduleWorkerBridgeSyncAfterServerState()) return;
@@ -2916,18 +2918,13 @@ export class CloudAdapter {
         },
         checkpointLogId: number
     ): void {
-        const priorNeedsWorkerReseed =
-            (this._initialSyncState.kind === 'awaiting-pages' ||
-                this._initialSyncState.kind === 'receiving-page') &&
-            this._initialSyncState.needsWorkerReseed === true;
         this._transitionInitialSync({
             kind: 'receiving-page',
             timer: this._currentInitialSyncTimer(),
             meta,
             tailFrames: [],
             checkpointLogId,
-            serverStateApplied: this._isInitialServerStateApplied(),
-            ...(priorNeedsWorkerReseed ? { needsWorkerReseed: true } : {})
+            serverStateApplied: this._isInitialServerStateApplied()
         });
     }
     private _handleBinaryFrames(bytes: Uint8Array): void {
@@ -3037,11 +3034,8 @@ export class CloudAdapter {
                 // until the final page (`!hasMore`).
                 window.fullFontCompilation?.resetWorkerDocumentTracking?.();
                 if (options.hasMore) {
-                    if (this._initialSyncState.kind === 'awaiting-pages')
-                        this._initialSyncState.needsWorkerReseed = true;
+                    this._pendingWorkerReseed = true;
                 } else {
-                    if (this._initialSyncState.kind === 'awaiting-pages')
-                        this._initialSyncState.needsWorkerReseed = false;
                     if (!this._scheduleWorkerBridgeSyncAfterServerState())
                         return;
                 }
@@ -3073,13 +3067,11 @@ export class CloudAdapter {
         const frames = pageState?.tailFrames ?? [];
         const pageMeta = pageState?.meta ?? null;
         const pageCheckpointLogId = pageState?.checkpointLogId ?? 0;
-        const priorNeedsWorkerReseed = pageState?.needsWorkerReseed === true;
         if (pageState) {
             this._transitionInitialSync({
                 kind: 'awaiting-pages',
                 timer: pageState.timer,
-                serverStateApplied: pageState.serverStateApplied,
-                ...(priorNeedsWorkerReseed ? { needsWorkerReseed: true } : {})
+                serverStateApplied: pageState.serverStateApplied
             });
         }
         let updates: Uint8Array[];
@@ -3785,18 +3777,9 @@ export class CloudAdapter {
             if (options?.deferWorkerReseed) {
                 if (this._documentId === FONT_CORE_DOCUMENT_ID)
                     window.fullFontCompilation?.resetWorkerDocumentTracking?.();
-                if (
-                    this._initialSyncState.kind === 'awaiting-pages' ||
-                    this._initialSyncState.kind === 'receiving-page'
-                )
-                    this._initialSyncState.needsWorkerReseed = true;
+                this._pendingWorkerReseed = true;
                 return true;
             }
-            if (
-                this._initialSyncState.kind === 'awaiting-pages' ||
-                this._initialSyncState.kind === 'receiving-page'
-            )
-                this._initialSyncState.needsWorkerReseed = false;
             return this._scheduleWorkerBridgeSyncAfterServerState();
         };
         const totalBytes =
@@ -3831,6 +3814,7 @@ export class CloudAdapter {
         }
     }
     private _scheduleWorkerBridgeSyncAfterServerState(): boolean {
+        this._pendingWorkerReseed = false;
         const syncGeneration = this._workerRebaselineState.syncGeneration + 1;
         const needsVisibleRebaseline = this.needsVisibleRebaseline;
         if (this._documentId === FONT_CORE_DOCUMENT_ID) {
@@ -4022,6 +4006,7 @@ export class CloudAdapter {
             );
             return;
         }
+        this._pendingWorkerReseed = false;
         const syncGeneration = this._workerRebaselineState.syncGeneration;
         const needsVisibleRebaseline = this.needsVisibleRebaseline;
         const syncPromise = this._sendWorkerBridgeSeed(seed).catch((error) => {

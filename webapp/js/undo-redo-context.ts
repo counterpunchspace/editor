@@ -1,4 +1,5 @@
 import type { HistoryUndoSurface } from './change-log';
+import { parseFeatureVariationGlyphName } from './babelfont-model';
 
 export type UndoRedoContext = {
     rootGlyphName: string | undefined;
@@ -94,8 +95,12 @@ export function getUndoRedoContext(): UndoRedoContext {
     const currentGlyphName =
         oe?.currentGlyphName ?? window.glyphCanvas?.getCurrentGlyphName?.();
     const rootGlyphName = parsedStack[0]?.glyphName ?? currentGlyphName;
-    const fallbackUndoGlyphName =
+    const rawFallbackUndoGlyphName =
         parsedStack[parsedStack.length - 1]?.glyphName ?? currentGlyphName;
+    const fallbackUndoGlyphName =
+        (rawFallbackUndoGlyphName
+            ? parseFeatureVariationGlyphName(rawFallbackUndoGlyphName)?.baseName
+            : undefined) ?? rawFallbackUndoGlyphName;
     const fallbackUndoDrawingId = oe?.selectedDrawingId ?? null;
     const rememberCanvasContext = (): UndoRedoContext =>
         rememberMainUndoContext(

@@ -77,30 +77,31 @@ describe('Cycle 11 Wave 1 collab & doc-store fixes', () => {
         ).toBe(false);
     });
 
-    test('CT-40: _abandonSocketState and _resetInitialSyncToAwaitingPages preserve needsWorkerReseed', () => {
+    test('CT-40: _abandonSocketState and _resetInitialSyncToAwaitingPages preserve _pendingWorkerReseed', () => {
         const adapter = new CloudAdapter({
             assetId: 'asset-ct40',
             documentId: FONT_CORE_DOCUMENT_ID
         });
 
+        adapter._pendingWorkerReseed = true;
         adapter._transitionInitialSync({
             kind: 'receiving-page',
             timer: null,
             meta: null,
             tailFrames: [],
             checkpointLogId: 0,
-            serverStateApplied: true,
-            needsWorkerReseed: true
+            serverStateApplied: true
         });
         adapter._abandonSocketState();
         expect(adapter._initialSyncState.kind).toBe('awaiting-pages');
-        expect(adapter._initialSyncState.needsWorkerReseed).toBe(true);
+        expect(adapter._pendingWorkerReseed).toBe(true);
 
         adapter._resetInitialSyncToAwaitingPages();
         expect(adapter._initialSyncState.kind).toBe('awaiting-pages');
-        expect(adapter._initialSyncState.needsWorkerReseed).toBe(true);
+        expect(adapter._pendingWorkerReseed).toBe(true);
 
         adapter.disconnect();
+        expect(adapter._pendingWorkerReseed).toBe(false);
     });
 
     test('CT-41: _ensureWalLoaded schedules a fresh retry timer when existingTimer already fired', async () => {

@@ -1134,10 +1134,13 @@ async function refreshCanvasFromCommittedModelSync(
             if (oe) oe.pendingRemoteRefreshAfterDrag = true;
             return;
         }
+        const reconcileResult = oe?.reconcileSelectionAfterModelSync?.({
+            skipRender: true
+        });
         const selectionReconciled =
-            (await oe?.reconcileSelectionAfterModelSync?.({
-                skipRender: true
-            })) === true;
+            (typeof reconcileResult === 'boolean'
+                ? reconcileResult
+                : await reconcileResult) === true;
         selectedDrawingId = oe?.selectedDrawingId ?? undefined;
         const refreshOutlineEditor = async () => {
             const shouldInterpolateActiveGlyph =
@@ -2087,6 +2090,8 @@ async function requestCommittedEditingFontCompile(
     editType?: CommittedCompileEditType,
     options?: {
         forceTrigger?: boolean;
+        triggerNow?: boolean;
+        skipDeferredFull?: boolean;
         waitForCompletion?: boolean;
     }
 ): Promise<void> {
@@ -2846,9 +2851,8 @@ export async function handleCommittedChangeRefresh(
         dependencies?.requestCompile ??
         ((changeSource, editType) =>
             requestCommittedEditingFontCompile(changeSource, editType, {
-                forceTrigger:
-                    origin === 'remote' ||
-                    (isUndoRedoPacket && !deferIntermediateUndoBurstCompile),
+                triggerNow: !deferIntermediateUndoBurstCompile,
+                skipDeferredFull: origin === 'remote' || isUndoRedoPacket,
                 waitForCompletion:
                     origin === 'remote' ||
                     (origin === 'local' &&
@@ -3204,7 +3208,7 @@ export function runBridgeUndoRedo(
         }
         // Always undo/redo the glyph currently being edited.
         // This is the last glyph in glyph stack, passed as glyphName.
-        const targetGlyph = step.glyphName;
+        const targetGlyph = unwrapAuthoringGlyphName(step.glyphName) ?? undefined;
         const editedGlyphName = getActiveEditedGlyphName() ?? targetGlyph;
         const localUndoRedoContext: LocalUndoRedoVisualContext = {
             rootGlyphName: step.refreshRootGlyphName,

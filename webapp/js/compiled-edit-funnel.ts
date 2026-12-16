@@ -116,6 +116,8 @@ export async function processCommittedEdit(
     editType: string | null,
     options?: {
         forceTrigger?: boolean;
+        triggerNow?: boolean;
+        skipDeferredFull?: boolean;
         waitForCompletion?: boolean;
     }
 ): Promise<void> {
@@ -183,23 +185,37 @@ export async function processCommittedEdit(
         ? waitForEditingFontRevision(targetRevision)
         : null;
 
-    // Force-trigger for remote, undo, redo.
-    if (options?.forceTrigger && canForceTrigger) {
-        try {
-            await window.autoCompileManager.forceTrigger();
-        } catch {
-            // Compile errors are reported through normal error handling.
-        }
-        if (fm.currentFont !== startedFont) {
-            completionWait?.cancel();
-            return;
-        }
-        if (
-            isAutoCompileUnavailable() ||
-            getAutoCompileStatus()?.isCurrentRequestFailureLatched === true
-        ) {
-            completionWait?.cancel();
-            return;
+    const shouldTriggerNow = Boolean(
+        options?.triggerNow ?? options?.forceTrigger
+    );
+    const shouldSkipDeferredFull = Boolean(
+        options?.skipDeferredFull ?? options?.forceTrigger
+    );
+
+    // Trigger immediate compile for local commits, remote, undo, redo; await
+    // forceTrigger only when waitForCompletion is requested.
+    if (shouldTriggerNow && canForceTrigger) {
+        if (options?.waitForCompletion) {
+            try {
+                await window.autoCompileManager.forceTrigger();
+            } catch {
+                // Compile errors are reported through normal error handling.
+            }
+            if (fm.currentFont !== startedFont) {
+                completionWait?.cancel();
+                return;
+            }
+            if (
+                isAutoCompileUnavailable() ||
+                getAutoCompileStatus()?.isCurrentRequestFailureLatched === true
+            ) {
+                completionWait?.cancel();
+                return;
+            }
+        } else {
+            void Promise.resolve(
+                window.autoCompileManager.forceTrigger()
+            ).catch(() => {});
         }
     }
 
@@ -271,7 +287,7 @@ export async function processCommittedEdit(
     // run the immediate remote editing compile.
     if (
         shouldArmDeferredFullCompile(changeSource, editType) &&
-        !options?.forceTrigger
+        !shouldSkipDeferredFull
     ) {
         armDeferredFullCompile(startedFont);
     }

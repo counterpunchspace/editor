@@ -95,6 +95,7 @@ import {
     hydrateLocalGlyphsBatchInRust,
     hydrateLocalGlyphsFromSharedWorkerInRust,
     openRustDoc,
+    reorderRustGlyphs,
     spliceArrayDiscard,
     syncReadWindowAfterDirectGlyphWrite,
     yrsDrawingToRustDoc
@@ -11855,40 +11856,45 @@ export class PatchSyncEngine {
             else delete nextShape.id;
         }
     }
+    private _indexSnapshotGlyphsByName(
+        snapshot: unknown
+    ): Map<string, Record<string, unknown>> {
+        return this._indexSnapshotsByKey(
+            this._coerceFontGlyphSnapshots(
+                (snapshot as Record<string, unknown> | null)?.glyphs
+            ),
+            'name'
+        );
+    }
+    private _indexSnapshotDrawingsById(
+        layers: unknown
+    ): Map<string, Record<string, unknown>> {
+        return this._indexSnapshotsByKey(
+            this._coerceGlyphDrawingSnapshots(layers),
+            'id'
+        );
+    }
     private _stampLiveShapeIdsOnReloadSnapshots(
         liveSnapshot: unknown,
         previousSnapshot: unknown,
         nextSnapshot: unknown
     ): void {
-        const liveGlyphs = this._coerceFontGlyphSnapshots(
-            (liveSnapshot as Record<string, unknown> | null)?.glyphs
-        );
-        const previousGlyphs = this._coerceFontGlyphSnapshots(
-            (previousSnapshot as Record<string, unknown> | null)?.glyphs
-        );
         const nextGlyphs = this._coerceFontGlyphSnapshots(
             (nextSnapshot as Record<string, unknown> | null)?.glyphs
         );
-        const liveByName = new Map(
-            liveGlyphs.map((glyph) => [String(glyph.name || ''), glyph])
-        );
-        const previousByName = new Map(
-            previousGlyphs.map((glyph) => [String(glyph.name || ''), glyph])
-        );
+        const liveByName = this._indexSnapshotGlyphsByName(liveSnapshot);
+        const previousByName =
+            this._indexSnapshotGlyphsByName(previousSnapshot);
         for (const nextGlyph of nextGlyphs) {
             const name = String(nextGlyph.name || '');
             const liveGlyph = liveByName.get(name);
             const previousGlyph = previousByName.get(name);
             if (!liveGlyph && !previousGlyph) continue;
-            const liveDrawings = new Map(
-                this._coerceGlyphDrawingSnapshots(liveGlyph?.layers).map(
-                    (drawing) => [String(drawing.id || ''), drawing]
-                )
+            const liveDrawings = this._indexSnapshotDrawingsById(
+                liveGlyph?.layers
             );
-            const previousDrawings = new Map(
-                this._coerceGlyphDrawingSnapshots(previousGlyph?.layers).map(
-                    (drawing) => [String(drawing.id || ''), drawing]
-                )
+            const previousDrawings = this._indexSnapshotDrawingsById(
+                previousGlyph?.layers
             );
             for (const nextDrawing of this._coerceGlyphDrawingSnapshots(
                 nextGlyph.layers
@@ -11914,57 +11920,43 @@ export class PatchSyncEngine {
     ): void {
         const asRecords = (value: unknown): Array<Record<string, unknown>> =>
             Array.isArray(value) ? value.filter(isPlainRecord) : [];
-        const previousStations = asRecords(
-            (previousSnapshot as Record<string, unknown>)?.masters
+        const previousStationsById = this._indexSnapshotsByKey(
+            asRecords((previousSnapshot as Record<string, unknown>)?.masters),
+            'id'
         );
-        const nextStations = asRecords(
+        for (const nextStation of asRecords(
             (nextSnapshot as Record<string, unknown>)?.masters
-        );
-        const previousStationsById = new Map(
-            previousStations.map((station) => [
-                String(station.id || ''),
-                station
-            ])
-        );
-        for (const nextStation of nextStations) {
+        )) {
             const previousStation = previousStationsById.get(
                 String(nextStation.id || '')
             );
-            if (previousStation) {
-                if (
-                    !Object.prototype.hasOwnProperty.call(
-                        previousStation,
-                        'kerning_rtl'
-                    ) &&
-                    isPlainRecord(nextStation.kerning_rtl) &&
-                    Object.keys(nextStation.kerning_rtl).length === 0
-                )
-                    delete nextStation.kerning_rtl;
-                this._adoptIndexedArrayIds(
-                    previousStation.guides,
-                    nextStation.guides,
-                    true
-                );
-            }
+            if (!previousStation) continue;
+            if (
+                !Object.prototype.hasOwnProperty.call(
+                    previousStation,
+                    'kerning_rtl'
+                ) &&
+                isPlainRecord(nextStation.kerning_rtl) &&
+                Object.keys(nextStation.kerning_rtl).length === 0
+            )
+                delete nextStation.kerning_rtl;
+            this._adoptIndexedArrayIds(
+                previousStation.guides,
+                nextStation.guides,
+                true
+            );
         }
-        const previousGlyphs = this._coerceFontGlyphSnapshots(
-            (previousSnapshot as Record<string, unknown>)?.glyphs
-        );
-        const nextGlyphs = this._coerceFontGlyphSnapshots(
+        const previousGlyphsByName =
+            this._indexSnapshotGlyphsByName(previousSnapshot);
+        for (const nextGlyph of this._coerceFontGlyphSnapshots(
             (nextSnapshot as Record<string, unknown>)?.glyphs
-        );
-        const previousGlyphsByName = new Map(
-            previousGlyphs.map((glyph) => [String(glyph.name || ''), glyph])
-        );
-        for (const nextGlyph of nextGlyphs) {
+        )) {
             const previousGlyph = previousGlyphsByName.get(
                 String(nextGlyph.name || '')
             );
             if (!previousGlyph) continue;
-            const previousDrawingsById = new Map(
-                this._coerceGlyphDrawingSnapshots(previousGlyph.layers).map(
-                    (drawing) => [String(drawing.id || ''), drawing]
-                )
+            const previousDrawingsById = this._indexSnapshotDrawingsById(
+                previousGlyph.layers
             );
             for (const nextDrawing of this._coerceGlyphDrawingSnapshots(
                 nextGlyph.layers
@@ -11972,17 +11964,16 @@ export class PatchSyncEngine {
                 const previousDrawing = previousDrawingsById.get(
                     String(nextDrawing.id || '')
                 );
-                if (previousDrawing) {
-                    this._adoptIndexedDrawingIds(
-                        previousDrawing,
-                        nextDrawing,
-                        true
-                    );
-                    this._alignReloadShapeIdentities(
-                        previousDrawing.shapes,
-                        nextDrawing.shapes
-                    );
-                }
+                if (!previousDrawing) continue;
+                this._adoptIndexedDrawingIds(
+                    previousDrawing,
+                    nextDrawing,
+                    true
+                );
+                this._alignReloadShapeIdentities(
+                    previousDrawing.shapes,
+                    nextDrawing.shapes
+                );
             }
         }
     }
@@ -11990,21 +11981,16 @@ export class PatchSyncEngine {
         previousSnapshot: unknown,
         nextSnapshot: unknown
     ): void {
-        const previousGlyphs = this._coerceFontGlyphSnapshots(
-            (previousSnapshot as Record<string, unknown>)?.glyphs
-        );
-        const nextGlyphs = this._coerceFontGlyphSnapshots(
+        const previousByName =
+            this._indexSnapshotGlyphsByName(previousSnapshot);
+        const usedIds = new Set<string>();
+        for (const glyph of previousByName.values()) {
+            if (typeof glyph.id === 'string' && glyph.id.length > 0)
+                usedIds.add(glyph.id);
+        }
+        for (const nextGlyph of this._coerceFontGlyphSnapshots(
             (nextSnapshot as Record<string, unknown>)?.glyphs
-        );
-        const previousByName = new Map(
-            previousGlyphs.map((glyph) => [String(glyph.name || ''), glyph])
-        );
-        const usedIds = new Set(
-            previousGlyphs
-                .map((glyph) => (typeof glyph.id === 'string' ? glyph.id : ''))
-                .filter((id) => id.length > 0)
-        );
-        for (const nextGlyph of nextGlyphs) {
+        )) {
             const previousGlyph = previousByName.get(
                 String(nextGlyph.name || '')
             );
@@ -12080,54 +12066,31 @@ export class PatchSyncEngine {
             }
         };
         const nextFont = nextSnapshot as Record<string, unknown> | null;
-        const previousFont = previousSnapshot as Record<string, unknown> | null;
-        const liveFont = liveSnapshot as Record<string, unknown> | null;
-        if (!nextFont || !previousFont || !liveFont) return;
-        const nextGlyphs = this._coerceFontGlyphSnapshots(nextFont.glyphs);
-        const previousGlyphs = this._coerceFontGlyphSnapshots(
-            previousFont.glyphs
-        );
-        const liveGlyphs = this._coerceFontGlyphSnapshots(liveFont.glyphs);
-        const previousByName = new Map(
-            previousGlyphs.map((glyph) => [String(glyph.name || ''), glyph])
-        );
-        const liveByName = new Map(
-            liveGlyphs.map((glyph) => [String(glyph.name || ''), glyph])
-        );
-        for (const nextGlyph of nextGlyphs) {
+        if (!nextFont || !previousSnapshot || !liveSnapshot) return;
+        const previousByName =
+            this._indexSnapshotGlyphsByName(previousSnapshot);
+        const liveByName = this._indexSnapshotGlyphsByName(liveSnapshot);
+        for (const nextGlyph of this._coerceFontGlyphSnapshots(
+            nextFont.glyphs
+        )) {
             const name = String(nextGlyph.name || '');
-            omitFromRecord(
-                nextGlyph,
-                previousByName.get(name) ?? null,
-                liveByName.get(name) ?? null
+            const prevGlyph = previousByName.get(name) ?? null;
+            const liveGlyph = liveByName.get(name) ?? null;
+            omitFromRecord(nextGlyph, prevGlyph, liveGlyph);
+            const previousDrawingsById = this._indexSnapshotDrawingsById(
+                prevGlyph?.layers
             );
-            const nextDrawings = this._coerceGlyphDrawingSnapshots(
+            const liveDrawingsById = this._indexSnapshotDrawingsById(
+                liveGlyph?.layers
+            );
+            for (const nextDrawing of this._coerceGlyphDrawingSnapshots(
                 nextGlyph.layers
-            );
-            const previousDrawings = this._coerceGlyphDrawingSnapshots(
-                previousByName.get(name)?.layers
-            );
-            const liveDrawings = this._coerceGlyphDrawingSnapshots(
-                liveByName.get(name)?.layers
-            );
-            const previousDrawingsById = new Map(
-                previousDrawings.map((drawing) => [
-                    String(drawing.id || ''),
-                    drawing
-                ])
-            );
-            const liveDrawingsById = new Map(
-                liveDrawings.map((drawing) => [
-                    String(drawing.id || ''),
-                    drawing
-                ])
-            );
-            for (const nextDrawing of nextDrawings) {
+            )) {
+                const id = String(nextDrawing.id || '');
                 omitFromRecord(
                     nextDrawing,
-                    previousDrawingsById.get(String(nextDrawing.id || '')) ??
-                        null,
-                    liveDrawingsById.get(String(nextDrawing.id || '')) ?? null
+                    previousDrawingsById.get(id) ?? null,
+                    liveDrawingsById.get(id) ?? null
                 );
             }
         }
@@ -13274,6 +13237,17 @@ export class PatchSyncEngine {
                         )
                     );
             }
+            // CW-100: Compute replay snapshots BEFORE firing `_yjsWorkerCallback`
+            // so main-thread snapshot serialization never overlaps with compile-worker
+            // allocations in shared `__wasmMemory`.
+            const replayEntriesToAppend =
+                undoableRemoteEntries.length > 0
+                    ? this._withRemoteReplaySnapshots(
+                          undoableRemoteEntries,
+                          snapshotFillEntries,
+                          snapshotsBefore
+                      )
+                    : null;
             if (this._yjsWorkerCallback) {
                 for (let i = 0; i < parts.length; i += 1) {
                     this._yjsWorkerCallback(
@@ -13292,14 +13266,8 @@ export class PatchSyncEngine {
             } else
                 this._onAfterSync?.({ syncedEntries: effectiveRemoteEntries });
             this._onDirty?.();
-            if (undoableRemoteEntries.length > 0) {
-                this._appendChangeLogEntries(
-                    this._withRemoteReplaySnapshots(
-                        undoableRemoteEntries,
-                        snapshotFillEntries,
-                        snapshotsBefore
-                    )
-                );
+            if (replayEntriesToAppend) {
+                this._appendChangeLogEntries(replayEntriesToAppend);
                 this._lastLocalUpdateLogIndex = this._changeLog.length;
             }
             const firstPart = parts[0];
@@ -14268,8 +14236,37 @@ export class PatchSyncEngine {
                 nextGlyphs.push(glyphSnapshot);
             }
         }
-        if (nextGlyphs.length > 0 || Array.isArray(fontRecord.glyphs))
-            fontRecord.glyphs = nextGlyphs;
+        if (nextGlyphs.length > 0 || Array.isArray(fontRecord.glyphs)) {
+            const glyphsDocHandle = getRustDocHandle(fontRecord.glyphs);
+            let reorderedInRust = false;
+            if (glyphsDocHandle !== null) {
+                const keepIndices: number[] = [];
+                let allExistingRustSlots = true;
+                for (const g of nextGlyphs) {
+                    const h = getRustDocHandle(g);
+                    const p = getRustDocPath(g);
+                    if (
+                        h === glyphsDocHandle &&
+                        p &&
+                        p.length === 2 &&
+                        p[0] === 'glyphs' &&
+                        typeof p[1] === 'number'
+                    ) {
+                        keepIndices.push(p[1]);
+                    } else {
+                        allExistingRustSlots = false;
+                        break;
+                    }
+                }
+                if (allExistingRustSlots) {
+                    reorderedInRust = reorderRustGlyphs(
+                        fontRecord.glyphs,
+                        keepIndices
+                    );
+                }
+            }
+            if (!reorderedInRust) fontRecord.glyphs = nextGlyphs;
+        }
     }
     /**
      * Patch individual kerning pair entries on `fontRecord.masters[idx]`

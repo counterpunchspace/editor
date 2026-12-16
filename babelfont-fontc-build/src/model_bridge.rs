@@ -15,7 +15,7 @@ use wasm_bindgen::prelude::*;
 use yrs::{Array, ArrayPrelim, GetString, Map, MapPrelim, Text, TextPrelim, Transact};
 
 fn to_json_js<T: serde::Serialize + ?Sized>(val: &T) -> Result<String, JsValue> {
-    serde_json::to_string(val).map_err(err_to_js)
+    counterpunch_core::ydoc::to_json_string_presized(val).map_err(err_to_js)
 }
 
 fn from_json_js<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, JsValue> {
@@ -561,9 +561,11 @@ pub fn doc_get_path_json(handle: u32, path_json: &str) -> Result<String, JsValue
 }
 
 #[wasm_bindgen]
-pub fn doc_set_path_json(handle: u32, path_json: &str, value_json: &str) -> Result<bool, JsValue> {
+pub fn doc_set_path_json(handle: u32, path_json: &str, value_json: String) -> Result<bool, JsValue> {
     let segs = parse_path_segs(path_json)?;
-    let val: serde_json::Value = serde_json::from_str(value_json).map_err(err_to_js)?;
+    let val: serde_json::Value = serde_json::from_str(&value_json).map_err(err_to_js)?;
+    // CW-100: Drop raw JSON string immediately before mutating DOC_STORE.
+    drop(value_json);
     with_doc_mut_result(handle, || false, |doc| Ok(doc.set_path(&segs, val)))
 }
 
@@ -573,42 +575,26 @@ pub fn doc_delete_path(handle: u32, path_json: &str) -> Result<bool, JsValue> {
     with_doc_mut_result(handle, || false, |doc| Ok(doc.delete_path(&segs)))
 }
 
+/// CW-100: Reorder/filter `doc.glyphs` in place by moving kept slots by value
+/// and dropping removed slots without JSON serialization.
+#[wasm_bindgen]
+pub fn doc_reorder_glyphs(handle: u32, keep_indices: &[u32]) -> bool {
+    let indices: Vec<usize> = keep_indices.iter().map(|&i| i as usize).collect();
+    with_doc_mut_result(handle, || false, |doc| Ok(doc.reorder_glyphs(&indices))).unwrap_or(false)
+}
+
 #[wasm_bindgen]
 pub fn doc_has_path(handle: u32, path_json: &str) -> Result<bool, JsValue> {
     let segs = parse_path_segs(path_json)?;
-    with_doc_result(handle, || false, |doc| {
-        if segs.is_empty() {
-            return Ok(true);
-        }
-        if segs.len() == 1 {
-            if let PathSeg::Key(k) = &segs[0] {
-                if k == "glyphs" {
-                    return Ok(true);
-                }
-            }
-        }
-        Ok(doc.get_path(&segs).is_some())
-    })
+    with_doc_result(handle, || false, |doc| Ok(doc.has_path_fast(&segs)))
 }
 
 #[wasm_bindgen]
 pub fn doc_object_keys_json(handle: u32, path_json: &str) -> Result<String, JsValue> {
     let segs = parse_path_segs(path_json)?;
     with_doc_result(handle, || "[]".to_string(), |doc| {
-        if segs.is_empty() {
-            let mut keys: Vec<&str> = doc.meta.keys().map(|k| k.as_str()).collect();
-            keys.push("glyphs");
-            return serde_json::to_string(&keys).map_err(err_to_js);
-        }
-        match doc
-            .get_path(&segs)
-            .as_deref()
-            .and_then(serde_json::Value::as_object)
-        {
-            Some(obj) => {
-                let keys: Vec<&str> = obj.keys().map(|k| k.as_str()).collect();
-                serde_json::to_string(&keys).map_err(err_to_js)
-            }
+        match doc.object_keys_fast(&segs) {
+            Some(keys) => to_json_js(&keys),
             None => Ok("[]".to_string()),
         }
     })
@@ -2160,22 +2146,31 @@ pub fn yrs_array_diff_json(
     })
 }
 
-fn encode_ydoc_read_result(
-    val: serde_json::Value,
-    traces: Vec<counterpunch_core::ydoc_read::SkippedPairTrace>,
+#[derive(serde::Serialize)]
+struct YDocReadEnvelope<'a, T: serde::Serialize> {
+    #[serde(rename = "__ydocReadEnvelope")]
+    ydoc_read_envelope: bool,
+    v: &'a T,
+    t: &'a [counterpunch_core::ydoc_read::SkippedPairTrace],
+}
+
+fn encode_ydoc_read_result<T: serde::Serialize>(
+    val: &T,
+    traces: &[counterpunch_core::ydoc_read::SkippedPairTrace],
 ) -> Result<String, JsValue> {
     if traces.is_empty() {
-        to_json_js(&val)
+        to_json_js(val)
     } else {
-        to_json_js(&serde_json::json!({
-            "__ydocReadEnvelope": true,
-            "v": val,
-            "t": traces,
-        }))
+        to_json_js(&YDocReadEnvelope {
+            ydoc_read_envelope: true,
+            v: val,
+            t: traces,
+        })
     }
 }
 
-/// Read a `YrsMap` using canonical `fromYType` semantics (`counterpunch_core::ydoc_read::from_ymap`).
+/// Read a `YrsMap` using canonical `fromYType` semantics (`counterpunch_core::ydoc_read::from_ymap`),
+/// streaming `format_specific` maps directly without intermediate `serde_json::Value` DOMs (CW-99).
 #[wasm_bindgen]
 pub fn yrs_map_from_ytype(
     handle: u32,
@@ -2186,7 +2181,7 @@ pub fn yrs_map_from_ytype(
 ) -> Result<String, JsValue> {
     with_yrs_map(handle, map_id, |txn, m| {
         let mut traces = Vec::new();
-        let val = counterpunch_core::ydoc_read::from_ymap(
+        let val = counterpunch_core::ydoc_read::from_ymap_streamable(
             txn,
             m,
             parent_sub.as_deref(),
@@ -2195,7 +2190,7 @@ pub fn yrs_map_from_ytype(
             &mut traces,
         )
         .map_err(|e| JsValue::from_str(&e.prefixed()))?;
-        encode_ydoc_read_result(val, traces)
+        encode_ydoc_read_result(&val, &traces)
     })
 }
 
@@ -2211,11 +2206,12 @@ pub fn yrs_array_from_ytype(handle: u32, array_id: u32) -> Result<String, JsValu
             &mut traces,
         )
         .map_err(|e| JsValue::from_str(&e.prefixed()))?;
-        encode_ydoc_read_result(val, traces)
+        encode_ydoc_read_result(&val, &traces)
     })
 }
 
-/// Read a drawing `YrsMap` back into flat Babelfont drawing JSON (`fromYDrawing`).
+/// Read a drawing `YrsMap` back into flat Babelfont drawing JSON (`fromYDrawing`),
+/// streaming `format_specific` directly without intermediate `serde_json::Value` DOMs (CW-99).
 #[wasm_bindgen]
 pub fn yrs_map_from_ydrawing(
     handle: u32,
@@ -2224,14 +2220,14 @@ pub fn yrs_map_from_ydrawing(
 ) -> Result<String, JsValue> {
     with_yrs_map(handle, map_id, |txn, m| {
         let mut traces = Vec::new();
-        let val = counterpunch_core::ydoc_read::from_ydrawing_map(
+        let val = counterpunch_core::ydoc_read::from_ydrawing_map_streamable(
             txn,
             m,
             glyph_name.as_deref(),
             &mut traces,
         )
         .map_err(|e| JsValue::from_str(&e.prefixed()))?;
-        encode_ydoc_read_result(val, traces)
+        encode_ydoc_read_result(&val, &traces)
     })
 }
 
@@ -2242,7 +2238,7 @@ pub fn yrs_font_map_to_json(handle: u32, font_map_id: u32) -> Result<String, JsV
         let mut traces = Vec::new();
         let val = counterpunch_core::ydoc_read::ydoc_font_map_to_json(txn, m, &mut traces)
             .map_err(|e| JsValue::from_str(&e.prefixed()))?;
-        encode_ydoc_read_result(val, traces)
+        encode_ydoc_read_result(&val, &traces)
     })
 }
 
@@ -2646,8 +2642,23 @@ pub fn yrs_doc_has_deleted_map_key(handle: u32, root_name: &str, key: &str) -> b
     })
 }
 
-/// CW-51 / CW-74: Convert the `"glyph"` root `Y.Map` in `YRS_DOC_ARENA[yrs_handle]`
-/// directly into `serde_json::Value` and replace `glyphs[glyph_idx]` inside
+fn with_yrs_glyph_map<R>(
+    yrs_handle: u32,
+    f: impl FnOnce(&yrs::Transaction<'_>, &yrs::MapRef) -> Result<R, JsValue>,
+) -> Result<R, JsValue> {
+    YRS_DOC_ARENA.with(|arena| {
+        let borrow = arena.borrow();
+        let entry = borrow
+            .get(&yrs_handle)
+            .ok_or_else(|| JsValue::from_str(&format!("Invalid YrsDoc handle: {yrs_handle}")))?;
+        let glyph_map = entry.doc.get_or_insert_map("glyph");
+        let txn = entry.doc.transact();
+        f(&txn, &glyph_map)
+    })
+}
+
+/// CW-51 / CW-74 / CW-87: Convert the `"glyph"` root `Y.Map` in `YRS_DOC_ARENA[yrs_handle]`
+/// directly into `serde_json::Value` + `FormatSpecific` and replace `glyphs[glyph_idx]` inside
 /// `DOC_STORE[doc_handle]` in Rust without crossing the JS JSON boundary,
 /// releasing the old glyph `Arc` before allocating the replacement.
 #[wasm_bindgen]
@@ -2656,51 +2667,34 @@ pub fn yrs_glyph_doc_to_rust_doc(
     doc_handle: u32,
     glyph_idx: usize,
 ) -> Result<bool, JsValue> {
-    use yrs::{Map, Transact};
-    let is_empty = YRS_DOC_ARENA.with(|arena| -> Result<bool, JsValue> {
-        let borrow = arena.borrow();
-        let entry = borrow
-            .get(&yrs_handle)
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid YrsDoc handle: {yrs_handle}")))?;
-        let glyph_map = entry.doc.get_or_insert_map("glyph");
-        let txn = entry.doc.transact();
-        Ok(glyph_map.len(&txn) == 0)
-    })?;
-    if is_empty {
+    if with_yrs_glyph_map(yrs_handle, |txn, gmap| Ok(gmap.len(txn) == 0))? {
         return Ok(false);
     }
-    let prepared = with_doc_mut_result(
+    let Some((prev_rev, old_name)) = with_doc_mut_result(
         doc_handle,
         || None,
         |doc| Ok(doc.prepare_glyph_slot_replace(glyph_idx)),
-    )?;
-    let Some((prev_rev, old_name)) = prepared else {
+    )?
+    else {
         return Ok(false);
     };
-    let (glyph_val, glyph_fs, layer_fs, has_glyph_fs, layer_has_fs) = match YRS_DOC_ARENA.with(
-        |arena| -> Result<_, JsValue> {
-            let borrow = arena.borrow();
-            let entry = borrow
-                .get(&yrs_handle)
-                .ok_or_else(|| JsValue::from_str(&format!("Invalid YrsDoc handle: {yrs_handle}")))?;
-            let glyph_map = entry.doc.get_or_insert_map("glyph");
-            let txn = entry.doc.transact();
+    let (glyph_val, glyph_fs, layer_fs, has_glyph_fs, layer_has_fs) =
+        match with_yrs_glyph_map(yrs_handle, |txn, glyph_map| {
             let mut traces = Vec::new();
-            counterpunch_core::ydoc_read::from_yglyph_map_split_fs(&txn, &glyph_map, &mut traces)
+            counterpunch_core::ydoc_read::from_yglyph_map_split_fs(txn, glyph_map, &mut traces)
                 .map_err(|e| JsValue::from_str(&format!("{e:?}")))
-        },
-    ) {
-        Ok(val) => val,
-        Err(err) => {
-            // CW-84: Restore consistent doc state if YDoc decoding failed after
-            // `prepare_glyph_slot_replace` cleared the slot.
-            let _ = with_doc_mut_result(doc_handle, || (), |doc| {
-                doc.abort_glyph_slot_replace();
-                Ok(())
-            });
-            return Err(err);
-        }
-    };
+        }) {
+            Ok(val) => val,
+            Err(err) => {
+                // CW-84: Restore consistent doc state if YDoc decoding failed after
+                // `prepare_glyph_slot_replace` cleared the slot.
+                let _ = with_doc_mut_result(doc_handle, || (), |doc| {
+                    doc.abort_glyph_slot_replace();
+                    Ok(())
+                });
+                return Err(err);
+            }
+        };
     with_doc_mut_result(
         doc_handle,
         || false,
@@ -2719,9 +2713,100 @@ pub fn yrs_glyph_doc_to_rust_doc(
     )
 }
 
-/// CW-87: Convert a single drawing `Y.Map` (`glyph.layers[drawing_id]`) directly
+/// CW-87 / CW-97: Convert a single drawing `Y.Map` (`glyph.layers[drawing_id]`) directly
 /// into `DOC_STORE[doc_handle].glyphs[glyph_idx]` in Rust with `format_specific`
-/// split directly into `babelfont::FormatSpecific` and the old layer freed first.
+/// split directly into `babelfont::FormatSpecific` and the old layer freed BEFORE
+/// reading `format_specific`. All fallible decoding & `id` validation completes
+/// BEFORE `prepare_glyph_layer_replace` so errors never leave a ghost `Layer::default()`.
+fn yrs_drawing_to_rust_doc_str(
+    yrs_handle: u32,
+    doc_handle: u32,
+    glyph_idx: usize,
+    drawing_id: &str,
+) -> Result<bool, String> {
+    // Step 1 (CW-97): Decode and validate the small non-`format_specific` drawing
+    // fields + `stored_id == drawing_id` BEFORE touching DOC_STORE.
+    let decoded = YRS_DOC_ARENA.with(|arena| -> Result<_, String> {
+        let borrow = arena.borrow();
+        let entry = borrow
+            .get(&yrs_handle)
+            .ok_or_else(|| format!("Invalid YrsDoc handle: {yrs_handle}"))?;
+        let glyph_map = entry.doc.get_or_insert_map("glyph");
+        let txn = entry.doc.transact();
+        let Some(yrs::types::Value::YMap(layers_map)) = glyph_map.get(&txn, "layers") else {
+            return Ok(None);
+        };
+        let Some(yrs::types::Value::YMap(drawing_map)) = layers_map.get(&txn, drawing_id) else {
+            return Ok(None);
+        };
+        let glyph_name = match glyph_map.get(&txn, "name") {
+            Some(yrs::types::Value::Any(yrs::Any::String(s))) => Some(s.to_string()),
+            _ => None,
+        };
+        let mut traces = Vec::new();
+        let (d_val, fs_ymap, d_has_fs) =
+            counterpunch_core::ydoc_read::from_ydrawing_map_without_fs(
+                &txn,
+                &drawing_map,
+                glyph_name.as_deref(),
+                &mut traces,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+        let stored_id = d_val
+            .as_object()
+            .and_then(|m| m.get("id"))
+            .and_then(serde_json::Value::as_str);
+        if stored_id != Some(drawing_id) {
+            let actual = match stored_id {
+                Some(s) if !s.is_empty() => format!("the id “{s}”"),
+                _ => "no id".to_string(),
+            };
+            return Err(format!("Drawing “{drawing_id}” has {actual} in the document."));
+        }
+        Ok(Some((d_val, fs_ymap, d_has_fs)))
+    })?;
+    let Some((layer_val, fs_ymap, has_layer_fs)) = decoded else {
+        return Ok(false);
+    };
+    // Step 2: Free the old layer's `format_specific` & geometry BEFORE reading the
+    // new `format_specific` (which is infallible).
+    let Some((prev_rev, layer_idx)) = DOC_STORE.with(|cell| {
+        cell.borrow_mut()
+            .get_mut(doc_handle)
+            .and_then(|doc| doc.prepare_glyph_layer_replace(glyph_idx, drawing_id))
+    }) else {
+        return Ok(false);
+    };
+    let layer_fs = if let Some(fs_map) = fs_ymap {
+        YRS_DOC_ARENA.with(|arena| -> Result<_, String> {
+            let borrow = arena.borrow();
+            let entry = borrow
+                .get(&yrs_handle)
+                .ok_or_else(|| format!("Invalid YrsDoc handle: {yrs_handle}"))?;
+            let txn = entry.doc.transact();
+            Ok(Some(
+                counterpunch_core::ydoc_read::from_ymap_to_format_specific(&txn, &fs_map),
+            ))
+        })?
+    } else {
+        None
+    };
+    Ok(DOC_STORE.with(|cell| {
+        cell.borrow_mut()
+            .get_mut(doc_handle)
+            .is_some_and(|doc| {
+                doc.finish_glyph_layer_replace(
+                    glyph_idx,
+                    layer_idx,
+                    prev_rev,
+                    layer_val,
+                    layer_fs,
+                    has_layer_fs,
+                )
+            })
+    }))
+}
+
 #[wasm_bindgen]
 pub fn yrs_drawing_to_rust_doc(
     yrs_handle: u32,
@@ -2729,102 +2814,7 @@ pub fn yrs_drawing_to_rust_doc(
     glyph_idx: usize,
     drawing_id: &str,
 ) -> Result<bool, JsValue> {
-    use yrs::{Map, Transact};
-    let has_drawing = YRS_DOC_ARENA.with(|arena| -> Result<bool, JsValue> {
-        let borrow = arena.borrow();
-        let entry = borrow
-            .get(&yrs_handle)
-            .ok_or_else(|| JsValue::from_str(&format!("Invalid YrsDoc handle: {yrs_handle}")))?;
-        let glyph_map = entry.doc.get_or_insert_map("glyph");
-        let txn = entry.doc.transact();
-        let Some(yrs::types::Value::YMap(layers_map)) = glyph_map.get(&txn, "layers") else {
-            return Ok(false);
-        };
-        Ok(matches!(
-            layers_map.get(&txn, drawing_id),
-            Some(yrs::types::Value::YMap(_))
-        ))
-    })?;
-    if !has_drawing {
-        return Ok(false);
-    }
-    let prepared = with_doc_mut_result(
-        doc_handle,
-        || None,
-        |doc| Ok(doc.prepare_glyph_layer_replace(glyph_idx, drawing_id)),
-    )?;
-    let Some((prev_rev, layer_idx)) = prepared else {
-        return Ok(false);
-    };
-    let (layer_val, layer_fs, has_layer_fs) = match YRS_DOC_ARENA.with(
-        |arena| -> Result<_, JsValue> {
-            let borrow = arena.borrow();
-            let entry = borrow
-                .get(&yrs_handle)
-                .ok_or_else(|| JsValue::from_str(&format!("Invalid YrsDoc handle: {yrs_handle}")))?;
-            let glyph_map = entry.doc.get_or_insert_map("glyph");
-            let txn = entry.doc.transact();
-            let glyph_name = match glyph_map.get(&txn, "name") {
-                Some(yrs::types::Value::Any(yrs::Any::String(s))) => Some(s.to_string()),
-                _ => None,
-            };
-            let Some(yrs::types::Value::YMap(layers_map)) = glyph_map.get(&txn, "layers") else {
-                return Err(JsValue::from_str("Missing glyph.layers map in YrsDoc"));
-            };
-            let Some(yrs::types::Value::YMap(drawing_map)) = layers_map.get(&txn, drawing_id)
-            else {
-                return Err(JsValue::from_str(&format!(
-                    "Drawing “{drawing_id}” is not a map in the document."
-                )));
-            };
-            let mut traces = Vec::new();
-            let (d_val, d_fs, d_has_fs) =
-                counterpunch_core::ydoc_read::from_ydrawing_map_split_fs(
-                    &txn,
-                    &drawing_map,
-                    glyph_name.as_deref(),
-                    &mut traces,
-                )
-                .map_err(|e| JsValue::from_str(&format!("{e:?}")))?;
-            let stored_id = d_val
-                .as_object()
-                .and_then(|m| m.get("id"))
-                .and_then(serde_json::Value::as_str);
-            if stored_id != Some(drawing_id) {
-                let actual = match stored_id {
-                    Some(s) if !s.is_empty() => format!("the id “{s}”"),
-                    _ => "no id".to_string(),
-                };
-                return Err(JsValue::from_str(&format!(
-                    "Drawing “{drawing_id}” has {actual} in the document."
-                )));
-            }
-            Ok((d_val, d_fs, d_has_fs))
-        },
-    ) {
-        Ok(val) => val,
-        Err(err) => {
-            let _ = with_doc_mut_result(doc_handle, || (), |doc| {
-                doc.abort_glyph_slot_replace();
-                Ok(())
-            });
-            return Err(err);
-        }
-    };
-    with_doc_mut_result(
-        doc_handle,
-        || false,
-        |doc| {
-            Ok(doc.finish_glyph_layer_replace(
-                glyph_idx,
-                layer_idx,
-                prev_rev,
-                layer_val,
-                layer_fs,
-                has_layer_fs,
-            ))
-        },
-    )
+    yrs_drawing_to_rust_doc_str(yrs_handle, doc_handle, glyph_idx, drawing_id).map_err(err_to_js)
 }
 
 #[wasm_bindgen]
@@ -4169,5 +4159,45 @@ mod ct4_yrs_ref_tests {
 
         assert!(yrs_doc_destroy(src));
         assert!(yrs_doc_destroy(dst));
+    }
+
+    #[test]
+    fn cw97_yrs_drawing_to_rust_doc_error_preserves_existing_layer() {
+        let doc_handle = doc_open_json(
+            r#"{
+                "upm": 1000,
+                "masters": [{"id": "M1", "name": {"dflt": "Regular"}, "location": {}}],
+                "glyphs": [{
+                    "name": "A",
+                    "category": "Base",
+                    "layers": [{
+                        "id": "M1",
+                        "width": 600,
+                        "master": {"type": "DefaultForMaster", "master": "M1"},
+                        "shapes": []
+                    }]
+                }]
+            }"#,
+        )
+        .unwrap();
+
+        let yrs_handle = yrs_doc_create(Some(9701.0), false);
+        let gmap = yrs_doc_get_map_ref(yrs_handle, "glyph").unwrap();
+        yrs_map_set_json(yrs_handle, gmap, "name", r#""A""#).unwrap();
+        let layers_map = yrs_map_set_new_map(yrs_handle, gmap, "layers").unwrap();
+        let dmap = yrs_map_set_new_map(yrs_handle, layers_map, "M1").unwrap();
+        // Deliberately write wrong `id` so validation fails!
+        yrs_map_set_json(yrs_handle, dmap, "id", r#""WRONG_ID""#).unwrap();
+        yrs_map_set_json(yrs_handle, dmap, "width", "777").unwrap();
+
+        let err = yrs_drawing_to_rust_doc_str(yrs_handle, doc_handle, 0, "M1");
+        assert!(err.is_err(), "CW-97: mismatched drawing id must return Err");
+
+        // Existing layer width must remain 600 (NOT clobbered to Layer::default() width 0).
+        let width = doc_get_f64(doc_handle, r#"["glyphs",0,"layers",0,"width"]"#).unwrap();
+        assert_eq!(width, 600.0, "CW-97: existing layer must survive decode error");
+
+        assert!(yrs_doc_destroy(yrs_handle));
+        assert!(doc_close(doc_handle));
     }
 }

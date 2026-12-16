@@ -1370,6 +1370,10 @@ export class CloudLiveSession {
                 this._sessionLifecycle.writeAccess === 'writable'
             )
                 void this.keepUnsentEditsAfterWriteAccessLost();
+            if (nextWriteAccess === 'writable') {
+                this._sessionErrors.delete(WRITE_ACCESS_ERROR_KEY);
+                this._reportedKeptEdits = 0;
+            }
             for (const adapter of this._allAdapters())
                 adapter.resumeAfterSignIn?.();
             for (const documentId of this._desiredDocumentIds) {

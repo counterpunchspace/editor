@@ -3724,10 +3724,11 @@ export class OutlineEditor {
         )
             return null;
         const parsed = this.parseGlyphStack();
-        const glyphName =
+        const rawGlyphName =
             parsed.length > 0
                 ? parsed[parsed.length - 1].glyphName
                 : this.glyphCanvas.getCurrentGlyphName();
+        const glyphName = this.getAuthoringGlyphName(rawGlyphName);
         const fontModel = fontManager.currentFont?.fontModel;
         if (!glyphName || !fontModel) return null;
         const glyph = fontModel.findGlyph(glyphName);
@@ -5397,9 +5398,11 @@ export class OutlineEditor {
         drawingId: string,
         currentDrawingData: Babelfont.Layer
     ): void {
+        const authoringGlyphName = this.getAuthoringGlyphName(glyphName);
+        if (!authoringGlyphName) return;
         const fontModel = fontManager.currentFont?.fontModel;
         const drawingModel = fontModel
-            ?.findGlyph(glyphName)
+            ?.findGlyph(authoringGlyphName)
             ?.findDrawingById(drawingId);
         if (
             !drawingModel ||
@@ -5635,10 +5638,11 @@ export class OutlineEditor {
         const currentDrawingData = this.getCurrentDrawingDataFromStack();
         const currentDrawingId = this.getCurrentDrawingId();
         const parsed = this.parseGlyphStack();
-        const glyphName =
+        const rawGlyphName =
             parsed.length > 0
                 ? parsed[parsed.length - 1].glyphName
                 : this.glyphCanvas.getCurrentGlyphName();
+        const glyphName = this.getAuthoringGlyphName(rawGlyphName);
         const fontModel = fontManager.currentFont?.fontModel;
         if (
             !currentDrawingData ||
@@ -9928,9 +9932,9 @@ export class OutlineEditor {
         );
         this.notifyGlyphStackChanged();
     }
-    async reconcileSelectionAfterModelSync(options?: {
+    reconcileSelectionAfterModelSync(options?: {
         skipRender?: boolean;
-    }): Promise<boolean> {
+    }): boolean | Promise<boolean> {
         this.reconcileRootFeatureVariationSelectionAfterModelSync();
         const parsedStack = this.parseGlyphStack();
         const rootGlyphName =
@@ -10000,10 +10004,9 @@ export class OutlineEditor {
         this.renderVerticalMetrics = null;
         this.clearAllSelections();
         this.buildGlyphStack(rootGlyphName, targetDrawingId, componentPath);
-        await this.autoSelectMatchingDrawing({
+        return this.autoSelectMatchingDrawing({
             skipRender: options?.skipRender === true
-        });
-        return true;
+        }).then(() => true);
     }
     private reconcileRootFeatureVariationSelectionAfterModelSync(): void {
         const rootStackGlyphName = this.parseGlyphStack()[0]?.glyphName;
@@ -19174,6 +19177,36 @@ export class OutlineEditor {
             isInterpolated: false
         };
     }
+    private _prepareDrawingSelectionTransition(
+        drawing: Babelfont.Layer | Drawing,
+        previousDrawing: Babelfont.Layer | Drawing | null,
+        rootGlyphName: string,
+        requireMatchingRootForRebuild: boolean
+    ): {
+        selectionTargetDrawing: Babelfont.Layer | Drawing;
+        nextSelectionState: DrawingSelectionState;
+    } {
+        this.selectedDrawingId = drawing.id || null;
+        if (
+            this.glyphStack &&
+            this.glyphStack !== '' &&
+            (!requireMatchingRootForRebuild ||
+                this.getAuthoringRootGlyphName() === rootGlyphName)
+        ) {
+            this.rebuildGlyphStackWithNewDrawing(drawing.id!);
+        } else {
+            this.buildGlyphStack(rootGlyphName, drawing.id!, []);
+        }
+        const selectionTargetDrawing =
+            this.isEditingComponent() && drawing.id
+                ? this.getSelectionScopeDrawingModel(drawing.id) || drawing
+                : drawing;
+        const nextSelectionState = this.getSelectionStateForDrawingTransition(
+            previousDrawing,
+            selectionTargetDrawing
+        );
+        return { selectionTargetDrawing, nextSelectionState };
+    }
     async selectDrawing(drawing: Babelfont.Layer | Drawing): Promise<void> {
         const wasActive = this.active;
         if (this.isDragLifecycleBusy()) await this.prepareForHistoryUndoRedo();
@@ -19189,20 +19222,9 @@ export class OutlineEditor {
         this.isInterpolating = false;
         this.clearQueuedInterpolationRequest();
         fontInterpolation.resetRequestTracking();
-        // Select a drawing and update axis sliders to match its station location
         // Clear previous state when explicitly selecting a drawing
         this.escapeState.clear();
         const previousDrawing = this.getCurrentDrawingModel();
-        console.log(
-            `[OutlineEditor] selectDrawing called with drawing:`,
-            drawing,
-            `id: ${drawing.id}, station: ${'station' in drawing ? drawing.station : drawing.master}`
-        );
-        this.selectedDrawingId = drawing.id!;
-        console.log(
-            `[OutlineEditor] Set selectedDrawingId to:`,
-            this.selectedDrawingId
-        );
         // When a free drawing is selected, record the station IDs of the drawings
         // immediately above and below it in the sorted list. This lets
         // Cmd+Up/Down resume from the right position when switching to a glyph
@@ -19228,57 +19250,30 @@ export class OutlineEditor {
             this.freeDrawingNeighborAboveStationId = null;
             this.freeDrawingNeighborBelowStationId = null;
         }
-        // Rebuild glyph_stack with new drawing ID (preserves component path)
-        if (this.glyphStack && this.glyphStack !== '')
-            this.rebuildGlyphStackWithNewDrawing(drawing.id!);
-        else {
-            // Initial selection - build stack from scratch at root level
-            const rootGlyphName = this.getAuthoringRootGlyphName();
-            this.buildGlyphStack(rootGlyphName, drawing.id!, []);
-        }
-        const selectionTargetDrawing =
-            this.isEditingComponent() && drawing.id
-                ? this.getSelectionScopeDrawingModel(drawing.id) || drawing
-                : drawing;
-        const nextSelectionState = this.getSelectionStateForDrawingTransition(
-            previousDrawing,
-            selectionTargetDrawing
-        );
+        const { selectionTargetDrawing, nextSelectionState } =
+            this._prepareDrawingSelectionTransition(
+                drawing,
+                previousDrawing,
+                this.getAuthoringRootGlyphName(),
+                false
+            );
         // Immediately clear interpolated flag on existing data
         // to prevent rendering with monochrome colors
         if (this.drawingData) this.drawingData.isInterpolated = false;
-        // Use font model stations (designspace locations), NOT fontData.masters
-        // which has already-converted userspace locations
-        let stations: Babelfont.Master[] =
-            (fontManager.currentFont?.fontModel?.stations as any) || [];
-        console.log(`Selected drawing: ${drawing.name} (ID: ${drawing.id})`);
-        console.log('Drawing data:', drawing);
-        console.log('Available stations:', stations);
         // Store current drawing data before fetching new one (for animation)
         const oldDrawingData = this.drawingData;
         // CRITICAL SECTION: Suppress all renders during drawing data fetch and swap
         // This prevents the target drawing from flashing before animation starts
         this.glyphCanvas.renderSuppressed = true;
         try {
-            // Fetch drawing data now and store as target for animation
-            // This ensures new outlines are ready before animation starts
             await this.fetchDrawingData(true);
-            // Immediately swap drawing data to prevent flash
-            // If we're in edit mode, set up animation state
-            // Move the NEW drawing data to targetDrawingData and restore OLD drawing data
-            // so the animation interpolates FROM old TO new
             if (this.active && this.drawingData) {
                 this.targetDrawingData = this.drawingData;
                 this.drawingData = oldDrawingData;
                 this.isDrawingSwitchAnimating = true;
-                console.log(
-                    'Starting drawing switch animation - old drawing in drawingData, new drawing in targetDrawingData'
-                );
             }
-            // Perform mouse hit detection after swap (uses drawingData)
             this.performHitDetection(null);
         } finally {
-            // Always re-enable rendering after critical section
             this.glyphCanvas.renderSuppressed = false;
             if (this.glyphCanvas.hasDeferredRenderRequest)
                 this.glyphCanvas.requestRepaintAfterCompile();
@@ -19288,7 +19283,6 @@ export class OutlineEditor {
             selectionTargetDrawing,
             this.getActiveSelectionScopeGlyphName()
         );
-        // Find the userspace location for this drawing
         const targetUserspaceLocation =
             this.getUserspaceLocationForDrawingRecord(drawing) ||
             this.getUserspaceLocationForDrawing(
@@ -19302,10 +19296,6 @@ export class OutlineEditor {
             this.suppressAutoDrawingMatching = false;
             return;
         }
-        console.log(
-            `Setting axis values to drawing location:`,
-            targetUserspaceLocation
-        );
         if (this.isEditingComponent()) {
             const rootGlyphName = this.parseGlyphStack()[0]?.glyphName;
             const activeGlyphName =
@@ -19321,31 +19311,10 @@ export class OutlineEditor {
                       }
                   )
                 : null;
-            console.log('[OutlineEditor] Nested selectDrawing root recovery', {
-                stackBeforeRootRewrite: this.glyphStack,
-                clickedDrawingId: drawing.id,
-                clickedDrawingStation:
-                    'station' in drawing ? drawing.station : drawing.master,
-                clickedDrawingLocation: drawing.location || null,
-                rootGlyphName,
-                targetUserspaceLocation,
-                resolvedRootMatchingDrawingId: rootMatchingDrawing?.id || null,
-                resolvedRootMatchingDrawingStation:
-                    rootMatchingDrawing?.master || null,
-                resolvedRootMatchingDrawingLocation:
-                    rootMatchingDrawing?.location || null
-            });
             this.rebuildGlyphStackWithNewDrawing(drawing.id!, {
                 rootDrawingId: rootMatchingDrawing?.id || null
             });
-            console.log(
-                '[OutlineEditor] Nested selectDrawing stack after root recovery',
-                {
-                    stackAfterRootRewrite: this.glyphStack
-                }
-            );
         }
-        // Set up animation to all axes at once
         const newSettings: UserspaceLocation = {};
         for (const [axisTag, value] of Object.entries(targetUserspaceLocation))
             newSettings[axisTag] = value;
@@ -19473,35 +19442,16 @@ export class OutlineEditor {
     async autoSelectMatchingDrawing(options?: {
         skipRender?: boolean;
     }): Promise<void> {
-        if (this.suppressAutoDrawingMatching) {
-            console.log(
-                '[OutlineEditor] Skipping autoSelectMatchingDrawing during explicit drawing selection'
-            );
-            return;
-        }
+        if (this.suppressAutoDrawingMatching) return;
         if (this.isDragCommitInFlight) {
             await this.prepareForHistoryUndoRedo();
             if (!this.active || this.suppressAutoDrawingMatching) return;
         }
-        const parsedStack = this.parseGlyphStack();
         const rootGlyphName = this.getAuthoringRootGlyphName();
-        const activeGlyphName = this.isEditingComponent()
-            ? parsedStack[parsedStack.length - 1]?.glyphName ||
-              this.currentGlyphName ||
-              rootGlyphName
-            : rootGlyphName;
         const skipRender = options?.skipRender === true;
         const previousDrawing = this.isEditingComponent()
             ? this.getCurrentDrawingModel()
             : this.getTransitionPreviousDrawingModel(rootGlyphName);
-        console.log('[OutlineEditor] autoSelectMatchingDrawing called', {
-            active: this.active,
-            isInterpolating: this.isInterpolating,
-            selectedDrawingId: this.selectedDrawingId,
-            currentGlyphName: this.currentGlyphName,
-            rootGlyphName,
-            activeGlyphName
-        });
         if (this.getCurrentDrawingModel()?.is_background) {
             if (!this.isInterpolating && !this.isDrawingSwitchAnimating) {
                 await this.fetchDrawingData(skipRender);
@@ -19517,37 +19467,13 @@ export class OutlineEditor {
         }
         const matchingDrawing = this.findMatchingDrawingForActiveEdit();
         if (matchingDrawing) {
-            console.log(
-                '[OutlineEditor]',
-                `  ✓ MATCH found: drawing ${matchingDrawing.id}`
-            );
-            // Found a matching drawing - select it
-            this.selectedDrawingId = matchingDrawing.id || null;
-            // Build or rebuild glyph_stack with new drawing ID
-            if (
-                this.glyphStack &&
-                this.glyphStack !== '' &&
-                this.getAuthoringRootGlyphName() === rootGlyphName
-            ) {
-                // If stack exists, rebuild with new drawing (preserves component path)
-                this.rebuildGlyphStackWithNewDrawing(matchingDrawing.id!);
-            } else {
-                // If stack is empty or the root glyph changed, rebuild the stack for the new glyph.
-                this.buildGlyphStack(rootGlyphName, matchingDrawing.id!, []);
-            }
-            const selectionTargetDrawing =
-                this.isEditingComponent() && matchingDrawing.id
-                    ? this.getSelectionScopeDrawingModel(matchingDrawing.id) ||
-                      matchingDrawing
-                    : matchingDrawing;
-            const nextSelectionState =
-                this.getSelectionStateForDrawingTransition(
+            const { selectionTargetDrawing, nextSelectionState } =
+                this._prepareDrawingSelectionTransition(
+                    matchingDrawing,
                     previousDrawing,
-                    selectionTargetDrawing
+                    rootGlyphName,
+                    true
                 );
-            // Don't clear previous state - keep it to allow Escape to restore
-            // The previous state is only cleared in selectDrawing() when explicitly clicking a drawing
-            console.log('Keeping previous state for Escape functionality');
             // Fetch drawing data EXCEPT during drawing switch animation (interpolated
             // frames) and EXCEPT during off-slider interpolation (mouseup / animation
             // complete still fetch via those callers). While a slider is down on an
@@ -19559,8 +19485,7 @@ export class OutlineEditor {
                 )
                     this.paintExactSelectedDrawingFromModel(skipRender);
                 else if (!this.isInterpolating) {
-                    await this.fetchDrawingData(skipRender); // Fetch drawing data for outline editor
-                    // Perform mouse hit detection after drawing data is loaded
+                    await this.fetchDrawingData(skipRender);
                     this.performHitDetection(null);
                 }
             }
@@ -19582,9 +19507,6 @@ export class OutlineEditor {
             }
             this.updateDrawingSelection();
             this.glyphCanvas.updatePropertyPanel();
-            console.log(
-                `Auto-selected drawing: ${matchingDrawing.name || 'Default'} (${matchingDrawing.id})`
-            );
             return;
         }
         // No matching drawing found - deselect current drawing
@@ -19594,29 +19516,19 @@ export class OutlineEditor {
             this.selectedDrawingId = null;
             // Don't clear drawing data during interpolation - keep showing interpolated data
             if (!this.isInterpolating) {
-                this.drawingData = null; // Clear drawing data when deselecting
+                this.drawingData = null;
             }
             this.selectedPointIndex = null;
             this.hoveredPointIndex = null;
             this.hoveredPathSegment = null;
             this.updateDrawingSelection();
             this.glyphCanvas.updatePropertyPanel();
-            console.log('No matching drawing - deselected');
         } else this.updateDrawingSelection();
         // If we're in glyph edit mode and not on a drawing, interpolate at current position
         if (this.active && this.selectedDrawingId === null && rootGlyphName) {
-            console.log(
-                'Interpolating at current position after entering edit mode'
-            );
-            // Preserve existing component navigation during slider interpolation.
-            // Only bootstrap stack when it's missing.
             if (!this.glyphStack) this.buildGlyphStack(rootGlyphName, '', []);
-            await this.interpolateCurrentGlyph(true); // force=true to bypass guard
-            // Same refresh path as structural deletes and undo/redo.
+            await this.interpolateCurrentGlyph(true);
             this.syncEditToolAvailability();
-            // Pan is handled by the glyph-selected handler in glyph-canvas.ts
-            // which already calls panToGlyph when triggered by keyboard navigation.
-            // No need to duplicate it here.
         }
     }
     /**
@@ -20443,10 +20355,12 @@ export class OutlineEditor {
         }
         try {
             const parsed = this.parseGlyphStack();
-            const rootGlyphName =
+            const rawRootGlyphName =
                 parsed.length > 0
                     ? parsed[0].glyphName
                     : this.glyphCanvas.getCurrentGlyphName();
+            const rootGlyphName = this.getAuthoringGlyphName(rawRootGlyphName);
+            if (!rootGlyphName) return;
             const isNestedEditing = this.isEditingComponent();
             const activeDrawingId =
                 this.getCurrentDrawingId() || resolvedSelectedDrawingId;
@@ -20454,9 +20368,12 @@ export class OutlineEditor {
                 console.warn('No active drawing resolved - cannot save');
                 return;
             }
-            const activeGlyphName = isNestedEditing
+            const rawActiveGlyphName = isNestedEditing
                 ? parsed[parsed.length - 1]?.glyphName
                 : rootGlyphName;
+            const activeGlyphName =
+                this.getAuthoringGlyphName(rawActiveGlyphName);
+            if (!activeGlyphName) return;
             const activeStoredDrawing = activeDrawingId
                 ? fontManager.currentFont?.fontModel
                       ?.findGlyph(activeGlyphName)

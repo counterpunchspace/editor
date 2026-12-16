@@ -5355,6 +5355,252 @@ fn any_map_to_format_specific(
     fs
 }
 
+/// CW-99: Zero-DOM streaming `serde::Serialize` wrapper over a `yrs::MapRef` that
+/// skips `Any::Undefined` entries (matching `from_ymap` semantics).
+struct YMapSkipUndefinedJsonSer<'a, T: ReadTxn> {
+    txn: &'a T,
+    map: &'a yrs::MapRef,
+}
+
+impl<'a, T: ReadTxn> serde::Serialize for YMapSkipUndefinedJsonSer<'a, T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut entries: Vec<(&str, Value)> = self
+            .map
+            .iter(self.txn)
+            .filter(|(_, v)| !matches!(v, Value::Any(Any::Undefined)))
+            .collect();
+        entries.sort_unstable_by_key(|(k, _)| *k);
+        let mut out = serializer.serialize_map(Some(entries.len()))?;
+        for (k, v) in entries {
+            out.serialize_entry(
+                k,
+                &crate::ydoc::YValJsonSer {
+                    txn: self.txn,
+                    val: &v,
+                },
+            )?;
+        }
+        out.end()
+    }
+}
+
+/// CW-99: Streaming JSON value that keeps large `format_specific` `yrs::MapRef`s
+/// unmaterialized until `serde_json::to_writer`, avoiding intermediate
+/// `serde_json::Value` DOM allocation.
+pub enum StreamableYValue<'a, T: ReadTxn> {
+    Json(JsonValue),
+    YMapRef(&'a T, yrs::MapRef),
+    Object(std::collections::BTreeMap<String, StreamableYValue<'a, T>>),
+    Array(Vec<StreamableYValue<'a, T>>),
+}
+
+impl<'a, T: ReadTxn> serde::Serialize for StreamableYValue<'a, T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeMap, SerializeSeq};
+        match self {
+            Self::Json(v) => v.serialize(serializer),
+            Self::YMapRef(txn, map) => {
+                YMapSkipUndefinedJsonSer { txn: *txn, map }.serialize(serializer)
+            }
+            Self::Object(map) => {
+                let mut out = serializer.serialize_map(Some(map.len()))?;
+                for (k, v) in map {
+                    out.serialize_entry(k, v)?;
+                }
+                out.end()
+            }
+            Self::Array(items) => {
+                let mut out = serializer.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    out.serialize_element(item)?;
+                }
+                out.end()
+            }
+        }
+    }
+}
+
+fn json_obj_to_streamable<'a, T: ReadTxn>(
+    val: JsonValue,
+) -> std::collections::BTreeMap<String, StreamableYValue<'a, T>> {
+    let mut out = std::collections::BTreeMap::new();
+    if let JsonValue::Object(map) = val {
+        for (k, v) in map {
+            out.insert(k, StreamableYValue::Json(v));
+        }
+    }
+    out
+}
+
+/// CW-99: Streaming version of `from_ydrawing_map` that streams non-empty
+/// `format_specific` `Y.Map`s directly via `YMapSkipUndefinedJsonSer`.
+pub fn from_ydrawing_map_streamable<'a, T: ReadTxn>(
+    txn: &'a T,
+    drawing_map: &yrs::MapRef,
+    glyph_name: Option<&str>,
+    traces: &mut Vec<SkippedPairTrace>,
+) -> Result<StreamableYValue<'a, T>, YDocReadError> {
+    let fs_ymap = match drawing_map.get(txn, DRAWING_FORMAT_SPECIFIC_KEY) {
+        Some(Value::YMap(m)) if m.len(txn) > 0 => Some(m),
+        _ => None,
+    };
+    if let Some(fs_map) = fs_ymap {
+        let (val, _, _) =
+            from_ydrawing_map_inner(txn, drawing_map, glyph_name, traces, FsMode::SkipYMap)?;
+        let mut out = json_obj_to_streamable(val);
+        out.insert(
+            DRAWING_FORMAT_SPECIFIC_KEY.to_string(),
+            StreamableYValue::YMapRef(txn, fs_map),
+        );
+        Ok(StreamableYValue::Object(out))
+    } else {
+        Ok(StreamableYValue::Json(from_ydrawing_map(
+            txn,
+            drawing_map,
+            glyph_name,
+            traces,
+        )?))
+    }
+}
+
+/// CW-99: Streaming version of `from_yglyph_map` that keeps glyph-level and
+/// per-layer `format_specific` `Y.Map`s unmaterialized for streaming JSON output.
+pub fn from_yglyph_map_streamable<'a, T: ReadTxn>(
+    txn: &'a T,
+    glyph_map: &yrs::MapRef,
+    traces: &mut Vec<SkippedPairTrace>,
+) -> Result<StreamableYValue<'a, T>, YDocReadError> {
+    let mut out: std::collections::BTreeMap<String, StreamableYValue<'a, T>> =
+        std::collections::BTreeMap::new();
+    let glyph_name = match glyph_map.get(txn, "name") {
+        Some(Value::Any(Any::String(s))) => Some(s.to_string()),
+        _ => None,
+    };
+    for (k, v) in glyph_map.iter(txn) {
+        if matches!(v, Value::Any(Any::Undefined)) || k == "layers" || k == "layerOrder" {
+            continue;
+        }
+        if k == "codepoints" {
+            if let Value::YMap(cp_map) = v {
+                out.insert(
+                    k.to_string(),
+                    StreamableYValue::Json(membership_map_to_array(txn, &cp_map, true)),
+                );
+                continue;
+            }
+        }
+        if k == DRAWING_FORMAT_SPECIFIC_KEY {
+            if let Value::YMap(fs_map) = v {
+                out.insert(k.to_string(), StreamableYValue::YMapRef(txn, fs_map));
+                continue;
+            }
+        }
+        out.insert(
+            k.to_string(),
+            StreamableYValue::Json(from_yval(txn, v, Some(k), traces)?),
+        );
+    }
+    if let Some(Value::YMap(drawings_map)) = glyph_map.get(txn, "layers") {
+        let mut drawings = Vec::new();
+        for (drawing_id, drawing_val) in
+            get_ordered_map_entries(txn, &drawings_map, glyph_map.get(txn, "layerOrder"))
+        {
+            let Value::YMap(drawing_map) = drawing_val else {
+                return Err(YDocReadError::MissingDrawing(format!(
+                    "Drawing “{drawing_id}” is not a map in the document."
+                )));
+            };
+            let drawing_stream =
+                from_ydrawing_map_streamable(txn, &drawing_map, glyph_name.as_deref(), traces)?;
+            let stored_id = match &drawing_stream {
+                StreamableYValue::Json(v) => v
+                    .as_object()
+                    .and_then(|m| m.get("id"))
+                    .and_then(JsonValue::as_str),
+                StreamableYValue::Object(m) => match m.get("id") {
+                    Some(StreamableYValue::Json(JsonValue::String(s))) => Some(s.as_str()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if stored_id != Some(drawing_id.as_str()) {
+                let actual = match stored_id {
+                    Some(s) if !s.is_empty() => format!("the id “{s}”"),
+                    _ => "no id".to_string(),
+                };
+                return Err(YDocReadError::MissingDrawing(format!(
+                    "Drawing “{drawing_id}” has {actual} in the document."
+                )));
+            }
+            drawings.push(drawing_stream);
+        }
+        out.insert("layers".to_string(), StreamableYValue::Array(drawings));
+    }
+    Ok(StreamableYValue::Object(out))
+}
+
+/// CW-99: Streaming version of `from_ymap` (`fromYType` semantics) that avoids
+/// materializing `format_specific` `Y.Map`s into `serde_json::Value` DOMs.
+pub fn from_ymap_streamable<'a, T: ReadTxn>(
+    txn: &'a T,
+    map: &yrs::MapRef,
+    parent_sub: Option<&str>,
+    is_drawing: bool,
+    glyph_name: Option<&str>,
+    traces: &mut Vec<SkippedPairTrace>,
+) -> Result<StreamableYValue<'a, T>, YDocReadError> {
+    if matches!(map.get(txn, "layers"), Some(Value::YMap(_))) {
+        return from_yglyph_map_streamable(txn, map, traces);
+    }
+    if let Some(sub) = parent_sub {
+        if MEMBERSHIP_DICT_KEYS.contains(&sub) {
+            return Ok(StreamableYValue::Json(kern_groups_from_y(
+                txn,
+                Value::YMap(map.clone()),
+            )));
+        }
+        if sub == DRAWING_FORMAT_SPECIFIC_KEY {
+            return Ok(StreamableYValue::YMapRef(txn, map.clone()));
+        }
+    }
+    if is_drawing
+        || map.contains_key(txn, DRAWING_GEOMETRY_TOPOLOGY_KEY)
+        || matches!(map.get(txn, "anchorsById"), Some(Value::YMap(_)))
+        || matches!(map.get(txn, "guidesById"), Some(Value::YMap(_)))
+    {
+        return from_ydrawing_map_streamable(txn, map, glyph_name, traces);
+    }
+    Ok(StreamableYValue::Json(from_ymap(
+        txn, map, parent_sub, is_drawing, glyph_name, traces,
+    )?))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FsMode {
+    InlineJson,
+    SplitFormatSpecific,
+    SkipYMap,
+}
+
+/// CW-97: Read a drawing `Y.Map` WITHOUT materializing its `format_specific`
+/// `Y.Map`, so callers can validate `id` and geometry before displacing the old
+/// layer and then read `format_specific` infallibly via `from_ymap_to_format_specific`.
+pub fn from_ydrawing_map_without_fs<T: ReadTxn>(
+    txn: &T,
+    drawing_map: &yrs::MapRef,
+    glyph_name: Option<&str>,
+    traces: &mut Vec<SkippedPairTrace>,
+) -> Result<(JsonValue, Option<yrs::MapRef>, bool), YDocReadError> {
+    let fs_ymap = match drawing_map.get(txn, DRAWING_FORMAT_SPECIFIC_KEY) {
+        Some(Value::YMap(m)) if m.len(txn) > 0 => Some(m),
+        _ => None,
+    };
+    let (val, _, has_fs) =
+        from_ydrawing_map_inner(txn, drawing_map, glyph_name, traces, FsMode::SkipYMap)?;
+    Ok((val, fs_ymap, has_fs))
+}
+
 /// Convert a drawing `Y.Map` back into flat Babelfont drawing JSON.
 pub fn from_ydrawing_map<T: ReadTxn>(
     txn: &T,
@@ -5362,7 +5608,8 @@ pub fn from_ydrawing_map<T: ReadTxn>(
     glyph_name: Option<&str>,
     traces: &mut Vec<SkippedPairTrace>,
 ) -> Result<JsonValue, YDocReadError> {
-    let (val, _, _) = from_ydrawing_map_inner(txn, drawing_map, glyph_name, traces, false)?;
+    let (val, _, _) =
+        from_ydrawing_map_inner(txn, drawing_map, glyph_name, traces, FsMode::InlineJson)?;
     Ok(val)
 }
 
@@ -5376,7 +5623,13 @@ pub fn from_ydrawing_map_split_fs<T: ReadTxn>(
     glyph_name: Option<&str>,
     traces: &mut Vec<SkippedPairTrace>,
 ) -> Result<(JsonValue, Option<babelfont::FormatSpecific>, bool), YDocReadError> {
-    from_ydrawing_map_inner(txn, drawing_map, glyph_name, traces, true)
+    from_ydrawing_map_inner(
+        txn,
+        drawing_map,
+        glyph_name,
+        traces,
+        FsMode::SplitFormatSpecific,
+    )
 }
 
 fn from_ydrawing_map_inner<T: ReadTxn>(
@@ -5384,7 +5637,7 @@ fn from_ydrawing_map_inner<T: ReadTxn>(
     drawing_map: &yrs::MapRef,
     glyph_name: Option<&str>,
     traces: &mut Vec<SkippedPairTrace>,
-    split_fs: bool,
+    fs_mode: FsMode,
 ) -> Result<(JsonValue, Option<babelfont::FormatSpecific>, bool), YDocReadError> {
     let mut obj = JsonMap::new();
     let mut extracted_fs: Option<babelfont::FormatSpecific> = None;
@@ -5413,12 +5666,19 @@ fn from_ydrawing_map_inner<T: ReadTxn>(
                 if fs_map.len(txn) == 0 {
                     continue;
                 }
-                if split_fs {
-                    extracted_fs = Some(from_ymap_to_format_specific(txn, fs_map));
-                    has_fs_key = true;
-                    continue;
+                match fs_mode {
+                    FsMode::SplitFormatSpecific => {
+                        extracted_fs = Some(from_ymap_to_format_specific(txn, fs_map));
+                        has_fs_key = true;
+                        continue;
+                    }
+                    FsMode::SkipYMap => {
+                        has_fs_key = true;
+                        continue;
+                    }
+                    FsMode::InlineJson => {}
                 }
-            } else if split_fs {
+            } else if fs_mode == FsMode::SplitFormatSpecific {
                 if let Value::Any(Any::Map(ref any_map)) = v {
                     extracted_fs = Some(any_map_to_format_specific(any_map));
                     has_fs_key = true;
@@ -5701,7 +5961,11 @@ fn from_yglyph_map_inner<T: ReadTxn>(
                 &drawing_map,
                 glyph_name.as_deref(),
                 traces,
-                split_fs,
+                if split_fs {
+                    FsMode::SplitFormatSpecific
+                } else {
+                    FsMode::InlineJson
+                },
             )?;
             let stored_id = drawing_json
                 .as_object()

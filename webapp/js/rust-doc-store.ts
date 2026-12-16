@@ -34,6 +34,7 @@ export type RustDocBackend = typeof webWasm & {
         glyphName: string,
         drawingId: string
     ): string | undefined | null;
+    doc_reorder_glyphs?(handle: number, keepIndices: Uint32Array): boolean;
 };
 
 let cachedBackend: RustDocBackend | null = null;
@@ -1437,6 +1438,31 @@ export function computeRustDocDrawingFingerprint(
         drawingId
     );
     return typeof fp === 'string' && fp.length > 0 ? fp : null;
+}
+
+/**
+ * Reorder / subset `glyphs` in place inside RustDocStore by existing slot
+ * indices, avoiding full-font JS array serialization on `_syncAllGlyphsFromYDoc` (CW-100).
+ */
+export function reorderRustGlyphs(
+    glyphsProxy: unknown,
+    keepIndices: number[]
+): boolean {
+    const handle = getRustDocHandle(glyphsProxy);
+    if (handle === null) return false;
+    const backend = getRustDocBackend();
+    if (typeof backend.doc_reorder_glyphs !== 'function') return false;
+    const prevRev = backend.doc_revision(handle);
+    invalidateProxySubtree(handle, ['glyphs'], false);
+    const ok =
+        backend.doc_reorder_glyphs(handle, Uint32Array.from(keepIndices)) ===
+        true;
+    if (ok) {
+        patchReadWindowAfterSubArrayMutation(backend, handle, prevRev, [
+            'glyphs'
+        ]);
+    }
+    return ok;
 }
 
 function writeValueAtPath(

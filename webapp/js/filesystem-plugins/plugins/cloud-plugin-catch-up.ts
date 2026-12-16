@@ -742,6 +742,7 @@ export const cloudPluginCatchUpMethods = {
                 ) {
                     const sameBridge = this._activeAssetSizeBridge === bridge;
                     const reenqueueIds: string[] = [];
+                    const reachedTargets: CatchUpTarget[] = [];
                     for (const target of targets) {
                         bridge.noteGlyphCatchUpInFlight?.(
                             target.documentId,
@@ -758,6 +759,9 @@ export const cloudPluginCatchUpMethods = {
                                     false
                                 );
                             }
+                            if (reachedTail.has(target.documentId)) {
+                                reachedTargets.push(target);
+                            }
                             if (hadAgain || !reachedTail.has(target.documentId)) {
                                 const glyphId = glyphIdFromDocumentId(
                                     target.documentId
@@ -770,11 +774,53 @@ export const cloudPluginCatchUpMethods = {
                     }
                     if (
                         sameBridge &&
+                        this._activeAssetId === assetId &&
+                        reachedTargets.length
+                    ) {
+                        const workingSetBatch =
+                            bridge.hasSparseWorkingSet?.() === true
+                                ? {
+                                      ids: new Set<string>(
+                                          bridge.listSparseWorkingGlyphIds?.() ??
+                                              []
+                                      ),
+                                      dirty: false
+                                  }
+                                : null;
+                        const retryIds: string[] = [];
+                        for (const target of reachedTargets) {
+                            try {
+                                cloudPluginCatchUpMethods._settleOneGlyphCatchUp.call(
+                                    this,
+                                    bridge,
+                                    target,
+                                    reachedTail,
+                                    retryIds,
+                                    workingSetBatch
+                                );
+                            } catch (error) {
+                                cloudPluginCatchUpMethods._surfaceCatchUpFailure.call(
+                                    this,
+                                    error
+                                );
+                            }
+                        }
+                        if (workingSetBatch?.dirty) {
+                            bridge.replaceSparseWorkingGlyphIds?.([
+                                ...workingSetBatch.ids
+                            ]);
+                        }
+                        for (const retryId of retryIds) {
+                            reenqueueIds.push(retryId);
+                        }
+                    }
+                    if (
+                        sameBridge &&
                         reenqueueIds.length &&
                         this._liveSession &&
                         this._activeAssetId === assetId
                     ) {
-                        this._enqueueGlyphCatchUp(reenqueueIds, {
+                        this._enqueueGlyphCatchUp([...new Set(reenqueueIds)], {
                             includeUnloaded: true
                         });
                     }

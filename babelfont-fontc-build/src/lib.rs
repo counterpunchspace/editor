@@ -2354,37 +2354,51 @@ fn try_patch_filtered_font_cache_from_shared(
     .unwrap_or(false)
 }
 
-/// CW-05 / CW-39 / CW-41 / CW-91: snapshot pinned closure keys sequentially before
-/// locking `LAYOUT_CLOSURE_CACHE` so no two cache mutexes overlap, then evict
-/// non-pinned closure entries (and `pinned_main` when its closure intersects
-/// `changed_glyphs`).
-fn evict_non_pinned_layout_closures_for_glyphs(
-    changed_glyphs: &[String],
-    evict_pinned_main: bool,
-) {
+/// CW-05 / CW-39 / CW-41 / CW-91 / CW-96: snapshot pinned closure keys sequentially
+/// before locking `LAYOUT_CLOSURE_CACHE` so no two cache mutexes overlap, then evict
+/// non-pinned closure entries (and pinned main/debug/preview entries when
+/// `evict_pinned && intersects`).
+fn evict_non_pinned_layout_closures_for_glyphs(changed_glyphs: &[String], evict_pinned: bool) {
     let pinned_main = lock_unpoisoned(&LAST_LAYOUT_CLOSURE_CACHE_KEY).clone();
     let pinned_debug = lock_unpoisoned(&LAST_DEBUG_LAYOUT_CLOSURE_CACHE_KEY).clone();
     let pinned_preview = lock_unpoisoned(&LAST_PREVIEW_LAYOUT_CLOSURE_CACHE_KEY).clone();
-    let mut evicted_pinned_main = false;
+    let mut evicted_main = false;
+    let mut evicted_debug = false;
+    let mut evicted_preview = false;
     let mut closure_cache = lock_unpoisoned(&LAYOUT_CLOSURE_CACHE);
     closure_cache.retain(|key, glyphs| {
         let intersects = glyphs
             .iter()
             .any(|g| changed_glyphs.iter().any(|c| c == g));
-        if pinned_main.as_deref() == Some(key.as_str()) {
-            if evict_pinned_main && intersects {
-                evicted_pinned_main = true;
+        let is_main = pinned_main.as_deref() == Some(key.as_str());
+        let is_debug = pinned_debug.as_deref() == Some(key.as_str());
+        let is_preview = pinned_preview.as_deref() == Some(key.as_str());
+        if is_main || is_debug || is_preview {
+            if evict_pinned && intersects {
+                if is_main {
+                    evicted_main = true;
+                }
+                if is_debug {
+                    evicted_debug = true;
+                }
+                if is_preview {
+                    evicted_preview = true;
+                }
                 return false;
             }
             return true;
         }
-        let is_other_pinned = pinned_debug.as_deref() == Some(key.as_str())
-            || pinned_preview.as_deref() == Some(key.as_str());
-        is_other_pinned || !intersects
+        !intersects
     });
     drop(closure_cache);
-    if evicted_pinned_main {
+    if evicted_main {
         *lock_unpoisoned(&LAST_LAYOUT_CLOSURE_CACHE_KEY) = None;
+    }
+    if evicted_debug {
+        *lock_unpoisoned(&LAST_DEBUG_LAYOUT_CLOSURE_CACHE_KEY) = None;
+    }
+    if evicted_preview {
+        *lock_unpoisoned(&LAST_PREVIEW_LAYOUT_CLOSURE_CACHE_KEY) = None;
     }
     *lock_unpoisoned(&LAST_PRIMED_CLOSURE_SUBSET_CACHE) = None;
 }
@@ -2690,6 +2704,19 @@ pub fn sync_shared_font_on_worker(
                     closure_invalidated = true;
                 }
             }
+        } else if !subset_cleared
+            && subset_cache_was_warm
+            && (!shared.header.features.features.is_empty()
+                || !shared.header.features.prefixes.is_empty())
+        {
+            // CW-95: Conservative invalidation when GSUB_CLOSURE_GRAPH_CACHE is cold
+            // and the font carries features/prefixes, so newly hydrated GSUB targets
+            // cannot be missed by a warm subset cache.
+            *lock_unpoisoned(&SUBSET_FONT_CACHE) = None;
+            SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
+            subset_cleared = true;
+            clear_layout_closure_caches();
+            closure_invalidated = true;
         }
     }
 
@@ -3063,6 +3090,18 @@ fn collect_fea_parse_universe_names_from_json(
     }
 }
 
+fn collect_catalog_entry_name_from_any_map(
+    map: &HashMap<String, yrs::Any>,
+    names: &mut HashSet<String>,
+) {
+    if matches!(map.get("deleted"), Some(yrs::Any::Bool(true))) {
+        return;
+    }
+    if let Some(yrs::Any::String(name)) = map.get("name") {
+        names.insert(name.to_string());
+    }
+}
+
 fn collect_catalog_entry_name_from_yrs<T: ReadTxn>(
     entry: yrs::types::Value,
     txn: &T,
@@ -3087,12 +3126,7 @@ fn collect_catalog_entry_name_from_yrs<T: ReadTxn>(
             }
         }
         yrs::types::Value::Any(yrs::Any::Map(map)) => {
-            if matches!(map.get("deleted"), Some(yrs::Any::Bool(true))) {
-                return;
-            }
-            if let Some(yrs::Any::String(name)) = map.get("name") {
-                names.insert(name.to_string());
-            }
+            collect_catalog_entry_name_from_any_map(&map, names);
         }
         _ => {}
     }
@@ -3100,57 +3134,50 @@ fn collect_catalog_entry_name_from_yrs<T: ReadTxn>(
 
 fn collect_fea_parse_universe_names_from_ydoc(names: &mut HashSet<String>) {
     let core_guard = lock_unpoisoned(&Y_DOC);
-    if let Some(core) = core_guard.as_ref() {
-        let txn = core.transact();
-        if let Some(font_map) = txn.get_map("font") {
-            if let Some(order_val) = font_map.get(&txn, "glyphOrder") {
-                match order_val {
-                    yrs::types::Value::YArray(order) => {
-                        for item in order.iter(&txn) {
-                            match item {
-                                yrs::types::Value::Any(yrs::Any::String(name)) => {
-                                    names.insert(name.to_string());
-                                }
-                                yrs::types::Value::YText(text) => {
-                                    names.insert(text.get_string(&txn));
-                                }
-                                _ => {}
-                            }
-                        }
+    let Some(core) = core_guard.as_ref() else {
+        return;
+    };
+    let txn = core.transact();
+    let Some(font_map) = txn.get_map("font") else {
+        return;
+    };
+    match font_map.get(&txn, "glyphOrder") {
+        Some(yrs::types::Value::YArray(order)) => {
+            for item in order.iter(&txn) {
+                match item {
+                    yrs::types::Value::Any(yrs::Any::String(name)) => {
+                        names.insert(name.to_string());
                     }
-                    yrs::types::Value::Any(yrs::Any::Array(order)) => {
-                        for item in order.iter() {
-                            if let yrs::Any::String(name) = item {
-                                names.insert(name.to_string());
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(catalog_val) = font_map.get(&txn, "glyphCatalog") {
-                match catalog_val {
-                    yrs::types::Value::YMap(catalog) => {
-                        for (_, entry) in catalog.iter(&txn) {
-                            collect_catalog_entry_name_from_yrs(entry, &txn, names);
-                        }
-                    }
-                    yrs::types::Value::Any(yrs::Any::Map(catalog)) => {
-                        for entry in catalog.values() {
-                            if let yrs::Any::Map(map) = entry {
-                                if matches!(map.get("deleted"), Some(yrs::Any::Bool(true))) {
-                                    continue;
-                                }
-                                if let Some(yrs::Any::String(name)) = map.get("name") {
-                                    names.insert(name.to_string());
-                                }
-                            }
-                        }
+                    yrs::types::Value::YText(text) => {
+                        names.insert(text.get_string(&txn));
                     }
                     _ => {}
                 }
             }
         }
+        Some(yrs::types::Value::Any(yrs::Any::Array(order))) => {
+            for item in order.iter() {
+                if let yrs::Any::String(name) = item {
+                    names.insert(name.to_string());
+                }
+            }
+        }
+        _ => {}
+    }
+    match font_map.get(&txn, "glyphCatalog") {
+        Some(yrs::types::Value::YMap(catalog)) => {
+            for (_, entry) in catalog.iter(&txn) {
+                collect_catalog_entry_name_from_yrs(entry, &txn, names);
+            }
+        }
+        Some(yrs::types::Value::Any(yrs::Any::Map(catalog))) => {
+            for entry in catalog.values() {
+                if let yrs::Any::Map(map) = entry {
+                    collect_catalog_entry_name_from_any_map(map, names);
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -13243,20 +13270,23 @@ struct BinaryFontChildrenRequest {
     limit: usize,
 }
 
+fn parse_debug_font_request<T: serde::de::DeserializeOwned>(
+    request_json: &str,
+    label: &str,
+) -> Result<T, JsValue> {
+    if request_json.len() > MAX_REQUEST_BYTES {
+        return Err(JsValue::from_str(&format!("{label} is too large")));
+    }
+    serde_json::from_str(request_json)
+        .map_err(|error| JsValue::from_str(&format!("invalid {label}: {error}")))
+}
+
 /// Inspect a previously compiled debug font by stable hash and return compact
 /// deterministic JSON values in the same order as the requested paths.
 #[wasm_bindgen]
 pub fn inspect_debug_cached_font(font_hash: &str, request_json: &str) -> Result<String, JsValue> {
-    if request_json.len() > MAX_REQUEST_BYTES {
-        return Err(JsValue::from_str(
-            "binary font inspection request is too large",
-        ));
-    }
-
     let request: BinaryFontInspectionRequest =
-        serde_json::from_str(request_json).map_err(|error| {
-            JsValue::from_str(&format!("invalid binary font inspection request: {error}"))
-        })?;
+        parse_debug_font_request(request_json, "binary font inspection request")?;
     if request.paths.len() > MAX_QUERY_COUNT {
         return Err(JsValue::from_str("inspection query limit exceeded"));
     }
@@ -13266,10 +13296,10 @@ pub fn inspect_debug_cached_font(font_hash: &str, request_json: &str) -> Result<
         .iter()
         .map(|path| font_introspection::parse_path(path))
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| JsValue::from_str(&error.to_string()))?;
+        .map_err(err_to_js)?;
     let bytes = get_debug_cached_font_bytes_arc(font_hash)?;
     font_introspection::inspect_font_bytes_json(&bytes, request.font_index, &paths)
-        .map_err(|error| JsValue::from_str(&error.to_string()))
+        .map_err(err_to_js)
 }
 
 /// List the immediate children beneath a supported binary-font collection path.
@@ -13278,16 +13308,8 @@ pub fn list_debug_cached_font_children(
     font_hash: &str,
     request_json: &str,
 ) -> Result<String, JsValue> {
-    if request_json.len() > MAX_REQUEST_BYTES {
-        return Err(JsValue::from_str(
-            "binary font child-list request is too large",
-        ));
-    }
-
     let request: BinaryFontChildrenRequest =
-        serde_json::from_str(request_json).map_err(|error| {
-            JsValue::from_str(&format!("invalid binary font child-list request: {error}"))
-        })?;
+        parse_debug_font_request(request_json, "binary font child-list request")?;
     let limit = if request.limit == 0 {
         MAX_LIST_SIZE
     } else {
@@ -13296,7 +13318,7 @@ pub fn list_debug_cached_font_children(
 
     let bytes = get_debug_cached_font_bytes_arc(font_hash)?;
     font_introspection::list_font_children_json(&bytes, request.font_index, &request.path, limit)
-        .map_err(|error| JsValue::from_str(&error.to_string()))
+        .map_err(err_to_js)
 }
 
 /// Compile the current cached font, store its bytes in the debug cache, and
@@ -32949,5 +32971,75 @@ mod tests {
         let a = pf.glyphs.get("A").unwrap();
         assert_eq!(a.layers.len(), 1, "background layer must be stripped");
         assert!(a.layers[0].shapes.is_empty(), "non-subtraction path must be stripped");
+    }
+
+    #[test]
+    fn cw95_and_cw96_cold_gsub_graph_invalidates_subset_and_evicts_pinned_debug_preview() {
+        let _guard = clear_font_cache();
+        let mut font = babelfont::Font::new();
+        let mut m = babelfont::Master::new("Regular", "M1", babelfont::DesignLocation::new());
+        m.id = "M1".to_string();
+        font.masters.push(m);
+        let fea_code = serde_json::from_value(serde_json::json!({
+            "code": "sub f i by f_i;\n",
+            "automatic": false
+        }))
+        .unwrap();
+        font.features.features.push((SmolStr::new("liga"), fea_code));
+
+        let make_glyph = |name: &str| {
+            let mut g = babelfont::Glyph::new(name);
+            let mut l = babelfont::Layer::new(500.0);
+            l.id = Some("M1".to_string());
+            l.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+            g.layers.push(l);
+            g
+        };
+        let g_f = make_glyph("f");
+        let g_fi = make_glyph("f_i");
+        font.glyphs.push(g_f.clone());
+
+        // GSUB_CLOSURE_GRAPH_CACHE is intentionally cold (None).
+        *lock_unpoisoned(&GSUB_CLOSURE_GRAPH_CACHE) = None;
+        let subset_epoch = SUBSET_CACHE_EPOCH.load(Ordering::Relaxed);
+        *lock_unpoisoned(&SUBSET_FONT_CACHE) =
+            Some(("f".to_string(), subset_epoch, Arc::new(font.clone())));
+        SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(subset_epoch, Ordering::Relaxed);
+
+        let mut header = font;
+        header.glyphs = babelfont::GlyphList::default();
+        let mut g_idx = HashMap::new();
+        g_idx.insert(SmolStr::new("f"), 0);
+        g_idx.insert(SmolStr::new("f_i"), 1);
+        let shared = counterpunch_core::doc_store::SharedUnifiedFont {
+            header: Arc::new(header),
+            glyphs: vec![Arc::new(g_f), Arc::new(g_fi)],
+            glyph_index: Arc::new(g_idx),
+            glyph_universe: Arc::new(vec![SmolStr::new("f"), SmolStr::new("f_i")]),
+            revision: 2,
+        };
+        crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(shared)));
+        let _ = sync_shared_font_on_worker(r#"["f_i"]"#, false);
+        crate::model_bridge::SHARED_ACTIVE_FONT.store(None);
+
+        assert!(
+            lock_unpoisoned(&SUBSET_FONT_CACHE).is_none(),
+            "CW-95: cold GSUB graph with features + newly present glyph must clear SUBSET_FONT_CACHE"
+        );
+        assert_eq!(SUBSET_FONT_CACHE_BUILT_AT_EPOCH.load(Ordering::Relaxed), 0);
+
+        // CW-96: evict_pinned=true also evicts intersecting pinned_debug and pinned_preview.
+        {
+            let mut closures = lock_unpoisoned(&LAYOUT_CLOSURE_CACHE);
+            closures.insert("dbg-key".to_string(), vec!["a".to_string(), "f_i".to_string()]);
+            closures.insert("prv-key".to_string(), vec!["b".to_string(), "f_i".to_string()]);
+        }
+        *lock_unpoisoned(&LAST_DEBUG_LAYOUT_CLOSURE_CACHE_KEY) = Some("dbg-key".to_string());
+        *lock_unpoisoned(&LAST_PREVIEW_LAYOUT_CLOSURE_CACHE_KEY) = Some("prv-key".to_string());
+        evict_non_pinned_layout_closures_for_glyphs(&["f_i".to_string()], true);
+        assert!(!lock_unpoisoned(&LAYOUT_CLOSURE_CACHE).contains_key("dbg-key"));
+        assert!(!lock_unpoisoned(&LAYOUT_CLOSURE_CACHE).contains_key("prv-key"));
+        assert!(lock_unpoisoned(&LAST_DEBUG_LAYOUT_CLOSURE_CACHE_KEY).is_none());
+        assert!(lock_unpoisoned(&LAST_PREVIEW_LAYOUT_CLOSURE_CACHE_KEY).is_none());
     }
 }
