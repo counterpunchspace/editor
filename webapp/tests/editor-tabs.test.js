@@ -347,4 +347,109 @@ describe('EditorTabsController', () => {
         expect(controller.getTabs()).toHaveLength(1);
         expect(controller.closeTab(tab1Id)).toBe(false);
     });
+
+    test('CT-56/CT-57/CT-58/PM-96/PM-98/PM-104: read-only guard, retry on false, cloud passive skip, pendingMarkDirty OR, reconcile IDs, closeTab focusCanvas', () => {
+        jest.useFakeTimers();
+        const prevFontManager = window.fontManager;
+        const prevCloudPlugin = window.cloudPlugin;
+        try {
+            // PM-98: reconcile never assigns duplicate IDs when later tabs keep existing IDs
+            const reconciled = readTabsFromFontFormatSpecific({
+                [COUNTERPUNCH_TABS_FORMAT_KEY]: {
+                    version: 1,
+                    activeTabId: 'tab-2',
+                    tabs: [
+                        { id: 'tab-1', text: 'Old', layout: {} },
+                        { id: 'tab-2', text: 'KeepMe', layout: {} }
+                    ]
+                },
+                [GLYPHS_DISPLAY_STRINGS_KEY]: ['NewOne', 'KeepMe']
+            });
+            const ids = reconciled.doc.tabs.map((t) => t.id);
+            expect(new Set(ids).size).toBe(ids.length);
+
+            const { host, textRunEditor } = createMockHost('Init');
+            const canvasFocus = jest.fn();
+            host.canvas = { focus: canvasFocus };
+            const controller = new EditorTabsController(host);
+            controller.loadFromFont(null, { fallbackText: 'Init' });
+
+            // CT-56: read-only engine skips sync; throw never falls back to fontManager.setFormatSpecific
+            const setFormatSpecific = jest.fn();
+            window.fontManager = { setFormatSpecific };
+            window.patchSyncEngine = {
+                isReadOnly: () => true,
+                syncEditorTabsFormatSpecific: jest.fn(() => true)
+            };
+            textRunEditor.textBuffer = 'Edited';
+            expect(controller.flushToFont({ markDirty: true })).toBe(false);
+            expect(
+                window.patchSyncEngine.syncEditorTabsFormatSpecific
+            ).not.toHaveBeenCalled();
+            expect(setFormatSpecific).not.toHaveBeenCalled();
+
+            window.patchSyncEngine = {
+                isReadOnly: () => false,
+                syncEditorTabsFormatSpecific: jest.fn(() => {
+                    throw new Error('blocked');
+                })
+            };
+            expect(controller.flushToFont({ markDirty: true })).toBe(false);
+            expect(setFormatSpecific).not.toHaveBeenCalled();
+
+            // CT-57: returning false from syncEditorTabsFormatSpecific does not advance signature and reschedules
+            let allowSync = false;
+            window.patchSyncEngine = {
+                isReadOnly: () => false,
+                syncEditorTabsFormatSpecific: jest.fn(() => allowSync)
+            };
+            expect(controller.flushToFont({ markDirty: true })).toBe(false);
+            allowSync = true;
+            jest.advanceTimersByTime(900);
+            expect(
+                window.patchSyncEngine.syncEditorTabsFormatSpecific
+            ).toHaveBeenCalledTimes(2);
+
+            // CT-58: passive (markDirty: false) writes are skipped on cloud-backed fonts
+            window.fontManager = {
+                currentFont: { isCloudBacked: () => true },
+                setFormatSpecific
+            };
+            window.patchSyncEngine.syncEditorTabsFormatSpecific.mockClear();
+            textRunEditor.textBuffer = 'CloudPassive';
+            expect(controller.flushToFont({ markDirty: false })).toBe(false);
+            expect(
+                window.patchSyncEngine.syncEditorTabsFormatSpecific
+            ).not.toHaveBeenCalled();
+            expect(controller.flushToFont({ markDirty: true })).toBe(true);
+            expect(
+                window.patchSyncEngine.syncEditorTabsFormatSpecific
+            ).toHaveBeenCalledTimes(1);
+
+            // PM-96: pendingMarkDirty ORs dirty=true with subsequent passive viewport schedule
+            window.fontManager = { setFormatSpecific };
+            window.patchSyncEngine.syncEditorTabsFormatSpecific.mockClear();
+            textRunEditor.textBuffer = 'DirtyThenPan';
+            controller.scheduleSyncToFont({ markDirty: true });
+            controller.scheduleSyncToFont({ markDirty: false });
+            jest.advanceTimersByTime(900);
+            expect(
+                window.patchSyncEngine.syncEditorTabsFormatSpecific
+            ).toHaveBeenCalledWith(expect.any(Object), expect.any(Array), {
+                markDirty: true
+            });
+
+            // PM-104: closeTab(..., { focusCanvas: false }) does not steal focus from open menu
+            const extra = controller.createTab('Extra');
+            canvasFocus.mockClear();
+            expect(controller.closeTab(extra.id, { focusCanvas: false })).toBe(
+                true
+            );
+            expect(canvasFocus).not.toHaveBeenCalled();
+        } finally {
+            window.fontManager = prevFontManager;
+            window.cloudPlugin = prevCloudPlugin;
+            jest.useRealTimers();
+        }
+    });
 });

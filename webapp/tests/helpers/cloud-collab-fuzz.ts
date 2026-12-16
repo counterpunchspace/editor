@@ -1454,6 +1454,9 @@ export async function readFuzzConvergeState(
                                         k !== 'space.counterpunch.cloud' &&
                                         k !==
                                             'org.context.fonteditor.display_string' &&
+                                        k !== 'com.counterpunch.tabs' &&
+                                        k !==
+                                            'com.schriftgestalt.Glyphs.displayStrings' &&
                                         rawFs[k] !== null
                                 )
                                 .sort();

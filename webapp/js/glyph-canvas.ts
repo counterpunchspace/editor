@@ -1696,6 +1696,22 @@ class GlyphCanvas {
     private _fontModelSyncRafId: number | null = null;
     _lastCompiledAxesSignature: string | null = null;
     _lastCompiledSubsetKey: string | null = null;
+    private handleQaCorpusReady = (): void => {
+        this.updatePropertyPanel();
+    };
+    private handlePathFillOpacityChanged = (): void => {
+        this.render();
+    };
+    private handlePreviewSplitChanged = (): void => {
+        if (isStartupStateReady()) {
+            this.editorTabs?.onUserTabContentOrLayoutChanged();
+        }
+    };
+    private handleGlyphCanvasViewportChanged = (): void => {
+        if (isStartupStateReady()) {
+            this.editorTabs?.onUserViewportChanged();
+        }
+    };
     private handleFontModelSync = (): void => {
         this.invalidateTextModeKerningOverlayCache();
         this.scheduleSparseTextCompileIfNeeded();
@@ -1777,22 +1793,19 @@ class GlyphCanvas {
         );
         // Set up event listeners
         this.setupEventListeners();
-        window.addEventListener(QA_CORPUS_READY_EVENT, () => {
-            this.updatePropertyPanel();
-        });
-        window.addEventListener(PATH_FILL_OPACITY_CHANGED_EVENT, () => {
-            this.render();
-        });
-        window.addEventListener('previewSplitChanged', () => {
-            if (isStartupStateReady()) {
-                this.editorTabs?.onUserTabContentOrLayoutChanged();
-            }
-        });
-        window.addEventListener('glyphCanvasViewportChanged', () => {
-            if (isStartupStateReady()) {
-                this.editorTabs?.onUserViewportChanged();
-            }
-        });
+        window.addEventListener(QA_CORPUS_READY_EVENT, this.handleQaCorpusReady);
+        window.addEventListener(
+            PATH_FILL_OPACITY_CHANGED_EVENT,
+            this.handlePathFillOpacityChanged
+        );
+        window.addEventListener(
+            'previewSplitChanged',
+            this.handlePreviewSplitChanged
+        );
+        window.addEventListener(
+            'glyphCanvasViewportChanged',
+            this.handleGlyphCanvasViewportChanged
+        );
         // Initial render
         this.previewSplit?.restore();
         this.render();
@@ -11652,6 +11665,25 @@ class GlyphCanvas {
             'editorPreviewAreaChanged',
             this.handlePreviewAreaChanged
         );
+        window.removeEventListener(
+            QA_CORPUS_READY_EVENT,
+            this.handleQaCorpusReady
+        );
+        window.removeEventListener(
+            PATH_FILL_OPACITY_CHANGED_EVENT,
+            this.handlePathFillOpacityChanged
+        );
+        window.removeEventListener(
+            'previewSplitChanged',
+            this.handlePreviewSplitChanged
+        );
+        window.removeEventListener(
+            'glyphCanvasViewportChanged',
+            this.handleGlyphCanvasViewportChanged
+        );
+        this.editorTabs?.reset();
+        this.editorTabs = null;
+        (this.renderer as { destroy?: () => void } | null)?.destroy?.();
         this.endTextModeKerningHandleDrag();
         this.pointerMoves.cancel();
         this.textModeKerningWrites.cancel();

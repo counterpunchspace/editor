@@ -3820,4 +3820,66 @@ describe('Cycle 50 M49 state-machine oracle & compile-readiness checks (FG-3 / F
             staticGlyph.stations.Mmid.paths[0].decomposedNegativeDet
         ).toBeUndefined();
     });
+
+    it('FH-47: modelContours forwards node.format_specific pen points into expand_stroked_paths_json', () => {
+        const penPointsFs = {
+            'com.schriftgestalt.Glyphs.userData': {
+                penPoints: [
+                    {
+                        t: 0.5,
+                        width: 110,
+                        height: 40,
+                        angle: 20,
+                        strokePos: 0.5,
+                        progIn: 0.6,
+                        progOut: 1.4
+                    },
+                    { t: 1, width: 85 }
+                ]
+            }
+        };
+        const baseNodes = [
+            { x: 100, y: 100, nodetype: 'Move' },
+            { x: 160, y: 360, nodetype: 'OffCurve' },
+            { x: 340, y: 360, nodetype: 'OffCurve' },
+            { x: 400, y: 100, nodetype: 'Curve', format_specific: penPointsFs }
+        ];
+        const strokeFs = {
+            'com.schriftgestalt.Glyphs.attr': {
+                strokeWidth: 30,
+                strokeCapStart: 2,
+                strokeCapEnd: 2,
+                strokeJoin: 2
+            }
+        };
+        let capturedPathsJson = null;
+        jest.isolateModules(() => {
+            jest.doMock('../wasm-dist-node/babelfont_fontc_web', () => ({
+                expand_stroked_paths_json: jest.fn((pathsJson) => {
+                    capturedPathsJson = pathsJson;
+                    return JSON.stringify([
+                        {
+                            closed: true,
+                            nodes: [
+                                { x: 0, y: 0, nodetype: 'Line' },
+                                { x: 200, y: 0, nodetype: 'Line' },
+                                { x: 200, y: 100, nodetype: 'Line' },
+                                { x: 0, y: 100, nodetype: 'Line' }
+                            ]
+                        }
+                    ]);
+                })
+            }));
+            const isolated = require('./helpers/fuzz-binary-checks');
+            const contours = isolated.modelContours([
+                { closed: false, nodes: baseNodes, format_specific: strokeFs }
+            ]);
+            expect(contours).toHaveLength(1);
+            expect(Math.abs(contours[0].area)).toBeCloseTo(20000, 1);
+        });
+        expect(capturedPathsJson).not.toBeNull();
+        const forwarded = JSON.parse(capturedPathsJson);
+        expect(forwarded[0].nodes[0].format_specific).toBeUndefined();
+        expect(forwarded[0].nodes[3].format_specific).toEqual(penPointsFs);
+    });
 });

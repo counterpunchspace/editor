@@ -113,6 +113,8 @@ export function catalogEntriesForDepsParse(
         metaRevision = getRustDocMetaRevision(docHandle);
         topologyRevision = getRustDocTopologyRevision(docHandle);
         if (
+            metaRevision > 0 &&
+            topologyRevision > 0 &&
             catalogEntriesMemo &&
             catalogEntriesMemo.docHandle === docHandle &&
             catalogEntriesMemo.metaRevision === metaRevision &&
@@ -155,7 +157,9 @@ export function catalogEntriesForDepsParse(
         docHandle !== null &&
         docHandle > 0 &&
         metaRevision !== null &&
-        topologyRevision !== null
+        metaRevision > 0 &&
+        topologyRevision !== null &&
+        topologyRevision > 0
     ) {
         catalogEntriesMemo = {
             docHandle,
@@ -1268,7 +1272,7 @@ export function afdkoFeatureCodeFromFontJson(
         docHandle !== null && docHandle > 0
             ? getRustDocMetaRevision(docHandle)
             : null;
-    if (docHandle !== null && metaRevision !== null) {
+    if (docHandle !== null && metaRevision !== null && metaRevision > 0) {
         const hit = afdkoFeatureCodeCache.get(docHandle);
         if (hit && hit.metaRevision === metaRevision) {
             return hit.code;
@@ -1276,7 +1280,7 @@ export function afdkoFeatureCodeFromFontJson(
     }
     const features = fontJson.features;
     if (typeof features === 'string') {
-        if (docHandle !== null && metaRevision !== null) {
+        if (docHandle !== null && metaRevision !== null && metaRevision > 0) {
             afdkoFeatureCodeCache.set(docHandle, {
                 metaRevision,
                 code: features
@@ -1328,7 +1332,7 @@ export function afdkoFeatureCodeFromFontJson(
         parts.push(`feature ${tag} {\n${code}\n} ${tag};\n`);
     }
     const code = parts.join('');
-    if (docHandle !== null && metaRevision !== null) {
+    if (docHandle !== null && metaRevision !== null && metaRevision > 0) {
         afdkoFeatureCodeCache.set(docHandle, { metaRevision, code });
         if (afdkoFeatureCodeCache.size > 8) {
             const oldest = afdkoFeatureCodeCache.keys().next().value;
@@ -1483,6 +1487,7 @@ function resolveSeedCatalogTables(fontJson: Record<string, unknown>): {
     if (
         docHandle !== null &&
         metaRevision !== null &&
+        metaRevision > 0 &&
         seedCatalogMemo &&
         seedCatalogMemo.docHandle === docHandle &&
         seedCatalogMemo.metaRevision === metaRevision
@@ -1504,7 +1509,7 @@ function resolveSeedCatalogTables(fontJson: Record<string, unknown>): {
         nameToId,
         codepointIndex: owned.codepointIndex
     };
-    if (docHandle !== null && metaRevision !== null) {
+    if (docHandle !== null && metaRevision !== null && metaRevision > 0) {
         seedCatalogMemo = { docHandle, metaRevision, ...result };
     }
     return result;

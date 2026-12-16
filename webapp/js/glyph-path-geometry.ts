@@ -17,13 +17,25 @@ function composeTransforms(...transforms: number[][]): number[] {
     );
 }
 
+function cloneNonEmptyFormatSpecific(
+    fs: unknown
+): Record<string, unknown> | undefined {
+    if (!fs || typeof fs !== 'object' || Array.isArray(fs)) return undefined;
+    if (Object.keys(fs as Record<string, unknown>).length === 0)
+        return undefined;
+    return JSON.parse(JSON.stringify(fs)) as Record<string, unknown>;
+}
+
 function transformNode(node: Unsafe, transform: number[]): Unsafe {
     const transformed = transformPointWithAffine(transform, node.x, node.y);
-    return {
+    const clonedFs = cloneNonEmptyFormatSpecific(node.format_specific);
+    const result: Unsafe = {
         ...node,
         x: transformed.x,
         y: transformed.y
     };
+    if (clonedFs !== undefined) result.format_specific = clonedFs;
+    return result;
 }
 
 export function createIdentityAffine(): [
@@ -807,7 +819,11 @@ function componentDataOf(shape: Unsafe): Unsafe | null {
 
 function pathDataOf(
     shape: Unsafe
-): { nodes: Unsafe[]; closed: boolean } | null {
+): {
+    nodes: Unsafe[];
+    closed: boolean;
+    format_specific?: Record<string, unknown>;
+} | null {
     if (!shape || typeof shape !== 'object') {
         return null;
     }
@@ -825,7 +841,10 @@ function pathDataOf(
     }
     return {
         nodes,
-        closed: wrapped.closed !== false
+        closed: wrapped.closed !== false,
+        ...(wrapped.format_specific !== undefined
+            ? { format_specific: wrapped.format_specific }
+            : {})
     };
 }
 
@@ -906,11 +925,17 @@ export function flattenShapesToPaths(
         if (!pathData) {
             continue;
         }
+        const clonedPathFs = cloneNonEmptyFormatSpecific(
+            pathData.format_specific
+        );
         flattened.push({
             nodes: pathData.nodes.map((node) =>
                 transformNode(node, parentTransform)
             ),
-            closed: pathData.closed
+            closed: pathData.closed,
+            ...(clonedPathFs !== undefined
+                ? { format_specific: clonedPathFs }
+                : {})
         });
     }
 
@@ -977,10 +1002,16 @@ export function cloneNodeData<T extends Babelfont.Node>(
     node: T,
     overrides: Partial<T> = {}
 ): T {
-    return {
+    const merged = {
         ...node,
         ...overrides
     };
+    const fs = (merged as { format_specific?: unknown }).format_specific;
+    if (fs && typeof fs === 'object' && !Array.isArray(fs)) {
+        (merged as { format_specific?: Record<string, unknown> }).format_specific =
+            JSON.parse(JSON.stringify(fs)) as Record<string, unknown>;
+    }
+    return merged;
 }
 
 function midpoint(left: SegmentPoint, right: SegmentPoint): SegmentPoint {

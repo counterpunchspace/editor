@@ -259,6 +259,12 @@ export const writeNodePosition = (
     const pk = encodePackedXY(x, y);
     if (yMapGet(pos, id) !== pk) pos.set(id, pk);
 };
+const normalizedNodeFormatSpecificJson = (v: unknown): string => {
+    if (!isPlainObject(v)) return '';
+    const keys = Object.keys(v);
+    if (keys.length === 0) return '';
+    return J(v);
+};
 export const topologyEqualsForNodes = (
     a: unknown[],
     next: unknown[]
@@ -273,7 +279,10 @@ export const topologyEqualsForNodes = (
             p.id === n.id &&
             typeof n.nodetype === 'string' &&
             p.nodetype === n.nodetype &&
-            (p.smooth === true) === (n.smooth === true)
+            (p.smooth === true) === (n.smooth === true) &&
+            (p.format_specific === n.format_specific ||
+                normalizedNodeFormatSpecificJson(p.format_specific) ===
+                    normalizedNodeFormatSpecificJson(n.format_specific))
         );
     });
 export const normalizeValueForYDocWrite = (v: unknown): unknown => {

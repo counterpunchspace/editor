@@ -157,7 +157,11 @@ impl CompiledTtfOverlayKind {
         will_overwrite_gpos: bool,
     ) -> bool {
         match (self, dirty_glyph_names) {
-            (Self::Clean, _) | (Self::PreviewKerning, None) => true,
+            (Self::Clean, _) => true,
+            // CW-110: A `PreviewKerning` TTF carries transient kerning GPOS; only allow
+            // reuse when the caller is about to overwrite GPOS (never on empty-overlay
+            // verbatim reuse).
+            (Self::PreviewKerning, None) => will_overwrite_gpos,
             (Self::PreviewKerning, Some(_))
             | (Self::PreviewOutlines { .. }, None)
             | (Self::PreviewAnchorOutlines { .. }, None) => false,
@@ -12464,12 +12468,14 @@ fn compile_preview_cached_font_from_last_layout_closure_with_options_and_flags(
                 &closure_subset,
             )?;
             let current_compile_fp = options_compile_fingerprint(&compilation_options);
-            let cached_base_ttf = lookup_patchable_ttf_base(
+            // CW-110: Kerning preview overwrites GPOS verbatim, so pass `will_overwrite_gpos = true`.
+            let cached_base_ttf = lookup_patchable_ttf_base_with_gpos_flag(
                 &prepared_subset_key,
                 current_base_epoch,
                 current_compile_fp,
                 None,
                 overlay_is_compile_filter,
+                true,
             );
             if let Some((base_ttf, base_glyph_order, _)) = cached_base_ttf {
                 if let Some(patched) = try_fast_patch_kerning_gpos(
@@ -12499,14 +12505,14 @@ fn compile_preview_cached_font_from_last_layout_closure_with_options_and_flags(
             ) {
                 return Ok(base_ttf.as_ref().clone());
             }
-            let (base_filtered_arc, _) = get_or_populate_filtered_base_font(
+            let (filtered, _) = take_or_build_filtered_base_font_owned(
                 &prepared_subset_key,
                 current_filter_epoch,
                 current_base_epoch,
                 &compilation_options,
                 &closure_subset,
             )?;
-            (*base_filtered_arc).clone()
+            filtered
         }
     };
     if !kerning_overlay_entries.is_empty() && preview_dirty_glyphs_for_cache.is_some() {
@@ -12661,6 +12667,50 @@ fn get_or_populate_filtered_base_font(
         font: Arc::clone(&arc),
     });
     Ok((arc, false))
+}
+
+/// CW-113: For empty-overlay compiles in `SHARED_MEMORY_UNIFIED_MODE`, take any
+/// matching `FILTERED_FONT_CACHE` entry out (or build directly without caching a
+/// duplicate `Arc` copy) so `fontc::generate_font` runs with at most 2 subset
+/// `babelfont::Font` copies (`SUBSET_FONT_CACHE` + owned compile input) instead
+/// of 3 (`SUBSET_FONT_CACHE` + `FILTERED_FONT_CACHE` + deep-cloned input).
+fn take_or_build_filtered_base_font_owned(
+    prepared_subset_key: &str,
+    current_filter_epoch: u64,
+    current_base_epoch: u64,
+    compilation_options: &CompilationOptions,
+    closure_subset: &[String],
+) -> Result<(babelfont::Font, bool), JsValue> {
+    if !crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.load(Ordering::Relaxed) {
+        let (arc, was_hit) = get_or_populate_filtered_base_font(
+            prepared_subset_key,
+            current_filter_epoch,
+            current_base_epoch,
+            compilation_options,
+            closure_subset,
+        )?;
+        return Ok((Arc::unwrap_or_clone(arc), was_hit));
+    }
+    {
+        let mut guard = lock_unpoisoned(&FILTERED_FONT_CACHE);
+        let hit = guard.as_ref().is_some_and(|entry| {
+            entry.subset_key == prepared_subset_key
+                && entry.filter_epoch == current_filter_epoch
+                && entry.cache_epoch == current_base_epoch
+                && filtered_font_options_compatible(entry, compilation_options)
+        });
+        if hit {
+            let entry = guard.take().unwrap();
+            return Ok((Arc::unwrap_or_clone(entry.font), true));
+        }
+        // Drop stale FILTERED_FONT_CACHE entry before building the new one.
+        *guard = None;
+    }
+    let base_subset = get_or_build_subset_font(prepared_subset_key, closure_subset)?;
+    let base_compile = prepare_compile_facing_font(Arc::unwrap_or_clone(base_subset), &[])?;
+    let mut filtered = apply_filter_pipeline_owned(base_compile, compilation_options, false)?;
+    sanitize_dangling_axis_references(&mut filtered);
+    Ok((filtered, false))
 }
 
 fn font_has_exported_anchors(font: &babelfont::Font) -> bool {
@@ -13096,7 +13146,8 @@ fn compile_cached_font_from_last_layout_closure_with_options(
     } else {
         // Check FILTERED_FONT_CACHE BEFORE fetching/cloning SUBSET_FONT_CACHE
         // so steady-state visual commits never waste a full subset Font clone.
-        let (filtered_arc, was_hit) = get_or_populate_filtered_base_font(
+        // CW-113: In unified mode, take/build owned without holding a 3rd copy in FILTERED_FONT_CACHE.
+        let (filtered_owned, was_hit) = take_or_build_filtered_base_font_owned(
             &prepared_subset_key,
             current_filter_epoch,
             current_cache_epoch,
@@ -13109,7 +13160,7 @@ fn compile_cached_font_from_last_layout_closure_with_options(
             if was_hit { "hit" } else { "miss" },
             current_perf_trace_suffix()
         ));
-        Arc::unwrap_or_clone(filtered_arc)
+        filtered_owned
     };
     drop(_filter_cache_span);
 
@@ -13571,41 +13622,108 @@ fn patch_editor_tabs_format_specific_in_font_cache(
     let Some(font_arc) = cache.as_mut() else {
         return;
     };
-    let font = Arc::make_mut(font_arc);
-    if let Some(val) = tabs {
-        font.format_specific
-            .insert(COUNTERPUNCH_TABS_FORMAT_KEY.to_string(), val);
+    // CW-109: Early-return before `Arc::make_mut` if both metadata values already match.
+    let tabs_changed = tabs.as_ref().is_some_and(|val| {
+        font_arc.format_specific.get(COUNTERPUNCH_TABS_FORMAT_KEY) != Some(val)
+    });
+    let display_strings_changed = display_strings.as_ref().is_some_and(|val| {
+        font_arc.format_specific.get(GLYPHS_DISPLAY_STRINGS_KEY) != Some(val)
+    });
+    if !tabs_changed && !display_strings_changed {
+        return;
     }
-    if let Some(val) = display_strings {
-        font.format_specific
-            .insert(GLYPHS_DISPLAY_STRINGS_KEY.to_string(), val);
+    let font = Arc::make_mut(font_arc);
+    if tabs_changed {
+        if let Some(val) = tabs {
+            font.format_specific
+                .insert(COUNTERPUNCH_TABS_FORMAT_KEY.to_string(), val);
+        }
+    }
+    if display_strings_changed {
+        if let Some(val) = display_strings {
+            font.format_specific
+                .insert(GLYPHS_DISPLAY_STRINGS_KEY.to_string(), val);
+        }
     }
 }
 
-/// Mirror `format_specific["com.counterpunch.tabs"]` into a format-native bag
-/// (`com.schriftgestalt.Glyphs.userData` for Glyphs or `norad.lib` for UFO /
-/// Designspace) right before serialization so tab data round-trips cleanly.
+/// CW-109: Combined single-clone (or zero-clone when owned/unchanged) helper for
+/// optional Glyphs save-format version override and mirroring
+/// `format_specific["com.counterpunch.tabs"]` into a format-native bag
+/// (`com.schriftgestalt.Glyphs.userData` for Glyphs or `norad.lib` for UFO / Designspace).
+fn prepare_font_for_source_save<'a>(
+    font: std::borrow::Cow<'a, babelfont::Font>,
+    bag_key: &str,
+    glyphs_save_version: Option<u8>,
+    mirror_tabs: bool,
+) -> std::borrow::Cow<'a, babelfont::Font> {
+    let target_version = glyphs_save_version.filter(|&v| v > 0);
+    let needs_version = target_version.is_some_and(|v| {
+        font.format_specific
+            .get(GLYPHS_SAVE_FORMAT_VERSION_KEY)
+            .and_then(|x| x.as_u64())
+            != Some(v as u64)
+    });
+    let needs_tabs = mirror_tabs
+        && font
+            .format_specific
+            .get(COUNTERPUNCH_TABS_FORMAT_KEY)
+            .is_some_and(|tabs_val| {
+                font.format_specific
+                    .get(bag_key)
+                    .and_then(|v| v.as_object())
+                    .and_then(|m| m.get(COUNTERPUNCH_TABS_FORMAT_KEY))
+                    != Some(tabs_val)
+            });
+    if !needs_version && !needs_tabs {
+        return font;
+    }
+    let mut owned = font.into_owned();
+    if let Some(v) = target_version.filter(|_| needs_version) {
+        owned.format_specific.insert(
+            GLYPHS_SAVE_FORMAT_VERSION_KEY.to_string(),
+            serde_json::json!(v),
+        );
+    }
+    if needs_tabs {
+        if let Some(tabs_val) = owned
+            .format_specific
+            .get(COUNTERPUNCH_TABS_FORMAT_KEY)
+            .cloned()
+        {
+            let mut bag = match owned.format_specific.get(bag_key) {
+                Some(serde_json::Value::Object(map)) => map.clone(),
+                _ => serde_json::Map::new(),
+            };
+            bag.insert(COUNTERPUNCH_TABS_FORMAT_KEY.to_string(), tabs_val);
+            owned
+                .format_specific
+                .insert(bag_key.to_string(), serde_json::Value::Object(bag));
+        }
+    }
+    std::borrow::Cow::Owned(owned)
+}
+
+#[cfg(test)]
 fn font_with_mirrored_tabs_for_bag<'a>(
     font: &'a babelfont::Font,
     bag_key: &str,
 ) -> std::borrow::Cow<'a, babelfont::Font> {
-    let Some(tabs_val) = font.format_specific.get(COUNTERPUNCH_TABS_FORMAT_KEY) else {
-        return std::borrow::Cow::Borrowed(font);
-    };
-    let mut cloned = font.clone();
-    let mut bag = match cloned.format_specific.get(bag_key) {
-        Some(serde_json::Value::Object(map)) => map.clone(),
-        _ => serde_json::Map::new(),
-    };
-    bag.insert(COUNTERPUNCH_TABS_FORMAT_KEY.to_string(), tabs_val.clone());
-    cloned
-        .format_specific
-        .insert(bag_key.to_string(), serde_json::Value::Object(bag));
-    std::borrow::Cow::Owned(cloned)
+    prepare_font_for_source_save(std::borrow::Cow::Borrowed(font), bag_key, None, true)
 }
 
-fn font_to_glyphs_string(font: &babelfont::Font) -> Result<String, JsValue> {
-    let prepared = font_with_mirrored_tabs_for_bag(font, GLYPHS_USER_DATA_FORMAT_KEY);
+fn font_to_glyphs_string(
+    font: std::borrow::Cow<'_, babelfont::Font>,
+    glyphs_save_version: Option<u8>,
+) -> Result<String, JsValue> {
+    // CW-109: Single-clone (or zero-clone when owned / already matching) preparation
+    // combining optional saveFormatVersion and com.counterpunch.tabs mirroring.
+    let prepared = prepare_font_for_source_save(
+        font,
+        GLYPHS_USER_DATA_FORMAT_KEY,
+        glyphs_save_version,
+        true,
+    );
     prepared
         .as_glyphslib()
         .map_err(|e| JsValue::from_str(&format!("Failed to convert font to Glyphs: {:?}", e)))?
@@ -13621,34 +13739,17 @@ fn font_to_glyphs_string(font: &babelfont::Font) -> Result<String, JsValue> {
 pub fn save_font_as_glyphs(babelfont_json: &str) -> Result<String, JsValue> {
     let font: babelfont::Font = serde_json::from_str(babelfont_json)
         .map_err(|e| JsValue::from_str(&format!("Failed to parse babelfont JSON: {}", e)))?;
-    font_to_glyphs_string(&font)
+    font_to_glyphs_string(std::borrow::Cow::Owned(font), None)
 }
 
 const GLYPHS_SAVE_FORMAT_VERSION_KEY: &str = "com.schriftgestalt.Glyphs.saveFormatVersion";
-
-fn font_with_glyphs_save_version<'a>(
-    font: &'a babelfont::Font,
-    version: Option<u8>,
-) -> std::borrow::Cow<'a, babelfont::Font> {
-    match version {
-        Some(v) if v > 0 => {
-            let mut cloned = font.clone();
-            cloned.format_specific.insert(
-                GLYPHS_SAVE_FORMAT_VERSION_KEY.to_string(),
-                serde_json::json!(v),
-            );
-            std::borrow::Cow::Owned(cloned)
-        }
-        _ => std::borrow::Cow::Borrowed(font),
-    }
-}
 
 /// Serialize the worker's complete cached `FONT_CACHE` directly as a Glyphs 3
 /// source file (zero JS→Rust monolithic JSON round-trip).
 #[wasm_bindgen]
 pub fn save_cached_font_as_glyphs() -> Result<String, JsValue> {
     let font = get_or_rebuild_font_cache()?;
-    font_to_glyphs_string(&font)
+    font_to_glyphs_string(std::borrow::Cow::Borrowed(&*font), None)
 }
 
 /// Serialize the worker's complete cached `FONT_CACHE` as a Glyphs source file
@@ -13656,8 +13757,7 @@ pub fn save_cached_font_as_glyphs() -> Result<String, JsValue> {
 #[wasm_bindgen]
 pub fn save_cached_font_as_glyphs_with_version(version: u8) -> Result<String, JsValue> {
     let font = get_or_rebuild_font_cache()?;
-    let versioned = font_with_glyphs_save_version(&font, Some(version));
-    font_to_glyphs_string(&versioned)
+    font_to_glyphs_string(std::borrow::Cow::Borrowed(&*font), Some(version))
 }
 
 /// Serialize the worker's complete cached `FONT_CACHE` directly as `.babelfont` JSON.
@@ -13709,11 +13809,13 @@ fn js_error(context: &str) -> impl Fn(babelfont::BabelfontError) -> JsValue + '_
 /// `{ "needsFullSave": reason }` instead.
 fn save_font_source_entries_for_font(
     format: &str,
-    font: &babelfont::Font,
+    font: std::borrow::Cow<'_, babelfont::Font>,
     request_json: &str,
 ) -> Result<String, JsValue> {
     let request: SourceSaveRequest = serde_json::from_str(request_json)
         .map_err(|e| JsValue::from_str(&format!("Invalid save request: {}", e)))?;
+    // CW-109: Skip tab mirroring on glyph-only partial saves (font-level files aren't emitted).
+    let include_font_level = request.glyphs.is_none() || request.font_level;
     fn serialize_ufo_save(
         save: babelfont::convertors::ufo::UfoSave,
     ) -> Result<String, serde_json::Error> {
@@ -13735,7 +13837,8 @@ fn save_font_source_entries_for_font(
     }
     let result = match format {
         "ufo" => {
-            let prepared = font_with_mirrored_tabs_for_bag(font, UFO_LIB_FORMAT_KEY);
+            let prepared =
+                prepare_font_for_source_save(font, UFO_LIB_FORMAT_KEY, None, include_font_level);
             let layout =
                 babelfont::convertors::ufo::UfoLayout::from_entries(&request.layout_entries)
                     .map_err(js_error("Failed to read UFO layout"))?;
@@ -13751,7 +13854,8 @@ fn save_font_source_entries_for_font(
             serialize_ufo_save(save)
         }
         "designspace" => {
-            let prepared = font_with_mirrored_tabs_for_bag(font, UFO_LIB_FORMAT_KEY);
+            let prepared =
+                prepare_font_for_source_save(font, UFO_LIB_FORMAT_KEY, None, include_font_level);
             let layouts = babelfont::convertors::designspace::layouts_for_font(
                 &prepared,
                 &request.layout_entries,
@@ -13770,9 +13874,12 @@ fn save_font_source_entries_for_font(
             serialize_ufo_save(save)
         }
         "glyphspackage" => {
-            let versioned = font_with_glyphs_save_version(font, request.glyphs_save_version);
-            let prepared =
-                font_with_mirrored_tabs_for_bag(&versioned, GLYPHS_USER_DATA_FORMAT_KEY);
+            let prepared = prepare_font_for_source_save(
+                font,
+                GLYPHS_USER_DATA_FORMAT_KEY,
+                request.glyphs_save_version,
+                include_font_level,
+            );
             serde_json::to_string(
                 &babelfont::convertors::glyphs3::save_package_entries(
                     &prepared,
@@ -13801,7 +13908,7 @@ pub fn save_font_source_entries(
 ) -> Result<String, JsValue> {
     let font: babelfont::Font = serde_json::from_str(babelfont_json)
         .map_err(|e| JsValue::from_str(&format!("Failed to parse babelfont JSON: {}", e)))?;
-    save_font_source_entries_for_font(format, &font, request_json)
+    save_font_source_entries_for_font(format, std::borrow::Cow::Owned(font), request_json)
 }
 
 /// Serialize the worker's complete cached `FONT_CACHE` as folder source entries
@@ -13812,7 +13919,7 @@ pub fn save_cached_font_source_entries(
     request_json: &str,
 ) -> Result<String, JsValue> {
     let font = get_or_rebuild_font_cache()?;
-    save_font_source_entries_for_font(format, &font, request_json)
+    save_font_source_entries_for_font(format, std::borrow::Cow::Borrowed(&*font), request_json)
 }
 
 /// The glyphs that changed `.glif` files of a UFO belong to, with every
@@ -26476,8 +26583,13 @@ mod tests {
             overlay: CompiledTtfOverlayKind::PreviewKerning,
         });
         assert!(
-            lookup_patchable_ttf_base("a\u{1f}b", 7, fp, None, false).is_some(),
+            lookup_patchable_ttf_base_with_gpos_flag("a\u{1f}b", 7, fp, None, false, true)
+                .is_some(),
             "kerning GPOS splice must reuse a cold-populated kerning-preview TTF base"
+        );
+        assert!(
+            lookup_patchable_ttf_base("a\u{1f}b", 7, fp, None, false).is_none(),
+            "CW-110: empty-overlay preview without GPOS overwrite must reject stale PreviewKerning TTF"
         );
         assert!(
             lookup_patchable_ttf_base("a\u{1f}b", 7, fp, Some(&[SmolStr::from("a")]), false)
@@ -33453,7 +33565,9 @@ mod tests {
         );
 
         // 1. Round-trip through .glyphs: both DisplayStrings and userData["com.counterpunch.tabs"] survive.
-        let glyphs_str = font_to_glyphs_string(&font).expect("font_to_glyphs_string");
+        let glyphs_str =
+            font_to_glyphs_string(std::borrow::Cow::Borrowed(&font), None)
+                .expect("font_to_glyphs_string");
         assert!(
             glyphs_str.contains("DisplayStrings"),
             "saved .glyphs must contain DisplayStrings"
@@ -33493,5 +33607,22 @@ mod tests {
             .and_then(|v| v.as_object())
             .expect("norad.lib object must exist");
         assert_eq!(ufo_lib.get(COUNTERPUNCH_TABS_FORMAT_KEY), Some(&tabs_json));
+
+        // CW-109: Already-mirrored bag must return Cow::Borrowed (0 clones).
+        assert!(matches!(
+            font_with_mirrored_tabs_for_bag(&prepared_ufo, UFO_LIB_FORMAT_KEY),
+            std::borrow::Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn cw110_preview_kerning_ttf_requires_will_overwrite_gpos() {
+        assert!(!CompiledTtfOverlayKind::PreviewKerning.is_patchable_for(None, false, false));
+        assert!(CompiledTtfOverlayKind::PreviewKerning.is_patchable_for(None, false, true));
+        assert!(!CompiledTtfOverlayKind::PreviewKerning.is_patchable_for(
+            Some(&[SmolStr::from("A")]),
+            false,
+            true
+        ));
     }
 }

@@ -1072,3 +1072,54 @@ def test_ct27_module_part_constants_and_stale_inflight_purge() -> None:
     assert posted[0]["clientTransactionId"] == "txn-1"
     assert posted[1]["clientTransactionId"] == "txn-2"
     assert posted[1]["seq"] == posted[0]["seq"] + 1
+
+
+def test_cw112_pen_points_preserve_t_1_prog_and_reindex_on_resort() -> None:
+    """CW-112: `_raw_pen_points` keeps t=1.0 and progIn/progOut; `PenPoint._update` updates `_index` on re-sort."""
+    from counterpunch.model import Node, PenPoint
+
+    class FakeNode(Node):
+        def __init__(self) -> None:
+            self._specs: list[dict[str, Any]] = [
+                {"t": 0.2, "width": 30.0, "progIn": 0.5, "progOut": 2.5},
+                {"t": 1.0, "width": 80.0, "progIn": 1.0, "progOut": 3.0},
+            ]
+
+        def _data(self) -> dict[str, Any]:
+            return {
+                "format_specific": {
+                    "com.schriftgestalt.Glyphs.userData": {
+                        "penPoints": [dict(s) for s in self._specs],
+                    }
+                }
+            }
+
+        def _write_pen_points(self, specs: list[dict[str, Any]]) -> None:
+            self._specs = sorted((dict(s) for s in specs), key=lambda e: float(e.get("t", 0.0)))
+
+    node = FakeNode()
+    raw = node._raw_pen_points()
+    assert len(raw) == 2
+    assert raw[0]["t"] == 0.2
+    assert raw[0]["progIn"] == 0.5
+    assert raw[0]["progOut"] == 2.5
+    assert raw[1]["t"] == 1.0  # Not clamped to 0.999999
+    assert "progIn" not in raw[1]  # Default 1.0 omitted
+    assert raw[1]["progOut"] == 3.0
+
+    # Mutating t so the first PenPoint moves past the second must update `_index` to follow it.
+    pp = PenPoint(node, 0)
+    pp.t = 0.8
+    assert pp._index == 0
+    pp._update(t=1.0)
+    # Now both have t=1.0; moving the second (index 1) to t=0.1 puts it at index 0.
+    pp2 = PenPoint(node, 1)
+    pp2.t = 0.1
+    assert pp2._index == 0
+    assert pp2.t == 0.1
+    assert pp2.width == 80.0
+    assert pp2.progOut == 3.0
+    # Subsequent edit on pp2 mutates the moved point, not the other one!
+    pp2.width = 95.0
+    assert node._raw_pen_points()[0]["width"] == 95.0
+    assert node._raw_pen_points()[1]["width"] == 30.0

@@ -17,15 +17,7 @@ import {
     type EditorTabsController,
     type SavedEditorTab
 } from './editor-tabs';
-
-function escapeHtml(text: string): string {
-    return text
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#39;');
-}
+import { escapeHtml } from '../ui/escape-html';
 
 function getTabsController(): EditorTabsController | null {
     return window.glyphCanvas?.editorTabs ?? null;
@@ -189,9 +181,23 @@ export class EditorTabsMenuControl {
         );
     }
 
+    private focusMenuKeyboardNav(popper: HTMLElement): void {
+        const menuEl = popper.querySelector(
+            '.plugin-menu'
+        ) as HTMLElement | null;
+        if (menuEl) {
+            setupMenuKeyboardNav(
+                menuEl,
+                '.plugin-menu-item:not(.plugin-menu-item-disabled)'
+            );
+            menuEl.focus({ preventScroll: true });
+        }
+    }
+
     private refreshOpenMenu(): void {
         if (!this.tippyInstance?.state.isVisible) return;
         this.tippyInstance.setContent(this.buildMenuHtml());
+        this.focusMenuKeyboardNav(this.tippyInstance.popper);
     }
 
     private attachTippy(button: HTMLButtonElement): void {
@@ -212,16 +218,7 @@ export class EditorTabsMenuControl {
                 button.setAttribute('aria-expanded', 'true');
             },
             onShown: (tip) => {
-                const menuEl = tip.popper.querySelector(
-                    '.plugin-menu'
-                ) as HTMLElement | null;
-                if (menuEl) {
-                    setupMenuKeyboardNav(
-                        menuEl,
-                        '.plugin-menu-item:not(.plugin-menu-item-disabled)'
-                    );
-                    menuEl.focus({ preventScroll: true });
-                }
+                this.focusMenuKeyboardNav(tip.popper);
             },
             onHide: () => {
                 button.setAttribute('aria-expanded', 'false');
@@ -249,7 +246,7 @@ export class EditorTabsMenuControl {
                 event.stopPropagation();
                 const closeId = closeBtn.dataset.closeTabId;
                 if (closeId) {
-                    controller.closeTab(closeId);
+                    controller.closeTab(closeId, { focusCanvas: false });
                 }
                 return;
             }

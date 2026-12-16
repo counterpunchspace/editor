@@ -559,7 +559,7 @@ class Node(_HandleProxy):
         for item in arr:
             if not isinstance(item, dict):
                 continue
-            entry: dict[str, Any] = {"t": max(0.0, min(0.999999, float(item.get("t", 0.0))))}
+            entry: dict[str, Any] = {"t": max(0.0, min(1.0, float(item.get("t", 0.0))))}
             if isinstance(item.get("width"), (int, float)) and item["width"] > 0:
                 entry["width"] = float(item["width"])
             if isinstance(item.get("height"), (int, float)) and item["height"] > 0:
@@ -568,6 +568,12 @@ class Node(_HandleProxy):
                 entry["angle"] = float(item["angle"])
             if isinstance(item.get("strokePos"), (int, float)):
                 entry["strokePos"] = max(0.0, min(1.0, float(item["strokePos"])))
+            for prog_key in ("progIn", "progOut"):
+                prog_val = item.get(prog_key)
+                if isinstance(prog_val, (int, float)):
+                    clamped = max(0.0, min(4.0, float(prog_val)))
+                    if abs(clamped - 1.0) > 1e-6:
+                        entry[prog_key] = clamped
             out.append(entry)
         out.sort(key=lambda e: e["t"])
         return out
@@ -731,6 +737,11 @@ class PenPoint:
             else:
                 cur["progOut"] = max(0.0, min(4.0, float(po)))
         specs[self._index] = cur
+        specs.sort(key=lambda e: float(e.get("t", 0.0)))
+        for idx, spec in enumerate(specs):
+            if spec is cur:
+                self._index = idx
+                break
         self._node._write_pen_points(specs)
 
     @property

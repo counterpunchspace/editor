@@ -936,12 +936,6 @@ function drawingUpdatesFromMap(
     return updates;
 }
 
-export function hasActiveCompileFilters(
-    font: unknown = currentFontModel()
-): boolean {
-    return Boolean(font && activeCompileFilterIds(font).length > 0);
-}
-
 export type PreparedCompileFiltersResult = {
     drawingUpdates: Array<{
         glyphName: string;

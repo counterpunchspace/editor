@@ -302,6 +302,15 @@ export class GlyphCanvasRenderer {
     private _inRenderFrame = false;
     private _frameCanvasRect: DOMRect | null | undefined = undefined;
     private _frameContentFrame: ContentFrameRect | null | undefined = undefined;
+    destroy(): void {
+        this.decomposedPlaceholderBlob = null;
+        this.decomposedPlaceholderCache.clear();
+        if (this.punchOutScratch) {
+            this.punchOutScratch.width = 0;
+            this.punchOutScratch.height = 0;
+            this.punchOutScratch = null;
+        }
+    }
     private getFrameCanvasRect(): DOMRect {
         if (!this._inRenderFrame) return this.canvas.getBoundingClientRect();
         if (this._frameCanvasRect === undefined)
@@ -402,24 +411,12 @@ export class GlyphCanvasRenderer {
         cssWidth: number,
         cssHeight: number
     ): { minX: number; maxX: number; minY: number; maxY: number } | null {
-        if (!(cssWidth > 0) || !(cssHeight > 0) || !(viewport.scale > 0)) {
-            return null;
-        }
-        const upm = Math.max(250, Number(window.currentFontModel?.upm) || 1000);
-        // Generous overhang margin (2.5x UPM) so wide swashes, italic side
-        // overhangs, and tall marks never clip at viewport edges.
-        const margin = upm * 2.5;
-        const topLeft = viewport.getFontSpaceCoordinates(0, 0);
-        const bottomRight = viewport.getFontSpaceCoordinates(
-            cssWidth,
-            cssHeight
-        );
-        return {
-            minX: Math.min(topLeft.x, bottomRight.x) - margin,
-            maxX: Math.max(topLeft.x, bottomRight.x) + margin,
-            minY: Math.min(topLeft.y, bottomRight.y) - margin,
-            maxY: Math.max(topLeft.y, bottomRight.y) + margin
-        };
+        return this.computeVisibleFontBoundsInRect(viewport, {
+            left: 0,
+            top: 0,
+            width: cssWidth,
+            height: cssHeight
+        });
     }
     private forEachShapedGlyph(
         fn: (info: {

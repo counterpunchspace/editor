@@ -662,20 +662,17 @@ fn stroke_deterministic(skeleton: &BezPath, settings: StrokeSettings, closed: bo
         }
         right_bp.close_path();
 
-        // Normalize outer CCW (positive area) and inner CW (negative area)
-        let (a_left, a_right) = (left_bp.area(), right_bp.area());
-        let mut out = if a_right.abs() >= a_left.abs() {
-            vec![right_bp, left_bp]
+        // CW-103: Determine `[outer, inner]` ordering and deterministic winding strictly
+        // from `skeleton.area() >= 0.0` (station-invariant) rather than offset contour
+        // areas, so heavy variable stations whose inner contour self-inverts never flip
+        // contour order or winding relative to lighter stations.
+        // In `stroke_deterministic`, `left_bp` is traversed forward and `right_bp` in
+        // reverse: reversing both maps CCW->CW (inner) and CW->CCW (outer).
+        return if skeleton.area() >= 0.0 {
+            vec![right_bp.reverse_subpaths(), left_bp.reverse_subpaths()]
         } else {
-            vec![left_bp, right_bp]
+            vec![left_bp.reverse_subpaths(), right_bp.reverse_subpaths()]
         };
-        if out[0].area() < 0.0 {
-            out[0] = out[0].reverse_subpaths();
-        }
-        if out[1].area() > 0.0 {
-            out[1] = out[1].reverse_subpaths();
-        }
-        return out;
     }
 
     // Open path: left forward -> end cap -> right backward -> start cap -> close
@@ -1411,18 +1408,16 @@ fn stroke_with_pen_points(
         }
         right_bp.close_path();
 
-        let mut out = if left_bp.area().abs() >= right_bp.area().abs() {
-            vec![left_bp, right_bp]
+        // CW-103: Determine `[outer, inner]` ordering and deterministic winding strictly
+        // from `skeleton.area() >= 0.0` (station-invariant). Both `left_bp` and `right_bp`
+        // are traversed forward here, so CCW skeleton has `right_bp` outer (already CCW)
+        // and `left_bp` inner (reverse to CW), while CW skeleton has `left_bp` outer
+        // (reverse to CCW) and `right_bp` inner (already CW).
+        return if skeleton.area() >= 0.0 {
+            vec![right_bp, left_bp.reverse_subpaths()]
         } else {
-            vec![right_bp, left_bp]
+            vec![left_bp.reverse_subpaths(), right_bp]
         };
-        if out[0].area() < 0.0 {
-            out[0] = out[0].reverse_subpaths();
-        }
-        if out[1].area() > 0.0 {
-            out[1] = out[1].reverse_subpaths();
-        }
-        return out;
     }
 
     let mut bp = BezPath::new();
@@ -1644,7 +1639,9 @@ pub fn expand_strokes_in_layer(
 
     for shape in shapes {
         match shape {
-            Shape::Path(path) => match expand_stroked_path_with_options(&path, remove_overlaps)? {
+            // CW-114: When `remove_overlaps == true`, skip per-path boolean union and run
+            // `linesweeper` once across all expanded strokes in the layer below.
+            Shape::Path(path) => match expand_stroked_path_with_options(&path, false)? {
                 Some(expanded) => {
                     had_expanded = true;
                     if remove_overlaps {
@@ -2145,5 +2142,82 @@ mod tests {
         let types_thin: Vec<_> = out_thin[0].nodes.iter().map(|n| n.nodetype).collect();
         let types_bold: Vec<_> = out_bold[0].nodes.iter().map(|n| n.nodetype).collect();
         assert_eq!(types_thin, types_bold, "Thin and Bold pen-point stations must have identical topology for gvar");
+    }
+
+    #[test]
+    fn cw103_heavy_closed_stroke_preserves_station_invariant_order_and_winding() {
+        // CCW smooth ellipse with rx=150, ry=30 centered at (150, 100) (area = +pi * 150 * 30).
+        // When half-stroke is between ry (30) and rx (150), the inner offset inverts along Y
+        // while staying positive along X (negative Jacobian determinant), flipping its signed area.
+        let make_closed_ellipse = |width: f64, with_pen_points: bool| -> Path {
+            let (cx, cy, rx, ry) = (150.0, 100.0, 150.0, 30.0);
+            let kx = rx * 0.55228475;
+            let ky = ry * 0.55228475;
+            let node = |x: f64, y: f64, nodetype: NodeType| Node {
+                x,
+                y,
+                nodetype,
+                smooth: nodetype == NodeType::Curve,
+                id: None,
+                format_specific: Default::default(),
+            };
+            let mut p = Path {
+                nodes: vec![
+                    node(cx + rx, cy + ky, NodeType::OffCurve),
+                    node(cx + kx, cy + ry, NodeType::OffCurve),
+                    node(cx, cy + ry, NodeType::Curve),
+                    node(cx - kx, cy + ry, NodeType::OffCurve),
+                    node(cx - rx, cy + ky, NodeType::OffCurve),
+                    node(cx - rx, cy, NodeType::Curve),
+                    node(cx - rx, cy - ky, NodeType::OffCurve),
+                    node(cx - kx, cy - ry, NodeType::OffCurve),
+                    node(cx, cy - ry, NodeType::Curve),
+                    node(cx + kx, cy - ry, NodeType::OffCurve),
+                    node(cx + rx, cy - ky, NodeType::OffCurve),
+                    node(cx + rx, cy, NodeType::Curve),
+                ],
+                closed: true,
+                ..Default::default()
+            };
+            p.format_specific.insert(
+                "com.schriftgestalt.Glyphs.attr".to_string(),
+                json!({ "strokeWidth": width, "strokePos": 0.5 }),
+            );
+            if with_pen_points {
+                attach_pen_points(
+                    &mut p.nodes[2],
+                    json!([{ "t": 0.5, "width": width }]),
+                );
+            }
+            p
+        };
+
+        for with_pen_points in [false, true] {
+            let light = make_closed_ellipse(20.0, with_pen_points);
+            // Width 100 (half-width 50: > ry=30, < rx=150): inner offset flips area sign!
+            let heavy = make_closed_ellipse(100.0, with_pen_points);
+            let out_light = expand_stroked_path_with_options(&light, false).unwrap().unwrap();
+            let out_heavy = expand_stroked_path_with_options(&heavy, false).unwrap().unwrap();
+            assert_eq!(out_light.len(), 2);
+            assert_eq!(out_heavy.len(), 2);
+
+            // Outer contour (index 0) must stay CCW (>0) and larger than light outer.
+            let light_outer_area = out_light[0].to_kurbo().unwrap().area();
+            let heavy_outer_area = out_heavy[0].to_kurbo().unwrap().area();
+            assert!(light_outer_area > 0.0, "light outer must be CCW");
+            assert!(heavy_outer_area > light_outer_area, "heavy outer must remain index 0 and CCW");
+
+            // Inner contour (index 1) must NOT flip vertex order when its signed area inverts:
+            // light inner has negative area (CW); heavy single-axis-inverted inner naturally has
+            // positive signed area because it crossed through y=cy without reversing vertex order.
+            let light_inner_area = out_light[1].to_kurbo().unwrap().area();
+            let heavy_inner_area = out_heavy[1].to_kurbo().unwrap().area();
+            assert!(light_inner_area < 0.0, "light inner must be CW");
+            assert!(
+                heavy_inner_area > 0.0,
+                "CW-103 (pen_points={with_pen_points}): self-inverted heavy inner must keep vertex order instead of reversing (got {heavy_inner_area})"
+            );
+            assert_eq!(out_light[1].nodes.len(), out_heavy[1].nodes.len());
+        }
     }
 }

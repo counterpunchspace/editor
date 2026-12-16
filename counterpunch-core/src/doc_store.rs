@@ -2357,10 +2357,7 @@ impl RustDoc {
             .unwrap_or(f64::NAN)
     }
 
-    fn snapshot_single_glyph_for_topology(
-        &self,
-        path: &[PathSeg],
-    ) -> Option<(usize, usize, Arc<babelfont::Glyph>)> {
+    fn snapshot_single_glyph_for_topology(&self, path: &[PathSeg]) -> Option<(usize, usize, u64)> {
         if !path_may_affect_topology(path) {
             return None;
         }
@@ -2370,7 +2367,7 @@ impl RustDoc {
             }
             let g_idx = self.resolve_glyph_index(&path[1])?;
             if let GlyphSlot::Typed(t) = &self.glyphs[g_idx] {
-                return Some((self.glyphs.len(), g_idx, Arc::clone(&t.glyph)));
+                return Some((self.glyphs.len(), g_idx, glyph_topology_hash(&t.glyph)));
             }
         }
         None
@@ -2379,15 +2376,15 @@ impl RustDoc {
     fn finish_topology_check(
         &mut self,
         path: &[PathSeg],
-        prev_glyph: Option<(usize, usize, Arc<babelfont::Glyph>)>,
+        prev_glyph: Option<(usize, usize, u64)>,
     ) {
         if !path_may_affect_topology(path) {
             return;
         }
-        if let Some((prev_len, g_idx, old_arc)) = prev_glyph {
+        if let Some((prev_len, g_idx, old_hash)) = prev_glyph {
             if self.glyphs.len() == prev_len {
                 if let Some(GlyphSlot::Typed(t)) = self.glyphs.get(g_idx) {
-                    if t.glyph.name == old_arc.name && !glyph_topology_changed(&old_arc, &t.glyph) {
+                    if glyph_topology_hash(&t.glyph) == old_hash {
                         return;
                     }
                 }
@@ -2567,11 +2564,13 @@ impl RustDoc {
                     return false;
                 };
                 let prev_rev = self.revision;
+                // CW-108: Detach `cached_shared`'s Arc ref so `Arc::make_mut` mutates in place.
+                self.detach_cached_shared_glyph(prev_rev, g_idx, false);
                 let ok = delete_glyph_slot_path(&mut self.glyphs[g_idx], &path[2..]);
                 if ok {
                     self.revision += 1;
-                    self.update_cached_shared_glyph(prev_rev, g_idx);
                 }
+                self.update_cached_shared_glyph(prev_rev, g_idx);
                 return ok;
             }
 
@@ -2644,11 +2643,13 @@ impl RustDoc {
                     return -1;
                 };
                 let prev_rev = self.revision;
+                // CW-108: Detach `cached_shared`'s Arc ref so `Arc::make_mut` mutates in place.
+                self.detach_cached_shared_glyph(prev_rev, g_idx, false);
                 let len = push_glyph_slot_array(&mut self.glyphs[g_idx], &path[2..], value);
                 if len >= 0 {
                     self.revision += 1;
-                    self.update_cached_shared_glyph(prev_rev, g_idx);
                 }
+                self.update_cached_shared_glyph(prev_rev, g_idx);
                 return len;
             }
         }
@@ -2688,12 +2689,11 @@ impl RustDoc {
         delete_count: Option<usize>,
         items: Vec<Value>,
     ) -> Result<bool, String> {
+        let prev_glyph = self.snapshot_single_glyph_for_topology(path);
         let Some(_) = self.array_splice_core(path, start, delete_count, items, false) else {
             return Ok(false);
         };
-        if path_may_affect_topology(path) {
-            self.bump_topology_revision();
-        }
+        self.finish_topology_check(path, prev_glyph);
         Ok(true)
     }
 
@@ -2748,13 +2748,18 @@ impl RustDoc {
                 let (s, end) = Self::resolve_splice_bounds(len, start, delete_count);
                 let prev_rev = self.revision;
                 self.detach_cached_shared_glyph(prev_rev, g_idx, false);
-                let removed = splice_glyph_slot_array(
+                let Some(removed) = splice_glyph_slot_array(
                     &mut self.glyphs[g_idx],
                     &path[2..],
                     s,
                     end - s,
                     items,
-                )?;
+                ) else {
+                    // CW-111: Restore `cached_shared`'s glyph entry on splice failure
+                    // so it is never left holding the empty placeholder glyph.
+                    self.update_cached_shared_glyph(prev_rev, g_idx);
+                    return None;
+                };
                 self.revision += 1;
                 self.update_cached_shared_glyph(prev_rev, g_idx);
                 return Some(if collect_removed { removed } else { Vec::new() });
@@ -4091,6 +4096,111 @@ fn typed_glyph_path_f64(t: &TypedGlyph, sub: &[PathSeg]) -> Option<f64> {
 
 /// CW-18: Return `true` if a replaced glyph changed its component reference set
 /// or glyph/layer metrics keys (which invalidates `cached_dep_maps`).
+fn hash_json_value<H: std::hash::Hasher>(val: &Value, h: &mut H) {
+    use std::hash::Hash;
+    match val {
+        Value::Null => 0u8.hash(h),
+        Value::Bool(b) => {
+            1u8.hash(h);
+            b.hash(h);
+        }
+        Value::Number(n) => {
+            2u8.hash(h);
+            if let Some(u) = n.as_u64() {
+                0u8.hash(h);
+                u.hash(h);
+            } else if let Some(i) = n.as_i64() {
+                1u8.hash(h);
+                i.hash(h);
+            } else if let Some(f) = n.as_f64() {
+                2u8.hash(h);
+                // Normalize -0.0 to +0.0 to match Value::PartialEq.
+                let bits = if f == 0.0 { 0.0f64.to_bits() } else { f.to_bits() };
+                bits.hash(h);
+            }
+        }
+        Value::String(s) => {
+            3u8.hash(h);
+            s.hash(h);
+        }
+        Value::Array(arr) => {
+            4u8.hash(h);
+            arr.len().hash(h);
+            for item in arr {
+                hash_json_value(item, h);
+            }
+        }
+        Value::Object(map) => {
+            5u8.hash(h);
+            map.len().hash(h);
+            for (k, v) in map {
+                k.hash(h);
+                hash_json_value(v, h);
+            }
+        }
+    }
+}
+
+/// CW-108: Stack-only `u64` digest of the glyph fields that affect reverse
+/// dependency topology (`glyph_topology_changed`), avoiding `Arc::clone(&t.glyph)`
+/// so `Arc::strong_count` stays 1 during in-place mutations and glyph replacement.
+fn glyph_topology_hash(g: &babelfont::Glyph) -> u64 {
+    use crate::metrics::{
+        DRAWING_METRIC_LEFT_KEY, DRAWING_METRIC_RIGHT_KEY, GLYPH_METRIC_LEFT_KEY,
+        GLYPH_METRIC_RIGHT_KEY,
+    };
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let mut h = DefaultHasher::new();
+    g.name.as_str().hash(&mut h);
+    for key in [GLYPH_METRIC_LEFT_KEY, GLYPH_METRIC_RIGHT_KEY] {
+        match g.format_specific.get(key) {
+            Some(v) => {
+                1u8.hash(&mut h);
+                hash_json_value(v, &mut h);
+            }
+            None => 0u8.hash(&mut h),
+        }
+    }
+    g.layers.len().hash(&mut h);
+    for l in &g.layers {
+        l.id.as_deref().hash(&mut h);
+        l.is_background.hash(&mut h);
+        match &l.master {
+            babelfont::LayerType::DefaultForMaster(m) => {
+                0u8.hash(&mut h);
+                m.hash(&mut h);
+            }
+            babelfont::LayerType::AssociatedWithMaster(m) => {
+                1u8.hash(&mut h);
+                m.hash(&mut h);
+            }
+            babelfont::LayerType::FreeFloating => {
+                2u8.hash(&mut h);
+            }
+        }
+        for key in [DRAWING_METRIC_LEFT_KEY, DRAWING_METRIC_RIGHT_KEY] {
+            match l.format_specific.get(key) {
+                Some(v) => {
+                    1u8.hash(&mut h);
+                    hash_json_value(v, &mut h);
+                }
+                None => 0u8.hash(&mut h),
+            }
+        }
+        let mut comp_count = 0usize;
+        for s in &l.shapes {
+            if let babelfont::Shape::Component(c) = s {
+                comp_count += 1;
+                c.reference.as_str().hash(&mut h);
+            }
+        }
+        comp_count.hash(&mut h);
+    }
+    h.finish()
+}
+
 fn glyph_topology_changed(old: &babelfont::Glyph, new: &babelfont::Glyph) -> bool {
     use crate::metrics::{
         DRAWING_METRIC_LEFT_KEY, DRAWING_METRIC_RIGHT_KEY, GLYPH_METRIC_LEFT_KEY,
@@ -6689,5 +6799,104 @@ mod tests {
                 .get("dieresiscomb")
                 .is_some_and(|v| v.iter().any(|g| g == "adieresis"))
         );
+    }
+
+    #[test]
+    fn cw108_and_cw111_topology_hash_and_splice_failure_restore() {
+        let mut doc = RustDoc::from_value(serde_json::json!({
+            "upm": 1000,
+            "axes": [],
+            "masters": [{
+                "id": "M1",
+                "name": {"dflt": "Regular"},
+                "location": {},
+                "metrics": {},
+                "kerning": {}
+            }],
+            "glyphs": [
+                {
+                    "name": "a",
+                    "category": "Base",
+                    "exported": true,
+                    "layers": [{
+                        "id": "M1",
+                        "width": 500.0,
+                        "master": {"type": "DefaultForMaster", "master": "M1"},
+                        "shapes": [
+                            {"nodes": [{"x": 0.0, "y": 0.0, "nodetype": "Line"}, {"x": 100.0, "y": 0.0, "nodetype": "Line"}], "closed": true}
+                        ]
+                    }]
+                }
+            ]
+        }))
+        .expect("doc");
+
+        // Warm cached_shared (strong_count = 1 after drop of returned Arc? No, keep it in doc only).
+        let _ = doc.to_shared_unified_arc().expect("shared");
+        let topo0 = doc.topology_revision;
+
+        // CW-108: array_splice_discard on a path-only shapes edit must preserve topology_revision.
+        let shapes_path = vec![
+            PathSeg::Key("glyphs".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("layers".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("shapes".into()),
+        ];
+        assert!(doc
+            .array_splice_discard(
+                &shapes_path,
+                0,
+                Some(1),
+                vec![serde_json::json!({
+                    "nodes": [{"x": 10.0, "y": 0.0, "nodetype": "Line"}, {"x": 120.0, "y": 0.0, "nodetype": "Line"}],
+                    "closed": true
+                })],
+            )
+            .unwrap());
+        assert_eq!(
+            doc.topology_revision, topo0,
+            "CW-108: path-only array_splice_discard must not bump topology_revision"
+        );
+
+        // CW-111: failing array_splice on a non-array sub-path must restore cached_shared
+        // instead of leaving an empty placeholder glyph.
+        let invalid_array_path = vec![
+            PathSeg::Key("glyphs".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("layers".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("width".into()),
+        ];
+        assert!(doc.array_splice(&invalid_array_path, 0, 1, vec![]).is_none());
+        let shared = doc.to_shared_unified_arc().expect("shared after failed splice");
+        let g = shared.get_glyph("a").expect("glyph `a` must still be present");
+        assert_eq!(g.name.as_str(), "a");
+        assert_eq!(g.layers.len(), 1);
+        assert_eq!(g.layers[0].width, 500.0);
+
+        // CW-108: array_push adding a component must bump topology_revision and update cached_shared.
+        let len = doc.array_push(
+            &shapes_path,
+            serde_json::json!({
+                "reference": "b",
+                "transform": {"translation": [0.0, 0.0], "scale": [1.0, 1.0], "rotation": 0.0, "skew": [0.0, 0.0], "order": "Glyphs"}
+            }),
+        );
+        assert_eq!(len, 2);
+        assert_eq!(doc.topology_revision, topo0 + 1);
+        let shared2 = doc.to_shared_unified_arc().expect("shared after push");
+        assert_eq!(shared2.get_glyph("a").unwrap().layers[0].shapes.len(), 2);
+
+        // CW-108: delete_path failure must also restore cached_shared.
+        let bad_del_path = vec![
+            PathSeg::Key("glyphs".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("layers".into()),
+            PathSeg::Index(99),
+        ];
+        assert!(!doc.delete_path(&bad_del_path));
+        let shared3 = doc.to_shared_unified_arc().expect("shared after failed delete");
+        assert_eq!(shared3.get_glyph("a").unwrap().name.as_str(), "a");
     }
 }

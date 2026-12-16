@@ -551,53 +551,62 @@ export function layoutParagraphsToVisualLines<
         }
 
         const clusters: LogicalCluster<T>[] = [];
+        const pushCluster = (
+            start: number,
+            nextStart: number,
+            bucket: T[]
+        ): void => {
+            let width = 0;
+            let explicitEnd: number | undefined;
+            let isExplicit = false;
+            for (let j = 0; j < bucket.length; j++) {
+                const g = bucket[j];
+                width += g.ax || 0;
+                if (g.explicitGlyphName) {
+                    isExplicit = true;
+                    if (typeof g.explicitTokenEnd === 'number') {
+                        explicitEnd = g.explicitTokenEnd;
+                    }
+                }
+            }
+            const end =
+                isExplicit &&
+                explicitEnd !== undefined &&
+                explicitEnd > start
+                    ? Math.min(explicitEnd, para.end)
+                    : Math.min(Math.max(nextStart, start + 1), para.end);
+            const isSpace =
+                !isExplicit && isBreakableSpaceRange(text, start, end);
+            const isBreakAfter =
+                isSpace ||
+                (!isExplicit && isHyphenBreakAfterRange(text, start, end));
+            clusters.push({
+                start,
+                end,
+                glyphs: bucket,
+                width,
+                isSpace,
+                isBreakAfter,
+                isRTL: isPositionRTL ? isPositionRTL(start) : false
+            });
+        };
         if (monotonic) {
             let i = 0;
             while (i < paraGlyphs.length) {
                 const start = paraGlyphs[i].cl ?? 0;
                 const bucket: T[] = [];
-                let width = 0;
-                let explicitEnd: number | undefined;
-                let isExplicit = false;
                 while (
                     i < paraGlyphs.length &&
                     (paraGlyphs[i].cl ?? 0) === start
                 ) {
-                    const g = paraGlyphs[i];
-                    bucket.push(g);
-                    width += g.ax || 0;
-                    if (g.explicitGlyphName) {
-                        isExplicit = true;
-                        if (typeof g.explicitTokenEnd === 'number') {
-                            explicitEnd = g.explicitTokenEnd;
-                        }
-                    }
+                    bucket.push(paraGlyphs[i]);
                     i++;
                 }
                 const nextStart =
                     i < paraGlyphs.length
                         ? (paraGlyphs[i].cl ?? para.end)
                         : para.end;
-                const end =
-                    isExplicit &&
-                    explicitEnd !== undefined &&
-                    explicitEnd > start
-                        ? Math.min(explicitEnd, para.end)
-                        : Math.min(Math.max(nextStart, start + 1), para.end);
-                const isSpace =
-                    !isExplicit && isBreakableSpaceRange(text, start, end);
-                const isBreakAfter =
-                    isSpace ||
-                    (!isExplicit && isHyphenBreakAfterRange(text, start, end));
-                clusters.push({
-                    start,
-                    end,
-                    glyphs: bucket,
-                    width,
-                    isSpace,
-                    isBreakAfter,
-                    isRTL: isPositionRTL ? isPositionRTL(start) : false
-                });
+                pushCluster(start, nextStart, bucket);
             }
         } else {
             const byCl = new Map<number, T[]>();
@@ -614,44 +623,11 @@ export function layoutParagraphsToVisualLines<
             const sortedStarts = Array.from(byCl.keys()).sort((a, b) => a - b);
             for (let c = 0; c < sortedStarts.length; c++) {
                 const start = sortedStarts[c];
-                const bucket = byCl.get(start)!;
-                let width = 0;
-                let explicitEnd: number | undefined;
-                let isExplicit = false;
-                for (let j = 0; j < bucket.length; j++) {
-                    const g = bucket[j];
-                    width += g.ax || 0;
-                    if (g.explicitGlyphName) {
-                        isExplicit = true;
-                        if (typeof g.explicitTokenEnd === 'number') {
-                            explicitEnd = g.explicitTokenEnd;
-                        }
-                    }
-                }
                 const nextStart =
                     c + 1 < sortedStarts.length
                         ? sortedStarts[c + 1]
                         : para.end;
-                const end =
-                    isExplicit &&
-                    explicitEnd !== undefined &&
-                    explicitEnd > start
-                        ? Math.min(explicitEnd, para.end)
-                        : Math.min(Math.max(nextStart, start + 1), para.end);
-                const isSpace =
-                    !isExplicit && isBreakableSpaceRange(text, start, end);
-                const isBreakAfter =
-                    isSpace ||
-                    (!isExplicit && isHyphenBreakAfterRange(text, start, end));
-                clusters.push({
-                    start,
-                    end,
-                    glyphs: bucket,
-                    width,
-                    isSpace,
-                    isBreakAfter,
-                    isRTL: isPositionRTL ? isPositionRTL(start) : false
-                });
+                pushCluster(start, nextStart, byCl.get(start)!);
             }
         }
 

@@ -150,11 +150,8 @@ export function createNumericLayoutField(config: {
 
 export class TextLayoutControls {
     section: HTMLElement | null = null;
-    private lineHeightInput: HTMLInputElement | null = null;
     private pointSizeInput: HTMLInputElement | null = null;
     private addPreviewSplitButton: HTMLButtonElement | null = null;
-    private arrowInput: ArrowAdjustableTextInput | null = null;
-    private pointSizeArrowInput: ArrowAdjustableTextInput | null = null;
     private listenersBound = false;
 
     constructor() {
@@ -274,7 +271,6 @@ export class TextLayoutControls {
                 );
             }
         });
-        this.arrowInput = lineHeightSpec.arrowInput;
 
         const calibrateButton = createPointSizeActionButton({
             icon: 'straighten',
@@ -324,7 +320,6 @@ export class TextLayoutControls {
                 }
             }
         });
-        this.pointSizeArrowInput = pointSizeSpec.arrowInput;
         temp.append(lineHeightSpec.field, pointSizeSpec.field);
 
         const alignRow = document.createElement('div');
@@ -376,9 +371,6 @@ export class TextLayoutControls {
                 return;
             }
             this.section.replaceChildren(...Array.from(temp.childNodes));
-            this.lineHeightInput = this.section.querySelector(
-                '#glyph-line-height-input'
-            );
             this.pointSizeInput = this.section.querySelector(
                 '#glyph-point-size-input'
             );

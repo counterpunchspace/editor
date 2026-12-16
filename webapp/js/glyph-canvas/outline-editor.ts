@@ -3454,6 +3454,9 @@ export class OutlineEditor {
                     const patch = {
                         t: drag.t,
                         width: drag.lastWidth,
+                        ...(drag.origHeight !== null
+                            ? { height: drag.origHeight }
+                            : {}),
                         angle: drag.lastAngle,
                         position: drag.lastPos,
                         progIn: drag.origProgIn,
@@ -10974,6 +10977,7 @@ export class OutlineEditor {
         this.hoveredCommandCurvePreview = null;
         this.hoveredSidebearingHandle = null;
         this.hoveredGuideHandle = null;
+        this.hoveredPenPointHandle = null;
         if (includeIndices) {
             this.hoveredAnchorIndex = null;
             this.hoveredComponentIndex = null;
@@ -11012,6 +11016,8 @@ export class OutlineEditor {
         this.drawingData = null;
         this.selectedPoints = [];
         this.selectedSidebearingHandle = null;
+        this.selectedPenPoint = null;
+        this.draggingPenPoint = null;
         this.clearHoverState();
         this.altKeyPressed = false;
         this.cmdKeyPressed = false;
@@ -20313,7 +20319,13 @@ export class OutlineEditor {
             console.warn('No location found for drawing', {
                 layerId: drawing.id
             });
+            await this.restoreTargetDrawingDataAfterAnimating();
+            this.isDrawingSwitchAnimating = false;
             this.suppressAutoDrawingMatching = false;
+            await this.glyphCanvas.updatePropertiesUI({
+                skipAutoSelectMatchingDrawing: true
+            });
+            this.syncAddDrawingButtonForExplicitSelection();
             return;
         }
         if (this.isEditingComponent()) {

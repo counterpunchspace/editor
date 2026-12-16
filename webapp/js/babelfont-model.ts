@@ -970,6 +970,13 @@ function areNodeArraysEqual(
 }
 
 function flattenedPathToStoredShape(path: Babelfont.Path): Babelfont.Path {
+    const cloneFs = (fs: unknown): Record<string, unknown> | undefined => {
+        if (!fs || typeof fs !== 'object' || Array.isArray(fs))
+            return undefined;
+        if (Object.keys(fs as Record<string, unknown>).length === 0)
+            return undefined;
+        return JSON.parse(JSON.stringify(fs)) as Record<string, unknown>;
+    };
     const nodes = (path.nodes || []).map((node: Unsafe) => {
         const nodetype = (node.nodetype ||
             node.type ||
@@ -981,12 +988,16 @@ function flattenedPathToStoredShape(path: Babelfont.Path): Babelfont.Path {
             nodetype
         };
         if (node.smooth !== undefined) stored.smooth = !!node.smooth;
+        const nodeFs = cloneFs(node.format_specific);
+        if (nodeFs !== undefined) stored.format_specific = nodeFs;
         return stored;
     });
+    const pathFs = cloneFs(path.format_specific);
     return {
         id: generateStableId(),
         nodes,
-        closed: path.closed !== false
+        closed: path.closed !== false,
+        ...(pathFs !== undefined ? { format_specific: pathFs } : {})
     };
 }
 

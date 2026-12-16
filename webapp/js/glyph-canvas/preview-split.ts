@@ -1,4 +1,3 @@
-import type { ArrowAdjustableTextInput } from '../arrow-adjustable-text-input';
 import { getPreviewArea } from '../window-ui-state';
 import {
     formatPointSize,
@@ -96,7 +95,6 @@ export interface PreviewPanelInstance {
     canvas: HTMLCanvasElement;
     viewport: ViewportManager;
     pointSizeInput: HTMLInputElement;
-    pointSizeArrowInput: ArrowAdjustableTextInput;
     addButton: HTMLButtonElement | null;
     closeButton: HTMLButtonElement;
     divider: HTMLDivElement;
@@ -113,8 +111,6 @@ export interface PreviewPanelInstance {
         startWidth: number;
         moved: boolean;
     } | null;
-    lastMouseX: number | null;
-    lastMouseY: number | null;
     expandedBand: ViewportFrame | null;
 }
 
@@ -143,6 +139,28 @@ const MIN_SPLIT_RATIO = 0.14;
 const MIN_DEFAULT_PREVIEW_PT = 8;
 /** Allows small reading sizes (e.g. 6–12 pt) even on 2048-UPM fonts. */
 const MIN_PREVIEW_VIEWPORT_SCALE = 0.001;
+const WHEEL_PERSIST_DEBOUNCE_MS = 200;
+
+function normalizeRatios<T extends readonly number[]>(
+    values: T,
+    fallback: T
+): number[] {
+    let sum = 0;
+    for (const value of values) sum += value;
+    return sum > 0 ? values.map((v) => v / sum) : [...fallback];
+}
+
+function pointSizeToScale(
+    pointSize: number,
+    upm: number | undefined = window.currentFontModel?.upm,
+    unitScale: number = getScreenUnitScale()
+): number {
+    return clamp(
+        pointSizeToViewportScale(pointSize, upm, unitScale),
+        MIN_PREVIEW_VIEWPORT_SCALE,
+        MAX_VIEWPORT_SCALE
+    );
+}
 
 /** Persists open preview split panel ratios and point sizes across reloads. */
 export const PREVIEW_SPLIT_STORAGE_KEY = 'editorPreviewSplitState';
@@ -341,6 +359,7 @@ export class PreviewSplitController {
     private readonly host: PreviewSplitHost;
     private state: PreviewSplitState = { kind: 'single' };
     private lastResolvedUpm: number | null = null;
+    private persistWheelTimer: ReturnType<typeof setTimeout> | null = null;
     private readonly handleUnitScaleChanged = (): void => {
         this.syncPointSizeInputs();
     };
@@ -382,15 +401,11 @@ export class PreviewSplitController {
                 ) * 10
             ) / 10;
         if (this.state.kind === 'split-2') {
-            const sum = this.state.ratio0 + this.state.ratio1;
-            const r0 =
-                sum > 0 ? this.state.ratio0 / sum : DEFAULT_SPLIT_2_RATIOS[0];
-            const r1 =
-                sum > 0 ? this.state.ratio1 / sum : DEFAULT_SPLIT_2_RATIOS[1];
-            return {
-                ratios: [r0, r1],
-                pointSizes: [pt1]
-            };
+            const [r0, r1] = normalizeRatios(
+                [this.state.ratio0, this.state.ratio1],
+                DEFAULT_SPLIT_2_RATIOS
+            );
+            return { ratios: [r0, r1], pointSizes: [pt1] };
         }
         const pt2 =
             Math.round(
@@ -400,17 +415,19 @@ export class PreviewSplitController {
                     unitScale
                 ) * 10
             ) / 10;
-        const sum = this.state.ratio0 + this.state.ratio1 + this.state.ratio2;
-        const r0 =
-            sum > 0 ? this.state.ratio0 / sum : DEFAULT_SPLIT_3_RATIOS[0];
-        const r1 =
-            sum > 0 ? this.state.ratio1 / sum : DEFAULT_SPLIT_3_RATIOS[1];
-        const r2 =
-            sum > 0 ? this.state.ratio2 / sum : DEFAULT_SPLIT_3_RATIOS[2];
-        return {
-            ratios: [r0, r1, r2],
-            pointSizes: [pt1, pt2]
-        };
+        const [r0, r1, r2] = normalizeRatios(
+            [this.state.ratio0, this.state.ratio1, this.state.ratio2],
+            DEFAULT_SPLIT_3_RATIOS
+        );
+        return { ratios: [r0, r1, r2], pointSizes: [pt1, pt2] };
+    }
+
+    private disposePanel(panel: PreviewPanelInstance): void {
+        this.endExpandedPreviewPan();
+        panel.canvas.width = 0;
+        panel.canvas.height = 0;
+        panel.divider.remove();
+        panel.root.remove();
     }
 
     /** Replace the open preview split panels with `saved` (or single panel if null). */
@@ -419,12 +436,10 @@ export class PreviewSplitController {
         options?: { persistLocalStorage?: boolean; notify?: boolean }
     ): void {
         if (this.state.kind === 'split-3') {
-            this.state.panel2.divider.remove();
-            this.state.panel2.root.remove();
+            this.disposePanel(this.state.panel2);
         }
         if (this.state.kind !== 'single') {
-            this.state.panel1.divider.remove();
-            this.state.panel1.root.remove();
+            this.disposePanel(this.state.panel1);
         }
         this.state = { kind: 'single' };
 
@@ -436,25 +451,17 @@ export class PreviewSplitController {
                     ? upm
                     : null;
 
-            const scale1 = clamp(
-                pointSizeToViewportScale(saved.pointSizes[0], upm, unitScale),
-                MIN_PREVIEW_VIEWPORT_SCALE,
-                MAX_VIEWPORT_SCALE
+            const panel1 = this.createPreviewPanel(
+                1,
+                pointSizeToScale(saved.pointSizes[0], upm, unitScale)
             );
-            const panel1 = this.createPreviewPanel(1, scale1);
             this.host.container.append(panel1.divider, panel1.root);
 
             if (saved.ratios.length === 3 && saved.pointSizes.length === 2) {
-                const scale2 = clamp(
-                    pointSizeToViewportScale(
-                        saved.pointSizes[1],
-                        upm,
-                        unitScale
-                    ),
-                    MIN_PREVIEW_VIEWPORT_SCALE,
-                    MAX_VIEWPORT_SCALE
+                const panel2 = this.createPreviewPanel(
+                    2,
+                    pointSizeToScale(saved.pointSizes[1], upm, unitScale)
                 );
-                const panel2 = this.createPreviewPanel(2, scale2);
                 this.host.container.append(panel2.divider, panel2.root);
                 if (panel1.addButton) {
                     panel1.addButton.hidden = true;
@@ -507,22 +514,19 @@ export class PreviewSplitController {
     }
 
     addPanel(): boolean {
+        if (this.state.kind === 'split-3') return false;
         const upm = window.currentFontModel?.upm;
         const unitScale = getScreenUnitScale();
+        const parentScale =
+            this.state.kind === 'single'
+                ? (this.host.viewportManager?.scale ?? 0.5)
+                : this.state.panel1.viewport.scale;
+        const childPt = computeDefaultPreviewPointSize(
+            viewportScaleToPointSize(parentScale, upm, unitScale)
+        );
+        const childScale = pointSizeToScale(childPt, upm, unitScale);
 
         if (this.state.kind === 'single') {
-            const primaryScale = this.host.viewportManager?.scale ?? 0.5;
-            const primaryPt = viewportScaleToPointSize(
-                primaryScale,
-                upm,
-                unitScale
-            );
-            const childPt = computeDefaultPreviewPointSize(primaryPt);
-            const childScale = clamp(
-                pointSizeToViewportScale(childPt, upm, unitScale),
-                MIN_PREVIEW_VIEWPORT_SCALE,
-                MAX_VIEWPORT_SCALE
-            );
             const panel1 = this.createPreviewPanel(1, childScale);
             this.host.container.append(panel1.divider, panel1.root);
             this.state = {
@@ -531,27 +535,7 @@ export class PreviewSplitController {
                 ratio0: DEFAULT_SPLIT_2_RATIOS[0],
                 ratio1: DEFAULT_SPLIT_2_RATIOS[1]
             };
-            this.applyFlexLayout();
-            this.syncPointSizeInputs();
-            this.persistState();
-            textLayoutControls.syncPreviewSplitButton();
-            this.host.onResize();
-            this.host.render();
-            return true;
-        }
-
-        if (this.state.kind === 'split-2') {
-            const parentPt = viewportScaleToPointSize(
-                this.state.panel1.viewport.scale,
-                upm,
-                unitScale
-            );
-            const childPt = computeDefaultPreviewPointSize(parentPt);
-            const childScale = clamp(
-                pointSizeToViewportScale(childPt, upm, unitScale),
-                MIN_PREVIEW_VIEWPORT_SCALE,
-                MAX_VIEWPORT_SCALE
-            );
+        } else {
             const panel2 = this.createPreviewPanel(2, childScale);
             this.host.container.append(panel2.divider, panel2.root);
             this.state = {
@@ -565,16 +549,14 @@ export class PreviewSplitController {
             if (this.state.panel1.addButton) {
                 this.state.panel1.addButton.hidden = true;
             }
-            this.applyFlexLayout();
-            this.syncPointSizeInputs();
-            this.persistState();
-            textLayoutControls.syncPreviewSplitButton();
-            this.host.onResize();
-            this.host.render();
-            return true;
         }
-
-        return false;
+        this.applyFlexLayout();
+        this.syncPointSizeInputs();
+        this.persistState();
+        textLayoutControls.syncPreviewSplitButton();
+        this.host.onResize();
+        this.host.render();
+        return true;
     }
 
     closePanel(level: 1 | 2): boolean {
@@ -584,38 +566,26 @@ export class PreviewSplitController {
 
         if (this.state.kind === 'split-2') {
             if (level !== 1) return false;
-            this.state.panel1.divider.remove();
-            this.state.panel1.root.remove();
+            this.disposePanel(this.state.panel1);
             this.state = { kind: 'single' };
-            this.applyFlexLayout();
-            this.persistState();
-            textLayoutControls.syncPreviewSplitButton();
-            this.host.onResize();
-            this.host.render();
-            return true;
-        }
-
-        // split-3
-        const { panel1, panel2, ratio0, ratio1, ratio2 } = this.state;
-        if (level === 1) {
-            // Promote panel2's scale into panel1 so the remaining preview keeps its point size.
-            panel1.viewport.scale = panel2.viewport.scale;
-        }
-        panel2.divider.remove();
-        panel2.root.remove();
-        const nextRatio1 = level === 1 ? ratio2 : ratio1;
-        const sum = ratio0 + nextRatio1;
-        this.state = {
-            kind: 'split-2',
-            panel1,
-            ratio0: sum > 0 ? ratio0 / sum : DEFAULT_SPLIT_2_RATIOS[0],
-            ratio1: sum > 0 ? nextRatio1 / sum : DEFAULT_SPLIT_2_RATIOS[1]
-        };
-        if (panel1.addButton) {
-            panel1.addButton.hidden = false;
+        } else {
+            const { panel1, panel2, ratio0, ratio1, ratio2 } = this.state;
+            if (level === 1) {
+                // Promote panel2's scale into panel1 so the remaining preview keeps its point size.
+                panel1.viewport.scale = panel2.viewport.scale;
+            }
+            this.disposePanel(panel2);
+            const [r0, r1] = normalizeRatios(
+                [ratio0, level === 1 ? ratio2 : ratio1],
+                DEFAULT_SPLIT_2_RATIOS
+            );
+            this.state = { kind: 'split-2', panel1, ratio0: r0, ratio1: r1 };
+            if (panel1.addButton) {
+                panel1.addButton.hidden = false;
+            }
+            this.syncPointSizeInputs();
         }
         this.applyFlexLayout();
-        this.syncPointSizeInputs();
         this.persistState();
         textLayoutControls.syncPreviewSplitButton();
         this.host.onResize();
@@ -628,16 +598,7 @@ export class PreviewSplitController {
         if (!panel || !Number.isFinite(pointSize) || pointSize <= 0) {
             return;
         }
-        const scale = clamp(
-            pointSizeToViewportScale(
-                pointSize,
-                window.currentFontModel?.upm,
-                getScreenUnitScale()
-            ),
-            MIN_PREVIEW_VIEWPORT_SCALE,
-            MAX_VIEWPORT_SCALE
-        );
-        panel.viewport.scale = scale;
+        panel.viewport.scale = pointSizeToScale(pointSize);
         this.syncPointSizeInput(panel);
         this.persistState();
         this.host.render();
@@ -743,10 +704,11 @@ export class PreviewSplitController {
         }
     }
 
-    handleExpandedPreviewWheel(e: WheelEvent, canvasLocalY: number): boolean {
-        const panel = this.hitTestExpandedPreviewPanel(canvasLocalY);
-        if (!panel || !this.host.canvas) return false;
-        const rect = this.host.canvas.getBoundingClientRect();
+    private handlePanelWheel(
+        panel: PreviewPanelInstance,
+        e: WheelEvent,
+        rect: DOMRect
+    ): void {
         const prevScale = panel.viewport.scale;
         const prevPanX = panel.viewport.panX;
         const prevPanY = panel.viewport.panY;
@@ -754,16 +716,23 @@ export class PreviewSplitController {
         panel.viewport.handleWheel(e, rect, () => {});
 
         if (panel.viewport.scale !== prevScale) {
+            // Concentric zoom around the shared center: Level 0 stays still.
             this.syncPointSizeInput(panel);
-            this.persistState();
+            this.schedulePersistState();
             this.host.render();
-            return true;
+            return;
         }
         const dx = panel.viewport.panX - prevPanX;
         const dy = panel.viewport.panY - prevPanY;
         if (dx !== 0 || dy !== 0) {
             this.panPrimaryFromPreview(panel, dx, dy);
         }
+    }
+
+    handleExpandedPreviewWheel(e: WheelEvent, canvasLocalY: number): boolean {
+        const panel = this.hitTestExpandedPreviewPanel(canvasLocalY);
+        if (!panel || !this.host.canvas) return false;
+        this.handlePanelWheel(panel, e, this.host.canvas.getBoundingClientRect());
         return true;
     }
 
@@ -805,6 +774,25 @@ export class PreviewSplitController {
         );
     }
 
+    private renderExpandedBand(
+        panel: PreviewPanelInstance,
+        band: ViewportFrame,
+        centerX: number,
+        centerY: number,
+        sharedCenter: Point,
+        stageCanvas: HTMLCanvasElement,
+        renderer: NonNullable<PreviewSplitHost['renderer']>
+    ): void {
+        panel.expandedBand = band;
+        panel.viewport.panX = centerX - panel.viewport.scale * sharedCenter.x;
+        panel.viewport.panY = centerY + panel.viewport.scale * sharedCenter.y;
+        renderer.renderPassivePreview(stageCanvas, panel.viewport, null, {
+            clipRect: band,
+            showViewportFrame: false,
+            drawTopDividerLine: true
+        });
+    }
+
     private renderExpandedSpacePreview(sharedCenter: Point): void {
         if (this.state.kind === 'single') return;
         const stageCanvas = this.host.canvas;
@@ -824,88 +812,103 @@ export class PreviewSplitController {
         const stageLeft = stageRect.width > 0 ? stageRect.left : 0;
         const stageTop = stageRect.height > 0 ? stageRect.top : 0;
 
+        const measurePanel = (
+            panel: PreviewPanelInstance,
+            minTop: number,
+            fallbackTop: number
+        ) => {
+            const r = panel.root.getBoundingClientRect();
+            const has = r.width > 0 && r.height > 0;
+            const top = has ? Math.max(minTop, r.top - stageTop) : fallbackTop;
+            return {
+                top,
+                centerX: has ? r.left - stageLeft + r.width / 2 : stageW / 2,
+                centerY: has
+                    ? r.top - stageTop + r.height / 2
+                    : top + (stageH - top) / 2
+            };
+        };
+
         const panel1 = this.state.panel1;
-        const r1 = panel1.root.getBoundingClientRect();
-        const hasR1 = r1.width > 0 && r1.height > 0;
-        const fallbackTop1 =
-            this.state.kind === 'split-3'
-                ? stageH * this.state.ratio0
-                : stageH * this.state.ratio0;
-        const top1 = hasR1 ? Math.max(0, r1.top - stageTop) : fallbackTop1;
-        const center1X = hasR1
-            ? r1.left - stageLeft + r1.width / 2
-            : stageW / 2;
-        const center1Y = hasR1
-            ? r1.top - stageTop + r1.height / 2
-            : top1 + (stageH - top1) / 2;
+        const m1 = measurePanel(panel1, 0, stageH * this.state.ratio0);
 
         if (this.state.kind === 'split-3') {
             const panel2 = this.state.panel2;
-            const r2 = panel2.root.getBoundingClientRect();
-            const hasR2 = r2.width > 0 && r2.height > 0;
-            const top2 = hasR2
-                ? Math.max(top1, r2.top - stageTop)
-                : stageH * (this.state.ratio0 + this.state.ratio1);
-            const center2X = hasR2
-                ? r2.left - stageLeft + r2.width / 2
-                : stageW / 2;
-            const center2Y = hasR2
-                ? r2.top - stageTop + r2.height / 2
-                : top2 + (stageH - top2) / 2;
-
-            const band1: ViewportFrame = {
-                left: 0,
-                top: top1,
-                width: stageW,
-                height: Math.max(0, top2 - top1)
-            };
-            const band2: ViewportFrame = {
-                left: 0,
-                top: top2,
-                width: stageW,
-                height: Math.max(0, stageH - top2)
-            };
-            panel1.expandedBand = band1;
-            panel2.expandedBand = band2;
-
-            panel1.viewport.panX =
-                center1X - panel1.viewport.scale * sharedCenter.x;
-            panel1.viewport.panY =
-                center1Y + panel1.viewport.scale * sharedCenter.y;
-            renderer.renderPassivePreview(stageCanvas, panel1.viewport, null, {
-                clipRect: band1,
-                showViewportFrame: false,
-                drawTopDividerLine: true
-            });
-
-            panel2.viewport.panX =
-                center2X - panel2.viewport.scale * sharedCenter.x;
-            panel2.viewport.panY =
-                center2Y + panel2.viewport.scale * sharedCenter.y;
-            renderer.renderPassivePreview(stageCanvas, panel2.viewport, null, {
-                clipRect: band2,
-                showViewportFrame: false,
-                drawTopDividerLine: true
-            });
+            const m2 = measurePanel(
+                panel2,
+                m1.top,
+                stageH * (this.state.ratio0 + this.state.ratio1)
+            );
+            this.renderExpandedBand(
+                panel1,
+                { left: 0, top: m1.top, width: stageW, height: Math.max(0, m2.top - m1.top) },
+                m1.centerX,
+                m1.centerY,
+                sharedCenter,
+                stageCanvas,
+                renderer
+            );
+            this.renderExpandedBand(
+                panel2,
+                { left: 0, top: m2.top, width: stageW, height: Math.max(0, stageH - m2.top) },
+                m2.centerX,
+                m2.centerY,
+                sharedCenter,
+                stageCanvas,
+                renderer
+            );
             return;
         }
 
-        const band1: ViewportFrame = {
-            left: 0,
-            top: top1,
-            width: stageW,
-            height: Math.max(0, stageH - top1)
-        };
-        panel1.expandedBand = band1;
-        panel1.viewport.panX =
-            center1X - panel1.viewport.scale * sharedCenter.x;
-        panel1.viewport.panY =
-            center1Y + panel1.viewport.scale * sharedCenter.y;
-        renderer.renderPassivePreview(stageCanvas, panel1.viewport, null, {
-            clipRect: band1,
-            showViewportFrame: false,
-            drawTopDividerLine: true
-        });
+        this.renderExpandedBand(
+            panel1,
+            { left: 0, top: m1.top, width: stageW, height: Math.max(0, stageH - m1.top) },
+            m1.centerX,
+            m1.centerY,
+            sharedCenter,
+            stageCanvas,
+            renderer
+        );
+    }
+
+    private renderPassivePanel(
+        panel: PreviewPanelInstance,
+        sharedCenter: Point,
+        upperBounds: Rect | null,
+        isSpacePreview: boolean,
+        renderer: NonNullable<PreviewSplitHost['renderer']>
+    ): { width: number; height: number } {
+        panel.expandedBand = null;
+        const size = this.syncPreviewCanvasBackingStore(panel.canvas);
+        const pan = computeCenteredPan(
+            panel.viewport.scale,
+            size.width,
+            size.height,
+            sharedCenter.x,
+            sharedCenter.y
+        );
+        panel.viewport.panX = pan.panX;
+        panel.viewport.panY = pan.panY;
+        const handles =
+            !isSpacePreview && (panel.textHovered || panel.dragHandle !== null)
+                ? this.computePanelParagraphHandles(
+                      panel,
+                      size.width,
+                      size.height
+                  )
+                : undefined;
+        renderer.renderPassivePreview(
+            panel.canvas,
+            panel.viewport,
+            isSpacePreview ? null : upperBounds,
+            {
+                showViewportFrame: !isSpacePreview,
+                paragraphHandles: handles,
+                hoveredParagraphHandle: panel.hoveredHandle,
+                draggedParagraphHandle: panel.dragHandle
+            }
+        );
+        return size;
     }
 
     render(): void {
@@ -939,82 +942,34 @@ export class PreviewSplitController {
             primaryFrame
         );
 
-        const panel1 = this.state.panel1;
-        panel1.expandedBand = null;
-        const size1 = this.syncPreviewCanvasBackingStore(panel1.canvas);
-        const pan1 = computeCenteredPan(
-            panel1.viewport.scale,
-            size1.width,
-            size1.height,
-            sharedCenter.x,
-            sharedCenter.y
-        );
-        panel1.viewport.panX = pan1.panX;
-        panel1.viewport.panY = pan1.panY;
-        const handles1 =
-            !isSpacePreview &&
-            (panel1.textHovered || panel1.dragHandle !== null)
-                ? this.computePanelParagraphHandles(
-                      panel1,
-                      size1.width,
-                      size1.height
-                  )
-                : undefined;
-        renderer.renderPassivePreview(
-            panel1.canvas,
-            panel1.viewport,
-            isSpacePreview ? null : level0Bounds,
-            {
-                showViewportFrame: !isSpacePreview,
-                paragraphHandles: handles1,
-                hoveredParagraphHandle: panel1.hoveredHandle,
-                draggedParagraphHandle: panel1.dragHandle
-            }
+        const size1 = this.renderPassivePanel(
+            this.state.panel1,
+            sharedCenter,
+            level0Bounds,
+            isSpacePreview,
+            renderer
         );
 
         if (this.state.kind === 'split-3') {
-            const panel2 = this.state.panel2;
-            panel2.expandedBand = null;
-            const panel1Bounds = computeFontBoundsFromFrame(panel1.viewport, {
-                left: 0,
-                top: 0,
-                width: size1.width,
-                height: size1.height
-            });
-            const size2 = this.syncPreviewCanvasBackingStore(panel2.canvas);
-            const pan2 = computeCenteredPan(
-                panel2.viewport.scale,
-                size2.width,
-                size2.height,
-                sharedCenter.x,
-                sharedCenter.y
+            const panel1Bounds = computeFontBoundsFromFrame(
+                this.state.panel1.viewport,
+                { left: 0, top: 0, width: size1.width, height: size1.height }
             );
-            panel2.viewport.panX = pan2.panX;
-            panel2.viewport.panY = pan2.panY;
-            const handles2 =
-                !isSpacePreview &&
-                (panel2.textHovered || panel2.dragHandle !== null)
-                    ? this.computePanelParagraphHandles(
-                          panel2,
-                          size2.width,
-                          size2.height
-                      )
-                    : undefined;
-            renderer.renderPassivePreview(
-                panel2.canvas,
-                panel2.viewport,
-                isSpacePreview ? null : panel1Bounds,
-                {
-                    showViewportFrame: !isSpacePreview,
-                    paragraphHandles: handles2,
-                    hoveredParagraphHandle: panel2.hoveredHandle,
-                    draggedParagraphHandle: panel2.dragHandle
-                }
+            this.renderPassivePanel(
+                this.state.panel2,
+                sharedCenter,
+                panel1Bounds,
+                isSpacePreview,
+                renderer
             );
         }
     }
 
     destroy(): void {
+        if (this.persistWheelTimer !== null) {
+            clearTimeout(this.persistWheelTimer);
+            this.persistWheelTimer = null;
+        }
         this.endExpandedPreviewPan();
         window.removeEventListener(
             SCREEN_UNIT_SCALE_CHANGED_EVENT,
@@ -1022,12 +977,10 @@ export class PreviewSplitController {
         );
         window.removeEventListener('fontModelSync', this.handleFontModelSync);
         if (this.state.kind === 'split-3') {
-            this.state.panel2.divider.remove();
-            this.state.panel2.root.remove();
+            this.disposePanel(this.state.panel2);
         }
         if (this.state.kind !== 'single') {
-            this.state.panel1.divider.remove();
-            this.state.panel1.root.remove();
+            this.disposePanel(this.state.panel1);
         }
         this.state = { kind: 'single' };
         if (this.host.primarySlot) {
@@ -1036,8 +989,22 @@ export class PreviewSplitController {
     }
 
     private persistState(): void {
+        if (this.persistWheelTimer !== null) {
+            clearTimeout(this.persistWheelTimer);
+            this.persistWheelTimer = null;
+        }
         savePreviewSplitState(this.exportState());
         this.notifyChanged();
+    }
+
+    private schedulePersistState(): void {
+        if (this.persistWheelTimer !== null) {
+            clearTimeout(this.persistWheelTimer);
+        }
+        this.persistWheelTimer = setTimeout(() => {
+            this.persistWheelTimer = null;
+            this.persistState();
+        }, WHEEL_PERSIST_DEBOUNCE_MS);
     }
 
     private resyncScalesForCurrentFontUpm(): void {
@@ -1056,16 +1023,16 @@ export class PreviewSplitController {
             return;
         }
         const unitScale = getScreenUnitScale();
-        this.state.panel1.viewport.scale = clamp(
-            pointSizeToViewportScale(saved.pointSizes[0], upm, unitScale),
-            MIN_PREVIEW_VIEWPORT_SCALE,
-            MAX_VIEWPORT_SCALE
+        this.state.panel1.viewport.scale = pointSizeToScale(
+            saved.pointSizes[0],
+            upm,
+            unitScale
         );
         if (this.state.kind === 'split-3' && saved.pointSizes.length === 2) {
-            this.state.panel2.viewport.scale = clamp(
-                pointSizeToViewportScale(saved.pointSizes[1], upm, unitScale),
-                MIN_PREVIEW_VIEWPORT_SCALE,
-                MAX_VIEWPORT_SCALE
+            this.state.panel2.viewport.scale = pointSizeToScale(
+                saved.pointSizes[1],
+                upm,
+                unitScale
             );
         }
         this.syncPointSizeInputs();
@@ -1110,27 +1077,19 @@ export class PreviewSplitController {
             return;
         }
         if (this.state.kind === 'split-2') {
-            const sum = this.state.ratio0 + this.state.ratio1;
-            const r0 =
-                sum > 0 ? this.state.ratio0 / sum : DEFAULT_SPLIT_2_RATIOS[0];
-            const r1 =
-                sum > 0 ? this.state.ratio1 / sum : DEFAULT_SPLIT_2_RATIOS[1];
-            if (primarySlot) {
-                primarySlot.style.flex = `${r0} 1 0%`;
-            }
+            const [r0, r1] = normalizeRatios(
+                [this.state.ratio0, this.state.ratio1],
+                DEFAULT_SPLIT_2_RATIOS
+            );
+            if (primarySlot) primarySlot.style.flex = `${r0} 1 0%`;
             this.state.panel1.root.style.flex = `${r1} 1 0%`;
             return;
         }
-        const sum = this.state.ratio0 + this.state.ratio1 + this.state.ratio2;
-        const r0 =
-            sum > 0 ? this.state.ratio0 / sum : DEFAULT_SPLIT_3_RATIOS[0];
-        const r1 =
-            sum > 0 ? this.state.ratio1 / sum : DEFAULT_SPLIT_3_RATIOS[1];
-        const r2 =
-            sum > 0 ? this.state.ratio2 / sum : DEFAULT_SPLIT_3_RATIOS[2];
-        if (primarySlot) {
-            primarySlot.style.flex = `${r0} 1 0%`;
-        }
+        const [r0, r1, r2] = normalizeRatios(
+            [this.state.ratio0, this.state.ratio1, this.state.ratio2],
+            DEFAULT_SPLIT_3_RATIOS
+        );
+        if (primarySlot) primarySlot.style.flex = `${r0} 1 0%`;
         this.state.panel1.root.style.flex = `${r1} 1 0%`;
         this.state.panel2.root.style.flex = `${r2} 1 0%`;
     }
@@ -1257,15 +1216,12 @@ export class PreviewSplitController {
             canvas,
             viewport,
             pointSizeInput: pointSizeSpec.input,
-            pointSizeArrowInput: pointSizeSpec.arrowInput,
             addButton,
             closeButton,
             divider,
             textHovered: false,
             hoveredHandle: null,
             dragHandle: null,
-            lastMouseX: null,
-            lastMouseY: null,
             expandedBand: null
         };
 
@@ -1354,8 +1310,6 @@ export class PreviewSplitController {
             const rect = canvas.getBoundingClientRect();
             const localX = e.clientX - rect.left;
             const localY = e.clientY - rect.top;
-            panel.lastMouseX = localX;
-            panel.lastMouseY = localY;
 
             // Allow grabbing a paragraph column handle on primary button when
             // not in Space-panning / Space-preview mode.
@@ -1396,8 +1350,6 @@ export class PreviewSplitController {
             const rect = canvas.getBoundingClientRect();
             const localX = e.clientX - rect.left;
             const localY = e.clientY - rect.top;
-            panel.lastMouseX = localX;
-            panel.lastMouseY = localY;
 
             if (panel.dragHandle) {
                 const drag = panel.dragHandle;
@@ -1483,8 +1435,6 @@ export class PreviewSplitController {
         canvas.addEventListener('pointercancel', endDrag);
 
         canvas.addEventListener('pointerleave', () => {
-            panel.lastMouseX = null;
-            panel.lastMouseY = null;
             if (panel.dragHandle || draggingPan) return;
             const changed = panel.textHovered || panel.hoveredHandle !== null;
             panel.textHovered = false;
@@ -1499,25 +1449,7 @@ export class PreviewSplitController {
             'wheel',
             (e: WheelEvent) => {
                 e.preventDefault();
-                const rect = canvas.getBoundingClientRect();
-                const prevScale = panel.viewport.scale;
-                const prevPanX = panel.viewport.panX;
-                const prevPanY = panel.viewport.panY;
-
-                panel.viewport.handleWheel(e, rect, () => {});
-
-                if (panel.viewport.scale !== prevScale) {
-                    // Concentric zoom around the shared center: Level 0 stays still.
-                    this.syncPointSizeInput(panel);
-                    this.persistState();
-                    this.host.render();
-                    return;
-                }
-                const dx = panel.viewport.panX - prevPanX;
-                const dy = panel.viewport.panY - prevPanY;
-                if (dx !== 0 || dy !== 0) {
-                    this.panPrimaryFromPreview(panel, dx, dy);
-                }
+                this.handlePanelWheel(panel, e, canvas.getBoundingClientRect());
             },
             { passive: false }
         );

@@ -321,4 +321,188 @@ describe('Glyphs 3 path stroking', () => {
         n1.clearPenPoints();
         expect(n1.penPoints).toHaveLength(0);
     });
+
+    test('CT-55: node.addPenPoint records an op in PatchSyncEngine and cloneNodeData deep-clones format_specific', () => {
+        const { PatchSyncEngine } = require('../js/patch-sync-engine');
+        const { topologyEqualsForNodes } = require('../js/change-bridge-ydoc');
+        const { cloneNodeData } = require('../js/glyph-path-geometry');
+
+        const baseNode = {
+            id: 'n1',
+            x: 100,
+            y: 100,
+            nodetype: 'Line',
+            format_specific: { 'com.schriftgestalt.Glyphs.userData': { a: 1 } }
+        };
+        const cloned = cloneNodeData(baseNode);
+        cloned.format_specific['com.schriftgestalt.Glyphs.userData'].a = 99;
+        expect(baseNode.format_specific['com.schriftgestalt.Glyphs.userData'].a).toBe(
+            1
+        );
+        expect(
+            topologyEqualsForNodes(
+                [{ id: 'n1', x: 0, y: 0, nodetype: 'Line' }],
+                [{ id: 'n1', x: 0, y: 0, nodetype: 'Line', format_specific: {} }]
+            )
+        ).toBe(true);
+        expect(topologyEqualsForNodes([baseNode], [cloned])).toBe(false);
+
+        const fontJson = {
+            upm: 1000,
+            version: [1, 0],
+            names: { familyName: 'PenSync' },
+            axes: [],
+            masters: [{ id: 'm1', name: { dflt: 'Regular' }, location: {} }],
+            glyphs: [
+                {
+                    name: 'A',
+                    category: 'Base',
+                    codepoints: [65],
+                    exported: true,
+                    layers: [
+                        {
+                            id: 'm1',
+                            width: 600,
+                            master: { type: 'DefaultForMaster', master: 'm1' },
+                            shapes: [
+                                {
+                                    id: 's1',
+                                    closed: false,
+                                    nodes: [
+                                        {
+                                            id: 'n1',
+                                            x: 100,
+                                            y: 100,
+                                            nodetype: 'Move'
+                                        },
+                                        {
+                                            id: 'n2',
+                                            x: 400,
+                                            y: 100,
+                                            nodetype: 'Line'
+                                        }
+                                    ]
+                                }
+                            ],
+                            anchors: []
+                        }
+                    ]
+                }
+            ]
+        };
+        const prevBridge = window.changeBridge;
+        const prevEngine = window.patchSyncEngine;
+        const engine = new PatchSyncEngine('ct55-penpoints');
+        engine.initFromJson(fontJson);
+        window.changeBridge = engine;
+        window.patchSyncEngine = engine;
+        try {
+            const font = Font.fromData(engine.getDocView());
+            const n1 = font.glyphs[0].drawings[0].shapes[0].asPath().nodes[0];
+            const logBefore = engine.getChangeLog().length;
+            n1.addPenPoint({ t: 0, width: 80, height: 20, angle: 30 });
+            expect(engine.getChangeLog().length).toBeGreaterThan(logBefore);
+        } finally {
+            window.changeBridge = prevBridge;
+            window.patchSyncEngine = prevEngine;
+        }
+    });
+
+    test('CT-59: Component.getTransformedPaths() and decompose() preserve stroke and pen-point format_specific', () => {
+        const font = Font.fromData({
+            upm: 1000,
+            masters: [{ id: 'm1', name: { dflt: 'Regular' }, location: {} }],
+            glyphs: [
+                {
+                    name: 'base',
+                    layers: [
+                        {
+                            id: 'm1',
+                            width: 500,
+                            master: { type: 'DefaultForMaster', master: 'm1' },
+                            shapes: [
+                                {
+                                    id: 'p1',
+                                    closed: false,
+                                    format_specific: {
+                                        'com.schriftgestalt.Glyphs.userData': {
+                                            strokeWidth: 40
+                                        }
+                                    },
+                                    nodes: [
+                                        {
+                                            id: 'n1',
+                                            x: 100,
+                                            y: 100,
+                                            nodetype: 'Move',
+                                            format_specific: {
+                                                'com.schriftgestalt.Glyphs.userData':
+                                                    {
+                                                        penPoints: [
+                                                            { t: 0, width: 80 }
+                                                        ]
+                                                    }
+                                            }
+                                        },
+                                        {
+                                            id: 'n2',
+                                            x: 300,
+                                            y: 100,
+                                            nodetype: 'Line'
+                                        }
+                                    ]
+                                }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    name: 'comp',
+                    layers: [
+                        {
+                            id: 'm1',
+                            width: 500,
+                            master: { type: 'DefaultForMaster', master: 'm1' },
+                            shapes: [
+                                {
+                                    id: 'c1',
+                                    reference: 'base',
+                                    transform: { translation: [50, 0] }
+                                }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        });
+
+        const compDrawing = font.findGlyph('comp').drawings[0];
+        const comp = compDrawing.shapes[0].asComponent();
+        const transformed = comp.getTransformedPaths();
+        expect(transformed).toHaveLength(1);
+        expect(
+            transformed[0].format_specific?.[
+                'com.schriftgestalt.Glyphs.userData'
+            ]?.strokeWidth
+        ).toBe(40);
+        expect(
+            transformed[0].nodes[0].format_specific?.[
+                'com.schriftgestalt.Glyphs.userData'
+            ]?.penPoints
+        ).toEqual([{ t: 0, width: 80 }]);
+
+        const decomposedCount = comp.decompose();
+        expect(decomposedCount).toBe(1);
+        const decomposedPath = compDrawing.shapes[0].asPath();
+        expect(
+            decomposedPath.format_specific?.[
+                'com.schriftgestalt.Glyphs.userData'
+            ]?.strokeWidth
+        ).toBe(40);
+        expect(
+            decomposedPath.nodes[0].format_specific?.[
+                'com.schriftgestalt.Glyphs.userData'
+            ]?.penPoints
+        ).toEqual([{ t: 0, width: 80 }]);
+    });
 });

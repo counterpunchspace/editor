@@ -6843,13 +6843,13 @@ export class PatchSyncEngine {
         tabsDoc: Record<string, unknown>,
         displayStrings: string[],
         options?: { markDirty?: boolean }
-    ): void {
+    ): boolean {
         if (
             this._tx.kind === 'open' ||
             this._suppressRecording ||
             this._isSyncing
         ) {
-            return;
+            return false;
         }
         if (!this._docView()) this._ensureDoc();
         const fontRecord = this._docView() as Record<string, unknown>;
@@ -6889,8 +6889,9 @@ export class PatchSyncEngine {
                 compileEditType: null
             });
         }
-        if (!operations.length) return;
+        if (!operations.length) return true;
         this._queueOrCommitOperations(operations, 'Update editor tabs');
+        return true;
     }
     /**
      * Write font-deps and send the delta with collaboration metadata. Peers

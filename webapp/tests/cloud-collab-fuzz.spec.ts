@@ -29127,6 +29127,23 @@ test.describe('cloud collaboration fuzz', () => {
                                 cap: 'round',
                                 join: 'round'
                             });
+                            // FH-48: attach compatible on-node (t=1) and mid-segment (t=0.5)
+                            // Pen Points to the cubic curve node before checkAll & expandStrokes().
+                            const p1Curve = p1.nodes?.[3];
+                            p1Curve?.addPenPoint?.({
+                                t: 1,
+                                width: 62,
+                                angle: 15
+                            });
+                            p1Curve?.addPenPoint?.({
+                                t: 0.5,
+                                width: 84,
+                                height: 34,
+                                angle: 25,
+                                position: 0.45,
+                                progIn: 0.65,
+                                progOut: 1.35
+                            });
                             const p2 = d2.addPath(false);
                             p2.appendNode(110, 110, 'Move');
                             p2.appendNode(175, 375, 'OffCurve');
@@ -29136,6 +29153,21 @@ test.describe('cloud collaboration fuzz', () => {
                                 width: 68,
                                 cap: 'round',
                                 join: 'round'
+                            });
+                            const p2Curve = p2.nodes?.[3];
+                            p2Curve?.addPenPoint?.({
+                                t: 1,
+                                width: 92,
+                                angle: 20
+                            });
+                            p2Curve?.addPenPoint?.({
+                                t: 0.5,
+                                width: 118,
+                                height: 48,
+                                angle: 30,
+                                position: 0.55,
+                                progIn: 0.7,
+                                progOut: 1.3
                             });
                         } finally {
                             w.patchSyncEngine.endTransaction();
@@ -29311,6 +29343,100 @@ test.describe('cloud collaboration fuzz', () => {
                         }
                     )
                     .toEqual(oPathCountsBefore);
+            }
+            // ── Phase 4b-tabs (FH-50): saved editor tabs sync via com.counterpunch.tabs
+            // converges across M/L1/O2 and is NOT reverted by undo() ─
+            {
+                const fh50Marker = 'FH50 tabs sync marker';
+                record(
+                    'Phase 4b-tabs (FH-50): M flushes saved editor tabs to com.counterpunch.tabs'
+                );
+                const createdTabId = await mainPage.evaluate(async (marker) => {
+                    const w = window as any;
+                    const tabs = w.glyphCanvas?.editorTabs;
+                    if (!tabs) return null;
+                    const prevActiveId = tabs.getActiveTab?.()?.id ?? null;
+                    const created = tabs.createTab(marker);
+                    tabs.flushToFont({ markDirty: true, force: true });
+                    await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                    return { id: created?.id ?? null, prevActiveId };
+                }, fh50Marker);
+                if (createdTabId?.id) {
+                    const tabsCheckWindows = [
+                        windows[0],
+                        windows[1],
+                        windows[2]
+                    ];
+                    await expect
+                        .poll(
+                            () =>
+                                Promise.all(
+                                    tabsCheckWindows.map((win) =>
+                                        win.page.evaluate((marker) => {
+                                            const raw = (
+                                                window as any
+                                            ).currentFontModel?.data
+                                                ?.format_specific?.[
+                                                'com.counterpunch.tabs'
+                                            ];
+                                            const serialized =
+                                                typeof raw === 'string'
+                                                    ? raw
+                                                    : JSON.stringify(raw ?? null);
+                                            return serialized.includes(marker);
+                                        }, fh50Marker)
+                                    )
+                                ),
+                            {
+                                timeout: 30000,
+                                intervals: [25, 50, 100],
+                                message:
+                                    'Phase 4b-tabs (FH-50): com.counterpunch.tabs converged on M/L1/O2'
+                            }
+                        )
+                        .toEqual([true, true, true]);
+                    // Confirm undo() does NOT revert com.counterpunch.tabs.
+                    const tabsAfterUndo = await mainPage.evaluate(
+                        async (marker) => {
+                            const w = window as any;
+                            await w.runBridgeUndoRedo(
+                                'undo',
+                                undefined,
+                                undefined,
+                                null,
+                                null,
+                                null
+                            );
+                            await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                            const raw =
+                                w.currentFontModel?.data?.format_specific?.[
+                                    'com.counterpunch.tabs'
+                                ];
+                            const serialized =
+                                typeof raw === 'string'
+                                    ? raw
+                                    : JSON.stringify(raw ?? null);
+                            return serialized.includes(marker);
+                        },
+                        fh50Marker
+                    );
+                    expect(
+                        tabsAfterUndo,
+                        'Phase 4b-tabs (FH-50): undo() must not revert com.counterpunch.tabs'
+                    ).toBe(true);
+                    // Clean up the temporary tab and restore previous active tab.
+                    await mainPage.evaluate(async (tabInfo) => {
+                        const w = window as any;
+                        const tabs = w.glyphCanvas?.editorTabs;
+                        if (!tabs) return;
+                        tabs.closeTab?.(tabInfo.id);
+                        if (tabInfo.prevActiveId) {
+                            tabs.switchToTab?.(tabInfo.prevActiveId);
+                        }
+                        tabs.flushToFont({ markDirty: true, force: true });
+                        await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                    }, createdTabId);
+                }
             }
             // ── Phase 4c: instance reorder + rename + binary export parity ─
             record('instances: M reorders and renames named instance');

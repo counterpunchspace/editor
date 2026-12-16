@@ -46,7 +46,10 @@ function expandStrokedModelPathNode(path: ModelPath): ModelPath[] | null {
                     nodes: (path.nodes ?? []).map((n) => ({
                         x: Number(n.x),
                         y: Number(n.y),
-                        nodetype: String(n.nodetype ?? 'Line')
+                        nodetype: String(n.nodetype ?? 'Line'),
+                        ...(n.format_specific
+                            ? { format_specific: n.format_specific }
+                            : {})
                     })),
                     closed: Boolean(path.closed),
                     format_specific: path.format_specific
@@ -64,7 +67,12 @@ function expandStrokedModelPathNode(path: ModelPath): ModelPath[] | null {
 }
 
 export type Point = { x: number; y: number };
-export type ModelNode = { x: number; y: number; nodetype?: string };
+export type ModelNode = {
+    x: number;
+    y: number;
+    nodetype?: string;
+    format_specific?: Record<string, unknown>;
+};
 export type ModelPath = {
     nodes: ModelNode[];
     closed?: boolean;

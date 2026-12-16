@@ -2149,11 +2149,15 @@ export class TextRunEditor {
         this._hbGlyphOutlineCache.clear();
         this._hbGlyphOutlineCacheFont = null;
         this._hbGlyphOutlineCacheEpoch = -1;
+        this._cachedGlyphOrderBlob = null;
+        this._cachedGlyphOrder = null;
     }
 
     destroyShapingHarfbuzz() {
         this.destroyHarfbuzzHandle('shaping');
         this.shapingFontBlob = null;
+        this._cachedGlyphOrderBlob = null;
+        this._cachedGlyphOrder = null;
     }
 
     invalidateExplicitGlyphOutlineCache(): void {

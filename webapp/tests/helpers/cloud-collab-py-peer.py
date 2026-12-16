@@ -329,6 +329,8 @@ _EXCLUDED_FONT_FORMAT_SPECIFIC_KEYS = frozenset(
         "com.counterpunch.cloud",
         "space.counterpunch.cloud",
         "org.context.fonteditor.display_string",
+        "com.counterpunch.tabs",
+        "com.schriftgestalt.Glyphs.displayStrings",
     }
 )
 

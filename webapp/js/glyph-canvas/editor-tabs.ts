@@ -35,6 +35,7 @@ import {
     viewportScaleToPointSize
 } from './point-size';
 import { textLayoutControls } from './text-layout-controls';
+import { GLYPHS_USER_DATA_KEY } from '../path-stroke';
 import type { ViewportFrame } from './viewport';
 
 const console = new Logger('EditorTabs');
@@ -42,9 +43,10 @@ const console = new Logger('EditorTabs');
 export const COUNTERPUNCH_TABS_FORMAT_KEY = 'com.counterpunch.tabs';
 export const GLYPHS_DISPLAY_STRINGS_KEY =
     'com.schriftgestalt.Glyphs.displayStrings';
-export const GLYPHS_USER_DATA_KEY = 'com.schriftgestalt.Glyphs.userData';
+export { GLYPHS_USER_DATA_KEY };
 export const UFO_LIB_KEY = 'norad.lib';
 export const COUNTERPUNCH_TABS_SCHEMA_VERSION = 1 as const;
+const MAX_EDITOR_TABS_PAYLOAD_BYTES = 256 * 1024;
 
 export interface SavedTabPreviewPanel {
     pointSize: number;
@@ -361,15 +363,8 @@ export function parseCounterpunchTabsDocument(
         return null;
     }
 
-    // Version upgrade dispatch: future schema versions (2, 3, …) migrate here.
-    switch (Math.floor(version)) {
-        case 1:
-            return parseV1TabsDocument(input);
-        default:
-            // Forward-compat fallback: attempt to read v1-shaped fields if
-            // a newer release wrote compatible `tabs` and `activeTabId`.
-            return parseV1TabsDocument(input);
-    }
+    // Future schema versions (2, 3, …) can branch here; v1-compatible fields parse directly.
+    return parseV1TabsDocument(input);
 }
 
 function parseV1TabsDocument(
@@ -524,7 +519,7 @@ export function readTabsFromFontFormatSpecific(
                     reconciled.push(remaining.splice(matchIdx, 1)[0]);
                 } else {
                     reconciled.push({
-                        id: nextTabId(reconciled),
+                        id: nextTabId([...reconciled, ...remaining]),
                         text: ds,
                         layout: createDefaultLayout()
                     });
@@ -586,7 +581,8 @@ export function formatTabPreviewLabel(
     text: string,
     maxChars: number = 24
 ): string {
-    const normalized = normalizeTextNewlines(text || '');
+    const sample = text ? text.slice(0, Math.max(maxChars * 4, 64)) : '';
+    const normalized = normalizeTextNewlines(sample);
     if (!normalized.trim()) {
         return 'Empty tab';
     }
@@ -648,9 +644,9 @@ const FONT_SYNC_DEBOUNCE_MS = 800;
 export class EditorTabsController {
     private readonly host: EditorTabsHost;
     private doc: CounterpunchTabsDocumentV1;
-    private loadSource: EditorTabsLoadSource = 'default';
     private suppressCapture = false;
     private syncTimer: number | null = null;
+    private pendingMarkDirty = false;
     private lastWrittenSignature: string | null = null;
     private hasLoadedFromFont = false;
 
@@ -669,10 +665,6 @@ export class EditorTabsController {
         };
     }
 
-    getDocument(): CounterpunchTabsDocumentV1 {
-        return serializeCounterpunchTabsDocument(this.doc);
-    }
-
     getTabs(): readonly SavedEditorTab[] {
         return this.doc.tabs;
     }
@@ -689,14 +681,6 @@ export class EditorTabsController {
             (t) => t.id === this.doc.activeTabId
         );
         return idx >= 0 ? idx : 0;
-    }
-
-    getLoadSource(): EditorTabsLoadSource {
-        return this.loadSource;
-    }
-
-    hasActiveTabSavedViewport(): boolean {
-        return Boolean(this.getActiveTab()?.layout.viewport);
     }
 
     /**
@@ -723,7 +707,6 @@ export class EditorTabsController {
             'Hamburgevons';
         const loaded = readTabsFromFontFormatSpecific(formatSpecific, fallback);
         this.doc = loaded.doc;
-        this.loadSource = loaded.source;
         this.hasLoadedFromFont = true;
         this.lastWrittenSignature = this.computeSignature(this.doc);
 
@@ -1057,7 +1040,7 @@ export class EditorTabsController {
         return copy;
     }
 
-    closeTab(tabId: string): boolean {
+    closeTab(tabId: string, options?: { focusCanvas?: boolean }): boolean {
         if (this.doc.tabs.length <= 1) {
             return false;
         }
@@ -1085,7 +1068,9 @@ export class EditorTabsController {
         }
         this.flushToFont({ markDirty: true });
         this.notifyChanged();
-        this.host.canvas?.focus({ preventScroll: true });
+        if (options?.focusCanvas !== false) {
+            this.host.canvas?.focus({ preventScroll: true });
+        }
         return true;
     }
 
@@ -1113,12 +1098,15 @@ export class EditorTabsController {
 
     scheduleSyncToFont(options?: { markDirty?: boolean }): void {
         if (!this.hasLoadedFromFont) return;
+        this.pendingMarkDirty =
+            this.pendingMarkDirty || options?.markDirty === true;
         if (this.syncTimer !== null) {
             window.clearTimeout(this.syncTimer);
         }
-        const markDirty = options?.markDirty === true;
         this.syncTimer = window.setTimeout(() => {
             this.syncTimer = null;
+            const markDirty = this.pendingMarkDirty;
+            this.pendingMarkDirty = false;
             this.flushToFont({ markDirty });
         }, FONT_SYNC_DEBOUNCE_MS);
     }
@@ -1128,6 +1116,13 @@ export class EditorTabsController {
             window.clearTimeout(this.syncTimer);
             this.syncTimer = null;
         }
+        this.pendingMarkDirty = false;
+    }
+
+    reset(): void {
+        this.cancelPendingSync();
+        this.hasLoadedFromFont = false;
+        this.lastWrittenSignature = null;
     }
 
     /**
@@ -1136,13 +1131,14 @@ export class EditorTabsController {
      * the font's `format_specific`.
      */
     flushToFont(options?: { markDirty?: boolean; force?: boolean }): boolean {
+        const markDirty = this.pendingMarkDirty || options?.markDirty === true;
         this.cancelPendingSync();
         if (!this.hasLoadedFromFont && !options?.force) {
             return false;
         }
         this.captureActiveTabFromCanvas({ includeViewport: true });
-        const serialized = serializeCounterpunchTabsDocument(this.doc);
-        const signature = this.computeSignature(serialized);
+        let serialized = serializeCounterpunchTabsDocument(this.doc);
+        let signature = this.computeSignature(serialized);
         if (!options?.force && signature === this.lastWrittenSignature) {
             return false;
         }
@@ -1156,28 +1152,91 @@ export class EditorTabsController {
             return false;
         }
 
-        const displayStrings = toGlyphsDisplayStrings(serialized);
         const engine = window.patchSyncEngine as
             | {
+                  isReadOnly?: () => boolean;
+                  isCloudBacked?: boolean;
                   syncEditorTabsFormatSpecific?: (
                       tabsDoc: CounterpunchTabsDocumentV1,
                       displayStrings: string[],
                       opts?: { markDirty?: boolean }
-                  ) => void;
+                  ) => boolean | void;
               }
             | undefined;
+        if (engine?.isReadOnly?.()) {
+            return false;
+        }
+
+        // CT-58: Skip passive viewport-only `font-core` writes on cloud-backed
+        // fonts so pan/zoom doesn't churn `font-core` Y.Doc commits every 800ms.
+        const isCloudBacked = Boolean(
+            window.fontManager?.currentFont?.isCloudBacked?.() ||
+                (
+                    window.cloudPlugin as
+                        | { getActiveAssetId?: () => string | null }
+                        | undefined
+                )?.getActiveAssetId?.() ||
+                engine?.isCloudBacked
+        );
+        if (isCloudBacked && !markDirty && !options?.force) {
+            return false;
+        }
+
+        // CT-58: Keep serialized tab payloads well under MAX_YJS_PACKET_BYTES.
+        if (signature.length > MAX_EDITOR_TABS_PAYLOAD_BYTES) {
+            const perTabLimit = Math.max(
+                1024,
+                Math.floor(
+                    (MAX_EDITOR_TABS_PAYLOAD_BYTES * 0.4) /
+                        Math.max(1, serialized.tabs.length)
+                )
+            );
+            serialized = {
+                ...serialized,
+                tabs: serialized.tabs.map((tab) =>
+                    tab.text.length > perTabLimit
+                        ? {
+                              ...tab,
+                              text: tab.text.slice(0, perTabLimit),
+                              ...(tab.cursorPosition !== undefined
+                                  ? {
+                                        cursorPosition: Math.min(
+                                            tab.cursorPosition,
+                                            perTabLimit
+                                        )
+                                    }
+                                  : {})
+                          }
+                        : tab
+                )
+            };
+            signature = this.computeSignature(serialized);
+            if (signature.length > MAX_EDITOR_TABS_PAYLOAD_BYTES) {
+                console.warn(
+                    `Skipping oversized editor tabs sync (${signature.length} bytes)`
+                );
+                return false;
+            }
+        }
+
+        const displayStrings = toGlyphsDisplayStrings(serialized);
 
         if (typeof engine?.syncEditorTabsFormatSpecific === 'function') {
             try {
-                engine.syncEditorTabsFormatSpecific(
+                const synced = engine.syncEditorTabsFormatSpecific(
                     serialized,
                     displayStrings,
-                    { markDirty: options?.markDirty === true }
+                    { markDirty }
                 );
+                if (synced === false) {
+                    this.scheduleSyncToFont({ markDirty });
+                    return false;
+                }
                 this.lastWrittenSignature = signature;
                 return true;
             } catch (error) {
                 console.warn('Failed to sync editor tabs to Y.Doc:', error);
+                return false;
             }
         }
 
