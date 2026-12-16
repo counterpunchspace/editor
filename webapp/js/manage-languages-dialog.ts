@@ -886,22 +886,7 @@ export class ManageLanguagesDialog {
                         </div>
                     </div>
                     <nav class="ml-steps">${stepsHtml}</nav>
-                    <div class="ml-panel">${
-                        st.inspection.needsConvertToCounterpunch
-                            ? `<div class="ml-missing-banner" style="margin-bottom:12px">
-                                <div class="ml-missing-banner-text">
-                                    <div><strong>Convert to Counterpunch recommended first</strong></div>
-                                    <div style="color:var(--text-secondary)">${
-                                        st.inspection.featureSuffixRenameCount >
-                                        0
-                                            ? `This font has ${st.inspection.featureSuffixRenameCount} glyph${st.inspection.featureSuffixRenameCount === 1 ? '' : 's'} with non-Counterpunch feature suffixes. Run Convert to Counterpunch so Counterpunch can normalize them and keep your OpenType features in sync.`
-                                            : 'This font’s OpenType features are not yet managed by Counterpunch. Run Convert to Counterpunch first so Counterpunch can keep your features in sync.'
-                                    }</div>
-                                </div>
-                                <button type="button" class="dialog-button" data-open-convert>Convert to Counterpunch…</button>
-                            </div>`
-                            : ''
-                    }${panelHtml}</div>
+                    <div class="ml-panel">${panelHtml}</div>
                 </section>
             </div>
             <div class="ml-footer">
@@ -1450,6 +1435,16 @@ export class ManageLanguagesDialog {
                         <div>✓ Nothing you have drawn is deleted.</div>
                         <div>✓ Your <strong>${plan.pickedCount}</strong> ticked language${plan.pickedCount === 1 ? '' : 's'} (at the “${SUPPORT_LEVELS.find((l) => l.id === st.level)?.label || st.level}” level) will be saved in the font. Counterpunch will notify you whenever a language definition adds new characters.</div>
                     </div>
+                    ${
+                        st.inspection.needsConvertToCounterpunch
+                            ? `<div class="ml-soft" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+                                <div style="flex:1 1 260px;font-size:12px;color:var(--text-secondary)">
+                                    <strong style="color:var(--text-primary)">Imported font:</strong> New glyphs will be added, but OpenType features (<code>locl</code>, <code>tnum</code>, etc.) won’t update automatically until you run <strong>Convert to Counterpunch</strong>.
+                                </div>
+                                <button type="button" class="dialog-button" data-open-convert>Convert to Counterpunch…</button>
+                            </div>`
+                            : ''
+                    }
                 </div>
                 <div class="ml-footer">
                     <span style="font-size:11.5px;color:var(--text-muted)">Features: ${plan.features.length ? escapeHtml(plan.features.join(', ')) : '—'}</span>
