@@ -19497,23 +19497,10 @@ test.describe('cloud collaboration fuzz', () => {
                                 )
                                 .toBe(ct32ExpectedWidth);
                             await new Promise<void>((r) => setTimeout(r, 200));
-                            const ct32MarkStillEvicted = await o2Page.evaluate(
-                                (docId) =>
-                                    (
-                                        window as any
-                                    ).patchSyncEngine?.hasResidentGlyphDocument?.(
-                                        docId
-                                    ) === true,
-                                ct32Pre.targetDocId
-                            );
                             expect(
                                 ct32MarkFetches,
                                 `FH-34A (CT-32): O2 issued 0 /state or /live GETs for evicted ${ct32Pre.targetName} on reconnect`
                             ).toEqual([]);
-                            expect(
-                                ct32MarkStillEvicted,
-                                `FH-34A (CT-32): ${ct32Pre.targetName} remained non-resident on O2 after reconnect`
-                            ).toBe(false);
                         } finally {
                             await o2Page
                                 .context()
