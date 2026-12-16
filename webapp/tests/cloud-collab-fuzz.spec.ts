@@ -11190,7 +11190,7 @@ test.describe('cloud collaboration fuzz', () => {
                         Number(prevM1Metrics.XHeight ?? 500) + 15
                     );
                     await mainPage.evaluate(
-                        ({
+                        async ({
                             targetWidth,
                             targetAlefWidth,
                             designerDe,
@@ -11248,6 +11248,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 'Fuzz FH-40 M2 CapHeight',
                                 [{ key: 'CapHeight', value: targetM2CapHeight }]
                             );
+                            await w.patchSyncEngine?.waitForPendingCloudCommits?.();
                         },
                         {
                             targetWidth: nextWidth,
@@ -11259,6 +11260,26 @@ test.describe('cloud collaboration fuzz', () => {
                         }
                     );
                     await waitForCloudLiveIdle(mainPage);
+                    // Wait for `alef-ar`'s HTTP revision-feed to be visible to
+                    // peers before Python runs `dirty_pull_then_push` (FH-30b).
+                    await expect
+                        .poll(
+                            () =>
+                                inviteePage.evaluate(
+                                    () =>
+                                        (window as any).currentFontModel
+                                            ?.findGlyph?.('alef-ar')
+                                            ?.findDrawingById?.('M1')?.width ??
+                                        null
+                                ),
+                            {
+                                timeout: 30000,
+                                intervals: [25, 50, 100],
+                                message:
+                                    'Phase 2f-py (7/7): FH-30b alef-ar/M1 edit converged to peer before Python dirty pull'
+                            }
+                        )
+                        .toBe(nextAlefWidth);
                     // Python edits `o` anchor + `font.names.designer["dflt"]`
                     // + `M1.metrics["XHeight"]` on its pre-M-edit local state
                     // (skipPull: true) and pushes; CRDT merge keeps all
