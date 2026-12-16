@@ -18,6 +18,9 @@
 Backed directly by `format_specific["com.schriftgestalt.Glyphs.attr"]`.
   - [PathBoolean](#pathboolean) - Non-destructive FIP001 boolean settings on a Path (`path.boolean`).
   - [Node](#node) - Point in a path
+  - [PenPoint](#penpoint) - Glyphs 4 pen point attached to a `Node` (`node.penPoint` / `node.penPoints`).
+Modulates stroke width, height, calligraphic angle, and position at `t = 0`
+(on the node) or `0 < t < 1` (along the outgoing segment).
   - [Component](#component) - 
   - [Anchor](#anchor) - Anchor point in a drawing
   - [Guide](#guide) - 
@@ -1042,16 +1045,77 @@ node = path.nodes[0]
 
 ### Properties
 
-All properties are read/write:
+#### Read/Write Properties
 
 - **`x`** (float | int)
 - **`y`** (float | int)
 - **`nodetype`** (Babelfont.NodeType)
 - **`smooth`** (bool | None)
 
+#### Read-Only Properties
+
+- **`format_specific`** (dict | None): Format-specific metadata on this node (e.g. Glyphs 4 `userData.penPoints`).
+- **`penPoints`** (list[[PenPoint](#penpoint)]): Glyphs 4 pen points attached to this node and its outgoing segment, sorted by `t`.
+
+**Example:**
+```python
+pp = node.addPenPoint({"width": 80, "height": 24, "angle": 30})
+node.penPoints
+```
+- **`penPoint`** ([PenPoint](#penpoint) | None): The pen point anchored directly at this node (`t == 0`), or `None` if absent.
+Matches Glyphs 4 `GSNode.penPoint`.
+
 ### Methods
 
 #### `getPathSegment() -> list[(string | number)]`
+#### `addPenPoint(options: { t?: number; width?: number | null; height?: number | null; angle?: number | null; position?: number | null; } | None = None) -> [PenPoint](#penpoint)`
+Add a Glyphs 4 pen point on this node (`t = 0`, default) or along its outgoing segment (`0 < t < 1`).
+
+**Example:**
+```python
+pp = node.addPenPoint({"width": 96, "height": 32, "angle": 35})
+mid = node.addPenPoint({"t": 0.5, "width": 120})
+```
+
+#### `removePenPoint(indexOrPenPoint: float | int | [PenPoint](#penpoint)) -> None`
+Remove a pen point from this node by index or `PenPoint` reference.
+
+#### `clearPenPoints() -> None`
+Remove all pen points attached to this node.
+
+#### `toString() -> str`
+---
+
+
+## PenPoint
+
+Glyphs 4 pen point attached to a `Node` (`node.penPoint` / `node.penPoints`).
+Modulates stroke width, height, calligraphic angle, and position at `t = 0`
+(on the node) or `0 < t < 1` (along the outgoing segment).
+
+**Access:**
+```python
+pp = node.penPoint  # or node.penPoints[0]
+```
+
+### Properties
+
+All properties are read/write:
+
+- **`t`** (float | int): Position along the outgoing segment (`0` = on the node, `0 < t < 1` = mid-segment).
+- **`width`** (float | int | None): Horizontal nib width override in font units (`None` inherits path stroke width).
+- **`height`** (float | int | None): Vertical nib height override (`None` inherits path height or own width).
+- **`angle`** (float | int): Calligraphic nib rotation in degrees counter-clockwise (default `0`).
+- **`position`** (float | int | None): Stroke alignment override (`0.0` outside, `0.5` center, `1.0` inside; `None` inherits path).
+
+### Methods
+
+#### `set(options: { t?: number; width?: number | null; height?: number | null; angle?: number | null; position?: number | null; }) -> None`
+Update multiple pen-point properties in one edit.
+
+#### `remove() -> None`
+Remove this pen point from its owning node.
+
 #### `toString() -> str`
 ---
 

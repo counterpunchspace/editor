@@ -1,7 +1,12 @@
 import { DrawingDataNormalizer } from '../drawing-data-normalizer';
 import {
+    GLYPHS_USER_DATA_KEY,
+    PEN_POINTS_KEY,
     type PathStrokePatch,
-    expandStrokedPathContours
+    type PenPointHandleGeometry,
+    evaluatePathPenPointHandles,
+    expandStrokedPathContours,
+    readNodePenPoints
 } from '../path-stroke';
 import {
     commitTransientAnchor,
@@ -2680,6 +2685,7 @@ export class OutlineEditor {
                         const shape = drawing.shapes?.[shapeIndex];
                         if (!shape?.isPath?.()) continue;
                         const path = shape.asPath();
+                        if (patch !== null && path._hasAnyPenPoints()) continue;
                         path._applyStrokePatch(patch);
                         didChange = true;
                     }
@@ -2737,16 +2743,19 @@ export class OutlineEditor {
                         const shape = shapes[i];
                         if (!shape?.isPath?.()) continue;
                         const path = shape.asPath();
-                        if (!path.stroke.enabled) continue;
+                        if (!path.stroke.enabled && !path._hasAnyPenPoints())
+                            continue;
                         const nodes = (path.nodes || []).map(
                             (n: {
                                 x: number;
                                 y: number;
                                 nodetype: string;
+                                format_specific?: Record<string, unknown>;
                             }) => ({
                                 x: n.x,
                                 y: n.y,
-                                nodetype: n.nodetype
+                                nodetype: n.nodetype,
+                                format_specific: n.format_specific
                             })
                         );
                         const expanded = expandStrokedPathContours(
@@ -2826,6 +2835,370 @@ export class OutlineEditor {
         this.glyphCanvas.updatePropertyPanel();
         this.glyphCanvas.render();
         return true;
+    }
+    /**
+     * Add, update, or clear the `t = 0` Glyphs 4 pen point on the currently
+     * selected on-curve nodes (and matching indices on linked drawings).
+     */
+    setSelectedNodesPenPoint(
+        patch: {
+            width?: number | null;
+            height?: number | null;
+            angle?: number | null;
+            position?: number | null;
+        } | null
+    ): boolean {
+        if (this._keyboardPreviewCommitState?.kind === 'pending')
+            this.commitPendingKeyboardPreviewNow('node-pen-point');
+        const ctx = this.getActiveDrawingContext();
+        const drawingData = this.getCurrentDrawingDataFromStack();
+        if (!ctx || drawingData?.isInterpolated) return false;
+        const targets = this.selectedPoints.filter((pt) => {
+            const shape = ctx.drawing.shapes?.[pt.contourIndex];
+            if (!shape?.isPath?.()) return false;
+            const path = shape.asPath();
+            if (patch !== null && path.stroke.enabled) return false;
+            const node = path.nodes?.[pt.nodeIndex];
+            return Boolean(node && node.nodetype !== 'OffCurve');
+        });
+        if (!targets.length) return false;
+        const currentGlyph = ctx.glyph;
+        const drawings = [ctx.drawing, ...ctx.linkedDrawings];
+        const label = patch === null ? 'Clear pen point' : 'Edit pen point';
+        if (!this.checkOutlineWriteAllowed(label)) {
+            this.glyphCanvas.updatePropertyPanel();
+            return false;
+        }
+        let changed: boolean;
+        try {
+            changed = this.withSyncTransaction(label, () => {
+                let didChange = false;
+                for (const drawing of drawings) {
+                    for (const { contourIndex, nodeIndex } of targets) {
+                        const shape = drawing.shapes?.[contourIndex];
+                        if (!shape?.isPath?.()) continue;
+                        const path = shape.asPath();
+                        const node = path.nodes?.[nodeIndex];
+                        if (!node || node.nodetype === 'OffCurve') continue;
+                        if (patch === null) {
+                            const pp = node.penPoint;
+                            if (pp) {
+                                pp.remove();
+                                didChange = true;
+                            }
+                        } else {
+                            const existing = node.penPoint;
+                            if (existing) {
+                                existing.set(patch);
+                            } else {
+                                node.addPenPoint({ t: 0, ...patch });
+                            }
+                            didChange = true;
+                        }
+                    }
+                }
+                if (!didChange) return false;
+                this.syncCurrentExactDrawingDataFromModel();
+                this.commitStructuralOutlineChange(label, {
+                    reuseTransaction: true,
+                    layerTargets: normalizeWorkerReplayTargets(
+                        drawings.map((drawing) => ({
+                            glyphName: currentGlyph.name,
+                            layerId: String(drawing?.id || '')
+                        }))
+                    )
+                });
+                return true;
+            });
+        } catch (error) {
+            recoverRefusedEdit(this, error);
+            return false;
+        }
+        if (!changed) return false;
+        this.glyphCanvas.updatePropertyPanel();
+        this.glyphCanvas.render();
+        return true;
+    }
+    hoveredPenPointHandle: {
+        contourIndex: number;
+        nodeIndex: number;
+        penPointIndex: number | null;
+        side: 'left' | 'right';
+        t: number;
+        handle: PenPointHandleGeometry;
+    } | null = null;
+    draggingPenPoint: {
+        contourIndex: number;
+        nodeIndex: number;
+        penPointIndex: number | null;
+        side: 'left' | 'right';
+        t: number;
+        center: { x: number; y: number };
+        tangent: { x: number; y: number };
+        origWidth: number;
+        origHeight: number | null;
+        origPos: number;
+        origAngle: number;
+        mode: 'width' | 'asymmetric' | 'angle';
+        lastWidth: number;
+        lastPos: number;
+        lastAngle: number;
+        moved: boolean;
+    } | null = null;
+    private updateHoveredPenPointHandle(): void {
+        const prev = this.hoveredPenPointHandle;
+        let next: typeof this.hoveredPenPointHandle = null;
+        if (!this.draggingPenPoint) {
+            const currentDrawingData = this.getCurrentDrawingDataFromStack();
+            if (
+                currentDrawingData?.shapes &&
+                !currentDrawingData.isInterpolated
+            ) {
+                const { glyphX, glyphY } =
+                    this.transformMouseToComponentSpace();
+                const scale = Math.max(
+                    0.05,
+                    this.glyphCanvas.viewportManager?.scale || 1
+                );
+                const hitRadius = 12 / scale;
+                let bestDist = hitRadius;
+                for (let ci = 0; ci < currentDrawingData.shapes.length; ci++) {
+                    const shape = currentDrawingData.shapes[ci] as any;
+                    if (!shape || 'reference' in shape || 'Component' in shape)
+                        continue;
+                    const nodes = shape.nodes || shape.Path?.nodes;
+                    if (!Array.isArray(nodes) || !nodes.length) continue;
+                    const closed = Boolean(shape.closed ?? shape.Path?.closed);
+                    const fs =
+                        shape.format_specific ?? shape.Path?.format_specific;
+                    const extra = new Set<number>();
+                    for (const sp of this.selectedPoints) {
+                        if (sp.contourIndex === ci) extra.add(sp.nodeIndex);
+                    }
+                    const handles = evaluatePathPenPointHandles(
+                        nodes,
+                        closed,
+                        fs,
+                        extra
+                    );
+                    for (const h of handles) {
+                        for (const side of ['left', 'right'] as const) {
+                            const pt = side === 'left' ? h.left : h.right;
+                            const d = Math.hypot(glyphX - pt.x, glyphY - pt.y);
+                            if (d < bestDist) {
+                                bestDist = d;
+                                next = {
+                                    contourIndex: ci,
+                                    nodeIndex: h.nodeIndex,
+                                    penPointIndex: h.penPointIndex,
+                                    side,
+                                    t: h.t,
+                                    handle: h
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        const changed =
+            prev?.contourIndex !== next?.contourIndex ||
+            prev?.nodeIndex !== next?.nodeIndex ||
+            prev?.penPointIndex !== next?.penPointIndex ||
+            prev?.side !== next?.side ||
+            prev?.t !== next?.t;
+        this.hoveredPenPointHandle = next;
+        if (changed) this.glyphCanvas.render();
+    }
+    private beginPenPointDrag(e: MouseEvent): void {
+        const hit = this.hoveredPenPointHandle;
+        if (!hit) return;
+        const mode: 'width' | 'asymmetric' | 'angle' = e.altKey
+            ? 'angle'
+            : e.shiftKey
+              ? 'asymmetric'
+              : 'width';
+        const currentDrawingData = this.getCurrentDrawingDataFromStack();
+        const shape = currentDrawingData?.shapes?.[hit.contourIndex] as any;
+        const node = (shape?.nodes || shape?.Path?.nodes)?.[hit.nodeIndex];
+        const existingPps = readNodePenPoints(node?.format_specific);
+        const existingPp =
+            hit.penPointIndex !== null ? existingPps[hit.penPointIndex] : null;
+        this.draggingPenPoint = {
+            contourIndex: hit.contourIndex,
+            nodeIndex: hit.nodeIndex,
+            penPointIndex: hit.penPointIndex,
+            side: hit.side,
+            t: hit.t,
+            center: hit.handle.center,
+            tangent: hit.handle.tangent,
+            origWidth: hit.handle.width,
+            origHeight: existingPp?.height ?? null,
+            origPos: hit.handle.position,
+            origAngle: hit.handle.angle,
+            mode,
+            lastWidth: hit.handle.width,
+            lastPos: hit.handle.position,
+            lastAngle: hit.handle.angle,
+            moved: false
+        };
+        this.selectedPoints = [
+            { contourIndex: hit.contourIndex, nodeIndex: hit.nodeIndex }
+        ];
+        this.glyphCanvas.updatePropertyPanel();
+        this.glyphCanvas.render();
+    }
+    private handlePenPointDrag(e: MouseEvent): void {
+        const drag = this.draggingPenPoint;
+        if (!drag) return;
+        const rect = this.canvas!.getBoundingClientRect();
+        this.glyphCanvas.mouseX = e.clientX - rect.left;
+        this.glyphCanvas.mouseY = e.clientY - rect.top;
+        const { glyphX, glyphY } = this.transformMouseToComponentSpace();
+        const vx = glyphX - drag.center.x;
+        const vy = glyphY - drag.center.y;
+        const nx = -drag.tangent.y;
+        const ny = drag.tangent.x;
+        const sign = drag.side === 'left' ? 1 : -1;
+
+        let nextW = drag.origWidth;
+        let nextPos = drag.origPos;
+        let nextAngle = drag.origAngle;
+
+        if (drag.mode === 'angle' || e.altKey) {
+            const baseAngle = Math.atan2(ny * sign, nx * sign);
+            const curAngle = Math.atan2(vy, vx);
+            let deg = ((curAngle - baseAngle) * 180) / Math.PI;
+            while (deg > 180) deg -= 360;
+            while (deg < -180) deg += 360;
+            if (e.shiftKey) deg = Math.round(deg / 15) * 15;
+            nextAngle = Math.round(deg * 10) / 10;
+        } else {
+            const rad = (drag.origAngle * Math.PI) / 180;
+            const ca = Math.cos(rad);
+            const sa = Math.sin(rad);
+            const dx = nx * ca - ny * sa;
+            const dy = nx * sa + ny * ca;
+            const proj = (vx * dx + vy * dy) * sign;
+            if (drag.mode === 'asymmetric' || e.shiftKey) {
+                const otherDist =
+                    drag.side === 'left'
+                        ? drag.origWidth * (1 - drag.origPos)
+                        : drag.origWidth * drag.origPos;
+                const thisDist = Math.max(0, proj);
+                nextW = Math.max(
+                    1,
+                    Math.round((thisDist + otherDist) * 10) / 10
+                );
+                nextPos =
+                    drag.side === 'left'
+                        ? Math.max(0, Math.min(1, thisDist / nextW))
+                        : Math.max(0, Math.min(1, otherDist / nextW));
+                nextPos = Math.round(nextPos * 1000) / 1000;
+            } else {
+                const ratio =
+                    drag.side === 'left'
+                        ? Math.max(0.05, drag.origPos)
+                        : Math.max(0.05, 1 - drag.origPos);
+                nextW = Math.max(
+                    1,
+                    Math.round((Math.max(0.5, proj) / ratio) * 10) / 10
+                );
+            }
+        }
+
+        drag.lastWidth = nextW;
+        drag.lastPos = nextPos;
+        drag.lastAngle = nextAngle;
+        drag.moved = true;
+
+        // Live preview mutation directly on currentDrawingData
+        const currentDrawingData = this.getCurrentDrawingDataFromStack();
+        const shape = currentDrawingData?.shapes?.[drag.contourIndex] as any;
+        const node = (shape?.nodes || shape?.Path?.nodes)?.[drag.nodeIndex];
+        if (node) {
+            const existing = readNodePenPoints(node.format_specific);
+            const nextSpec: Record<string, number> = {
+                t: drag.t,
+                width: nextW
+            };
+            if (drag.origHeight !== null) nextSpec.height = drag.origHeight;
+            if (Math.abs(nextAngle) > 1e-4) nextSpec.angle = nextAngle;
+            if (Math.abs(nextPos - 0.5) > 1e-4) nextSpec.strokePos = nextPos;
+            const updated = existing.map((s) => ({ ...s })) as Array<
+                Record<string, number>
+            >;
+            const idx = updated.findIndex(
+                (s) => Math.abs((s.t ?? 0) - drag.t) < 1e-5
+            );
+            if (idx >= 0) updated[idx] = nextSpec;
+            else updated.push(nextSpec);
+            updated.sort((a, b) => (a.t ?? 0) - (b.t ?? 0));
+            const nextFs = { ...(node.format_specific || {}) };
+            const nextUd = {
+                ...((nextFs[GLYPHS_USER_DATA_KEY] as Record<string, unknown>) ||
+                    {}),
+                [PEN_POINTS_KEY]: updated
+            };
+            nextFs[GLYPHS_USER_DATA_KEY] = nextUd;
+            node.format_specific = nextFs;
+        }
+        this.glyphCanvas.render();
+    }
+    private finishPenPointDrag(): void {
+        const drag = this.draggingPenPoint;
+        this.draggingPenPoint = null;
+        if (!drag || !drag.moved) {
+            this.glyphCanvas.render();
+            return;
+        }
+        const ctx = this.getActiveDrawingContext();
+        if (!ctx) return;
+        const currentGlyph = ctx.glyph;
+        const drawings = [ctx.drawing, ...ctx.linkedDrawings];
+        const label = 'Edit pen point';
+        if (!this.checkOutlineWriteAllowed(label)) {
+            this.syncCurrentExactDrawingDataFromModel();
+            this.glyphCanvas.render();
+            return;
+        }
+        try {
+            this.withSyncTransaction(label, () => {
+                for (const drawing of drawings) {
+                    const shape = drawing.shapes?.[drag.contourIndex];
+                    if (!shape?.isPath?.()) continue;
+                    const path = shape.asPath();
+                    const node = path.nodes?.[drag.nodeIndex];
+                    if (!node || node.nodetype === 'OffCurve') continue;
+                    const patch = {
+                        t: drag.t,
+                        width: drag.lastWidth,
+                        angle: drag.lastAngle,
+                        position: drag.lastPos
+                    };
+                    const existing = node.penPoints.find(
+                        (pp: { t: number }) => Math.abs(pp.t - drag.t) < 1e-5
+                    );
+                    if (existing) existing.set(patch);
+                    else node.addPenPoint(patch);
+                }
+                this.syncCurrentExactDrawingDataFromModel();
+                this.commitStructuralOutlineChange(label, {
+                    reuseTransaction: true,
+                    layerTargets: normalizeWorkerReplayTargets(
+                        drawings.map((drawing) => ({
+                            glyphName: currentGlyph.name,
+                            layerId: String(drawing?.id || '')
+                        }))
+                    )
+                });
+            });
+        } catch (error) {
+            recoverRefusedEdit(this, error);
+            return;
+        }
+        this.glyphCanvas.updatePropertyPanel();
+        this.glyphCanvas.render();
     }
     /**
      * Replace the selected closed paths with a linesweeper boolean.
@@ -10882,6 +11255,10 @@ export class OutlineEditor {
             this.beginSelectionResize(e);
             return;
         }
+        if (this.hoveredPenPointHandle) {
+            this.beginPenPointDrag(e);
+            return;
+        }
         if (this.hoveredTransientAnchor) {
             this.selectedGuideHandle = null;
             this.selectedSidebearingHandle = null;
@@ -12707,6 +13084,10 @@ export class OutlineEditor {
             this.handleSelectionResizeDrag(e);
             return;
         }
+        if (this.draggingPenPoint) {
+            this.handlePenPointDrag(e);
+            return;
+        }
         // Handle component, anchor, or point dragging in outline editor
         if (
             (this.isDraggingGuide && this.selectedGuideHandle !== null) ||
@@ -13577,6 +13958,10 @@ export class OutlineEditor {
             await this._activeDragCommitPromise;
             return;
         }
+        if (this.draggingPenPoint) {
+            this.finishPenPointDrag();
+            return;
+        }
         if (this.isMarqueeSelecting) {
             if (!this.marqueeToggleMode && !this.hasMarqueeDragged()) {
                 this.clearAllSelections();
@@ -14199,7 +14584,9 @@ export class OutlineEditor {
     }
     get draggingSomething() {
         return (
-            this.active && (this._interactionState?.kind ?? 'idle') !== 'idle'
+            this.active &&
+            (Boolean(this.draggingPenPoint) ||
+                (this._interactionState?.kind ?? 'idle') !== 'idle')
         );
     }
     // In outline editor mode, check for hovered components, anchors and points first (unless in preview mode), then other glyphs
@@ -14215,6 +14602,20 @@ export class OutlineEditor {
         this.updateHoveredGuideHandle();
         this.updateHoveredResizeHandle();
         if (this.hoveredResizeHandle) {
+            this.hoveredPenPointHandle = null;
+            this.hoveredGuideHandle = null;
+            this.hoveredSidebearingHandle = null;
+            this.hoveredComponentIndex = null;
+            this.hoveredAnchorIndex = null;
+            this.hoveredPointIndex = null;
+            this.hoveredPathSegment = null;
+            this.hoveredAddPointPreview = null;
+            this.hoveredCommandCurvePreview = null;
+            this.hoveredGlyphIndex = -1;
+            return;
+        }
+        this.updateHoveredPenPointHandle();
+        if (this.hoveredPenPointHandle) {
             this.hoveredGuideHandle = null;
             this.hoveredSidebearingHandle = null;
             this.hoveredComponentIndex = null;
@@ -14237,6 +14638,12 @@ export class OutlineEditor {
         if (!this.active) return null;
         if (this.hoveredResizeHandle) {
             this.canvas!.style.cursor = this.hoveredResizeHandle.cursor;
+            return null;
+        }
+        if (this.hoveredPenPointHandle || this.draggingPenPoint) {
+            this.canvas!.style.cursor = this.draggingPenPoint
+                ? 'grabbing'
+                : 'grab';
             return null;
         }
         if (

@@ -58,16 +58,20 @@ import {
     pathHasSubtractionFlag
 } from './punch-fill-contours';
 import {
+    GLYPHS_USER_DATA_KEY,
+    PEN_POINTS_KEY,
     type GlyphsCapCode,
     type GlyphsJoinCode,
     type PathStrokeOptions,
     type PathStrokePatch,
     type PathStrokeSettings,
+    type PenPointSpec,
     type StrokeCapStyle,
     type StrokeJoinStyle,
     expandStrokedPathContours,
     glyphsCapCodeToName,
     glyphsJoinCodeToName,
+    readNodePenPoints,
     readPathStrokeSettings,
     strokeCapNameToCode,
     strokeJoinNameToCode
@@ -3293,6 +3297,208 @@ export class Node extends SelectableArrayElementBase<Babelfont.Node, Path> {
     set smooth(value: boolean | undefined) {
         this._setPathNodeField('smooth', value);
     }
+    /** Format-specific metadata on this node (e.g. Glyphs 4 `userData.penPoints`). */
+    get format_specific(): Record<string, Unsafe> | undefined {
+        return this.data.format_specific;
+    }
+    /**
+     * Glyphs 4 pen points attached to this node and its outgoing segment, sorted by `t`.
+     *
+     * @example
+     * pp = node.addPenPoint({"width": 80, "height": 24, "angle": 30})
+     * node.penPoints
+     */
+    get penPoints(): PenPoint[] {
+        const specs = readNodePenPoints(this.data.format_specific);
+        return specs.map((_, idx) => new PenPoint(this, idx));
+    }
+    /**
+     * The pen point anchored directly at this node (`t == 0`), or `None` if absent.
+     * Matches Glyphs 4 `GSNode.penPoint`.
+     */
+    get penPoint(): PenPoint | null {
+        const specs = readNodePenPoints(this.data.format_specific);
+        const idx = specs.findIndex((s) => s.t < 1e-6);
+        return idx >= 0 ? new PenPoint(this, idx) : null;
+    }
+    /**
+     * Add a Glyphs 4 pen point on this node (`t = 0`, default) or along its outgoing segment (`0 < t < 1`).
+     *
+     * @example
+     * pp = node.addPenPoint({"width": 96, "height": 32, "angle": 35})
+     * mid = node.addPenPoint({"t": 0.5, "width": 120})
+     */
+    addPenPoint(options?: {
+        t?: number;
+        width?: number | null;
+        height?: number | null;
+        angle?: number | null;
+        position?: number | null;
+    }): PenPoint {
+        if (this.nodetype === 'OffCurve') {
+            throw new Error(
+                'Pen points can only be attached to on-curve nodes.'
+            );
+        }
+        const raw =
+            options instanceof Map
+                ? (Object.fromEntries(options.entries()) as Record<
+                      string,
+                      unknown
+                  >)
+                : ((options || {}) as Record<string, unknown>);
+        const t =
+            typeof raw.t === 'number' && Number.isFinite(raw.t)
+                ? Math.max(0, Math.min(0.999999, raw.t))
+                : 0;
+        const spec: PenPointSpec = { t };
+        if (typeof raw.width === 'number' && raw.width > 0)
+            spec.width = raw.width;
+        if (typeof raw.height === 'number' && raw.height > 0)
+            spec.height = raw.height;
+        if (typeof raw.angle === 'number' && Number.isFinite(raw.angle))
+            spec.angle = raw.angle;
+        if (typeof raw.position === 'number' && Number.isFinite(raw.position))
+            spec.strokePos = Math.max(0, Math.min(1, raw.position));
+
+        const specs = readNodePenPoints(this.data.format_specific);
+        // Replace existing pen point at virtually identical t
+        const existingIdx = specs.findIndex((s) => Math.abs(s.t - t) < 1e-5);
+        if (existingIdx >= 0) {
+            specs[existingIdx] = spec;
+        } else {
+            specs.push(spec);
+        }
+        specs.sort((a, b) => a.t - b.t);
+        this._writePenPoints(specs);
+        const finalIdx = specs.findIndex((s) => Math.abs(s.t - t) < 1e-5);
+        return new PenPoint(this, Math.max(0, finalIdx));
+    }
+    /**
+     * Remove a pen point from this node by index or `PenPoint` reference.
+     */
+    removePenPoint(indexOrPenPoint: number | PenPoint): void {
+        const idx =
+            indexOrPenPoint instanceof PenPoint
+                ? indexOrPenPoint._index
+                : Number(indexOrPenPoint);
+        const specs = readNodePenPoints(this.data.format_specific);
+        if (!Number.isInteger(idx) || idx < 0 || idx >= specs.length) return;
+        specs.splice(idx, 1);
+        this._writePenPoints(specs);
+    }
+    /**
+     * Remove all pen points attached to this node.
+     */
+    clearPenPoints(): void {
+        if (readNodePenPoints(this.data.format_specific).length === 0) return;
+        this._writePenPoints([]);
+    }
+    /** @internal */
+    _writePenPoints(specs: PenPointSpec[]): void {
+        assertModelMutationAllowed();
+        const parentPath = this.parent();
+        if (
+            specs.length > 0 &&
+            parentPath instanceof Path &&
+            parentPath.stroke.enabled
+        ) {
+            throw new Error(
+                'Cannot add penPoints while path.stroke is enabled on this path. Clear path.stroke first.'
+            );
+        }
+        const applyMutation = (): void => {
+            const nextFs: Record<string, Unsafe> = {
+                ...(this.data.format_specific || {})
+            };
+            const curUd = nextFs[GLYPHS_USER_DATA_KEY];
+            const nextUd: Record<string, unknown> =
+                curUd && typeof curUd === 'object' && !Array.isArray(curUd)
+                    ? { ...(curUd as Record<string, unknown>) }
+                    : {};
+            if (specs.length === 0) {
+                delete nextUd[PEN_POINTS_KEY];
+            } else {
+                const sorted = specs
+                    .slice()
+                    .sort((a, b) => a.t - b.t)
+                    .map((s) => {
+                        const obj: Record<string, number> = {
+                            t: Math.round(s.t * 1e6) / 1e6
+                        };
+                        if (s.width !== undefined && s.width > 0)
+                            obj.width = s.width;
+                        if (s.height !== undefined && s.height > 0)
+                            obj.height = s.height;
+                        if (s.angle !== undefined && Math.abs(s.angle) > 1e-6)
+                            obj.angle = s.angle;
+                        if (s.strokePos !== undefined)
+                            obj.strokePos = s.strokePos;
+                        return obj;
+                    });
+                nextUd[PEN_POINTS_KEY] = sorted;
+            }
+            if (Object.keys(nextUd).length === 0) {
+                delete nextFs[GLYPHS_USER_DATA_KEY];
+            } else {
+                nextFs[GLYPHS_USER_DATA_KEY] = nextUd;
+            }
+            if (Object.keys(nextFs).length === 0) {
+                delete this.data.format_specific;
+            } else {
+                this.data.format_specific = nextFs;
+            }
+        };
+
+        const path = this.parent();
+        if (path instanceof Path) {
+            path.withDrawingFingerprintChangeEvent(() => {
+                withBridgeTransaction(
+                    'Edit pen points',
+                    'keyboard-outline',
+                    null,
+                    () => {
+                        if (
+                            suppressModelRecordingDepth > 0 ||
+                            !isModelTrackChangesEnabled(this)
+                        ) {
+                            applyMutation();
+                            return;
+                        }
+                        if (!bridgeHasRecording(getPatchSyncEngine())) {
+                            applyMutation();
+                            markFontDirty();
+                            return;
+                        }
+                        const oldFs = this.data.format_specific
+                            ? cloneForHistory(this.data.format_specific)
+                            : undefined;
+                        const oldNodes = path
+                            .toJSON()
+                            .nodes.map((node) => cloneNodeData(node));
+                        applyMutation();
+                        try {
+                            recordGranularNodesChange(
+                                path.getPath(),
+                                oldNodes,
+                                path.toJSON().nodes,
+                                this
+                            );
+                        } catch (error) {
+                            if (oldFs === undefined)
+                                delete this.data.format_specific;
+                            else this.data.format_specific = oldFs;
+                            throw error;
+                        }
+                    },
+                    path
+                );
+            });
+        } else {
+            applyMutation();
+            markFontDirty();
+        }
+    }
     // Every model class names itself here: the bundle is minified, so
     // `constructor.name` is mangled, and Python’s fonteditor.py reads this
     // tag to wrap the object as its model class.
@@ -3302,6 +3508,180 @@ export class Node extends SelectableArrayElementBase<Babelfont.Node, Path> {
     toString(): string {
         const smooth = this.smooth ? ' smooth' : '';
         return `<Node (${formatReprNumber(this.x)}, ${formatReprNumber(this.y)}) ${this.nodetype}${smooth}>`;
+    }
+}
+
+/**
+ * Glyphs 4 pen point attached to a `Node` (`node.penPoint` / `node.penPoints`).
+ * Modulates stroke width, height, calligraphic angle, and position at `t = 0`
+ * (on the node) or `0 < t < 1` (along the outgoing segment).
+ *
+ * @example
+ * pp = node.addPenPoint({"width": 80, "height": 24, "angle": 30})
+ * pp.width = 96
+ * pp.angle = 35
+ */
+export class PenPoint {
+    private readonly _node: Node;
+    /** @internal */
+    readonly _index: number;
+
+    constructor(node: Node, index: number) {
+        this._node = node;
+        this._index = index;
+    }
+
+    private _read(): PenPointSpec | null {
+        const specs = readNodePenPoints(this._node.format_specific);
+        return specs[this._index] ?? null;
+    }
+
+    private _update(
+        patch: Partial<PenPointSpec> & {
+            clearWidth?: boolean;
+            clearHeight?: boolean;
+            clearAngle?: boolean;
+            clearPosition?: boolean;
+        }
+    ): void {
+        const specs = readNodePenPoints(this._node.format_specific);
+        const cur = specs[this._index];
+        if (!cur) return;
+        const next: PenPointSpec = { ...cur };
+        if (patch.t !== undefined)
+            next.t = Math.max(0, Math.min(0.999999, patch.t));
+        if (patch.clearWidth) delete next.width;
+        else if (patch.width !== undefined) next.width = patch.width;
+        if (patch.clearHeight) delete next.height;
+        else if (patch.height !== undefined) next.height = patch.height;
+        if (patch.clearAngle) delete next.angle;
+        else if (patch.angle !== undefined) next.angle = patch.angle;
+        if (patch.clearPosition) delete next.strokePos;
+        else if (patch.strokePos !== undefined)
+            next.strokePos = Math.max(0, Math.min(1, patch.strokePos));
+        specs[this._index] = next;
+        this._node._writePenPoints(specs);
+    }
+
+    /** Position along the outgoing segment (`0` = on the node, `0 < t < 1` = mid-segment). */
+    get t(): number {
+        return this._read()?.t ?? 0;
+    }
+    set t(value: number) {
+        this._update({ t: value });
+    }
+
+    /** Horizontal nib width override in font units (`None` inherits path stroke width). */
+    get width(): number | null {
+        return this._read()?.width ?? null;
+    }
+    set width(value: number | null) {
+        if (value === null || value === undefined || value <= 0) {
+            this._update({ clearWidth: true });
+        } else {
+            this._update({ width: value });
+        }
+    }
+
+    /** Vertical nib height override (`None` inherits path height or own width). */
+    get height(): number | null {
+        return this._read()?.height ?? null;
+    }
+    set height(value: number | null) {
+        if (value === null || value === undefined || value <= 0) {
+            this._update({ clearHeight: true });
+        } else {
+            this._update({ height: value });
+        }
+    }
+
+    /** Calligraphic nib rotation in degrees counter-clockwise (default `0`). */
+    get angle(): number {
+        return this._read()?.angle ?? 0;
+    }
+    set angle(value: number | null) {
+        if (value === null || value === undefined || Math.abs(value) < 1e-6) {
+            this._update({ clearAngle: true });
+        } else {
+            this._update({ angle: value });
+        }
+    }
+
+    /** Stroke alignment override (`0.0` outside, `0.5` center, `1.0` inside; `None` inherits path). */
+    get position(): number | null {
+        return this._read()?.strokePos ?? null;
+    }
+    set position(value: number | null) {
+        if (value === null || value === undefined) {
+            this._update({ clearPosition: true });
+        } else {
+            this._update({ strokePos: value });
+        }
+    }
+
+    /** Update multiple pen-point properties in one edit. */
+    set(options: {
+        t?: number;
+        width?: number | null;
+        height?: number | null;
+        angle?: number | null;
+        position?: number | null;
+    }): void {
+        const raw =
+            options instanceof Map
+                ? (Object.fromEntries(options.entries()) as Record<
+                      string,
+                      unknown
+                  >)
+                : ((options || {}) as Record<string, unknown>);
+        const patch: Parameters<PenPoint['_update']>[0] = {};
+        if ('t' in raw && typeof raw.t === 'number') patch.t = raw.t;
+        if ('width' in raw) {
+            if (
+                raw.width === null ||
+                (typeof raw.width === 'number' && raw.width <= 0)
+            )
+                patch.clearWidth = true;
+            else if (typeof raw.width === 'number') patch.width = raw.width;
+        }
+        if ('height' in raw) {
+            if (
+                raw.height === null ||
+                (typeof raw.height === 'number' && raw.height <= 0)
+            )
+                patch.clearHeight = true;
+            else if (typeof raw.height === 'number') patch.height = raw.height;
+        }
+        if ('angle' in raw) {
+            if (
+                raw.angle === null ||
+                (typeof raw.angle === 'number' && Math.abs(raw.angle) < 1e-6)
+            )
+                patch.clearAngle = true;
+            else if (typeof raw.angle === 'number') patch.angle = raw.angle;
+        }
+        if ('position' in raw) {
+            if (raw.position === null) patch.clearPosition = true;
+            else if (typeof raw.position === 'number')
+                patch.strokePos = raw.position;
+        }
+        this._update(patch);
+    }
+
+    /** Remove this pen point from its owning node. */
+    remove(): void {
+        this._node.removePenPoint(this._index);
+    }
+
+    toString(): string {
+        const s = this._read();
+        if (!s) return 'PenPoint(removed)';
+        const parts: string[] = [`t=${s.t}`];
+        if (s.width !== undefined) parts.push(`width=${s.width}`);
+        if (s.height !== undefined) parts.push(`height=${s.height}`);
+        if (s.angle !== undefined) parts.push(`angle=${s.angle}`);
+        if (s.strokePos !== undefined) parts.push(`position=${s.strokePos}`);
+        return `PenPoint(${parts.join(', ')})`;
     }
 }
 
@@ -3344,7 +3724,8 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
             throw new TypeError('Path nodes must be arrays.');
         return this.data.nodes;
     }
-    private withDrawingFingerprintChangeEvent<T>(fn: () => T): T {
+    /** @internal */
+    withDrawingFingerprintChangeEvent<T>(fn: () => T): T {
         const drawing = getPathOwningDrawing(this);
         const previousFingerprint = drawing?.fingerprint ?? null;
         const result = fn();
@@ -3687,8 +4068,23 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
         return readPathStrokeSettings(this.data.format_specific);
     }
     /** @internal */
+    _hasAnyPenPoints(): boolean {
+        return (this.nodes || []).some(
+            (n) => readNodePenPoints(n.format_specific).length > 0
+        );
+    }
+    /** @internal */
     _applyStrokePatch(patch: PathStrokePatch | null): void {
         assertModelMutationAllowed();
+        const isClearing =
+            patch === null ||
+            (patch.strokeWidth !== undefined &&
+                (patch.strokeWidth === null || patch.strokeWidth <= 0));
+        if (!isClearing && this._hasAnyPenPoints()) {
+            throw new Error(
+                'Cannot enable path.stroke while nodes on this path have penPoints. Clear penPoints first.'
+            );
+        }
         this.withDrawingFingerprintChangeEvent(() => {
             withBridgeTransaction(
                 patch === null ? 'Clear path stroke' : 'Edit path stroke',
@@ -3832,7 +4228,8 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
             (this.nodes || []).map((n) => ({
                 x: n.x,
                 y: n.y,
-                nodetype: String(n.nodetype)
+                nodetype: String(n.nodetype),
+                format_specific: n.format_specific
             })),
             this.closed,
             this.format_specific
@@ -7318,12 +7715,13 @@ export class Drawing extends ArrayElementBase {
             const shape = shapes[i];
             if (!shape?.isPath?.()) continue;
             const path = shape.asPath();
-            if (!path.stroke.enabled) continue;
+            if (!path.stroke.enabled && !path._hasAnyPenPoints()) continue;
             const expanded = expandStrokedPathContours(
                 (path.nodes || []).map((n) => ({
                     x: n.x,
                     y: n.y,
-                    nodetype: String(n.nodetype)
+                    nodetype: String(n.nodetype),
+                    format_specific: n.format_specific
                 })),
                 path.closed,
                 path.format_specific

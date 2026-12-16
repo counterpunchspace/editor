@@ -547,6 +547,111 @@ class Node(_HandleProxy):
     nodetype = _data_prop("nodetype", str)
     smooth = _data_prop("smooth", bool, False)
 
+    def _raw_pen_points(self) -> list[dict[str, Any]]:
+        fs = self._data().get("format_specific") or {}
+        ud = fs.get("com.schriftgestalt.Glyphs.userData")
+        if not isinstance(ud, dict):
+            return []
+        arr = ud.get("penPoints")
+        if not isinstance(arr, list):
+            return []
+        out: list[dict[str, Any]] = []
+        for item in arr:
+            if not isinstance(item, dict):
+                continue
+            entry: dict[str, Any] = {"t": max(0.0, min(0.999999, float(item.get("t", 0.0))))}
+            if isinstance(item.get("width"), (int, float)) and item["width"] > 0:
+                entry["width"] = float(item["width"])
+            if isinstance(item.get("height"), (int, float)) and item["height"] > 0:
+                entry["height"] = float(item["height"])
+            if isinstance(item.get("angle"), (int, float)) and abs(float(item["angle"])) > 1e-6:
+                entry["angle"] = float(item["angle"])
+            if isinstance(item.get("strokePos"), (int, float)):
+                entry["strokePos"] = max(0.0, min(1.0, float(item["strokePos"])))
+            out.append(entry)
+        out.sort(key=lambda e: e["t"])
+        return out
+
+    def _write_pen_points(self, specs: list[dict[str, Any]]) -> None:
+        sorted_specs = sorted(specs, key=lambda e: float(e.get("t", 0.0)))
+        payload = None if not sorted_specs else json.dumps(sorted_specs)
+        _core.set_node_pen_points_json(
+            self._font._handle,
+            self._glyph_name,
+            self._drawing_id,
+            self._shape_index,
+            self._node_index,
+            payload,
+        )
+
+    @property
+    def penPoints(self) -> list[PenPoint]:
+        return [PenPoint(self, i) for i in range(len(self._raw_pen_points()))]
+
+    @property
+    def penPoint(self) -> PenPoint | None:
+        for i, spec in enumerate(self._raw_pen_points()):
+            if spec["t"] < 1e-6:
+                return PenPoint(self, i)
+        return None
+
+    def addPenPoint(
+        self,
+        options: dict[str, Any] | None = None,
+        *,
+        t: float = 0.0,
+        width: float | None = None,
+        height: float | None = None,
+        angle: float | None = None,
+        position: float | None = None,
+    ) -> PenPoint:
+        if self.nodetype == "OffCurve":
+            raise ValueError("Pen points can only be attached to on-curve nodes.")
+        merged = dict(options or {})
+        if t != 0.0 or "t" not in merged:
+            merged.setdefault("t", t)
+            if t != 0.0:
+                merged["t"] = t
+        if width is not None:
+            merged["width"] = width
+        if height is not None:
+            merged["height"] = height
+        if angle is not None:
+            merged["angle"] = angle
+        if position is not None:
+            merged["position"] = position
+        tv = max(0.0, min(0.999999, float(merged.get("t", 0.0))))
+        entry: dict[str, Any] = {"t": round(tv, 6)}
+        if merged.get("width") is not None and float(merged["width"]) > 0:
+            entry["width"] = float(merged["width"])
+        if merged.get("height") is not None and float(merged["height"]) > 0:
+            entry["height"] = float(merged["height"])
+        if merged.get("angle") is not None and abs(float(merged["angle"])) > 1e-6:
+            entry["angle"] = float(merged["angle"])
+        if merged.get("position") is not None:
+            entry["strokePos"] = max(0.0, min(1.0, float(merged["position"])))
+        specs = self._raw_pen_points()
+        existing = next((i for i, s in enumerate(specs) if abs(s["t"] - tv) < 1e-5), None)
+        if existing is not None:
+            specs[existing] = entry
+        else:
+            specs.append(entry)
+        specs.sort(key=lambda e: e["t"])
+        self._write_pen_points(specs)
+        final_idx = next((i for i, s in enumerate(specs) if abs(s["t"] - tv) < 1e-5), 0)
+        return PenPoint(self, final_idx)
+
+    def removePenPoint(self, index_or_pp: int | PenPoint) -> None:
+        idx = index_or_pp._index if isinstance(index_or_pp, PenPoint) else int(index_or_pp)
+        specs = self._raw_pen_points()
+        if 0 <= idx < len(specs):
+            specs.pop(idx)
+            self._write_pen_points(specs)
+
+    def clearPenPoints(self) -> None:
+        if self._raw_pen_points():
+            self._write_pen_points([])
+
     def _identity_key(self) -> tuple[Any, ...]:
         return (self._font._handle, self._glyph_name, self._drawing_id, self._shape_index, self._node_index)
 
@@ -554,6 +659,120 @@ class Node(_HandleProxy):
         d = self._data()
         smooth = " smooth" if d.get("smooth", False) else ""
         return f"<Node ({_format_repr_number(d['x'])}, {_format_repr_number(d['y'])}) {d['nodetype']}{smooth}>"
+
+
+class PenPoint:
+    """Glyphs 4 pen point attached to a `Node` (`node.penPoint` / `node.penPoints`)."""
+
+    def __init__(self, node: Node, index: int) -> None:
+        self._node = node
+        self._index = index
+
+    def _read(self) -> dict[str, Any] | None:
+        specs = self._node._raw_pen_points()
+        return specs[self._index] if 0 <= self._index < len(specs) else None
+
+    def _update(self, **updates: Any) -> None:
+        specs = self._node._raw_pen_points()
+        if not (0 <= self._index < len(specs)):
+            return
+        cur = dict(specs[self._index])
+        if "t" in updates and updates["t"] is not None:
+            cur["t"] = round(max(0.0, min(0.999999, float(updates["t"]))), 6)
+        if "width" in updates:
+            w = updates["width"]
+            if w is None or float(w) <= 0:
+                cur.pop("width", None)
+            else:
+                cur["width"] = float(w)
+        if "height" in updates:
+            h = updates["height"]
+            if h is None or float(h) <= 0:
+                cur.pop("height", None)
+            else:
+                cur["height"] = float(h)
+        if "angle" in updates:
+            a = updates["angle"]
+            if a is None or abs(float(a)) < 1e-6:
+                cur.pop("angle", None)
+            else:
+                cur["angle"] = float(a)
+        if "position" in updates:
+            p = updates["position"]
+            if p is None:
+                cur.pop("strokePos", None)
+            else:
+                cur["strokePos"] = max(0.0, min(1.0, float(p)))
+        specs[self._index] = cur
+        self._node._write_pen_points(specs)
+
+    @property
+    def t(self) -> float:
+        r = self._read()
+        return float(r["t"]) if r is not None else 0.0
+
+    @t.setter
+    def t(self, value: float) -> None:
+        self._update(t=value)
+
+    @property
+    def width(self) -> float | None:
+        r = self._read()
+        return float(r["width"]) if r is not None and "width" in r else None
+
+    @width.setter
+    def width(self, value: float | None) -> None:
+        self._update(width=value)
+
+    @property
+    def height(self) -> float | None:
+        r = self._read()
+        return float(r["height"]) if r is not None and "height" in r else None
+
+    @height.setter
+    def height(self, value: float | None) -> None:
+        self._update(height=value)
+
+    @property
+    def angle(self) -> float:
+        r = self._read()
+        return float(r["angle"]) if r is not None and "angle" in r else 0.0
+
+    @angle.setter
+    def angle(self, value: float | None) -> None:
+        self._update(angle=value)
+
+    @property
+    def position(self) -> float | None:
+        r = self._read()
+        return float(r["strokePos"]) if r is not None and "strokePos" in r else None
+
+    @position.setter
+    def position(self, value: float | None) -> None:
+        self._update(position=value)
+
+    def set(self, options: dict[str, Any] | None = None, **kwargs: Any) -> None:
+        merged = dict(options or {})
+        merged.update(kwargs)
+        self._update(**merged)
+
+    def remove(self) -> None:
+        self._node.removePenPoint(self._index)
+
+    def __repr__(self) -> str:
+        r = self._read()
+        if r is None:
+            return "<PenPoint removed>"
+        parts = [f"t={_format_repr_number(r['t'])}"]
+        if "width" in r:
+            parts.append(f"width={_format_repr_number(r['width'])}")
+        if "height" in r:
+            parts.append(f"height={_format_repr_number(r['height'])}")
+        if "angle" in r:
+            parts.append(f"angle={_format_repr_number(r['angle'])}")
+        if "strokePos" in r:
+            parts.append(f"position={_format_repr_number(r['strokePos'])}")
+        return f"<PenPoint {' '.join(parts)}>"
 
 
 _GLYPHS_ATTR_KEY = "com.schriftgestalt.Glyphs.attr"

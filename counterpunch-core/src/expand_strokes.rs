@@ -30,6 +30,10 @@ use smol_str::SmolStr;
 
 /// `format_specific` key for Glyphs 3 path attributes.
 pub const GLYPHS_ATTR_KEY: &str = "com.schriftgestalt.Glyphs.attr";
+/// `format_specific` key for Glyphs 3/4 node userData (holds `penPoints`).
+pub const GLYPHS_USER_DATA_KEY: &str = "com.schriftgestalt.Glyphs.userData";
+/// Key inside `userData` storing Glyphs 4 `GSPenPoint` entries on a node.
+pub const PEN_POINTS_KEY: &str = "penPoints";
 /// Cubic Bezier approximation constant for a 90-degree circular arc: 4*(sqrt(2)-1)/3.
 const KAPPA: f64 = 0.552_284_749_830_793_6;
 const MITER_LIMIT: f64 = 10.0;
@@ -74,10 +78,28 @@ impl GlyphsJoin {
 pub struct StrokeSettings {
     pub width: f64,
     pub height: f64,
+    pub has_explicit_height: bool,
     pub pos: f64,
     cap_start: GlyphsCap,
     cap_end: GlyphsCap,
     join: GlyphsJoin,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PenPointSpec {
+    pub t: f64,
+    pub width: Option<f64>,
+    pub height: Option<f64>,
+    pub angle: Option<f64>,
+    pub stroke_pos: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct NibState {
+    width: f64,
+    height: f64,
+    angle_deg: f64,
+    pos: f64,
 }
 
 fn json_as_f64(value: &serde_json::Value) -> Option<f64> {
@@ -103,11 +125,11 @@ pub fn stroke_settings(path: &Path) -> Option<StrokeSettings> {
     if !width.is_finite() || width <= 0.0 {
         return None;
     }
-    let height = attr
+    let explicit_height = attr
         .get("strokeHeight")
         .and_then(json_as_f64)
-        .filter(|h| h.is_finite() && *h > 0.0)
-        .unwrap_or(width);
+        .filter(|h| h.is_finite() && *h > 0.0);
+    let height = explicit_height.unwrap_or(width);
     let pos = attr
         .get("strokePos")
         .and_then(json_as_f64)
@@ -132,6 +154,7 @@ pub fn stroke_settings(path: &Path) -> Option<StrokeSettings> {
     Some(StrokeSettings {
         width,
         height,
+        has_explicit_height: explicit_height.is_some(),
         pos,
         cap_start,
         cap_end,
@@ -139,9 +162,65 @@ pub fn stroke_settings(path: &Path) -> Option<StrokeSettings> {
     })
 }
 
-/// True when the path has a positive `strokeWidth` in its Glyphs 3 attributes.
+/// Extract Glyphs 4 `penPoints` from a single Babelfont `Node`.
+pub fn node_pen_points(node: &babelfont::Node) -> Vec<PenPointSpec> {
+    let Some(arr) = node
+        .format_specific
+        .get(GLYPHS_USER_DATA_KEY)
+        .and_then(|ud| ud.get(PEN_POINTS_KEY))
+        .and_then(|v| v.as_array())
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let t = obj
+            .get("t")
+            .and_then(json_as_f64)
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 0.999999))
+            .unwrap_or(0.0);
+        let width = obj
+            .get("width")
+            .and_then(json_as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let height = obj
+            .get("height")
+            .and_then(json_as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let angle = obj
+            .get("angle")
+            .and_then(json_as_f64)
+            .filter(|v| v.is_finite());
+        let stroke_pos = obj
+            .get("strokePos")
+            .and_then(json_as_f64)
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 1.0));
+        out.push(PenPointSpec {
+            t,
+            width,
+            height,
+            angle,
+            stroke_pos,
+        });
+    }
+    out.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+    out
+}
+
+/// True when any node on `path` carries Glyphs 4 `penPoints`.
+pub fn path_has_pen_points(path: &Path) -> bool {
+    path.nodes.iter().any(|n| !node_pen_points(n).is_empty())
+}
+
+/// True when the path has a positive `strokeWidth` in its Glyphs 3 attributes
+/// or any node carrying Glyphs 4 `penPoints`.
 pub fn path_has_stroke(path: &Path) -> bool {
-    stroke_settings(path).is_some()
+    stroke_settings(path).is_some() || path_has_pen_points(path)
 }
 
 /// Build a closed CCW ellipse centered at `center` with radii `(rx, ry)`.
@@ -654,6 +733,678 @@ fn stroke_deterministic(skeleton: &BezPath, settings: StrokeSettings, closed: bo
     vec![bp]
 }
 
+fn resolve_nib_state(spec: &PenPointSpec, base: StrokeSettings) -> NibState {
+    let width = spec.width.unwrap_or(base.width);
+    let height = spec.height.unwrap_or_else(|| {
+        if base.has_explicit_height {
+            base.height
+        } else {
+            width
+        }
+    });
+    let angle_deg = spec.angle.unwrap_or(0.0);
+    let pos = spec.stroke_pos.unwrap_or(base.pos);
+    NibState {
+        width,
+        height,
+        angle_deg,
+        pos,
+    }
+}
+
+struct ArcTable {
+    cum_lengths: Vec<f64>,
+    total_length: f64,
+    sub_samples: Vec<Vec<f64>>,
+}
+
+fn build_arc_table(segs: &[PathSeg]) -> ArcTable {
+    let mut cum_lengths = Vec::with_capacity(segs.len() + 1);
+    let mut sub_samples = Vec::with_capacity(segs.len());
+    cum_lengths.push(0.0);
+    let mut total = 0.0;
+    const SAMPLES: usize = 8;
+    for &seg in segs {
+        match seg {
+            PathSeg::Line(l) => {
+                let len = (l.p1 - l.p0).hypot();
+                sub_samples.push(vec![0.0, len]);
+                total += len;
+            }
+            PathSeg::Quad(q) => {
+                let c = q.raise();
+                let mut samples = Vec::with_capacity(SAMPLES + 1);
+                samples.push(0.0);
+                let mut acc = 0.0;
+                let mut prev = c.p0;
+                for k in 1..=SAMPLES {
+                    let pt = c.eval(k as f64 / SAMPLES as f64);
+                    acc += (pt - prev).hypot();
+                    samples.push(acc);
+                    prev = pt;
+                }
+                sub_samples.push(samples);
+                total += acc;
+            }
+            PathSeg::Cubic(c) => {
+                let mut samples = Vec::with_capacity(SAMPLES + 1);
+                samples.push(0.0);
+                let mut acc = 0.0;
+                let mut prev = c.p0;
+                for k in 1..=SAMPLES {
+                    let pt = c.eval(k as f64 / SAMPLES as f64);
+                    acc += (pt - prev).hypot();
+                    samples.push(acc);
+                    prev = pt;
+                }
+                sub_samples.push(samples);
+                total += acc;
+            }
+        }
+        cum_lengths.push(total);
+    }
+    ArcTable {
+        cum_lengths,
+        total_length: total,
+        sub_samples,
+    }
+}
+
+fn arc_length_at(table: &ArcTable, seg_idx: usize, t: f64) -> f64 {
+    if seg_idx == 0 && t <= 0.0 {
+        return 0.0;
+    }
+    if seg_idx >= table.sub_samples.len() {
+        return table.total_length;
+    }
+    let base = table.cum_lengths[seg_idx];
+    let tc = t.clamp(0.0, 1.0);
+    let samples = &table.sub_samples[seg_idx];
+    if samples.len() == 2 {
+        return base + samples[1] * tc;
+    }
+    let scaled = tc * (samples.len() - 1) as f64;
+    let idx = (scaled.floor() as usize).min(samples.len() - 2);
+    let frac = scaled - idx as f64;
+    base + samples[idx] + (samples[idx + 1] - samples[idx]) * frac
+}
+
+struct PchipChannel {
+    xs: Vec<f64>,
+    ys: Vec<f64>,
+    ms: Vec<f64>,
+    period: f64,
+}
+
+fn build_pchip_channel(xs: Vec<f64>, ys: Vec<f64>, closed_period: f64) -> PchipChannel {
+    let n = xs.len();
+    if n <= 1 {
+        return PchipChannel {
+            xs,
+            ys,
+            ms: vec![0.0; n],
+            period: closed_period,
+        };
+    }
+    if closed_period > 0.0 {
+        let mut hs = Vec::with_capacity(n);
+        let mut ds = Vec::with_capacity(n);
+        for i in 0..n {
+            let next = (i + 1) % n;
+            let h = if next == 0 {
+                xs[0] + closed_period - xs[i]
+            } else {
+                xs[next] - xs[i]
+            };
+            let safe_h = h.max(1e-9);
+            hs.push(safe_h);
+            ds.push((ys[next] - ys[i]) / safe_h);
+        }
+        let mut ms = vec![0.0; n];
+        for i in 0..n {
+            let prev = (i + n - 1) % n;
+            let d0 = ds[prev];
+            let d1 = ds[i];
+            if d0 * d1 > 0.0 {
+                let h0 = hs[prev];
+                let h1 = hs[i];
+                let w1 = 2.0 * h1 + h0;
+                let w2 = h1 + 2.0 * h0;
+                ms[i] = (w1 + w2) / (w1 / d0 + w2 / d1);
+            }
+        }
+        return PchipChannel {
+            xs,
+            ys,
+            ms,
+            period: closed_period,
+        };
+    }
+
+    let mut hs = Vec::with_capacity(n - 1);
+    let mut ds = Vec::with_capacity(n - 1);
+    for i in 0..(n - 1) {
+        let h = (xs[i + 1] - xs[i]).max(1e-9);
+        hs.push(h);
+        ds.push((ys[i + 1] - ys[i]) / h);
+    }
+    if n == 2 {
+        return PchipChannel {
+            xs,
+            ys,
+            ms: vec![ds[0], ds[0]],
+            period: 0.0,
+        };
+    }
+    let mut ms = vec![0.0; n];
+    for i in 1..(n - 1) {
+        let d0 = ds[i - 1];
+        let d1 = ds[i];
+        if d0 * d1 > 0.0 {
+            let h0 = hs[i - 1];
+            let h1 = hs[i];
+            let w1 = 2.0 * h1 + h0;
+            let w2 = h1 + 2.0 * h0;
+            ms[i] = (w1 + w2) / (w1 / d0 + w2 / d1);
+        }
+    }
+    let end_slope = |h0: f64, h1: f64, d0: f64, d1: f64| -> f64 {
+        if d0.abs() < 1e-12 {
+            return 0.0;
+        }
+        let mut m = ((2.0 * h0 + h1) * d0 - h0 * d1) / (h0 + h1);
+        if m * d0 <= 0.0 {
+            return 0.0;
+        }
+        if m.abs() > 3.0 * d0.abs() {
+            m = 3.0 * d0;
+        }
+        m
+    };
+    ms[0] = end_slope(hs[0], hs[1], ds[0], ds[1]);
+    ms[n - 1] = end_slope(hs[n - 2], hs[n - 3], ds[n - 2], ds[n - 3]);
+    PchipChannel {
+        xs,
+        ys,
+        ms,
+        period: 0.0,
+    }
+}
+
+fn eval_pchip(ch: &PchipChannel, x: f64) -> f64 {
+    let n = ch.xs.len();
+    if n == 0 {
+        return 0.0;
+    }
+    if n == 1 {
+        return ch.ys[0];
+    }
+    let xq = if ch.period > 0.0 {
+        let mut m = x % ch.period;
+        if m < 0.0 {
+            m += ch.period;
+        }
+        m
+    } else {
+        if x <= ch.xs[0] {
+            return ch.ys[0];
+        }
+        if x >= ch.xs[n - 1] {
+            return ch.ys[n - 1];
+        }
+        x
+    };
+    let mut prev = n - 1;
+    let mut next = 0usize;
+    let mut found = false;
+    for i in 0..n {
+        if ch.xs[i] >= xq - 1e-9 {
+            next = i;
+            prev = if i == 0 { n - 1 } else { i - 1 };
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        prev = n - 1;
+        next = 0;
+    }
+    let x0 = ch.xs[prev];
+    let mut x1 = ch.xs[next];
+    let mut xe = xq;
+    if ch.period > 0.0 && x1 < x0 {
+        x1 += ch.period;
+        if xe < x0 {
+            xe += ch.period;
+        }
+    }
+    let h = x1 - x0;
+    if h.abs() < 1e-9 {
+        return ch.ys[next];
+    }
+    let r = ((xe - x0) / h).clamp(0.0, 1.0);
+    let r2 = r * r;
+    let r3 = r2 * r;
+    let h00 = 2.0 * r3 - 3.0 * r2 + 1.0;
+    let h10 = r3 - 2.0 * r2 + r;
+    let h01 = -2.0 * r3 + 3.0 * r2;
+    let h11 = r3 - r2;
+    h00 * ch.ys[prev] + h10 * h * ch.ms[prev] + h01 * ch.ys[next] + h11 * h * ch.ms[next]
+}
+
+struct NibSpline {
+    width: PchipChannel,
+    height: PchipChannel,
+    angle_deg: PchipChannel,
+    pos: PchipChannel,
+}
+
+fn build_nib_spline(stops: &[(f64, NibState)], total_length: f64, closed: bool) -> NibSpline {
+    let mut dedup: Vec<(f64, NibState)> = Vec::with_capacity(stops.len());
+    for &(s, nib) in stops {
+        if let Some(last) = dedup.last_mut() {
+            if (s - last.0).abs() < 1e-6 {
+                *last = (s, nib);
+                continue;
+            }
+        }
+        dedup.push((s, nib));
+    }
+    let xs: Vec<f64> = dedup.iter().map(|d| d.0).collect();
+    let ws: Vec<f64> = dedup.iter().map(|d| d.1.width).collect();
+    let hs: Vec<f64> = dedup.iter().map(|d| d.1.height).collect();
+    let ps: Vec<f64> = dedup.iter().map(|d| d.1.pos).collect();
+    let mut angles: Vec<f64> = Vec::with_capacity(dedup.len());
+    for (i, d) in dedup.iter().enumerate() {
+        let mut a = d.1.angle_deg;
+        if i > 0 {
+            let mut delta = (a - angles[i - 1]) % 360.0;
+            if delta > 180.0 {
+                delta -= 360.0;
+            } else if delta < -180.0 {
+                delta += 360.0;
+            }
+            a = angles[i - 1] + delta;
+        }
+        angles.push(a);
+    }
+    let period = if closed { total_length.max(1e-6) } else { 0.0 };
+    NibSpline {
+        width: build_pchip_channel(xs.clone(), ws, period),
+        height: build_pchip_channel(xs.clone(), hs, period),
+        angle_deg: build_pchip_channel(xs.clone(), angles, period),
+        pos: build_pchip_channel(xs, ps, period),
+    }
+}
+
+fn eval_nib_spline(spline: &NibSpline, s: f64) -> NibState {
+    NibState {
+        width: eval_pchip(&spline.width, s).max(0.1),
+        height: eval_pchip(&spline.height, s).max(0.1),
+        angle_deg: eval_pchip(&spline.angle_deg, s),
+        pos: eval_pchip(&spline.pos, s).clamp(0.0, 1.0),
+    }
+}
+
+/// Compute left and right offset vectors at a skeleton point given unit tangent `t_hat` and `NibState`.
+///
+/// Matches Glyphs 4 `GSPenPoint` semantics:
+/// - `angle_deg` rotates the left normal CCW by `+angle_deg` degrees, with `width` along that rotated nib axis.
+/// - When `angle_deg == 0` and `height != width`, uses the axis-aligned elliptical nib support width.
+fn nib_offset_vectors(t_hat: Vec2, nib: NibState) -> (Vec2, Vec2) {
+    let n = left_normal(t_hat);
+    let (dir, eff_w) = if nib.angle_deg.abs() > 1e-6 {
+        let rad = nib.angle_deg.to_radians();
+        let (sa, ca) = rad.sin_cos();
+        let rot = Vec2::new(n.x * ca - n.y * sa, n.x * sa + n.y * ca);
+        (rot, nib.width)
+    } else if (nib.height - nib.width).abs() > 1e-4 {
+        let rx = nib.width * 0.5;
+        let ry = nib.height * 0.5;
+        let eff = 2.0 * (rx * n.x).hypot(ry * n.y);
+        (n, eff)
+    } else {
+        (n, nib.width)
+    };
+    let left = dir * (eff_w * nib.pos);
+    let right = -dir * (eff_w * (1.0 - nib.pos));
+    (left, right)
+}
+
+fn split_seg_at_params(seg: PathSeg, ts: &[f64]) -> Vec<(OffsetSeg, f64, f64)> {
+    let base = match seg {
+        PathSeg::Line(l) => OffsetSeg::Line(l.p0, l.p1),
+        PathSeg::Quad(q) => {
+            let c = q.raise();
+            OffsetSeg::Cubic(c.p0, c.p1, c.p2, c.p3)
+        }
+        PathSeg::Cubic(c) => OffsetSeg::Cubic(c.p0, c.p1, c.p2, c.p3),
+    };
+    if ts.is_empty() {
+        return vec![(base, 0.0, 1.0)];
+    }
+    let mut out = Vec::with_capacity(ts.len() + 1);
+    let mut prev = 0.0;
+    for &t in ts {
+        if t <= prev + 1e-6 || t >= 1.0 - 1e-6 {
+            continue;
+        }
+        let sub = match base {
+            OffsetSeg::Line(p0, p1) => OffsetSeg::Line(p0.lerp(p1, prev), p0.lerp(p1, t)),
+            OffsetSeg::Cubic(p0, p1, p2, p3) => {
+                let c = CubicBez::new(p0, p1, p2, p3).subsegment(prev..t);
+                OffsetSeg::Cubic(c.p0, c.p1, c.p2, c.p3)
+            }
+        };
+        out.push((sub, prev, t));
+        prev = t;
+    }
+    let last_sub = match base {
+        OffsetSeg::Line(p0, p1) => OffsetSeg::Line(p0.lerp(p1, prev), p1),
+        OffsetSeg::Cubic(p0, p1, p2, p3) => {
+            let c = CubicBez::new(p0, p1, p2, p3).subsegment(prev..1.0);
+            OffsetSeg::Cubic(c.p0, c.p1, c.p2, c.p3)
+        }
+    };
+    out.push((last_sub, prev, 1.0));
+    out
+}
+
+fn eval_cubic_tan(c: CubicBez, t: f64) -> Vec2 {
+    let u = 1.0 - t;
+    let dx = 3.0 * u * u * (c.p1.x - c.p0.x)
+        + 6.0 * u * t * (c.p2.x - c.p1.x)
+        + 3.0 * t * t * (c.p3.x - c.p2.x);
+    let dy = 3.0 * u * u * (c.p1.y - c.p0.y)
+        + 6.0 * u * t * (c.p2.y - c.p1.y)
+        + 3.0 * t * t * (c.p3.y - c.p2.y);
+    let len = dx.hypot(dy);
+    if len > 1e-7 {
+        return Vec2::new(dx / len, dy / len);
+    }
+    let eps = 1e-3;
+    let t0 = (t - eps).max(0.0);
+    let t1 = (t + eps).min(1.0);
+    let raw = c.eval(t1) - c.eval(t0);
+    if raw.hypot() > 1e-9 {
+        unit_vec(raw)
+    } else {
+        Vec2::new(1.0, 0.0)
+    }
+}
+
+fn offset_subseg_variable(
+    seg: OffsetSeg,
+    seg_idx: usize,
+    ta: f64,
+    tb: f64,
+    arc_table: &ArcTable,
+    spline: &NibSpline,
+    side_left: bool,
+) -> Vec<OffsetSeg> {
+    let pick = |t_hat: Vec2, orig_t: f64| -> Vec2 {
+        let s = arc_length_at(arc_table, seg_idx, orig_t);
+        let nib = eval_nib_spline(spline, s);
+        let (l, r) = nib_offset_vectors(t_hat, nib);
+        if side_left {
+            l
+        } else {
+            r
+        }
+    };
+    match seg {
+        OffsetSeg::Line(p0, p1) => {
+            let t_hat = unit_vec(p1 - p0);
+            if t_hat.hypot() < 1e-9 {
+                return Vec::new();
+            }
+            let eval_q = |u: f64| -> Point {
+                let orig_t = ta + (tb - ta) * u;
+                p0.lerp(p1, u) + pick(t_hat, orig_t)
+            };
+            let h = 1e-3;
+            let q0 = eval_q(0.0);
+            let q3 = eval_q(1.0);
+            let qh = eval_q(h);
+            let q2h = eval_q(2.0 * h);
+            let d0 = ((-3.0 * q0.to_vec2()) + (4.0 * qh.to_vec2()) - q2h.to_vec2()) / (2.0 * h);
+            let q1h = eval_q(1.0 - h);
+            let q12h = eval_q(1.0 - 2.0 * h);
+            let d1 = ((3.0 * q3.to_vec2()) - (4.0 * q1h.to_vec2()) + q12h.to_vec2()) / (2.0 * h);
+            vec![OffsetSeg::Cubic(
+                q0,
+                q0 + d0 * (1.0 / 3.0),
+                q3 - d1 * (1.0 / 3.0),
+                q3,
+            )]
+        }
+        OffsetSeg::Cubic(p0, p1, p2, p3) => {
+            let c = CubicBez::new(p0, p1, p2, p3);
+            let eval_q = |u: f64| -> Point {
+                let orig_t = ta + (tb - ta) * u;
+                c.eval(u) + pick(eval_cubic_tan(c, u), orig_t)
+            };
+            const N: usize = 4;
+            let dt = 1.0 / N as f64;
+            let h = 1e-3;
+            let mut out = Vec::with_capacity(N);
+            for k in 0..N {
+                let u0 = k as f64 * dt;
+                let u1 = (k + 1) as f64 * dt;
+                let q0 = eval_q(u0);
+                let q3 = eval_q(u1);
+                let qh = eval_q(u0 + h);
+                let q2h = eval_q(u0 + 2.0 * h);
+                let d0 =
+                    ((-3.0 * q0.to_vec2()) + (4.0 * qh.to_vec2()) - q2h.to_vec2()) / (2.0 * h);
+                let q1h = eval_q(u1 - h);
+                let q12h = eval_q(u1 - 2.0 * h);
+                let d1 =
+                    ((3.0 * q3.to_vec2()) - (4.0 * q1h.to_vec2()) + q12h.to_vec2()) / (2.0 * h);
+                out.push(OffsetSeg::Cubic(
+                    q0,
+                    q0 + d0 * (dt / 3.0),
+                    q3 - d1 * (dt / 3.0),
+                    q3,
+                ));
+            }
+            out
+        }
+    }
+}
+
+/// Deterministic variable-width pen-point stroker for paths whose nodes carry
+/// Glyphs 4 `penPoints`.
+fn stroke_with_pen_points(
+    path: &Path,
+    skeleton: &BezPath,
+    settings: StrokeSettings,
+) -> Vec<BezPath> {
+    let segs: Vec<PathSeg> = skeleton.segments().collect();
+    if segs.is_empty() {
+        return Vec::new();
+    }
+    let num_segs = segs.len();
+    let arc_table = build_arc_table(&segs);
+
+    // Map each on-curve node in `path.nodes` to its segment start index.
+    let on_curve_nodes: Vec<&babelfont::Node> = path
+        .nodes
+        .iter()
+        .filter(|n| n.nodetype != babelfont::NodeType::OffCurve)
+        .collect();
+
+    let mut stops: Vec<(f64, NibState)> = Vec::new();
+    let mut interior_ts: Vec<Vec<f64>> = vec![Vec::new(); num_segs];
+
+    for (oc_idx, node) in on_curve_nodes.iter().enumerate() {
+        let pps = node_pen_points(node);
+        for pp in pps {
+            let nib = resolve_nib_state(&pp, settings);
+            if oc_idx < num_segs {
+                let s = arc_length_at(&arc_table, oc_idx, pp.t);
+                stops.push((s, nib));
+                if pp.t > 1e-6 && pp.t < 1.0 - 1e-6 {
+                    interior_ts[oc_idx].push(pp.t);
+                }
+            } else if !path.closed && oc_idx == num_segs {
+                // Final endpoint of open path
+                stops.push((arc_table.total_length, nib));
+            }
+        }
+    }
+    if stops.is_empty() {
+        return stroke_deterministic(skeleton, settings, path.closed);
+    }
+    stops.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let spline = build_nib_spline(&stops, arc_table.total_length, path.closed);
+
+    let mut left_groups: Vec<Vec<OffsetSeg>> = Vec::with_capacity(num_segs);
+    let mut right_groups: Vec<Vec<OffsetSeg>> = Vec::with_capacity(num_segs);
+    for (seg_idx, &seg) in segs.iter().enumerate() {
+        let subs = split_seg_at_params(seg, &interior_ts[seg_idx]);
+        let mut lg = Vec::new();
+        let mut rg = Vec::new();
+        for (sub, ta, tb) in subs {
+            lg.extend(offset_subseg_variable(
+                sub, seg_idx, ta, tb, &arc_table, &spline, true,
+            ));
+            rg.extend(offset_subseg_variable(
+                sub, seg_idx, ta, tb, &arc_table, &spline, false,
+            ));
+        }
+        if !lg.is_empty() && !rg.is_empty() {
+            left_groups.push(lg);
+            right_groups.push(rg);
+        }
+    }
+    if left_groups.is_empty() {
+        return Vec::new();
+    }
+
+    let n = left_groups.len();
+    if path.closed {
+        let mut left_bp = BezPath::new();
+        left_bp.move_to(left_groups[0][0].start());
+        for i in 0..n {
+            for s in &left_groups[i] {
+                s.push_to(&mut left_bp);
+            }
+            let next_i = (i + 1) % n;
+            let nib = eval_nib_spline(&spline, arc_table.cum_lengths[next_i]);
+            emit_join(
+                &mut left_bp,
+                *left_groups[i].last().unwrap(),
+                left_groups[next_i][0],
+                segs[i].end(),
+                nib.width * nib.pos,
+                settings.join,
+            );
+        }
+        left_bp.close_path();
+
+        let mut right_bp = BezPath::new();
+        right_bp.move_to(right_groups[0][0].start());
+        for i in 0..n {
+            for s in &right_groups[i] {
+                s.push_to(&mut right_bp);
+            }
+            let next_i = (i + 1) % n;
+            let nib = eval_nib_spline(&spline, arc_table.cum_lengths[next_i]);
+            emit_join(
+                &mut right_bp,
+                *right_groups[i].last().unwrap(),
+                right_groups[next_i][0],
+                segs[i].end(),
+                nib.width * (1.0 - nib.pos),
+                settings.join,
+            );
+        }
+        right_bp.close_path();
+
+        let mut out = if left_bp.area().abs() >= right_bp.area().abs() {
+            vec![left_bp, right_bp]
+        } else {
+            vec![right_bp, left_bp]
+        };
+        if out[0].area() < 0.0 {
+            out[0] = out[0].reverse_subpaths();
+        }
+        if out[1].area() > 0.0 {
+            out[1] = out[1].reverse_subpaths();
+        }
+        return out;
+    }
+
+    let mut bp = BezPath::new();
+    bp.move_to(left_groups[0][0].start());
+    for i in 0..n {
+        for s in &left_groups[i] {
+            s.push_to(&mut bp);
+        }
+        if i + 1 < n {
+            let nib = eval_nib_spline(&spline, arc_table.cum_lengths[i + 1]);
+            emit_join(
+                &mut bp,
+                *left_groups[i].last().unwrap(),
+                left_groups[i + 1][0],
+                segs[i].end(),
+                nib.width * nib.pos,
+                settings.join,
+            );
+        }
+    }
+
+    let end_nib = eval_nib_spline(&spline, arc_table.total_length);
+    let last_left = *left_groups[n - 1].last().unwrap();
+    let last_right = *right_groups[n - 1].last().unwrap();
+    emit_cap(
+        &mut bp,
+        last_left.end(),
+        last_right.end(),
+        last_left.end_tangent(),
+        end_nib.width * 0.5,
+        settings.cap_end,
+    );
+
+    for i in (0..n).rev() {
+        for s in right_groups[i].iter().rev() {
+            s.reversed().push_to(&mut bp);
+        }
+        if i > 0 {
+            let nib = eval_nib_spline(&spline, arc_table.cum_lengths[i]);
+            let prev_rev = right_groups[i][0].reversed();
+            let next_rev = right_groups[i - 1].last().unwrap().reversed();
+            emit_join(
+                &mut bp,
+                prev_rev,
+                next_rev,
+                segs[i].start(),
+                nib.width * (1.0 - nib.pos),
+                settings.join,
+            );
+        }
+    }
+
+    let start_nib = eval_nib_spline(&spline, 0.0);
+    let first_left = left_groups[0][0];
+    let first_right = right_groups[0][0];
+    emit_cap(
+        &mut bp,
+        first_right.start(),
+        first_left.start(),
+        -first_left.start_tangent(),
+        start_nib.width * 0.5,
+        settings.cap_start,
+    );
+    bp.close_path();
+
+    if bp.area() < 0.0 {
+        bp = bp.reverse_subpaths();
+    }
+    vec![bp]
+}
+
 /// Expand a single stroked `Path` into one or more closed filled `Path`s.
 ///
 /// When `remove_overlaps` is `false`, uses deterministic fixed-topology
@@ -663,8 +1414,27 @@ pub fn expand_stroked_path_with_options(
     path: &Path,
     remove_overlaps: bool,
 ) -> Result<Option<Vec<Path>>, BabelfontError> {
-    let Some(settings) = stroke_settings(path) else {
-        return Ok(None);
+    let has_pen_pts = path_has_pen_points(path);
+    let settings = match stroke_settings(path) {
+        Some(s) => s,
+        None if has_pen_pts => {
+            let fallback_w = path
+                .nodes
+                .iter()
+                .flat_map(node_pen_points)
+                .find_map(|pp| pp.width)
+                .unwrap_or(40.0);
+            StrokeSettings {
+                width: fallback_w,
+                height: fallback_w,
+                has_explicit_height: false,
+                pos: 0.5,
+                cap_start: GlyphsCap::Butt,
+                cap_end: GlyphsCap::Butt,
+                join: GlyphsJoin::Miter,
+            }
+        }
+        None => return Ok(None),
     };
 
     if path.nodes.is_empty() {
@@ -682,6 +1452,34 @@ pub fn expand_stroked_path_with_options(
     }
 
     let mut skeleton = path.to_kurbo()?;
+
+    // Variable-width / calligraphic Glyphs 4 penPoints path:
+    if has_pen_pts {
+        let contours = stroke_with_pen_points(path, &skeleton, settings);
+        if !remove_overlaps {
+            return Ok(Some(contours.into_iter().map(Path::from).collect()));
+        }
+        let mut combined = BezPath::new();
+        for c in contours {
+            combined.extend(c);
+        }
+        let swept = binary_op(&combined, &BezPath::new(), FillRule::NonZero, BinaryOp::Union)
+            .map_err(|e| BabelfontError::FilterError(format!("Failed to expand stroke: {e}")))?;
+        let mut out = Vec::new();
+        for contour in swept.contours() {
+            let mut p = Path::from(contour.path.clone());
+            let area = contour.path.area();
+            if contour.outer {
+                if area < 0.0 {
+                    p.reverse();
+                }
+            } else if area > 0.0 {
+                p.reverse();
+            }
+            out.push(p);
+        }
+        return Ok(Some(out));
+    }
 
     // Apply anisotropic scaling if strokeHeight != strokeWidth.
     let aniso = (settings.height - settings.width).abs() > 1e-4;
@@ -1056,5 +1854,74 @@ mod tests {
         let types_thin: Vec<_> = out_thin[0].nodes.iter().map(|n| n.nodetype).collect();
         let types_bold: Vec<_> = out_bold[0].nodes.iter().map(|n| n.nodetype).collect();
         assert_eq!(types_thin, types_bold, "Thin and Bold must have identical node topology for gvar");
+    }
+
+    fn attach_pen_points(node: &mut Node, pps: serde_json::Value) {
+        node.format_specific.insert(
+            GLYPHS_USER_DATA_KEY.to_string(),
+            json!({ PEN_POINTS_KEY: pps }),
+        );
+    }
+
+    #[test]
+    fn pen_points_linear_taper() {
+        let mut p = make_path(&[(100.0, 100.0), (400.0, 100.0)], false, json!({"strokeWidth": 40}));
+        attach_pen_points(&mut p.nodes[0], json!([{"t": 0, "width": 20}]));
+        attach_pen_points(&mut p.nodes[1], json!([{"t": 0, "width": 100}]));
+        let out = expand_stroked_path(&p).unwrap().unwrap();
+        assert_eq!(out.len(), 1);
+        let (x0, y0, x1, y1) = bbox(&out);
+        assert!((x0 - 100.0).abs() < 0.5);
+        assert!((x1 - 400.0).abs() < 0.5);
+        assert!((y0 - 50.0).abs() < 0.5, "y0={y0}");
+        assert!((y1 - 150.0).abs() < 0.5, "y1={y1}");
+    }
+
+    #[test]
+    fn pen_points_broad_nib_angle_matches_glyphs4() {
+        // Glyphs 4.1.1 benchmark: w=80, a=30° on (100,100)->(400,100) gives corners at (80.0, 134.6) and (120.0, 65.4)
+        let mut p = make_path(&[(100.0, 100.0), (400.0, 100.0)], false, json!({"strokeWidth": 40}));
+        attach_pen_points(&mut p.nodes[0], json!([{"t": 0, "width": 80, "height": 20, "angle": 30}]));
+        attach_pen_points(&mut p.nodes[1], json!([{"t": 0, "width": 80, "height": 20, "angle": 30}]));
+        let out = expand_stroked_path(&p).unwrap().unwrap();
+        assert_eq!(out.len(), 1);
+        let (x0, y0, x1, y1) = bbox(&out);
+        assert!((x0 - 80.0).abs() < 0.5, "x0={x0}");
+        assert!((x1 - 420.0).abs() < 0.5, "x1={x1}");
+        assert!((y0 - 65.36).abs() < 0.5, "y0={y0}");
+        assert!((y1 - 134.64).abs() < 0.5, "y1={y1}");
+    }
+
+    #[test]
+    fn pen_points_mid_segment_swell() {
+        let mut p = make_path(&[(100.0, 100.0), (400.0, 100.0)], false, json!({"strokeWidth": 20}));
+        attach_pen_points(
+            &mut p.nodes[0],
+            json!([{"t": 0, "width": 20}, {"t": 0.5, "width": 120}]),
+        );
+        attach_pen_points(&mut p.nodes[1], json!([{"t": 0, "width": 20}]));
+        let out = expand_stroked_path(&p).unwrap().unwrap();
+        assert_eq!(out.len(), 1);
+        let (_, y0, _, y1) = bbox(&out);
+        assert!((y0 - 40.0).abs() < 0.5, "y0={y0}");
+        assert!((y1 - 160.0).abs() < 0.5, "y1={y1}");
+    }
+
+    #[test]
+    fn pen_points_variable_font_topology_identical_across_stations() {
+        let mut thin = make_cubic_path(json!({"strokeWidth": 24, "lineCapStart": 1, "lineCapEnd": 1}));
+        attach_pen_points(&mut thin.nodes[0], json!([{"t": 0, "width": 16, "angle": 20}, {"t": 0.5, "width": 44, "angle": 35}]));
+        attach_pen_points(&mut thin.nodes[3], json!([{"t": 0, "width": 18, "angle": 15}]));
+
+        let mut bold = make_cubic_path(json!({"strokeWidth": 100, "lineCapStart": 1, "lineCapEnd": 1}));
+        attach_pen_points(&mut bold.nodes[0], json!([{"t": 0, "width": 60, "angle": 30}, {"t": 0.5, "width": 160, "angle": 45}]));
+        attach_pen_points(&mut bold.nodes[3], json!([{"t": 0, "width": 70, "angle": 25}]));
+
+        let out_thin = expand_stroked_path(&thin).unwrap().unwrap();
+        let out_bold = expand_stroked_path(&bold).unwrap().unwrap();
+        assert_eq!(out_thin.len(), out_bold.len());
+        let types_thin: Vec<_> = out_thin[0].nodes.iter().map(|n| n.nodetype).collect();
+        let types_bold: Vec<_> = out_bold[0].nodes.iter().map(|n| n.nodetype).collect();
+        assert_eq!(types_thin, types_bold, "Thin and Bold pen-point stations must have identical topology for gvar");
     }
 }

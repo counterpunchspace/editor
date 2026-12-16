@@ -226,4 +226,88 @@ describe('Glyphs 3 path stroking', () => {
         drawing.paths[0].stroke.clear();
         expect(drawing.paths[0].stroke.enabled).toBe(false);
     });
+
+    test('Glyphs 4 Node.penPoints work standalone and are mutually exclusive with Path.stroke', () => {
+        const font = Font.fromData({
+            upm: 1000,
+            axes: [],
+            masters: [{ id: 'm1', name: 'Regular', location: {} }],
+            glyphs: [
+                {
+                    name: 'A',
+                    exported: true,
+                    layers: [
+                        {
+                            width: 500,
+                            master: { type: 'DefaultForMaster', master: 'm1' },
+                            shapes: [
+                                {
+                                    nodes: [
+                                        { x: 100, y: 100, nodetype: 'Line' },
+                                        { x: 400, y: 100, nodetype: 'Line' }
+                                    ],
+                                    closed: false
+                                }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        });
+        const path = font.glyphs[0].drawings[0].shapes[0].asPath();
+        const n0 = path.nodes[0];
+        const n1 = path.nodes[1];
+
+        expect(n0.penPoint).toBeNull();
+        expect(n0.penPoints).toEqual([]);
+
+        // Broad-nib 30 deg angle matching Glyphs 4.1.1 benchmark (no path.stroke needed)
+        const pp0 = n0.addPenPoint({ width: 80, height: 20, angle: 30 });
+        const pp1 = n1.addPenPoint({ width: 80, height: 20, angle: 30 });
+        expect(n0.penPoint).not.toBeNull();
+        expect(pp0.width).toBe(80);
+        expect(pp0.height).toBe(20);
+        expect(pp0.angle).toBe(30);
+        expect(pp1.width).toBe(80);
+
+        // Mutual exclusion lock: enabling path.stroke while penPoints exist throws
+        expect(() => {
+            path.stroke.width = 40;
+        }).toThrow(/penPoints/i);
+
+        const nodes = path.nodes.map((n) => ({
+            x: n.x,
+            y: n.y,
+            nodetype: n.nodetype,
+            format_specific: n.format_specific
+        }));
+        const out = expandStrokedPathContours(
+            nodes,
+            false,
+            path.format_specific
+        );
+        expect(out).toHaveLength(1);
+        const b = bboxOf(out);
+        expect(b.x0).toBeCloseTo(80, 0);
+        expect(b.x1).toBeCloseTo(420, 0);
+        expect(b.y0).toBeCloseTo(65.36, 0);
+        expect(b.y1).toBeCloseTo(134.64, 0);
+
+        // Mid-segment swell and removal
+        const mid = n0.addPenPoint({ t: 0.5, width: 140 });
+        expect(n0.penPoints).toHaveLength(2);
+        expect(mid.t).toBeCloseTo(0.5, 4);
+        mid.remove();
+        expect(n0.penPoints).toHaveLength(1);
+        n0.clearPenPoints();
+        n1.clearPenPoints();
+        expect(n0.penPoints).toHaveLength(0);
+
+        // Once penPoints are cleared, path.stroke can be enabled — and now locks penPoints
+        path.stroke.width = 60;
+        expect(path.stroke.enabled).toBe(true);
+        expect(() => {
+            n0.addPenPoint({ width: 80 });
+        }).toThrow(/path\.stroke/i);
+    });
 });

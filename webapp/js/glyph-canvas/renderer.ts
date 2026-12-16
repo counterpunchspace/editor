@@ -12,7 +12,10 @@ import {
     fillPunchFillContoursOnContext,
     type PunchFillContour
 } from '../punch-fill-contours';
-import { expandStrokedPathContours } from '../path-stroke';
+import {
+    evaluatePathPenPointHandles,
+    expandStrokedPathContours
+} from '../path-stroke';
 import { Logger } from '../logger';
 import { isViewFocused } from '../undo-redo-context';
 import { getPathFillOpacity } from '../path-fill-opacity-pref';
@@ -2419,6 +2422,112 @@ export class GlyphCanvasRenderer {
         }
         this.ctx.restore();
     }
+    private drawStrokedPathPenPointHandles(
+        drawingData: { shapes?: unknown[] },
+        isDarkTheme: boolean,
+        invScale: number
+    ): void {
+        const shapes = drawingData?.shapes;
+        if (!Array.isArray(shapes) || shapes.length === 0) return;
+        const editor = this.glyphCanvas.outlineEditor;
+        const hovered = editor.hoveredPenPointHandle;
+        const dragging = editor.draggingPenPoint;
+        const accent = this.getActiveThemePalette().kerningAccentFirst;
+        const mutedStroke = isDarkTheme
+            ? 'rgba(255, 255, 255, 0.45)'
+            : 'rgba(0, 0, 0, 0.45)';
+        const diamondFill = isDarkTheme ? '#1e1e1e' : '#ffffff';
+        const diamondRadius = 4 * invScale;
+        const ringRadius = 5 * invScale;
+
+        this.ctx.save();
+        for (let ci = 0; ci < shapes.length; ci++) {
+            const shape = shapes[ci];
+            if (!shape || typeof shape !== 'object') continue;
+            if ('reference' in shape || 'Component' in shape) continue;
+            const nodes = getNodesFromOutlineShape(shape);
+            if (!nodes || nodes.length === 0) continue;
+            const closed = getClosedFromOutlineShape(shape);
+            const fs = getOutlineShapeFormatSpecific(shape);
+            const selectedNodes = new Set<number>();
+            for (const sp of editor.selectedPoints) {
+                if (sp.contourIndex === ci) selectedNodes.add(sp.nodeIndex);
+            }
+            const handles = evaluatePathPenPointHandles(
+                nodes as any,
+                closed,
+                fs,
+                selectedNodes
+            );
+            for (const h of handles) {
+                const isActive =
+                    (dragging &&
+                        dragging.contourIndex === ci &&
+                        dragging.nodeIndex === h.nodeIndex &&
+                        Math.abs(dragging.t - h.t) < 1e-5) ||
+                    (hovered &&
+                        hovered.contourIndex === ci &&
+                        hovered.nodeIndex === h.nodeIndex &&
+                        Math.abs(hovered.t - h.t) < 1e-5) ||
+                    selectedNodes.has(h.nodeIndex);
+
+                // Subtle center ring on explicit pen points
+                if (h.penPointIndex !== null) {
+                    this.ctx.beginPath();
+                    this.ctx.arc(
+                        h.center.x,
+                        h.center.y,
+                        ringRadius,
+                        0,
+                        Math.PI * 2
+                    );
+                    this.ctx.strokeStyle = isActive ? accent : mutedStroke;
+                    this.ctx.lineWidth = 1.25 * invScale;
+                    this.ctx.stroke();
+                }
+
+                if (!isActive && h.penPointIndex === null) continue;
+
+                // Width bar spanning left <-> right
+                this.ctx.save();
+                this.ctx.beginPath();
+                this.ctx.moveTo(h.left.x, h.left.y);
+                this.ctx.lineTo(h.right.x, h.right.y);
+                this.ctx.strokeStyle = isActive ? accent : mutedStroke;
+                this.ctx.lineWidth = 1 * invScale;
+                this.ctx.setLineDash([3 * invScale, 2 * invScale]);
+                this.ctx.stroke();
+                this.ctx.restore();
+
+                // Edge diamond handles at left & right stroke boundaries
+                for (const side of ['left', 'right'] as const) {
+                    const pt = side === 'left' ? h.left : h.right;
+                    const sideHot =
+                        (dragging &&
+                            dragging.contourIndex === ci &&
+                            dragging.nodeIndex === h.nodeIndex &&
+                            dragging.side === side) ||
+                        (hovered &&
+                            hovered.contourIndex === ci &&
+                            hovered.nodeIndex === h.nodeIndex &&
+                            hovered.side === side);
+                    const r = sideHot ? diamondRadius * 1.25 : diamondRadius;
+                    this.ctx.beginPath();
+                    this.ctx.moveTo(pt.x, pt.y - r);
+                    this.ctx.lineTo(pt.x + r, pt.y);
+                    this.ctx.lineTo(pt.x, pt.y + r);
+                    this.ctx.lineTo(pt.x - r, pt.y);
+                    this.ctx.closePath();
+                    this.ctx.fillStyle = sideHot ? accent : diamondFill;
+                    this.ctx.fill();
+                    this.ctx.strokeStyle = isActive ? accent : mutedStroke;
+                    this.ctx.lineWidth = 1.25 * invScale;
+                    this.ctx.stroke();
+                }
+            }
+        }
+        this.ctx.restore();
+    }
     private placeholderGlyphName(): string {
         const stack = this.glyphCanvas.outlineEditor.parseGlyphStack();
         if (stack.length) return stack[stack.length - 1].glyphName || '';
@@ -2848,6 +2957,13 @@ export class GlyphCanvasRenderer {
             isDarkTheme,
             invScale
         );
+        if (!this.glyphCanvas.outlineEditor.isPreviewMode) {
+            this.drawStrokedPathPenPointHandles(
+                currentDrawingData,
+                isDarkTheme,
+                invScale
+            );
+        }
         // Draw parent glyph outlines in background if editing a component
         if (this.glyphCanvas.outlineEditor.isEditingComponent()) {
             this.ctx.save();
