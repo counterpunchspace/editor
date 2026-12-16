@@ -1255,10 +1255,11 @@ export class CloudAdapter {
     private async _prepareBridgeForConnect(
         bridge: PatchSyncEngine,
         directConnection: { token: string; roomUrl: string } | null,
-        generation?: number
+        generation?: number,
+        preserveSkipBootstrap = false
     ): Promise<boolean> {
         this._resetBootstrapStateForReconnect();
-        this._canSkipBootstrapOnReconnect = false;
+        if (!preserveSkipBootstrap) this._canSkipBootstrapOnReconnect = false;
         this._pendingTerminalCloseDetail = null;
         this._clearVisibleRebaselineInFlight();
         this._clearInitialSyncTimeout();
@@ -1380,18 +1381,19 @@ export class CloudAdapter {
                 console.warn('CloudAdapter: already stopped');
             return;
         }
+        const bootstrapMode = options?.bootstrapMode ?? 'required';
         if (
             !(await this._prepareBridgeForConnect(
                 bridge,
                 { token, roomUrl },
-                generation
+                generation,
+                bootstrapMode === 'skip'
             ))
         )
             return;
         this._checkpointLogId = Number.isInteger(options?.checkpointLogId)
             ? (options?.checkpointLogId as number)
             : null;
-        const bootstrapMode = options?.bootstrapMode ?? 'required';
         if (bootstrapMode !== 'skip') {
             const bootstrapped = await this._bootstrapFromR2IfNeeded(
                 token,
