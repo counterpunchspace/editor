@@ -29220,11 +29220,24 @@ test.describe('cloud collaboration fuzz', () => {
                         }
                     )
                     .toBe(false);
-                await o2LivePage.evaluate(async (gName) => {
+                const o2AfterUndo = await o2LivePage.evaluate(async (gName) => {
                     const w = window as any;
-                    await w.runBridgeUndoRedo('undo', gName, gName, 'M1');
+                    await w.runBridgeUndoRedo('undo', undefined, gName, null, null, null);
                     await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                    const d1 = w.currentFontModel
+                        ?.findGlyph?.(gName)
+                        ?.findDrawingByStationId?.('M1');
+                    return {
+                        m1Stroked: (d1?.paths ?? []).some(
+                            (p: any) => p.stroke?.width != null
+                        ),
+                        m1Paths: d1?.paths?.length ?? 0
+                    };
                 }, strokeGlyph);
+                expect(
+                    o2AfterUndo.m1Stroked,
+                    'Phase 4b-stroke (FH-45): O2 undo of expandStrokes restored stroked path on O2'
+                ).toBe(true);
                 await expect
                     .poll(
                         () =>
