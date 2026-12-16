@@ -37386,12 +37386,41 @@ test.describe('cloud collaboration fuzz', () => {
                         inTransaction: false
                     });
 
+                    snapshot = await checkAll(
+                        'after exiting component-in-place editing (FH-206 / FH-208d / FH-212a)',
+                        { convergeTimeout: 90000, expectChange: true }
+                    );
+                    expect(
+                        {
+                            baseWidth: Number(
+                                (snapshot.glyphs[baseGlyph] as any)?.M1?.width
+                            ),
+                            compWidth: Number(
+                                (snapshot.glyphs[compositeGlyph] as any)?.M1
+                                    ?.width
+                            ),
+                            compAnchorX: Number(
+                                (
+                                    ((snapshot.glyphs[compositeGlyph] as any)
+                                        ?.M1?.anchors ?? []) as Array<
+                                        [string, number, number]
+                                    >
+                                ).find((a) => a[0] === compAnchorName)?.[1]
+                            )
+                        },
+                        `component-in-place editing (FH-206 / FG-2 / FH-212a / FH-214a / PM-390 / PM-395): all 5 windows converged ${baseGlyph}/M1 (${baseWidth0 + 17}), recomposed ${compositeGlyph}/M1 (${compWidth0 + 17}), and ${compositeGlyph}/M1 anchor ${compAnchorName} (${compAnchorX0 + 10})`
+                    ).toEqual({
+                        baseWidth: baseWidth0 + 17,
+                        compWidth: compWidth0 + 17,
+                        compAnchorX: compAnchorX0 + 10
+                    });
+
                     // FH-40 (PM-78): O2 adds a temporary 'o' component to
-                    // adieresis/M1, M enters it in-place, then O2 undoes adding
-                    // it; verify M's reconcileSelectionAfterModelSync unwinds
+                    // adieresis/M1, M enters it in-place, then O2 removes it;
+                    // verify M's reconcileSelectionAfterModelSync unwinds
                     // cleanly to root adieresis with zero stuck state.
                     record(
-                        `component-in-place editing (FH-40 / PM-78): O2 adds & undoes temporary 'o' component on ${compositeGlyph}/M1 while M is editing it in-place`
+                        `component-in-place editing (FH-40 / PM-78): O2 adds & removes temporary 'o' component on ${compositeGlyph}/M1 while M is editing it in-place`
                     );
                     await o2Page.evaluate(async (compName) => {
                         const w = window as any;
@@ -37547,7 +37576,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 timeout: 30000,
                                 intervals: [25, 50, 100],
                                 message:
-                                    'FH-40 (PM-78): M unwound broken component stack back to adieresis cleanly after O2 undid adding o'
+                                    'FH-40 (PM-78): M unwound broken component stack back to adieresis cleanly after O2 removed o'
                             }
                         )
                         .toEqual({
@@ -37557,35 +37586,10 @@ test.describe('cloud collaboration fuzz', () => {
                             currentGlyphName: compositeGlyph,
                             inTransaction: false
                         });
-
                     snapshot = await checkAll(
-                        'after exiting component-in-place editing (FH-206 / FH-208d / FH-212a)',
-                        { convergeTimeout: 90000, expectChange: true }
+                        'after FH-40 remote component removal unwind (PM-78)',
+                        { convergeTimeout: 90000 }
                     );
-                    expect(
-                        {
-                            baseWidth: Number(
-                                (snapshot.glyphs[baseGlyph] as any)?.M1?.width
-                            ),
-                            compWidth: Number(
-                                (snapshot.glyphs[compositeGlyph] as any)?.M1
-                                    ?.width
-                            ),
-                            compAnchorX: Number(
-                                (
-                                    ((snapshot.glyphs[compositeGlyph] as any)
-                                        ?.M1?.anchors ?? []) as Array<
-                                        [string, number, number]
-                                    >
-                                ).find((a) => a[0] === compAnchorName)?.[1]
-                            )
-                        },
-                        `component-in-place editing (FH-206 / FG-2 / FH-212a / FH-214a / PM-390 / PM-395): all 5 windows converged ${baseGlyph}/M1 (${baseWidth0 + 17}), recomposed ${compositeGlyph}/M1 (${compWidth0 + 17}), and ${compositeGlyph}/M1 anchor ${compAnchorName} (${compAnchorX0 + 10})`
-                    ).toEqual({
-                        baseWidth: baseWidth0 + 17,
-                        compWidth: compWidth0 + 17,
-                        compAnchorX: compAnchorX0 + 10
-                    });
                 } finally {
                     await mainPage
                         .evaluate(async () => {
