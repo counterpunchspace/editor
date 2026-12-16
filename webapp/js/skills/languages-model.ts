@@ -1114,7 +1114,7 @@ export function readBackLanguagesState(
         const covEveryday = cov('everyday');
         const covLetters = cov('letters');
         state.level =
-            covLetters > 0 && covEveryday >= 0.8 * covLetters
+            covLetters === 0 || covEveryday >= 0.8 * covLetters
                 ? 'everyday'
                 : 'letters';
         let anyCovered = false;
@@ -1392,6 +1392,26 @@ export function isSkillUsed(state: LanguagesState, k: SkillKey): boolean {
     return state.picks[k].length > 0;
 }
 
+export function isPairQuestionRelevant(
+    state: LanguagesState,
+    k: SkillKey,
+    q: PairQuestionDef,
+    catalog: LanguagesCatalog
+): boolean {
+    if (state.onboard[q.id]) return true;
+    if (state.inspection.drawnGlyphs.has(q.hint)) return true;
+    if (q.needs?.length) {
+        return state.picks[k].some((id) => q.needs!.includes(id));
+    }
+    if (q.chars?.length) {
+        const a = analyzeSkillChars(state, k, catalog);
+        return q.chars.some(
+            (ch) => a.draw.has(ch) || a.built.has(ch) || a.marks.has(ch)
+        );
+    }
+    return true;
+}
+
 export function isLcgUsed(state: LanguagesState): boolean {
     return LCG_SKILLS.some((k) => state.picks[k].length > 0);
 }
@@ -1437,7 +1457,13 @@ export function analyzeSkillChars(
         }
     }
 
-    const joining = k === 'arabic' ? Math.round(draw.size * 2.2) : 0;
+    const arabicLetterCount =
+        k === 'arabic'
+            ? [...draw].filter(
+                  (ch) => /\p{Script=Arabic}/u.test(ch) && /\p{L}/u.test(ch)
+              ).length
+            : 0;
+    const joining = Math.round(arabicLetterCount * 2.2);
     return { draw, marks, built, lowercase: [...lowercase], joining };
 }
 
@@ -1485,8 +1511,10 @@ export function computeLanguagesPlan(
     const extras: Array<{ label: string; count: number }> = [];
     const nextHints: Record<string, string> = { ...state.inspection.hints };
 
-    let drawCount = 0;
-    let builtCount = 0;
+    const allDraw = new Set<string>();
+    const allMarks = new Set<string>();
+    const allBuilt = new Set<string>();
+    let totalJoining = 0;
     let supportedCount = 0;
     let pickedCount = 0;
     let totalSpeakers = 0;
@@ -1507,20 +1535,18 @@ export function computeLanguagesPlan(
             totalSpeakers += byId.get(id)?.pop || 0;
         }
 
+        for (const ch of a.draw) allDraw.add(ch);
+        for (const ch of a.marks) allMarks.add(ch);
+        for (const ch of a.built) allBuilt.add(ch);
+        totalJoining += a.joining;
+
         for (const ch of [...a.draw, ...a.marks, ...a.built]) {
             const cp = ch.codePointAt(0);
             if (cp !== undefined) requiredCodepoints.add(cp);
         }
 
-        if (state.compositionOutput === 'ccmp') {
-            drawCount += a.draw.size + a.marks.size;
-            builtCount += a.built.size + a.joining;
-            if (a.built.size > 0) features.add('ccmp');
-        } else {
-            // Materialized components: composites are still built from components,
-            // but exist as individual component glyphs in the font.
-            drawCount += a.draw.size + a.marks.size;
-            builtCount += a.built.size + a.joining;
+        if (state.compositionOutput === 'ccmp' && a.built.size > 0) {
+            features.add('ccmp');
         }
         if (k === 'arabic') {
             for (const tag of ['isol', 'init', 'medi', 'fina', 'rlig']) {
@@ -1763,8 +1789,12 @@ export function computeLanguagesPlan(
         }
     }
 
-    drawCount += alts.reduce((n, x) => n + x.names.length, 0);
-    drawCount += extras.reduce((n, x) => n + x.count, 0);
+    const drawCount =
+        allDraw.size +
+        allMarks.size +
+        alts.reduce((n, x) => n + x.names.length, 0) +
+        extras.reduce((n, x) => n + x.count, 0);
+    const builtCount = allBuilt.size + totalJoining;
 
     const newCodepointCount = [...requiredCodepoints].filter(
         (cp) => !state.inspection.codepoints.has(cp)

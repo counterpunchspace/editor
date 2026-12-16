@@ -318,15 +318,6 @@
     padding: 16px;
 }
 
-.ml-stepnav {
-    align-items: center;
-    border-top: 1px solid var(--border-inner);
-    display: flex;
-    flex-shrink: 0;
-    justify-content: space-between;
-    padding: 10px 16px;
-}
-
 .ml-footer {
     align-items: center;
     border-top: 1px solid var(--border-inner);
