@@ -27510,7 +27510,7 @@ test.describe('cloud collaboration fuzz', () => {
                     'FH-41: OutlineEditor stack root is synthetic p.feaVar.0'
                 ).toBe('p.feaVar.0');
                 try {
-                    await focusView(mainPage, 'editor');
+                    await focusView(mainPage, 'view-editor');
                     await mainPage.keyboard.press('Shift+ArrowRight');
                     const afterMShift = await mainPage.evaluate(
                         async ({ drawingId, pathIdx }) => {
