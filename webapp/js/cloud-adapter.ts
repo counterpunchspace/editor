@@ -1181,7 +1181,20 @@ export class CloudAdapter {
         }
         if (token) {
             const role = extractRoleFromRoomToken(token);
-            if (role !== null) this.cacheAssetRole(this._assetId, role);
+            if (role !== null) {
+                this.cacheAssetRole(this._assetId, role);
+                if (role !== 'viewer') this.restoreWriteAccess();
+            }
+        }
+    }
+    /** Restore outbound sending when write access returns after a read-only period (CT-53). */
+    restoreWriteAccess(): void {
+        if (
+            this._outboundQueueState.kind === 'read-only-kept' &&
+            this._isReadOnlyOption?.() !== true &&
+            this.getCachedAssetRole(this._assetId) !== 'viewer'
+        ) {
+            this._transitionOutboundQueue({ kind: 'idle' });
         }
     }
     markAccessRevoked(detail = 'Access revoked'): void {
@@ -1198,13 +1211,7 @@ export class CloudAdapter {
     }
     /** Reconnect after the user signed in again. */
     resumeAfterSignIn(): void {
-        if (
-            this._outboundQueueState.kind === 'read-only-kept' &&
-            this._isReadOnlyOption?.() !== true &&
-            this.getCachedAssetRole(this._assetId) !== 'viewer'
-        ) {
-            this._transitionOutboundQueue({ kind: 'idle' });
-        }
+        this.restoreWriteAccess();
         if (
             this._lifecycleState.kind !== 'stopped' ||
             this._lifecycleState.reason !== 'signed-out'
@@ -2832,6 +2839,10 @@ export class CloudAdapter {
                     synced: this._initialSyncState.kind === 'synced',
                     appliedLogId: this._appliedLogId ?? null
                 });
+                if (event.code === 4001 && this._refreshCredentials) {
+                    this._setStaleAccessPending(true);
+                    this._reconnectAttemptCount = 0;
+                }
                 if (
                     event.reason === 'stale-access' ||
                     event.reason === 'missing-access-epoch' ||
@@ -5067,7 +5078,8 @@ export class CloudAdapter {
         if (this._pendingTerminalCloseDetail)
             return this._pendingTerminalCloseDetail;
         if (reason === 'asset-deleted') return CLOUD_ASSET_DELETED_MESSAGE;
-        if (code === 4001) return 'Authentication failed';
+        if (code === 4001 && !this._refreshCredentials)
+            return 'Authentication failed';
         if (
             code === 4009 ||
             reason === 'upgrade-required' ||
@@ -5091,6 +5103,7 @@ export class CloudAdapter {
         if (this._refreshCredentials) {
             try {
                 const forceRefresh =
+                    this._lastClose?.code === 4001 ||
                     this._lastClose?.code === 4008 ||
                     this._lastClose?.reason === 'stale-access' ||
                     this._lastClose?.reason === 'missing-access-epoch' ||

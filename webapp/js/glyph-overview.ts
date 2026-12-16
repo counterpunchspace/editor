@@ -917,7 +917,9 @@ class GlyphOverview extends GlyphOverviewView {
             this.changedGlyphRefreshTimer = null;
             if (
                 !this.changedGlyphRefreshForceImmediate &&
-                this.isOutlineDragActive()
+                (this.isOutlineDragActive() ||
+                    window.autoCompileManager?.getStatus?.()?.isCompiling ===
+                        true)
             ) {
                 this.schedulePendingChangedGlyphRefresh();
                 return;

@@ -1,3 +1,9 @@
+export function getWindowSingleton<T>(key: string, create: () => T): T {
+    const holder = window as unknown as Record<string, unknown>;
+    if (!holder[key]) holder[key] = create();
+    return holder[key] as T;
+}
+
 export function createRefCountedDomToggle(
     canUseDom: boolean,
     onApply: () => void,
@@ -23,6 +29,7 @@ let spinnerAnimation: Animation | null = null;
 let pointerTrackingInitialized = false;
 let lastPointerX: number | null = null;
 let lastPointerY: number | null = null;
+const pointerMoveListeners = new Set<() => void>();
 
 const SPINNER_OFFSET_PX = 18;
 const BUSY_CLASS = 'loading-cursor';
@@ -90,26 +97,33 @@ export function getClampedPointerPosition(
     };
 }
 
+export function applyClampedPointerPosition(
+    element: HTMLElement,
+    offsetPx: number
+): void {
+    const { x, y } = getClampedPointerPosition(
+        lastPointerX,
+        lastPointerY,
+        offsetPx
+    );
+    element.style.left = `${x}px`;
+    element.style.top = `${y}px`;
+}
+
+export function subscribePointerPosition(listener: () => void): void {
+    initializePointerTracking();
+    pointerMoveListeners.add(listener);
+}
+
 function updateSpinnerPosition(): void {
     if (!loadingCursorSpinner || !loadingCursorToggle.isActive()) {
         return;
     }
-
-    const { x, y } = getClampedPointerPosition(
-        lastPointerX,
-        lastPointerY,
-        SPINNER_OFFSET_PX
-    );
-    loadingCursorSpinner.style.left = `${x}px`;
-    loadingCursorSpinner.style.top = `${y}px`;
+    applyClampedPointerPosition(loadingCursorSpinner, SPINNER_OFFSET_PX);
 }
 
 function initializePointerTracking(): void {
-    if (!canUseLoadingCursorDom) {
-        return;
-    }
-
-    if (pointerTrackingInitialized) {
+    if (!canUseLoadingCursorDom || pointerTrackingInitialized) {
         return;
     }
 
@@ -121,6 +135,7 @@ function initializePointerTracking(): void {
         lastPointerY = event.clientY;
         persistPointerPosition();
         updateSpinnerPosition();
+        for (const listener of pointerMoveListeners) listener();
     });
 }
 

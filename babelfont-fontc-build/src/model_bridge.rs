@@ -575,12 +575,20 @@ pub fn doc_delete_path(handle: u32, path_json: &str) -> Result<bool, JsValue> {
     with_doc_mut_result(handle, || false, |doc| Ok(doc.delete_path(&segs)))
 }
 
-/// CW-100: Reorder/filter `doc.glyphs` in place by moving kept slots by value
+/// CW-100 / CW-104: Reorder/filter `doc.glyphs` in place by moving kept slots by value
 /// and dropping removed slots without JSON serialization.
+/// Returns `0` (invalid), `1` (unchanged / identity), or `2` (mutated).
 #[wasm_bindgen]
-pub fn doc_reorder_glyphs(handle: u32, keep_indices: &[u32]) -> bool {
+pub fn doc_reorder_glyphs(handle: u32, keep_indices: &[u32]) -> u8 {
     let indices: Vec<usize> = keep_indices.iter().map(|&i| i as usize).collect();
-    with_doc_mut_result(handle, || false, |doc| Ok(doc.reorder_glyphs(&indices))).unwrap_or(false)
+    with_doc_mut_result(handle, || 0u8, |doc| Ok(doc.reorder_glyphs(&indices))).unwrap_or(0)
+}
+
+/// CW-106: Clear `layer.format_specific` on every layer of `glyph_idx` in place
+/// without bumping `topology_revision`.
+#[wasm_bindgen]
+pub fn doc_clear_glyph_format_specific(handle: u32, glyph_idx: u32) -> bool {
+    with_doc_mut(handle, |d| d.clear_glyph_format_specific(glyph_idx as usize)).unwrap_or(false)
 }
 
 #[wasm_bindgen]
@@ -728,138 +736,33 @@ pub fn doc_drawing_get_width(handle: u32, glyph_idx: usize, layer_idx: usize) ->
     with_doc(handle, |d| d.drawing_get_width(glyph_idx, layer_idx)).unwrap_or(f64::NAN)
 }
 
-#[wasm_bindgen]
-pub fn doc_drawing_set_width(handle: u32, glyph_idx: usize, layer_idx: usize, width: f64) -> bool {
-    with_doc_mut(handle, |d| d.drawing_set_width(glyph_idx, layer_idx, width)).unwrap_or(false)
+macro_rules! doc_forward_export {
+    (read $fn_name:ident ( $handle:ident : u32 $(, $arg:ident : $ty:ty )* ) -> $ret:ty, $default:expr, |$d:ident| $body:expr) => {
+        #[wasm_bindgen]
+        pub fn $fn_name($handle: u32 $(, $arg: $ty )*) -> $ret {
+            with_doc($handle, |$d| $body).unwrap_or_else(|| $default)
+        }
+    };
+    (mut $fn_name:ident ( $handle:ident : u32 $(, $arg:ident : $ty:ty )* ) -> $ret:ty, $default:expr, |$d:ident| $body:expr) => {
+        #[wasm_bindgen]
+        pub fn $fn_name($handle: u32 $(, $arg: $ty )*) -> $ret {
+            with_doc_mut($handle, |$d| $body).unwrap_or_else(|| $default)
+        }
+    };
 }
 
-#[wasm_bindgen]
-pub fn doc_node_count(handle: u32, glyph_idx: usize, layer_idx: usize, shape_idx: usize) -> i32 {
-    with_doc(handle, |d| d.node_count(glyph_idx, layer_idx, shape_idx)).unwrap_or(-1)
-}
-
-#[wasm_bindgen]
-pub fn doc_node_get_x(
-    handle: u32,
-    glyph_idx: usize,
-    layer_idx: usize,
-    shape_idx: usize,
-    node_idx: usize,
-) -> f64 {
-    with_doc(handle, |d| {
-        d.node_get_coord(glyph_idx, layer_idx, shape_idx, node_idx, "x")
-    })
-    .unwrap_or(f64::NAN)
-}
-
-#[wasm_bindgen]
-pub fn doc_node_get_y(
-    handle: u32,
-    glyph_idx: usize,
-    layer_idx: usize,
-    shape_idx: usize,
-    node_idx: usize,
-) -> f64 {
-    with_doc(handle, |d| {
-        d.node_get_coord(glyph_idx, layer_idx, shape_idx, node_idx, "y")
-    })
-    .unwrap_or(f64::NAN)
-}
-
-#[wasm_bindgen]
-pub fn doc_node_set_xy(
-    handle: u32,
-    glyph_idx: usize,
-    layer_idx: usize,
-    shape_idx: usize,
-    node_idx: usize,
-    x: f64,
-    y: f64,
-) -> bool {
-    with_doc_mut(handle, |d| {
-        d.node_set_xy(glyph_idx, layer_idx, shape_idx, node_idx, x, y)
-    })
-    .unwrap_or(false)
-}
-
-#[wasm_bindgen]
-pub fn doc_anchor_get_x(
-    handle: u32,
-    glyph_idx: usize,
-    layer_idx: usize,
-    anchor_idx: usize,
-) -> f64 {
-    with_doc(handle, |d| {
-        d.anchor_get_coord(glyph_idx, layer_idx, anchor_idx, "x")
-    })
-    .unwrap_or(f64::NAN)
-}
-
-#[wasm_bindgen]
-pub fn doc_anchor_get_y(
-    handle: u32,
-    glyph_idx: usize,
-    layer_idx: usize,
-    anchor_idx: usize,
-) -> f64 {
-    with_doc(handle, |d| {
-        d.anchor_get_coord(glyph_idx, layer_idx, anchor_idx, "y")
-    })
-    .unwrap_or(f64::NAN)
-}
-
-#[wasm_bindgen]
-pub fn doc_anchor_set_xy(
-    handle: u32,
-    glyph_idx: usize,
-    layer_idx: usize,
-    anchor_idx: usize,
-    x: f64,
-    y: f64,
-) -> bool {
-    with_doc_mut(handle, |d| {
-        d.anchor_set_xy(glyph_idx, layer_idx, anchor_idx, x, y)
-    })
-    .unwrap_or(false)
-}
-
-#[wasm_bindgen]
-pub fn doc_component_set_translation(
-    handle: u32,
-    glyph_idx: usize,
-    layer_idx: usize,
-    shape_idx: usize,
-    tx: f64,
-    ty: f64,
-) -> bool {
-    with_doc_mut(handle, |d| {
-        d.component_set_translation(glyph_idx, layer_idx, shape_idx, tx, ty)
-    })
-    .unwrap_or(false)
-}
-
-#[wasm_bindgen]
-pub fn doc_glyph_drawing_indices(handle: u32, glyph_idx: usize) -> Vec<i32> {
-    with_doc(handle, |d| d.glyph_drawing_indices(glyph_idx)).unwrap_or_else(|| vec![-1])
-}
-
-#[wasm_bindgen]
-pub fn doc_drawing_path_indices(handle: u32, glyph_idx: usize, layer_idx: usize) -> Vec<i32> {
-    with_doc(handle, |d| d.drawing_path_indices(glyph_idx, layer_idx)).unwrap_or_default()
-}
-
-#[wasm_bindgen]
-pub fn doc_drawing_bounds(
-    handle: u32,
-    glyph_idx: usize,
-    layer_idx: usize,
-    include_anchors: bool,
-) -> Vec<f64> {
-    with_doc(handle, |d| {
-        d.drawing_bounds(glyph_idx, layer_idx, include_anchors)
-    })
-    .unwrap_or_default()
-}
+doc_forward_export!(mut doc_drawing_set_width(handle: u32, glyph_idx: usize, layer_idx: usize, width: f64) -> bool, false, |d| d.drawing_set_width(glyph_idx, layer_idx, width));
+doc_forward_export!(read doc_node_count(handle: u32, glyph_idx: usize, layer_idx: usize, shape_idx: usize) -> i32, -1, |d| d.node_count(glyph_idx, layer_idx, shape_idx));
+doc_forward_export!(read doc_node_get_x(handle: u32, glyph_idx: usize, layer_idx: usize, shape_idx: usize, node_idx: usize) -> f64, f64::NAN, |d| d.node_get_coord(glyph_idx, layer_idx, shape_idx, node_idx, "x"));
+doc_forward_export!(read doc_node_get_y(handle: u32, glyph_idx: usize, layer_idx: usize, shape_idx: usize, node_idx: usize) -> f64, f64::NAN, |d| d.node_get_coord(glyph_idx, layer_idx, shape_idx, node_idx, "y"));
+doc_forward_export!(mut doc_node_set_xy(handle: u32, glyph_idx: usize, layer_idx: usize, shape_idx: usize, node_idx: usize, x: f64, y: f64) -> bool, false, |d| d.node_set_xy(glyph_idx, layer_idx, shape_idx, node_idx, x, y));
+doc_forward_export!(read doc_anchor_get_x(handle: u32, glyph_idx: usize, layer_idx: usize, anchor_idx: usize) -> f64, f64::NAN, |d| d.anchor_get_coord(glyph_idx, layer_idx, anchor_idx, "x"));
+doc_forward_export!(read doc_anchor_get_y(handle: u32, glyph_idx: usize, layer_idx: usize, anchor_idx: usize) -> f64, f64::NAN, |d| d.anchor_get_coord(glyph_idx, layer_idx, anchor_idx, "y"));
+doc_forward_export!(mut doc_anchor_set_xy(handle: u32, glyph_idx: usize, layer_idx: usize, anchor_idx: usize, x: f64, y: f64) -> bool, false, |d| d.anchor_set_xy(glyph_idx, layer_idx, anchor_idx, x, y));
+doc_forward_export!(mut doc_component_set_translation(handle: u32, glyph_idx: usize, layer_idx: usize, shape_idx: usize, tx: f64, ty: f64) -> bool, false, |d| d.component_set_translation(glyph_idx, layer_idx, shape_idx, tx, ty));
+doc_forward_export!(read doc_glyph_drawing_indices(handle: u32, glyph_idx: usize) -> Vec<i32>, vec![-1], |d| d.glyph_drawing_indices(glyph_idx));
+doc_forward_export!(read doc_drawing_path_indices(handle: u32, glyph_idx: usize, layer_idx: usize) -> Vec<i32>, Vec::new(), |d| d.drawing_path_indices(glyph_idx, layer_idx));
+doc_forward_export!(read doc_drawing_bounds(handle: u32, glyph_idx: usize, layer_idx: usize, include_anchors: bool) -> Vec<f64>, Vec::new(), |d| d.drawing_bounds(glyph_idx, layer_idx, include_anchors));
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2345,34 +2248,29 @@ impl YrsDocEntry {
         }
     }
 
-    fn intern_map(&mut self, m: yrs::MapRef) -> u32 {
-        let key = m.as_ref() as *const _ as usize;
-        let next = &mut self.next_ref_id;
-        self.maps.intern(m, key, || {
-            let id = *next;
-            *next = id.wrapping_add(1).max(1);
+    fn intern_in<T: AsRef<yrs::branch::Branch>>(
+        next_ref_id: &mut u32,
+        table: &mut YrsRefTable<T>,
+        item: T,
+    ) -> u32 {
+        let key = item.as_ref() as *const _ as usize;
+        table.intern(item, key, || {
+            let id = *next_ref_id;
+            *next_ref_id = id.wrapping_add(1).max(1);
             id
         })
+    }
+
+    fn intern_map(&mut self, m: yrs::MapRef) -> u32 {
+        Self::intern_in(&mut self.next_ref_id, &mut self.maps, m)
     }
 
     fn intern_array(&mut self, a: yrs::ArrayRef) -> u32 {
-        let key = a.as_ref() as *const _ as usize;
-        let next = &mut self.next_ref_id;
-        self.arrays.intern(a, key, || {
-            let id = *next;
-            *next = id.wrapping_add(1).max(1);
-            id
-        })
+        Self::intern_in(&mut self.next_ref_id, &mut self.arrays, a)
     }
 
     fn intern_text(&mut self, t: yrs::TextRef) -> u32 {
-        let key = t.as_ref() as *const _ as usize;
-        let next = &mut self.next_ref_id;
-        self.texts.intern(t, key, || {
-            let id = *next;
-            *next = id.wrapping_add(1).max(1);
-            id
-        })
+        Self::intern_in(&mut self.next_ref_id, &mut self.texts, t)
     }
 
     fn release_ref(&mut self, kind: u8, id: u32) -> bool {
@@ -3273,20 +3171,27 @@ fn js_value_to_yrs_any(value: &JsValue) -> Result<yrs::Any, JsValue> {
     Ok(counterpunch_core::ydoc::json_to_any(&parsed))
 }
 
-fn yrs_map_insert_ref<T>(
-    handle: u32,
-    map_id: u32,
-    insert: impl FnOnce(&mut yrs::TransactionMut<'_>, &yrs::MapRef) -> T,
-    intern: impl FnOnce(&mut YrsDocEntry, T) -> u32,
-) -> Result<u32, JsValue> {
-    with_yrs_map_entry_mut(handle, map_id, |entry, m| {
-        let child = {
-            let mut txn = entry.doc.transact_mut();
-            insert(&mut txn, &m)
-        };
-        Ok(intern(entry, child))
-    })
+macro_rules! impl_yrs_insert_ref {
+    ($fn_name:ident, $with_entry:ident, $ref_ty:ty) => {
+        fn $fn_name<T>(
+            handle: u32,
+            ref_id: u32,
+            insert: impl FnOnce(&mut yrs::TransactionMut<'_>, &$ref_ty) -> T,
+            intern: impl FnOnce(&mut YrsDocEntry, T) -> u32,
+        ) -> Result<u32, JsValue> {
+            $with_entry(handle, ref_id, |entry, r| {
+                let child = {
+                    let mut txn = entry.doc.transact_mut();
+                    insert(&mut txn, &r)
+                };
+                Ok(intern(entry, child))
+            })
+        }
+    };
 }
+
+impl_yrs_insert_ref!(yrs_map_insert_ref, with_yrs_map_entry_mut, yrs::MapRef);
+impl_yrs_insert_ref!(yrs_array_insert_ref, with_yrs_array_entry_mut, yrs::ArrayRef);
 
 #[wasm_bindgen]
 pub fn yrs_map_set_new_map(handle: u32, map_id: u32, key: &str) -> Result<u32, JsValue> {
@@ -3361,21 +3266,6 @@ pub fn yrs_array_insert_primitive(
     with_yrs_array_mut(handle, arr_id, |txn, a| {
         a.insert(txn, index, any);
         Ok(())
-    })
-}
-
-fn yrs_array_insert_ref<T>(
-    handle: u32,
-    arr_id: u32,
-    insert: impl FnOnce(&mut yrs::TransactionMut<'_>, &yrs::ArrayRef) -> T,
-    intern: impl FnOnce(&mut YrsDocEntry, T) -> u32,
-) -> Result<u32, JsValue> {
-    with_yrs_array_entry_mut(handle, arr_id, |entry, a| {
-        let child = {
-            let mut txn = entry.doc.transact_mut();
-            insert(&mut txn, &a)
-        };
-        Ok(intern(entry, child))
     })
 }
 

@@ -2,7 +2,10 @@ import {
     POINTER_BADGE_ICONS,
     type EditToolPointerBadge
 } from './glyph-canvas/edit-tools';
-import { getClampedPointerPosition } from './loading-cursor';
+import {
+    applyClampedPointerPosition,
+    subscribePointerPosition
+} from './loading-cursor';
 import { Logger } from './logger';
 
 const console = new Logger('ToolCursorBadge');
@@ -13,36 +16,11 @@ const canUseDom =
 
 let badgeElement: HTMLDivElement | null = null;
 let badgeIconElement: HTMLSpanElement | null = null;
-let pointerTrackingInitialized = false;
-let lastPointerX: number | null = null;
-let lastPointerY: number | null = null;
 let activeBadge: EditToolPointerBadge | null = null;
 
 function updateBadgePosition(): void {
-    if (!badgeElement || !activeBadge) {
-        return;
-    }
-
-    const { x, y } = getClampedPointerPosition(
-        lastPointerX,
-        lastPointerY,
-        BADGE_OFFSET_PX
-    );
-    badgeElement.style.left = `${x}px`;
-    badgeElement.style.top = `${y}px`;
-}
-
-function initializePointerTracking(): void {
-    if (!canUseDom || pointerTrackingInitialized) {
-        return;
-    }
-
-    pointerTrackingInitialized = true;
-    window.addEventListener('mousemove', (event: MouseEvent) => {
-        lastPointerX = event.clientX;
-        lastPointerY = event.clientY;
-        updateBadgePosition();
-    });
+    if (!badgeElement || !activeBadge) return;
+    applyClampedPointerPosition(badgeElement, BADGE_OFFSET_PX);
 }
 
 function getOrCreateBadgeElement(): HTMLDivElement {
@@ -79,7 +57,7 @@ function showBadge(kind: EditToolPointerBadge): void {
         return;
     }
 
-    initializePointerTracking();
+    subscribePointerPosition(updateBadgePosition);
     const badge = getOrCreateBadgeElement();
     if (!badge.isConnected) {
         body.appendChild(badge);
@@ -125,5 +103,5 @@ export function clearToolCursorBadge(): void {
 }
 
 if (canUseDom) {
-    initializePointerTracking();
+    subscribePointerPosition(updateBadgePosition);
 }

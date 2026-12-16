@@ -777,39 +777,14 @@ export const cloudPluginCatchUpMethods = {
                         this._activeAssetId === assetId &&
                         reachedTargets.length
                     ) {
-                        const workingSetBatch =
-                            bridge.hasSparseWorkingSet?.() === true
-                                ? {
-                                      ids: new Set<string>(
-                                          bridge.listSparseWorkingGlyphIds?.() ??
-                                              []
-                                      ),
-                                      dirty: false
-                                  }
-                                : null;
                         const retryIds: string[] = [];
-                        for (const target of reachedTargets) {
-                            try {
-                                cloudPluginCatchUpMethods._settleOneGlyphCatchUp.call(
-                                    this,
-                                    bridge,
-                                    target,
-                                    reachedTail,
-                                    retryIds,
-                                    workingSetBatch
-                                );
-                            } catch (error) {
-                                cloudPluginCatchUpMethods._surfaceCatchUpFailure.call(
-                                    this,
-                                    error
-                                );
-                            }
-                        }
-                        if (workingSetBatch?.dirty) {
-                            bridge.replaceSparseWorkingGlyphIds?.([
-                                ...workingSetBatch.ids
-                            ]);
-                        }
+                        cloudPluginCatchUpMethods._settleCatchUpBatchTargets.call(
+                            this,
+                            bridge,
+                            reachedTargets,
+                            reachedTail,
+                            retryIds
+                        );
                         for (const retryId of retryIds) {
                             reenqueueIds.push(retryId);
                         }
@@ -997,15 +972,13 @@ export const cloudPluginCatchUpMethods = {
         }
     },
 
-    _settleGlyphCatchUp(
+    _settleCatchUpBatchTargets(
         this: CloudPluginCatchUpHost,
         bridge: PatchSyncEngine,
         targets: CatchUpTarget[],
         reachedTail: Set<string>,
-        initialRetryIds: string[] = []
+        retryIds: string[]
     ): void {
-        const retryIds: string[] = [...initialRetryIds];
-        const rerunIds = new Set<string>();
         const workingSetBatch =
             bridge.hasSparseWorkingSet?.() === true
                 ? {
@@ -1015,26 +988,6 @@ export const cloudPluginCatchUpMethods = {
                       dirty: false
                   }
                 : null;
-        // Every target leaves the in-flight set first, so one that fails
-        // below never stays flagged in flight (and never blocks its later
-        // revision stamps) while the rest of the batch settles. Capture any
-        // `rerunAfter` markers before `inFlight.delete` transitions the state.
-        for (const target of targets) {
-            if (
-                finishCatchUpInFlight(
-                    this._glyphCatchUpStates,
-                    target.documentId
-                )
-            ) {
-                bridge.noteGlyphCatchUpPending?.(target.documentId, false);
-                const rerunGlyphId =
-                    glyphIdFromDocumentId(target.documentId) ?? '';
-                if (rerunGlyphId) {
-                    rerunIds.add(rerunGlyphId);
-                }
-            }
-            bridge.noteGlyphCatchUpInFlight?.(target.documentId, false);
-        }
         for (const target of targets) {
             try {
                 cloudPluginCatchUpMethods._settleOneGlyphCatchUp.call(
@@ -1057,6 +1010,44 @@ export const cloudPluginCatchUpMethods = {
         if (workingSetBatch?.dirty) {
             bridge.replaceSparseWorkingGlyphIds?.([...workingSetBatch.ids]);
         }
+    },
+
+    _settleGlyphCatchUp(
+        this: CloudPluginCatchUpHost,
+        bridge: PatchSyncEngine,
+        targets: CatchUpTarget[],
+        reachedTail: Set<string>,
+        initialRetryIds: string[] = []
+    ): void {
+        const retryIds: string[] = [...initialRetryIds];
+        const rerunIds = new Set<string>();
+        // Every target leaves the in-flight set first, so one that fails
+        // below never stays flagged in flight (and never blocks its later
+        // revision stamps) while the rest of the batch settles. Capture any
+        // `rerunAfter` markers before `inFlight.delete` transitions the state.
+        for (const target of targets) {
+            if (
+                finishCatchUpInFlight(
+                    this._glyphCatchUpStates,
+                    target.documentId
+                )
+            ) {
+                bridge.noteGlyphCatchUpPending?.(target.documentId, false);
+                const rerunGlyphId =
+                    glyphIdFromDocumentId(target.documentId) ?? '';
+                if (rerunGlyphId) {
+                    rerunIds.add(rerunGlyphId);
+                }
+            }
+            bridge.noteGlyphCatchUpInFlight?.(target.documentId, false);
+        }
+        cloudPluginCatchUpMethods._settleCatchUpBatchTargets.call(
+            this,
+            bridge,
+            targets,
+            reachedTail,
+            retryIds
+        );
         cloudPluginCatchUpMethods._finishGlyphCatchUpSettle.call(
             this,
             bridge,

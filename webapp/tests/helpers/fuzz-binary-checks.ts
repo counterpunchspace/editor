@@ -13,12 +13,14 @@
  */
 import type { Page } from '@playwright/test';
 import type { FuzzEdit, FuzzSnapshot } from './cloud-collab-fuzz';
+import { expandStrokedPathContours } from '../../js/path-stroke';
 
 export type Point = { x: number; y: number };
 export type ModelNode = { x: number; y: number; nodetype?: string };
 export type ModelPath = {
     nodes: ModelNode[];
     closed?: boolean;
+    format_specific?: Record<string, unknown>;
     /**
      * True when this path was decomposed by `fontir` from a component under a
      * negative-determinant transform (matching `fontir`'s
@@ -5658,8 +5660,37 @@ function summarize(segments: Segment[]): ContourSummary | null {
  * Curve, QCurve). Open paths count as closed, as the compiler closes them.
  */
 export function modelContours(paths: ModelPath[]): ContourSummary[] {
-    const result: ContourSummary[] = [];
+    const expandedPaths: ModelPath[] = [];
     for (const path of paths) {
+        const rawNodes = path.nodes ?? [];
+        const stroked =
+            path.format_specific && rawNodes.length >= 2
+                ? expandStrokedPathContours(
+                      rawNodes.map((n) => ({
+                          x: Number(n.x),
+                          y: Number(n.y),
+                          nodetype: String(n.nodetype ?? 'Line')
+                      })),
+                      Boolean(path.closed),
+                      path.format_specific
+                  )
+                : null;
+        if (stroked && stroked.length > 0) {
+            for (const contour of stroked) {
+                expandedPaths.push({
+                    nodes: contour.nodes,
+                    closed: contour.closed,
+                    ...(path.decomposedNegativeDet
+                        ? { decomposedNegativeDet: true }
+                        : {})
+                });
+            }
+        } else {
+            expandedPaths.push(path);
+        }
+    }
+    const result: ContourSummary[] = [];
+    for (const path of expandedPaths) {
         const nodes = (path.nodes ?? []).map((node) => ({
             x: Number(node.x),
             y: Number(node.y),

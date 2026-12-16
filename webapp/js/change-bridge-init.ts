@@ -118,6 +118,7 @@ const MAX_PENDING_UNDO_REDO_QUEUE = 16;
 let bridgeSyncQueue: Promise<void> = Promise.resolve();
 let committedChangeRefreshQueue: Promise<void> = Promise.resolve();
 let committedChangeRefreshGeneration = 0;
+let pendingOverviewFilterUpdateQueue: Promise<void> = Promise.resolve();
 let undoRedoLifecycleState: UndoRedoLifecycleState = { kind: 'idle' };
 let catchUpRefreshState: CatchUpRefreshState = { kind: 'idle' };
 let pendingUndoRedoQueue: PendingUndoRedoRequest[] = [];
@@ -2876,9 +2877,22 @@ export async function handleCommittedChangeRefresh(
         if (committedEntriesTouchAxes(entries))
             await window.glyphCanvas?.axesManager?.updateAxesUI?.();
         await refreshGlyphOverviewFromCommittedEntries(entries);
-        await window.glyphOverviewFilterManager?.handleCommittedChangeEntries(
-            entries
-        );
+        const filterManager = window.glyphOverviewFilterManager;
+        if (
+            typeof filterManager?.handleCommittedChangeEntries === 'function'
+        ) {
+            const queuedEntries = entries;
+            window.setTimeout(() => {
+                pendingOverviewFilterUpdateQueue =
+                    pendingOverviewFilterUpdateQueue
+                        .then(() =>
+                            filterManager.handleCommittedChangeEntries(
+                                queuedEntries
+                            )
+                        )
+                        .catch(() => undefined);
+            }, 0);
+        }
     };
     // The overview and filters follow the change even when the canvas
     // refresh or the compile fails; a tile otherwise keeps the old outline.
@@ -3063,20 +3077,24 @@ export async function handleCommittedChangeRefresh(
             const workerSettledPromise =
                 awaitCommittedWorkerCacheSettled(awaitWorkerSync);
             workerSettledPromise.catch(() => undefined);
-            const canvasRefreshPromise = canRefreshBeforeWorkerSync
-                ? runCanvasRefresh({
-                      beforeWorkerFetch: () => workerSettledPromise
-                  })
-                : workerSettledPromise.then(() => runCanvasRefresh());
             if (canPipelineCompile) {
+                const compilePromise = requestCompile(changeSource, editType);
+                const canvasRefreshPromise = canRefreshBeforeWorkerSync
+                    ? runCanvasRefresh({
+                          beforeWorkerFetch: () => workerSettledPromise
+                      })
+                    : workerSettledPromise.then(() => runCanvasRefresh());
                 await Promise.all([
+                    compilePromise,
                     canvasRefreshPromise,
-                    workerSettledPromise,
-                    requestCompile(changeSource, editType)
+                    workerSettledPromise
                 ]);
                 compileCompleted = true;
                 return;
             }
+            const canvasRefreshPromise = runCanvasRefresh({
+                beforeWorkerFetch: () => workerSettledPromise
+            });
             await canvasRefreshPromise;
             await workerSettledPromise;
             settledWorkerCachePromise = readWorkerCacheUpdatePromise();
@@ -3172,8 +3190,24 @@ export function runBridgeUndoRedo(
         ) {
             await kerningFlush;
         }
-        await window.glyphCanvas?.outlineEditor?.prepareForHistoryUndoRedo?.();
-        await window.glyphCanvas?.outlineEditor?.flushPendingKeyboardPreviewCommit?.();
+        const undoOe = window.glyphCanvas?.outlineEditor;
+        const undoOeInternal = undoOe as unknown as
+            | { isDragLifecycleBusy?: () => boolean }
+            | undefined;
+        if (
+            typeof undoOe?.prepareForHistoryUndoRedo === 'function' &&
+            (typeof undoOeInternal?.isDragLifecycleBusy !== 'function' ||
+                undoOeInternal.isDragLifecycleBusy())
+        ) {
+            await undoOe.prepareForHistoryUndoRedo();
+        }
+        if (
+            typeof undoOe?.flushPendingKeyboardPreviewCommit === 'function' &&
+            (typeof undoOe.hasPendingKeyboardPreviewCommit !== 'function' ||
+                undoOe.hasPendingKeyboardPreviewCommit())
+        ) {
+            await undoOe.flushPendingKeyboardPreviewCommit();
+        }
         const activeElement = document.activeElement;
         const fontInfoRoot = document.querySelector(
             '#view-fontinfo.focused'
@@ -3200,9 +3234,13 @@ export function runBridgeUndoRedo(
             clearPendingUndoRedoQueue();
             return false;
         }
-        await awaitWorkerCacheUpdateOrReport(
-            window.fontManager?.awaitWorkerCacheUpdate?.bind(window.fontManager)
-        );
+        if (window.fontManager?.workerCacheUpdatePromise) {
+            await awaitWorkerCacheUpdateOrReport(
+                window.fontManager?.awaitWorkerCacheUpdate?.bind(
+                    window.fontManager
+                )
+            );
+        }
         if (window.patchSyncEngine !== bridge) {
             restoreFontInfoScroll();
             clearPendingUndoRedoQueue();

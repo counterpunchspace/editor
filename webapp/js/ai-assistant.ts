@@ -824,23 +824,20 @@ async function prepareBinaryFontAnalysisWorker(
     analysisCompiler: BinaryFontAnalysisWorkerState,
     getFontRevisionKey: () => string
 ): Promise<void> {
-    await awaitStableBinaryFontWorkerState(
-        fontManager,
-        editingCompiler,
-        getFontRevisionKey
-    );
-    if (isAssistantEditPreviewActive()) {
-        throw new Error(
-            'Binary-font analysis is unavailable while an edit preview is active. Retry after the edit commits.'
+    const awaitStableAndCheckReady = async (): Promise<boolean> => {
+        await awaitStableBinaryFontWorkerState(
+            fontManager,
+            editingCompiler,
+            getFontRevisionKey
         );
-    }
-
-    if (analysisCompiler.hasWorkerCacheDocument?.()) {
-        // The analysis worker is seeded once, then kept current by the same
-        // incremental Yjs mirror as the editing worker. Rebuilding every
-        // glyph shard here is what made each compile far slower than typing.
-        return;
-    }
+        if (isAssistantEditPreviewActive()) {
+            throw new Error(
+                'Binary-font analysis is unavailable while an edit preview is active. Retry after the edit commits.'
+            );
+        }
+        return Boolean(analysisCompiler.hasWorkerCacheDocument?.());
+    };
+    if (await awaitStableAndCheckReady()) return;
 
     if (fontManager.isLocalSparseFont?.()) {
         const fontBeforeHydration = fontManager.currentFont;
@@ -853,19 +850,7 @@ async function prepareBinaryFontAnalysisWorker(
                 'The active font changed while preparing binary-font analysis.'
             );
         }
-        await awaitStableBinaryFontWorkerState(
-            fontManager,
-            editingCompiler,
-            getFontRevisionKey
-        );
-        if (isAssistantEditPreviewActive()) {
-            throw new Error(
-                'Binary-font analysis is unavailable while an edit preview is active. Retry after the edit commits.'
-            );
-        }
-        if (analysisCompiler.hasWorkerCacheDocument?.()) {
-            return;
-        }
+        if (await awaitStableAndCheckReady()) return;
     }
 
     await seedCompilerFromCommittedFont(fontManager, analysisCompiler, {

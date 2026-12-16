@@ -4,7 +4,7 @@ import { getRustDocBackend } from './rust-doc-store';
 
 type Unsafe = ReturnType<typeof JSON.parse>;
 
-export const IDENTITY_AFFINE = [1, 0, 0, 1, 0, 0] as const;
+const IDENTITY_AFFINE = [1, 0, 0, 1, 0, 0] as const;
 
 const REST_OF_THE_WORLD_TRANSFORM_ORDER =
     'RestOfTheWorld' as Babelfont.TransformOrder;
@@ -105,7 +105,7 @@ export function lerpPoint(
 }
 
 /** Below this |determinant| an affine is treated as non-invertible. */
-export const AFFINE_SINGULAR_EPSILON = 0.0001;
+const AFFINE_SINGULAR_EPSILON = 0.0001;
 
 export type BoundsRect = {
     minX: number;

@@ -1,4 +1,5 @@
 import { get_font_axes } from '../opentype-table-reader';
+import { parseFeatureVariationGlyphName } from '../babelfont-model';
 import { Logger } from '../logger';
 import {
     clampToAxisRange,
@@ -519,8 +520,7 @@ export class AxesManager {
         // Drop axes the font no longer has (removed in Font Info, restored
         // from a URL or left over from another font) and clamp the rest.
         // The 'updated' event below carries the result into the URL.
-        this.variationSettings = this.reconcileLocation(
-            this.variationSettings,
+        const axisSpecs =
             axes.length > 0
                 ? axes.map((axis) => ({
                       tag: axis.tag,
@@ -528,8 +528,32 @@ export class AxesManager {
                       max: Number(axis.max),
                       default: Number(axis.default)
                   }))
-                : undefined
+                : undefined;
+        this.variationSettings = this.reconcileLocation(
+            this.variationSettings,
+            axisSpecs
         );
+        if (this.isAnimating) {
+            const nextTagSet = new Set(axes.map((axis) => axis.tag));
+            const animTags = Object.keys(this.animationTargetValues);
+            const topologyChanged =
+                axes.length === 0 ||
+                animTags.some((tag) => !nextTagSet.has(tag)) ||
+                axes.some((axis) => !(axis.tag in this.animationTargetValues));
+            if (topologyChanged) {
+                this.variationAnimationGeneration += 1;
+                this.cancelScheduledVariationAnimation();
+            } else {
+                this.animationStartValues = this.reconcileLocation(
+                    this.animationStartValues,
+                    axisSpecs
+                );
+                this.animationTargetValues = this.reconcileLocation(
+                    this.animationTargetValues,
+                    axisSpecs
+                );
+            }
+        }
 
         if (axes.length === 0) {
             await this.call('updated');
@@ -971,9 +995,13 @@ export class AxesManager {
         }
 
         const glyphCanvas = window.glyphCanvas;
-        const glyphName =
+        const rawGlyphName =
             glyphCanvas?.outlineEditor?.currentGlyphName ||
             glyphCanvas?.getCurrentGlyphName?.();
+        const glyphName = rawGlyphName
+            ? (parseFeatureVariationGlyphName(rawGlyphName)?.baseName ??
+              rawGlyphName)
+            : null;
         const glyph = glyphName
             ? fontModel.findGlyph?.(glyphName) ||
               fontModel.glyphs?.find(
@@ -1161,6 +1189,9 @@ export class AxesManager {
             cancelAnimationFrame(this.variationAnimationFrameId);
             this.variationAnimationFrameId = null;
         }
+        this.isAnimating = false;
+        this.pendingSliderMouseUp = false;
+        this.isTextFieldChange = false;
     }
 
     _setupAnimation(newSettings: UserspaceLocation) {

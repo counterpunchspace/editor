@@ -195,11 +195,8 @@ describe('Cycle 12 Wave 1 App Fixes', () => {
                     }
                 );
 
-                // Must NOT skip fetchDrawingData, and must pass the stack root name 'a.feaVar.0'.
-                expect(fetchDrawingData).toHaveBeenCalledWith(
-                    true,
-                    'a.feaVar.0'
-                );
+                // Must NOT skip fetchDrawingData, and must pass the unwrapped authoring glyph name 'a' (PM-91).
+                expect(fetchDrawingData).toHaveBeenCalledWith(true, 'a');
             } finally {
                 window.glyphCanvas = prevGc;
                 window.fontManager = prevFm;

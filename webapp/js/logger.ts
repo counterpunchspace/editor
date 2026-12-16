@@ -181,21 +181,6 @@ export class Logger {
     }
 
     /**
-     * Static method to disable all facilities except specific ones
-     */
-    static enableOnly(facilities: string[]): void {
-        // Disable all facilities
-        Object.keys(FACILITY_REGISTRY).forEach((facility) => {
-            FACILITY_REGISTRY[facility] = false;
-        });
-        // Enable only the specified ones
-        facilities.forEach((facility) => {
-            FACILITY_REGISTRY[facility] = true;
-        });
-        console.log(`[Logger] Enabled only: ${facilities.join(', ')}`);
-    }
-
-    /**
      * Static method to reset all facilities to default (all enabled)
      */
     static reset(): void {

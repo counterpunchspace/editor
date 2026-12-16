@@ -1181,8 +1181,19 @@ function editorGlyphNamesShowingCloudDocument(documentId: string): string[] {
 
 export function relayGlyphStateToLinkedWindows(
     bridge: Pick<PatchSyncEngine, 'encodeDocumentState'> &
-        Partial<Pick<PatchSyncEngine, 'encodeVerifiedDocumentState'>>,
-    documentId: string
+        Partial<
+            Pick<
+                PatchSyncEngine,
+                | 'encodeVerifiedDocumentState'
+                | 'hasUnsentLocalUpdates'
+                | 'isDocumentIdBroken'
+            >
+        >,
+    documentId: string,
+    options?: {
+        deltaParts?: readonly Uint8Array[];
+        preEncodedState?: Uint8Array;
+    }
 ): void {
     if (!window.windowRole?.isMainWindow?.()) return;
     if (
@@ -1190,6 +1201,37 @@ export function relayGlyphStateToLinkedWindows(
         !window.windowSync.hasLinkedPeers()
     )
         return;
+    const envelope = createLinkedWindowCatchUpEnvelope(
+        documentId,
+        window.windowRole?.instanceId ?? null
+    );
+    const canBypassEncode =
+        typeof bridge.hasUnsentLocalUpdates === 'function' &&
+        !bridge.hasUnsentLocalUpdates(documentId) &&
+        bridge.isDocumentIdBroken?.(documentId) !== true;
+    if (canBypassEncode && options?.deltaParts?.length) {
+        const nonEmpty = options.deltaParts.filter((p) => p.byteLength > 0);
+        if (nonEmpty.length) {
+            const deltaEnvelope = {
+                ...envelope,
+                metadata: { ...envelope.metadata, deltaCatchUp: true }
+            };
+            window.windowSync?.broadcastCloudRelayUpdate?.(
+                nonEmpty.length === 1 ? nonEmpty[0] : nonEmpty,
+                deltaEnvelope,
+                documentId
+            );
+            return;
+        }
+    }
+    if (canBypassEncode && options?.preEncodedState?.byteLength) {
+        window.windowSync?.broadcastCloudRelayUpdate?.(
+            options.preEncodedState,
+            envelope,
+            documentId
+        );
+        return;
+    }
     const bytes =
         typeof bridge.encodeVerifiedDocumentState === 'function'
             ? bridge.encodeVerifiedDocumentState(documentId, {
@@ -1202,14 +1244,7 @@ export function relayGlyphStateToLinkedWindows(
     if (typeof bridge.encodeVerifiedDocumentState !== 'function') {
         assertEncodableDocumentState(bytes, documentId);
     }
-    window.windowSync?.broadcastCloudRelayUpdate?.(
-        bytes,
-        createLinkedWindowCatchUpEnvelope(
-            documentId,
-            window.windowRole?.instanceId ?? null
-        ),
-        documentId
-    );
+    window.windowSync?.broadcastCloudRelayUpdate?.(bytes, envelope, documentId);
 }
 
 export function refreshEditorAfterGlyphDocumentCatchUp(
@@ -1511,7 +1546,9 @@ export async function catchUpCloudDocument(options: {
         let applied = appliedResult;
         // Main keeps what it received even when the revision is not there yet
         // or its own document had it already; its linked windows may not.
-        relayGlyphStateToLinkedWindows(options.bridge, options.documentId);
+        relayGlyphStateToLinkedWindows(options.bridge, options.documentId, {
+            preEncodedState: bytes
+        });
         // Through a certified room log id, the folded state already holds the
         // expected write even when a concurrent writer's stamp won LWW.
         if (applied && !certifiedThrough && !revisionSatisfied())
@@ -1776,7 +1813,8 @@ export async function catchUpCloudDocument(options: {
                 // yet or it had them already; its linked windows may not.
                 relayGlyphStateToLinkedWindows(
                     options.bridge,
-                    options.documentId
+                    options.documentId,
+                    { deltaParts: updatesToApply }
                 );
             }
             // Through the room's tail, the document holds the expected
@@ -2003,15 +2041,16 @@ export async function publishCloudDocumentUpdate(
     // orders the parts against each other and holds a later part behind an
     // earlier one it has not committed.
     const seqs = requirePartSeqs(options, parts.length);
+    const progressKey = `${options.assetId}\0${options.documentId}\0${clientTransactionId}`;
     const noteProgress = (nextIndex: number): void => {
         if (httpPartProgress.size >= MAX_HTTP_PART_PROGRESS_ENTRIES) {
             const oldest = httpPartProgress.keys().next().value;
             if (oldest !== undefined) httpPartProgress.delete(oldest);
         }
-        httpPartProgress.set(clientTransactionId, nextIndex);
+        httpPartProgress.set(progressKey, nextIndex);
     };
     let index = Math.min(
-        httpPartProgress.get(clientTransactionId) ?? 0,
+        httpPartProgress.get(progressKey) ?? 0,
         parts.length - 1
     );
     let attempt = 0;
@@ -2072,7 +2111,7 @@ export async function publishCloudDocumentUpdate(
         index += 1;
         if (index < parts.length) noteProgress(index);
     }
-    httpPartProgress.delete(clientTransactionId);
+    httpPartProgress.delete(progressKey);
     return true;
 }
 

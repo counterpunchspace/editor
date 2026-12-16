@@ -2447,11 +2447,28 @@ export class WindowSync {
                     if (fromLinkedWindow)
                         this._replayRefusedLinkedPackets(packetDocumentId);
                     if (isCatchUp) {
-                        this._bridge.applyDocumentCatchUp(
-                            packet.documentId || FONT_CORE_DOCUMENT_ID,
-                            applyPayload,
-                            collaborationMessages
-                        );
+                        const isDeltaCatchUp =
+                            (
+                                packet.collaborationMessage?.metadata as
+                                    | Record<string, unknown>
+                                    | undefined
+                            )?.deltaCatchUp === true;
+                        if (
+                            isDeltaCatchUp &&
+                            this._bridge.hasLoadedDocumentState?.(
+                                packetDocumentId
+                            ) !== true
+                        ) {
+                            this._requestHydrationForHeldGlyph(
+                                packetDocumentId
+                            );
+                        } else {
+                            this._bridge.applyDocumentCatchUp(
+                                packetDocumentId,
+                                applyPayload,
+                                collaborationMessages
+                            );
+                        }
                     } else {
                         this._bridge.applyRemoteUpdate(
                             applyPayload,

@@ -1854,7 +1854,7 @@ struct RenameTransactionInput<'a> {
     second_kern_groups_json: Option<serde_json::Value>,
     features_json: Option<serde_json::Value>,
     axes_json: Option<serde_json::Value>,
-    extra_top_level_values: Vec<(&'a str, Option<serde_json::Value>)>,
+    has_non_glyph_order_top_level_edits: bool,
     refresh_masters: bool,
     refresh_features: bool,
     refresh_master_kerning: bool,
@@ -2040,13 +2040,8 @@ fn apply_glyph_rename_transaction(input: RenameTransactionInput<'_>) -> Result<(
     let next_epoch = FONT_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
     FONT_CACHE_BUILT_AT_EPOCH.store(next_epoch, Ordering::Relaxed);
     glyph_outlines::clear_outline_cache();
-    let non_glyph_order_extras: Vec<(&str, Option<serde_json::Value>)> = input
-        .extra_top_level_values
-        .into_iter()
-        .filter(|(key, _)| *key != "glyphOrder")
-        .collect();
-    if !non_glyph_order_extras.is_empty() {
-        refresh_top_level_caches_from_values(&non_glyph_order_extras)?;
+    if input.has_non_glyph_order_top_level_edits {
+        invalidate_top_level_caches()?;
     }
     Ok(())
 }
@@ -6426,8 +6421,19 @@ pub fn compile_babelfont(babelfont_json: &str, options: &JsValue) -> Result<Vec<
         let _subset_span = PerfSpan::start("compile_babelfont.extract_subset_options");
         let _retain_span = PerfSpan::start("compile_babelfont.retain_glyphs");
         prepare_font_for_layout_subset(&mut font, Some(&json_value));
-        // Free the intermediate JSON DOM before RetainGlyphs and fontc run.
+        // Free the intermediate JSON DOM before ExpandStrokes, RetainGlyphs, and fontc run.
         drop(json_value);
+        // CW-102: Expand strokes (and FIP001 booleans) BEFORE RetainGlyphs so
+        // kept composites referencing dropped stroked components decompose cleanly
+        // in component-local space before component transforms are applied.
+        counterpunch_core::expand_strokes::ExpandStrokes::new(Vec::new())
+            .apply(&mut font)
+            .map_err(|e| JsValue::from_str(&format!("ExpandStrokes failed: {:?}", e)))?;
+        if font_has_fip001_boolean(&font) {
+            Fip001Boolean
+                .apply(&mut font)
+                .map_err(|e| JsValue::from_str(&format!("Fip001Boolean failed: {:?}", e)))?;
+        }
         let subsetter = babelfont::filters::RetainGlyphs::new(subset_glyphs);
         subsetter
             .apply(&mut font)
@@ -8796,7 +8802,7 @@ fn refresh_masters_related_caches_from_json(
     let has_native = lock_unpoisoned(&FONT_CACHE).is_some();
     let has_subset = lock_unpoisoned(&SUBSET_FONT_CACHE).is_some();
     if !has_native {
-        return refresh_top_level_caches_from_values(&[("masters", masters_json)]);
+        return invalidate_top_level_caches();
     }
     // CW-05: deserialize masters once BEFORE locking FONT_CACHE / SUBSET_FONT_CACHE
     // so malformed JSON never leaves caches half-mutated.
@@ -8936,16 +8942,7 @@ fn refresh_kerning_related_caches_from_json(
 
     let has_native = lock_unpoisoned(&FONT_CACHE).is_some();
     if !has_native {
-        let mut top_level_values: Vec<(&str, Option<serde_json::Value>)> = Vec::new();
-        if refresh_master_kerning {
-            top_level_values.push(("masters", masters_json));
-            top_level_values.push(("format_specific", format_specific_json));
-        }
-        if refresh_kern_groups {
-            top_level_values.push(("first_kern_groups", first_kern_groups_json));
-            top_level_values.push(("second_kern_groups", second_kern_groups_json));
-        }
-        return refresh_top_level_caches_from_values(&top_level_values);
+        return invalidate_top_level_caches();
     }
 
     // A current native font only needs the refreshed fields; rebuilding it
@@ -9260,55 +9257,37 @@ fn patch_native_font_kerning_from_json(
 }
 
 #[cfg(test)]
-fn refresh_top_level_caches_from_ydoc<T: ReadTxn>(txn: &T, keys: &[&str]) -> Result<(), JsValue> {
+fn refresh_top_level_caches_from_ydoc<T: ReadTxn>(_txn: &T, keys: &[&str]) -> Result<(), JsValue> {
     if keys.is_empty() {
         return Err(JsValue::from_str(
             "apply_yjs_update: missing top-level cache metadata",
         ));
     }
-
-    let values: Vec<(&str, Option<serde_json::Value>)> = keys
-        .iter()
-        .map(|key| top_level_json_or_js(key, txn).map(|value| (*key, value)))
-        .collect::<Result<_, _>>()?;
-    refresh_top_level_caches_from_values(&values)
+    invalidate_top_level_caches()
 }
 
-/// Exclude top-level keys already handled by a dedicated in-place cache
-/// refresher in this `apply_yjs_update` transaction so
-/// `refresh_top_level_caches_from_values` does not redundantly wipe
-/// `FONT_CACHE`, `SUBSET_FONT_CACHE`, `FILTERED_FONT_CACHE`, and layout-closure
-/// caches.
-fn filter_unhandled_top_level_values<'a>(
-    top_level_values: Vec<(&'a str, Option<serde_json::Value>)>,
+/// Return true if `top_level_keys` contains any key not already handled by a
+/// dedicated in-place cache refresher in this `apply_yjs_update` transaction.
+fn has_unhandled_top_level_keys(
+    top_level_keys: &[&str],
     refresh_masters: bool,
     refresh_feature_caches: bool,
     refresh_master_kerning: bool,
     refresh_kern_groups: bool,
     exclude_axes: bool,
-) -> Vec<(&'a str, Option<serde_json::Value>)> {
-    top_level_values
-        .into_iter()
-        .filter(|(key, _)| {
-            !(exclude_axes && *key == "axes")
-                && !(*key == "masters" && refresh_masters)
-                && !(*key == "features" && refresh_feature_caches)
-                && !(*key == "format_specific" && refresh_master_kerning)
-                && !((*key == "first_kern_groups" || *key == "second_kern_groups")
-                    && refresh_kern_groups)
-        })
-        .collect()
+    exclude_glyph_order: bool,
+) -> bool {
+    top_level_keys.iter().any(|&key| {
+        !(exclude_axes && key == "axes")
+            && !(exclude_glyph_order && key == "glyphOrder")
+            && !(key == "masters" && refresh_masters)
+            && !(key == "features" && refresh_feature_caches)
+            && !(key == "format_specific" && refresh_master_kerning)
+            && !((key == "first_kern_groups" || key == "second_kern_groups") && refresh_kern_groups)
+    })
 }
 
-fn refresh_top_level_caches_from_values(
-    values: &[(&str, Option<serde_json::Value>)],
-) -> Result<(), JsValue> {
-    if values.is_empty() {
-        return Err(JsValue::from_str(
-            "apply_yjs_update: missing top-level cache metadata",
-        ));
-    }
-
+fn invalidate_top_level_caches() -> Result<(), JsValue> {
     let has_native = lock_unpoisoned(&FONT_CACHE).is_some();
     let has_shards = has_any_glyph_shards();
     if !has_native && !has_shards && lock_unpoisoned(&Y_DOC).is_none() {
@@ -9338,7 +9317,7 @@ fn refresh_feature_related_caches_from_json(
     features_json: Option<serde_json::Value>,
 ) -> Result<(), JsValue> {
     if lock_unpoisoned(&FONT_CACHE).is_none() {
-        return refresh_top_level_caches_from_values(&[("features", features_json)]);
+        return invalidate_top_level_caches();
     }
 
     // A current native font only needs its features replaced; rebuilding it
@@ -9988,7 +9967,6 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
             second_kern_groups_json,
             mut features_json,
             axes_json,
-            mut top_level_values,
             changed_layer_snapshots,
             changed_glyph_snapshots,
         ) = {
@@ -10092,11 +10070,6 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
             } else {
                 None
             };
-            let top_level_values: Vec<(&str, Option<serde_json::Value>)> = top_level_keys
-                .iter()
-                .copied()
-                .map(|key| top_level_core_json_or_js(key, &txn).map(|value| (key, value)))
-                .collect::<Result<_, _>>()?;
 
             let renamed_glyph_names: HashSet<&str> = glyph_renames
                 .iter()
@@ -10157,7 +10130,6 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                 second_kern_groups_json,
                 features_json,
                 axes_json,
-                top_level_values,
                 changed_layer_snapshots,
                 changed_glyph_snapshots,
             )
@@ -10170,40 +10142,18 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
         // CW-05: merge layout 2 features / kerning documents strictly AFTER
         // dropping `Y_DOC` so `FEATURES_DOC` and `KERNING_DOCS` are never nested
         // under `Y_DOC`.
-        let needs_layout_features =
-            refresh_feature_caches || top_level_values.iter().any(|(key, _)| *key == "features");
-        if needs_layout_features {
+        if refresh_feature_caches {
             if let Some(layout_features) =
                 layout_features_json().map_err(|error| JsValue::from_str(&error))?
             {
-                if refresh_feature_caches {
-                    features_json = Some(layout_features.clone());
-                }
-                for (key, value) in &mut top_level_values {
-                    if *key == "features" {
-                        *value = Some(layout_features.clone());
-                    }
-                }
+                features_json = Some(layout_features);
             }
         }
-        let needs_layout_kerning = masters_json.is_some()
-            || top_level_values
-                .iter()
-                .any(|(key, value)| *key == "masters" && value.is_some());
-        if needs_layout_kerning {
+        if let Some(ref mut masters) = masters_json {
             if let Some(kerning) = layout_kerning_by_master(kerning_range)
                 .map_err(|error| JsValue::from_str(&error))?
             {
-                if let Some(ref mut masters) = masters_json {
-                    merge_layout_kerning_into_masters(masters, &kerning);
-                }
-                for (key, value) in &mut top_level_values {
-                    if *key == "masters" {
-                        if let Some(ref mut masters) = value {
-                            merge_layout_kerning_into_masters(masters, &kerning);
-                        }
-                    }
-                }
+                merge_layout_kerning_into_masters(masters, &kerning);
             }
         }
 
@@ -10251,8 +10201,7 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
         // cloned the whole editing subset on every outline commit.
 
         let refresh_kerning_and_extra_top_level =
-            |top_level_values: Vec<(&str, Option<serde_json::Value>)>,
-             masters_json: Option<serde_json::Value>,
+            |masters_json: Option<serde_json::Value>,
              format_specific_json: Option<serde_json::Value>,
              first_kern_groups_json: Option<serde_json::Value>,
              second_kern_groups_json: Option<serde_json::Value>,
@@ -10270,17 +10219,17 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                         second_kern_groups_json,
                     )?;
                 }
-                let extra_top_level_values = filter_unhandled_top_level_values(
-                    top_level_values,
+                if has_unhandled_top_level_keys(
+                    &top_level_keys,
                     refresh_masters,
                     refresh_feature_caches,
                     refresh_master_kerning,
                     refresh_kern_groups,
                     axes_already_handled,
-                );
-                if !extra_top_level_values.is_empty() {
+                    false,
+                ) {
                     let _patch_span = PerfSpan::start(top_level_span_name);
-                    refresh_top_level_caches_from_values(&extra_top_level_values)?;
+                    invalidate_top_level_caches()?;
                 }
                 Ok(())
             };
@@ -10299,7 +10248,6 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                 refresh_masters_related_caches_from_json(masters_json.clone())?;
             }
             refresh_kerning_and_extra_top_level(
-                top_level_values,
                 masters_json,
                 format_specific_json,
                 first_kern_groups_json,
@@ -10327,12 +10275,13 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
             // layerTargets; fall back to whole-glyph snapshots only for changed
             // glyphs that are not represented by a layer target.
             if !glyph_renames.is_empty() {
-                let extra_top_level_values = filter_unhandled_top_level_values(
-                    top_level_values,
+                let has_non_glyph_order_top_level_edits = has_unhandled_top_level_keys(
+                    &top_level_keys,
                     refresh_masters,
                     refresh_feature_caches,
                     refresh_master_kerning,
                     refresh_kern_groups,
+                    true,
                     true,
                 );
                 let kern_masters_json = if refresh_master_kerning && !refresh_masters {
@@ -10352,7 +10301,7 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                     second_kern_groups_json,
                     features_json,
                     axes_json,
-                    extra_top_level_values,
+                    has_non_glyph_order_top_level_edits,
                     refresh_masters,
                     refresh_features: refresh_feature_caches,
                     refresh_master_kerning,
@@ -10687,7 +10636,6 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                 // Layer/glyph packets can also carry kerning-group, kerning-value,
                 // or top-level font edits (upm, names, instances, glyphOrder, etc.).
                 refresh_kerning_and_extra_top_level(
-                    top_level_values,
                     masters_json,
                     format_specific_json,
                     first_kern_groups_json,
@@ -13479,6 +13427,11 @@ fn compile_cached_font_inner(
     let mut subset_applied = false;
     if let Some(subset_glyphs) = subset_glyphs {
         let _retain_span = PerfSpan::start("compile_cached_font.retain_glyphs");
+        // CW-102: Expand strokes BEFORE RetainGlyphs so kept composites referencing
+        // dropped stroked components decompose cleanly in component-local space.
+        counterpunch_core::expand_strokes::ExpandStrokes::new(Vec::new())
+            .apply(&mut font_clone)
+            .map_err(|e| JsValue::from_str(&format!("ExpandStrokes failed: {:?}", e)))?;
         if let Some(source_header) = subset_source_header.as_deref() {
             subset_font_using_source_features(
                 &mut font_clone,
@@ -28141,7 +28094,7 @@ mod tests {
             glyph_renames: &renames,
             renamed_glyph_snapshots: Some(&renamed_map),
             features_json: Some(updated_features),
-            extra_top_level_values: vec![("glyphOrder", Some(serde_json::json!(["A.alt", "B"])))],
+            has_non_glyph_order_top_level_edits: false,
             refresh_features: true,
             ..Default::default()
         })
@@ -33081,5 +33034,107 @@ mod tests {
         assert!(!lock_unpoisoned(&LAYOUT_CLOSURE_CACHE).contains_key("prv-key"));
         assert!(lock_unpoisoned(&LAST_DEBUG_LAYOUT_CLOSURE_CACHE_KEY).is_none());
         assert!(lock_unpoisoned(&LAST_PREVIEW_LAYOUT_CLOSURE_CACHE_KEY).is_none());
+    }
+
+    #[test]
+    fn cw102_subset_compile_expands_dropped_stroked_component_before_retain() {
+        clear_font_cache();
+        reset_ydoc_set();
+        set_compile_feature_overlay("");
+
+        let mut font: babelfont::Font = serde_json::from_str(TEST_FONT_JSON).unwrap();
+        let master_id = font.masters[0].id.clone();
+        font.glyphs.retain(|g| g.name == ".notdef");
+
+        // Stroked component glyph `_stroke` (dropped during subsetting).
+        let mut g_stroke = babelfont::Glyph::new("_stroke");
+        g_stroke.exported = false;
+        let mut l_stroke = babelfont::Layer::new(500.0);
+        l_stroke.id = Some(master_id.clone());
+        l_stroke.master = babelfont::LayerType::DefaultForMaster(master_id.clone());
+        let mut sp = babelfont::Path {
+            nodes: vec![
+                babelfont::Node {
+                    x: 50.0,
+                    y: 50.0,
+                    nodetype: babelfont::NodeType::Move,
+                    smooth: false,
+                    id: None,
+                    format_specific: Default::default(),
+                },
+                babelfont::Node {
+                    x: 250.0,
+                    y: 50.0,
+                    nodetype: babelfont::NodeType::Line,
+                    smooth: false,
+                    id: None,
+                    format_specific: Default::default(),
+                },
+            ],
+            closed: false,
+            ..Default::default()
+        };
+        sp.format_specific.insert(
+            "com.schriftgestalt.Glyphs.attr".to_string(),
+            serde_json::json!({ "strokeWidth": 40 }),
+        );
+        l_stroke.shapes.push(babelfont::Shape::Path(sp));
+        g_stroke.layers.push(l_stroke);
+        font.glyphs.push(g_stroke);
+
+        // Kept composite glyph `A` referencing `_stroke` with non-identity scale+translation.
+        let mut g_a = babelfont::Glyph::new("A");
+        g_a.exported = true;
+        g_a.codepoints = vec![65];
+        let mut l_a = babelfont::Layer::new(600.0);
+        l_a.id = Some(master_id.clone());
+        l_a.master = babelfont::LayerType::DefaultForMaster(master_id);
+        let mut tf = babelfont::DecomposedAffine::default();
+        tf.translation = (100.0, 200.0);
+        tf.scale = (2.0, 0.5);
+        l_a.shapes.push(babelfont::Shape::Component(babelfont::Component {
+            reference: SmolStr::new("_stroke"),
+            transform: tf,
+            location: Default::default(),
+            id: None,
+            format_specific: Default::default(),
+        }));
+        g_a.layers.push(l_a);
+        font.glyphs.push(g_a);
+
+        // Store in FONT_CACHE and compile full vs subset=["A"].
+        install_native_font_cache(font);
+        let opts = CompilationOptions::default();
+        let full_ttf = compile_cached_font_inner(opts.clone(), false, None).unwrap();
+        let subset_ttf =
+            compile_cached_font_inner(opts, false, Some(vec!["A".to_string()])).unwrap();
+
+        let extract_a_outline = |ttf: &[u8]| -> String {
+            use skrifa::outline::{DrawSettings, OutlinePen};
+            use skrifa::prelude::{LocationRef, Size};
+            use skrifa::MetadataProvider;
+            struct Pen(String);
+            impl OutlinePen for Pen {
+                fn move_to(&mut self, x: f32, y: f32) { self.0.push_str(&format!("M{x:.1},{y:.1}")); }
+                fn line_to(&mut self, x: f32, y: f32) { self.0.push_str(&format!("L{x:.1},{y:.1}")); }
+                fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) { self.0.push_str(&format!("Q{cx:.1},{cy:.1},{x:.1},{y:.1}")); }
+                fn curve_to(&mut self, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) { self.0.push_str(&format!("C{c1x:.1},{c1y:.1},{c2x:.1},{c2y:.1},{x:.1},{y:.1}")); }
+                fn close(&mut self) { self.0.push('Z'); }
+            }
+            let font_ref = skrifa::FontRef::new(ttf).unwrap();
+            let gid = font_ref.charmap().map(65u32).unwrap();
+            let glyph = font_ref.outline_glyphs().get(gid).unwrap();
+            let mut pen = Pen(String::new());
+            glyph.draw(DrawSettings::unhinted(Size::unscaled(), LocationRef::default()), &mut pen).unwrap();
+            pen.0
+        };
+
+        let full_outline = extract_a_outline(&full_ttf);
+        let subset_outline = extract_a_outline(&subset_ttf);
+        assert!(!full_outline.is_empty(), "expanded stroked component must produce outline");
+        assert_eq!(
+            subset_outline, full_outline,
+            "CW-102: subset compile must expand dropped stroked component before RetainGlyphs identically to full compile"
+        );
     }
 }

@@ -34,7 +34,14 @@ export type RustDocBackend = typeof webWasm & {
         glyphName: string,
         drawingId: string
     ): string | undefined | null;
-    doc_reorder_glyphs?(handle: number, keepIndices: Uint32Array): boolean;
+    doc_reorder_glyphs?(
+        handle: number,
+        keepIndices: Uint32Array
+    ): number | boolean;
+    doc_clear_glyph_format_specific?(
+        handle: number,
+        glyphIndex: number
+    ): boolean;
 };
 
 let cachedBackend: RustDocBackend | null = null;
@@ -1452,15 +1459,48 @@ export function reorderRustGlyphs(
     if (handle === null) return false;
     const backend = getRustDocBackend();
     if (typeof backend.doc_reorder_glyphs !== 'function') return false;
+    const currentLen = backend.doc_glyph_count(handle);
+    if (
+        keepIndices.length === currentLen &&
+        keepIndices.every((idx, i) => idx === i)
+    ) {
+        return true;
+    }
     const prevRev = backend.doc_revision(handle);
-    invalidateProxySubtree(handle, ['glyphs'], false);
-    const ok =
-        backend.doc_reorder_glyphs(handle, Uint32Array.from(keepIndices)) ===
-        true;
-    if (ok) {
+    const res = backend.doc_reorder_glyphs(
+        handle,
+        Uint32Array.from(keepIndices)
+    );
+    if (res === 1) return true;
+    if (res === 2 || (res as unknown) === true) {
+        invalidateProxySubtree(handle, ['glyphs'], false);
         patchReadWindowAfterSubArrayMutation(backend, handle, prevRev, [
             'glyphs'
         ]);
+        return true;
+    }
+    return false;
+}
+
+/**
+ * Release heavy `format_specific` payloads on an existing glyph slot inside
+ * RustDocStore prior to a large catch-up apply (CW-106).
+ */
+export function clearRustGlyphFormatSpecific(
+    glyphsProxy: unknown,
+    glyphIndex: number
+): boolean {
+    const handle = getRustDocHandle(glyphsProxy);
+    if (handle === null || glyphIndex < 0) return false;
+    const backend = getRustDocBackend();
+    if (typeof backend.doc_clear_glyph_format_specific !== 'function')
+        return false;
+    const prevRev = backend.doc_revision(handle);
+    const ok =
+        backend.doc_clear_glyph_format_specific(handle, glyphIndex) === true;
+    if (ok) {
+        invalidateProxySubtree(handle, ['glyphs', glyphIndex], false);
+        syncReadWindowAfterDirectGlyphWrite(handle, glyphIndex, prevRev);
     }
     return ok;
 }

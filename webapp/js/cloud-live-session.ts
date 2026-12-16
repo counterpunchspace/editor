@@ -268,6 +268,8 @@ export type CloudLiveSessionOptions = {
     /** Fired when a dropped live glyph socket leaves a resident glyph behind its announced feed revision. */
     onDroppedLiveGlyphsStale?: (glyphIds: string[]) => void;
     onWriteAccessLost?: (kept: number) => void;
+    /** Fired when write access returns after a read-only period (CT-53). */
+    onWriteAccessRestored?: () => void;
     onReadOnly?: () => void;
 };
 
@@ -1371,8 +1373,7 @@ export class CloudLiveSession {
             )
                 void this.keepUnsentEditsAfterWriteAccessLost();
             if (nextWriteAccess === 'writable') {
-                this._sessionErrors.delete(WRITE_ACCESS_ERROR_KEY);
-                this._reportedKeptEdits = 0;
+                this._restoreWriteAccess({ pumpHttp: false });
             }
             for (const adapter of this._allAdapters())
                 adapter.resumeAfterSignIn?.();
@@ -2719,6 +2720,33 @@ export class CloudLiveSession {
         this._credentialRefreshState = refreshingState;
         return run;
     }
+    private _restoreWriteAccess(options?: { pumpHttp?: boolean }): void {
+        if (this._isDisconnected()) return;
+        const wasRestricted =
+            this._isWriteAccessLost() ||
+            this._sessionErrors.has(WRITE_ACCESS_ERROR_KEY) ||
+            (this._reportedKeptEdits ?? 0) > 0;
+        if (this._sessionLifecycle.kind === 'active') {
+            this._transitionSessionLifecycle({
+                kind: 'active',
+                writeAccess: 'writable'
+            });
+        }
+        this._sessionErrors.delete(WRITE_ACCESS_ERROR_KEY);
+        this._reportedKeptEdits = 0;
+        for (const adapter of this._allAdapters())
+            adapter.restoreWriteAccess?.();
+        if (wasRestricted) {
+            this._notifyAfterErrorCleared();
+            this._options.onWriteAccessRestored?.();
+        }
+        if (options?.pumpHttp !== false) {
+            this._pumpHttpPublishQueue();
+            void this._replayPendingHttpWal({
+                includeLiveAdapters: false
+            }).catch(() => undefined);
+        }
+    }
     private async _fetchFreshCredentials(): Promise<boolean> {
         if (this._isDisconnected() || !this._options.refreshCredentials)
             return false;
@@ -2739,6 +2767,11 @@ export class CloudLiveSession {
                 !this._isWriteAccessLost()
             )
                 void this.keepUnsentEditsAfterWriteAccessLost();
+            else if (
+                this._isWriteAccessLost() &&
+                this._currentTokenRole() !== 'viewer'
+            )
+                this._restoreWriteAccess();
             return true;
         } catch (error) {
             if (this._isDisconnected()) return false;
@@ -4683,7 +4716,8 @@ export class CloudLiveSession {
             if (!retiredIds.has(documentId)) {
                 relayGlyphStateToLinkedWindows(
                     this._options.bridge,
-                    documentId
+                    documentId,
+                    { preEncodedState: state.bytes }
                 );
             }
         }

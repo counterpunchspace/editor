@@ -4229,6 +4229,16 @@ export class CloudPlugin extends FilesystemPlugin {
                             : 'You can only view this font now.'
                 });
             },
+            onWriteAccessRestored: () => {
+                if (!isCurrentSession()) return;
+                this.clearAssetNotice(options.assetId, WRITE_ACCESS_LOST_NOTICE);
+                this._syncEngineReadOnly();
+                if (window.windowRole?.isMainWindow?.()) {
+                    window.windowSync?.broadcastCloudConnectionStatus?.(
+                        this.getRelayConnectionState()
+                    );
+                }
+            },
             onSocketsReady: () => {
                 if (this._attachingSession !== session) return;
                 // Publish before the ready barrier. A slow font-core catch-up

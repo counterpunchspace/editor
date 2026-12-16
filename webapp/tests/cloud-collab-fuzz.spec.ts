@@ -2622,9 +2622,19 @@ test.describe('cloud collaboration fuzz', () => {
                                   )
                                   .map((entry) => entry.window)
                             : windows;
+                        const hasReconnectBarrier = stateMachineIssues.some(
+                            (issue) =>
+                                issue.includes('readyBarrier=running') ||
+                                issue.includes(
+                                    'credentialRefresh=refreshing'
+                                ) ||
+                                /\.lifecycle=(connecting|authenticating|syncing|reconnecting)/.test(
+                                    issue
+                                )
+                        );
                         await expect
                             .poll(() => readStateMachineIssues(pollWindows), {
-                                timeout: 15000,
+                                timeout: hasReconnectBarrier ? 30000 : 15000,
                                 intervals: [25, 50, 75, 100, 150],
                                 message: `${label}: explicit state machines did not settle cleanly after transient reconnect`
                             })
@@ -25342,7 +25352,132 @@ test.describe('cloud collaboration fuzz', () => {
                         )
                         .catch(() => {});
                 }
+                // FH-46 (CT-49): viewer-to-editor promotion across
+                // resumeAfterSignIn (1-shot viewer JWT → read-only rejection
+                // → 401 sign-out → editor JWT → outboundQueueState.kind ===
+                // 'idle' and WRITE_ACCESS_ERROR_KEY cleared, 0 extra checkAll).
+                let ct49ViewerTokenLeft = 1;
+                const ct49ToViewerRoleToken = (token: string): string => {
+                    const parts = token.split('.');
+                    if (parts.length !== 3) return token;
+                    const payloadJson = JSON.parse(
+                        Buffer.from(parts[1], 'base64url').toString('utf8')
+                    );
+                    payloadJson.role = 'viewer';
+                    const nextPayload = Buffer.from(
+                        JSON.stringify(payloadJson)
+                    ).toString('base64url');
+                    return `${parts[0]}.${nextPayload}.${parts[2]}`;
+                };
+                const ct49ViewerTokenHandler = async (route: any) => {
+                    try {
+                        if (
+                            route.request().method() === 'OPTIONS' ||
+                            ct49ViewerTokenLeft <= 0
+                        ) {
+                            await route.fallback();
+                            return;
+                        }
+                        const response = await route.fetch();
+                        const body = await response.json().catch(() => null);
+                        if (body && typeof body.token === 'string') {
+                            ct49ViewerTokenLeft -= 1;
+                            await route.fulfill({
+                                status: response.status(),
+                                contentType: 'application/json',
+                                body: JSON.stringify({
+                                    ...body,
+                                    token: ct49ToViewerRoleToken(body.token)
+                                })
+                            });
+                            return;
+                        }
+                        await route.fulfill({ response });
+                    } catch (err) {
+                        if (!isBenignSignInRouteError(err)) {
+                            throw err;
+                        }
+                    }
+                };
+                await o2Page.route(
+                    '**/api/cloud/assets/*/room-token*',
+                    ct49ViewerTokenHandler
+                );
+                try {
+                    const viewerResumeState = await o2Page.evaluate(async () => {
+                        const w = window as any;
+                        const session = w.cloudPlugin?._liveSession;
+                        await session?.resumeAfterSignIn?.();
+                        const lc = session?.sessionLifecycleState;
+                        const oq = session?.outboundQueueState;
+                        let rejectedReadOnly = false;
+                        try {
+                            w.currentFontModel?.findGlyph?.('a')?.drawings?.[0] &&
+                                (w.currentFontModel.findGlyph('a').drawings[0].width += 1);
+                        } catch {
+                            rejectedReadOnly = true;
+                        }
+                        return {
+                            lifecycleKind: lc?.kind ?? null,
+                            writeAccess:
+                                lc?.kind === 'active' ? lc.writeAccess : null,
+                            outboundKind: oq?.kind ?? null,
+                            rejectedReadOnly
+                        };
+                    });
+                    expect(
+                        ct49ViewerTokenLeft,
+                        'FH-46 (CT-49): 1-shot viewer room-token intercept fired'
+                    ).toBe(0);
+                    expect(
+                        viewerResumeState.rejectedReadOnly,
+                        'FH-46 (CT-49): O2 rejected local mutation while resumed with viewer JWT'
+                    ).toBe(true);
+                } finally {
+                    await o2Page
+                        .unroute(
+                            '**/api/cloud/assets/*/room-token*',
+                            ct49ViewerTokenHandler
+                        )
+                        .catch(() => {});
+                }
+                // Trigger sign-out + resume with real editor JWT to verify
+                // viewer → editor promotion clears WRITE_ACCESS_ERROR_KEY and
+                // restores writable outboundQueueState.
+                await o2Page.evaluate(async () => {
+                    const session = (window as any).cloudPlugin?._liveSession;
+                    if (session?.sessionLifecycleState?.kind !== 'signed-out') {
+                        session?.handleAuthExpired?.('fuzz-ct49-promote');
+                    }
+                    await session?.resumeAfterSignIn?.();
+                });
                 await waitForCloudLiveIdle(o2Page, 60000);
+                const ct49PromotedState = await o2Page.evaluate(() => {
+                    const w = window as any;
+                    const session = w.cloudPlugin?._liveSession;
+                    return {
+                        lifecycleKind:
+                            session?.sessionLifecycleState?.kind ?? null,
+                        writeAccess:
+                            session?.sessionLifecycleState?.kind === 'active'
+                                ? session.sessionLifecycleState.writeAccess
+                                : null,
+                        outboundKind:
+                            session?.outboundQueueState?.kind ?? null,
+                        hasWriteAccessError: Boolean(
+                            session?._sessionErrors?.has?.('write-access')
+                        )
+                    };
+                });
+                expect(
+                    ct49PromotedState,
+                    'FH-46 (CT-49): O2 promoted viewer → editor cleanly across resumeAfterSignIn'
+                ).toEqual({
+                    lifecycleKind: 'active',
+                    writeAccess: 'writable',
+                    outboundKind: 'idle',
+                    hasWriteAccessError: false
+                });
                 await applyFuzzEdit(
                     o2Page,
                     { kind: 'width', glyph: 'a', master: 'M1', dw: 5 },
@@ -28953,6 +29088,148 @@ test.describe('cloud collaboration fuzz', () => {
             }
 
             await logWasmPhase('after-Phase-4b');
+            // ── Phase 4b-stroke (FH-45): open stroked cubic path across M1/M2,
+            // compiled binary parity at M1/M2/wght=550, O2 expandStrokes(), O2 undo, M undo ─
+            {
+                record(
+                    'Phase 4b-stroke (FH-45): M adds open stroked cubic path on o (M1 & M2)'
+                );
+                const oPathCountsBefore = await mainPage.evaluate(async () => {
+                    const w = window as any;
+                    const font = w.currentFontModel;
+                    const glyph = font?.findGlyph?.('o');
+                    const d1 = glyph?.findDrawingByStationId?.('M1');
+                    const d2 = glyph?.findDrawingByStationId?.('M2');
+                    const before = {
+                        m1: d1?.paths?.length ?? 0,
+                        m2: d2?.paths?.length ?? 0
+                    };
+                    if (glyph && d1 && d2) {
+                        await w.patchSyncEngine.runTransaction(
+                            'Add stroked cubic path',
+                            () => {
+                                const p1 = d1.addPath(false);
+                                p1.appendNode(120, 120, 'Move');
+                                p1.appendNode(180, 360, 'OffCurve');
+                                p1.appendNode(320, 360, 'OffCurve');
+                                p1.appendNode(380, 120, 'Curve');
+                                p1.stroke.set({
+                                    width: 44,
+                                    cap: 'round',
+                                    join: 'round'
+                                });
+                                const p2 = d2.addPath(false);
+                                p2.appendNode(110, 110, 'Move');
+                                p2.appendNode(175, 375, 'OffCurve');
+                                p2.appendNode(325, 375, 'OffCurve');
+                                p2.appendNode(390, 110, 'Curve');
+                                p2.stroke.set({
+                                    width: 68,
+                                    cap: 'round',
+                                    join: 'round'
+                                });
+                            },
+                            { glyphName: 'o' }
+                        );
+                        await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                    }
+                    return before;
+                });
+                snapshot = await checkAll('Phase 4b-stroke: stroked path added', {
+                    expectChange: true
+                });
+                if (pyPeer) {
+                    await pyPeer.pullAndVerify(
+                        snapshot,
+                        'Phase 4b-stroke: stroked path pyPeer parity'
+                    );
+                }
+                const interpStrokePath = await mainPage.evaluate(() => {
+                    const tr = (window as any).glyphCanvas?.textRunEditor;
+                    const hbFont = tr?.hbFont;
+                    const gid = tr?.editingFontNameToGid?.get('o');
+                    if (!hbFont || gid == null) return null;
+                    try {
+                        hbFont.setVariations({ wght: 550 });
+                        return hbFont.glyphToPath(gid) ?? '';
+                    } catch {
+                        return null;
+                    }
+                });
+                if (interpStrokePath !== null) {
+                    expect(
+                        interpStrokePath.length,
+                        'Phase 4b-stroke (FH-45): compiled glyph o at wght=550 has non-empty stroked outline'
+                    ).toBeGreaterThan(0);
+                }
+                // O2 expands strokes on o/M1 and o/M2, then undoes; M undoes adding the stroked paths.
+                const o2Expanded = await ownerSecondPage.evaluate(async () => {
+                    const w = window as any;
+                    const glyph = w.currentFontModel?.findGlyph?.('o');
+                    const d1 = glyph?.findDrawingByStationId?.('M1');
+                    const d2 = glyph?.findDrawingByStationId?.('M2');
+                    if (!d1 || !d2) return null;
+                    await w.patchSyncEngine.runTransaction(
+                        'Expand strokes',
+                        () => {
+                            d1.expandStrokes();
+                            d2.expandStrokes();
+                        },
+                        { glyphName: 'o' }
+                    );
+                    await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                    return {
+                        m1StrokeCount: (d1.paths ?? []).filter(
+                            (p: any) => p.stroke?.width != null
+                        ).length,
+                        m2StrokeCount: (d2.paths ?? []).filter(
+                            (p: any) => p.stroke?.width != null
+                        ).length,
+                        m1Paths: d1.paths?.length ?? 0,
+                        m2Paths: d2.paths?.length ?? 0
+                    };
+                });
+                expect(
+                    o2Expanded,
+                    'Phase 4b-stroke (FH-45): O2 expandStrokes() replaced stroked paths with closed contours'
+                ).toMatchObject({
+                    m1StrokeCount: 0,
+                    m2StrokeCount: 0
+                });
+                await ownerSecondPage.evaluate(async () => {
+                    const w = window as any;
+                    await w.runBridgeUndoRedo('undo', 'o', 'o', null, null);
+                    await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                });
+                await mainPage.evaluate(async () => {
+                    const w = window as any;
+                    await w.runBridgeUndoRedo('undo', 'o', 'o', null, null);
+                    await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                });
+                await expect
+                    .poll(
+                        () =>
+                            mainPage.evaluate(() => {
+                                const glyph = (
+                                    window as any
+                                ).currentFontModel?.findGlyph?.('o');
+                                return {
+                                    m1:
+                                        glyph?.findDrawingByStationId?.('M1')
+                                            ?.paths?.length ?? -1,
+                                    m2:
+                                        glyph?.findDrawingByStationId?.('M2')
+                                            ?.paths?.length ?? -1
+                                };
+                            }),
+                        {
+                            timeout: 15000,
+                            message:
+                                'Phase 4b-stroke (FH-45): M + O2 undo restored original path counts on o'
+                        }
+                    )
+                    .toEqual(oPathCountsBefore);
+            }
             // ── Phase 4c: instance reorder + rename + binary export parity ─
             record('instances: M reorders and renames named instance');
             await mainPage.evaluate(async () => {

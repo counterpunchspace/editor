@@ -42,6 +42,7 @@ import {
     refreshFolderSetupStatus
 } from './folder-permissions-dialog';
 import { settingsFolder } from './settings-folder';
+import { getWindowSingleton } from './loading-cursor';
 
 const console = new Logger('Tour');
 
@@ -95,25 +96,21 @@ type TourHost = {
 };
 
 function getHost(): TourHost {
-    const holder = window as Window & { __tourHost?: TourHost };
-    if (!holder.__tourHost) {
-        holder.__tourHost = {
-            introShownThisLoad: false,
-            introOverlay: null,
-            launchChip: null,
-            escapeBinding: null,
-            starting: false,
-            fromLink: false,
-            slideIndex: 0,
-            navToken: 0,
-            snapshots: [],
-            viewports: [],
-            snapshotFont: null,
-            watchdogTimer: 0,
-            unbindWatchdog: null
-        };
-    }
-    return holder.__tourHost;
+    return getWindowSingleton<TourHost>('__tourHost', () => ({
+        introShownThisLoad: false,
+        introOverlay: null,
+        launchChip: null,
+        escapeBinding: null,
+        starting: false,
+        fromLink: false,
+        slideIndex: 0,
+        navToken: 0,
+        snapshots: [],
+        viewports: [],
+        snapshotFont: null,
+        watchdogTimer: 0,
+        unbindWatchdog: null
+    }));
 }
 
 function isAutomatedSession(): boolean {

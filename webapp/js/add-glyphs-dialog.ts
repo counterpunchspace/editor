@@ -1742,8 +1742,11 @@ export class AddGlyphsDialog {
                 }
             }
             const { skillManager } = await import('./skills/skill-manager');
-            const { compositionOutputSetting, planGlyphAdditions } =
-                await import('./skills/composition-planner');
+            const {
+                compositionOutputSetting,
+                createCompositionPlanHost,
+                planGlyphAdditions
+            } = await import('./skills/composition-planner');
             const { applyCompositionPlan } =
                 await import('./skills/composition-applicator');
             const { managedInputs } = await import('./skills/managed-features');
@@ -1770,32 +1773,12 @@ export class AddGlyphsDialog {
                         : 'Base'
                 })),
                 output,
-                {
-                    glyphNameForCodepoint: (codepoint) =>
+                createCompositionPlanHost(
+                    font,
+                    (codepoint) =>
                         findKnownGlyphNameByCodepoint(font, codepoint),
-                    hasGlyph: (name) =>
-                        Boolean(
-                            font._hasKnownGlyphName
-                                ? font._hasKnownGlyphName(name)
-                                : font.findGlyph(name)
-                        ),
-                    stations: (font.stations || []).map((station) => ({
-                        id: station.id,
-                        metrics: {
-                            xheight: station.metrics?.XHeight ?? 500,
-                            capheight: station.metrics?.CapHeight ?? 700,
-                            ascender: station.metrics?.Ascender ?? 800,
-                            descender: station.metrics?.Descender ?? -200,
-                            upm: font.upm ?? 1000,
-                            italic_angle: station.metrics?.ItalicAngle ?? 0
-                        }
-                    })),
-                    glyphNames: () =>
-                        font._allKnownGlyphNames
-                            ? [...font._allKnownGlyphNames()]
-                            : (font.glyphs || []).map((glyph) => glyph.name),
-                    composition: (name: string) => glyphComposition(font, name)
-                },
+                    (name: string) => glyphComposition(font, name)
+                ),
                 skillManager,
                 managedInputs(
                     font.features,

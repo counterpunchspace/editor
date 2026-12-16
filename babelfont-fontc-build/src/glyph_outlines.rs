@@ -1336,10 +1336,26 @@ fn collect_overview_binary_shapes(
     for shape in &layer.shapes {
         match shape {
             Shape::Path(path) => {
+                // CW-101: Expand stroked paths (both open and closed) before filtering
+                // out unclosed paths, applying `affine` after component-local expansion.
+                let subtract = babelfont::filters::path_is_subtraction(path);
+                if let Ok(Some(expanded)) =
+                    counterpunch_core::expand_strokes::expand_stroked_path(path)
+                {
+                    for exp_path in &expanded {
+                        if let Ok(mut bez) = exp_path.to_kurbo() {
+                            if affine != Affine::IDENTITY {
+                                bez.apply_affine(affine);
+                            }
+                            builder.push_bez_path(&bez, fill_kind, subtract);
+                            emitted_contours += 1;
+                        }
+                    }
+                    continue;
+                }
                 if !path.closed || path.nodes.is_empty() {
                     continue;
                 }
-                let subtract = babelfont::filters::path_is_subtraction(path);
                 if let Ok(mut bez) = path.to_kurbo() {
                     if affine != Affine::IDENTITY {
                         bez.apply_affine(affine);
@@ -2443,5 +2459,76 @@ mod tests {
             "CW-70: stale partial-miss batch must return BOTH cached A and newly computed B"
         );
         clear_outline_cache();
+    }
+
+    #[test]
+    fn cw101_collect_overview_binary_shapes_expands_open_and_closed_stroked_paths() {
+        let mut font = babelfont::Font::new();
+        let mut master = babelfont::Master::new("Regular", "M1", DesignLocation::new());
+        master.metrics.insert(babelfont::MetricType::Ascender, 800);
+        font.masters.push(master);
+
+        let make_stroked = |closed: bool| {
+            let mut p = babelfont::Path {
+                nodes: vec![
+                    babelfont::Node {
+                        x: 50.0,
+                        y: 50.0,
+                        nodetype: babelfont::NodeType::Move,
+                        smooth: false,
+                        id: None,
+                        format_specific: Default::default(),
+                    },
+                    babelfont::Node {
+                        x: 250.0,
+                        y: 50.0,
+                        nodetype: babelfont::NodeType::Line,
+                        smooth: false,
+                        id: None,
+                        format_specific: Default::default(),
+                    },
+                    babelfont::Node {
+                        x: 250.0,
+                        y: 250.0,
+                        nodetype: babelfont::NodeType::Line,
+                        smooth: false,
+                        id: None,
+                        format_specific: Default::default(),
+                    },
+                ],
+                closed,
+                ..Default::default()
+            };
+            p.format_specific.insert(
+                "com.schriftgestalt.Glyphs.attr".to_string(),
+                serde_json::json!({ "strokeWidth": 40 }),
+            );
+            p
+        };
+
+        for (name, closed) in [("open_stroke", false), ("closed_stroke", true)] {
+            let mut layer = Layer::new(500.0);
+            layer.id = Some("M1".to_string());
+            layer.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+            layer.shapes.push(Shape::Path(make_stroked(closed)));
+            let layer_cache = RefCell::new(HashMap::new());
+            let mut visited = HashSet::new();
+            let mut builder = OverviewGlyphBuilder::new();
+            let count = collect_overview_binary_shapes(
+                &font,
+                &layer,
+                &DesignLocation::new(),
+                &layer_cache,
+                Affine::IDENTITY,
+                0,
+                &mut visited,
+                0,
+                &mut builder,
+            );
+            assert!(
+                count > 0,
+                "CW-101: stroked path ({name}, closed={closed}) must emit overview contours"
+            );
+        }
     }
 }

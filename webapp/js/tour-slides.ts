@@ -1027,17 +1027,34 @@ function assistantPanelCutout(interactive = false): TourCutout {
     return interactive ? { ...cutout, interactive: true } : cutout;
 }
 
+function continueSlide(
+    stage: TourStage,
+    title: string,
+    body: string | (() => string),
+    targetCutoutId: string,
+    placement: TourTooltip['placement'],
+    cutouts: TourCutout[],
+    extra?: Partial<Omit<TourSlideDef, 'stage' | 'tooltip' | 'cutouts'>> & {
+        continueLabel?: string;
+    }
+): TourSlideDef {
+    const { continueLabel = 'Continue', ...rest } = extra ?? {};
+    return {
+        stage,
+        tooltip: { title, body, targetCutoutId, continueLabel, placement },
+        cutouts,
+        ...rest
+    };
+}
+
 const TOUR_SLIDE_DEFS: Record<string, TourSlideDef> = {
-    'text-mode': {
-        stage: { kind: 'text', ss04: false, master: TOUR_REGULAR_STATION_NAME },
-        tooltip: {
-            title: 'Text Mode',
-            body: 'In **Text Mode** you type the letters and words you want to design.',
-            targetCutoutId: 'text-tool',
-            continueLabel: 'Continue',
-            placement: 'bottom'
-        },
-        cutouts: [
+    'text-mode': continueSlide(
+        { kind: 'text', ss04: false, master: TOUR_REGULAR_STATION_NAME },
+        'Text Mode',
+        'In **Text Mode** you type the letters and words you want to design.',
+        'text-tool',
+        'bottom',
+        [
             TOUR_SAMPLE_TEXT_CUTOUT,
             {
                 id: 'text-tool',
@@ -1046,7 +1063,7 @@ const TOUR_SLIDE_DEFS: Record<string, TourSlideDef> = {
                 resolve: () => getElementCutout('#editor-tool-text')
             }
         ]
-    },
+    ),
     'ss04-features': {
         stage: { kind: 'text', ss04: false, master: TOUR_REGULAR_STATION_NAME },
         tooltip: {
@@ -1398,25 +1415,22 @@ const TOUR_SLIDE_DEFS: Record<string, TourSlideDef> = {
             )
         ]
     },
-    'glyph-filters': {
-        stage: OVERVIEW_ENLARGED,
-        tooltip: {
-            title: 'Glyph Filters',
-            body: 'The sidebar contains filters that show certain subsets of the font. The filters in the upper section ship with the app by default.',
-            targetCutoutId: 'built-in-filters',
-            continueLabel: 'Continue',
-            placement: 'right'
-        },
-        prepare: prepareOverviewFiltersSlide,
-        cutouts: [
+    'glyph-filters': continueSlide(
+        OVERVIEW_ENLARGED,
+        'Glyph Filters',
+        'The sidebar contains filters that show certain subsets of the font. The filters in the upper section ship with the app by default.',
+        'built-in-filters',
+        'right',
+        [
             {
                 id: 'built-in-filters',
                 padding: 10,
                 radius: 8,
                 resolve: getBuiltInFiltersCutout
             }
-        ]
-    },
+        ],
+        { prepare: prepareOverviewFiltersSlide }
+    ),
     'user-filters': aiIntroSlide(
         'filter',
         OVERVIEW_ENLARGED,
@@ -1561,23 +1575,20 @@ const TOUR_SLIDE_DEFS: Record<string, TourSlideDef> = {
         'i',
         'view-fontinfo'
     ),
-    'font-info-sections': {
-        stage: { kind: 'panels', focus: 'view-fontinfo' },
-        tooltip: {
-            title: 'Font Info Sections',
-            body: 'Use the dropdown menu in the title bar to switch between the different sections.',
-            targetCutoutId: 'fontinfo-sections',
-            continueLabel: 'Continue',
-            placement: 'bottom'
-        },
-        cutouts: [
+    'font-info-sections': continueSlide(
+        { kind: 'panels', focus: 'view-fontinfo' },
+        'Font Info Sections',
+        'Use the dropdown menu in the title bar to switch between the different sections.',
+        'fontinfo-sections',
+        'bottom',
+        [
             panelCutout(
                 'fontinfo-sections',
                 '#view-fontinfo .fontinfo-section-button',
                 6
             )
         ]
-    },
+    ),
     'close-panels-keyboard': {
         stage: { kind: 'panels', focus: 'view-fontinfo' },
         tooltip: {
@@ -1677,17 +1688,14 @@ const TOUR_SLIDE_DEFS: Record<string, TourSlideDef> = {
         assistantPanelCutout(),
         'top'
     ),
-    'allow-font-edits': {
-        stage: ASSISTANT_PANEL,
-        tooltip: {
-            title: 'Allow Font Edits',
-            body: 'You may prohibit or allow the assistant to make changes to your font or Python scripts. Toggle the permission with this button.',
-            targetCutoutId: 'assistant-edit',
-            continueLabel: 'Continue',
-            placement: 'bottom'
-        },
-        cutouts: [panelCutout('assistant-edit', '#assistant-edit-toggle', 6)]
-    },
+    'allow-font-edits': continueSlide(
+        ASSISTANT_PANEL,
+        'Allow Font Edits',
+        'You may prohibit or allow the assistant to make changes to your font or Python scripts. Toggle the permission with this button.',
+        'assistant-edit',
+        'bottom',
+        [panelCutout('assistant-edit', '#assistant-edit-toggle', 6)]
+    ),
     'script-editor': focusPanelSlide(
         'Script Editor',
         'The **Script Editor** is used to manually edit reusable Python scripts or glyph filters (which are also Python scripts).',
@@ -1706,76 +1714,31 @@ const TOUR_SLIDE_DEFS: Record<string, TourSlideDef> = {
         'view-history',
         'history-panel'
     ),
-    'find-help': {
-        stage: { kind: 'panels' },
-        tooltip: {
-            title: 'Find Help',
-            body: 'The Help menu contains a link to the complete Documentation (and you can repeat the tour here), and various panels contain buttons that take you directly to the relevant documentation sections.\n\nHave fun making fonts.',
-            targetCutoutId: 'help-menu',
-            continueLabel: 'Thank you',
-            placement: 'bottom'
-        },
-        prepare: () => prepareFocusView('view-editor'),
-        cutouts: [
+    'find-help': continueSlide(
+        { kind: 'panels' },
+        'Find Help',
+        'The Help menu contains a link to the complete Documentation (and you can repeat the tour here), and various panels contain buttons that take you directly to the relevant documentation sections.\n\nHave fun making fonts.',
+        'help-menu',
+        'bottom',
+        [
             panelCutout('help-menu', '#toolbar-help-menu-btn', 8),
             panelCutout('editor-help', '#editor-info-btn', 6),
             panelCutout('assistant-help', '#assistant-info-btn', 6),
             panelCutout('scripts-help', '#script-api-docs-btn', 6)
-        ]
-    }
+        ],
+        {
+            continueLabel: 'Thank you',
+            prepare: () => prepareFocusView('view-editor')
+        }
+    )
 };
 
 export const TOUR_SLIDES: Record<string, TourSlide> = Object.fromEntries(
     Object.entries(TOUR_SLIDE_DEFS).map(([id, slide]) => [id, { id, ...slide }])
 );
 
-/** Authoritative sequence. Insert new slide ids here. */
-export const TOUR_SLIDE_ORDER: string[] = [
-    'text-mode',
-    'ss04-features',
-    'stations-list',
-    'axis-sliders',
-    'enter-edit-mode',
-    'cant-edit-interpolations',
-    'select-tool',
-    'select-contour',
-    'delete-objects',
-    'draw-tool',
-    'convert-tool',
-    'smooth-curve-toggle',
-    'place-handles',
-    'component-glyphs',
-    'component-e',
-    'exit-components',
-    'enter-another-component',
-    'nested-components',
-    'exit-nested-components',
-    'exit-edit-mode',
-    'glyph-overview-panel',
-    'enlarge-panel-keyboard',
-    'glyph-filters',
-    'user-filters',
-    'ai-filter-sign-up',
-    'ai-filter-new',
-    'ai-filter-describe',
-    'ai-filter-result',
-    'ai-filter-in-sidebar',
-    'ai-filter-skipped',
-    'font-info-panel',
-    'font-info-sections',
-    'close-panels-keyboard',
-    'auxiliary-panels',
-    'assistant',
-    'ai-assistant-sign-up',
-    'ai-assistant-ask',
-    'ai-assistant-result',
-    'ai-assistant-skipped',
-    'allow-font-edits',
-    'script-editor',
-    'konsole',
-    'history',
-    'find-help'
-];
+/** Authoritative sequence, matching `TOUR_SLIDE_DEFS` declaration order. */
+export const TOUR_SLIDE_ORDER: string[] = Object.keys(TOUR_SLIDE_DEFS);
 
 export function getTourSlide(id: string): TourSlide | null {
     return TOUR_SLIDES[id] || null;

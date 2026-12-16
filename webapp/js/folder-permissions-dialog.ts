@@ -13,6 +13,7 @@ import { getTheme } from './tippy-utils';
 import { isFileSystemAccessSupported } from './file-system-adapter';
 import { settingsFolder } from './settings-folder';
 import { isTourLinkLaunch } from './tour-link';
+import { getWindowSingleton } from './loading-cursor';
 
 const console = new Logger('FolderPermissions');
 
@@ -109,11 +110,9 @@ type FolderPermissionsHost = {
  * entries, so module-level state here would exist once per bundle.
  */
 function getHost(): FolderPermissionsHost {
-    const holder = window as Window & {
-        __folderPermissionsHost?: FolderPermissionsHost;
-    };
-    if (!holder.__folderPermissionsHost) {
-        holder.__folderPermissionsHost = {
+    return getWindowSingleton<FolderPermissionsHost>(
+        '__folderPermissionsHost',
+        () => ({
             listenersBound: false,
             autoPrompted: false,
             autoPromptSettled: false,
@@ -124,9 +123,8 @@ function getHost(): FolderPermissionsHost {
             dialogOverlay: null,
             linkFolderButton: null,
             escapeBinding: null
-        };
-    }
-    return holder.__folderPermissionsHost;
+        })
+    );
 }
 
 let infoTippyInstances: TippyInstance[] = [];

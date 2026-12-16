@@ -6,23 +6,11 @@
  */
 
 import type { FeaturesDocument } from './managed-features';
+import { DIGITS } from './languages-model';
 
 export type FigureSetKey = 'lf' | 'tf' | 'osf' | 'tosf';
 export type FigureWidth = 'proportional' | 'tabular';
 export type FigureHeight = 'lining' | 'oldstyle';
-
-const DIGITS = [
-    'zero',
-    'one',
-    'two',
-    'three',
-    'four',
-    'five',
-    'six',
-    'seven',
-    'eight',
-    'nine'
-] as const;
 
 const DIGIT_SET = new Set<string>(DIGITS);
 

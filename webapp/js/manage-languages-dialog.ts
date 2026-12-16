@@ -11,6 +11,7 @@ import { normalizeAffineTransform } from './glyph-path-geometry';
 import { Logger } from './logger';
 import { applyCompositionPlan } from './skills/composition-applicator';
 import {
+    createCompositionPlanHost,
     planGlyphAdditions,
     type CompositionOutput,
     type CompositionPlan,
@@ -332,31 +333,9 @@ async function buildCompositionPlanForLanguages(
     return planGlyphAdditions(
         records,
         output,
-        {
-            glyphNameForCodepoint: (cp) =>
-                findKnownGlyphNameByCodepoint(font, cp),
-            hasGlyph: (name) =>
-                Boolean(
-                    font._hasKnownGlyphName
-                        ? font._hasKnownGlyphName(name)
-                        : font.findGlyph(name)
-                ),
-            stations: (font.stations || []).map((station) => ({
-                id: station.id,
-                metrics: {
-                    xheight: station.metrics?.XHeight ?? 500,
-                    capheight: station.metrics?.CapHeight ?? 700,
-                    ascender: station.metrics?.Ascender ?? 800,
-                    descender: station.metrics?.Descender ?? -200,
-                    upm: font.upm ?? 1000,
-                    italic_angle: station.metrics?.ItalicAngle ?? 0
-                }
-            })),
-            glyphNames: () =>
-                font._allKnownGlyphNames
-                    ? [...font._allKnownGlyphNames()]
-                    : (font.glyphs || []).map((glyph) => glyph.name)
-        },
+        createCompositionPlanHost(font, (cp) =>
+            findKnownGlyphNameByCodepoint(font, cp)
+        ),
         skillManager,
         managedInputs(font.features, 'space.counterpunch.ccmp', 'decomposition')
     );

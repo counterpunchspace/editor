@@ -2070,17 +2070,28 @@ impl RustDoc {
         None
     }
 
-    /// CW-100: Reorder/filter `self.glyphs` in place by moving kept `GlyphSlot`s by
-    /// value and dropping removed slots without JSON serialization.
-    /// Short-circuits in O(N) with zero mutation when `keep_indices == [0..len)`.
-    pub fn reorder_glyphs(&mut self, keep_indices: &[usize]) -> bool {
-        if keep_indices.len() == self.glyphs.len()
+    /// CW-100 / CW-104: Reorder/filter `self.glyphs` in place by moving kept `GlyphSlot`s
+    /// by value and dropping removed slots without JSON serialization.
+    /// Returns:
+    /// - `0`: invalid (`keep_indices` contains an out-of-bounds or duplicate index; no mutation)
+    /// - `1`: unchanged (`keep_indices == [0..len)`; O(N) no-op)
+    /// - `2`: mutated
+    pub fn reorder_glyphs(&mut self, keep_indices: &[usize]) -> u8 {
+        let len = self.glyphs.len();
+        let mut seen = vec![false; len];
+        for &idx in keep_indices {
+            if idx >= len || seen[idx] {
+                return 0;
+            }
+            seen[idx] = true;
+        }
+        if keep_indices.len() == len
             && keep_indices
                 .iter()
                 .enumerate()
                 .all(|(i, &idx)| i == idx)
         {
-            return false;
+            return 1;
         }
         self.cached_shared = None;
         let mut slots: Vec<Option<GlyphSlot>> = std::mem::take(&mut self.glyphs)
@@ -2089,7 +2100,7 @@ impl RustDoc {
             .collect();
         let mut next = Vec::with_capacity(keep_indices.len());
         for &idx in keep_indices {
-            if let Some(slot) = slots.get_mut(idx).and_then(Option::take) {
+            if let Some(slot) = slots[idx].take() {
                 next.push(slot);
             }
         }
@@ -2098,6 +2109,49 @@ impl RustDoc {
         self.rebuild_glyph_index();
         self.revision += 1;
         self.bump_topology_revision();
+        2
+    }
+
+    /// CW-106: Clear `layer.format_specific` on every layer of `glyph_idx` in place
+    /// (detaching `cached_shared` if needed so `Arc::make_mut` mutates in place,
+    /// without bumping `topology_revision`).
+    pub fn clear_glyph_format_specific(&mut self, glyph_idx: usize) -> bool {
+        if glyph_idx >= self.glyphs.len() {
+            return false;
+        }
+        let prev_rev = self.revision;
+        self.detach_cached_shared_glyph(prev_rev, glyph_idx, false);
+        match &mut self.glyphs[glyph_idx] {
+            GlyphSlot::Typed(t) => {
+                let any_non_empty = t
+                    .glyph
+                    .layers
+                    .iter()
+                    .any(|l| !babelfont::FormatSpecific::is_empty(&l.format_specific));
+                if any_non_empty {
+                    let g_mut = Arc::make_mut(&mut t.glyph);
+                    for layer in &mut g_mut.layers {
+                        layer.format_specific = babelfont::FormatSpecific::default();
+                    }
+                }
+                t.json_flags &= !FLAG_EMIT_EMPTY_LAYER_FORMAT_SPECIFIC;
+            }
+            GlyphSlot::Raw(arc_v) => {
+                if let Some(layers) = Arc::make_mut(arc_v)
+                    .as_object_mut()
+                    .and_then(|o| o.get_mut("layers"))
+                    .and_then(Value::as_array_mut)
+                {
+                    for layer in layers {
+                        if let Some(lo) = layer.as_object_mut() {
+                            lo.remove("format_specific");
+                        }
+                    }
+                }
+            }
+        }
+        self.revision += 1;
+        self.update_cached_shared_glyph(prev_rev, glyph_idx);
         true
     }
 
@@ -6381,17 +6435,22 @@ mod tests {
             Some(vec!["lk".to_string()])
         );
 
-        // Identity reorder is a no-op
+        // Invalid reorder (out-of-bounds or duplicate) returns 0 without mutating
         let rev0 = doc.revision;
-        assert!(!doc.reorder_glyphs(&[0, 1, 2]));
+        assert_eq!(doc.reorder_glyphs(&[0, 99]), 0);
+        assert_eq!(doc.reorder_glyphs(&[0, 0]), 0);
         assert_eq!(doc.revision, rev0);
 
-        // Reorder & filter drops B immediately
+        // Identity reorder returns 1 (unchanged) with zero mutation
+        assert_eq!(doc.reorder_glyphs(&[0, 1, 2]), 1);
+        assert_eq!(doc.revision, rev0);
+
+        // Reorder & filter returns 2 (mutated) and drops B immediately
         let weak_b = {
             let s = doc.to_shared_unified_arc().unwrap();
             Arc::downgrade(&s.glyphs[1])
         };
-        assert!(doc.reorder_glyphs(&[2, 0]));
+        assert_eq!(doc.reorder_glyphs(&[2, 0]), 2);
         assert!(weak_b.upgrade().is_none());
         assert_eq!(doc.glyphs.len(), 2);
         assert_eq!(doc.glyphs[0].name(), Some("C"));
@@ -6399,5 +6458,49 @@ mod tests {
         assert_eq!(doc.glyph_index.get("C"), Some(&0));
         assert_eq!(doc.glyph_index.get("A"), Some(&1));
         assert_eq!(doc.glyph_index.get("B"), None);
+    }
+
+    #[test]
+    fn cw106_clear_glyph_format_specific_preserves_topology_revision() {
+        let mut doc = RustDoc::from_value(serde_json::json!({
+            "upm": 1000,
+            "masters": [{"id": "M1", "name": {"dflt": "Regular"}, "location": {}}],
+            "glyphs": [{
+                "name": "A",
+                "category": "Base",
+                "format_specific": {"glyph_key": "keep"},
+                "layers": [{
+                    "id": "M1",
+                    "width": 600,
+                    "master": {"type": "DefaultForMaster", "master": "M1"},
+                    "shapes": [],
+                    "format_specific": {"fuzz.huge": "x".repeat(256)}
+                }]
+            }]
+        }))
+        .unwrap();
+        let _ = doc.to_shared_unified_arc().unwrap();
+        let topo_before = doc.topology_revision;
+        let rev_before = doc.revision;
+
+        assert!(!doc.clear_glyph_format_specific(99));
+        assert!(doc.clear_glyph_format_specific(0));
+        assert_eq!(doc.revision, rev_before + 1);
+        assert_eq!(
+            doc.topology_revision, topo_before,
+            "CW-106: clearing layer format_specific must not bump topology_revision"
+        );
+        assert_eq!(doc.cached_shared.as_ref().map(|(r, _)| *r), Some(doc.revision));
+        if let GlyphSlot::Typed(ref t) = doc.glyphs[0] {
+            assert!(babelfont::FormatSpecific::is_empty(
+                &t.glyph.layers[0].format_specific
+            ));
+            assert_eq!(
+                t.glyph.format_specific.get("glyph_key"),
+                Some(&serde_json::json!("keep"))
+            );
+        } else {
+            panic!("expected TypedGlyph");
+        }
     }
 }

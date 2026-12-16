@@ -85,6 +85,7 @@ import {
 import type { Babelfont } from './babelfont';
 import { Logger } from './logger';
 import {
+    clearRustGlyphFormatSpecific,
     closeRustDoc,
     computeRustDocDrawingFingerprint,
     copyRustDoc,
@@ -1196,13 +1197,68 @@ function nodesStructureSignature(nodes: unknown): string | null {
         : null;
 }
 
-/** A path's open/closed state and node types, or a component's glyph. */
+/**
+ * Extract only topology-affecting `format_specific` flags (stroke presence,
+ * caps/joins, boolean subtraction) while leaving numeric stroke metrics
+ * (`strokeWidth` > 0, `strokeHeight`, `strokePos`) non-structural (CT-54).
+ */
+function shapeFormatSpecificTopologySignature(fs: unknown): string {
+    if (!isPlainRecord(fs)) return '0||||0';
+    const stroked =
+        typeof fs.strokeWidth === 'number' && fs.strokeWidth > 0 ? '1' : '0';
+    const capStart =
+        fs.lineCapStart !== undefined && fs.lineCapStart !== null
+            ? String(fs.lineCapStart)
+            : '';
+    const capEnd =
+        fs.lineCapEnd !== undefined && fs.lineCapEnd !== null
+            ? String(fs.lineCapEnd)
+            : '';
+    const join =
+        fs.lineJoin !== undefined && fs.lineJoin !== null
+            ? String(fs.lineJoin)
+            : '';
+    const sub = fs['fip001-boolean'] === 'subtraction' ? '1' : '0';
+    return `${stroked}|${capStart}|${capEnd}|${join}|${sub}`;
+}
+
+function formatSpecificSubPathChangesTopology(
+    subRest: string[],
+    oldValue: unknown,
+    newValue: unknown,
+    addsOrRemoves: boolean
+): boolean {
+    if (subRest.length === 0) {
+        return (
+            shapeFormatSpecificTopologySignature(oldValue) !==
+            shapeFormatSpecificTopologySignature(newValue)
+        );
+    }
+    if (subRest.length !== 1) return false;
+    const prop = subRest[0];
+    if (prop === 'strokeWidth') {
+        const oldStroked = typeof oldValue === 'number' && oldValue > 0;
+        const newStroked = typeof newValue === 'number' && newValue > 0;
+        return oldStroked !== newStroked;
+    }
+    if (prop === 'fip001-boolean') {
+        return (oldValue === 'subtraction') !== (newValue === 'subtraction');
+    }
+    if (prop === 'lineCapStart' || prop === 'lineCapEnd' || prop === 'lineJoin')
+        return addsOrRemoves || oldValue !== newValue;
+    return false;
+}
+
+/** A path's open/closed state, node types, and topology flags, or a component's glyph. */
 function shapeStructureSignature(shape: unknown): string | null {
     if (!isPlainRecord(shape)) return null;
+    const fsSig = shapeFormatSpecificTopologySignature(shape.format_specific);
     if (typeof shape.reference === 'string')
-        return `component:${shape.reference}`;
+        return `component:${shape.reference}:fs=${fsSig}`;
     const nodes = nodesStructureSignature(shape.nodes);
-    return nodes === null ? null : `path:${String(shape.closed)}:${nodes}`;
+    return nodes === null
+        ? null
+        : `path:${String(shape.closed)}:${nodes}:fs=${fsSig}`;
 }
 
 function shapesStructureSignature(shapes: unknown): string | null {
@@ -1322,13 +1378,23 @@ function historyEntryChangesInterpolationStructure(
         if (rest.length === 0) return true;
         if (rest.length === 1) {
             if (addsOrRemoves) return true;
-            const oldRef = isPlainRecord(oldValue)
-                ? oldValue.reference
-                : undefined;
-            const newRef = isPlainRecord(newValue)
-                ? newValue.reference
-                : undefined;
-            return oldRef !== newRef;
+            const oldRec = isPlainRecord(oldValue) ? oldValue : null;
+            const newRec = isPlainRecord(newValue) ? newValue : null;
+            return (
+                oldRec?.reference !== newRec?.reference ||
+                shapeFormatSpecificTopologySignature(oldRec?.format_specific) !==
+                    shapeFormatSpecificTopologySignature(
+                        newRec?.format_specific
+                    )
+            );
+        }
+        if (rest[1] === 'format_specific') {
+            return formatSpecificSubPathChangesTopology(
+                rest.slice(2),
+                oldValue,
+                newValue,
+                addsOrRemoves
+            );
         }
         return (
             rest.length === 2 &&
@@ -1358,6 +1424,14 @@ function historyEntryChangesInterpolationStructure(
             );
         }
         const key = rest[1];
+        if (key === 'format_specific') {
+            return formatSpecificSubPathChangesTopology(
+                rest.slice(2),
+                oldValue,
+                newValue,
+                addsOrRemoves
+            );
+        }
         if (rest.length === 2) {
             if (key === 'nodes') {
                 return (
@@ -4406,6 +4480,18 @@ export class PatchSyncEngine {
             this.isDocumentIdBroken(documentId)
         )
             return false;
+        // CW-107: Tombstoned glyphs with no retained local state can be torn
+        // down directly instead of encoding into dormant bytes.
+        if (
+            this._isTombstonedGlyphDocument(documentId) &&
+            !this._glyphHasRetainedLocalState(
+                glyphId,
+                this._glyphNameById.get(glyphId)
+            )
+        ) {
+            this._teardownGlyphShard(glyphId);
+            return true;
+        }
         const bytes = this._encodeDocCached(doc);
         if (doc.hasNoPendingState()) this._verifiedDormantStates.add(bytes);
         const checkpoint =
@@ -5445,6 +5531,33 @@ export class PatchSyncEngine {
                       ? (doc.getMap('glyph').get('name') as string)
                       : null))
                 : null;
+            // CW-106: On large catch-ups (>= 256 KiB) for a resident glyph,
+            // release heavy `format_specific` payloads in RustDocStore before
+            // `applyUpdatesWithIntegrity` so old and new payloads don't coexist.
+            let clearedFormatSpecific = false;
+            if (isGlyphDoc && wasResidentGlyphBefore && glyphNameBefore) {
+                let totalPartBytes = 0;
+                for (const part of parts) totalPartBytes += part.byteLength;
+                if (totalPartBytes >= 256 * 1024) {
+                    const fontRec = this._docView() as Record<
+                        string,
+                        unknown
+                    > | null;
+                    const glyphsArr = Array.isArray(fontRec?.glyphs)
+                        ? (fontRec.glyphs as Unsafe[])
+                        : null;
+                    if (glyphsArr) {
+                        const gIdx = this._findFontJsonGlyphIndexByName(
+                            glyphsArr,
+                            glyphNameBefore
+                        );
+                        if (gIdx >= 0) {
+                            clearedFormatSpecific =
+                                clearRustGlyphFormatSpecific(glyphsArr, gIdx);
+                        }
+                    }
+                }
+            }
             try {
                 didChange = applyUpdatesWithIntegrity(
                     doc,
@@ -5460,11 +5573,21 @@ export class PatchSyncEngine {
                     if (!isComplete) throw postApplyCompleteCheckError;
                 }
             } catch (error) {
+                if (clearedFormatSpecific && glyphNameBefore) {
+                    try {
+                        this._patchGlyphFromYDoc(glyphNameBefore);
+                    } catch {
+                        // best-effort restore on failed catch-up
+                    }
+                }
                 if (createdGlyphId)
                     this._rollbackCreatedGlyphDoc(createdGlyphId, null);
                 if (createdLayoutDocId)
                     this._rollbackCreatedLayoutDoc(createdLayoutDocId);
                 throw error;
+            }
+            if (clearedFormatSpecific && !didChange && glyphNameBefore) {
+                this._patchGlyphFromYDoc(glyphNameBefore);
             }
             this._stateLoadedDocumentIds.add(documentId);
             if (documentId === FONT_CORE_DOCUMENT_ID) {
@@ -8054,8 +8177,17 @@ export class PatchSyncEngine {
         for (const glyphId of displaced) {
             const mapped = this._glyphNameById.get(glyphId);
             if (!mapped || !remaining.has(mapped)) {
-                if (!this._hasHeldGlyphDoc(glyphId))
+                const docId = glyphDocumentId(glyphId);
+                if (!this._hasHeldGlyphDoc(glyphId)) {
                     this._forgetGlyphNameForId(glyphId);
+                } else if (
+                    this._isTombstonedGlyphDocument(docId) &&
+                    !this._glyphHasRetainedLocalState(glyphId, mapped) &&
+                    !this.hasGlyphCatchUp(docId) &&
+                    !this.isDocumentIdBroken(docId)
+                ) {
+                    this._teardownGlyphShard(glyphId);
+                }
             }
         }
     }
@@ -14259,10 +14391,20 @@ export class PatchSyncEngine {
                     }
                 }
                 if (allExistingRustSlots) {
-                    reorderedInRust = reorderRustGlyphs(
-                        fontRecord.glyphs,
-                        keepIndices
-                    );
+                    const currentLen = Array.isArray(fontRecord.glyphs)
+                        ? fontRecord.glyphs.length
+                        : -1;
+                    if (
+                        keepIndices.length === currentLen &&
+                        keepIndices.every((idx, i) => idx === i)
+                    ) {
+                        reorderedInRust = true;
+                    } else {
+                        reorderedInRust = reorderRustGlyphs(
+                            fontRecord.glyphs,
+                            keepIndices
+                        );
+                    }
                 }
             }
             if (!reorderedInRust) fontRecord.glyphs = nextGlyphs;

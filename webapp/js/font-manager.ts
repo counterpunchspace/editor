@@ -22,7 +22,10 @@ import {
     unwrapRustDocProxiesForStructuredClone
 } from './rust-doc-store';
 import { get_glyph_order } from './opentype-table-reader';
-import { prepareCompileFilters } from './compile-filter-host';
+import {
+    prepareCompileFilters,
+    type PreparedCompileFiltersResult
+} from './compile-filter-host';
 import { callSourceWasmOp } from './source-wasm-ops';
 import type { Babelfont } from './babelfont';
 import { designspaceToUserspace } from './locations';
@@ -33,6 +36,7 @@ import {
     DecomposedAffineTransform,
     FIP001_BOOLEAN_KEY,
     FIP001_BOOLEAN_SUBTRACTION,
+    parseFeatureVariationGlyphName,
     GLYPHS_ATTR_KEY,
     pathHasSubtractionFlag,
     withSuppressedModelRecording,
@@ -3735,15 +3739,20 @@ class FontManager {
             ...(activeGlyphName ? [activeGlyphName] : [])
         ]);
     }
+    private unwrapAuthoringGlyphName(
+        name: string | null | undefined
+    ): string | null {
+        if (!name || name === 'undefined') return null;
+        return parseFeatureVariationGlyphName(name)?.baseName ?? name;
+    }
     getActiveEditorGlyphName(): string | null {
         const outlineEditor = window.glyphCanvas?.outlineEditor;
         if (!outlineEditor?.active) return null;
-        const name =
+        return this.unwrapAuthoringGlyphName(
             outlineEditor.currentGlyphName ||
-            window.glyphCanvas?.getCurrentGlyphName?.() ||
-            null;
-        if (!name || name === 'undefined') return null;
-        return name;
+                window.glyphCanvas?.getCurrentGlyphName?.() ||
+                null
+        );
     }
     notifyActiveEditorGlyphRoom(): void {
         if (typeof window === 'undefined' || !window.dispatchEvent) return;
@@ -4171,6 +4180,16 @@ class FontManager {
     ensureSparseHydrationForCompile(
         textOverride?: string,
         explicitGlyphNames?: string[]
+    ): Promise<void> {
+        const work = this._ensureSparseHydrationForCompileFast(
+            textOverride,
+            explicitGlyphNames
+        );
+        return work ?? Promise.resolve();
+    }
+    private _ensureSparseHydrationForCompileFast(
+        textOverride?: string,
+        explicitGlyphNames?: string[]
     ): void | Promise<void> {
         if (!this.isHydrationSparse()) return;
         const isLocal = this.localSparseHydrator?.isActive() === true;
@@ -4190,10 +4209,11 @@ class FontManager {
                 !plugin.activeAssetId)
         )
             return;
-        const currentGlyphName =
+        const currentGlyphName = this.unwrapAuthoringGlyphName(
             window.glyphCanvas?.outlineEditor?.currentGlyphName ||
-            window.glyphCanvas?.getCurrentGlyphName?.() ||
-            null;
+                window.glyphCanvas?.getCurrentGlyphName?.() ||
+                null
+        );
         const text =
             typeof textOverride === 'string' && textOverride.length > 0
                 ? textOverride
@@ -4771,9 +4791,11 @@ class FontManager {
             (isMouseDragSource || isKeyboardSource) &&
             !forceFullWorkerCompileAtStart;
         const activeDirtyGlyphName = shouldPrepareIncrementalDrawingUpdate
-            ? window.glyphCanvas?.outlineEditor?.currentGlyphName ||
-              window.glyphCanvas?.getCurrentGlyphName?.() ||
-              null
+            ? this.unwrapAuthoringGlyphName(
+                  window.glyphCanvas?.outlineEditor?.currentGlyphName ||
+                      window.glyphCanvas?.getCurrentGlyphName?.() ||
+                      null
+              )
             : null;
         const activeDirtyDrawingId = shouldPrepareIncrementalDrawingUpdate
             ? window.glyphCanvas?.outlineEditor?.selectedDrawingId || null
@@ -4886,10 +4908,11 @@ class FontManager {
                 !isLiveDragPreviewRequest &&
                 !alreadyCheckedSparseInRecompile
             ) {
-                await this.ensureSparseHydrationForCompile(
+                const sparseWork = this._ensureSparseHydrationForCompileFast(
                     resolvedText,
                     subsetGlyphs
                 );
+                if (sparseWork) await sparseWork;
                 if (isSupersededSession()) return this.editingFont;
             }
             // Compute layout closure subset
@@ -4944,9 +4967,10 @@ class FontManager {
                     glyphsToInclude
                 );
             }
-            const activeEditedGlyphName =
+            const activeEditedGlyphName = this.unwrapAuthoringGlyphName(
                 window.glyphCanvas?.outlineEditor?.currentGlyphName ||
-                window.glyphCanvas?.getCurrentGlyphName?.();
+                    window.glyphCanvas?.getCurrentGlyphName?.()
+            );
             if (
                 activeEditedGlyphName &&
                 !glyphsToInclude.includes(activeEditedGlyphName)
@@ -5047,21 +5071,22 @@ class FontManager {
                     ? 'full'
                     : plan.compilationMode;
                 const optionOverrides = plan.optionOverrides;
-                const compileFilters = optionOverrides?.skip_features
-                    ? {
-                          drawingUpdates: [] as Array<{
-                              glyphName: string;
-                              layerId: string;
-                              layerData: unknown;
-                          }>,
-                          features: ''
-                      }
-                    : await prepareCompileFilters(subsetForCompile ?? null, {
-                          bypassChangeVersionCache:
-                              dragActiveAtRequest ||
-                              dataFreshnessModeAtRequest ===
-                                  'live-drag-worker-preview'
-                      });
+                const compileFiltersWork:
+                    | PreparedCompileFiltersResult
+                    | Promise<PreparedCompileFiltersResult> =
+                    optionOverrides?.skip_features
+                        ? { drawingUpdates: [], features: '' }
+                        : prepareCompileFilters(subsetForCompile ?? null, {
+                              bypassChangeVersionCache:
+                                  dragActiveAtRequest ||
+                                  dataFreshnessModeAtRequest ===
+                                      'live-drag-worker-preview'
+                          });
+                const compileFilters: PreparedCompileFiltersResult =
+                    typeof (compileFiltersWork as PromiseLike<unknown>)?.then ===
+                    'function'
+                        ? await compileFiltersWork
+                        : (compileFiltersWork as PreparedCompileFiltersResult);
                 if (isSupersededSession()) return this.editingFont;
                 if (!optionOverrides?.skip_features) {
                     fontCompilation.setCompileFeatureOverlay(
@@ -5604,7 +5629,8 @@ class FontManager {
         const textBuffer = this.resolveEditingTextForCompile(
             this.currentText || ''
         );
-        const sparseHydrationWork = this.ensureSparseHydrationForCompile();
+        const sparseHydrationWork =
+            this._ensureSparseHydrationForCompileFast();
         if (sparseHydrationWork) await sparseHydrationWork;
         if (isSupersededSession())
             return Boolean(this.currentFont?.needsRecompile);
@@ -5624,8 +5650,6 @@ class FontManager {
         }
         if (subsetGlyphs.length > 0) {
             subsetGlyphs = this.constrainSubsetToHydratedGlyphs(subsetGlyphs);
-            this.updateEditingSubsetSnapshot(subsetGlyphs);
-            this.notifyActiveEditorGlyphRoom();
         } else if (!isOutlineIncrementalChange) {
             subsetGlyphs = this.constrainSubsetToHydratedGlyphs(
                 window.glyphCanvas?.textRunEditor?.glyphNameBuffer || []
@@ -6985,11 +7009,12 @@ class FontManager {
             options?.explicitDrawingData
         );
         const glyphNameList = Array.from(glyphNames);
-        const sourceGlyphName =
+        const sourceGlyphName = this.unwrapAuthoringGlyphName(
             window.glyphCanvas?.outlineEditor?.currentGlyphName ||
-            window.glyphCanvas?.getCurrentGlyphName?.() ||
-            glyphNameList[0] ||
-            null;
+                window.glyphCanvas?.getCurrentGlyphName?.() ||
+                glyphNameList[0] ||
+                null
+        );
         const sourceDrawing =
             preferredDrawingId && sourceGlyphName
                 ? currentFont.fontModel

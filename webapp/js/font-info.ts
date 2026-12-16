@@ -441,46 +441,14 @@ interface CustomOTGroupConfig {
 }
 
 const FONTINFO_SECTIONS: FontInfoSectionConfig[] = [
-    {
-        id: 'general',
-        label: 'General',
-        usesSearch: false
-    },
-    {
-        id: 'names',
-        label: 'Names',
-        usesSearch: false
-    },
-    {
-        id: 'axes',
-        label: 'Axes',
-        usesSearch: false
-    },
-    {
-        id: 'masters',
-        label: 'Stations',
-        usesSearch: false
-    },
-    {
-        id: 'instances',
-        label: 'Instances',
-        usesSearch: false
-    },
-    {
-        id: 'custom_ot_values',
-        label: 'Custom OT Values',
-        usesSearch: false
-    },
-    {
-        id: 'features',
-        label: 'Features',
-        usesSearch: true
-    },
-    {
-        id: 'compile_filters',
-        label: 'Compile Filters',
-        usesSearch: false
-    }
+    { id: 'general', label: 'General', usesSearch: false },
+    { id: 'names', label: 'Names', usesSearch: false },
+    { id: 'axes', label: 'Axes', usesSearch: false },
+    { id: 'masters', label: 'Stations', usesSearch: false },
+    { id: 'instances', label: 'Instances', usesSearch: false },
+    { id: 'custom_ot_values', label: 'Custom OT Values', usesSearch: false },
+    { id: 'features', label: 'Features', usesSearch: true },
+    { id: 'compile_filters', label: 'Compile Filters', usesSearch: false }
 ];
 
 /** What fontc writes when a name field is empty, worked out from the font. */
@@ -493,6 +461,22 @@ interface NameFallbackContext {
     postscriptName: string;
 }
 
+const nameField = (
+    key: FontNameFieldKey,
+    label: string,
+    nameId: number,
+    extra?: Omit<FontNameFieldConfig, 'key' | 'label' | 'nameId'>
+): FontNameFieldConfig => ({ key, label, nameId, ...extra });
+
+const otField = (
+    key: CustomOTFieldKey,
+    label: string,
+    kind: CustomOTFieldConfig['kind'],
+    placeholder: string,
+    helperText: string,
+    extra?: Pick<CustomOTFieldConfig, 'exactLength' | 'bits'>
+): CustomOTFieldConfig => ({ key, label, kind, placeholder, helperText, ...extra });
+
 // Name IDs and fallbacks follow babelfont's fontir bridge
 // (convertors/fontir/static_metadata.rs) and fontir's NameBuilder.
 const FONT_NAME_GROUPS: FontNameGroupConfig[] = [
@@ -501,44 +485,29 @@ const FONT_NAME_GROUPS: FontNameGroupConfig[] = [
         description:
             'How apps list the font and group it with its styles. The compiler builds name IDs 1 and 2 itself, so they can differ from what you type here.',
         fields: [
-            {
-                key: 'family_name',
-                label: 'Family Name',
-                nameId: 1,
+            nameField('family_name', 'Family Name', 1, {
                 placeholder: () => 'Required',
                 note: (context) =>
                     `Name ID 1 is this name plus the default station’s name, without a trailing Regular, Bold or Italic: “${context.computedFamilyName}”.`
-            },
-            {
-                key: 'preferred_subfamily_name',
-                label: 'Subfamily Name',
-                nameId: 2,
+            }),
+            nameField('preferred_subfamily_name', 'Subfamily Name', 2, {
                 note: () =>
                     'The compiler always writes Regular, Italic, Bold or Bold Italic here, from the style flags. This field only adds translations of that value.'
-            },
-            {
-                key: 'typographic_family',
-                label: 'Typographic Family',
-                nameId: 16,
+            }),
+            nameField('typographic_family', 'Typographic Family', 16, {
                 placeholder: (context) => context.typographicFamily,
                 note: () =>
                     'Left out of the font when it repeats name IDs 1 and 2, unless you type it.'
-            },
-            {
-                key: 'typographic_subfamily',
-                label: 'Typographic Subfamily',
-                nameId: 17,
+            }),
+            nameField('typographic_subfamily', 'Typographic Subfamily', 17, {
                 placeholder: (context) => context.typographicSubfamily,
                 note: () =>
                     'Empty: the default station’s name. Left out of the font when it repeats name IDs 1 and 2, unless you type it.'
-            },
-            {
-                key: 'full_name',
-                label: 'Full Name',
-                nameId: 4,
+            }),
+            nameField('full_name', 'Full Name', 4, {
                 placeholder: (context) =>
                     `${context.typographicFamily} ${context.typographicSubfamily}`
-            }
+            })
         ]
     },
     {
@@ -546,45 +515,36 @@ const FONT_NAME_GROUPS: FontNameGroupConfig[] = [
         description:
             'Machine-readable names. Leave them empty to have the compiler build them from the names above.',
         fields: [
-            {
-                key: 'version',
-                label: 'Version String',
-                nameId: 5,
+            nameField('version', 'Version String', 5, {
                 placeholder: (context) => context.version,
                 note: () =>
                     'The compiler adds “;fontc” and its own version to this name, typed or not.'
-            },
-            {
-                key: 'postscript_name',
-                label: 'PostScript Name',
-                nameId: 6,
+            }),
+            nameField('postscript_name', 'PostScript Name', 6, {
                 placeholder: (context) => context.postscriptName,
                 note: () =>
                     'A typed value is written as is. Use letters, digits and hyphens only, with no spaces.'
-            },
-            {
-                key: 'variations_postscript_name_prefix',
-                label: 'Variations PostScript Name Prefix',
-                nameId: 25,
-                note: () => 'Not written when empty.'
-            },
-            {
-                key: 'unique_id',
-                label: 'Unique ID',
-                nameId: 3,
+            }),
+            nameField(
+                'variations_postscript_name_prefix',
+                'Variations PostScript Name Prefix',
+                25,
+                { note: () => 'Not written when empty.' }
+            ),
+            nameField('unique_id', 'Unique ID', 3, {
                 placeholder: (context) =>
                     `${context.version.replace(/^Version /, '')};${context.vendor};${context.postscriptName}`
-            }
+            })
         ]
     },
     {
         title: 'Credits',
         description: 'Who made the font. Each field is written only when set.',
         fields: [
-            { key: 'designer', label: 'Designer', nameId: 9 },
-            { key: 'designer_url', label: 'Designer URL', nameId: 12 },
-            { key: 'manufacturer', label: 'Manufacturer', nameId: 8 },
-            { key: 'manufacturer_url', label: 'Manufacturer URL', nameId: 11 }
+            nameField('designer', 'Designer', 9),
+            nameField('designer_url', 'Designer URL', 12),
+            nameField('manufacturer', 'Manufacturer', 8),
+            nameField('manufacturer_url', 'Manufacturer URL', 11)
         ]
     },
     {
@@ -592,15 +552,10 @@ const FONT_NAME_GROUPS: FontNameGroupConfig[] = [
         description:
             'Shown in licensing dialogs. Each field is written only when set.',
         fields: [
-            {
-                key: 'copyright',
-                label: 'Copyright',
-                nameId: 0,
-                multiline: true
-            },
-            { key: 'trademark', label: 'Trademark', nameId: 7 },
-            { key: 'license', label: 'License', nameId: 13, multiline: true },
-            { key: 'license_url', label: 'License URL', nameId: 14 }
+            nameField('copyright', 'Copyright', 0, { multiline: true }),
+            nameField('trademark', 'Trademark', 7),
+            nameField('license', 'License', 13, { multiline: true }),
+            nameField('license_url', 'License URL', 14)
         ]
     },
     {
@@ -608,18 +563,8 @@ const FONT_NAME_GROUPS: FontNameGroupConfig[] = [
         description:
             'Used by font managers. Each field is written only when set.',
         fields: [
-            {
-                key: 'description',
-                label: 'Description',
-                nameId: 10,
-                multiline: true
-            },
-            {
-                key: 'sample_text',
-                label: 'Sample Text',
-                nameId: 19,
-                multiline: true
-            }
+            nameField('description', 'Description', 10, { multiline: true }),
+            nameField('sample_text', 'Sample Text', 19, { multiline: true })
         ]
     },
     {
@@ -627,28 +572,13 @@ const FONT_NAME_GROUPS: FontNameGroupConfig[] = [
         description:
             'Only needed for older apps or specific platforms. Each field is written only when set.',
         fields: [
-            {
-                key: 'compatible_full_name',
-                label: 'Compatible Full Name',
-                nameId: 18
-            },
-            {
-                key: 'postscript_cid_name',
-                label: 'PostScript CID Name',
-                nameId: 20
-            },
-            {
-                key: 'wws_family_name',
-                label: 'WWS Family Name',
-                nameId: 21,
+            nameField('compatible_full_name', 'Compatible Full Name', 18),
+            nameField('postscript_cid_name', 'PostScript CID Name', 20),
+            nameField('wws_family_name', 'WWS Family Name', 21, {
                 note: () =>
                     'When set, the compiler also turns on the WWS style flag (fsSelection bit 8).'
-            },
-            {
-                key: 'wws_subfamily_name',
-                label: 'WWS Subfamily Name',
-                nameId: 22
-            }
+            }),
+            nameField('wws_subfamily_name', 'WWS Subfamily Name', 22)
         ]
     }
 ];
@@ -661,75 +591,71 @@ const CUSTOM_OT_GROUPS: CustomOTGroupConfig[] = [
         description:
             'Global rendering values. Empty fields use the compiler’s defaults.',
         fields: [
-            {
-                key: 'head_flags',
-                label: 'Flags',
-                kind: 'integer',
-                placeholder: 'Default 3',
-                helperText:
-                    'head.flags. Empty: 3. The compiler always sets bit 1.',
-                bits: [
-                    [0, 'Baseline at y = 0'],
-                    [1, 'Left sidebearing at x = 0'],
-                    [3, 'Scale with whole-pixel sizes'],
-                    [11, 'Font data is lossless'],
-                    [13, 'Optimized for ClearType']
-                ]
-            },
-            {
-                key: 'head_lowest_rec_ppem',
-                label: 'Smallest readable size',
-                kind: 'integer',
-                placeholder: 'Default 6',
-                helperText: 'head.lowestRecPPEM, in pixels per em. Empty: 6.'
-            }
+            otField(
+                'head_flags',
+                'Flags',
+                'integer',
+                'Default 3',
+                'head.flags. Empty: 3. The compiler always sets bit 1.',
+                {
+                    bits: [
+                        [0, 'Baseline at y = 0'],
+                        [1, 'Left sidebearing at x = 0'],
+                        [3, 'Scale with whole-pixel sizes'],
+                        [11, 'Font data is lossless'],
+                        [13, 'Optimized for ClearType']
+                    ]
+                }
+            ),
+            otField(
+                'head_lowest_rec_ppem',
+                'Smallest readable size',
+                'integer',
+                'Default 6',
+                'head.lowestRecPPEM, in pixels per em. Empty: 6.'
+            )
         ]
     },
     {
         title: 'Classification (OS/2)',
         description: 'How apps sort the font and match it to other styles.',
         fields: [
-            {
-                key: 'os2_us_weight_class',
-                label: 'Weight class',
-                kind: 'integer',
-                placeholder: 'Default 400',
-                helperText:
-                    'usWeightClass, such as 400 Regular or 700 Bold. A font with a wght axis always gets the axis default instead.'
-            },
-            {
-                key: 'os2_us_width_class',
-                label: 'Width class',
-                kind: 'integer',
-                placeholder: 'Default 5',
-                helperText:
-                    'usWidthClass from 1 to 9, where 5 is normal. A font with a wdth axis always gets the class nearest the axis default instead.'
-            },
-            {
-                key: 'os2_family_class',
-                label: 'Family class',
-                kind: 'integer',
-                placeholder: 'Default 0',
-                helperText:
-                    'sFamilyClass: class in the high byte, subclass in the low byte. Empty: 0, no classification.'
-            },
-            {
-                key: 'os2_panose',
-                label: 'PANOSE',
-                kind: 'number-list',
-                exactLength: 10,
-                placeholder: '0, 0, 0, 0, 0, 0, 0, 0, 0, 0',
-                helperText:
-                    'Ten numbers in order, separated by commas. Empty: all 0, which means “any”.'
-            },
-            {
-                key: 'os2_vendor_id',
-                label: 'Vendor ID',
-                kind: 'string',
-                placeholder: 'Four-character vendor code, e.g. ABCD',
-                helperText:
-                    'achVendID, your four-character vendor code. Empty: NONE. The unique ID (name ID 3) uses it too.'
-            }
+            otField(
+                'os2_us_weight_class',
+                'Weight class',
+                'integer',
+                'Default 400',
+                'usWeightClass, such as 400 Regular or 700 Bold. A font with a wght axis always gets the axis default instead.'
+            ),
+            otField(
+                'os2_us_width_class',
+                'Width class',
+                'integer',
+                'Default 5',
+                'usWidthClass from 1 to 9, where 5 is normal. A font with a wdth axis always gets the class nearest the axis default instead.'
+            ),
+            otField(
+                'os2_family_class',
+                'Family class',
+                'integer',
+                'Default 0',
+                'sFamilyClass: class in the high byte, subclass in the low byte. Empty: 0, no classification.'
+            ),
+            otField(
+                'os2_panose',
+                'PANOSE',
+                'number-list',
+                '0, 0, 0, 0, 0, 0, 0, 0, 0, 0',
+                'Ten numbers in order, separated by commas. Empty: all 0, which means “any”.',
+                { exactLength: 10 }
+            ),
+            otField(
+                'os2_vendor_id',
+                'Vendor ID',
+                'string',
+                'Four-character vendor code, e.g. ABCD',
+                'achVendID, your four-character vendor code. Empty: NONE. The unique ID (name ID 3) uses it too.'
+            )
         ]
     },
     {
@@ -737,138 +663,74 @@ const CUSTOM_OT_GROUPS: CustomOTGroupConfig[] = [
         description:
             'Tick the bits you want, or type the number. Empty fields use the compiler’s defaults.',
         fields: [
-            {
-                key: 'os2_fs_type',
-                label: 'Embedding (fsType)',
-                kind: 'integer',
-                placeholder: 'Default 0',
-                helperText:
-                    'Embedding permissions. Empty: 0, installable embedding with no restrictions.',
-                bits: [
-                    [1, 'Restricted license embedding'],
-                    [2, 'Preview and print embedding'],
-                    [3, 'Editable embedding'],
-                    [8, 'No subsetting'],
-                    [9, 'Bitmap embedding only']
-                ]
-            },
-            {
-                key: 'os2_fs_selection',
-                label: 'Style flags (fsSelection)',
-                kind: 'integer',
-                placeholder: 'Automatic',
-                helperText:
-                    'Italic, Bold or Regular set here replace the style the compiler works out from the italic angle and the default station’s name; that style also gives name ID 2. Other bits are written as set. The WWS bit is added when WWS Family Name is set.',
-                bits: [
-                    [0, 'Italic'],
-                    [5, 'Bold'],
-                    [6, 'Regular'],
-                    [7, 'Use typo metrics for line spacing'],
-                    [8, 'Names follow the WWS model'],
-                    [9, 'Oblique']
-                ]
-            }
+            otField(
+                'os2_fs_type',
+                'Embedding (fsType)',
+                'integer',
+                'Default 0',
+                'Embedding permissions. Empty: 0, installable embedding with no restrictions.',
+                {
+                    bits: [
+                        [1, 'Restricted license embedding'],
+                        [2, 'Preview and print embedding'],
+                        [3, 'Editable embedding'],
+                        [8, 'No subsetting'],
+                        [9, 'Bitmap embedding only']
+                    ]
+                }
+            ),
+            otField(
+                'os2_fs_selection',
+                'Style flags (fsSelection)',
+                'integer',
+                'Automatic',
+                'Italic, Bold or Regular set here replace the style the compiler works out from the italic angle and the default station’s name; that style also gives name ID 2. Other bits are written as set. The WWS bit is added when WWS Family Name is set.',
+                {
+                    bits: [
+                        [0, 'Italic'],
+                        [5, 'Bold'],
+                        [6, 'Regular'],
+                        [7, 'Use typo metrics for line spacing'],
+                        [8, 'Names follow the WWS model'],
+                        [9, 'Oblique']
+                    ]
+                }
+            )
         ]
     },
     {
         title: 'Coverage (OS/2)',
         description:
             'Leave all six empty to have the compiler compute them from the encoded characters. If you set any Unicode range, all four are used and empty ones count as 0; the same applies to the two code page ranges.',
-        fields: [
-            {
-                key: 'os2_unicode_range1',
-                label: 'Unicode Range 1',
-                kind: 'integer',
-                placeholder: 'Computed',
-                helperText: 'ulUnicodeRange1, bits 0–31.'
-            },
-            {
-                key: 'os2_unicode_range2',
-                label: 'Unicode Range 2',
-                kind: 'integer',
-                placeholder: 'Computed',
-                helperText: 'ulUnicodeRange2, bits 32–63.'
-            },
-            {
-                key: 'os2_unicode_range3',
-                label: 'Unicode Range 3',
-                kind: 'integer',
-                placeholder: 'Computed',
-                helperText: 'ulUnicodeRange3, bits 64–95.'
-            },
-            {
-                key: 'os2_unicode_range4',
-                label: 'Unicode Range 4',
-                kind: 'integer',
-                placeholder: 'Computed',
-                helperText: 'ulUnicodeRange4, bits 96–127.'
-            },
-            {
-                key: 'os2_code_page_range1',
-                label: 'Code Page Range 1',
-                kind: 'integer',
-                placeholder: 'Computed',
-                helperText: 'ulCodePageRange1, bits 0–31.'
-            },
-            {
-                key: 'os2_code_page_range2',
-                label: 'Code Page Range 2',
-                kind: 'integer',
-                placeholder: 'Computed',
-                helperText: 'ulCodePageRange2, bits 32–63.'
-            }
-        ]
+        fields: (
+            [
+                ['os2_unicode_range1', 'Unicode Range 1', 'ulUnicodeRange1, bits 0–31.'],
+                ['os2_unicode_range2', 'Unicode Range 2', 'ulUnicodeRange2, bits 32–63.'],
+                ['os2_unicode_range3', 'Unicode Range 3', 'ulUnicodeRange3, bits 64–95.'],
+                ['os2_unicode_range4', 'Unicode Range 4', 'ulUnicodeRange4, bits 96–127.'],
+                ['os2_code_page_range1', 'Code Page Range 1', 'ulCodePageRange1, bits 0–31.'],
+                ['os2_code_page_range2', 'Code Page Range 2', 'ulCodePageRange2, bits 32–63.']
+            ] as const
+        ).map(([key, label, helper]) =>
+            otField(key, label, 'integer', 'Computed', helper)
+        )
     },
     {
         title: 'PostScript hinting (CFF)',
         description:
             'The compiler writes TrueType outlines only, with no CFF table, so these values have no effect on the compiled font. They stay in the source and in UFO files.',
-        fields: [
-            {
-                key: 'cff_blue_values',
-                label: 'BlueValues',
-                kind: 'number-list',
-                placeholder: '-15, 0, 500, 515, 700, 715',
-                helperText:
-                    'Alignment zones as bottom and top pairs, separated by commas.'
-            },
-            {
-                key: 'cff_other_blues',
-                label: 'OtherBlues',
-                kind: 'number-list',
-                placeholder: '-250, -235',
-                helperText: 'More zones below the baseline, in pairs.'
-            },
-            {
-                key: 'cff_family_blues',
-                label: 'FamilyBlues',
-                kind: 'number-list',
-                placeholder: '0, 15, 500, 515',
-                helperText: 'Zones shared by the family, in pairs.'
-            },
-            {
-                key: 'cff_family_other_blues',
-                label: 'FamilyOtherBlues',
-                kind: 'number-list',
-                placeholder: '-250, -235',
-                helperText:
-                    'Zones below the baseline shared by the family, in pairs.'
-            },
-            {
-                key: 'cff_stem_snap_h',
-                label: 'StemSnapH',
-                kind: 'number-list',
-                placeholder: '80, 120',
-                helperText: 'Common horizontal stem thicknesses.'
-            },
-            {
-                key: 'cff_stem_snap_v',
-                label: 'StemSnapV',
-                kind: 'number-list',
-                placeholder: '80, 120',
-                helperText: 'Common vertical stem thicknesses.'
-            }
-        ]
+        fields: (
+            [
+                ['cff_blue_values', 'BlueValues', '-15, 0, 500, 515, 700, 715', 'Alignment zones as bottom and top pairs, separated by commas.'],
+                ['cff_other_blues', 'OtherBlues', '-250, -235', 'More zones below the baseline, in pairs.'],
+                ['cff_family_blues', 'FamilyBlues', '0, 15, 500, 515', 'Zones shared by the family, in pairs.'],
+                ['cff_family_other_blues', 'FamilyOtherBlues', '-250, -235', 'Zones below the baseline shared by the family, in pairs.'],
+                ['cff_stem_snap_h', 'StemSnapH', '80, 120', 'Common horizontal stem thicknesses.'],
+                ['cff_stem_snap_v', 'StemSnapV', '80, 120', 'Common vertical stem thicknesses.']
+            ] as const
+        ).map(([key, label, placeholder, helper]) =>
+            otField(key, label, 'number-list', placeholder, helper)
+        )
     }
 ];
 
@@ -5187,18 +5049,11 @@ class FontInfoManager {
             ? undefined
             : topologyGate.reason || 'Stations cannot be changed right now.';
         this.renderRecordsTab({
+            ...this.recordSelectionAccessors('station'),
             container: this.stationsFieldsContainer,
             title: 'Stations',
             emptyMessage: 'No stations defined.',
             records: stations,
-            getSelectedIndex: () => this.selectedStationIndex,
-            setSelectedIndex: (i) => {
-                this.selectedStationIndex = i;
-            },
-            getSelectedIndices: () => this.selectedStationIndices,
-            setSelectedIndices: (s) => {
-                this.selectedStationIndices = s;
-            },
             getSummary: (index) => this.getRecordListSummary('station', index),
             dragController: this.stationDragController,
             onAdd: () => this.addStationRecord(),
@@ -5276,6 +5131,30 @@ class FontInfoManager {
             }
         });
     }
+    private recordSelectionAccessors(kind: 'station' | 'instance' | 'axis') {
+        const indexKey =
+            kind === 'station'
+                ? 'selectedStationIndex'
+                : kind === 'instance'
+                  ? 'selectedInstanceIndex'
+                  : 'selectedAxisIndex';
+        const indicesKey =
+            kind === 'station'
+                ? 'selectedStationIndices'
+                : kind === 'instance'
+                  ? 'selectedInstanceIndices'
+                  : 'selectedAxisIndices';
+        return {
+            getSelectedIndex: () => this[indexKey],
+            setSelectedIndex: (i: number) => {
+                this[indexKey] = i;
+            },
+            getSelectedIndices: () => this[indicesKey],
+            setSelectedIndices: (s: Set<number>) => {
+                this[indicesKey] = s;
+            }
+        };
+    }
     private renderInstancesContent() {
         if (!this.instancesFieldsContainer) return;
         const font = window.currentFontModel ?? undefined;
@@ -5283,18 +5162,11 @@ class FontInfoManager {
         this.renderedInstanceListSignature =
             this.getRecordListStructureSignature(instances, 'id');
         this.renderRecordsTab({
+            ...this.recordSelectionAccessors('instance'),
             container: this.instancesFieldsContainer,
             title: 'Instances',
             emptyMessage: 'No instances defined.',
             records: instances,
-            getSelectedIndex: () => this.selectedInstanceIndex,
-            setSelectedIndex: (i) => {
-                this.selectedInstanceIndex = i;
-            },
-            getSelectedIndices: () => this.selectedInstanceIndices,
-            setSelectedIndices: (s) => {
-                this.selectedInstanceIndices = s;
-            },
             getSummary: (index) => this.getRecordListSummary('instance', index),
             dragController: this.instanceDragController,
             onAdd: () => this.addInstanceRecord(),
@@ -5349,18 +5221,11 @@ class FontInfoManager {
             'tag'
         );
         this.renderRecordsTab({
+            ...this.recordSelectionAccessors('axis'),
             container: this.axesFieldsContainer,
             title: 'Axes',
             emptyMessage: 'No axes defined.',
             records: axes,
-            getSelectedIndex: () => this.selectedAxisIndex,
-            setSelectedIndex: (i) => {
-                this.selectedAxisIndex = i;
-            },
-            getSelectedIndices: () => this.selectedAxisIndices,
-            setSelectedIndices: (s) => {
-                this.selectedAxisIndices = s;
-            },
             getSummary: (index) => this.getAxisListSummary(index),
             dragController: this.axisDragController,
             onAdd: () => this.addAxisRecord(),

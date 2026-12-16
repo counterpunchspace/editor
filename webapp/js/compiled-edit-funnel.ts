@@ -158,13 +158,20 @@ export async function processCommittedEdit(
         dataFreshnessMode: COMMITTED_DATA_FRESHNESS_MODE
     };
 
+    const canForceTrigger =
+        typeof window.autoCompileManager?.forceTrigger === 'function';
+    const shouldTriggerNow = Boolean(
+        options?.triggerNow ?? options?.forceTrigger
+    );
+    const shouldSkipDeferredFull = Boolean(
+        options?.skipDeferredFull ?? options?.forceTrigger
+    );
+
     // Request the editing compile.
     fm.currentFont.requestRecompileWithoutDataChange({ compileContext });
     fm.clearEditingCompileContext?.();
     window.autoCompileManager?.checkAndSchedule?.();
 
-    const canForceTrigger =
-        typeof window.autoCompileManager?.forceTrigger === 'function';
     const getAutoCompileStatus = () =>
         window.autoCompileManager?.getStatus?.() as
             | {
@@ -184,13 +191,6 @@ export async function processCommittedEdit(
     const completionWait = shouldWaitForCompletion
         ? waitForEditingFontRevision(targetRevision)
         : null;
-
-    const shouldTriggerNow = Boolean(
-        options?.triggerNow ?? options?.forceTrigger
-    );
-    const shouldSkipDeferredFull = Boolean(
-        options?.skipDeferredFull ?? options?.forceTrigger
-    );
 
     // Trigger immediate compile for local commits, remote, undo, redo; await
     // forceTrigger only when waitForCompletion is requested.

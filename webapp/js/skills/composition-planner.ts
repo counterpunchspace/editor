@@ -135,6 +135,57 @@ export interface PlanFont {
     composition?(name: string): readonly string[];
 }
 
+export interface CompositionPlanHostSource {
+    upm?: number;
+    stations?: ReadonlyArray<{
+        id: string;
+        metrics?: {
+            XHeight?: number;
+            CapHeight?: number;
+            Ascender?: number;
+            Descender?: number;
+            ItalicAngle?: number;
+        };
+    }>;
+    glyphs?: ReadonlyArray<{ name: string }>;
+    findGlyph(name: string): unknown;
+    _hasKnownGlyphName?(name: string): boolean;
+    _allKnownGlyphNames?(): Iterable<string>;
+}
+
+export function createCompositionPlanHost(
+    font: CompositionPlanHostSource,
+    glyphNameForCodepoint: (codepoint: number) => string | undefined,
+    composition?: (name: string) => readonly string[]
+): PlanFont {
+    const host: PlanFont = {
+        glyphNameForCodepoint,
+        hasGlyph: (name) =>
+            Boolean(
+                font._hasKnownGlyphName
+                    ? font._hasKnownGlyphName(name)
+                    : font.findGlyph(name)
+            ),
+        stations: (font.stations || []).map((station) => ({
+            id: station.id,
+            metrics: {
+                xheight: station.metrics?.XHeight ?? 500,
+                capheight: station.metrics?.CapHeight ?? 700,
+                ascender: station.metrics?.Ascender ?? 800,
+                descender: station.metrics?.Descender ?? -200,
+                upm: font.upm ?? 1000,
+                italic_angle: station.metrics?.ItalicAngle ?? 0
+            }
+        })),
+        glyphNames: () =>
+            font._allKnownGlyphNames
+                ? [...font._allKnownGlyphNames()]
+                : (font.glyphs || []).map((glyph) => glyph.name)
+    };
+    if (composition) host.composition = composition;
+    return host;
+}
+
 export function compositionOutputSetting(value: unknown): CompositionOutput {
     if (value === 'materialized' || value === 'none') {
         return value;

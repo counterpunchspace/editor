@@ -7350,4 +7350,190 @@ describe('CloudAdapter reconnect & rebind hardening', () => {
         expect(adapter._outboundQueueState.kind).toBe('idle');
         adapter.disconnect();
     });
+
+    it('CT-51: close code 4001 refreshes credentials when refreshCredentials is set and stays terminal otherwise', async () => {
+        const noRefresh = new CloudAdapter({ assetId: 'asset-ct51-no' });
+        expect(noRefresh._getTerminalCloseDetail(4001, 'auth-failed')).toBe(
+            'Authentication failed'
+        );
+        noRefresh.disconnect();
+
+        const refreshCredentials = jest.fn(async () => ({
+            token: 'fresh-tok',
+            roomUrl: 'wss://rooms.example.com/room/asset-ct51'
+        }));
+        const adapter = new CloudAdapter({
+            assetId: 'asset-ct51',
+            refreshCredentials
+        });
+        adapter._directConnection = {
+            token: 'old-tok',
+            roomUrl: 'wss://rooms.example.com/room/asset-ct51'
+        };
+        expect(adapter._getTerminalCloseDetail(4001, 'auth-failed')).toBeNull();
+        adapter._lastClose = { code: 4001, reason: 'auth-failed', at: Date.now() };
+        jest.spyOn(adapter, '_connectWithCredentials').mockResolvedValue(
+            undefined
+        );
+        await adapter._reconnectDirectConnection();
+        expect(refreshCredentials).toHaveBeenCalledWith({
+            force: true,
+            staleToken: 'old-tok'
+        });
+        adapter.disconnect();
+    });
+
+    it('CT-52: publishCloudDocumentUpdate scopes httpPartProgress by assetId and documentId', async () => {
+        const {
+            MAX_YJS_PACKET_BYTES
+        } = require('../js/generated/collab-protocol-limits');
+        const doc = new Y.Doc({ gc: false });
+        let text = '';
+        for (let i = 0; i < MAX_YJS_PACKET_BYTES + 100_000; i += 1) {
+            text += String.fromCharCode(97 + ((i * 7919) % 26));
+        }
+        doc.getText('features').insert(0, text);
+        const update = Y.encodeStateAsUpdate(doc);
+        const envelope = makeLiveCollabMessage({
+            transactionId: 77,
+            path: 'features'
+        });
+        const {
+            planOutboundParts
+        } = require('../js/cloud-adapter-outbound-parts.ts');
+        const parts = planOutboundParts({
+            update,
+            collaborationMessage: envelope
+        });
+        expect(parts.length).toBeGreaterThan(1);
+
+        const prevFetch = global.fetch;
+        const assetCalls = { A: 0, B: 0 };
+        global.fetch = jest.fn(async (url, init) => {
+            const isA = String(url).includes('asset-A');
+            const key = isA ? 'A' : 'B';
+            assetCalls[key] += 1;
+            const reqBody = JSON.parse(init.body);
+            // Fail part 1 (2nd call) of asset-A so asset-A leaves progress at index 1.
+            if (isA && assetCalls.A === 2) {
+                return {
+                    ok: false,
+                    status: 400,
+                    headers: new Headers(),
+                    text: async () =>
+                        JSON.stringify({ code: 'broken_journal', error: 'stop' })
+                };
+            }
+            return {
+                ok: true,
+                status: 200,
+                headers: new Headers(),
+                json: async () => ({
+                    ok: true,
+                    durable: true,
+                    seq: reqBody.seq,
+                    clientTransactionId: reqBody.clientTransactionId,
+                    lastLogId: assetCalls[key]
+                }),
+                text: async () => JSON.stringify({ ok: true, durable: true })
+            };
+        });
+        try {
+            const sharedTxId = 'shared-tx-ct52';
+            const seqs = parts.map((_, i) => i + 1);
+            await expect(
+                publishCloudDocumentUpdate({
+                    assetId: 'asset-A',
+                    documentId: 'glyph:g1',
+                    roomUrl: 'wss://rooms.example.com/room/asset-A',
+                    websiteBaseUrl: 'https://counterpunch.space',
+                    token: 'tok',
+                    update,
+                    collaborationMessage: envelope,
+                    seq: 1,
+                    partSeqs: () => seqs,
+                    clientId: 'c1',
+                    clientTransactionId: sharedTxId
+                })
+            ).rejects.toThrow();
+            expect(assetCalls.A).toBe(2);
+
+            // A different asset with the exact same clientTransactionId must send ALL parts (not skip part 0).
+            const ok = await publishCloudDocumentUpdate({
+                assetId: 'asset-B',
+                documentId: 'glyph:g1',
+                roomUrl: 'wss://rooms.example.com/room/asset-B',
+                websiteBaseUrl: 'https://counterpunch.space',
+                token: 'tok',
+                update,
+                collaborationMessage: envelope,
+                seq: 1,
+                partSeqs: () => seqs,
+                clientId: 'c1',
+                clientTransactionId: sharedTxId
+            });
+            expect(ok).toBe(true);
+            expect(assetCalls.B).toBe(parts.length);
+        } finally {
+            global.fetch = prevFetch;
+            doc.destroy();
+        }
+    });
+
+    it('CT-53: CloudLiveSession._fetchFreshCredentials restores write access when upgraded from viewer to editor', async () => {
+        const { CloudLiveSession } = require('../js/cloud-live-session.ts');
+        const makeJwt = (role) => {
+            const payload = Buffer.from(JSON.stringify({ role }))
+                .toString('base64')
+                .replace(/\+/g, '-')
+                .replace(/\//g, '_')
+                .replace(/=+$/g, '');
+            return `hdr.${payload}.sig`;
+        };
+        const onWriteAccessRestored = jest.fn();
+        const session = new CloudLiveSession({
+            assetId: 'asset-ct53',
+            websiteBaseUrl: 'https://counterpunch.space',
+            token: makeJwt('viewer'),
+            roomUrl: 'wss://rooms.example.com/room/asset-ct53',
+            bridge: {},
+            refreshCredentials: async () => ({
+                token: makeJwt('editor'),
+                roomUrl: 'wss://rooms.example.com/room/asset-ct53'
+            }),
+            onWriteAccessRestored
+        });
+        session._transitionSessionLifecycle({
+            kind: 'active',
+            writeAccess: 'read-only'
+        });
+        session._reportedKeptEdits = 3;
+        const adapter = new CloudAdapter({ assetId: 'asset-ct53' });
+        adapter.cacheAssetRole('asset-ct53', 'viewer');
+        adapter._transitionOutboundQueue({ kind: 'read-only-kept', kept: 3 });
+        session._transportStates.set('font-core', {
+            kind: 'socket',
+            adapter,
+            pendingOutbox: null
+        });
+        const pumpSpy = jest
+            .spyOn(session, '_pumpHttpPublishQueue')
+            .mockImplementation(() => undefined);
+        const replaySpy = jest
+            .spyOn(session, '_replayPendingHttpWal')
+            .mockResolvedValue(undefined);
+
+        const refreshed = await session._fetchFreshCredentials();
+        expect(refreshed).toBe(true);
+        expect(session._sessionLifecycle).toEqual({
+            kind: 'active',
+            writeAccess: 'writable'
+        });
+        expect(session._reportedKeptEdits).toBe(0);
+        expect(adapter._outboundQueueState.kind).toBe('idle');
+        expect(onWriteAccessRestored).toHaveBeenCalledTimes(1);
+        expect(pumpSpy).toHaveBeenCalledTimes(1);
+        expect(replaySpy).toHaveBeenCalledTimes(1);
+        session.disconnect();
+    });
 });

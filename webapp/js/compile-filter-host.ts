@@ -936,22 +936,39 @@ function drawingUpdatesFromMap(
     return updates;
 }
 
-export async function prepareCompileFilters(
-    glyphNames: string[] | null,
-    options?: { bypassChangeVersionCache?: boolean }
-): Promise<{
+export function hasActiveCompileFilters(
+    font: unknown = currentFontModel()
+): boolean {
+    return Boolean(font && activeCompileFilterIds(font).length > 0);
+}
+
+export type PreparedCompileFiltersResult = {
     drawingUpdates: Array<{
         glyphName: string;
         layerId: string;
         layerData: unknown;
     }>;
     features: string;
-}> {
+};
+
+export function prepareCompileFilters(
+    glyphNames: string[] | null,
+    options?: { bypassChangeVersionCache?: boolean }
+): PreparedCompileFiltersResult | Promise<PreparedCompileFiltersResult> {
     const font = currentFontModel();
     const ids = activeCompileFilterIds(font);
     if (!font || ids.length === 0) {
         return { drawingUpdates: [], features: '' };
     }
+    return prepareCompileFiltersAsync(font, ids, glyphNames, options);
+}
+
+async function prepareCompileFiltersAsync(
+    font: NonNullable<ReturnType<typeof currentFontModel>>,
+    ids: string[],
+    glyphNames: string[] | null,
+    options?: { bypassChangeVersionCache?: boolean }
+): Promise<PreparedCompileFiltersResult> {
     if (
         !hasPythonGlobal(pyodide(), '_cp_compile_filters_run') &&
         typeof window.ensurePyodideReady === 'function'

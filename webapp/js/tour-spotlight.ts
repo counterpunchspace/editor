@@ -38,6 +38,7 @@ import {
     syncTourDrawingGuides
 } from './tour-drawing';
 import { delay as wait, waitForCondition } from './tour-utils';
+import { getWindowSingleton } from './loading-cursor';
 
 export { wait };
 
@@ -101,33 +102,29 @@ type SpotlightHost = {
 };
 
 function getHost(): SpotlightHost {
-    const holder = window as Window & { __tourSpotlightHost?: SpotlightHost };
-    if (!holder.__tourSpotlightHost) {
-        holder.__tourSpotlightHost = {
-            root: null,
-            svg: null,
-            maskBg: null,
-            dimmerRect: null,
-            maskPath: null,
-            hitDrawing: null,
-            tooltip: null,
-            tippy: null,
-            slide: null,
-            visible: false,
-            advancing: false,
-            previewingSampleText: false,
-            sampleTextTrackFrame: 0,
-            onContinue: null,
-            navigation: null,
-            restoring: false,
-            pendingAdvance: false,
-            resizeObserver: null,
-            listenersBound: false,
-            slideUnbind: null,
-            watchObserver: null
-        };
-    }
-    return holder.__tourSpotlightHost;
+    return getWindowSingleton<SpotlightHost>('__tourSpotlightHost', () => ({
+        root: null,
+        svg: null,
+        maskBg: null,
+        dimmerRect: null,
+        maskPath: null,
+        hitDrawing: null,
+        tooltip: null,
+        tippy: null,
+        slide: null,
+        visible: false,
+        advancing: false,
+        previewingSampleText: false,
+        sampleTextTrackFrame: 0,
+        onContinue: null,
+        navigation: null,
+        restoring: false,
+        pendingAdvance: false,
+        resizeObserver: null,
+        listenersBound: false,
+        slideUnbind: null,
+        watchObserver: null
+    }));
 }
 
 let viewShortcutsBlocked = false;
