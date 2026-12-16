@@ -639,7 +639,7 @@ export class TextRunEditor {
         this.shapeText();
 
         // Trigger font recompilation (debounced) - now glyphNameBuffer is populated
-        this.call('textchanged');
+        this.call('textchanged', { programmatic: true });
     }
 
     /**
