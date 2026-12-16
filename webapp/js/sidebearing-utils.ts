@@ -1,5 +1,3 @@
-import type { HistoryStackItem } from './change-log';
-
 export type SidebearingSide = 'left' | 'right';
 
 type SidebearingDrawingSnapshot = {
@@ -34,45 +32,6 @@ export function formatSidebearingHistoryValue(
     value: number
 ): string {
     return `${side.toUpperCase()} ${value}`;
-}
-
-export function inferSidebearingSideFromHistoryItem(
-    historyItem: HistoryStackItem | null
-): SidebearingSide | null {
-    if (!historyItem) {
-        return null;
-    }
-
-    if (historyItem.transactionLabel === 'Set LSB') {
-        return 'left';
-    }
-    if (historyItem.transactionLabel === 'Set RSB') {
-        return 'right';
-    }
-
-    for (const entry of historyItem.entries) {
-        if (entry.visualAnchorSide === 'left') {
-            return 'left';
-        }
-        if (entry.visualAnchorSide === 'right') {
-            return 'right';
-        }
-
-        for (const value of [entry.oldValue, entry.newValue]) {
-            if (typeof value !== 'string') {
-                continue;
-            }
-
-            if (value.startsWith('LEFT ')) {
-                return 'left';
-            }
-            if (value.startsWith('RIGHT ')) {
-                return 'right';
-            }
-        }
-    }
-
-    return null;
 }
 
 export function refreshLiveGlyphAdvancesWithSelectedGlyphAnchor(

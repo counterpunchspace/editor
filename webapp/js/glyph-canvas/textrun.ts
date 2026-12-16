@@ -1428,24 +1428,8 @@ export class TextRunEditor {
             this.editingFontNameToGid.size > 0 &&
             this.shapedGlyphs.length > 0
         ) {
-            const font = window.currentFontModel;
-            const seenCodepoints = new Set<number>();
-            for (const ch of inserted) {
-                const cp = ch.codePointAt(0);
-                if (cp === undefined || cp <= 0x20 || seenCodepoints.has(cp)) {
-                    continue;
-                }
-                seenCodepoints.add(cp);
-                const sourceGlyph =
-                    window.fontManager?.findCatalogGlyphByCodepoint?.(cp) ??
-                    font?.findGlyphByCodepoint?.(cp);
-                if (
-                    sourceGlyph &&
-                    sourceGlyph.exported !== false &&
-                    !this.editingFontNameToGid.has(sourceGlyph.name)
-                ) {
-                    this.typedCodepointsAwaitingCompile.add(cp);
-                }
+            for (const cp of this.collectUncompiledCodepoints(inserted)) {
+                this.typedCodepointsAwaitingCompile.add(cp);
             }
         }
         this.textBuffer =
@@ -1641,32 +1625,41 @@ export class TextRunEditor {
         return false;
     }
 
+    private collectUncompiledCodepoints(
+        text: string,
+        stopOnFirst = false
+    ): number[] {
+        const font = window.currentFontModel;
+        const seen = new Set<number>();
+        const uncompiled: number[] = [];
+        for (const ch of text) {
+            const cp = ch.codePointAt(0);
+            if (cp === undefined || cp <= 0x20 || seen.has(cp)) {
+                continue;
+            }
+            seen.add(cp);
+            const sourceGlyph =
+                window.fontManager?.findCatalogGlyphByCodepoint?.(cp) ??
+                font?.findGlyphByCodepoint?.(cp);
+            if (
+                sourceGlyph &&
+                sourceGlyph.exported !== false &&
+                !this.editingFontNameToGid.has(sourceGlyph.name)
+            ) {
+                uncompiled.push(cp);
+                if (stopOnFirst) break;
+            }
+        }
+        return uncompiled;
+    }
+
     private isAwaitingPasteCompile(): boolean {
         const text = this.textBuffer || '';
         if (!text) {
             return false;
         }
         if (this.editingFontNameToGid.size > 0) {
-            const font = window.currentFontModel;
-            const seen = new Set<number>();
-            for (const ch of text) {
-                const cp = ch.codePointAt(0);
-                if (cp === undefined || cp <= 0x20 || seen.has(cp)) {
-                    continue;
-                }
-                seen.add(cp);
-                const sourceGlyph =
-                    window.fontManager?.findCatalogGlyphByCodepoint?.(cp) ??
-                    font?.findGlyphByCodepoint?.(cp);
-                if (
-                    sourceGlyph &&
-                    sourceGlyph.exported !== false &&
-                    !this.editingFontNameToGid.has(sourceGlyph.name)
-                ) {
-                    return true;
-                }
-            }
-            return false;
+            return this.collectUncompiledCodepoints(text, true).length > 0;
         }
         return Boolean(window.fontManager?.needsEditingCompileForText?.(text));
     }

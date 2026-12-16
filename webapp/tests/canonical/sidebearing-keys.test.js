@@ -39,9 +39,6 @@ const {
 } = require('../../js/drawing-data-normalizer');
 const fontManager = require('../../js/font-manager').default;
 const {
-    inferSidebearingSideFromHistoryItem
-} = require('../../js/sidebearing-utils');
-const {
     open_font_file,
     store_font,
     interpolate_glyph,
@@ -1906,22 +1903,5 @@ describe('Sidebearing keys: component drags', () => {
         canvas.outlineEditor.applyMetricsKeysToCurrentEditedDrawing();
 
         expect(canvas.outlineEditor._metricsKeyEditedSide).toBe('left');
-    });
-});
-
-describe('Sidebearing undo metadata', () => {
-    test('inferSidebearingSideFromHistoryItem prefers explicit visualAnchorSide metadata', () => {
-        const historyItem = {
-            transactionLabel: 'Drag point',
-            entries: [
-                {
-                    oldValue: 'node 0.6: (448, 283)',
-                    newValue: 'RIGHT (NaN, NaN)',
-                    visualAnchorSide: 'left'
-                }
-            ]
-        };
-
-        expect(inferSidebearingSideFromHistoryItem(historyItem)).toBe('left');
     });
 });

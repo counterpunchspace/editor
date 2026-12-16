@@ -112,6 +112,9 @@ export interface PreviewPanelInstance {
         moved: boolean;
     } | null;
     expandedBand: ViewportFrame | null;
+    cachedCssSize: { width: number; height: number } | null;
+    cachedRootRect: { left: number; top: number; width: number; height: number } | null;
+    resizeObserver: ResizeObserver | null;
 }
 
 export type PreviewSplitState =
@@ -360,6 +363,13 @@ export class PreviewSplitController {
     private state: PreviewSplitState = { kind: 'single' };
     private lastResolvedUpm: number | null = null;
     private persistWheelTimer: ReturnType<typeof setTimeout> | null = null;
+    private containerResizeObserver: ResizeObserver | null = null;
+    private cachedStageRect: {
+        left: number;
+        top: number;
+        width: number;
+        height: number;
+    } | null = null;
     private readonly handleUnitScaleChanged = (): void => {
         this.syncPointSizeInputs();
     };
@@ -374,6 +384,24 @@ export class PreviewSplitController {
             this.handleUnitScaleChanged
         );
         window.addEventListener('fontModelSync', this.handleFontModelSync);
+        if (typeof ResizeObserver !== 'undefined' && host.container) {
+            this.containerResizeObserver = new ResizeObserver(() => {
+                this.invalidateCachedLayoutRects();
+            });
+            this.containerResizeObserver.observe(host.container);
+        }
+    }
+
+    private invalidateCachedLayoutRects(): void {
+        this.cachedStageRect = null;
+        if (this.state.kind !== 'single') {
+            this.state.panel1.cachedCssSize = null;
+            this.state.panel1.cachedRootRect = null;
+        }
+        if (this.state.kind === 'split-3') {
+            this.state.panel2.cachedCssSize = null;
+            this.state.panel2.cachedRootRect = null;
+        }
     }
 
     restore(): void {
@@ -424,6 +452,10 @@ export class PreviewSplitController {
 
     private disposePanel(panel: PreviewPanelInstance): void {
         this.endExpandedPreviewPan();
+        panel.resizeObserver?.disconnect();
+        panel.resizeObserver = null;
+        panel.cachedCssSize = null;
+        panel.cachedRootRect = null;
         panel.canvas.width = 0;
         panel.canvas.height = 0;
         panel.divider.remove();
@@ -781,6 +813,8 @@ export class PreviewSplitController {
         centerY: number,
         sharedCenter: Point,
         stageCanvas: HTMLCanvasElement,
+        stageW: number,
+        stageH: number,
         renderer: NonNullable<PreviewSplitHost['renderer']>
     ): void {
         panel.expandedBand = band;
@@ -788,6 +822,8 @@ export class PreviewSplitController {
         panel.viewport.panY = centerY + panel.viewport.scale * sharedCenter.y;
         renderer.renderPassivePreview(stageCanvas, panel.viewport, null, {
             clipRect: band,
+            cssWidth: stageW,
+            cssHeight: stageH,
             showViewportFrame: false,
             drawTopDividerLine: true
         });
@@ -799,31 +835,54 @@ export class PreviewSplitController {
         const renderer = this.host.renderer;
         if (!stageCanvas || !renderer) return;
 
-        const stageRect = stageCanvas.getBoundingClientRect();
-        const stageW =
-            (stageRect.width > 0 ? stageRect.width : stageCanvas.clientWidth) ||
-            0;
-        const stageH =
-            (stageRect.height > 0
-                ? stageRect.height
-                : stageCanvas.clientHeight) || 0;
-        if (stageW <= 0 || stageH <= 0) return;
-
-        const stageLeft = stageRect.width > 0 ? stageRect.left : 0;
-        const stageTop = stageRect.height > 0 ? stageRect.top : 0;
+        if (!this.cachedStageRect) {
+            const stageRect = stageCanvas.getBoundingClientRect();
+            const width =
+                (stageRect.width > 0
+                    ? stageRect.width
+                    : stageCanvas.clientWidth) || 0;
+            const height =
+                (stageRect.height > 0
+                    ? stageRect.height
+                    : stageCanvas.clientHeight) || 0;
+            if (width <= 0 || height <= 0) return;
+            this.cachedStageRect = {
+                left: stageRect.width > 0 ? stageRect.left : 0,
+                top: stageRect.height > 0 ? stageRect.top : 0,
+                width,
+                height
+            };
+        }
+        const {
+            left: stageLeft,
+            top: stageTop,
+            width: stageW,
+            height: stageH
+        } = this.cachedStageRect;
 
         const measurePanel = (
             panel: PreviewPanelInstance,
             minTop: number,
             fallbackTop: number
         ) => {
-            const r = panel.root.getBoundingClientRect();
-            const has = r.width > 0 && r.height > 0;
-            const top = has ? Math.max(minTop, r.top - stageTop) : fallbackTop;
+            let r = panel.cachedRootRect;
+            if (!r) {
+                const domRect = panel.root.getBoundingClientRect();
+                if (domRect.width > 0 && domRect.height > 0) {
+                    r = {
+                        left: domRect.left,
+                        top: domRect.top,
+                        width: domRect.width,
+                        height: domRect.height
+                    };
+                    panel.cachedRootRect = r;
+                }
+            }
+            const top = r ? Math.max(minTop, r.top - stageTop) : fallbackTop;
             return {
                 top,
-                centerX: has ? r.left - stageLeft + r.width / 2 : stageW / 2,
-                centerY: has
+                centerX: r ? r.left - stageLeft + r.width / 2 : stageW / 2,
+                centerY: r
                     ? r.top - stageTop + r.height / 2
                     : top + (stageH - top) / 2
             };
@@ -846,6 +905,8 @@ export class PreviewSplitController {
                 m1.centerY,
                 sharedCenter,
                 stageCanvas,
+                stageW,
+                stageH,
                 renderer
             );
             this.renderExpandedBand(
@@ -855,6 +916,8 @@ export class PreviewSplitController {
                 m2.centerY,
                 sharedCenter,
                 stageCanvas,
+                stageW,
+                stageH,
                 renderer
             );
             return;
@@ -867,6 +930,8 @@ export class PreviewSplitController {
             m1.centerY,
             sharedCenter,
             stageCanvas,
+            stageW,
+            stageH,
             renderer
         );
     }
@@ -879,7 +944,7 @@ export class PreviewSplitController {
         renderer: NonNullable<PreviewSplitHost['renderer']>
     ): { width: number; height: number } {
         panel.expandedBand = null;
-        const size = this.syncPreviewCanvasBackingStore(panel.canvas);
+        const size = this.syncPreviewCanvasBackingStore(panel);
         const pan = computeCenteredPan(
             panel.viewport.scale,
             size.width,
@@ -902,6 +967,8 @@ export class PreviewSplitController {
             panel.viewport,
             isSpacePreview ? null : upperBounds,
             {
+                cssWidth: size.width,
+                cssHeight: size.height,
                 showViewportFrame: !isSpacePreview,
                 paragraphHandles: handles,
                 hoveredParagraphHandle: panel.hoveredHandle,
@@ -970,6 +1037,9 @@ export class PreviewSplitController {
             clearTimeout(this.persistWheelTimer);
             this.persistWheelTimer = null;
         }
+        this.containerResizeObserver?.disconnect();
+        this.containerResizeObserver = null;
+        this.cachedStageRect = null;
         this.endExpandedPreviewPan();
         window.removeEventListener(
             SCREEN_UNIT_SCALE_CHANGED_EVENT,
@@ -1069,6 +1139,7 @@ export class PreviewSplitController {
     }
 
     private applyFlexLayout(): void {
+        this.invalidateCachedLayoutRects();
         const primarySlot = this.host.primarySlot;
         if (this.state.kind === 'single') {
             if (primarySlot) {
@@ -1094,22 +1165,31 @@ export class PreviewSplitController {
         this.state.panel2.root.style.flex = `${r2} 1 0%`;
     }
 
-    private syncPreviewCanvasBackingStore(canvas: HTMLCanvasElement): {
+    private syncPreviewCanvasBackingStore(panel: PreviewPanelInstance): {
         width: number;
         height: number;
     } {
+        const { canvas } = panel;
         const dpr = window.devicePixelRatio || 1;
-        const rect = canvas.getBoundingClientRect();
-        const width = (rect.width > 0 ? rect.width : canvas.clientWidth) || 0;
-        const height =
-            (rect.height > 0 ? rect.height : canvas.clientHeight) || 0;
-        const targetW = Math.max(1, Math.round(width * dpr));
-        const targetH = Math.max(1, Math.round(height * dpr));
+        let size = panel.cachedCssSize;
+        if (!size || size.width <= 0 || size.height <= 0) {
+            const rect = canvas.getBoundingClientRect();
+            const width =
+                (rect.width > 0 ? rect.width : canvas.clientWidth) || 0;
+            const height =
+                (rect.height > 0 ? rect.height : canvas.clientHeight) || 0;
+            size = { width, height };
+            if (width > 0 && height > 0) {
+                panel.cachedCssSize = size;
+            }
+        }
+        const targetW = Math.max(1, Math.round(size.width * dpr));
+        const targetH = Math.max(1, Math.round(size.height * dpr));
         if (canvas.width !== targetW || canvas.height !== targetH) {
             canvas.width = targetW;
             canvas.height = targetH;
         }
-        return { width, height };
+        return size;
     }
 
     private panPrimaryFromPreview(
@@ -1222,8 +1302,20 @@ export class PreviewSplitController {
             textHovered: false,
             hoveredHandle: null,
             dragHandle: null,
-            expandedBand: null
+            expandedBand: null,
+            cachedCssSize: null,
+            cachedRootRect: null,
+            resizeObserver: null
         };
+        if (typeof ResizeObserver !== 'undefined') {
+            const ro = new ResizeObserver(() => {
+                panel.cachedCssSize = null;
+                panel.cachedRootRect = null;
+                this.cachedStageRect = null;
+            });
+            ro.observe(root);
+            panel.resizeObserver = ro;
+        }
 
         this.bindCanvasInteraction(panel);
         this.bindDividerInteraction(divider, level);
@@ -1233,7 +1325,8 @@ export class PreviewSplitController {
     private updatePanelHoverState(
         panel: PreviewPanelInstance,
         mouseX: number,
-        mouseY: number
+        mouseY: number,
+        measuredSize?: { width: number; height: number }
     ): boolean {
         if (
             this.isSpacePreviewActive() ||
@@ -1245,11 +1338,26 @@ export class PreviewSplitController {
             panel.canvas.classList.remove('col-resize');
             return changed;
         }
-        const rect = panel.canvas.getBoundingClientRect();
-        const width =
-            (rect.width > 0 ? rect.width : panel.canvas.clientWidth) || 0;
-        const height =
-            (rect.height > 0 ? rect.height : panel.canvas.clientHeight) || 0;
+        let width: number;
+        let height: number;
+        if (measuredSize && measuredSize.width > 0 && measuredSize.height > 0) {
+            width = measuredSize.width;
+            height = measuredSize.height;
+        } else if (
+            panel.cachedCssSize &&
+            panel.cachedCssSize.width > 0 &&
+            panel.cachedCssSize.height > 0
+        ) {
+            width = panel.cachedCssSize.width;
+            height = panel.cachedCssSize.height;
+        } else {
+            const rect = panel.canvas.getBoundingClientRect();
+            width =
+                (rect.width > 0 ? rect.width : panel.canvas.clientWidth) || 0;
+            height =
+                (rect.height > 0 ? rect.height : panel.canvas.clientHeight) ||
+                0;
+        }
         const textRun = this.host.textRunEditor;
         if (!textRun || !(width > 0) || !(height > 0)) {
             const changed = panel.textHovered || panel.hoveredHandle !== null;
@@ -1347,10 +1455,6 @@ export class PreviewSplitController {
         });
 
         canvas.addEventListener('pointermove', (e: PointerEvent) => {
-            const rect = canvas.getBoundingClientRect();
-            const localX = e.clientX - rect.left;
-            const localY = e.clientY - rect.top;
-
             if (panel.dragHandle) {
                 const drag = panel.dragHandle;
                 const textRun = this.host.textRunEditor;
@@ -1386,7 +1490,19 @@ export class PreviewSplitController {
                 return;
             }
 
-            if (this.updatePanelHoverState(panel, localX, localY)) {
+            const rect = canvas.getBoundingClientRect();
+            const localX = e.clientX - rect.left;
+            const localY = e.clientY - rect.top;
+            const width =
+                (rect.width > 0 ? rect.width : canvas.clientWidth) || 0;
+            const height =
+                (rect.height > 0 ? rect.height : canvas.clientHeight) || 0;
+            if (
+                this.updatePanelHoverState(panel, localX, localY, {
+                    width,
+                    height
+                })
+            ) {
                 this.host.render();
             }
         });

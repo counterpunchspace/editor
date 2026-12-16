@@ -1676,8 +1676,11 @@ class Font(_HandleProxy):
     def convertMatchingManualComponentsToAutomatic(self) -> dict[str, Any]:
         return json.loads(_core.convert_matching_manual_components_to_automatic(self._handle))
     def rebuildAutomaticCompositesForKerningGroupMembership(self, pair_side: str, glyph_names: Iterable[str]) -> set[str]:
-        _ = (pair_side, list(glyph_names))
-        return set()
+        _ = pair_side
+        names = [str(n) for n in glyph_names]
+        if not names:
+            return set()
+        return set(_core.recompose_for_kerning_group_membership(self._handle, names))
     def getPluginSetting(self, plugin_id: str, setting_id: str) -> Any:
         raw = _core.get_plugin_setting(self._handle, str(plugin_id), str(setting_id))
         return json.loads(raw) if raw is not None else None

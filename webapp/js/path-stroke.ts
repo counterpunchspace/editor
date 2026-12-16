@@ -1,5 +1,29 @@
+import type { Babelfont } from './babelfont';
+import { generateStableId } from './change-bridge-ydoc';
 import { glyphsAttrFromFormatSpecific } from './punch-fill-contours';
 import { getRustDocBackend } from './rust-doc-store';
+
+const STROKE_CACHE_MAX_ENTRIES = 256;
+const strokeExpansionCache = new Map<string, ExpandedStrokeContour[] | null>();
+const penPointHandlesCache = new Map<string, PenPointHandleGeometry[]>();
+
+function lruGet<V>(cache: Map<string, V>, key: string): V | undefined {
+    const hit = cache.get(key);
+    if (hit !== undefined) {
+        cache.delete(key);
+        cache.set(key, hit);
+    }
+    return hit;
+}
+
+function lruSet<V>(cache: Map<string, V>, key: string, value: V): void {
+    if (cache.has(key)) cache.delete(key);
+    else if (cache.size >= STROKE_CACHE_MAX_ENTRIES) {
+        const oldest = cache.keys().next().value;
+        if (oldest !== undefined) cache.delete(oldest);
+    }
+    cache.set(key, value);
+}
 
 export type GlyphsCapCode = 0 | 1 | 2 | 3;
 export type GlyphsJoinCode = 0 | 1 | 2;
@@ -319,11 +343,13 @@ export function evaluatePathPenPointHandles(
     if (!wasm?.evaluate_pen_point_handles_json) return [];
     try {
         const json = buildBabelfontPathJson(nodes, closed, formatSpecific);
+        const cached = lruGet(penPointHandlesCache, json);
+        if (cached !== undefined) return cached;
         const raw = JSON.parse(
             wasm.evaluate_pen_point_handles_json(json)
         ) as RawRustPenPointHandle[];
         if (!Array.isArray(raw)) return [];
-        return raw.map((h) => ({
+        const result = raw.map((h) => ({
             nodeIndex: h.nodeIndex,
             onCurveIndex: h.onCurveIndex,
             segIndex: h.segIndex,
@@ -340,9 +366,28 @@ export function evaluatePathPenPointHandles(
             progIn: h.progIn,
             progOut: h.progOut
         }));
+        lruSet(penPointHandlesCache, json, result);
+        return result;
     } catch {
         return [];
     }
+}
+
+/** Convert an expanded stroke contour into a stored Babelfont path shape (PM-113). */
+export function expandedContourToPathData(
+    contour: ExpandedStrokeContour
+): Babelfont.Path {
+    return {
+        id: generateStableId(),
+        closed: true,
+        nodes: contour.nodes.map((nd) => ({
+            id: generateStableId(),
+            x: Math.round(nd.x * 100) / 100,
+            y: Math.round(nd.y * 100) / 100,
+            nodetype: nd.nodetype as Babelfont.NodeType,
+            ...(nd.smooth ? { smooth: true } : {})
+        }))
+    };
 }
 
 /**
@@ -362,14 +407,21 @@ export function expandStrokedPathContours(
     if (!wasm?.expand_path_stroke_json) return null;
     try {
         const json = buildBabelfontPathJson(nodes, closed, formatSpecific);
+        const cacheKey = `${json}\0${removeOverlaps ? '1' : '0'}`;
+        if (strokeExpansionCache.has(cacheKey)) {
+            return lruGet(strokeExpansionCache, cacheKey) ?? null;
+        }
         const parsed = JSON.parse(
             wasm.expand_path_stroke_json(json, removeOverlaps)
         ) as Array<{ nodes?: StrokeNode[]; closed?: boolean }> | null;
-        if (!Array.isArray(parsed)) return null;
-        return parsed.map((c) => ({
-            nodes: Array.isArray(c.nodes) ? c.nodes : [],
-            closed: true as const
-        }));
+        const result = Array.isArray(parsed)
+            ? parsed.map((c) => ({
+                  nodes: Array.isArray(c.nodes) ? c.nodes : [],
+                  closed: true as const
+              }))
+            : null;
+        lruSet(strokeExpansionCache, cacheKey, result);
+        return result;
     } catch {
         return null;
     }

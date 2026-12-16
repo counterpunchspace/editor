@@ -1067,6 +1067,14 @@ fn build_nib_spline(stops: &[(f64, NibState)], total_length: f64, closed: bool) 
         }
         dedup.push((s, nib));
     }
+    // CW-117: On closed paths, a stop at `s == total_length` duplicates the seam
+    // stop at `s == 0.0` (zero wrap-around interval in periodic PCHIP); pop it.
+    if closed
+        && dedup.len() > 1
+        && (total_length - dedup.last().unwrap().0 + dedup[0].0).abs() < 1e-6
+    {
+        dedup.pop();
+    }
     let xs: Vec<f64> = dedup.iter().map(|d| d.0).collect();
     let ws: Vec<f64> = dedup.iter().map(|d| d.1.width).collect();
     let hs: Vec<f64> = dedup.iter().map(|d| d.1.height).collect();
@@ -1281,7 +1289,7 @@ fn stroke_with_pen_points(
     skeleton: &BezPath,
     settings: StrokeSettings,
 ) -> Vec<BezPath> {
-    let segs: Vec<PathSeg> = skeleton.segments().collect();
+    let mut segs: Vec<PathSeg> = skeleton.segments().collect();
     if segs.is_empty() {
         return Vec::new();
     }
@@ -1344,6 +1352,28 @@ fn stroke_with_pen_points(
         }
     }
     let spline = build_nib_spline(&stops, arc_table.total_length, path.closed);
+
+    // CW-116: Honor Glyphs inscribed round cap (`lineCapStart/End == 2`) on open
+    // pen-point paths by insetting endpoints by `(nib.width * 0.5 - 2.0).max(0.0)`.
+    if !path.closed {
+        let trim_s = if settings.cap_start == GlyphsCap::RoundInscribed {
+            (eval_nib_spline(&spline, 0.0).width * 0.5 - 2.0).max(0.0)
+        } else {
+            0.0
+        };
+        let trim_e = if settings.cap_end == GlyphsCap::RoundInscribed {
+            (eval_nib_spline(&spline, arc_table.total_length).width * 0.5 - 2.0).max(0.0)
+        } else {
+            0.0
+        };
+        if trim_s > 0.0 || trim_e > 0.0 {
+            let trimmed = trim_open_endpoints(skeleton, trim_s, trim_e);
+            let trimmed_segs: Vec<PathSeg> = trimmed.segments().collect();
+            if trimmed_segs.len() == segs.len() {
+                segs = trimmed_segs;
+            }
+        }
+    }
 
     let mut left_groups: Vec<Vec<OffsetSeg>> = Vec::with_capacity(num_segs);
     let mut right_groups: Vec<Vec<OffsetSeg>> = Vec::with_capacity(num_segs);
@@ -1521,67 +1551,45 @@ pub fn expand_stroked_path_with_options(
 
     let mut skeleton = path.to_kurbo()?;
 
-    // Variable-width / calligraphic Glyphs 4 penPoints path:
-    if has_pen_pts {
-        let contours = stroke_with_pen_points(path, &skeleton, settings);
-        if !remove_overlaps {
-            return Ok(Some(contours.into_iter().map(Path::from).collect()));
+    let contours = if has_pen_pts {
+        // Variable-width / calligraphic Glyphs 4 penPoints path:
+        stroke_with_pen_points(path, &skeleton, settings)
+    } else {
+        // Apply anisotropic scaling if strokeHeight != strokeWidth.
+        let aniso = (settings.height - settings.width).abs() > 1e-4;
+        let y_scale = settings.width / settings.height;
+        if aniso {
+            skeleton.apply_affine(Affine::scale_non_uniform(1.0, y_scale));
         }
-        let mut combined = BezPath::new();
-        for c in contours {
-            combined.extend(c);
-        }
-        let swept = binary_op(&combined, &BezPath::new(), FillRule::NonZero, BinaryOp::Union)
-            .map_err(|e| BabelfontError::FilterError(format!("Failed to expand stroke: {e}")))?;
-        let mut out = Vec::new();
-        for contour in swept.contours() {
-            let mut p = Path::from(contour.path.clone());
-            let area = contour.path.area();
-            if contour.outer {
-                if area < 0.0 {
-                    p.reverse();
-                }
-            } else if area > 0.0 {
-                p.reverse();
+
+        // Handle Glyphs inscribed round cap (cap == 2): pulls endpoint back by r - 2.
+        if !path.closed {
+            let r = settings.width * 0.5;
+            let trim_s = if settings.cap_start == GlyphsCap::RoundInscribed {
+                (r - 2.0).max(0.0)
+            } else {
+                0.0
+            };
+            let trim_e = if settings.cap_end == GlyphsCap::RoundInscribed {
+                (r - 2.0).max(0.0)
+            } else {
+                0.0
+            };
+            if trim_s > 0.0 || trim_e > 0.0 {
+                skeleton = trim_open_endpoints(&skeleton, trim_s, trim_e);
             }
-            out.push(p);
         }
-        return Ok(Some(out));
-    }
 
-    // Apply anisotropic scaling if strokeHeight != strokeWidth.
-    let aniso = (settings.height - settings.width).abs() > 1e-4;
-    let y_scale = settings.width / settings.height;
-    if aniso {
-        skeleton.apply_affine(Affine::scale_non_uniform(1.0, y_scale));
-    }
+        let mut contours = stroke_deterministic(&skeleton, settings, path.closed);
 
-    // Handle Glyphs inscribed round cap (cap == 2): pulls endpoint back by r - 2.
-    if !path.closed {
-        let r = settings.width * 0.5;
-        let trim_s = if settings.cap_start == GlyphsCap::RoundInscribed {
-            (r - 2.0).max(0.0)
-        } else {
-            0.0
-        };
-        let trim_e = if settings.cap_end == GlyphsCap::RoundInscribed {
-            (r - 2.0).max(0.0)
-        } else {
-            0.0
-        };
-        if trim_s > 0.0 || trim_e > 0.0 {
-            skeleton = trim_open_endpoints(&skeleton, trim_s, trim_e);
+        if aniso {
+            let inv = Affine::scale_non_uniform(1.0, 1.0 / y_scale);
+            for c in &mut contours {
+                c.apply_affine(inv);
+            }
         }
-    }
-
-    let mut contours = stroke_deterministic(&skeleton, settings, path.closed);
-
-    if aniso {
-        let inv = Affine::scale_non_uniform(1.0, 1.0 / y_scale);
-        for c in &mut contours {
-            c.apply_affine(inv);
-        }
-    }
+        contours
+    };
 
     if !remove_overlaps {
         return Ok(Some(contours.into_iter().map(Path::from).collect()));
@@ -2218,6 +2226,61 @@ mod tests {
                 "CW-103 (pen_points={with_pen_points}): self-inverted heavy inner must keep vertex order instead of reversing (got {heavy_inner_area})"
             );
             assert_eq!(out_light[1].nodes.len(), out_heavy[1].nodes.len());
+        }
+    }
+
+    #[test]
+    fn cw116_pen_points_open_path_honors_round_inscribed_cap() {
+        let make_line = |cap: i64| -> Path {
+            let mut p = Path {
+                nodes: vec![
+                    Node { x: 100.0, y: 100.0, nodetype: NodeType::Move, smooth: false, id: None, format_specific: Default::default() },
+                    Node { x: 400.0, y: 100.0, nodetype: NodeType::Line, smooth: false, id: None, format_specific: Default::default() },
+                ],
+                closed: false,
+                ..Default::default()
+            };
+            p.format_specific.insert(
+                "com.schriftgestalt.Glyphs.attr".to_string(),
+                json!({ "strokeWidth": 60, "lineCapStart": cap, "lineCapEnd": cap }),
+            );
+            attach_pen_points(
+                &mut p.nodes[1],
+                json!([{ "t": 0.0, "width": 60 }, { "t": 1.0, "width": 80 }]),
+            );
+            p
+        };
+        let round_out = expand_stroked_path(&make_line(1)).unwrap().unwrap();
+        let inscribed_out = expand_stroked_path(&make_line(2)).unwrap().unwrap();
+        let round_bbox = round_out[0].to_kurbo().unwrap().bounding_box();
+        let ins_bbox = inscribed_out[0].to_kurbo().unwrap().bounding_box();
+        // Round cap extends past x=100 by 30 (min_x=70) and past x=400 by 40 (max_x=440).
+        // RoundInscribed pulls endpoints back by (r - 2) so min_x ~= 98, max_x ~= 402.
+        assert!(round_bbox.x0 < 75.0 && round_bbox.x1 > 435.0);
+        assert!(ins_bbox.x0 > 95.0 && ins_bbox.x0 < 101.0, "start cap must be inscribed: {ins_bbox:?}");
+        assert!(ins_bbox.x1 > 399.0 && ins_bbox.x1 < 405.0, "end cap must be inscribed: {ins_bbox:?}");
+    }
+
+    #[test]
+    fn cw117_closed_nib_spline_dedups_seam_stop_without_nan() {
+        let base = NibState {
+            width: 40.0,
+            height: 40.0,
+            angle_deg: 0.0,
+            pos: 0.5,
+            prog_in: 1.0,
+            prog_out: 1.0,
+        };
+        let wide = NibState { width: 80.0, ..base };
+        // Both s=0.0 and s=total_length=400.0 at the closed seam!
+        let stops = vec![(0.0, base), (200.0, wide), (400.0, base)];
+        let spline = build_nib_spline(&stops, 400.0, true);
+        for s in [0.0, 50.0, 100.0, 200.0, 350.0, 399.9] {
+            let nib = eval_nib_spline(&spline, s);
+            assert!(
+                nib.width.is_finite() && nib.width >= 39.0 && nib.width <= 81.0,
+                "CW-117: closed seam duplicate stop must not produce NaN/overshoot at s={s}: {nib:?}"
+            );
         }
     }
 }

@@ -41,9 +41,9 @@ static COMPONENT_DEPENDENTS: Mutex<Option<HashMap<String, HashSet<String>>>> = M
 // outline/overview computations never persist stale results over newer data.
 static OUTLINE_CACHE_EPOCH: AtomicU64 = AtomicU64::new(0);
 
-const MAX_OUTLINE_CACHE_ENTRIES: usize = 150;
+const MAX_OUTLINE_CACHE_ENTRIES: usize = 48;
 const MAX_OVERVIEW_BINARY_CACHE_ENTRIES: usize = 150;
-const MAX_LAYER_CACHE_ENTRIES: usize = 150;
+const MAX_LAYER_CACHE_ENTRIES: usize = 48;
 
 struct OutlineCache {
     location_json: String,

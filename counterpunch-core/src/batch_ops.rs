@@ -424,6 +424,18 @@ pub fn merge_reinterpolated_layer(existing: &JsonValue, regenerated: JsonValue) 
         return JsonValue::Object(regenerated);
     };
     let mut merged = existing.clone();
+    // CT-65: Babelfont serialization omits empty `shapes`/`anchors` and None vertical metrics;
+    // explicitly clear them so stale fields from `existing` never survive re-interpolation.
+    for list_key in ["shapes", "anchors"] {
+        if !regenerated.contains_key(list_key) {
+            merged.insert(list_key.to_string(), JsonValue::Array(Vec::new()));
+        }
+    }
+    for opt_key in ["vertical_advance", "vertical_origin"] {
+        if !regenerated.contains_key(opt_key) {
+            merged.remove(opt_key);
+        }
+    }
     for (key, value) in regenerated {
         if key != "guides" {
             merged.insert(key, value);
@@ -1448,4 +1460,33 @@ pub fn masters_for_core_storage(masters: &JsonValue, is_layout_2: bool) -> JsonV
             })
             .collect(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ct65_merge_reinterpolated_layer_clears_omitted_shapes_anchors_and_vertical_metrics() {
+        let existing = serde_json::json!({
+            "id": "L1",
+            "width": 500.0,
+            "guides": [{"pos": [0.0, 0.0]}],
+            "shapes": [{"nodes": [], "closed": true}],
+            "anchors": [{"name": "top", "x": 100.0, "y": 500.0}],
+            "vertical_advance": 1000.0,
+            "vertical_origin": 880.0
+        });
+        let regenerated = serde_json::json!({
+            "id": "L1",
+            "width": 600.0
+        });
+        let merged = merge_reinterpolated_layer(&existing, regenerated);
+        assert_eq!(merged["width"], serde_json::json!(600.0));
+        assert_eq!(merged["guides"], existing["guides"]);
+        assert_eq!(merged["shapes"], serde_json::json!([]));
+        assert_eq!(merged["anchors"], serde_json::json!([]));
+        assert!(merged.get("vertical_advance").is_none());
+        assert!(merged.get("vertical_origin").is_none());
+    }
 }

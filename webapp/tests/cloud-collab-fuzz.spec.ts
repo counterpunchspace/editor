@@ -12371,8 +12371,10 @@ test.describe('cloud collaboration fuzz', () => {
                         }
                     )
                     .toBe(true);
-                await openFuzzGlyph(ownerSecondPage, 'a', FUZZ_STATIONS[0].id);
-                await openFuzzGlyph(mainPage, 'l', FUZZ_STATIONS[0].id);
+                await Promise.all([
+                    openFuzzGlyph(ownerSecondPage, 'a', FUZZ_STATIONS[0].id),
+                    openFuzzGlyph(mainPage, 'l', FUZZ_STATIONS[0].id)
+                ]);
                 await expect
                     .poll(
                         () =>
@@ -29197,12 +29199,14 @@ test.describe('cloud collaboration fuzz', () => {
                         return null;
                     }
                 }, strokeGlyph);
-                if (interpStrokePath !== null) {
-                    expect(
-                        interpStrokePath.length,
-                        `Phase 4b-stroke (FH-45): compiled glyph ${strokeGlyph} at wght=550 has non-empty stroked outline`
-                    ).toBeGreaterThan(0);
-                }
+                expect(
+                    interpStrokePath,
+                    `Phase 4b-stroke (FH-52): compiled glyph ${strokeGlyph} at wght=550 must resolve`
+                ).not.toBeNull();
+                expect(
+                    interpStrokePath!.length,
+                    `Phase 4b-stroke (FH-45/FH-52): compiled glyph ${strokeGlyph} at wght=550 has non-empty stroked outline`
+                ).toBeGreaterThan(0);
                 // O2 expands strokes on m/M1, waits for M to observe it, then undoes; M removes the temporary stroked paths.
                 const o2LivePage = windows[2].page;
                 const o2Expanded = await o2LivePage.evaluate(async (gName) => {
@@ -29252,6 +29256,18 @@ test.describe('cloud collaboration fuzz', () => {
                         }
                     )
                     .toBe(false);
+                const expectedPenPoints = [
+                    {
+                        t: 0.5,
+                        width: 84,
+                        height: 34,
+                        angle: 25,
+                        position: 0.45,
+                        progIn: 0.65,
+                        progOut: 1.35
+                    },
+                    { t: 1, width: 62, angle: 15 }
+                ];
                 const o2AfterUndo = await o2LivePage.evaluate(async (gName) => {
                     const w = window as any;
                     await w.runBridgeUndoRedo('undo', undefined, gName, null, null, null);
@@ -29259,17 +29275,36 @@ test.describe('cloud collaboration fuzz', () => {
                     const d1 = w.currentFontModel
                         ?.findGlyph?.(gName)
                         ?.findDrawingByStationId?.('M1');
+                    const strokedPath = (d1?.paths ?? []).find(
+                        (p: any) => p.stroke?.width != null
+                    );
+                    const penPoints = (strokedPath?.nodes?.[3]?.penPoints ?? []).map(
+                        (pp: any) => ({
+                            t: pp.t,
+                            width: pp.width,
+                            ...(pp.height != null ? { height: pp.height } : {}),
+                            ...(pp.angle != null ? { angle: pp.angle } : {}),
+                            ...(pp.position != null
+                                ? { position: pp.position }
+                                : {}),
+                            ...(pp.progIn != null ? { progIn: pp.progIn } : {}),
+                            ...(pp.progOut != null ? { progOut: pp.progOut } : {})
+                        })
+                    );
                     return {
-                        m1Stroked: (d1?.paths ?? []).some(
-                            (p: any) => p.stroke?.width != null
-                        ),
-                        m1Paths: d1?.paths?.length ?? 0
+                        m1Stroked: Boolean(strokedPath),
+                        m1Paths: d1?.paths?.length ?? 0,
+                        penPoints
                     };
                 }, strokeGlyph);
                 expect(
                     o2AfterUndo.m1Stroked,
                     'Phase 4b-stroke (FH-45): O2 undo of expandStrokes restored stroked path on O2'
                 ).toBe(true);
+                expect(
+                    o2AfterUndo.penPoints,
+                    'Phase 4b-stroke (FH-52): O2 undo of expandStrokes retained both penPoints'
+                ).toEqual(expectedPenPoints);
                 await expect
                     .poll(
                         () =>
@@ -29277,18 +29312,40 @@ test.describe('cloud collaboration fuzz', () => {
                                 const d1 = (window as any).currentFontModel
                                     ?.findGlyph?.(gName)
                                     ?.findDrawingByStationId?.('M1');
-                                return (d1?.paths ?? []).some(
+                                const strokedPath = (d1?.paths ?? []).find(
                                     (p: any) => p.stroke?.width != null
                                 );
+                                if (!strokedPath) return null;
+                                return (
+                                    strokedPath.nodes?.[3]?.penPoints ?? []
+                                ).map((pp: any) => ({
+                                    t: pp.t,
+                                    width: pp.width,
+                                    ...(pp.height != null
+                                        ? { height: pp.height }
+                                        : {}),
+                                    ...(pp.angle != null
+                                        ? { angle: pp.angle }
+                                        : {}),
+                                    ...(pp.position != null
+                                        ? { position: pp.position }
+                                        : {}),
+                                    ...(pp.progIn != null
+                                        ? { progIn: pp.progIn }
+                                        : {}),
+                                    ...(pp.progOut != null
+                                        ? { progOut: pp.progOut }
+                                        : {})
+                                }));
                             }, strokeGlyph),
                         {
                             timeout: 30000,
                             intervals: [25, 50, 100],
                             message:
-                                'Phase 4b-stroke (FH-45): O2 undo of expandStrokes restored stroked path on M'
+                                'Phase 4b-stroke (FH-45/FH-52): O2 undo of expandStrokes restored stroked path + both penPoints on M'
                         }
                     )
-                    .toBe(true);
+                    .toEqual(expectedPenPoints);
                 await mainPage.evaluate(async (gName) => {
                     const w = window as any;
                     const glyph = w.currentFontModel?.findGlyph?.(gName);
@@ -29426,6 +29483,20 @@ test.describe('cloud collaboration fuzz', () => {
                         tabsAfterUndo,
                         'Phase 4b-tabs (FH-50): undo() must not revert com.counterpunch.tabs'
                     ).toBe(true);
+                    // FH-53: redo() restores the previous model transaction (Phase 4b-stroke's
+                    // stroked path removal on `m`) so no stroked path leaks into later phases.
+                    await mainPage.evaluate(async () => {
+                        const w = window as any;
+                        await w.runBridgeUndoRedo(
+                            'redo',
+                            undefined,
+                            undefined,
+                            null,
+                            null,
+                            null
+                        );
+                        await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                    });
                     // Clean up the temporary tab and restore previous active tab.
                     await mainPage.evaluate(async (tabInfo) => {
                         const w = window as any;
@@ -29440,11 +29511,14 @@ test.describe('cloud collaboration fuzz', () => {
                     }, createdTabId);
                 }
             }
-            // ── Phase 4c: instance reorder + rename + binary export parity ─
-            record('instances: M reorders and renames named instance');
+            // ── Phase 4c: instance reorder + rename + font-info optional/localized fields (FH-55 consolidated) ─
+            record(
+                'Phase 4c (FH-55): M reorders/renames instance and sets note, linked_style, custom_ot_values, localized family_name[de], and station custom_ot_values'
+            );
             await mainPage.evaluate(async () => {
                 const w = window as any;
                 const font = w.currentFontModel;
+                const mgr = w.fontInfoManager;
                 if ((font?.instances ?? []).length < 2) {
                     const list = JSON.parse(
                         JSON.stringify(font.instances ?? [])
@@ -29457,32 +29531,14 @@ test.describe('cloud collaboration fuzz', () => {
                         variable: false,
                         format_specific: {}
                     });
-                    w.fontInfoManager.commitInstancesListChange?.(
-                        'Add fuzz instance',
-                        list
-                    );
+                    mgr.commitInstancesListChange?.('Add fuzz instance', list);
                 }
                 if ((font?.instances ?? []).length >= 2) {
-                    w.fontInfoManager.reorderInstancesList(1, 0);
-                    w.fontInfoManager.commitInstanceNameFieldValue(0, {
+                    mgr.reorderInstancesList(1, 0);
+                    mgr.commitInstanceNameFieldValue(0, {
                         dflt: 'Fuzz Reordered'
                     });
                 }
-                await w.patchSyncEngine.waitForPendingCloudCommits?.();
-            });
-            snapshot = await checkAll('instances reordered and renamed', {
-                expectChange: true
-            });
-
-            // Verify Font Info set + clear of prototype-getter optional fields
-            // (`font.note`, `instance.linked_style`, `font.custom_ot_values`)
-            // converges cleanly across all 5 windows with zero local divergence.
-            record(
-                'font-info: M sets and clears note, linked_style, and custom_ot_values'
-            );
-            await mainPage.evaluate(async () => {
-                const w = window as any;
-                const mgr = w.fontInfoManager;
                 mgr.commitRootFontFieldValue('note', 'fuzz-temp-note');
                 mgr.commitInstanceFieldValue(0, 'linked_style', 'Regular');
                 mgr.commitCustomOTValue('os2_us_weight_class', 500);
@@ -29490,11 +29546,33 @@ test.describe('cloud collaboration fuzz', () => {
                     'os2_panose',
                     [2, 0, 6, 3, 0, 0, 0, 0, 0, 0]
                 );
-                await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                const prevFamily = { ...(font?.names?.family_name ?? {}) };
+                mgr.commitNameFieldValue?.('family_name', {
+                    ...prevFamily,
+                    de: 'Fuzz Deutsch'
+                });
+                const bridge = w.patchSyncEngine;
+                bridge.beginTransaction('Set station custom_ot_values', null, {
+                    compileChangeSource: 'font-info',
+                    compileEditType: null
+                });
+                try {
+                    const st = font.stations.find((s: any) => s.id === 'M1');
+                    if (st) {
+                        st.custom_ot_values = {
+                            ...(st.custom_ot_values ?? {}),
+                            os2_us_weight_class: 350
+                        };
+                    }
+                } finally {
+                    bridge.endTransaction();
+                }
+                await bridge.waitForPendingCloudCommits?.();
             });
-            snapshot = await checkAll('font-info optional fields set', {
-                expectChange: true
-            });
+            snapshot = await checkAll(
+                'Phase 4c: instances + font-info optional/localized fields set',
+                { expectChange: true }
+            );
             expect((snapshot.font as any).info?.note).toBe('fuzz-temp-note');
             expect(
                 ((snapshot.font as any).instances ?? [])[0]?.linked_style
@@ -29593,65 +29671,15 @@ test.describe('cloud collaboration fuzz', () => {
             await mainPage.evaluate(async () => {
                 const w = window as any;
                 const mgr = w.fontInfoManager;
+                const font = w.currentFontModel;
                 mgr.commitRootFontFieldValue('note', undefined);
                 mgr.commitInstanceFieldValue(0, 'linked_style', undefined);
                 const otKeys = Object.keys(
-                    w.currentFontModel?.custom_ot_values ?? {}
+                    font?.custom_ot_values ?? {}
                 );
                 for (const key of otKeys) {
                     mgr.commitCustomOTValue(key, undefined);
                 }
-                await w.patchSyncEngine.waitForPendingCloudCommits?.();
-            });
-            snapshot = await checkAll('font-info optional fields cleared', {
-                expectChange: true
-            });
-            expect((snapshot.font as any).info?.note).toBeNull();
-            expect(
-                ((snapshot.font as any).instances ?? [])[0]?.linked_style
-            ).toBeNull();
-            expect((snapshot.font as any).info?.custom_ot_values).toBeNull();
-
-            // Verify localized font.names (`de`) + station custom_ot_values
-            // set and clear converge cleanly across all 5 windows.
-            record(
-                'font-info: M sets and clears localized family_name[de] and station custom_ot_values'
-            );
-            await mainPage.evaluate(async () => {
-                const w = window as any;
-                const mgr = w.fontInfoManager;
-                const font = w.currentFontModel;
-                const prevFamily = { ...(font?.names?.family_name ?? {}) };
-                mgr.commitNameFieldValue?.('family_name', {
-                    ...prevFamily,
-                    de: 'Fuzz Deutsch'
-                });
-                const bridge = w.patchSyncEngine;
-                bridge.beginTransaction('Set station custom_ot_values', null, {
-                    compileChangeSource: 'font-info',
-                    compileEditType: null
-                });
-                try {
-                    const st = font.stations.find((s: any) => s.id === 'M1');
-                    if (st) {
-                        st.custom_ot_values = {
-                            ...(st.custom_ot_values ?? {}),
-                            os2_us_weight_class: 350
-                        };
-                    }
-                } finally {
-                    bridge.endTransaction();
-                }
-                await bridge.waitForPendingCloudCommits?.();
-            });
-            snapshot = await checkAll(
-                'localized name and station custom OT set',
-                { expectChange: true }
-            );
-            await mainPage.evaluate(async () => {
-                const w = window as any;
-                const mgr = w.fontInfoManager;
-                const font = w.currentFontModel;
                 const nextFamily = { ...(font?.names?.family_name ?? {}) };
                 delete nextFamily.de;
                 mgr.commitNameFieldValue?.('family_name', nextFamily);
@@ -29675,9 +29703,14 @@ test.describe('cloud collaboration fuzz', () => {
                 await bridge.waitForPendingCloudCommits?.();
             });
             snapshot = await checkAll(
-                'localized name and station custom OT cleared',
+                'Phase 4c: font-info optional/localized fields cleared',
                 { expectChange: true }
             );
+            expect((snapshot.font as any).info?.note).toBeNull();
+            expect(
+                ((snapshot.font as any).instances ?? [])[0]?.linked_style
+            ).toBeNull();
+            expect((snapshot.font as any).info?.custom_ot_values).toBeNull();
 
             // ── Phase 4c-features: #feature author-only undo/redo, class rename & automatic flag ─
             // Extends FH-44 (`feature:ss01:1`) while honoring FH-30 (isolated
@@ -29864,25 +29897,37 @@ test.describe('cloud collaboration fuzz', () => {
                 record(
                     'features: M attempts author-only undo on feature:ss01:1 (must be refused)'
                 );
-                await mainPage.evaluate(async () => {
+                const mRefusedUndo = await mainPage.evaluate(async () => {
                     const w = window as any;
+                    let threw = false;
+                    let returned: unknown = null;
                     try {
-                        w.patchSyncEngine.undo(
+                        returned = w.patchSyncEngine.undo(
                             undefined,
                             undefined,
                             'feature:ss01:1',
                             'feature'
                         );
                     } catch {
-                        // Refused by author-only undo.
+                        threw = true;
                     }
                     await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                    const ss01 = (
+                        w.currentFontModel?.features?.features ?? []
+                    ).find((e: any) => e?.[0] === 'ss01');
+                    return {
+                        refused: threw || returned === false || returned == null,
+                        ss01Code: ss01?.[1]?.code ?? ''
+                    };
                 });
-                snapshot = await checkAll('after M refused ss01 undo');
                 expect(
-                    snapshot.features,
-                    'author-only feature undo: M could not revert O2 ss01 edit'
-                ).toBe(o2FeatureCode);
+                    mRefusedUndo.refused,
+                    'author-only feature undo (FH-55): M undo on O2-owned feature:ss01:1 was refused'
+                ).toBe(true);
+                expect(
+                    mRefusedUndo.ss01Code,
+                    'author-only feature undo (FH-55): M could not revert O2 ss01 edit'
+                ).toContain(`# fuzz mark ${o2FeatureMark}`);
 
                 record(
                     'features: O2 undoes and redoes own feature:ss01:1 edit'
@@ -32437,18 +32482,14 @@ test.describe('cloud collaboration fuzz', () => {
             // across all 5 windows.
             {
                 const kbdGlyph = 'beh-ar';
-                await focusView(
-                    mainPage,
-                    'ControlOrMeta+Shift+E',
-                    'view-editor'
-                );
-                await focusView(
-                    linkedPage,
-                    'ControlOrMeta+Shift+E',
-                    'view-editor'
-                );
-                await openFuzzGlyph(mainPage, kbdGlyph, 'M1');
-                await openFuzzGlyph(linkedPage, kbdGlyph, 'M1');
+                await Promise.all([
+                    focusView(mainPage, 'ControlOrMeta+Shift+E', 'view-editor'),
+                    focusView(linkedPage, 'ControlOrMeta+Shift+E', 'view-editor')
+                ]);
+                await Promise.all([
+                    openFuzzGlyph(mainPage, kbdGlyph, 'M1'),
+                    openFuzzGlyph(linkedPage, kbdGlyph, 'M1')
+                ]);
                 await Promise.all([
                     waitForCloudLiveIdle(mainPage),
                     waitForCloudLiveIdle(linkedPage)
@@ -32510,6 +32551,18 @@ test.describe('cloud collaboration fuzz', () => {
                         }
                     }, kbdGlyph);
                     await waitForCloudLiveIdle(mainPage, 15000);
+
+                    // FH-54: toggle preview split open on L1 during Part A live preview + flush
+                    const l1SplitCount = await linkedPage.evaluate(() => {
+                        const ps = (window as any).glyphCanvas?.previewSplit;
+                        if (!ps) return 1;
+                        ps.addPanel();
+                        return ps.panelCount();
+                    });
+                    expect(
+                        l1SplitCount,
+                        'FH-54: L1 previewSplit opened a passive preview panel'
+                    ).toBeGreaterThanOrEqual(2);
 
                     // ── Part A: multi-key burst + linked endLivePreview + 1-step undo ──
                     record(
@@ -32655,6 +32708,16 @@ test.describe('cloud collaboration fuzz', () => {
                             l1Kind: 'idle'
                         });
 
+                    // FH-51: Narrow mainPage's textRunEditor text to 'a' only
+                    // (excluding ä/á) and prime LAST_COMPILED_TTF_CACHE so
+                    // FH-215b's Shift+ArrowRight exercises fast_ttf_patch
+                    // off-subset overlay filtering in live E2E, then restore FUZZ_TEXT.
+                    await mainPage.evaluate(async () => {
+                        const w = window as any;
+                        w.glyphCanvas?.textRunEditor?.setText?.('a');
+                        await w.fontManager?.recompileEditingFont?.();
+                    });
+
                     // FH-215b (PM-399): Drawings-panel click while a keyboard
                     // preview burst is pending on a/M1 must flush the pending
                     // commit before switching to M2.
@@ -32760,6 +32823,20 @@ test.describe('cloud collaboration fuzz', () => {
                             senderKind: 'idle',
                             l1Kind: 'idle'
                         });
+
+                    // FH-51: restore FUZZ_TEXT after off-subset live preview + flush
+                    await mainPage.evaluate(async (text) => {
+                        const w = window as any;
+                        w.glyphCanvas?.textRunEditor?.setText?.(text);
+                        await w.fontManager?.recompileEditingFont?.();
+                    }, FUZZ_TEXT);
+                    // FH-54: close L1 previewSplit panel cleanly after Part A
+                    await linkedPage.evaluate(() => {
+                        const ps = (window as any).glyphCanvas?.previewSplit;
+                        if (ps && ps.panelCount() > 1) {
+                            ps.applyState(null);
+                        }
+                    });
 
                     // FH-217d (PM-410): Property-panel RSB input commit while a
                     // keyboard sidebearing preview burst is pending on a/M2
@@ -33379,6 +33456,14 @@ test.describe('cloud collaboration fuzz', () => {
                         `keyboard preview (FG-2 Part B): O2 +11 width (${width0} -> ${width0 + 11}) survived mid-burst flush across all 5 windows`
                     ).toBe(width0 + 11);
                 } finally {
+                    await linkedPage
+                        .evaluate(() => {
+                            const ps = (window as any).glyphCanvas?.previewSplit;
+                            if (ps && ps.panelCount() > 1) {
+                                ps.applyState(null);
+                            }
+                        })
+                        .catch(() => {});
                     await mainPage
                         .evaluate(async () => {
                             const w = window as any;
@@ -38474,6 +38559,14 @@ test.describe('cloud collaboration fuzz', () => {
                         { convergeTimeout: 90000 }
                     );
                 } finally {
+                    await linkedPage
+                        .evaluate(() => {
+                            const ps = (window as any).glyphCanvas?.previewSplit;
+                            if (ps && ps.panelCount() > 1) {
+                                ps.applyState(null);
+                            }
+                        })
+                        .catch(() => {});
                     await mainPage
                         .evaluate(async () => {
                             const oe = (window as any).glyphCanvas

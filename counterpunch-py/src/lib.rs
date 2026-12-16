@@ -665,6 +665,16 @@ fn rebuild_automatic_composites_for_glyphs(
 }
 
 #[pyfunction]
+fn recompose_for_kerning_group_membership(
+    handle: u32,
+    glyph_names: Vec<String>,
+) -> PyResult<Vec<String>> {
+    lock_arena()
+        .recompose_for_kerning_group_membership(FontHandle(handle), &glyph_names)
+        .map_err(map_err)
+}
+
+#[pyfunction]
 fn split_yjs_update(
     update: &[u8],
     target_bytes: usize,
@@ -782,6 +792,10 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(remove_feature_variation, m)?)?;
     m.add_function(wrap_pyfunction!(
         rebuild_automatic_composites_for_glyphs,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(
+        recompose_for_kerning_group_membership,
         m
     )?)?;
     m.add_function(wrap_pyfunction!(split_yjs_update, m)?)?;

@@ -1562,7 +1562,12 @@ pub fn split_yjs_update_v1(
                 cached_whole.as_ref().unwrap().1.len()
             };
 
-            if whole_len <= room {
+            fn append_whole<'a>(
+                part: &mut PartBuilder<'a>,
+                parsed: &ParsedStruct<'a>,
+                start: u32,
+                cached_whole: &mut Option<(u32, Vec<u8>)>,
+            ) {
                 let whole = if start == 0 {
                     std::borrow::Cow::Borrowed(parsed.raw_bytes)
                 } else {
@@ -1574,6 +1579,10 @@ pub fn split_yjs_update_v1(
                     end_offset: parsed.len,
                     bytes: whole,
                 });
+            }
+
+            if whole_len <= room {
+                append_whole(&mut part, &parsed, start, &mut cached_whole);
                 start = parsed.len;
                 continue;
             }
@@ -1616,17 +1625,7 @@ pub fn split_yjs_update_v1(
             if whole_len + PART_HEADER_RESERVE + header > max_bytes {
                 return None;
             }
-            let whole = if start == 0 {
-                std::borrow::Cow::Borrowed(parsed.raw_bytes)
-            } else {
-                std::borrow::Cow::Owned(cached_whole.take().unwrap().1)
-            };
-            part.append_piece(StructPiece {
-                client: parsed.client,
-                clock: parsed.clock + start,
-                end_offset: parsed.len,
-                bytes: whole,
-            });
+            append_whole(&mut part, &parsed, start, &mut cached_whole);
             start = parsed.len;
             if !start_new_part(&mut encoded, &mut part) {
                 return None;

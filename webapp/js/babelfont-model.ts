@@ -65,6 +65,7 @@ import {
     type PenPointSpec,
     type StrokeCapStyle,
     type StrokeJoinStyle,
+    expandedContourToPathData,
     expandStrokedPathContours,
     glyphsCapCodeToName,
     glyphsJoinCodeToName,
@@ -4342,17 +4343,10 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
                 drawing.removeShape(shapeIndex);
                 let insertAt = shapeIndex;
                 for (const c of expanded) {
-                    drawing.insertShapeAt(insertAt, {
-                        id: generateStableId(),
-                        closed: true,
-                        nodes: c.nodes.map((nd) => ({
-                            id: generateStableId(),
-                            x: Math.round(nd.x * 100) / 100,
-                            y: Math.round(nd.y * 100) / 100,
-                            nodetype: nd.nodetype as Babelfont.NodeType,
-                            ...(nd.smooth ? { smooth: true } : {})
-                        }))
-                    } as Babelfont.Path);
+                    drawing.insertShapeAt(
+                        insertAt,
+                        expandedContourToPathData(c)
+                    );
                     const shape = drawing.shapes?.[insertAt];
                     if (shape?.isPath?.()) {
                         created.push(shape.asPath());
@@ -7824,17 +7818,10 @@ export class Drawing extends ArrayElementBase {
                     this.removeShape(index);
                     let insertAt = index;
                     for (const c of contours || []) {
-                        this.insertShapeAt(insertAt++, {
-                            id: generateStableId(),
-                            closed: true,
-                            nodes: c.nodes.map((nd) => ({
-                                id: generateStableId(),
-                                x: Math.round(nd.x * 100) / 100,
-                                y: Math.round(nd.y * 100) / 100,
-                                nodetype: nd.nodetype as Babelfont.NodeType,
-                                ...(nd.smooth ? { smooth: true } : {})
-                            }))
-                        } as Babelfont.Path);
+                        this.insertShapeAt(
+                            insertAt++,
+                            expandedContourToPathData(c)
+                        );
                     }
                 }
             },

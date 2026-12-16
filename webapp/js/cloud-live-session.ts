@@ -2720,9 +2720,13 @@ export class CloudLiveSession {
         this._credentialRefreshState = refreshingState;
         return run;
     }
-    private _restoreWriteAccess(options?: { pumpHttp?: boolean }): void {
+    private _restoreWriteAccess(options?: {
+        pumpHttp?: boolean;
+        fromViewerRole?: boolean;
+    }): void {
         if (this._isDisconnected()) return;
         const wasRestricted =
+            options?.fromViewerRole === true ||
             this._isWriteAccessLost() ||
             this._sessionErrors.has(WRITE_ACCESS_ERROR_KEY) ||
             (this._reportedKeptEdits ?? 0) > 0;
@@ -2768,10 +2772,12 @@ export class CloudLiveSession {
             )
                 void this.keepUnsentEditsAfterWriteAccessLost();
             else if (
-                this._isWriteAccessLost() &&
+                (this._isWriteAccessLost() || previousRole === 'viewer') &&
                 this._currentTokenRole() !== 'viewer'
             )
-                this._restoreWriteAccess();
+                this._restoreWriteAccess({
+                    fromViewerRole: previousRole === 'viewer'
+                });
             return true;
         } catch (error) {
             if (this._isDisconnected()) return false;

@@ -3360,6 +3360,9 @@ fn subset_features_from_source(
             recent.insert(0, entry);
             Some(ff)
         } else {
+            // CW-121(d): Clear old parsed FEA AST on miss BEFORE parsing the new one
+            // so old + new ASTs never overlap in WASM linear memory.
+            recent.clear();
             None
         }
     } else {
@@ -4933,54 +4936,7 @@ fn collect_overlay_dirty_glyphs(
     names
 }
 
-fn hash_json_value<H: Hasher>(value: &serde_json::Value, hasher: &mut H) {
-    match value {
-        serde_json::Value::Null => 0u8.hash(hasher),
-        serde_json::Value::Bool(b) => {
-            1u8.hash(hasher);
-            b.hash(hasher);
-        }
-        serde_json::Value::Number(n) => {
-            2u8.hash(hasher);
-            if let Some(i) = n.as_i64() {
-                0u8.hash(hasher);
-                i.hash(hasher);
-            } else if let Some(u) = n.as_u64() {
-                1u8.hash(hasher);
-                u.hash(hasher);
-            } else if let Some(f) = n.as_f64() {
-                2u8.hash(hasher);
-                // Normalize -0.0 to 0.0 for deterministic hashing.
-                let bits = if f == 0.0 {
-                    0.0f64.to_bits()
-                } else {
-                    f.to_bits()
-                };
-                bits.hash(hasher);
-            }
-        }
-        serde_json::Value::String(s) => {
-            3u8.hash(hasher);
-            s.hash(hasher);
-        }
-        serde_json::Value::Array(items) => {
-            4u8.hash(hasher);
-            items.len().hash(hasher);
-            for item in items {
-                hash_json_value(item, hasher);
-            }
-        }
-        serde_json::Value::Object(map) => {
-            5u8.hash(hasher);
-            map.len().hash(hasher);
-            // `serde_json::Map` defaults to `BTreeMap`, so iteration order is canonical.
-            for (k, v) in map {
-                k.hash(hasher);
-                hash_json_value(v, hasher);
-            }
-        }
-    }
-}
+use counterpunch_core::doc_store::hash_json_value;
 
 fn hash_overlay_layers_iter<'a>(
     overlay_layers: impl IntoIterator<Item = (&'a LayerTarget, &'a PreviewOverlayLayer)>,
@@ -5084,7 +5040,10 @@ fn store_last_compiled_ttf_with_overlay(
         return;
     };
     let name_to_gid = build_glyph_name_to_gid_map(&glyph_order);
-    *lock_unpoisoned(&LAST_COMPILED_TTF_CACHE) = Some(CompiledTtfCacheEntry {
+    let mut guard = lock_unpoisoned(&LAST_COMPILED_TTF_CACHE);
+    // CW-121(a): Drop old cached TTF bytes BEFORE allocating `ttf_bytes.to_vec()`.
+    *guard = None;
+    *guard = Some(CompiledTtfCacheEntry {
         subset_key: subset_key.to_string(),
         base_font_cache_epoch,
         options_compile_fp: options_compile_fingerprint(options),
@@ -13170,6 +13129,11 @@ fn compile_cached_font_from_last_layout_closure_with_options(
     // Authoritative post-commit compiles (`overlay_layers.is_empty()`) ALWAYS
     // run full `fontc::generate_font` — direct TTF splicing (`fast_ttf_patch`)
     // is strictly limited to live-editing preview overlays.
+    // CW-121(a): Drop the previous cached TTF before `fontc::generate_font` so old
+    // + new TTF bytes never overlap in WASM linear memory.
+    if overlay_layers.is_empty() {
+        *lock_unpoisoned(&LAST_COMPILED_TTF_CACHE) = None;
+    }
     let compiled_font = compile_filtered_with_feature_debug_context(
         filtered_font,
         &compilation_options,
@@ -13308,7 +13272,8 @@ pub fn compile_debug_cached_font_from_last_layout_closure(
 
     let current_filter_epoch = FILTER_EPOCH.load(Ordering::Relaxed);
     let current_base_epoch = FONT_CACHE_EPOCH.load(Ordering::Relaxed);
-    let (filtered_arc, _) = get_or_populate_filtered_base_font(
+    // CW-121(b): Match CW-113 in debug compile to avoid a 3rd simultaneous subset Font copy.
+    let (filtered_owned, _) = take_or_build_filtered_base_font_owned(
         &prepared_subset_key,
         current_filter_epoch,
         current_base_epoch,
@@ -13316,7 +13281,7 @@ pub fn compile_debug_cached_font_from_last_layout_closure(
         &closure_subset,
     )?;
     let compiled_font = compile_filtered_with_feature_debug_context(
-        Arc::unwrap_or_clone(filtered_arc),
+        filtered_owned,
         &compilation_options,
         "compile_debug_cached_font_from_last_layout_closure",
     )?;
@@ -13499,11 +13464,14 @@ fn compile_cached_font_inner(
             }
         }
         _ => {
-            // CW-44: Before full-font export, drop transient caches so they do
+            // CW-44 / CW-121(c): Before full-font export, drop transient caches so they do
             // not overlap with full-font `fontc::generate_font` in WASM memory.
             *lock_unpoisoned(&FILTERED_FONT_CACHE) = None;
             *lock_unpoisoned(&SUBSET_FONT_CACHE) = None;
             SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
+            lock_unpoisoned(&RECENT_SUBSET_PARSED_FEA).clear();
+            *lock_unpoisoned(&GSUB_CLOSURE_GRAPH_CACHE) = None;
+            lock_unpoisoned(&DEBUG_FONT_BYTES_CACHE).clear();
             invalidate_last_compiled_ttf();
             glyph_outlines::clear_outline_cache();
             (get_or_rebuild_font_cache_owned()?, None)

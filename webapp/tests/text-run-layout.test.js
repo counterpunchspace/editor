@@ -1,8 +1,6 @@
 const {
-    applyLineLayoutToGlyphs,
     computeEmLineHeightUnit,
     computeUsedLineHeight,
-    getShapedGlyphPosition,
     lineBaselineY,
     lineOriginX,
     lineRangeAt,
@@ -37,38 +35,9 @@ describe('text-run-layout', () => {
         expect(lineOriginX('right', 100, 200)).toBe(100);
     });
 
-    test('positions a second-line glyph without summing the first line', () => {
-        const glyphs = [
-            { ax: 400, dx: 0, dy: 0, lineIndex: 0 },
-            { ax: 300, dx: 0, dy: 10, lineIndex: 1 }
-        ];
-        applyLineLayoutToGlyphs(glyphs, 2, 1000, 'left');
-        expect(glyphs[1].baselineY).toBe(-1000);
-        const position = getShapedGlyphPosition(glyphs, 1);
-        expect(position.xPosition).toBe(0);
-        expect(position.yOffset).toBe(-990);
-    });
-
     test('caret after a newline belongs to the following line', () => {
         expect(lineRangeAt('HA\n', 2).lineIndex).toBe(0);
         expect(lineRangeAt('HA\n', 3).lineIndex).toBe(1);
         expect(lineRangeAt('HA\nHB', 3).lineIndex).toBe(1);
-    });
-
-    test('precomputes O(1) xPosition across aligned multi-line runs', () => {
-        const glyphs = [
-            { ax: 300, dx: 10, dy: 0, lineIndex: 0 },
-            { ax: 500, dx: 0, dy: 0, lineIndex: 0 },
-            { ax: 200, dx: 5, dy: 0, lineIndex: 1 },
-            { ax: 200, dx: 0, dy: 0, lineIndex: 1 }
-        ];
-        applyLineLayoutToGlyphs(glyphs, 2, 1000, 'center');
-        // Line 0 width = 800 (origin 0), Line 1 width = 400 (origin 200)
-        expect(getShapedGlyphPosition(glyphs, 0).xPosition).toBe(0);
-        expect(getShapedGlyphPosition(glyphs, 1).xPosition).toBe(300);
-        expect(getShapedGlyphPosition(glyphs, 2).xPosition).toBe(200);
-        expect(getShapedGlyphPosition(glyphs, 3).xPosition).toBe(400);
-        // Past-end index reports end of last glyph on that line
-        expect(getShapedGlyphPosition(glyphs, 4).xPosition).toBe(600);
     });
 });

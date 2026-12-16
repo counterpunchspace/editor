@@ -5,6 +5,7 @@ import {
     type PathStrokePatch,
     type PenPointHandleGeometry,
     evaluatePathPenPointHandles,
+    expandedContourToPathData,
     expandStrokedPathContours,
     pathHasStrokeFlag,
     readNodePenPoints
@@ -1813,7 +1814,8 @@ export class OutlineEditor {
         return Boolean(
             this.isDragCommitInFlight ||
             this.draggingSomething ||
-            this._hasOpenDragTransaction
+            this._hasOpenDragTransaction ||
+            this.draggingPenPoint
         );
     }
     private async settleActiveDragBeforeAction(
@@ -2646,6 +2648,52 @@ export class OutlineEditor {
                     : []
         };
     }
+    private runDrawingStructuralMutation(
+        label: string,
+        glyph: { name: string },
+        drawings: any[],
+        mutate: () => boolean,
+        options?: {
+            onWriteDisallowed?: 'panel' | 'revert' | 'none';
+            renderAfter?: boolean;
+        }
+    ): boolean {
+        if (!this.checkOutlineWriteAllowed(label)) {
+            if (options?.onWriteDisallowed === 'revert') {
+                this.syncCurrentExactDrawingDataFromModel();
+                this.glyphCanvas.render();
+            } else if (options?.onWriteDisallowed !== 'none') {
+                this.glyphCanvas.updatePropertyPanel();
+            }
+            return false;
+        }
+        let changed: boolean;
+        try {
+            changed = this.withSyncTransaction(label, () => {
+                if (!mutate()) return false;
+                this.syncCurrentExactDrawingDataFromModel();
+                this.commitStructuralOutlineChange(label, {
+                    reuseTransaction: true,
+                    layerTargets: normalizeWorkerReplayTargets(
+                        drawings.map((drawing) => ({
+                            glyphName: glyph.name,
+                            layerId: String(drawing?.id || '')
+                        }))
+                    )
+                });
+                return true;
+            });
+        } catch (error) {
+            recoverRefusedEdit(this, error);
+            return false;
+        }
+        if (!changed) return false;
+        if (options?.renderAfter !== false) {
+            this.glyphCanvas.updatePropertyPanel();
+            this.glyphCanvas.render();
+        }
+        return true;
+    }
     setSelectedPathsSubtraction(enabled: boolean): boolean {
         if (this._keyboardPreviewCommitState?.kind === 'pending')
             this.commitPendingKeyboardPreviewNow('path-subtraction');
@@ -2654,16 +2702,12 @@ export class OutlineEditor {
         if (!ctx || drawingData?.isInterpolated) return false;
         const pathShapeIndexes = this.getSelectedPathShapeIndexes(ctx.drawing);
         if (pathShapeIndexes.length === 0) return false;
-        const currentGlyph = ctx.glyph;
         const drawings = [ctx.drawing, ...ctx.linkedDrawings];
-        const label = enabled ? 'Subtract paths' : 'Clear path subtraction';
-        if (!this.checkOutlineWriteAllowed(label)) {
-            this.glyphCanvas.updatePropertyPanel();
-            return false;
-        }
-        let changed: boolean;
-        try {
-            changed = this.withSyncTransaction(label, () => {
+        return this.runDrawingStructuralMutation(
+            enabled ? 'Subtract paths' : 'Clear path subtraction',
+            ctx.glyph,
+            drawings,
+            () => {
                 let didChange = false;
                 for (const drawing of drawings) {
                     for (const shapeIndex of pathShapeIndexes) {
@@ -2675,27 +2719,9 @@ export class OutlineEditor {
                         didChange = true;
                     }
                 }
-                if (!didChange) return false;
-                this.syncCurrentExactDrawingDataFromModel();
-                this.commitStructuralOutlineChange(label, {
-                    reuseTransaction: true,
-                    layerTargets: normalizeWorkerReplayTargets(
-                        drawings.map((drawing) => ({
-                            glyphName: currentGlyph.name,
-                            layerId: String(drawing?.id || '')
-                        }))
-                    )
-                });
-                return true;
-            });
-        } catch (error) {
-            recoverRefusedEdit(this, error);
-            return false;
-        }
-        if (!changed) return false;
-        this.glyphCanvas.updatePropertyPanel();
-        this.glyphCanvas.render();
-        return true;
+                return didChange;
+            }
+        );
     }
     setSelectedPathsStroke(patch: PathStrokePatch | null): boolean {
         if (this._keyboardPreviewCommitState?.kind === 'pending')
@@ -2705,47 +2731,24 @@ export class OutlineEditor {
         if (!ctx || drawingData?.isInterpolated) return false;
         const pathShapeIndexes = this.getSelectedPathShapeIndexes(ctx.drawing);
         if (pathShapeIndexes.length === 0) return false;
-        const currentGlyph = ctx.glyph;
         const drawings = [ctx.drawing, ...ctx.linkedDrawings];
-        const label = patch === null ? 'Clear path stroke' : 'Edit path stroke';
-        if (!this.checkOutlineWriteAllowed(label)) {
-            this.glyphCanvas.updatePropertyPanel();
-            return false;
-        }
-        let changed: boolean;
-        try {
-            changed = this.withSyncTransaction(label, () => {
+        return this.runDrawingStructuralMutation(
+            patch === null ? 'Clear path stroke' : 'Edit path stroke',
+            ctx.glyph,
+            drawings,
+            () => {
                 let didChange = false;
                 for (const drawing of drawings) {
                     for (const shapeIndex of pathShapeIndexes) {
                         const shape = drawing.shapes?.[shapeIndex];
                         if (!shape?.isPath?.()) continue;
-                        const path = shape.asPath();
-                        path._applyStrokePatch(patch);
+                        shape.asPath()._applyStrokePatch(patch);
                         didChange = true;
                     }
                 }
-                if (!didChange) return false;
-                this.syncCurrentExactDrawingDataFromModel();
-                this.commitStructuralOutlineChange(label, {
-                    reuseTransaction: true,
-                    layerTargets: normalizeWorkerReplayTargets(
-                        drawings.map((drawing) => ({
-                            glyphName: currentGlyph.name,
-                            layerId: String(drawing?.id || '')
-                        }))
-                    )
-                });
-                return true;
-            });
-        } catch (error) {
-            recoverRefusedEdit(this, error);
-            return false;
-        }
-        if (!changed) return false;
-        this.glyphCanvas.updatePropertyPanel();
-        this.glyphCanvas.render();
-        return true;
+                return didChange;
+            }
+        );
     }
     expandSelectedPathsStroke(): boolean {
         if (this._keyboardPreviewCommitState?.kind === 'pending')
@@ -2755,17 +2758,13 @@ export class OutlineEditor {
         if (!ctx || drawingData?.isInterpolated) return false;
         const pathShapeIndexes = this.getSelectedPathShapeIndexes(ctx.drawing);
         if (pathShapeIndexes.length === 0) return false;
-        const currentGlyph = ctx.glyph;
         const drawings = [ctx.drawing, ...ctx.linkedDrawings];
-        const label = 'Expand stroke';
-        if (!this.checkOutlineWriteAllowed(label)) {
-            this.glyphCanvas.updatePropertyPanel();
-            return false;
-        }
         const selectedSet = new Set(pathShapeIndexes);
-        let changed: boolean;
-        try {
-            changed = this.withSyncTransaction(label, () => {
+        return this.runDrawingStructuralMutation(
+            'Expand stroke',
+            ctx.glyph,
+            drawings,
+            () => {
                 let didChange = false;
                 for (const drawing of drawings) {
                     const shapes = drawing.shapes || [];
@@ -2808,18 +2807,10 @@ export class OutlineEditor {
                             drawing.removeShape(index);
                             let insertAt = index;
                             for (const c of contours || []) {
-                                drawing.insertShapeAt(insertAt++, {
-                                    id: generateStableId(),
-                                    closed: true,
-                                    nodes: c.nodes.map((nd) => ({
-                                        id: generateStableId(),
-                                        x: Math.round(nd.x * 100) / 100,
-                                        y: Math.round(nd.y * 100) / 100,
-                                        nodetype:
-                                            nd.nodetype as Babelfont.NodeType,
-                                        ...(nd.smooth ? { smooth: true } : {})
-                                    }))
-                                } as Babelfont.Path);
+                                drawing.insertShapeAt(
+                                    insertAt++,
+                                    expandedContourToPathData(c)
+                                );
                             }
                         }
                     });
@@ -2848,27 +2839,9 @@ export class OutlineEditor {
                     }
                     didChange = true;
                 }
-                if (!didChange) return false;
-                this.syncCurrentExactDrawingDataFromModel();
-                this.commitStructuralOutlineChange(label, {
-                    reuseTransaction: true,
-                    layerTargets: normalizeWorkerReplayTargets(
-                        drawings.map((drawing) => ({
-                            glyphName: currentGlyph.name,
-                            layerId: String(drawing?.id || '')
-                        }))
-                    )
-                });
-                return true;
-            });
-        } catch (error) {
-            recoverRefusedEdit(this, error);
-            return false;
-        }
-        if (!changed) return false;
-        this.glyphCanvas.updatePropertyPanel();
-        this.glyphCanvas.render();
-        return true;
+                return didChange;
+            }
+        );
     }
     /**
      * Resolve the Glyphs 4 `(ownerNodeIndex, t)` storage slot for a pen point
@@ -2961,23 +2934,18 @@ export class OutlineEditor {
             }
         }
         if (!targets.length) return false;
-        const currentGlyph = ctx.glyph;
         const drawings = [ctx.drawing, ...ctx.linkedDrawings];
-        const label = patch === null ? 'Clear pen point' : 'Edit pen point';
-        if (!this.checkOutlineWriteAllowed(label)) {
-            this.glyphCanvas.updatePropertyPanel();
-            return false;
-        }
-        let changed: boolean;
-        try {
-            changed = this.withSyncTransaction(label, () => {
+        return this.runDrawingStructuralMutation(
+            patch === null ? 'Clear pen point' : 'Edit pen point',
+            ctx.glyph,
+            drawings,
+            () => {
                 let didChange = false;
                 for (const drawing of drawings) {
                     for (const { contourIndex, ownerNodeIndex, t } of targets) {
                         const shape = drawing.shapes?.[contourIndex];
                         if (!shape?.isPath?.()) continue;
-                        const path = shape.asPath();
-                        const node = path.nodes?.[ownerNodeIndex];
+                        const node = shape.asPath().nodes?.[ownerNodeIndex];
                         if (!node || node.nodetype === 'OffCurve') continue;
                         const existing = node.penPoints.find(
                             (pp: { t: number }) => Math.abs(pp.t - t) < 1e-4
@@ -2996,28 +2964,10 @@ export class OutlineEditor {
                         }
                     }
                 }
-                if (!didChange) return false;
-                if (patch === null) this.selectedPenPoint = null;
-                this.syncCurrentExactDrawingDataFromModel();
-                this.commitStructuralOutlineChange(label, {
-                    reuseTransaction: true,
-                    layerTargets: normalizeWorkerReplayTargets(
-                        drawings.map((drawing) => ({
-                            glyphName: currentGlyph.name,
-                            layerId: String(drawing?.id || '')
-                        }))
-                    )
-                });
-                return true;
-            });
-        } catch (error) {
-            recoverRefusedEdit(this, error);
-            return false;
-        }
-        if (!changed) return false;
-        this.glyphCanvas.updatePropertyPanel();
-        this.glyphCanvas.render();
-        return true;
+                if (didChange && patch === null) this.selectedPenPoint = null;
+                return didChange;
+            }
+        );
     }
     /**
      * Insert a new Glyphs 4 pen point at `(contourIndex, ownerNodeIndex, t)` on
@@ -3037,12 +2987,12 @@ export class OutlineEditor {
         if (!path.stroke.enabled) return false;
         const baseW = path.stroke.width ?? 40;
         const tc = Math.round(Math.max(0, Math.min(1, t)) * 1000) / 1000;
-        const currentGlyph = ctx.glyph;
         const drawings = [ctx.drawing, ...ctx.linkedDrawings];
-        const label = 'Add pen point';
-        if (!this.checkOutlineWriteAllowed(label)) return false;
-        try {
-            this.withSyncTransaction(label, () => {
+        return this.runDrawingStructuralMutation(
+            'Add pen point',
+            ctx.glyph,
+            drawings,
+            () => {
                 for (const drawing of drawings) {
                     const sh = drawing.shapes?.[contourIndex];
                     if (!sh?.isPath?.()) continue;
@@ -3059,24 +3009,10 @@ export class OutlineEditor {
                 this.selectedAnchors = [];
                 this.selectedComponents = [];
                 this.selectedGuideHandle = null;
-                this.syncCurrentExactDrawingDataFromModel();
-                this.commitStructuralOutlineChange(label, {
-                    reuseTransaction: true,
-                    layerTargets: normalizeWorkerReplayTargets(
-                        drawings.map((drawing) => ({
-                            glyphName: currentGlyph.name,
-                            layerId: String(drawing?.id || '')
-                        }))
-                    )
-                });
-            });
-        } catch (error) {
-            recoverRefusedEdit(this, error);
-            return false;
-        }
-        this.glyphCanvas.updatePropertyPanel();
-        this.glyphCanvas.render();
-        return true;
+                return true;
+            },
+            { onWriteDisallowed: 'none' }
+        );
     }
     selectedPenPoint: {
         contourIndex: number;
@@ -3434,22 +3370,21 @@ export class OutlineEditor {
             return;
         }
         const ctx = this.getActiveDrawingContext();
-        if (!ctx) return;
-        const currentGlyph = ctx.glyph;
-        const drawings = [ctx.drawing, ...ctx.linkedDrawings];
-        const label = 'Edit pen point';
-        if (!this.checkOutlineWriteAllowed(label)) {
+        if (!ctx) {
             this.syncCurrentExactDrawingDataFromModel();
             this.glyphCanvas.render();
             return;
         }
-        try {
-            this.withSyncTransaction(label, () => {
+        const drawings = [ctx.drawing, ...ctx.linkedDrawings];
+        this.runDrawingStructuralMutation(
+            'Edit pen point',
+            ctx.glyph,
+            drawings,
+            () => {
                 for (const drawing of drawings) {
                     const shape = drawing.shapes?.[drag.contourIndex];
                     if (!shape?.isPath?.()) continue;
-                    const path = shape.asPath();
-                    const node = path.nodes?.[drag.nodeIndex];
+                    const node = shape.asPath().nodes?.[drag.nodeIndex];
                     if (!node || node.nodetype === 'OffCurve') continue;
                     const patch = {
                         t: drag.t,
@@ -3474,23 +3409,10 @@ export class OutlineEditor {
                     nodeIndex: drag.nodeIndex,
                     t: drag.t
                 };
-                this.syncCurrentExactDrawingDataFromModel();
-                this.commitStructuralOutlineChange(label, {
-                    reuseTransaction: true,
-                    layerTargets: normalizeWorkerReplayTargets(
-                        drawings.map((drawing) => ({
-                            glyphName: currentGlyph.name,
-                            layerId: String(drawing?.id || '')
-                        }))
-                    )
-                });
-            });
-        } catch (error) {
-            recoverRefusedEdit(this, error);
-            return;
-        }
-        this.glyphCanvas.updatePropertyPanel();
-        this.glyphCanvas.render();
+                return true;
+            },
+            { onWriteDisallowed: 'revert' }
+        );
     }
     /**
      * Replace the selected closed paths with a linesweeper boolean.
@@ -14055,7 +13977,11 @@ export class OutlineEditor {
     }
     public async prepareForHistoryUndoRedo(): Promise<void> {
         if (this._activeDragCommitPromise) await this._activeDragCommitPromise;
-        if (this.draggingSomething || this._hasOpenDragTransaction)
+        if (
+            this.draggingSomething ||
+            this._hasOpenDragTransaction ||
+            this.draggingPenPoint
+        )
             this.cancelActivePointerDrag();
     }
     private cancelActivePointerDrag(): void {
@@ -14063,6 +13989,7 @@ export class OutlineEditor {
             (this._pointerReleaseGeneration ?? 0) + 1;
         this._dragTransactionGeneration =
             (this._dragTransactionGeneration ?? 0) + 1;
+        this.draggingPenPoint = null;
         this.abortActiveDragTransaction();
         this.resetInteractionState();
         this.resetMarqueeSelection();

@@ -121,6 +121,7 @@ const plainObjectToHandle = new WeakMap<object, number>();
 type ProxyCacheEntry = {
     ref: WeakRef<object>;
     isArray: boolean;
+    token: object;
 };
 
 const docProxyCaches = new Map<number, Map<string, ProxyCacheEntry>>();
@@ -140,6 +141,16 @@ const proxyCleanupRegistry: FinalizationRegistry<{
               }
           )
         : null;
+
+function deleteProxyCacheEntry(
+    cache: Map<string, ProxyCacheEntry>,
+    key: string
+): void {
+    const entry = cache.get(key);
+    if (!entry) return;
+    proxyCleanupRegistry?.unregister(entry.token);
+    cache.delete(key);
+}
 
 function getOrCreateLifetimeToken(handle: number): object {
     let token = docLifetimeTokens.get(handle)?.deref();
@@ -162,7 +173,7 @@ function getInternedProxy(
     if (!entry) return undefined;
     const obj = entry.ref.deref();
     if (!obj || entry.isArray !== isArray) {
-        cache?.delete(key);
+        if (cache) deleteProxyCacheEntry(cache, key);
         return undefined;
     }
     return obj;
@@ -180,8 +191,10 @@ function internProxy(
         cache = new Map();
         docProxyCaches.set(handle, cache);
     }
-    cache.set(key, { ref: new WeakRef(proxy), isArray });
-    proxyCleanupRegistry?.register(proxy, { handle, key });
+    if (cache.has(key)) deleteProxyCacheEntry(cache, key);
+    const token = {};
+    cache.set(key, { ref: new WeakRef(proxy), isArray, token });
+    proxyCleanupRegistry?.register(proxy, { handle, key }, token);
 }
 
 function invalidateProxySubtree(
@@ -192,11 +205,11 @@ function invalidateProxySubtree(
     const cache = docProxyCaches.get(handle);
     if (!cache || cache.size === 0) return;
     const exact = proxyCacheKey(basePath);
-    if (includeSelf) cache.delete(exact);
+    if (includeSelf) deleteProxyCacheEntry(cache, exact);
     const prefix = basePath.length === 0 ? '' : exact + '\0';
-    for (const key of cache.keys()) {
+    for (const key of [...cache.keys()]) {
         if ((prefix === '' || key.startsWith(prefix)) && key !== exact)
-            cache.delete(key);
+            deleteProxyCacheEntry(cache, key);
     }
 }
 
@@ -251,7 +264,12 @@ export function copyRustDoc(handle: number): number {
 
 export function closeRustDoc(handle: number): boolean {
     glyphReadWindows.delete(handle);
-    docProxyCaches.delete(handle);
+    const cache = docProxyCaches.get(handle);
+    if (cache) {
+        for (const entry of cache.values())
+            proxyCleanupRegistry?.unregister(entry.token);
+        docProxyCaches.delete(handle);
+    }
     const token = docLifetimeTokens.get(handle)?.deref();
     if (token) docCleanupRegistry?.unregister(token);
     docLifetimeTokens.delete(handle);
@@ -945,7 +963,6 @@ function readCachedGlyphObject(
 }
 
 const CACHED_SMALL_META_KEYS = new Set([
-    'masters',
     'axes',
     'instances',
     'names',
@@ -1235,56 +1252,6 @@ function patchReadWindowAfterGlyphWrite(
                 }
             }
             win.rev = nextRev;
-        } else if (
-            path.length >= 3 &&
-            path[0] === 'masters' &&
-            typeof path[1] === 'number' &&
-            (path[2] === 'kerning' || path[2] === 'kerning_rtl')
-        ) {
-            const cachedMasters = win.metaFields.get('masters');
-            if (win.metaFields.has('masters')) {
-                const master =
-                    Array.isArray(cachedMasters) &&
-                    cachedMasters[path[1]] &&
-                    typeof cachedMasters[path[1]] === 'object'
-                        ? (cachedMasters[path[1]] as Record<string, unknown>)
-                        : null;
-                if (master && path.length === 4) {
-                    const kernField = path[2];
-                    const pairKey = path[3];
-                    let kernObj = master[kernField] as
-                        Record<string | number, unknown> | undefined;
-                    if (isDelete) {
-                        if (kernObj && typeof kernObj === 'object')
-                            delete kernObj[pairKey];
-                    } else if (value === null || typeof value !== 'object') {
-                        if (!kernObj || typeof kernObj !== 'object') {
-                            kernObj = {};
-                            master[kernField] = kernObj;
-                        }
-                        kernObj[pairKey] = value;
-                    } else win.metaFields.delete('masters');
-                } else if (master && path.length === 3) {
-                    if (isDelete) delete master[path[2]];
-                    else if (
-                        value &&
-                        typeof value === 'object' &&
-                        getRustDocHandle(value) === null
-                    ) {
-                        try {
-                            master[path[2]] = JSON.parse(
-                                preSerializedJson !== undefined
-                                    ? preSerializedJson
-                                    : JSON.stringify(value)
-                            );
-                        } catch {
-                            win.metaFields.delete('masters');
-                        }
-                    } else win.metaFields.delete('masters');
-                } else win.metaFields.delete('masters');
-            }
-            win.rev = nextRev;
-            win.metaRev = getDocMetaRevision(backend, handle);
         } else {
             evictSmallMetaKeyFromReadWindow(backend, handle, win, path, nextRev);
         }
@@ -1301,7 +1268,7 @@ function evictSmallMetaKeyFromReadWindow(
     if (
         path.length >= 1 &&
         typeof path[0] === 'string' &&
-        CACHED_SMALL_META_KEYS.has(path[0])
+        path[0] !== 'glyphs'
     ) {
         win.metaFields.delete(path[0]);
         win.rev = nextRev;

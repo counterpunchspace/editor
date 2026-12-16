@@ -584,11 +584,6 @@ pub fn round_metric(value: f64) -> f32 {
     (value + 0.5).floor() as f32
 }
 
-/// Translate all geometry (paths, components, anchors) horizontally by `dx` and adjust `width` by `dx`.
-pub fn apply_direct_lsb(layer: &FontLayer, drawing: &mut Layer, target_lsb: f64) -> bool {
-    apply_direct_lsb_at_y(layer, drawing, target_lsb, None)
-}
-
 /// Translate all geometry (paths, components, anchors) horizontally by `dx` without changing `width`.
 pub fn translate_drawing_contents_x(drawing: &mut Layer, dx: f64) {
     if dx.abs() <= 1e-6 {

@@ -179,18 +179,39 @@ impl SessionArena {
             .ok_or_else(|| CoreError::InvalidArgument("Font was not opened from cloud".into()))?;
         let report = slot.layer.dirty_report();
         let mut shards: BTreeSet<String> = BTreeSet::new();
+        let mut added_unmapped_glyph = false;
         for gname in &report.modified_glyphs {
             if let Some(sid) = state.shard_id_for_glyph(gname) {
+                // CT-66: Include active Layout 2 catalog shard for modified glyphs.
+                if let (Some(layout), Some(gid)) =
+                    (&state.room_layout, sid.strip_prefix("glyph:"))
+                {
+                    shards.insert(layout.catalog_doc_id(gid));
+                }
                 shards.insert(sid);
             } else {
+                added_unmapped_glyph = true;
                 shards.insert("font-core".to_string());
             }
         }
         for gname in &report.deleted_glyphs {
             if let Some(sid) = state.shard_id_for_glyph(gname) {
+                // CT-66: Include active Layout 2 catalog shard for deleted glyphs.
+                if let (Some(layout), Some(gid)) =
+                    (&state.room_layout, sid.strip_prefix("glyph:"))
+                {
+                    shards.insert(layout.catalog_doc_id(gid));
+                }
                 shards.insert(sid);
             }
             shards.insert("font-core".to_string());
+        }
+        if let Some(layout) = &state.room_layout {
+            if added_unmapped_glyph || report.glyph_order_dirty {
+                for i in 0..layout.catalog_buckets {
+                    shards.insert(format!("catalog:{}", layout.catalog_base + i));
+                }
+            }
         }
         if report.stations_dirty
             || report.axes_dirty
@@ -593,6 +614,18 @@ impl SessionArena {
         let slot = self.slot_mut_writable(handle, "rebuild_automatic_composites_for_glyphs")?;
         let seeds: Vec<SmolStr> = glyph_names.iter().map(|s| SmolStr::new(s)).collect();
         let recomposed = recompose_cascade(&mut slot.layer, &seeds, None);
+        Ok(recomposed.into_iter().map(|s| s.to_string()).collect())
+    }
+
+    /// CW-118: Recompose automatic composites affected by kerning group membership changes.
+    pub fn recompose_for_kerning_group_membership(
+        &mut self,
+        handle: FontHandle,
+        glyph_names: &[String],
+    ) -> CoreResult<Vec<String>> {
+        let slot = self.slot_mut_writable(handle, "recompose_for_kerning_group_membership")?;
+        let seeds: Vec<SmolStr> = glyph_names.iter().map(|s| SmolStr::new(s)).collect();
+        let recomposed = recompose_for_kerning_group_membership(&mut slot.layer, &seeds);
         Ok(recomposed.into_iter().map(|s| s.to_string()).collect())
     }
 

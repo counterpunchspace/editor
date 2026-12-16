@@ -1874,8 +1874,9 @@ class GlyphCanvas {
      * Editor hole in canvas CSS pixels: the current chrome cutout, including
      * the overlay property panel.
      */
-    getCanvasCutoutFrame(): ViewportFrame {
-        const canvasRect = this.canvas?.getBoundingClientRect();
+    getCanvasCutoutFrame(premeasuredCanvasRect?: DOMRect): ViewportFrame {
+        const canvasRect =
+            premeasuredCanvasRect ?? this.canvas?.getBoundingClientRect();
         const holeEl = this.primarySlot || this.container;
         const holeRect = holeEl?.getBoundingClientRect();
         const host = this.canvasHost || this.container;
@@ -1999,9 +2000,9 @@ class GlyphCanvas {
         width: number;
         height: number;
     } {
-        const cutout = this.getCanvasCutoutFrame();
-        const bottomInset = this.getPropertyPanelBottomInset(cutout.height);
         const canvasRect = this.canvas?.getBoundingClientRect();
+        const cutout = this.getCanvasCutoutFrame(canvasRect);
+        const bottomInset = this.getPropertyPanelBottomInset(cutout.height);
         const canvasWidth =
             (canvasRect && canvasRect.width > 0 ? canvasRect.width : 0) ||
             cutout.left + cutout.width;

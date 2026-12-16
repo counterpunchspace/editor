@@ -201,36 +201,6 @@ export function lineBaselineY(
     return -lineIndex * usedLineHeight;
 }
 
-export function applyLineLayoutToGlyphs<T extends ShapedGlyphLayoutFields>(
-    glyphs: T[],
-    lineCount: number,
-    usedLineHeight: number,
-    align: TextAlign
-): void {
-    const widths = new Array(lineCount).fill(0);
-    for (const glyph of glyphs) {
-        const lineIndex = glyph.lineIndex ?? 0;
-        if (lineIndex < 0 || lineIndex >= lineCount) {
-            continue;
-        }
-        widths[lineIndex] += glyph.ax || 0;
-    }
-
-    const maxWidth = widths.reduce((max, width) => Math.max(max, width), 0);
-    const origins = widths.map((width) => lineOriginX(align, width, maxWidth));
-    const penX = origins.slice();
-
-    for (const glyph of glyphs) {
-        const lineIndex = glyph.lineIndex ?? 0;
-        const origin = origins[lineIndex] ?? 0;
-        glyph.baselineY = lineBaselineY(lineIndex, usedLineHeight);
-        glyph.lineOriginX = origin;
-        const currentX = penX[lineIndex] ?? origin;
-        glyph.xPosition = currentX;
-        penX[lineIndex] = currentX + (glyph.ax || 0);
-    }
-}
-
 export function getShapedGlyphPosition(
     shapedGlyphs: ShapedGlyphLayoutFields[] | null | undefined,
     glyphIndex: number

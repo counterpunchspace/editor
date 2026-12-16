@@ -234,13 +234,17 @@ impl GraphBuilder {
                 }
             }
             GlyphContainer::GlyphRange(range) => {
-                let start = self.name_to_id.get(&range.start).copied();
-                let end = self.name_to_id.get(&range.end).copied();
-                if let (Some(s), Some(e)) = (start, end) {
-                    if s <= e && (e as usize) < self.names.len() {
-                        out.extend(s..=e);
+                // CW-115: Expand FEA glyph ranges by name (`a - c` -> `a`, `b`, `c`)
+                // rather than glyph-order ID intervals.
+                for name in range.glyphset() {
+                    if let Some(&id) = self.name_to_id.get(name.as_str()) {
+                        out.push(id);
                     }
                 }
+            }
+            GlyphContainer::GlyphNameOrRange(name) => {
+                let id = self.intern(name);
+                out.push(id);
             }
             _ => {}
         }
@@ -592,6 +596,30 @@ mod tests {
         );
         let closed_b = graph.close(&[SmolStr::from("b")].into_iter().collect());
         assert!(closed_b.contains(&SmolStr::from("b.alt")));
+        let closed_c = graph.close(&[SmolStr::from("c")].into_iter().collect());
+        assert!(closed_c.contains(&SmolStr::from("c.alt")));
+    }
+
+    #[test]
+    fn cw115_glyph_range_expands_by_name_independent_of_glyph_order() {
+        let mut font = Font::new();
+        // Deliberately reverse/scramble glyph order so `a` > `c` in font order,
+        // and place an unrelated glyph `x` between them.
+        for name in ["c", "x", "b", "a", "a.alt", "b.alt", "c.alt"] {
+            font.glyphs.push(babelfont::Glyph::new(name));
+        }
+        let mut font_val = serde_json::to_value(&font).unwrap();
+        font_val["features"]["features"] = serde_json::json!([
+            ["ss01", { "code": "sub [a - c] by [a.alt - c.alt];", "automatic": false }]
+        ]);
+        let font: Font = serde_json::from_value(font_val).unwrap();
+
+        let graph = GsubClosureGraph::build(&font).expect("graph build should succeed");
+        let closed_b = graph.close(&[SmolStr::from("b")].into_iter().collect());
+        assert!(closed_b.contains(&SmolStr::from("b.alt")));
+        assert!(!closed_b.contains(&SmolStr::from("x")));
+        let closed_a = graph.close(&[SmolStr::from("a")].into_iter().collect());
+        assert!(closed_a.contains(&SmolStr::from("a.alt")));
         let closed_c = graph.close(&[SmolStr::from("c")].into_iter().collect());
         assert!(closed_c.contains(&SmolStr::from("c.alt")));
     }

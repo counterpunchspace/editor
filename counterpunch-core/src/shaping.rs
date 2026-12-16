@@ -27,7 +27,10 @@ pub struct CachedShaperFont {
 impl CachedShaperFont {
     /// Parse `ttf_bytes` once and cache the base `HrFont` + default `skrifa` location.
     pub fn new(ttf_bytes: Arc<Vec<u8>>) -> CoreResult<Self> {
-        let base_font = HrFont::new(ttf_bytes.as_ref().clone(), 0).ok_or_else(|| {
+        // CW-120: Share `ttf_bytes` zero-copy with `harfrust::Font` instead of cloning.
+        let shared: Arc<dyn AsRef<[u8]> + Send + Sync> =
+            Arc::clone(&ttf_bytes) as Arc<dyn AsRef<[u8]> + Send + Sync>;
+        let base_font = HrFont::new(shared, 0).ok_or_else(|| {
             CoreError::Shaping("Failed to parse compiled font bytes".to_string())
         })?;
         let active_font = base_font.clone();

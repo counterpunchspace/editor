@@ -1,5 +1,6 @@
 import { getClosestExpandedTopRowViewId } from './view-focus';
 import { setFocusViewId } from './window-ui-state';
+import { isAutomationUndoViewFocused } from './undo-redo-context';
 import {
     isTourBlockingViewShortcuts,
     isTourCmdEscapeAllowed,
@@ -1420,21 +1421,6 @@ import {
         } catch {
             return null;
         }
-    }
-
-    function isAutomationUndoViewFocused(): boolean {
-        return (
-            document
-                .querySelector('#view-scripts')
-                ?.classList.contains('focused') ||
-            document
-                .querySelector('#view-console')
-                ?.classList.contains('focused') ||
-            document
-                .querySelector('#view-assistant')
-                ?.classList.contains('focused') ||
-            false
-        );
     }
 
     function blockTourShortcutIfNeeded(

@@ -1080,19 +1080,18 @@ export class EditorTabsController {
      */
     onUserTabContentOrLayoutChanged(): void {
         if (this.suppressCapture) return;
-        this.captureActiveTabFromCanvas({ includeViewport: true });
+        this.captureActiveTabFromCanvas({ includeViewport: false });
         this.notifyChanged();
         this.scheduleSyncToFont({ markDirty: true });
     }
 
     /**
-     * Called when viewport pan/zoom changes. Captures viewport into the active
-     * tab in memory and syncs quietly without forcing an unsaved-changes dot
-     * on a clean font.
+     * Called when viewport pan/zoom changes. Syncs quietly without forcing an
+     * unsaved-changes dot on a clean font; viewport is captured on flush or
+     * tab transitions to avoid layout reflows on every pan/zoom frame (PM-108).
      */
     onUserViewportChanged(): void {
         if (this.suppressCapture) return;
-        this.captureActiveTabFromCanvas({ includeViewport: true });
         this.scheduleSyncToFont({ markDirty: false });
     }
 

@@ -1218,7 +1218,11 @@ pub fn sync_glyph_json_into_ymap(
         })
         .unwrap_or_default();
     let cp_map = get_or_insert_child_map(txn, glyph_map, "codepoints");
-    sync_membership_ymap(txn, &cp_map, &desired_cps);
+    crate::ydoc_write::sync_membership_ymap(
+        txn,
+        &cp_map,
+        desired_cps.iter().map(String::as_str),
+    );
 
     // Layers map + layerOrder array
     let layers_map = get_or_insert_child_map(txn, glyph_map, "layers");
@@ -1367,54 +1371,22 @@ fn sync_drawing_geometry_into_ymap(
     if drawing_map.get(txn, "shapes").is_some() {
         drawing_map.remove(txn, "shapes");
     }
-    let prev_topo = match drawing_map.get(txn, "geometryTopology") {
-        Some(Value::Any(Any::String(raw))) => {
-            crate::drawing_geometry::decode_geometry_topology(&raw).ok()
-        }
-        _ => None,
-    };
-    if shapes.is_empty() && prev_topo.is_none() {
+    let has_prev_topo = drawing_map.get(txn, "geometryTopology").is_some();
+    if shapes.is_empty() && !has_prev_topo {
         return Ok(());
     }
-    // Preserve existing shape/node IDs by index when input shapes omit explicit IDs.
+    // CT-64: Only canonicalize component transforms here; let `write_drawing_geometry` ->
+    // `split_shapes_for_ydoc` assign missing shape/node IDs collision-free so inserting an
+    // ID-less shape before an existing shape never collides with an existing ID.
     let mut stamped: Vec<JsonValue> = shapes.to_vec();
-    for (s_idx, shape_val) in stamped.iter_mut().enumerate() {
+    for shape_val in &mut stamped {
         let Some(sobj) = shape_val.as_object_mut() else {
             continue;
         };
-        let prev_shape = prev_topo.as_ref().and_then(|t| t.shapes.get(s_idx));
-        let has_id = sobj.get("id").and_then(JsonValue::as_str).is_some_and(|s| !s.is_empty());
-        if !has_id {
-            let sid = match prev_shape {
-                Some(p) => p.id().to_string(),
-                None => Uuid::new_v4().to_string(),
-            };
-            sobj.insert("id".into(), JsonValue::String(sid));
-        }
         if sobj.get("reference").is_some_and(JsonValue::is_string) {
             let norm_tf = crate::ydoc_write::canonical_component_transform(sobj.get("transform"));
             sobj.remove("tcenter");
             sobj.insert("transform".into(), norm_tf);
-        }
-        if let Some(JsonValue::Array(nodes)) = sobj.get_mut("nodes") {
-            let prev_nids = match prev_shape {
-                Some(crate::drawing_geometry::TopologyShape::Path { n, .. })
-                    if n.len() == nodes.len() =>
-                {
-                    Some(n.as_slice())
-                }
-                _ => None,
-            };
-            for (n_idx, nval) in nodes.iter_mut().enumerate() {
-                if let Some(nobj) = nval.as_object_mut() {
-                    if !nobj.get("id").and_then(JsonValue::as_str).is_some_and(|s| !s.is_empty()) {
-                        let nid = prev_nids
-                            .and_then(|ids| ids.get(n_idx).cloned())
-                            .unwrap_or_else(|| Uuid::new_v4().to_string());
-                        nobj.insert("id".into(), JsonValue::String(nid));
-                    }
-                }
-            }
         }
     }
     let layer_id = drawing_map
@@ -1710,7 +1682,11 @@ fn sync_core_font_into_ymap(
                                 .collect()
                         })
                         .unwrap_or_default();
-                    sync_membership_ymap(txn, &mmap, &desired);
+                    crate::ydoc_write::sync_membership_ymap(
+                        txn,
+                        &mmap,
+                        desired.iter().map(String::as_str),
+                    );
                 }
             }
         }
@@ -1895,25 +1871,12 @@ fn reconcile_optional_format_specific_ymap(
     }
 }
 
-fn sync_membership_ymap(
-    txn: &mut TransactionMut<'_>,
-    map: &MapRef,
-    desired: &HashSet<String>,
-) {
-    retain_ymap_keys(txn, map, |k| desired.contains(k));
-    for key in desired {
-        if map.get(txn, key.as_str()).is_none() {
-            map.insert(txn, key.as_str(), Any::Bool(true));
-        }
-    }
-}
-
 fn json_values_numerically_equal(a: &JsonValue, b: &JsonValue) -> bool {
     crate::ydoc_write::json_values_equal(a, b)
 }
 
 fn set_if_changed_any(txn: &mut TransactionMut<'_>, map: &MapRef, key: &str, value: Any) {
-    let desired_json = any_to_json(value.clone());
+    let desired_json = any_to_json(&value);
     if let Some(existing) = map.get(txn, key) {
         if json_values_numerically_equal(&yval_to_json(txn, existing), &desired_json) {
             return;
@@ -2042,7 +2005,7 @@ pub fn yarray_to_json<T: ReadTxn>(txn: &T, arr: &yrs::ArrayRef) -> JsonValue {
 
 pub fn yval_to_json<T: ReadTxn>(txn: &T, val: Value) -> JsonValue {
     match val {
-        Value::Any(any) => any_to_json(any),
+        Value::Any(any) => any_to_json(&any),
         Value::YMap(m) => ymap_to_json(txn, &m),
         Value::YArray(a) => yarray_to_json(txn, &a),
         Value::YText(t) => {
@@ -2053,27 +2016,30 @@ pub fn yval_to_json<T: ReadTxn>(txn: &T, val: Value) -> JsonValue {
     }
 }
 
-fn any_to_json(any: Any) -> JsonValue {
+pub(crate) fn any_to_json(any: &Any) -> JsonValue {
     match any {
         Any::Null | Any::Undefined => JsonValue::Null,
-        Any::Bool(b) => JsonValue::Bool(b),
+        Any::Bool(b) => JsonValue::Bool(*b),
         Any::Number(n) => {
-            if n.is_finite() && n.fract() == 0.0 && n >= (i64::MIN as f64) && n <= (i64::MAX as f64)
+            if n.is_finite()
+                && n.fract() == 0.0
+                && *n >= (i64::MIN as f64)
+                && *n <= (i64::MAX as f64)
             {
-                JsonValue::Number((n as i64).into())
+                JsonValue::Number((*n as i64).into())
             } else {
-                serde_json::Number::from_f64(n)
+                serde_json::Number::from_f64(*n)
                     .map(JsonValue::Number)
                     .unwrap_or(JsonValue::Null)
             }
         }
-        Any::BigInt(i) => JsonValue::Number(i.into()),
+        Any::BigInt(i) => JsonValue::Number((*i).into()),
         Any::String(s) => JsonValue::String(s.to_string()),
-        Any::Array(arr) => JsonValue::Array(arr.iter().cloned().map(any_to_json).collect()),
+        Any::Array(arr) => JsonValue::Array(arr.iter().map(any_to_json).collect()),
         Any::Map(map) => {
             let mut out = JsonMap::new();
             for (k, v) in map.iter() {
-                out.insert(k.clone(), any_to_json(v.clone()));
+                out.insert(k.clone(), any_to_json(v));
             }
             JsonValue::Object(out)
         }
@@ -4402,6 +4368,57 @@ mod stage4b_tests {
             "CT-31: Layout 2 hydration must ignore legacy font-core.glyphCatalog tombstones"
         );
     }
+
+    #[test]
+    fn ct64_sync_drawing_geometry_inserting_idless_shape_before_existing_avoids_duplicate_id() {
+        let doc = Doc::with_client_id(6401);
+        let drawing_map = {
+            let mut txn = doc.transact_mut();
+            let dm = txn.get_or_insert_map("drawing");
+            dm.insert(&mut txn, "id", Any::String("m1".into()));
+            let existing = vec![serde_json::json!({
+                "id": "shape-existing",
+                "closed": true,
+                "nodes": [
+                    {"id": "n1", "x": 0.0, "y": 0.0, "nodetype": "Line"},
+                    {"id": "n2", "x": 100.0, "y": 0.0, "nodetype": "Line"}
+                ]
+            })];
+            sync_drawing_geometry_into_ymap(&mut txn, &dm, &existing).expect("initial sync");
+            // Insert a brand-new ID-less shape BEFORE `shape-existing`:
+            // previously index-based pre-stamping stamped index 0 with `shape-existing`,
+            // colliding with index 1's explicit `shape-existing`!
+            let updated = vec![
+                serde_json::json!({
+                    "closed": true,
+                    "nodes": [
+                        {"x": 10.0, "y": 10.0, "nodetype": "Line"},
+                        {"x": 50.0, "y": 10.0, "nodetype": "Line"}
+                    ]
+                }),
+                serde_json::json!({
+                    "id": "shape-existing",
+                    "closed": true,
+                    "nodes": [
+                        {"id": "n1", "x": 0.0, "y": 0.0, "nodetype": "Line"},
+                        {"id": "n2", "x": 100.0, "y": 0.0, "nodetype": "Line"}
+                    ]
+                }),
+            ];
+            sync_drawing_geometry_into_ymap(&mut txn, &dm, &updated)
+                .expect("CT-64: inserting ID-less shape before existing must not fail with duplicate id");
+            dm
+        };
+        let txn = doc.transact();
+        let read_back = crate::ydoc_read::from_ydrawing_map(&txn, &drawing_map, None, &mut Vec::new())
+            .expect("read back");
+        let shapes = read_back["shapes"].as_array().expect("shapes array");
+        assert_eq!(shapes.len(), 2);
+        let id0 = shapes[0]["id"].as_str().expect("assigned id0");
+        let id1 = shapes[1]["id"].as_str().expect("existing id1");
+        assert_eq!(id1, "shape-existing");
+        assert_ne!(id0, id1);
+    }
 }
 
 
@@ -5163,36 +5180,7 @@ impl YDocReadError {
     }
 }
 
-fn any_to_json(any: &Any) -> JsonValue {
-    match any {
-        Any::Null | Any::Undefined => JsonValue::Null,
-        Any::Bool(b) => JsonValue::Bool(*b),
-        Any::Number(n) => {
-            if n.is_finite()
-                && n.fract() == 0.0
-                && *n >= (i64::MIN as f64)
-                && *n <= (i64::MAX as f64)
-            {
-                JsonValue::Number((*n as i64).into())
-            } else {
-                serde_json::Number::from_f64(*n)
-                    .map(JsonValue::Number)
-                    .unwrap_or(JsonValue::Null)
-            }
-        }
-        Any::BigInt(i) => JsonValue::Number((*i).into()),
-        Any::String(s) => JsonValue::String(s.to_string()),
-        Any::Array(arr) => JsonValue::Array(arr.iter().map(any_to_json).collect()),
-        Any::Map(map) => {
-            let mut out = JsonMap::new();
-            for (k, v) in map.iter() {
-                out.insert(k.clone(), any_to_json(v));
-            }
-            JsonValue::Object(out)
-        }
-        Any::Buffer(buf) => JsonValue::Array(buf.iter().map(|&b| JsonValue::from(b)).collect()),
-    }
-}
+use super::any_to_json;
 
 pub fn membership_map_to_array<T: ReadTxn>(txn: &T, map: &yrs::MapRef, numeric: bool) -> JsonValue {
     if numeric {
@@ -7573,12 +7561,12 @@ pub(crate) fn json_value_to_membership_key(v: &JsonValue) -> String {
     }
 }
 
-pub(crate) fn sync_membership_ymap(
+pub(crate) fn sync_membership_ymap<'a>(
     txn: &mut yrs::TransactionMut,
     map: &yrs::MapRef,
-    items: &[String],
+    items: impl IntoIterator<Item = &'a str>,
 ) {
-    let want: HashSet<&str> = items.iter().map(String::as_str).collect();
+    let want: HashSet<&'a str> = items.into_iter().collect();
     let stale: Vec<String> = map
         .keys(txn)
         .filter(|k| !want.contains(*k))
@@ -7587,9 +7575,9 @@ pub(crate) fn sync_membership_ymap(
     for k in stale {
         map.remove(txn, &k);
     }
-    for item in items {
-        if map.get(txn, item.as_str()) != Some(yrs::types::Value::Any(Any::Bool(true))) {
-            map.insert(txn, item.as_str(), true);
+    for item in want {
+        if map.get(txn, item) != Some(yrs::types::Value::Any(Any::Bool(true))) {
+            map.insert(txn, item, true);
         }
     }
 }
@@ -7604,7 +7592,7 @@ pub fn write_membership_map(
         Some(yrs::types::Value::YMap(existing)) => existing,
         _ => parent.insert(txn, key, MapPrelim::<Any>::new()),
     };
-    sync_membership_ymap(txn, &map, items);
+    sync_membership_ymap(txn, &map, items.iter().map(String::as_str));
 }
 
 pub fn write_kern_groups_map(
@@ -10225,7 +10213,11 @@ pub fn set_ypath(
                         } else if *idx == items.len() {
                             items.push(val_str);
                         }
-                        crate::ydoc_write::sync_membership_ymap(txn, &map, &items);
+                        crate::ydoc_write::sync_membership_ymap(
+                            txn,
+                            &map,
+                            items.iter().map(String::as_str),
+                        );
                         return Ok(late_maps);
                     }
                 }

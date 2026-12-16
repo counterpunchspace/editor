@@ -13444,7 +13444,13 @@ export class PatchSyncEngine {
                 );
             } else
                 this._onAfterSync?.({ syncedEntries: effectiveRemoteEntries });
-            this._onDirty?.();
+            const isPassiveMetadataUpdate =
+                effectiveRemoteEntries.length > 0 &&
+                effectiveRemoteEntries.every(
+                    (entry) =>
+                        entry.compileChangeSource === 'editor-tabs-passive'
+                );
+            if (!isPassiveMetadataUpdate) this._onDirty?.();
             if (replayEntriesToAppend) {
                 this._appendChangeLogEntries(replayEntriesToAppend);
                 this._lastLocalUpdateLogIndex = this._changeLog.length;

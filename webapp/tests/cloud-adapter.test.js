@@ -7536,4 +7536,47 @@ describe('CloudAdapter reconnect & rebind hardening', () => {
         expect(replaySpy).toHaveBeenCalledTimes(1);
         session.disconnect();
     });
+
+    it('CT-63: CloudLiveSession._fetchFreshCredentials restores write access on initial viewer -> editor promotion even when _isWriteAccessLost is false', async () => {
+        const { CloudLiveSession } = require('../js/cloud-live-session.ts');
+        const makeJwt = (role) => {
+            const payload = Buffer.from(JSON.stringify({ role }))
+                .toString('base64')
+                .replace(/\+/g, '-')
+                .replace(/\//g, '_')
+                .replace(/=+$/g, '');
+            return `hdr.${payload}.sig`;
+        };
+        const onWriteAccessRestored = jest.fn();
+        const session = new CloudLiveSession({
+            assetId: 'asset-ct63',
+            websiteBaseUrl: 'https://counterpunch.space',
+            token: makeJwt('viewer'),
+            roomUrl: 'wss://rooms.example.com/room/asset-ct63',
+            bridge: {},
+            refreshCredentials: async () => ({
+                token: makeJwt('editor'),
+                roomUrl: 'wss://rooms.example.com/room/asset-ct63'
+            }),
+            onWriteAccessRestored
+        });
+        // Session starts active/writable lifecycle (initial viewer never tripped keepUnsentEditsAfterWriteAccessLost)
+        session._transitionSessionLifecycle({
+            kind: 'active',
+            writeAccess: 'writable'
+        });
+        const pumpSpy = jest
+            .spyOn(session, '_pumpHttpPublishQueue')
+            .mockImplementation(() => undefined);
+        const replaySpy = jest
+            .spyOn(session, '_replayPendingHttpWal')
+            .mockResolvedValue(undefined);
+
+        const refreshed = await session._fetchFreshCredentials();
+        expect(refreshed).toBe(true);
+        expect(onWriteAccessRestored).toHaveBeenCalledTimes(1);
+        expect(pumpSpy).toHaveBeenCalledTimes(1);
+        expect(replaySpy).toHaveBeenCalledTimes(1);
+        session.disconnect();
+    });
 });

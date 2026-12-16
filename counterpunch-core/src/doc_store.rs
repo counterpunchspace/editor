@@ -4096,7 +4096,7 @@ fn typed_glyph_path_f64(t: &TypedGlyph, sub: &[PathSeg]) -> Option<f64> {
 
 /// CW-18: Return `true` if a replaced glyph changed its component reference set
 /// or glyph/layer metrics keys (which invalidates `cached_dep_maps`).
-fn hash_json_value<H: std::hash::Hasher>(val: &Value, h: &mut H) {
+pub fn hash_json_value<H: std::hash::Hasher>(val: &Value, h: &mut H) {
     use std::hash::Hash;
     match val {
         Value::Null => 0u8.hash(h),

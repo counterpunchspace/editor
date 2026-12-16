@@ -53,6 +53,8 @@ import type {
 
 export interface PassivePreviewRenderOptions {
     clipRect?: ViewportFrame;
+    cssWidth?: number;
+    cssHeight?: number;
     showViewportFrame?: boolean;
     drawTopDividerLine?: boolean;
     paragraphHandles?: VisibleParagraphWidthHandle[];
@@ -635,8 +637,14 @@ export class GlyphCanvasRenderer {
         const prevCtx = this.ctx;
         const prevFramePalette = this._frameThemePalette;
 
-        const cssWidth = targetCanvas.clientWidth || 0;
-        const cssHeight = targetCanvas.clientHeight || 0;
+        const cssWidth =
+            options?.cssWidth && options.cssWidth > 0
+                ? options.cssWidth
+                : targetCanvas.clientWidth || 0;
+        const cssHeight =
+            options?.cssHeight && options.cssHeight > 0
+                ? options.cssHeight
+                : targetCanvas.clientHeight || 0;
         if (cssWidth <= 0 || cssHeight <= 0) return;
 
         const cssToCanvasX = targetCanvas.width / cssWidth;
@@ -1871,7 +1879,9 @@ export class GlyphCanvasRenderer {
                 });
             }
         }
-        const contentFrame = this.glyphCanvas.getCanvasContentFrame();
+        const contentFrame =
+            this.getFrameContentFrame() ??
+            this.glyphCanvas.getCanvasContentFrame();
         const pinScreenX = contentFrame.left + edgeMarginPx;
         const lineStartScreen = this.viewportManager.fontToScreenCoordinates(
             lineStartX,
@@ -2037,7 +2047,9 @@ export class GlyphCanvasRenderer {
         const screenMinY = -(labelMaxY + offsetY) * scale + panY; // Top edge in screen space
         const screenMaxY = -(labelMinY + offsetY) * scale + panY; // Bottom edge in screen space
         // Canvas dimensions
-        const contentFrame = this.glyphCanvas.getCanvasContentFrame();
+        const contentFrame =
+            this.getFrameContentFrame() ??
+            this.glyphCanvas.getCanvasContentFrame();
         const canvasLeft = contentFrame.left;
         const canvasTop = contentFrame.top;
         const canvasWidth = contentFrame.width;
