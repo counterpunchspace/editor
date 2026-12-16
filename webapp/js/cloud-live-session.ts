@@ -4864,6 +4864,18 @@ export class CloudLiveSession {
         ].map((documentId) => ({
             documentId
         }));
+        const expectedRevisionByDoc = new Map<string, string>();
+        if (glyphTargets.length) {
+            for (const token of this._options.bridge.listGlyphRevisionTokens?.() ??
+                []) {
+                if (token?.glyphId && token?.revision) {
+                    expectedRevisionByDoc.set(
+                        glyphDocumentId(token.glyphId),
+                        token.revision
+                    );
+                }
+            }
+        }
         try {
             if (glyphTargets.length) {
                 // Reconnect must pull the room's glyph bytes. A matching
@@ -4877,6 +4889,22 @@ export class CloudLiveSession {
                     this._httpPublishedGlyphIdsNeedingCatchUp.delete(
                         documentId
                     );
+                    // CT-42: A glyph brought to the room's tail here holds
+                    // every write up to the pre-fetch feed revision (even when
+                    // a concurrent writer's stamp won in the Y.Doc), so settle
+                    // its awaiting-fetch entry without clearing any newer
+                    // revision that arrived while catch-up was in flight.
+                    const glyphId = documentId.startsWith('glyph:')
+                        ? documentId.slice('glyph:'.length)
+                        : null;
+                    const expectedRevision =
+                        expectedRevisionByDoc.get(documentId);
+                    if (glyphId && expectedRevision) {
+                        this._options.bridge.noteGlyphRevisionFetched?.(
+                            glyphId,
+                            expectedRevision
+                        );
+                    }
                 }
             }
             if (
