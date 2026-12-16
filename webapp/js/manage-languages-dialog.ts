@@ -1713,6 +1713,7 @@ export class ManageLanguagesDialog {
         if (!font || !this.catalog || !this.state || this.isApplying) return;
         this.isApplying = true;
         this.render();
+        let applied = false;
         try {
             const plan = computeLanguagesPlan(this.state, this.catalog);
             if (plan.renames.size > 0) {
@@ -1749,11 +1750,16 @@ export class ManageLanguagesDialog {
                 'Manage Languages'
             );
             await refreshLanguageNotifications();
-            this.close();
+            applied = true;
         } catch (error) {
             console.error('Could not apply language changes', error);
+        } finally {
             this.isApplying = false;
-            this.render();
+            if (applied) {
+                this.close();
+            } else {
+                this.render();
+            }
         }
     }
 }

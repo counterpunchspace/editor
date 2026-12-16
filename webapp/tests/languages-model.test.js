@@ -341,4 +341,57 @@ describe('languages model', () => {
         // Encoded glyph -> NEVER renamed by feature suffix.
         expect(renames.has('zerosuperior')).toBe(false);
     });
+
+    test('catalog includes essential Arabic marks/letters and has no case or NFD-mark gaps', () => {
+        const byId = new Map();
+        for (const sc of ['Arab', 'Latn', 'Cyrl', 'Grek']) {
+            for (const l of catalog.langs[sc]) byId.set(l.id, l);
+        }
+
+        const arb = byId.get('arb_Arab');
+        const arbAll = arb.base + ' ' + arb.m;
+        for (const ch of [
+            'آ',
+            'أ',
+            'ؤ',
+            'إ',
+            'ئ',
+            'ى',
+            '\u064b',
+            '\u064c',
+            '\u064d',
+            '\u064e',
+            '\u064f',
+            '\u0650',
+            '\u0651',
+            '\u0652',
+            '\u0653',
+            '\u0654',
+            '\u0655',
+            '\u0670'
+        ]) {
+            expect(arbAll).toContain(ch);
+        }
+
+        expect(byId.get('urd_Arab').base).toContain('ے');
+        expect(byId.get('pes_Arab').base).toContain('آ');
+        expect(byId.get('ukr_Cyrl').base).toContain('\u02bc');
+        expect(byId.get('uzn_Latn').base).toContain('\u02bb');
+        expect(byId.get('fin_Latn').base).toContain('š');
+
+        // Zero NFD combining-mark gaps across all 4 scripts.
+        for (const sc of ['Arab', 'Latn', 'Cyrl', 'Grek']) {
+            for (const l of catalog.langs[sc]) {
+                const mSet = new Set(l.m.replace(/[\s\u25cc]/g, ''));
+                for (const ch of l.base.replace(/\s+/g, '')) {
+                    const nfd = ch.normalize('NFD');
+                    for (const mark of nfd.slice(1)) {
+                        if (/\p{M}/u.test(mark)) {
+                            expect(mSet.has(mark)).toBe(true);
+                        }
+                    }
+                }
+            }
+        }
+    });
 });
