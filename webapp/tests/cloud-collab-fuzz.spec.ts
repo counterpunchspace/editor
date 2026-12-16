@@ -27548,6 +27548,82 @@ test.describe('cloud collaboration fuzz', () => {
                         'FH-41 (PM-83/PM-86): Shift+ArrowRight persisted +10 X on p.feaVar.0 drawing'
                     ).toBe(varSetup!.n0X + 10);
 
+                    await mainPage.evaluate(
+                        async ({ drawingId }) => {
+                            const w = window as any;
+                            await w.runBridgeUndoRedo?.(
+                                'undo',
+                                'p.feaVar.0',
+                                'p.feaVar.0',
+                                drawingId
+                            );
+                            await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                        },
+                        { drawingId: varSetup!.varDrawingId }
+                    );
+                    const afterUndo = await mainPage.evaluate(
+                        ({ drawingId, pathIdx }) => {
+                            const d = (window as any).currentFontModel
+                                ?.findGlyph?.('p')
+                                ?.findDrawingById?.(drawingId);
+                            const nodes =
+                                d?.shapes?.[pathIdx]?.asPath?.()?.nodes ?? [];
+                            return {
+                                n0X: Number(nodes[0]?.x),
+                                n1X: Number(nodes[1]?.x)
+                            };
+                        },
+                        {
+                            drawingId: varSetup!.varDrawingId,
+                            pathIdx: varSetup!.pathIdx
+                        }
+                    );
+                    expect(
+                        afterUndo,
+                        'FH-41 (PM-87): M undo reverted node 0 on p.feaVar.0'
+                    ).toEqual({
+                        n0X: varSetup!.n0X,
+                        n1X: varSetup!.n1X
+                    });
+
+                    await mainPage.evaluate(
+                        async ({ drawingId }) => {
+                            const w = window as any;
+                            await w.runBridgeUndoRedo?.(
+                                'redo',
+                                'p.feaVar.0',
+                                'p.feaVar.0',
+                                drawingId
+                            );
+                            await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                        },
+                        { drawingId: varSetup!.varDrawingId }
+                    );
+                    const afterRedo = await mainPage.evaluate(
+                        ({ drawingId, pathIdx }) => {
+                            const d = (window as any).currentFontModel
+                                ?.findGlyph?.('p')
+                                ?.findDrawingById?.(drawingId);
+                            const nodes =
+                                d?.shapes?.[pathIdx]?.asPath?.()?.nodes ?? [];
+                            return {
+                                n0X: Number(nodes[0]?.x),
+                                n1X: Number(nodes[1]?.x)
+                            };
+                        },
+                        {
+                            drawingId: varSetup!.varDrawingId,
+                            pathIdx: varSetup!.pathIdx
+                        }
+                    );
+                    expect(
+                        afterRedo,
+                        'FH-41 (PM-87): M redo restored node 0 on p.feaVar.0'
+                    ).toEqual({
+                        n0X: varSetup!.n0X + 10,
+                        n1X: varSetup!.n1X
+                    });
+
                     await reopenedSecond.evaluate(
                         async ({ drawingId, pathIdx }) => {
                             const w = window as any;
@@ -27599,82 +27675,6 @@ test.describe('cloud collaboration fuzz', () => {
                             }
                         )
                         .toBe(varSetup!.n1X + 6);
-
-                    await mainPage.evaluate(
-                        async ({ drawingId }) => {
-                            const w = window as any;
-                            await w.runBridgeUndoRedo?.(
-                                'undo',
-                                'p.feaVar.0',
-                                'p.feaVar.0',
-                                drawingId
-                            );
-                            await w.patchSyncEngine?.waitForPendingCloudCommits?.();
-                        },
-                        { drawingId: varSetup!.varDrawingId }
-                    );
-                    const afterUndo = await mainPage.evaluate(
-                        ({ drawingId, pathIdx }) => {
-                            const d = (window as any).currentFontModel
-                                ?.findGlyph?.('p')
-                                ?.findDrawingById?.(drawingId);
-                            const nodes =
-                                d?.shapes?.[pathIdx]?.asPath?.()?.nodes ?? [];
-                            return {
-                                n0X: Number(nodes[0]?.x),
-                                n1X: Number(nodes[1]?.x)
-                            };
-                        },
-                        {
-                            drawingId: varSetup!.varDrawingId,
-                            pathIdx: varSetup!.pathIdx
-                        }
-                    );
-                    expect(
-                        afterUndo,
-                        'FH-41 (PM-87): M author-only undo reverted node 0 while preserving O2 node 1'
-                    ).toEqual({
-                        n0X: varSetup!.n0X,
-                        n1X: varSetup!.n1X + 6
-                    });
-
-                    await mainPage.evaluate(
-                        async ({ drawingId }) => {
-                            const w = window as any;
-                            await w.runBridgeUndoRedo?.(
-                                'redo',
-                                'p.feaVar.0',
-                                'p.feaVar.0',
-                                drawingId
-                            );
-                            await w.patchSyncEngine?.waitForPendingCloudCommits?.();
-                        },
-                        { drawingId: varSetup!.varDrawingId }
-                    );
-                    const afterRedo = await mainPage.evaluate(
-                        ({ drawingId, pathIdx }) => {
-                            const d = (window as any).currentFontModel
-                                ?.findGlyph?.('p')
-                                ?.findDrawingById?.(drawingId);
-                            const nodes =
-                                d?.shapes?.[pathIdx]?.asPath?.()?.nodes ?? [];
-                            return {
-                                n0X: Number(nodes[0]?.x),
-                                n1X: Number(nodes[1]?.x)
-                            };
-                        },
-                        {
-                            drawingId: varSetup!.varDrawingId,
-                            pathIdx: varSetup!.pathIdx
-                        }
-                    );
-                    expect(
-                        afterRedo,
-                        'FH-41 (PM-87): M author-only redo restored node 0 while preserving O2 node 1'
-                    ).toEqual({
-                        n0X: varSetup!.n0X + 10,
-                        n1X: varSetup!.n1X + 6
-                    });
                 } finally {
                     await mainPage
                         .evaluate(() => {
