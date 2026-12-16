@@ -6,6 +6,7 @@ import {
     transformPointWithAffine
 } from '../glyph-path-geometry';
 import { getPathFillOpacity } from '../path-fill-opacity-pref';
+import { getRustDocBackend, getRustDocHandle } from '../rust-doc-store';
 import APP_SETTINGS from '../settings';
 import type { GlyphDrawing } from './composition-planner';
 import { ccmpDecomposition } from './ccmp-shells';
@@ -18,6 +19,213 @@ const drawings = new Map<string, GlyphDrawing>();
 const hinted = new Set<string>();
 const pending = new Set<string>();
 let lookupTimer: ReturnType<typeof setTimeout> | null = null;
+
+type GlyphPlaceholderStatus = {
+    exists: boolean;
+    hasPathInk: boolean;
+    isComposed: boolean;
+    components: PlaceholderComponentRef[];
+    codepoint: number | null;
+    needsPlaceholder: boolean;
+};
+
+type PlaceholderRevisionCache = {
+    docHandle: number;
+    docRevision: number;
+    stationId: string;
+    ccmpDecomp: Map<string, string[]> | null;
+    glyphs: Map<string, GlyphPlaceholderStatus>;
+};
+
+let revisionCache: PlaceholderRevisionCache | null = null;
+
+function currentSelectedStationId(): string {
+    return (
+        (
+            window as Window & {
+                glyphCanvas?: {
+                    textRunEditor?: { selectedStationId?: string | null };
+                };
+            }
+        ).glyphCanvas?.textRunEditor?.selectedStationId || ''
+    );
+}
+
+/**
+ * Revision-scoped cache for Rust-doc-backed fonts. Invalidates automatically
+ * whenever the Rust document handle, revision, or selected station changes.
+ * Returns null for non-Rust mock models (e.g. Jest unit tests) so in-place
+ * mock mutations are always observed immediately.
+ */
+function getPlaceholderRevisionCache(): PlaceholderRevisionCache | null {
+    const model = fontModel() as
+        (FontModel & { toJSON?: () => unknown }) | null;
+    if (!model) {
+        return null;
+    }
+    const rawFont = typeof model.toJSON === 'function' ? model.toJSON() : model;
+    const docHandle = getRustDocHandle(rawFont);
+    if (docHandle === null) {
+        return null;
+    }
+    let docRevision: number | null = null;
+    try {
+        docRevision = getRustDocBackend().doc_revision(docHandle);
+    } catch {
+        return null;
+    }
+    if (docRevision === null) {
+        return null;
+    }
+    const stationId = currentSelectedStationId();
+    if (
+        revisionCache &&
+        revisionCache.docHandle === docHandle &&
+        revisionCache.docRevision === docRevision &&
+        revisionCache.stationId === stationId
+    ) {
+        return revisionCache;
+    }
+    revisionCache = {
+        docHandle,
+        docRevision,
+        stationId,
+        ccmpDecomp: null,
+        glyphs: new Map()
+    };
+    return revisionCache;
+}
+
+function getCachedCcmpDecomposition(
+    cache: PlaceholderRevisionCache | null
+): Map<string, string[]> {
+    if (cache) {
+        if (!cache.ccmpDecomp) {
+            const model = fontModel() as
+                (FontModel & { toJSON?: () => unknown }) | null;
+            const rawFont =
+                typeof model?.toJSON === 'function' ? model.toJSON() : model;
+            const features =
+                rawFont && typeof rawFont === 'object'
+                    ? (
+                          rawFont as {
+                              features?: Parameters<
+                                  typeof ccmpDecomposition
+                              >[0];
+                          }
+                      ).features
+                    : model?.features;
+            cache.ccmpDecomp = ccmpDecomposition(features);
+        }
+        return cache.ccmpDecomp;
+    }
+    return ccmpDecomposition(fontModel()?.features);
+}
+
+function getGlyphPlaceholderStatus(
+    name: string,
+    cache: PlaceholderRevisionCache
+): GlyphPlaceholderStatus {
+    const cached = cache.glyphs.get(name);
+    if (cached) {
+        return cached;
+    }
+    const glyph = fontModel()?.findGlyph?.(name);
+    if (!glyph) {
+        const missing: GlyphPlaceholderStatus = {
+            exists: false,
+            hasPathInk: false,
+            isComposed: false,
+            components: [],
+            codepoint: null,
+            needsPlaceholder: false
+        };
+        cache.glyphs.set(name, missing);
+        return missing;
+    }
+    const layers = glyph.drawings || [];
+    let activeDrawing: FontDrawing | null = null;
+    if (layers.length) {
+        if (cache.stationId) {
+            activeDrawing =
+                layers.find(
+                    (drawing) =>
+                        isStationDrawing(drawing) &&
+                        drawing.station?.master === cache.stationId
+                ) || null;
+        }
+        if (!activeDrawing) {
+            activeDrawing = layers.find(isStationDrawing) || layers[0] || null;
+        }
+    }
+    const hasPathInk = drawingHasPathNodes(activeDrawing);
+    if (hasPathInk) {
+        const inked: GlyphPlaceholderStatus = {
+            exists: true,
+            hasPathInk: true,
+            isComposed: true,
+            components: [],
+            codepoint: null,
+            needsPlaceholder: false
+        };
+        cache.glyphs.set(name, inked);
+        return inked;
+    }
+    const components: PlaceholderComponentRef[] = (
+        activeDrawing?.components || []
+    )
+        .filter((component) => component.reference)
+        .map((component) => ({
+            name: component.reference as string,
+            transform: normalizeAffineTransform(component.transform),
+            automatic: componentIsAutomatic(component)
+        }));
+    const stations = layers.filter(isStationDrawing);
+    const stationSet = stations.length ? stations : layers;
+    const isComposed = stationSet.some(
+        (drawing) =>
+            drawingHasPathNodes(drawing) || drawingHasComponents(drawing)
+    );
+    const cp = glyph.codepoints?.[0];
+    const codepoint = typeof cp === 'number' ? cp : null;
+    const ccmpParts =
+        !isComposed && !drawings.get(name)?.paths?.length
+            ? getCachedCcmpDecomposition(cache).get(name)
+            : undefined;
+    const hasCcmpParts = Boolean(ccmpParts && ccmpParts.length > 1);
+    const needsPlaceholder =
+        components.length > 0 ||
+        hasCcmpParts ||
+        (!isComposed &&
+            (Boolean(drawings.get(name)?.paths?.length) ||
+                (codepoint !== null && isDrawableCodepoint(codepoint))));
+    const status: GlyphPlaceholderStatus = {
+        exists: true,
+        hasPathInk: false,
+        isComposed,
+        components,
+        codepoint,
+        needsPlaceholder
+    };
+    cache.glyphs.set(name, status);
+    return status;
+}
+
+/**
+ * Fast O(1) check used by the canvas renderer to skip placeholder work
+ * (and ctx.save/translate/restore) for glyphs that already have ink or
+ * non-drawable whitespace.
+ */
+export function glyphMayNeedPlaceholder(name: string): boolean {
+    if (!name || name === '.notdef') {
+        return false;
+    }
+    const cache = getPlaceholderRevisionCache();
+    if (!cache) {
+        return true;
+    }
+    return getGlyphPlaceholderStatus(name, cache).needsPlaceholder;
+}
 
 type FontModel = {
     upm?: number;
@@ -297,6 +505,7 @@ export function rememberPlaceholderDrawing(
     hinted.add(name);
     if (drawing.paths?.length) {
         drawings.set(name, drawing);
+        revisionCache?.glyphs.delete(name);
     }
 }
 
@@ -393,6 +602,15 @@ export function placeholderCenteringX(name: string, width: number): number {
 
 /** ccmp pieces to draw when this glyph has no sample outline of its own. */
 export function placeholderCcmpParts(name: string): string[] {
+    const cache = getPlaceholderRevisionCache();
+    if (cache) {
+        const status = getGlyphPlaceholderStatus(name, cache);
+        if (status.isComposed || drawings.get(name)?.paths?.length) {
+            return [];
+        }
+        const parts = getCachedCcmpDecomposition(cache).get(name);
+        return parts && parts.length >= 2 ? parts : [];
+    }
     if (glyphIsComposed(name) || drawings.get(name)?.paths?.length) {
         return [];
     }
@@ -555,15 +773,28 @@ export function paintPlaceholderGlyph(
     if (!name || name === '.notdef' || depth > 5) {
         return;
     }
-    if (!fontModel()?.findGlyph?.(name) || glyphHasPathInk(name)) {
-        return;
+    const cache = getPlaceholderRevisionCache();
+    let components: PlaceholderComponentRef[];
+    let isComposed: boolean;
+    if (cache) {
+        const status = getGlyphPlaceholderStatus(name, cache);
+        if (!status.exists || status.hasPathInk || !status.needsPlaceholder) {
+            return;
+        }
+        components = status.components;
+        isComposed = status.isComposed;
+    } else {
+        if (!fontModel()?.findGlyph?.(name) || glyphHasPathInk(name)) {
+            return;
+        }
+        components = modelComponents(name);
+        isComposed = glyphIsComposed(name);
     }
     queuePlaceholderNames([name]);
     const appearance = options.appearance ?? 'edit';
     const emphasis = options.emphasis ?? 'rest';
     const token = options.token === true;
     const muted = options.muted === true;
-    const components = modelComponents(name);
     // Text mode paints a composite with the same dashed sample as a leaf.
     // Edit mode draws those components through the component pipeline.
     if (components.length) {
@@ -594,7 +825,7 @@ export function paintPlaceholderGlyph(
             return;
         }
     }
-    if (glyphIsComposed(name)) {
+    if (isComposed) {
         return;
     }
     paintLeaf(ctx, name, emphasis, appearance, token, muted);
@@ -608,10 +839,23 @@ export function buildPlaceholderPath(name: string, depth = 0): Path2D | null {
     if (!name || name === '.notdef' || depth > 5) {
         return null;
     }
-    if (!fontModel()?.findGlyph?.(name) || glyphHasPathInk(name)) {
-        return null;
+    const cache = getPlaceholderRevisionCache();
+    let components: PlaceholderComponentRef[];
+    let isComposed: boolean;
+    if (cache) {
+        const status = getGlyphPlaceholderStatus(name, cache);
+        if (!status.exists || status.hasPathInk || !status.needsPlaceholder) {
+            return null;
+        }
+        components = status.components;
+        isComposed = status.isComposed;
+    } else {
+        if (!fontModel()?.findGlyph?.(name) || glyphHasPathInk(name)) {
+            return null;
+        }
+        components = modelComponents(name);
+        isComposed = glyphIsComposed(name);
     }
-    const components = modelComponents(name);
     if (components.length) {
         const built = new Path2D();
         let hasChild = false;
@@ -636,7 +880,7 @@ export function buildPlaceholderPath(name: string, depth = 0): Path2D | null {
         }
         return hasChild ? built : null;
     }
-    if (glyphIsComposed(name)) {
+    if (isComposed) {
         return null;
     }
     const drawing = drawings.get(name);
@@ -666,6 +910,13 @@ export function buildPlaceholderPath(name: string, depth = 0): Path2D | null {
 export function placeholderHasVectorOutline(name: string, depth = 0): boolean {
     if (!name || name === '.notdef' || depth > 5) {
         return false;
+    }
+    const cache = getPlaceholderRevisionCache();
+    if (cache) {
+        const status = getGlyphPlaceholderStatus(name, cache);
+        if (!status.exists || status.hasPathInk || !status.needsPlaceholder) {
+            return false;
+        }
     }
     if (buildPlaceholderPath(name)) {
         return true;

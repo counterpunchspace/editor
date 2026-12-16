@@ -239,26 +239,14 @@ export class StateManager {
                     return true;
                 }
 
-                // Capture and clean stack trace
-                const rawStack = new Error().stack || '';
-                // Remove "Error" line and Proxy/StateManager internals
-                const stack = rawStack
-                    .split('\n')
-                    .slice(1) // Remove "Error" line
-                    .filter(
-                        (line) =>
-                            !line.includes('Proxy.set') &&
-                            !line.includes('state-manager')
-                    )
-                    .join('\n');
-
-                // Record the change
+                // Record the change without capturing a stack trace on every
+                // state write (e.g. cursor/selection/viewport updates).
                 const change: StateChange = {
                     timestamp: performance.now(),
                     key: prop,
                     oldValue: oldValue,
                     newValue: value,
-                    stack: stack
+                    stack: ''
                 };
 
                 target._history.push(change);
@@ -316,14 +304,15 @@ export class StateManager {
             urlState.file = fileUri;
         }
 
-        // Text buffer (limit length)
+        // Text buffer (limit length; clear stale short text when exceeded)
         const textBuffer = this._state.editor_text_buffer;
         if (textBuffer && textBuffer.length < 200) {
             urlState.text = textBuffer;
+            urlState.cursor = this._state.editor_cursor_position;
+        } else {
+            urlState.text = null;
+            urlState.cursor = null;
         }
-
-        // Cursor position
-        urlState.cursor = this._state.editor_cursor_position;
 
         // Mode
         urlState.mode = this._state.editor_mode;

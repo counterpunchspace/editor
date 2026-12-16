@@ -126,9 +126,7 @@ import {
 import {
     catalogEntriesForDepsParse,
     closeComponentNamesFromFontJson,
-    closeReverseComponentNamesFromDeps,
     layoutSubstitutionNamesFromSeeds,
-    readFontDepsIndex,
     seedGlyphIdsFromText
 } from './filesystem-plugins/cloud-font-deps';
 import {
@@ -5429,28 +5427,27 @@ class FontManager {
             typeof this.isLocalSparseFont === 'function' &&
             this.isLocalSparseFont();
         if (fontJson && !isLocalSparse) {
-            const catalog = catalogEntriesForDepsParse(fontJson);
-            const idToName = new Map(
-                catalog.map((entry) => [entry.glyphId, entry.name])
-            );
-            for (const glyphId of seedGlyphIdsFromText(fontJson, text))
-                pushGlyph(idToName.get(glyphId));
+            const hasSparseCatalog =
+                isSparse ||
+                Boolean(fontJson.glyphCatalog) ||
+                Boolean(fontJson.codepointIndex);
+            if (hasSparseCatalog) {
+                const catalog = catalogEntriesForDepsParse(fontJson);
+                const idToName = new Map(
+                    catalog.map((entry) => [entry.glyphId, entry.name])
+                );
+                for (const glyphId of seedGlyphIdsFromText(fontJson, text))
+                    pushGlyph(idToName.get(glyphId));
+            }
             for (const name of layoutSubstitutionNamesFromSeeds({
                 fontJson,
                 seedNames: subset.filter((name) => name !== notdefName)
             }))
                 pushGlyph(name);
-            for (const name of closeComponentNamesFromFontJson({
-                fontJson,
-                seedNames: subset.filter((name) => name !== notdefName)
-            }))
-                pushGlyph(name);
-            const depsDoc = window.patchSyncEngine?.depsDoc;
-            if (depsDoc) {
-                for (const name of closeReverseComponentNamesFromDeps({
-                    edges: readFontDepsIndex(depsDoc.getMap('deps')).edges,
-                    seedNames: subset.filter((name) => name !== notdefName),
-                    catalog: catalogEntriesForDepsParse(fontJson)
+            if (hasSparseCatalog) {
+                for (const name of closeComponentNamesFromFontJson({
+                    fontJson,
+                    seedNames: subset.filter((name) => name !== notdefName)
                 }))
                     pushGlyph(name);
             }

@@ -14,7 +14,12 @@ import {
     liveCatalogGlyphIds
 } from './cloud-glyph-catalog';
 import { getPathSegments } from '../change-log';
-import { parseMetricsKeyText, type GlyphNameLookup } from '../rust-doc-store';
+import {
+    getRustDocBackend,
+    getRustDocHandle,
+    parseMetricsKeyText,
+    type GlyphNameLookup
+} from '../rust-doc-store';
 import {
     applySparseResidencyBudget,
     HYDRATE_BATCH_MAX_REQUESTS
@@ -90,12 +95,40 @@ export function parseMetricsKeyReferencedNames(
     return 'error' in parsed ? [] : parsed.referencedGlyphNames;
 }
 
+let catalogEntriesMemo: {
+    docHandle: number;
+    docRevision: number;
+    entries: Array<{ glyphId: string; name: string; componentIds?: string[] }>;
+} | null = null;
+
 export function catalogEntriesForDepsParse(
     fontJson: Record<string, unknown>
 ): Array<{ glyphId: string; name: string; componentIds?: string[] }> {
+    const docHandle = getRustDocHandle(fontJson);
+    let docRevision: number | null = null;
+    if (docHandle !== null) {
+        try {
+            docRevision = getRustDocBackend().doc_revision(docHandle);
+        } catch {
+            docRevision = null;
+        }
+        if (
+            catalogEntriesMemo &&
+            catalogEntriesMemo.docHandle === docHandle &&
+            docRevision !== null &&
+            catalogEntriesMemo.docRevision === docRevision
+        ) {
+            return catalogEntriesMemo.entries;
+        }
+    }
     const owned = catalogFromCoreJson(fontJson);
+    let entries: Array<{
+        glyphId: string;
+        name: string;
+        componentIds?: string[];
+    }>;
     if (owned) {
-        return Object.values(owned.glyphCatalog)
+        entries = Object.values(owned.glyphCatalog)
             .filter(
                 (entry) =>
                     Boolean(entry.glyphId) &&
@@ -110,13 +143,18 @@ export function catalogEntriesForDepsParse(
                     ? { componentIds: entry.componentIds }
                     : {})
             }));
+    } else {
+        entries = listGlyphRecords(fontJson)
+            .map((glyph) => ({
+                glyphId: ensureImmutableGlyphId(glyph),
+                name: String(glyph.name || '')
+            }))
+            .filter((entry) => entry.name);
     }
-    return listGlyphRecords(fontJson)
-        .map((glyph) => ({
-            glyphId: ensureImmutableGlyphId(glyph),
-            name: String(glyph.name || '')
-        }))
-        .filter((entry) => entry.name);
+    if (docHandle !== null && docRevision !== null) {
+        catalogEntriesMemo = { docHandle, docRevision, entries };
+    }
+    return entries;
 }
 
 export type CatalogNameIndex = {

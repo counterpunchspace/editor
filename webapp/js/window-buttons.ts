@@ -220,7 +220,7 @@ function applyCurrentEditorStateToUrl(url: URL): void {
         url.searchParams.delete('file');
     }
 
-    if (typeof textBuffer === 'string') {
+    if (typeof textBuffer === 'string' && textBuffer.length < 200) {
         url.searchParams.set('text', encodeTextForUrl(textBuffer));
     } else {
         url.searchParams.delete('text');

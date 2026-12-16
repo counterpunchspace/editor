@@ -140,6 +140,7 @@ import {
     PATH_BOOLEAN_OPERATIONS,
     shouldShowPathBooleanButtons
 } from './path-boolean';
+import { getRustDocBackend, getRustDocHandle } from './rust-doc-store';
 
 let console: Logger = new Logger('GlyphCanvas');
 let latestOpenSessionId: string | null = null;
@@ -2967,8 +2968,9 @@ class GlyphCanvas {
                     this.renderSuppressed
                 )
                     return;
-                this.panToCursor(reason === 'backspace');
-                this.render();
+                if (!this.panToCursor(reason === 'backspace')) {
+                    this.render();
+                }
             }
         );
         this.textRunEditor!.on('textchanged', () => {
@@ -3363,6 +3365,15 @@ class GlyphCanvas {
         this.outlineEditor.hoveredCommandCurvePreview = null;
         return hadHover;
     }
+    private _wheelRafId: number | null = null;
+    private _pendingWheelEvent: WheelEvent | null = null;
+    private _verticalMetricsBandMemo: {
+        docHandle: number;
+        docRevision: number;
+        stationId: string;
+        band: { lowest: number; highest: number };
+    } | null = null;
+
     onWheel(e: WheelEvent): void {
         e.preventDefault();
         // If Tab is pressed, turn off the measurement tool (cancel delay or hide if visible)
@@ -3376,17 +3387,35 @@ class GlyphCanvas {
         this.mouseY = e.clientY - rect.top;
         this.mouseCanvasX = (this.mouseX * this.canvas!.width) / rect.width;
         this.mouseCanvasY = (this.mouseY * this.canvas!.height) / rect.height;
-        // Perform viewport pan/zoom (will call render callback)
+        // Apply viewport pan/zoom immediately so deltas accumulate losslessly,
+        // and coalesce hit-testing + canvas paint to at most once per display frame.
         this.clearCmdZeroStage1();
+        let viewportChanged = false;
         this.viewportManager!.handleWheel(e, rect, () => {
-            // After pan/zoom, perform hit-testing since content moved under static cursor
-            if (!this.measurementTool.shouldBlockHitDetection()) {
-                this.outlineEditor.performHitDetection(e as any);
-                this.updateHoveredGlyph();
-                this.updateCursorStyle(e as any); // Update cursor after hit-testing
-            }
-            this.render();
+            viewportChanged = true;
         });
+        if (!viewportChanged) return;
+        this._pendingWheelEvent = e;
+        if (typeof requestAnimationFrame !== 'function') {
+            this.flushPendingWheelFrame();
+            return;
+        }
+        if (this._wheelRafId === null) {
+            this._wheelRafId = requestAnimationFrame(() => {
+                this._wheelRafId = null;
+                this.flushPendingWheelFrame();
+            });
+        }
+    }
+    private flushPendingWheelFrame(): void {
+        const wheelEvent = this._pendingWheelEvent;
+        this._pendingWheelEvent = null;
+        if (!this.measurementTool.shouldBlockHitDetection()) {
+            this.outlineEditor.performHitDetection(wheelEvent as any);
+            this.updateHoveredGlyph(true);
+            this.updateCursorStyle(wheelEvent as any);
+        }
+        this.render();
     }
     onMouseMoveHover(e: MouseEvent): void {
         if (this.isSelectingText) return;
@@ -3453,7 +3482,7 @@ class GlyphCanvas {
             this.canvas!.style.cursor = 'text';
         else this.canvas!.style.cursor = 'default';
     }
-    updateHoveredGlyph(): void {
+    updateHoveredGlyph(skipRender: boolean = false): void {
         if (this.stackPreviewAnimator.shouldRenderStackPreview()) {
             const hoveredDrawingTreeIndex =
                 this.renderer?.hitTestStackPreviewDrawing(
@@ -3473,7 +3502,7 @@ class GlyphCanvas {
                 this.outlineEditor.hoveredGlyphIndex = -1;
                 didChange = true;
             }
-            if (didChange) this.render();
+            if (didChange && !skipRender) this.render();
             return;
         }
         if (
@@ -3490,20 +3519,22 @@ class GlyphCanvas {
         ) {
             if (this.outlineEditor.hoveredGlyphIndex !== -1) {
                 this.outlineEditor.hoveredGlyphIndex = -1;
-                this.render();
+                if (!skipRender) this.render();
             }
             return;
         }
         if (this.outlineEditor.active && this.outlineEditor.isPenDrawArmed()) {
             if (this.outlineEditor.hoveredGlyphIndex !== -1) {
                 this.outlineEditor.hoveredGlyphIndex = -1;
-                this.render();
+                if (!skipRender) this.render();
             }
             return;
         }
         if (this.stackPreviewAnimator.hoveredDrawingTreeIndex !== null)
             this.stackPreviewAnimator.hoveredDrawingTreeIndex = null;
         let foundIndex = -1;
+        const shapedGlyphs = this.textRunEditor!.shapedGlyphs;
+        const shapedLen = shapedGlyphs.length;
         const fontSpace = this.viewportManager!.getFontSpaceCoordinates(
             this.mouseX,
             this.mouseY
@@ -3513,11 +3544,42 @@ class GlyphCanvas {
             APP_SETTINGS.OUTLINE_EDITOR.HIT_TOLERANCE /
             this.viewportManager!.scale;
         const transform = this.viewportManager!.getTransformMatrix();
-        // Pass 1: drawable outline / explicit-outline path hits (ink wins).
-        for (let i = 0; i < this.textRunEditor!.shapedGlyphs.length; i++) {
-            const glyph = this.textRunEditor!.shapedGlyphs[i];
-            const glyphId = glyph.g;
+        const upm = Math.max(
+            250,
+            Number(fontManager.currentFont?.fontModel?.upm) || 1000
+        );
+        const xPad = upm * 2.5 + hitTolerance;
+        const yPad = upm * 2.5 + hitTolerance;
+        const queryMinX = fontSpace.x - xPad;
+        const queryMaxX = fontSpace.x + xPad;
+        const queryMinY = fontSpace.y - yPad;
+        const queryMaxY = fontSpace.y + yPad;
+        // Collect only the handful of glyphs near the pointer so Pass 1, 1b,
+        // and 2 stay O(1) instead of scanning all glyphs on every mouse/wheel event.
+        const nearbyIndices: number[] = [];
+        for (let i = 0; i < shapedLen; i++) {
+            const glyph = shapedGlyphs[i];
             const xAdvance = glyph.ax || 0;
+            const pos = this.textRunEditor!._getGlyphPosition(i);
+            const x = pos.xPosition + (glyph.dx || 0);
+            const y = pos.yOffset;
+            const glyphMinX = xAdvance >= 0 ? x : x + xAdvance;
+            const glyphMaxX = xAdvance >= 0 ? x + xAdvance : x;
+            if (
+                glyphMaxX < queryMinX ||
+                glyphMinX > queryMaxX ||
+                y < queryMinY ||
+                y > queryMaxY
+            ) {
+                continue;
+            }
+            nearbyIndices.push(i);
+        }
+        // Pass 1: drawable outline / explicit-outline path hits (ink wins).
+        for (let k = 0; k < nearbyIndices.length; k++) {
+            const i = nearbyIndices[k];
+            const glyph = shapedGlyphs[i];
+            const glyphId = glyph.g;
             const pos = this.textRunEditor!._getGlyphPosition(i);
             const x = pos.xPosition + (glyph.dx || 0);
             const y = pos.yOffset;
@@ -3581,9 +3643,10 @@ class GlyphCanvas {
         // Pass 1b: empty glyphs that have sample outlines hit those outlines,
         // not the whole advance. A mark can then win over the base it sits on.
         if (foundIndex < 0 && this.renderer) {
-            for (let i = 0; i < this.textRunEditor!.shapedGlyphs.length; i++) {
+            for (let k = 0; k < nearbyIndices.length; k++) {
+                const i = nearbyIndices[k];
                 if (!this.isShapedGlyphVisuallyEmpty(i)) continue;
-                const glyph = this.textRunEditor!.shapedGlyphs[i];
+                const glyph = shapedGlyphs[i];
                 const name =
                     glyph.explicitGlyphName ||
                     this.textRunEditor!.glyphNameBuffer[i] ||
@@ -3609,11 +3672,24 @@ class GlyphCanvas {
         // Pass 2: glyphs with no outlines at all still use the full advance
         // width × metrics band so they can be double-clicked.
         if (foundIndex < 0) {
-            for (let i = 0; i < this.textRunEditor!.shapedGlyphs.length; i++) {
-                const glyph = this.textRunEditor!.shapedGlyphs[i];
+            for (let k = 0; k < nearbyIndices.length; k++) {
+                const i = nearbyIndices[k];
+                const glyph = shapedGlyphs[i];
                 const xAdvance = glyph.ax || 0;
+                if (!(xAdvance > 0)) continue;
                 const pos = this.textRunEditor!._getGlyphPosition(i);
                 const x = pos.xPosition + (glyph.dx || 0);
+                const yMin = metricsBand.lowest + pos.yOffset;
+                const yMax = metricsBand.highest + pos.yOffset;
+                if (
+                    fontSpace.x < x ||
+                    fontSpace.x > x + xAdvance ||
+                    fontSpace.y < yMin ||
+                    fontSpace.y > yMax
+                ) {
+                    continue;
+                }
+                if (!this.isShapedGlyphVisuallyEmpty(i)) continue;
                 const placeholderName =
                     glyph.explicitGlyphName ||
                     this.textRunEditor!.glyphNameBuffer[i] ||
@@ -3623,24 +3699,13 @@ class GlyphCanvas {
                     this.renderer?.hasPlaceholderOutline(placeholderName)
                 )
                     continue;
-                if (this.isShapedGlyphVisuallyEmpty(i) && xAdvance > 0) {
-                    const yMin = metricsBand.lowest + pos.yOffset;
-                    const yMax = metricsBand.highest + pos.yOffset;
-                    if (
-                        fontSpace.x >= x &&
-                        fontSpace.x <= x + xAdvance &&
-                        fontSpace.y >= yMin &&
-                        fontSpace.y <= yMax
-                    ) {
-                        foundIndex = i;
-                        break;
-                    }
-                }
+                foundIndex = i;
+                break;
             }
         }
         if (foundIndex !== this.outlineEditor.hoveredGlyphIndex) {
             this.outlineEditor.hoveredGlyphIndex = foundIndex;
-            this.render();
+            if (!skipRender) this.render();
         }
     }
     /**
@@ -3657,6 +3722,30 @@ class GlyphCanvas {
             ) ||
             fontModel?.stations?.[0] ||
             null;
+        const rawFont =
+            typeof (fontModel as { toJSON?: () => unknown } | undefined)
+                ?.toJSON === 'function'
+                ? (fontModel as { toJSON: () => unknown }).toJSON()
+                : fontModel;
+        const docHandle = getRustDocHandle(rawFont);
+        let docRevision: number | null = null;
+        const stationId = station?.id || '';
+        if (docHandle !== null) {
+            try {
+                docRevision = getRustDocBackend().doc_revision(docHandle);
+            } catch {
+                docRevision = null;
+            }
+            if (
+                this._verticalMetricsBandMemo &&
+                this._verticalMetricsBandMemo.docHandle === docHandle &&
+                docRevision !== null &&
+                this._verticalMetricsBandMemo.docRevision === docRevision &&
+                this._verticalMetricsBandMemo.stationId === stationId
+            ) {
+                return this._verticalMetricsBandMemo.band;
+            }
+        }
         const rawMetrics = station?.metrics;
         let verticalMetrics: Record<string, number> | null = null;
         if (rawMetrics && typeof rawMetrics === 'object') {
@@ -3682,10 +3771,19 @@ class GlyphCanvas {
         const highest =
             getHighestVisibleVerticalMetricValue(verticalMetrics) ??
             TEXT_CARET_FONT_Y_TOP;
-        return {
+        const band = {
             lowest: Math.min(lowest, highest),
             highest: Math.max(lowest, highest)
         };
+        if (docHandle !== null && docRevision !== null) {
+            this._verticalMetricsBandMemo = {
+                docHandle,
+                docRevision,
+                stationId,
+                band
+            };
+        }
+        return band;
     }
     /**
      * True when a shaped glyph has no drawable outline (and no explicit
@@ -7143,7 +7241,8 @@ class GlyphCanvas {
         station: Station | null,
         firstKeys: string[],
         secondKeys: string[],
-        isRTL: boolean = false
+        isRTL: boolean = false,
+        kerningOverride?: KerningContainer
     ): TextModeKerningSelection {
         const pickFallbackKey = (keys: string[]): string | null => {
             const groupKey = keys.find((key) => key.startsWith('@'));
@@ -7153,9 +7252,11 @@ class GlyphCanvas {
             firstKey: pickFallbackKey(firstKeys),
             secondKey: pickFallbackKey(secondKeys)
         };
-        if (!station) return fallbackSelection;
-        const kerning = (isRTL ? station.kerning_rtl : station.kerning) as
-            KerningContainer | undefined;
+        if (!station && !kerningOverride) return fallbackSelection;
+        const kerning =
+            kerningOverride ??
+            ((isRTL ? station?.kerning_rtl : station?.kerning) as
+                KerningContainer | undefined);
         if (!kerning) return fallbackSelection;
         // The pair the compiled font uses: the first defined one, so an
         // explicit 0 is an exception that cancels group kerning.
@@ -7489,6 +7590,28 @@ class GlyphCanvas {
             value
         };
     }
+    private computeKerningMetricYRange(
+        metrics: Record<string, number> | null
+    ): { baseTopY: number; baseBottomY: number } {
+        const fontUpm = Number(fontManager.currentFont?.fontModel?.upm) || 1000;
+        if (!metrics) {
+            return { baseTopY: fontUpm * 0.8, baseBottomY: -fontUpm * 0.2 };
+        }
+        let maxVal = 0;
+        let minVal = 0;
+        let hasFinite = false;
+        for (const value of Object.values(metrics)) {
+            if (Number.isFinite(value)) {
+                hasFinite = true;
+                if (value > maxVal) maxVal = value;
+                if (value < minVal) minVal = value;
+            }
+        }
+        return {
+            baseTopY: hasFinite ? maxVal : fontUpm * 0.8,
+            baseBottomY: hasFinite ? minVal : -fontUpm * 0.2
+        };
+    }
     private invalidateTextModeKerningOverlayCache(): void {
         this.textModeKerningOverlayCache = null;
     }
@@ -7501,18 +7624,99 @@ class GlyphCanvas {
     }
     private recomputeTextModeKerningOverlayCacheEntry(
         entry: TextModeKerningOverlayCacheEntry,
-        station: Station
+        station: Station,
+        snapshot?: {
+            ltrKerning?: KerningContainer;
+            rtlKerning?: KerningContainer;
+            metrics: Record<string, number> | null;
+            metricRange: { baseTopY: number; baseBottomY: number };
+            pairValueMemo: Map<string, number | null>;
+        }
     ): void {
-        const kerning = (
-            entry.isRTL ? station.kerning_rtl : station.kerning
-        ) as KerningContainer | undefined;
-        const metrics =
-            (station.metrics as Record<string, number> | null) || null;
+        const kerning = snapshot
+            ? entry.isRTL
+                ? snapshot.rtlKerning
+                : snapshot.ltrKerning
+            : ((entry.isRTL ? station.kerning_rtl : station.kerning) as
+                  KerningContainer | undefined);
+        const metrics = snapshot
+            ? snapshot.metrics
+            : (station.metrics as Record<string, number> | null) || null;
+        if (snapshot && kerning) {
+            const preferredPairs = buildOrderedTextModeKerningPairs(
+                entry.firstKeys,
+                entry.secondKeys
+            );
+            let resolvedFirstKey: string | null = null;
+            let resolvedSecondKey: string | null = null;
+            let resolvedValue: number | null = null;
+            const rtlPrefix = entry.isRTL ? '1:' : '0:';
+            for (let i = 0; i < preferredPairs.length; i++) {
+                const { firstKey, secondKey, pairKey } = preferredPairs[i];
+                const memoKey = rtlPrefix + pairKey;
+                let value = snapshot.pairValueMemo.get(memoKey);
+                if (value === undefined) {
+                    value = getKerningPairValue(kerning, firstKey, secondKey);
+                    snapshot.pairValueMemo.set(memoKey, value);
+                }
+                if (value !== null) {
+                    resolvedFirstKey = firstKey;
+                    resolvedSecondKey = secondKey;
+                    resolvedValue = value;
+                    break;
+                }
+            }
+            if (resolvedValue === null) {
+                resolvedFirstKey =
+                    entry.firstKeys.find((k) => k.startsWith('@')) ??
+                    entry.firstKeys[0] ??
+                    null;
+                resolvedSecondKey =
+                    entry.secondKeys.find((k) => k.startsWith('@')) ??
+                    entry.secondKeys[0] ??
+                    null;
+            }
+            entry.resolvedFirstKey = resolvedFirstKey;
+            entry.resolvedSecondKey = resolvedSecondKey;
+            entry.value = resolvedValue;
+            if (resolvedValue === null || resolvedValue === 0 || !metrics) {
+                entry.overlay = null;
+            } else {
+                const secondCluster = entry.secondCluster;
+                const isRTL = entry.isRTL;
+                const glyphEdge = isRTL
+                    ? secondCluster.x + secondCluster.width
+                    : secondCluster.x;
+                const adjustmentEdge =
+                    glyphEdge - (isRTL ? -1 : 1) * resolvedValue;
+                let minX = Math.min(glyphEdge, adjustmentEdge);
+                let maxX = Math.max(glyphEdge, adjustmentEdge);
+                if (
+                    this.textRunEditor &&
+                    this.textRunEditor.cursorPosition === secondCluster.start &&
+                    Number.isFinite(this.textRunEditor.cursorX)
+                ) {
+                    const shift = this.textRunEditor.cursorX - glyphEdge;
+                    minX += shift;
+                    maxX += shift;
+                }
+                const clusterY = secondCluster.y ?? 0;
+                entry.overlay = {
+                    minX,
+                    maxX,
+                    topY: snapshot.metricRange.baseTopY + clusterY,
+                    bottomY: snapshot.metricRange.baseBottomY + clusterY,
+                    value: resolvedValue
+                };
+            }
+            return;
+        }
         const preferredSelection = this.getPreferredTextModeKerningSelection(
             station,
             entry.firstKeys,
             entry.secondKeys,
-            entry.isRTL
+            entry.isRTL,
+            kerning
         );
         entry.resolvedFirstKey = preferredSelection.firstKey;
         entry.resolvedSecondKey = preferredSelection.secondKey;
@@ -7545,8 +7749,73 @@ class GlyphCanvas {
         if (!this.textRunEditor || !fontManager.currentFont?.fontModel)
             return null;
         const station = this.getSelectedTextModeKerningStation();
-        if (!station?.id || !station.kerning || !station.metrics) return null;
+        if (!station?.id) return null;
+        // Read kerning maps, metrics, and kern groups ONCE from the Rust-backed
+        // font model instead of deserializing them per glyph pair.
+        const ltrKerning = station.kerning as KerningContainer | undefined;
+        const metrics =
+            (station.metrics as Record<string, number> | null) || null;
+        if (!ltrKerning || !metrics) return null;
+        const rtlKerning = station.kerning_rtl as KerningContainer | undefined;
+        // Materialize plain JS maps once so lookups inside the cluster loop
+        // never cross the Rust-doc Proxy boundary per pair.
+        const toPlainKerning = (
+            source: KerningContainer | undefined
+        ): KerningContainer | undefined => {
+            if (!source) return undefined;
+            if (source instanceof Map) return source;
+            const plain: Record<string, number | Record<string, number>> =
+                Object.create(null);
+            for (const [key, val] of Object.entries(source)) {
+                if (typeof val === 'number') {
+                    plain[key] = val;
+                } else if (val && typeof val === 'object') {
+                    plain[key] = Object.assign(Object.create(null), val);
+                }
+            }
+            return plain;
+        };
+        const stationSnapshot = {
+            ltrKerning: toPlainKerning(ltrKerning),
+            rtlKerning: toPlainKerning(rtlKerning),
+            metrics,
+            metricRange: this.computeKerningMetricYRange(metrics),
+            pairValueMemo: new Map<string, number | null>()
+        };
         const fontModel = fontManager.currentFont.fontModel;
+        // Invert first/second kern groups once into O(1) glyph -> groups maps.
+        const buildReverseGroupMap = (
+            groups: Record<string, string[]> | undefined
+        ): Map<string, string[]> => {
+            const map = new Map<string, string[]>();
+            if (!groups) return map;
+            for (const [groupName, members] of Object.entries(groups)) {
+                if (!Array.isArray(members)) continue;
+                for (let i = 0; i < members.length; i++) {
+                    const glyph = members[i];
+                    let list = map.get(glyph);
+                    if (!list) {
+                        list = [];
+                        map.set(glyph, list);
+                    }
+                    list.push(groupName);
+                }
+            }
+            for (const list of map.values()) {
+                if (list.length > 1) {
+                    list.sort((a, b) => a.localeCompare(b));
+                }
+            }
+            return map;
+        };
+        const firstGroupByGlyph = buildReverseGroupMap(
+            fontModel.first_kern_groups
+        );
+        const secondGroupByGlyph = buildReverseGroupMap(
+            fontModel.second_kern_groups
+        );
+        const firstKeysCache = new Map<string, string[]>();
+        const secondKeysCache = new Map<string, string[]>();
         const sortedClusters = [
             ...((this.textRunEditor.clusterMap as TextRunClusterInfo[]) || [])
         ].sort((left, right) => left.start - right.start);
@@ -7569,12 +7838,33 @@ class GlyphCanvas {
             const secondGlyphName =
                 this.getKerningGlyphNameForCluster(secondCluster);
             if (!firstGlyphName || !secondGlyphName) continue;
-            const { firstKeys, secondKeys } = buildTextModeKerningOperandKeys(
-                fontModel,
-                firstGlyphName,
-                secondGlyphName,
-                firstCluster.isRTL
-            );
+            const rtlTag = firstCluster.isRTL ? '1:' : '0:';
+            const firstCacheKey = `${rtlTag}${firstGlyphName}`;
+            let firstKeys = firstKeysCache.get(firstCacheKey);
+            if (!firstKeys) {
+                const groups =
+                    (firstCluster.isRTL
+                        ? secondGroupByGlyph.get(firstGlyphName)
+                        : firstGroupByGlyph.get(firstGlyphName)) || [];
+                firstKeys = [
+                    firstGlyphName,
+                    ...groups.map((name) => `@${name}`)
+                ];
+                firstKeysCache.set(firstCacheKey, firstKeys);
+            }
+            const secondCacheKey = `${rtlTag}${secondGlyphName}`;
+            let secondKeys = secondKeysCache.get(secondCacheKey);
+            if (!secondKeys) {
+                const groups =
+                    (firstCluster.isRTL
+                        ? firstGroupByGlyph.get(secondGlyphName)
+                        : secondGroupByGlyph.get(secondGlyphName)) || [];
+                secondKeys = [
+                    secondGlyphName,
+                    ...groups.map((name) => `@${name}`)
+                ];
+                secondKeysCache.set(secondCacheKey, secondKeys);
+            }
             const adjacencyKey = getTextModeKerningAdjacencyKey(
                 firstCluster,
                 secondCluster
@@ -7590,7 +7880,11 @@ class GlyphCanvas {
                 value: null,
                 overlay: null
             };
-            this.recomputeTextModeKerningOverlayCacheEntry(entry, station);
+            this.recomputeTextModeKerningOverlayCacheEntry(
+                entry,
+                station,
+                stationSnapshot
+            );
             entries.push(entry);
             entriesByAdjacencyKey.set(adjacencyKey, entry);
             for (const pair of buildOrderedTextModeKerningPairs(
@@ -10871,13 +11165,31 @@ class GlyphCanvas {
             if (
                 fontManager &&
                 fontManager.isReady() &&
-                fontManager.lastCompilationMode !== 'full'
+                fontManager.lastCompilationMode !== 'full' &&
+                this.fontUsesSmartComponents()
             ) {
                 fontManager.clearEditingCompileContext();
                 fontManager.currentFont?.markDirty('text-input-full-compile');
                 window.autoCompileManager.checkAndSchedule();
             }
         }, 500);
+    }
+    private fontUsesSmartComponents(): boolean {
+        const glyphs = fontManager?.currentFont?.fontModel?.glyphs;
+        if (!Array.isArray(glyphs)) return false;
+        for (let i = 0; i < glyphs.length; i++) {
+            const drawings = glyphs[i]?.drawings;
+            if (!Array.isArray(drawings)) continue;
+            for (let j = 0; j < drawings.length; j++) {
+                const components = drawings[j]?.components;
+                if (!Array.isArray(components)) continue;
+                for (let k = 0; k < components.length; k++) {
+                    const loc = components[k]?.location;
+                    if (loc && Object.keys(loc).length > 0) return true;
+                }
+            }
+        }
+        return false;
     }
     /**
      * Zoom so the given printer-point size matches on-screen em height.
@@ -11057,7 +11369,6 @@ class GlyphCanvas {
                 detail: nextRenderState
             })
         );
-        timelineMark('canvas.render.completed');
     }
     private buildRenderDiagnosticViewportState() {
         return {
@@ -11416,13 +11727,13 @@ class GlyphCanvas {
             side === 'left' ? adjacent.slice(-count) : adjacent.slice(0, count);
         return picked.reduce((sum, span) => sum + span.width, 0);
     }
-    panToCursor(fromBackspace: boolean = false): void {
+    panToCursor(fromBackspace: boolean = false): boolean {
         // Pan viewport to show cursor with smooth animation
         // Never pan to cursor in edit mode — the cursor position tracks the
         // selected glyph's text-run position and has no relation to what the
         // user is focusing on during outline editing. Spurious pans happen when
         // shapeText dispatches cursormoved after a compile completes post-edit.
-        if (this.outlineEditor.active) return;
+        if (this.outlineEditor.active) return false;
         const rect = this.getCanvasContentFrame();
         const scale = this.viewportManager!.scale;
         let leftMargin = CURSOR_VIEW_MARGIN;
@@ -11450,7 +11761,7 @@ class GlyphCanvas {
                 )
             );
         }
-        if (this.isCursorVisible(leftMargin, rightMargin)) return;
+        if (this.isCursorVisible(leftMargin, rightMargin)) return false;
         const screen = this.viewportManager!.fontToScreenCoordinates(
             this.textRunEditor!.cursorX,
             this.textRunEditor!.cursorY || 0
@@ -11472,6 +11783,7 @@ class GlyphCanvas {
             targetPanY,
             this.render.bind(this)
         );
+        return true;
     }
     /**
      * Font-space lock point for text-mode cursor auto-pan and OT feature
@@ -12036,6 +12348,10 @@ function setupFontLoadingListener() {
                         )
                             gc.captureTextModeKerningPanAnchor();
                         gc.textRunEditor!.shapeText(true);
+                        if (gc.textRunEditor!.pendingPanToCursorAfterCompile) {
+                            gc.textRunEditor!.pendingPanToCursorAfterCompile = false;
+                            gc.panToCursor();
+                        }
                         if (deferredIdleViewLock) {
                             gc.reapplyIdleViewLock();
                             if (consumeIdleViewLock)

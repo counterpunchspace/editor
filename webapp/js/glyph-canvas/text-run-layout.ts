@@ -19,6 +19,7 @@ export type ShapedGlyphLayoutFields = {
     lineIndex?: number;
     lineOriginX?: number;
     baselineY?: number;
+    xPosition?: number;
 };
 
 export type GlyphWorldPosition = {
@@ -142,15 +143,17 @@ export function applyLineLayoutToGlyphs<T extends ShapedGlyphLayoutFields>(
     }
 
     const maxWidth = widths.reduce((max, width) => Math.max(max, width), 0);
+    const origins = widths.map((width) => lineOriginX(align, width, maxWidth));
+    const penX = origins.slice();
 
     for (const glyph of glyphs) {
         const lineIndex = glyph.lineIndex ?? 0;
+        const origin = origins[lineIndex] ?? 0;
         glyph.baselineY = lineBaselineY(lineIndex, usedLineHeight);
-        glyph.lineOriginX = lineOriginX(
-            align,
-            widths[lineIndex] ?? 0,
-            maxWidth
-        );
+        glyph.lineOriginX = origin;
+        const currentX = penX[lineIndex] ?? origin;
+        glyph.xPosition = currentX;
+        penX[lineIndex] = currentX + (glyph.ax || 0);
     }
 }
 
@@ -169,20 +172,36 @@ export function getShapedGlyphPosition(
     }
 
     const safeGlyphIndex = Math.max(0, glyphIndex);
+    const inRange = safeGlyphIndex < shapedGlyphs.length;
     const glyph =
         shapedGlyphs[Math.min(safeGlyphIndex, shapedGlyphs.length - 1)];
     const lineIndex = glyph?.lineIndex ?? 0;
     const lineOriginXValue = glyph?.lineOriginX ?? 0;
     const baselineY = glyph?.baselineY ?? 0;
-    const maxAdvanceIndex = Math.min(safeGlyphIndex, shapedGlyphs.length);
-    let xPosition = lineOriginXValue;
+    let xPosition: number;
 
-    for (let i = 0; i < maxAdvanceIndex; i++) {
-        const previousGlyph = shapedGlyphs[i];
-        if ((previousGlyph?.lineIndex ?? 0) !== lineIndex) {
-            continue;
+    if (
+        inRange &&
+        typeof glyph?.xPosition === 'number' &&
+        Number.isFinite(glyph.xPosition)
+    ) {
+        xPosition = glyph.xPosition;
+    } else if (
+        !inRange &&
+        typeof glyph?.xPosition === 'number' &&
+        Number.isFinite(glyph.xPosition)
+    ) {
+        xPosition = glyph.xPosition + (glyph.ax || 0);
+    } else {
+        const maxAdvanceIndex = Math.min(safeGlyphIndex, shapedGlyphs.length);
+        xPosition = lineOriginXValue;
+        for (let i = 0; i < maxAdvanceIndex; i++) {
+            const previousGlyph = shapedGlyphs[i];
+            if ((previousGlyph?.lineIndex ?? 0) !== lineIndex) {
+                continue;
+            }
+            xPosition += previousGlyph?.ax || 0;
         }
-        xPosition += previousGlyph?.ax || 0;
     }
 
     return {

@@ -23,6 +23,7 @@ import { get_glyph_name } from '../opentype-table-reader';
 import { isCcmpShellGlyph } from '../skills/ccmp-shells';
 import {
     buildPlaceholderPath,
+    glyphMayNeedPlaceholder,
     paintPlaceholderGlyph,
     placeholderCcmpParts,
     placeholderContoursForReference,
@@ -372,6 +373,30 @@ export class GlyphCanvasRenderer {
             : 'rgba(0, 0, 0, 1.0)';
         this.ctx.fillText(text, textX, textY);
     }
+    private computeVisibleFontBounds(
+        viewport: ViewportManager,
+        cssWidth: number,
+        cssHeight: number
+    ): { minX: number; maxX: number; minY: number; maxY: number } | null {
+        if (!(cssWidth > 0) || !(cssHeight > 0) || !(viewport.scale > 0)) {
+            return null;
+        }
+        const upm = Math.max(250, Number(window.currentFontModel?.upm) || 1000);
+        // Generous overhang margin (2.5x UPM) so wide swashes, italic side
+        // overhangs, and tall marks never clip at viewport edges.
+        const margin = upm * 2.5;
+        const topLeft = viewport.getFontSpaceCoordinates(0, 0);
+        const bottomRight = viewport.getFontSpaceCoordinates(
+            cssWidth,
+            cssHeight
+        );
+        return {
+            minX: Math.min(topLeft.x, bottomRight.x) - margin,
+            maxX: Math.max(topLeft.x, bottomRight.x) + margin,
+            minY: Math.min(topLeft.y, bottomRight.y) - margin,
+            maxY: Math.max(topLeft.y, bottomRight.y) + margin
+        };
+    }
     private forEachShapedGlyph(
         fn: (info: {
             glyph: any;
@@ -380,28 +405,75 @@ export class GlyphCanvasRenderer {
             xAdvance: number;
             x: number;
             y: number;
-        }) => void
+        }) => void,
+        options?: {
+            resetGlyphBounds?: boolean;
+            cullBounds?: {
+                minX: number;
+                maxX: number;
+                minY: number;
+                maxY: number;
+            } | null;
+        }
     ): boolean {
+        const shapedGlyphs = this.textRunEditor.shapedGlyphs;
         if (
-            !this.textRunEditor.shapedGlyphs ||
-            this.textRunEditor.shapedGlyphs.length === 0 ||
+            !shapedGlyphs ||
+            shapedGlyphs.length === 0 ||
             !this.textRunEditor.hbFont
         )
             return false;
-        this.glyphCanvas.glyphBounds = [];
-        this.textRunEditor.shapedGlyphs.forEach(
-            (glyph: any, glyphIndex: number) => {
-                const pos = this.textRunEditor._getGlyphPosition(glyphIndex);
-                fn({
-                    glyph,
-                    glyphIndex,
-                    glyphId: glyph.g,
-                    xAdvance: glyph.ax || 0,
-                    x: pos.xPosition + (glyph.dx || 0),
-                    y: pos.yOffset
-                });
+        const shouldResetBounds = options?.resetGlyphBounds !== false;
+        if (shouldResetBounds) {
+            this.glyphCanvas.glyphBounds = new Array(shapedGlyphs.length);
+        }
+        const cull = options?.cullBounds ?? null;
+        const penXByLine: number[] = [];
+        for (
+            let glyphIndex = 0;
+            glyphIndex < shapedGlyphs.length;
+            glyphIndex++
+        ) {
+            const glyph = shapedGlyphs[glyphIndex];
+            const lineIndex = glyph.lineIndex ?? 0;
+            const xAdvance = glyph.ax || 0;
+            let baseX: number;
+            if (
+                typeof glyph.xPosition === 'number' &&
+                Number.isFinite(glyph.xPosition)
+            ) {
+                baseX = glyph.xPosition;
+            } else {
+                let penX = penXByLine[lineIndex];
+                if (penX === undefined) {
+                    penX = glyph.lineOriginX ?? 0;
+                }
+                baseX = penX;
+                penXByLine[lineIndex] = penX + xAdvance;
             }
-        );
+            const x = baseX + (glyph.dx || 0);
+            const y = (glyph.dy || 0) + (glyph.baselineY ?? 0);
+            if (cull) {
+                const glyphMinX = xAdvance >= 0 ? x : x + xAdvance;
+                const glyphMaxX = xAdvance >= 0 ? x + xAdvance : x;
+                if (
+                    glyphMaxX < cull.minX ||
+                    glyphMinX > cull.maxX ||
+                    y < cull.minY ||
+                    y > cull.maxY
+                ) {
+                    continue;
+                }
+            }
+            fn({
+                glyph,
+                glyphIndex,
+                glyphId: glyph.g,
+                xAdvance,
+                x,
+                y
+            });
+        }
         return true;
     }
     /**
@@ -539,11 +611,8 @@ export class GlyphCanvasRenderer {
         const prevCtx = this.ctx;
         const prevFramePalette = this._frameThemePalette;
 
-        const rect = targetCanvas.getBoundingClientRect();
-        const cssWidth =
-            (rect.width > 0 ? rect.width : targetCanvas.clientWidth) || 0;
-        const cssHeight =
-            (rect.height > 0 ? rect.height : targetCanvas.clientHeight) || 0;
+        const cssWidth = targetCanvas.clientWidth || 0;
+        const cssHeight = targetCanvas.clientHeight || 0;
         if (cssWidth <= 0 || cssHeight <= 0) return;
 
         const cssToCanvasX = targetCanvas.width / cssWidth;
@@ -599,30 +668,46 @@ export class GlyphCanvasRenderer {
                 viewport.getTransformMatrix(),
                 'multiply'
             );
-            this.forEachShapedGlyph(({ glyph, glyphId, x, y }) => {
-                const {
-                    glyphData,
-                    glyphPath2D,
-                    explicitOutline,
-                    useExplicitOutline,
-                    isNotdef
-                } = this.resolveShapedGlyphOutline(
-                    glyphId,
-                    glyph.explicitGlyphName
-                );
-                targetCtx.fillStyle = isNotdef
-                    ? colors.GLYPH_NOTDEF
-                    : colors.GLYPH_NORMAL;
-                this.paintShapedGlyphOutline(
-                    glyphData,
-                    glyphPath2D,
-                    explicitOutline,
-                    useExplicitOutline,
-                    x,
-                    y,
-                    false
-                );
-            });
+            const previewCullBounds = this.computeVisibleFontBounds(
+                viewport,
+                cssWidth,
+                cssHeight
+            );
+            let lastPreviewFillStyle = '';
+            this.forEachShapedGlyph(
+                ({ glyph, glyphId, x, y }) => {
+                    const {
+                        glyphData,
+                        glyphPath2D,
+                        explicitOutline,
+                        useExplicitOutline,
+                        isNotdef
+                    } = this.resolveShapedGlyphOutline(
+                        glyphId,
+                        glyph.explicitGlyphName
+                    );
+                    const nextFill = isNotdef
+                        ? colors.GLYPH_NOTDEF
+                        : colors.GLYPH_NORMAL;
+                    if (nextFill !== lastPreviewFillStyle) {
+                        targetCtx.fillStyle = nextFill;
+                        lastPreviewFillStyle = nextFill;
+                    }
+                    this.paintShapedGlyphOutline(
+                        glyphData,
+                        glyphPath2D,
+                        explicitOutline,
+                        useExplicitOutline,
+                        x,
+                        y,
+                        false
+                    );
+                },
+                {
+                    resetGlyphBounds: false,
+                    cullBounds: previewCullBounds
+                }
+            );
             targetCtx.restore();
 
             // Viewport frame border matching medium/full Space preview guide
@@ -910,14 +995,18 @@ export class GlyphCanvasRenderer {
         x: number,
         y: number,
         xAdvance: number,
-        pathBounds: Bounds2D | null
+        pathBounds: Bounds2D | null,
+        cachedMetricsBand?: { lowest: number; highest: number } | null
     ): boolean {
-        const isVisuallyEmpty =
-            this.glyphCanvas.isShapedGlyphVisuallyEmpty(glyphIndex);
+        const isVisuallyEmpty = pathBounds
+            ? pathBounds.maxX <= pathBounds.minX &&
+              pathBounds.maxY <= pathBounds.minY
+            : this.glyphCanvas.isShapedGlyphVisuallyEmpty(glyphIndex);
         const metricsBand = isVisuallyEmpty
-            ? this.glyphCanvas.getTextModeVerticalMetricsBand()
+            ? (cachedMetricsBand ??
+              this.glyphCanvas.getTextModeVerticalMetricsBand())
             : null;
-        this.glyphCanvas.glyphBounds.push({
+        this.glyphCanvas.glyphBounds[glyphIndex] = {
             x,
             y,
             width: xAdvance,
@@ -937,7 +1026,7 @@ export class GlyphCanvasRenderer {
                   ? (metricsBand?.highest ?? 1000)
                   : 1000,
             isEmpty: isVisuallyEmpty
-        });
+        };
         return isVisuallyEmpty;
     }
     drawShapedGlyphs() {
@@ -947,6 +1036,16 @@ export class GlyphCanvasRenderer {
         const featureChangeDraw =
             this.glyphCanvas.featureChangeAnimator?.getDrawState() ?? null;
         const previewFillAlpha = this.glyphCanvas.getPreviewFillAlpha();
+        const canvasRect = this.getFrameCanvasRect();
+        const cullBounds = featureChangeDraw
+            ? null
+            : this.computeVisibleFontBounds(
+                  this.viewportManager,
+                  canvasRect.width,
+                  canvasRect.height
+              );
+        let lastFillColor = '';
+        let frameMetricsBand: { lowest: number; highest: number } | null = null;
         if (
             !this.forEachShapedGlyph(
                 ({ glyph, glyphIndex, glyphId, xAdvance, x, y }) => {
@@ -973,13 +1072,23 @@ export class GlyphCanvasRenderer {
                                 maxY: explicitOutline.bounds.yMax
                             }
                           : null;
+                    if (
+                        frameMetricsBand === null &&
+                        (!pathBounds ||
+                            (pathBounds.maxX <= pathBounds.minX &&
+                                pathBounds.maxY <= pathBounds.minY))
+                    ) {
+                        frameMetricsBand =
+                            this.glyphCanvas.getTextModeVerticalMetricsBand();
+                    }
                     // Store bounds for hit testing and tooltip positioning
                     const isVisuallyEmpty = this.pushShapedGlyphBounds(
                         glyphIndex,
                         x,
                         y,
                         xAdvance,
-                        pathBounds
+                        pathBounds,
+                        frameMetricsBand
                     );
                     if (featureChangeDraw) return;
                     // Set color based on hover, selection state, and edit mode
@@ -1027,6 +1136,22 @@ export class GlyphCanvasRenderer {
                             alpha: number
                         ): void => {
                             if (alpha <= 0) return;
+                            if (alpha >= 1) {
+                                if (color !== lastFillColor) {
+                                    this.ctx.fillStyle = color;
+                                    lastFillColor = color;
+                                }
+                                this.paintShapedGlyphOutline(
+                                    glyphData,
+                                    glyphPath2D,
+                                    explicitOutline,
+                                    useExplicitOutline,
+                                    x,
+                                    y,
+                                    isVisuallyEmpty
+                                );
+                                return;
+                            }
                             this.ctx.save();
                             this.ctx.globalAlpha *= alpha;
                             this.ctx.fillStyle = color;
@@ -1040,6 +1165,7 @@ export class GlyphCanvasRenderer {
                                 isVisuallyEmpty
                             );
                             this.ctx.restore();
+                            lastFillColor = '';
                         };
                         const blending =
                             previewFillAlpha > 0 && previewFillAlpha < 1;
@@ -1064,7 +1190,11 @@ export class GlyphCanvasRenderer {
                             paintFill(fillColor, fillAlpha);
                         }
                     }
-                    if (placeholderName && !skipHarfBuzz) {
+                    if (
+                        placeholderName &&
+                        !skipHarfBuzz &&
+                        glyphMayNeedPlaceholder(placeholderName)
+                    ) {
                         const emphasis: PlaceholderEmphasis = isSelected
                             ? 'active'
                             : isHovered
@@ -1080,13 +1210,17 @@ export class GlyphCanvasRenderer {
                                 !this.glyphCanvas.outlineEditor.isPreviewMode &&
                                 !isSelected
                         );
+                        lastFillColor = '';
                     }
                     if (
                         explicitGlyphName &&
                         isCcmpShellGlyph(explicitGlyphName)
-                    )
+                    ) {
                         this.drawCcmpShellNotice(x, xAdvance, y);
-                }
+                        lastFillColor = '';
+                    }
+                },
+                { cullBounds }
             )
         )
             return;
@@ -1669,9 +1803,24 @@ export class GlyphCanvasRenderer {
         const positiveColor = palette.accentGreen;
         const negativeColor = palette.accentRed;
         const markerHeight = 20;
+        const canvasRect = this.getFrameCanvasRect();
+        const cull = this.computeVisibleFontBounds(
+            this.viewportManager,
+            canvasRect.width,
+            canvasRect.height
+        );
         this.ctx.save();
         for (const overlay of markerOverlays) {
             if (overlay.maxX <= overlay.minX) continue;
+            if (
+                cull &&
+                (overlay.maxX < cull.minX ||
+                    overlay.minX > cull.maxX ||
+                    overlay.bottomY + markerHeight < cull.minY ||
+                    overlay.bottomY > cull.maxY)
+            ) {
+                continue;
+            }
             this.ctx.fillStyle =
                 overlay.value > 0 ? positiveColor : negativeColor;
             this.ctx.fillRect(

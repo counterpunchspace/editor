@@ -29,7 +29,8 @@ interface TextRunSnapshotSource {
     glyphNameBuffer?: string[];
 }
 
-const MAX_ENTRIES = 2000;
+const MAX_ENTRIES = 250;
+const MAX_GLYPH_SNAPSHOT_COUNT = 120;
 
 /** Capture the caller stack, excluding this recorder's implementation frames. */
 function captureDiagnosticTrace(): string | null {
@@ -71,29 +72,51 @@ export function recordLiveTextDiagnostic(
         return;
     }
 
+    const shapedGlyphs = textRunEditor?.shapedGlyphs || [];
+    const isTestEnv = Boolean(window.isTestMode?.() || window.isTest?.());
+    // Avoid per-frame stack capture & large allocations during interactive
+    // pan/zoom on long text runs in normal dev mode.
+    if (
+        !isTestEnv &&
+        source === 'canvas.render' &&
+        shapedGlyphs.length > MAX_GLYPH_SNAPSHOT_COUNT
+    ) {
+        return;
+    }
+
     let cumulativeX = 0;
-    const glyphs = (textRunEditor?.shapedGlyphs || []).map((glyph, index) => {
+    const glyphLimit = isTestEnv
+        ? shapedGlyphs.length
+        : Math.min(shapedGlyphs.length, MAX_GLYPH_SNAPSHOT_COUNT);
+    const glyphs: DiagnosticGlyph[] = new Array(glyphLimit);
+    for (let index = 0; index < shapedGlyphs.length; index++) {
+        const glyph = shapedGlyphs[index];
         const ax = Number.isFinite(glyph.ax) ? glyph.ax! : 0;
-        const snapshot = {
-            index,
-            name:
-                glyph.explicitGlyphName ||
-                textRunEditor?.glyphNameBuffer?.[index] ||
-                null,
-            ax,
-            dx: Number.isFinite(glyph.dx) ? glyph.dx! : 0,
-            cumulativeX
-        };
+        if (index < glyphLimit) {
+            glyphs[index] = {
+                index,
+                name:
+                    glyph.explicitGlyphName ||
+                    textRunEditor?.glyphNameBuffer?.[index] ||
+                    null,
+                ax,
+                dx: Number.isFinite(glyph.dx) ? glyph.dx! : 0,
+                cumulativeX
+            };
+        }
         cumulativeX += ax;
-        return snapshot;
-    });
+    }
     const entries = state.entries;
+    const rawText = textRunEditor?.textBuffer || '';
     const entry: LiveTextDiagnosticEntry = {
         sequence: (entries[entries.length - 1]?.sequence || 0) + 1,
         timestamp: performance.now(),
         source,
         trace: captureDiagnosticTrace(),
-        text: textRunEditor?.textBuffer || '',
+        text:
+            !isTestEnv && rawText.length > MAX_GLYPH_SNAPSHOT_COUNT
+                ? rawText.slice(0, MAX_GLYPH_SNAPSHOT_COUNT)
+                : rawText,
         selectedGlyphIndex: textRunEditor?.selectedGlyphIndex ?? -1,
         glyphs,
         totalAdvance: cumulativeX,

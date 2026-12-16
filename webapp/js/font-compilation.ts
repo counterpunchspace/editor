@@ -891,6 +891,13 @@ export class FontCompilation {
             // Best-effort worker cleanup
         }
     }
+    disposeForUnload(): void {
+        const currentWorker = this.worker;
+        if (currentWorker) {
+            this.terminateWorker(currentWorker);
+        }
+        this._workerRuntimeState = { kind: 'uninitialized' };
+    }
     private incrementQueuedMirrorCount(): void {
         const state = this._workerDocCacheState;
         if (state.kind === 'ready') {
@@ -3417,6 +3424,12 @@ if (typeof document !== 'undefined' && typeof Worker !== 'undefined') {
     void initFontCompilation().then(() => {
         timelineMark('fontCompilation.domInitComplete');
     });
+    if (typeof window !== 'undefined') {
+        window.addEventListener('pagehide', () => {
+            fontCompilation.disposeForUnload();
+            fullFontCompilation.disposeForUnload();
+        });
+    }
 }
 
 // Expose for manual initialization if needed

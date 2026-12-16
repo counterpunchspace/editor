@@ -54,4 +54,21 @@ describe('text-run-layout', () => {
         expect(lineRangeAt('HA\n', 3).lineIndex).toBe(1);
         expect(lineRangeAt('HA\nHB', 3).lineIndex).toBe(1);
     });
+
+    test('precomputes O(1) xPosition across aligned multi-line runs', () => {
+        const glyphs = [
+            { ax: 300, dx: 10, dy: 0, lineIndex: 0 },
+            { ax: 500, dx: 0, dy: 0, lineIndex: 0 },
+            { ax: 200, dx: 5, dy: 0, lineIndex: 1 },
+            { ax: 200, dx: 0, dy: 0, lineIndex: 1 }
+        ];
+        applyLineLayoutToGlyphs(glyphs, 2, 1000, 'center');
+        // Line 0 width = 800 (origin 0), Line 1 width = 400 (origin 200)
+        expect(getShapedGlyphPosition(glyphs, 0).xPosition).toBe(0);
+        expect(getShapedGlyphPosition(glyphs, 1).xPosition).toBe(300);
+        expect(getShapedGlyphPosition(glyphs, 2).xPosition).toBe(200);
+        expect(getShapedGlyphPosition(glyphs, 3).xPosition).toBe(400);
+        // Past-end index reports end of last glyph on that line
+        expect(getShapedGlyphPosition(glyphs, 4).xPosition).toBe(600);
+    });
 });

@@ -75,6 +75,7 @@ export interface ShapedGlyph {
     lineIndex?: number;
     lineOriginX?: number;
     baselineY?: number;
+    xPosition?: number;
 }
 
 interface ExplicitGlyphToken {
@@ -122,6 +123,7 @@ export class TextRunEditor {
     glyphNameBuffer: string[];
     /** Codepoints typed on the keyboard whose editing compile is pending. */
     typedCodepointsAwaitingCompile: Set<number> = new Set();
+    pendingPanToCursorAfterCompile: boolean = false;
     /** Shaping deferral gate while waiting for a typed character’s compile. */
     private _shapingDeferredSince: number | null = null;
     private _shapingDeferralTimer: number | null = null;
@@ -1346,6 +1348,31 @@ export class TextRunEditor {
 
         // Insert text at cursor position
         const inserted = normalizeTextNewlines(text);
+        if (
+            inserted.length > 0 &&
+            this.editingFontNameToGid.size > 0 &&
+            this.shapedGlyphs.length > 0
+        ) {
+            const font = window.currentFontModel;
+            const seenCodepoints = new Set<number>();
+            for (const ch of inserted) {
+                const cp = ch.codePointAt(0);
+                if (cp === undefined || cp <= 0x20 || seenCodepoints.has(cp)) {
+                    continue;
+                }
+                seenCodepoints.add(cp);
+                const sourceGlyph =
+                    window.fontManager?.findCatalogGlyphByCodepoint?.(cp) ??
+                    font?.findGlyphByCodepoint?.(cp);
+                if (
+                    sourceGlyph &&
+                    sourceGlyph.exported !== false &&
+                    !this.editingFontNameToGid.has(sourceGlyph.name)
+                ) {
+                    this.typedCodepointsAwaitingCompile.add(cp);
+                }
+            }
+        }
         this.textBuffer =
             this.textBuffer.slice(0, this.cursorPosition) +
             inserted +
@@ -1523,7 +1550,12 @@ export class TextRunEditor {
                 if (this._shapingDeferralTimer === timer) {
                     this._shapingDeferralTimer = null;
                 }
+                const shouldPan = this.pendingPanToCursorAfterCompile;
+                this.pendingPanToCursorAfterCompile = false;
                 this.shapeText();
+                if (shouldPan) {
+                    this.call('cursormoved');
+                }
             }, remaining);
             this._shapingDeferralTimer = timer;
         }
@@ -1578,10 +1610,13 @@ export class TextRunEditor {
         this.saveTextBuffer();
 
         // While shaping waits for a typed character's compile, the caret
-        // stays where it is drawn; the reshape after the compile moves it.
-        if (this._shapingDeferredSince === null) {
-            this.updateCursorVisualPosition();
+        // stays where it is drawn; the reshape after the compile moves it
+        // and pans once to the accurate post-compile cursor position.
+        if (this._shapingDeferredSince !== null) {
+            this.pendingPanToCursorAfterCompile = true;
+            return;
         }
+        this.updateCursorVisualPosition();
 
         // If text is now empty, reset cursor to origin
         if (this.textBuffer.length === 0) {
@@ -1662,6 +1697,7 @@ export class TextRunEditor {
                     j < lineGlyphs.length &&
                     (lineGlyphs[j].cl || 0) === clusterStart
                 ) {
+                    lineGlyphs[j].xPosition = xPosition + clusterWidth;
                     clusterWidth += lineGlyphs[j].ax || 0;
                     j++;
                 }
@@ -2324,10 +2360,9 @@ export class TextRunEditor {
             // Shaping can change the glyphs adjacent to the current cursor
             // without changing cursorPosition itself, so cursor-dependent UI
             // such as the kerning panel needs an explicit refresh here.
-            // Forward `skipRender` so callers that own a single atomic paint
-            // (e.g. `kerning-only` and `anchor-only` live overlays) do not
-            // trigger a premature render before pan/handle settlement.
-            this.call('cursormoved', undefined, { skipRender });
+            // Always pass `skipRender: true` because either `!skipRender` just
+            // rendered above or the caller owns the single atomic paint.
+            this.call('cursormoved', undefined, { skipRender: true });
 
             // Prefetch explicit glyph outlines/advances in background for tokens
             // that are missing in the current editing font subset.
@@ -2639,6 +2674,23 @@ export class TextRunEditor {
         return this.displayIndexToRawEnd[displayIndex];
     }
 
+    private _cachedGlyphOrderBlob: Uint8Array | null = null;
+    private _cachedGlyphOrder: string[] | null = null;
+
+    private getCachedGlyphOrderForBlob(blob: Uint8Array): string[] | null {
+        if (this._cachedGlyphOrderBlob === blob && this._cachedGlyphOrder) {
+            return this._cachedGlyphOrder;
+        }
+        try {
+            const order = get_glyph_order(blob);
+            this._cachedGlyphOrderBlob = blob;
+            this._cachedGlyphOrder = order;
+            return order;
+        } catch {
+            return null;
+        }
+    }
+
     /**
      * Rebuild the current glyph-name buffer from the latest shaped glyph stream.
      */
@@ -2649,9 +2701,11 @@ export class TextRunEditor {
             return;
         }
 
+        const glyphOrder = this.getCachedGlyphOrderForBlob(shapingFontBlob);
         const names: string[] = [];
 
-        for (const glyph of this.shapedGlyphs) {
+        for (let i = 0; i < this.shapedGlyphs.length; i++) {
+            const glyph = this.shapedGlyphs[i];
             if (glyph.explicitGlyphName) {
                 names.push(glyph.explicitGlyphName);
                 continue;
@@ -2662,7 +2716,9 @@ export class TextRunEditor {
             }
 
             try {
-                const name = get_glyph_name(shapingFontBlob, glyph.g);
+                const name = glyphOrder
+                    ? glyphOrder[glyph.g]
+                    : get_glyph_name(shapingFontBlob, glyph.g);
                 names.push(
                     !name || name === '.notdef'
                         ? (this.sourceNameForNotdefGlyph(glyph) ?? '.notdef')
@@ -3504,21 +3560,38 @@ export class TextRunEditor {
         rawStart: number,
         rawEnd: number
     ): { start: number; end: number } {
-        let start = this.displayIndexToRawStart.length;
-        let end = this.displayIndexToRawStart.length;
-        for (let i = 0; i < this.displayIndexToRawStart.length; i++) {
-            const raw = this.displayIndexToRawStart[i];
-            if (raw >= rawStart && raw < rawEnd) {
-                if (start === this.displayIndexToRawStart.length) {
-                    start = i;
-                }
-                end = i + 1;
+        const starts = this.displayIndexToRawStart;
+        const len = starts.length;
+        if (len === 0 || rawStart >= rawEnd) {
+            return { start: len, end: len };
+        }
+        // Binary search lower bound for rawStart (starts is non-decreasing)
+        let lo = 0;
+        let hi = len;
+        while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            if (starts[mid] < rawStart) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
             }
         }
-        if (start > end) {
-            return { start: 0, end: 0 };
+        const firstIdx = lo;
+        if (firstIdx >= len || starts[firstIdx] >= rawEnd) {
+            return { start: len, end: len };
         }
-        return { start, end };
+        // Binary search lower bound for rawEnd
+        lo = firstIdx;
+        hi = len;
+        while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            if (starts[mid] < rawEnd) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return { start: firstIdx, end: lo };
     }
 
     applyMultilineLayout() {
@@ -3708,54 +3781,73 @@ export class TextRunEditor {
             });
         }
 
+        // Pure single-run LTR fast path: HarfBuzz already emits glyphs in
+        // visual order, so no BiDi reordering or cluster map is needed.
+        if (shapedRuns.length === 1 && shapedRuns[0].level === 0) {
+            const allGlyphs = shapedRuns[0].glyphs;
+            for (let i = 0; i < allGlyphs.length; i++) {
+                allGlyphs[i].cl = this.mapDisplayStartToRaw(
+                    allGlyphs[i].cl || 0
+                );
+            }
+            allBidiRuns.push(shapedRuns[0]);
+            return allGlyphs;
+        }
+
         const reorderedIndices = this.bidi.getReorderedIndices(
             displayText,
             embedLevels
         );
-        const logicalPosToGlyphs = new Map();
+        const logicalPosToGlyphs = new Map<number, ShapedGlyph[]>();
         for (const run of shapedRuns) {
             for (const glyph of run.glyphs) {
                 const clusterPos = glyph.cl || 0;
-                if (!logicalPosToGlyphs.has(clusterPos)) {
-                    logicalPosToGlyphs.set(clusterPos, []);
+                let bucket = logicalPosToGlyphs.get(clusterPos);
+                if (!bucket) {
+                    bucket = [];
+                    logicalPosToGlyphs.set(clusterPos, bucket);
                 }
-                logicalPosToGlyphs.get(clusterPos).push(glyph);
+                bucket.push(glyph);
             }
         }
 
-        const addedClusters = new Set();
-        const allGlyphs: any[] = [];
-        for (const localIdx of reorderedIndices) {
-            const charIdx = displayStart + localIdx;
-            let clusterStart = charIdx;
-            for (const [clusterPos] of logicalPosToGlyphs) {
-                if (clusterPos <= charIdx) {
-                    let nextClusterPos = displayEnd;
-                    for (const [otherPos] of logicalPosToGlyphs) {
-                        if (
-                            otherPos > clusterPos &&
-                            otherPos < nextClusterPos
-                        ) {
-                            nextClusterPos = otherPos;
-                        }
-                    }
-                    if (charIdx >= clusterPos && charIdx < nextClusterPos) {
-                        clusterStart = clusterPos;
-                        break;
-                    }
+        const sortedClusterPositions = Array.from(
+            logicalPosToGlyphs.keys()
+        ).sort((a, b) => a - b);
+        const clusterCount = sortedClusterPositions.length;
+
+        const addedClusters = new Set<number>();
+        const allGlyphs: ShapedGlyph[] = [];
+        for (let r = 0; r < reorderedIndices.length; r++) {
+            const charIdx = displayStart + reorderedIndices[r];
+            // Largest clusterPos <= charIdx via binary search (O(log K))
+            let lo = 0;
+            let hi = clusterCount - 1;
+            let found = -1;
+            while (lo <= hi) {
+                const mid = (lo + hi) >>> 1;
+                if (sortedClusterPositions[mid] <= charIdx) {
+                    found = mid;
+                    lo = mid + 1;
+                } else {
+                    hi = mid - 1;
                 }
             }
-            if (
-                !addedClusters.has(clusterStart) &&
-                logicalPosToGlyphs.has(clusterStart)
-            ) {
-                allGlyphs.push(...logicalPosToGlyphs.get(clusterStart));
-                addedClusters.add(clusterStart);
+            const clusterStart =
+                found >= 0 ? sortedClusterPositions[found] : charIdx;
+            if (!addedClusters.has(clusterStart)) {
+                const bucket = logicalPosToGlyphs.get(clusterStart);
+                if (bucket) {
+                    for (let g = 0; g < bucket.length; g++) {
+                        allGlyphs.push(bucket[g]);
+                    }
+                    addedClusters.add(clusterStart);
+                }
             }
         }
 
-        for (const glyph of allGlyphs) {
-            glyph.cl = this.mapDisplayStartToRaw(glyph.cl || 0);
+        for (let i = 0; i < allGlyphs.length; i++) {
+            allGlyphs[i].cl = this.mapDisplayStartToRaw(allGlyphs[i].cl || 0);
         }
         allBidiRuns.push(...shapedRuns);
         return allGlyphs;
