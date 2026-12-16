@@ -8719,6 +8719,7 @@ export class OutlineEditor {
     cancelPendingDrawingSwitchAnimation(): void {
         this.targetDrawingData = null;
         this.isDrawingSwitchAnimating = false;
+        this.suppressAutoDrawingMatching = false;
         this.clearInterpolationBboxCenterAnchor();
     }
     private syncAddDrawingButtonForExplicitSelection(): void {
@@ -19442,7 +19443,14 @@ export class OutlineEditor {
     async autoSelectMatchingDrawing(options?: {
         skipRender?: boolean;
     }): Promise<void> {
-        if (this.suppressAutoDrawingMatching) return;
+        if (this.suppressAutoDrawingMatching) {
+            if (
+                this.isDrawingSwitchAnimating ||
+                this.glyphCanvas.axesManager?.isAnimating
+            )
+                return;
+            this.suppressAutoDrawingMatching = false;
+        }
         if (this.isDragCommitInFlight) {
             await this.prepareForHistoryUndoRedo();
             if (!this.active || this.suppressAutoDrawingMatching) return;
