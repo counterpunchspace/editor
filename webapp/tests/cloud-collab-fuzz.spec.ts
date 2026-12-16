@@ -19289,36 +19289,94 @@ test.describe('cloud collaboration fuzz', () => {
                     // `q/M1` while `dieresiscomb` stays non-resident with 0
                     // /state or /live GETs.
                     const ct32Pre = await o2Page.evaluate(
-                        ({ markDocId }) => {
-                            const bridge = (window as any).patchSyncEngine;
-                            const font = (window as any).currentFontModel;
+                        ({ markDocId, markGlyphId }) => {
+                            const w = window as any;
+                            const bridge = w.patchSyncEngine;
+                            const font = w.currentFontModel;
                             const qDocId =
                                 bridge?.glyphDocumentIdForName?.('q') ?? null;
+                            const text =
+                                w.glyphCanvas?.textRunEditor?.text ?? '';
+                            const activeSubset = new Set<string>(
+                                w.fontManager?.deriveSubsetGlyphsFromText?.(
+                                    text
+                                ) ?? []
+                            );
+                            let targetName: string | null = null;
+                            let targetDocId: string | null = null;
+                            let targetGlyphId: string | null = null;
+                            const candidates: Array<{
+                                name: string;
+                                docId: string | null;
+                                glyphId: string | null;
+                            }> = [
+                                {
+                                    name: 'dieresiscomb',
+                                    docId: markDocId,
+                                    glyphId: markGlyphId
+                                },
+                                ...[
+                                    'reh-ar',
+                                    'alef-ar',
+                                    'beh-ar',
+                                    'acutecomb',
+                                    'dotaccentcomb'
+                                ].map((name) => {
+                                    const docId =
+                                        bridge?.glyphDocumentIdForName?.(
+                                            name
+                                        ) ?? null;
+                                    const glyphId =
+                                        typeof docId === 'string' &&
+                                        docId.startsWith('glyph:')
+                                            ? docId.slice('glyph:'.length)
+                                            : null;
+                                    return { name, docId, glyphId };
+                                })
+                            ];
+                            for (const c of candidates) {
+                                if (
+                                    c.docId &&
+                                    c.glyphId &&
+                                    !activeSubset.has(c.name) &&
+                                    bridge?.hasResidentGlyphDocument?.(
+                                        c.docId
+                                    ) !== true
+                                ) {
+                                    targetName = c.name;
+                                    targetDocId = c.docId;
+                                    targetGlyphId = c.glyphId;
+                                    break;
+                                }
+                            }
                             return {
                                 qResident: qDocId
                                     ? bridge?.hasResidentGlyphDocument?.(
                                           qDocId
                                       ) === true
                                     : false,
-                                markResident:
-                                    bridge?.hasResidentGlyphDocument?.(
-                                        markDocId
-                                    ) === true,
+                                targetName,
+                                targetDocId,
+                                targetGlyphId,
                                 qWidthBefore:
                                     font
                                         ?.findGlyph?.('q')
                                         ?.findDrawingById?.('M2')?.width ?? null
                             };
                         },
-                        { markDocId: evictedMarkInfo.docId! }
+                        {
+                            markDocId: evictedMarkInfo.docId!,
+                            markGlyphId: evictedMarkInfo.glyphId!
+                        }
                     );
                     if (
                         ct32Pre.qResident &&
-                        !ct32Pre.markResident &&
+                        ct32Pre.targetDocId &&
+                        ct32Pre.targetGlyphId &&
                         ct32Pre.qWidthBefore !== null
                     ) {
                         record(
-                            'FH-34A (CT-32): O2 sparse reconnect catches up resident q/M2 while keeping evicted dieresiscomb untouched'
+                            `FH-34A (CT-32): O2 sparse reconnect catches up resident q/M2 while keeping evicted ${ct32Pre.targetName} untouched`
                         );
                         const ct32MarkFetches: string[] = [];
                         const onCt32O2Req = (req: any) => {
@@ -19326,7 +19384,7 @@ test.describe('cloud collaboration fuzz', () => {
                             if (
                                 req.method() === 'GET' &&
                                 url.includes(
-                                    `/shards/glyph/${evictedMarkInfo.glyphId}/`
+                                    `/shards/glyph/${ct32Pre.targetGlyphId}/`
                                 ) &&
                                 (url.includes('/state') ||
                                     url.includes('/live'))
@@ -19411,15 +19469,15 @@ test.describe('cloud collaboration fuzz', () => {
                                     ).patchSyncEngine?.hasResidentGlyphDocument?.(
                                         docId
                                     ) === true,
-                                evictedMarkInfo.docId!
+                                ct32Pre.targetDocId
                             );
                             expect(
                                 ct32MarkFetches,
-                                'FH-34A (CT-32): O2 issued 0 /state or /live GETs for evicted dieresiscomb on reconnect'
+                                `FH-34A (CT-32): O2 issued 0 /state or /live GETs for evicted ${ct32Pre.targetName} on reconnect`
                             ).toEqual([]);
                             expect(
                                 ct32MarkStillEvicted,
-                                'FH-34A (CT-32): dieresiscomb remained non-resident on O2 after reconnect'
+                                `FH-34A (CT-32): ${ct32Pre.targetName} remained non-resident on O2 after reconnect`
                             ).toBe(false);
                         } finally {
                             await o2Page
