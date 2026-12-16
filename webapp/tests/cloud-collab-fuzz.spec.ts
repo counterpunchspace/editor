@@ -25463,7 +25463,8 @@ test.describe('cloud collaboration fuzz', () => {
                                 ? session.sessionLifecycleState.writeAccess
                                 : null,
                         outboundKind:
-                            session?.outboundQueueState?.kind ?? null,
+                            session?.getGlyphTransportState?.('font-core')
+                                ?.adapter?.outboundQueueState?.kind ?? null,
                         hasWriteAccessError: Boolean(
                             session?._sessionErrors?.has?.('write-access')
                         )
