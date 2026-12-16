@@ -29266,7 +29266,7 @@ test.describe('cloud collaboration fuzz', () => {
                         progIn: 0.65,
                         progOut: 1.35
                     },
-                    { t: 1, width: 62, angle: 15 }
+                    { t: 1, width: 62, angle: 15, progIn: 1, progOut: 1 }
                 ];
                 const o2AfterUndo = await o2LivePage.evaluate(async (gName) => {
                     const w = window as any;
