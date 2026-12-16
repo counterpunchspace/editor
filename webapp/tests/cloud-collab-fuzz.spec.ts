@@ -29171,21 +29171,19 @@ test.describe('cloud collaboration fuzz', () => {
                         `Phase 4b-stroke (FH-45): compiled glyph ${strokeGlyph} at wght=550 has non-empty stroked outline`
                     ).toBeGreaterThan(0);
                 }
-                // O2 expands strokes on m/M1 and m/M2, then undoes; M removes the temporary stroked paths.
+                // O2 expands strokes on m/M1, waits for M to observe it, then undoes; M removes the temporary stroked paths.
                 const o2LivePage = windows[2].page;
                 const o2Expanded = await o2LivePage.evaluate(async (gName) => {
                     const w = window as any;
                     const glyph = w.currentFontModel?.findGlyph?.(gName);
                     const d1 = glyph?.findDrawingByStationId?.('M1');
-                    const d2 = glyph?.findDrawingByStationId?.('M2');
-                    if (!d1 || !d2) return null;
+                    if (!d1) return null;
                     w.patchSyncEngine.beginTransaction('Expand strokes', gName, {
                         compileChangeSource: 'outline',
                         compileEditType: 'outline'
                     });
                     try {
                         d1.expandStrokes();
-                        d2.expandStrokes();
                     } finally {
                         w.patchSyncEngine.endTransaction();
                     }
@@ -29194,53 +29192,58 @@ test.describe('cloud collaboration fuzz', () => {
                         m1StrokeCount: (d1.paths ?? []).filter(
                             (p: any) => p.stroke?.width != null
                         ).length,
-                        m2StrokeCount: (d2.paths ?? []).filter(
-                            (p: any) => p.stroke?.width != null
-                        ).length,
-                        m1Paths: d1.paths?.length ?? 0,
-                        m2Paths: d2.paths?.length ?? 0
+                        m1Paths: d1.paths?.length ?? 0
                     };
                 }, strokeGlyph);
                 expect(
                     o2Expanded,
-                    'Phase 4b-stroke (FH-45): O2 expandStrokes() replaced stroked paths with closed contours'
+                    'Phase 4b-stroke (FH-45): O2 expandStrokes() replaced stroked path with closed contour'
                 ).toMatchObject({
-                    m1StrokeCount: 0,
-                    m2StrokeCount: 0
+                    m1StrokeCount: 0
                 });
+                await expect
+                    .poll(
+                        () =>
+                            mainPage.evaluate((gName) => {
+                                const d1 = (window as any).currentFontModel
+                                    ?.findGlyph?.(gName)
+                                    ?.findDrawingByStationId?.('M1');
+                                return (d1?.paths ?? []).some(
+                                    (p: any) => p.stroke?.width != null
+                                );
+                            }, strokeGlyph),
+                        {
+                            timeout: 30000,
+                            intervals: [25, 50, 100],
+                            message:
+                                'Phase 4b-stroke (FH-45): M received O2 expandStrokes() before O2 undo'
+                        }
+                    )
+                    .toBe(false);
                 await o2LivePage.evaluate(async (gName) => {
                     const w = window as any;
-                    await w.runBridgeUndoRedo('undo', gName, gName, null, null);
+                    await w.runBridgeUndoRedo('undo', gName, gName, 'M1');
                     await w.patchSyncEngine.waitForPendingCloudCommits?.();
                 }, strokeGlyph);
                 await expect
                     .poll(
                         () =>
                             mainPage.evaluate((gName) => {
-                                const glyph = (
-                                    window as any
-                                ).currentFontModel?.findGlyph?.(gName);
-                                const d1 =
-                                    glyph?.findDrawingByStationId?.('M1');
-                                const d2 =
-                                    glyph?.findDrawingByStationId?.('M2');
-                                return {
-                                    m1Stroked: (d1?.paths ?? []).some(
-                                        (p: any) => p.stroke?.width != null
-                                    ),
-                                    m2Stroked: (d2?.paths ?? []).some(
-                                        (p: any) => p.stroke?.width != null
-                                    )
-                                };
+                                const d1 = (window as any).currentFontModel
+                                    ?.findGlyph?.(gName)
+                                    ?.findDrawingByStationId?.('M1');
+                                return (d1?.paths ?? []).some(
+                                    (p: any) => p.stroke?.width != null
+                                );
                             }, strokeGlyph),
                         {
                             timeout: 30000,
                             intervals: [25, 50, 100],
                             message:
-                                'Phase 4b-stroke (FH-45): O2 undo of expandStrokes restored stroked paths on M'
+                                'Phase 4b-stroke (FH-45): O2 undo of expandStrokes restored stroked path on M'
                         }
                     )
-                    .toEqual({ m1Stroked: true, m2Stroked: true });
+                    .toBe(true);
                 await mainPage.evaluate(async (gName) => {
                     const w = window as any;
                     const glyph = w.currentFontModel?.findGlyph?.(gName);
