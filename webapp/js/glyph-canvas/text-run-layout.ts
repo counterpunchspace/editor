@@ -70,11 +70,22 @@ export type GlyphWorldPosition = {
 
 export const MIN_PARAGRAPH_WIDTH_EM_RATIO = 0.5;
 export const MIN_PARAGRAPH_WIDTH_UNITS = 200;
+/**
+ * Default column width applied when pasting long text into an unconstrained
+ * paragraph: roughly 36 pt text on an A4 page width (~540 pt / 36 pt = 15 em).
+ */
+export const DEFAULT_PASTE_COLUMN_EM_WIDTH = 15;
 
 export function minParagraphWidthForUpm(upm: unknown): number {
     return Math.max(
         MIN_PARAGRAPH_WIDTH_UNITS,
         Math.round(computeEmLineHeightUnit(upm) * MIN_PARAGRAPH_WIDTH_EM_RATIO)
+    );
+}
+
+export function defaultPasteParagraphWidthForUpm(upm: unknown): number {
+    return Math.round(
+        computeEmLineHeightUnit(upm) * DEFAULT_PASTE_COLUMN_EM_WIDTH
     );
 }
 

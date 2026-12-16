@@ -6,6 +6,7 @@ const {
     computeFontBoundsFromFrame,
     computeFontCenterFromFrame,
     computeParentPanDelta,
+    computeViewportFrameStyle,
     loadSavedPreviewSplitState,
     parseSavedPreviewSplitState,
     projectFontBoundsToScreen,
@@ -62,6 +63,19 @@ describe('preview-split geometry', () => {
         const delta = computeParentPanDelta(10, -6, 0.05, 0.2);
         expect(delta.dx).toBeCloseTo(40, 6);
         expect(delta.dy).toBeCloseTo(-24, 6);
+    });
+
+    test('computeViewportFrameStyle darkens outline and shrinks dashes for smaller frames', () => {
+        const big = computeViewportFrameStyle({ width: 500, height: 340 });
+        const medium = computeViewportFrameStyle({ width: 220, height: 140 });
+        const small = computeViewportFrameStyle({ width: 50, height: 32 });
+
+        expect(small.strokeAlpha).toBeGreaterThan(medium.strokeAlpha);
+        expect(medium.strokeAlpha).toBeGreaterThan(big.strokeAlpha);
+        expect(small.strokeAlpha).toBeGreaterThan(small.fillAlpha * 4);
+        expect(small.dashOnPx).toBeLessThan(medium.dashOnPx);
+        expect(medium.dashOnPx).toBeLessThan(big.dashOnPx);
+        expect(small.dashOffPx).toBeLessThan(big.dashOffPx);
     });
 });
 
@@ -222,41 +236,224 @@ describe('PreviewSplitController', () => {
         ctrl.destroy();
     });
 
-    test('skips rendering lower panels during medium/full preview when chrome is hidden', () => {
+    test('renders lower panels with divider lines and no viewport box during small, medium, and full preview', () => {
         const { host, renderer } = createMockHost();
+        host.canvas.getBoundingClientRect = () => ({
+            left: 0,
+            top: 0,
+            right: 1200,
+            bottom: 800,
+            width: 1200,
+            height: 800,
+            x: 0,
+            y: 0,
+            toJSON: () => ({})
+        });
         const ctrl = new PreviewSplitController(host);
         ctrl.addPanel();
+        ctrl.addPanel();
 
-        // Mock bounding rect for preview canvas
-        const previewCanvas = host.container.querySelector(
+        const previewCanvases = host.container.querySelectorAll(
             '.glyph-preview-split-canvas'
         );
-        previewCanvas.getBoundingClientRect = () => ({
+        previewCanvases.forEach((c) => {
+            c.getBoundingClientRect = () => ({
+                left: 200,
+                top: 400,
+                right: 800,
+                bottom: 580,
+                width: 600,
+                height: 180,
+                x: 200,
+                y: 400,
+                toJSON: () => ({})
+            });
+        });
+
+        // Medium preview: both lower panels render onto host.canvas clipped bands with top divider line & no viewport box
+        setPreviewArea('medium');
+        host.previewChromeOpacity = 0;
+        ctrl.render();
+        expect(renderer.renderPassivePreview).toHaveBeenCalledTimes(2);
+        const mediumCall1 = renderer.renderPassivePreview.mock.calls[0];
+        const mediumCall2 = renderer.renderPassivePreview.mock.calls[1];
+        expect(mediumCall1[0]).toBe(host.canvas);
+        expect(mediumCall1[2]).toBeNull();
+        expect(mediumCall1[3]).toMatchObject({
+            showViewportFrame: false,
+            drawTopDividerLine: true
+        });
+        expect(mediumCall1[3].clipRect.width).toBe(1200);
+        expect(mediumCall2[0]).toBe(host.canvas);
+        expect(mediumCall2[2]).toBeNull();
+        expect(mediumCall2[3]).toMatchObject({
+            showViewportFrame: false,
+            drawTopDividerLine: true
+        });
+
+        // Full preview: same expanded band rendering
+        renderer.renderPassivePreview.mockClear();
+        setPreviewArea('full');
+        host.previewChromeOpacity = 0;
+        ctrl.render();
+        expect(renderer.renderPassivePreview).toHaveBeenCalledTimes(2);
+        expect(renderer.renderPassivePreview.mock.calls[0][0]).toBe(
+            host.canvas
+        );
+        expect(renderer.renderPassivePreview.mock.calls[0][3]).toMatchObject({
+            showViewportFrame: false,
+            drawTopDividerLine: true
+        });
+
+        // Expanded pan and wheel hit-testing routes by Y band to panel 1 and panel 2
+        const band1 = ctrl.getState().panel1.expandedBand;
+        const band2 = ctrl.getState().panel2.expandedBand;
+        expect(ctrl.hitTestExpandedPreviewPanel(band1.top + 10)).toBe(
+            ctrl.getState().panel1
+        );
+        expect(ctrl.hitTestExpandedPreviewPanel(band2.top + 10)).toBe(
+            ctrl.getState().panel2
+        );
+        expect(ctrl.hitTestExpandedPreviewPanel(10)).toBeNull();
+
+        // Small preview: renders onto panel canvases with viewport box removed
+        renderer.renderPassivePreview.mockClear();
+        setPreviewArea('small');
+        host.previewChromeOpacity = 0;
+        ctrl.render();
+        expect(renderer.renderPassivePreview).toHaveBeenCalledTimes(2);
+        expect(renderer.renderPassivePreview.mock.calls[0][0]).toBe(
+            previewCanvases[0]
+        );
+        expect(renderer.renderPassivePreview.mock.calls[0][2]).toBeNull();
+        expect(renderer.renderPassivePreview.mock.calls[0][3]).toMatchObject({
+            showViewportFrame: false
+        });
+
+        ctrl.destroy();
+    });
+
+    test('shows paragraph width handles on preview panels only when hovering text and allows dragging', () => {
+        const { host, renderer } = createMockHost();
+        let columnWidth = 4000;
+        let columnLeft = 0;
+        host.textRunEditor = {
+            paragraphLayouts: [
+                {
+                    paragraphIndex: 0,
+                    start: 0,
+                    end: 20,
+                    newlineIndex: null,
+                    firstVisualLineIndex: 0,
+                    lastVisualLineIndex: 1,
+                    naturalWidth: 4000,
+                    maxVisualLineWidth: 4000,
+                    isEmpty: false
+                }
+            ],
+            get paragraphWidth() {
+                return columnWidth;
+            },
+            getEffectiveParagraphColumn: () => ({
+                left: columnLeft,
+                width: columnWidth,
+                right: columnLeft + columnWidth,
+                isExplicit: true
+            }),
+            getUsedLineHeight: () => 1000,
+            setParagraphColumn: jest.fn((w, x) => {
+                columnWidth = w;
+                columnLeft = x;
+            }),
+            setParagraphWidth: jest.fn((w) => {
+                columnWidth = w;
+            }),
+            call: jest.fn()
+        };
+        host.getTextModeVerticalMetricsBand = () => ({
+            lowest: -250,
+            highest: 800
+        });
+
+        const ctrl = new PreviewSplitController(host);
+        ctrl.addPanel();
+        const panel1 = ctrl.getState().panel1;
+        panel1.canvas.getBoundingClientRect = () => ({
             left: 0,
             top: 0,
             right: 600,
-            bottom: 180,
+            bottom: 300,
             width: 600,
-            height: 180,
+            height: 300,
             x: 0,
             y: 0,
             toJSON: () => ({})
         });
 
-        setPreviewArea('medium');
-        host.previewChromeOpacity = 0;
+        // At rest (pointer not hovering text): no paragraph handles passed
+        renderer.renderPassivePreview.mockClear();
         ctrl.render();
-        expect(renderer.renderPassivePreview).not.toHaveBeenCalled();
+        expect(
+            renderer.renderPassivePreview.mock.calls[0][3].paragraphHandles
+        ).toBeUndefined();
 
-        setPreviewArea('full');
-        host.previewChromeOpacity = 0;
-        ctrl.render();
-        expect(renderer.renderPassivePreview).not.toHaveBeenCalled();
+        // Compute screen position of the paragraph text center inside panel 1
+        const textCenterScreen = panel1.viewport.fontToScreenCoordinates(
+            2000,
+            200
+        );
+        panel1.canvas.dispatchEvent(
+            new MouseEvent('pointermove', {
+                clientX: textCenterScreen.x,
+                clientY: textCenterScreen.y,
+                bubbles: true
+            })
+        );
+        expect(panel1.textHovered).toBe(true);
 
-        setPreviewArea('small');
-        host.previewChromeOpacity = 0;
+        renderer.renderPassivePreview.mockClear();
         ctrl.render();
-        expect(renderer.renderPassivePreview).toHaveBeenCalledTimes(1);
+        const handles =
+            renderer.renderPassivePreview.mock.calls[0][3].paragraphHandles;
+        expect(handles).toHaveLength(2);
+
+        // Hover & drag the right handle leftwards by 50px
+        const rightHandle = handles.find((h) => h.side === 'right');
+        panel1.canvas.dispatchEvent(
+            new MouseEvent('pointerdown', {
+                clientX: rightHandle.screenX,
+                clientY: rightHandle.screenY,
+                button: 0,
+                bubbles: true
+            })
+        );
+        panel1.canvas.dispatchEvent(
+            new MouseEvent('pointermove', {
+                clientX: rightHandle.screenX - 50,
+                clientY: rightHandle.screenY,
+                bubbles: true
+            })
+        );
+        panel1.canvas.dispatchEvent(
+            new MouseEvent('pointerup', {
+                clientX: rightHandle.screenX - 50,
+                clientY: rightHandle.screenY,
+                bubbles: true
+            })
+        );
+        expect(host.textRunEditor.setParagraphColumn).toHaveBeenCalled();
+        expect(columnWidth).toBeLessThan(4000);
+        expect(columnLeft).toBe(0);
+        expect(host.textRunEditor.call).toHaveBeenCalledWith('layoutchanged');
+
+        // Leaving canvas clears hover and hides handles again
+        panel1.canvas.dispatchEvent(new MouseEvent('pointerleave'));
+        expect(panel1.textHovered).toBe(false);
+        renderer.renderPassivePreview.mockClear();
+        ctrl.render();
+        expect(
+            renderer.renderPassivePreview.mock.calls[0][3].paragraphHandles
+        ).toBeUndefined();
 
         ctrl.destroy();
     });

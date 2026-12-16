@@ -40,6 +40,7 @@ import {
     computeUsedLineHeight,
     DEFAULT_LINE_HEIGHT_PERCENT,
     DEFAULT_TEXT_ALIGN,
+    defaultPasteParagraphWidthForUpm,
     findLineIndexForFontY,
     getShapedGlyphPosition,
     isTextAlign,
@@ -129,6 +130,8 @@ export class TextRunEditor {
     /** Codepoints typed on the keyboard whose editing compile is pending. */
     typedCodepointsAwaitingCompile: Set<number> = new Set();
     pendingPanToCursorAfterCompile: boolean = false;
+    pendingCenterCursorAfterCompile: boolean = false;
+    pendingApplyDefaultPasteWidth: boolean = false;
     /** Shaping deferral gate while waiting for a typed character’s compile. */
     private _shapingDeferredSince: number | null = null;
     private _shapingDeferralTimer: number | null = null;
@@ -554,6 +557,7 @@ export class TextRunEditor {
             silent?: boolean;
         }
     ): void {
+        this.pendingApplyDefaultPasteWidth = false;
         this.paragraphWidth = parseParagraphWidth(width);
         if (
             typeof options?.originX === 'number' &&
@@ -649,6 +653,8 @@ export class TextRunEditor {
     setTextBuffer(text: string) {
         this.compositionSelectionHold = null;
         this.stopWaitingForTypedCharacterCompile();
+        this.pendingCenterCursorAfterCompile = false;
+        this.pendingApplyDefaultPasteWidth = false;
         this.lastTextChangeWasKeystroke = false;
         this.textBuffer = normalizeTextNewlines(text || '');
         this.textBufferWriteGeneration += 1;
@@ -1427,18 +1433,28 @@ export class TextRunEditor {
             console.log('Pasting from clipboard:', `"${text}"`);
 
             // insertText already handles replacing selection
-            this.insertText(text);
+            this.insertText(text, { isPaste: true });
         } catch (err) {
             console.error('Failed to paste from clipboard:', err);
         }
     }
 
-    insertText(text: string) {
+    insertText(text: string, options?: { isPaste?: boolean }) {
         // If there's a selection, delete it first
         this.deleteSelectedTextRange();
 
         // Insert text at cursor position
         const inserted = normalizeTextNewlines(text);
+        const isPaste = options?.isPaste === true;
+        if (isPaste && inserted.length > 0) {
+            this.pendingCenterCursorAfterCompile = true;
+            if (this.paragraphWidth === null) {
+                this.pendingApplyDefaultPasteWidth = true;
+            }
+        } else if (!isPaste) {
+            this.pendingCenterCursorAfterCompile = false;
+            this.pendingApplyDefaultPasteWidth = false;
+        }
         if (
             inserted.length > 0 &&
             this.editingFontNameToGid.size > 0 &&
@@ -1470,7 +1486,7 @@ export class TextRunEditor {
             this.textBuffer.slice(this.cursorPosition);
         this.cursorPosition += inserted.length;
 
-        this.reshapeAndRender();
+        this.reshapeAndRender(isPaste ? 'paste' : undefined);
     }
 
     async insertTextAfterSelectedGlyph(text: string) {
@@ -1641,10 +1657,14 @@ export class TextRunEditor {
                 if (this._shapingDeferralTimer === timer) {
                     this._shapingDeferralTimer = null;
                 }
+                const shouldCenter = this.pendingCenterCursorAfterCompile;
                 const shouldPan = this.pendingPanToCursorAfterCompile;
+                this.pendingCenterCursorAfterCompile = false;
                 this.pendingPanToCursorAfterCompile = false;
                 this.shapeText();
-                if (shouldPan) {
+                if (shouldCenter) {
+                    this.call('cursormoved', 'paste');
+                } else if (shouldPan) {
                     this.call('cursormoved');
                 }
             }, remaining);
@@ -1680,6 +1700,36 @@ export class TextRunEditor {
         return false;
     }
 
+    private isAwaitingPasteCompile(): boolean {
+        const text = this.textBuffer || '';
+        if (!text) {
+            return false;
+        }
+        if (this.editingFontNameToGid.size > 0) {
+            const font = window.currentFontModel;
+            const seen = new Set<number>();
+            for (const ch of text) {
+                const cp = ch.codePointAt(0);
+                if (cp === undefined || cp <= 0x20 || seen.has(cp)) {
+                    continue;
+                }
+                seen.add(cp);
+                const sourceGlyph =
+                    window.fontManager?.findCatalogGlyphByCodepoint?.(cp) ??
+                    font?.findGlyphByCodepoint?.(cp);
+                if (
+                    sourceGlyph &&
+                    sourceGlyph.exported !== false &&
+                    !this.editingFontNameToGid.has(sourceGlyph.name)
+                ) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        return Boolean(window.fontManager?.needsEditingCompileForText?.(text));
+    }
+
     private stopWaitingForTypedCharacterCompile(): void {
         this.typedCodepointsAwaitingCompile.clear();
         if (this._shapingDeferralTimer !== null) {
@@ -1689,7 +1739,7 @@ export class TextRunEditor {
         this._shapingDeferredSince = null;
     }
 
-    reshapeAndRender(cursorMoveReason?: 'backspace') {
+    reshapeAndRender(cursorMoveReason?: 'backspace' | 'paste') {
         this.call('willreshape');
         console.log('New cursor position:', this.cursorPosition);
         console.log('New text:', this.textBuffer);
@@ -1705,6 +1755,9 @@ export class TextRunEditor {
         // and pans once to the accurate post-compile cursor position.
         if (this._shapingDeferredSince !== null) {
             this.pendingPanToCursorAfterCompile = true;
+            if (cursorMoveReason === 'paste') {
+                this.pendingCenterCursorAfterCompile = true;
+            }
             return;
         }
         this.updateCursorVisualPosition();
@@ -1716,6 +1769,13 @@ export class TextRunEditor {
                 this.paragraphOriginX +
                 lineOriginX(this.textAlign, 0, this.paragraphWidth ?? 0);
             this.cursorY = 0;
+        }
+
+        if (cursorMoveReason === 'paste') {
+            if (!this.isAwaitingPasteCompile()) {
+                this.pendingCenterCursorAfterCompile = false;
+                this.pendingApplyDefaultPasteWidth = false;
+            }
         }
 
         this.call('cursormoved', cursorMoveReason);
@@ -3712,7 +3772,7 @@ export class TextRunEditor {
     }
 
     applyMultilineLayout() {
-        const result = layoutParagraphsToVisualLines(
+        let result = layoutParagraphsToVisualLines(
             this.textBuffer || '',
             this.shapedGlyphs,
             {
@@ -3723,9 +3783,40 @@ export class TextRunEditor {
                 isPositionRTL: (pos) => this.isPositionRTL(pos)
             }
         );
+        let appliedDefaultPasteWidth = false;
+        if (
+            this.pendingApplyDefaultPasteWidth &&
+            this.paragraphWidth === null &&
+            this.shapedGlyphs.length > 0
+        ) {
+            if (!this.isAwaitingPasteCompile()) {
+                this.pendingApplyDefaultPasteWidth = false;
+                const defaultWidth = defaultPasteParagraphWidthForUpm(
+                    window.currentFontModel?.upm
+                );
+                if (result.naturalMaxWidth > defaultWidth) {
+                    this.paragraphWidth = defaultWidth;
+                    appliedDefaultPasteWidth = true;
+                    result = layoutParagraphsToVisualLines(
+                        this.textBuffer || '',
+                        this.shapedGlyphs,
+                        {
+                            paragraphWidth: this.paragraphWidth,
+                            paragraphOriginX: this.paragraphOriginX,
+                            usedLineHeight: this.getUsedLineHeight(),
+                            align: this.textAlign,
+                            isPositionRTL: (pos) => this.isPositionRTL(pos)
+                        }
+                    );
+                }
+            }
+        }
         this.visualLines = result.visualLines;
         this.paragraphLayouts = result.paragraphs;
         this.columnWidth = result.columnWidth;
+        if (appliedDefaultPasteWidth) {
+            this.call('layoutchanged');
+        }
     }
 
     shapeLines(hbFont: any) {

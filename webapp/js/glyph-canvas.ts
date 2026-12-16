@@ -3002,7 +3002,11 @@ class GlyphCanvas {
                     this.renderSuppressed
                 )
                     return;
-                if (!this.panToCursor(reason === 'backspace')) {
+                if (reason === 'paste') {
+                    if (!this.centerCursorInViewport()) {
+                        this.render();
+                    }
+                } else if (!this.panToCursor(reason === 'backspace')) {
                     this.render();
                 }
             }
@@ -3227,11 +3231,23 @@ class GlyphCanvas {
         // Double-click handling relies on hovered* state and can otherwise use stale values
         // when the pointer did not move just before the click.
         const { rect } = this.updateMouseCanvasPositionAndHitTest(e);
-        // Priority: If Space key is pressed, start canvas panning immediately
-        if (this.outlineEditor.spaceKeyPressed) {
+        // Priority: If Space key is pressed (or Space preview is active), pan immediately
+        if (
+            this.outlineEditor.spaceKeyPressed ||
+            this.outlineEditor.isPreviewMode
+        ) {
+            if (
+                this.previewSplit?.handleExpandedPreviewMouseDown(
+                    e,
+                    this.mouseY
+                )
+            ) {
+                return;
+            }
             this.isDraggingCanvas = true;
             this.lastMouseX = e.clientX;
             this.lastMouseY = e.clientY;
+            this.canvas!.style.cursor = 'grabbing';
             return;
         }
         // Check for double-click
@@ -3452,6 +3468,11 @@ class GlyphCanvas {
         this.mouseY = e.clientY - rect.top;
         this.mouseCanvasX = (this.mouseX * this.canvas!.width) / rect.width;
         this.mouseCanvasY = (this.mouseY * this.canvas!.height) / rect.height;
+        // In Medium/Full Space preview, route wheel events over lower split
+        // bands to their respective preview panels for normal pan & zoom.
+        if (this.previewSplit?.handleExpandedPreviewWheel(e, this.mouseY)) {
+            return;
+        }
         // Apply viewport pan/zoom immediately so deltas accumulate losslessly,
         // and coalesce hit-testing + canvas paint to at most once per display frame.
         this.clearCmdZeroStage1();
@@ -12016,6 +12037,39 @@ class GlyphCanvas {
         return true;
     }
     /**
+     * Center the text-mode caret (horizontally at `cursorX`, vertically at the
+     * midpoint of the caret line's metrics band) inside the visible editing
+     * content frame synchronously so pasted text stays in view at any zoom.
+     */
+    centerCursorInViewport(options?: { skipRender?: boolean }): boolean {
+        if (
+            this.outlineEditor.active ||
+            !this.viewportManager ||
+            !this.textRunEditor
+        ) {
+            return false;
+        }
+        this.viewportManager.cancelAnimation();
+        const rect = this.getCanvasContentFrame();
+        const scale = this.viewportManager.scale;
+        const band = this.getTextModeVerticalMetricsBand();
+        const cursorFontX = this.textRunEditor.cursorX;
+        const cursorFontY =
+            (this.textRunEditor.cursorY || 0) +
+            (band.highest + band.lowest) / 2;
+        const targetCenterX = rect.left + rect.width / 2;
+        const targetCenterY = rect.top + rect.height / 2;
+        this.viewportManager.panX = targetCenterX - scale * cursorFontX;
+        this.viewportManager.panY = targetCenterY + scale * cursorFontY;
+        if (isStartupStateReady()) {
+            this.editorTabs?.onUserTabContentOrLayoutChanged();
+        }
+        if (!options?.skipRender) {
+            this.render();
+        }
+        return true;
+    }
+    /**
      * Font-space lock point for text-mode cursor auto-pan and OT feature
      * clips. Edit-mode feature clips use the selected glyph origin (not
      * outline bbox center — that is drawing-switch / interpolation).
@@ -12578,17 +12632,30 @@ function setupFontLoadingListener() {
                         )
                             gc.captureTextModeKerningPanAnchor();
                         gc.textRunEditor!.shapeText(true);
-                        if (gc.textRunEditor!.pendingPanToCursorAfterCompile) {
+                        let didCenterPasteCursor = false;
+                        if (gc.textRunEditor!.pendingCenterCursorAfterCompile) {
+                            gc.textRunEditor!.pendingCenterCursorAfterCompile = false;
+                            gc.textRunEditor!.pendingPanToCursorAfterCompile = false;
+                            didCenterPasteCursor = gc.centerCursorInViewport({
+                                skipRender: true
+                            });
+                        } else if (
+                            gc.textRunEditor!.pendingPanToCursorAfterCompile
+                        ) {
                             gc.textRunEditor!.pendingPanToCursorAfterCompile = false;
                             gc.panToCursor();
                         }
                         if (deferredIdleViewLock) {
-                            gc.reapplyIdleViewLock();
+                            if (!didCenterPasteCursor) {
+                                gc.reapplyIdleViewLock();
+                            }
                             if (consumeIdleViewLock)
                                 gc.consumeIdleViewLockAfterReshape();
                             gc.pendingTextModeKerningCursorAnchor = false;
                         } else if (gc.pendingTextModeKerningCursorAnchor) {
-                            gc.applyTextModeKerningPanAdjustment();
+                            if (!didCenterPasteCursor) {
+                                gc.applyTextModeKerningPanAdjustment();
+                            }
                             gc.clearTextModeKerningPanAnchor();
                             gc.pendingTextModeKerningCursorAnchor = false;
                         }

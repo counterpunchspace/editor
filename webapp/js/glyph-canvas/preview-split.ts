@@ -20,6 +20,16 @@ import {
     type Rect,
     type ViewportFrame
 } from './viewport';
+import type { PassivePreviewRenderOptions } from './renderer';
+import type { ParagraphLayoutInfo } from './text-run-layout';
+import {
+    computeDraggedParagraphColumn,
+    computeVisibleParagraphWidthHandles,
+    hitTestParagraphWidthHandles,
+    isPointerOverParagraphText,
+    type ParagraphWidthHandleSide,
+    type VisibleParagraphWidthHandle
+} from './paragraph-width-handles';
 
 export interface PreviewSplitHost {
     container: HTMLElement;
@@ -30,10 +40,44 @@ export interface PreviewSplitHost {
         renderPassivePreview(
             targetCanvas: HTMLCanvasElement,
             viewport: ViewportManager,
-            upperFrameFontBounds: Rect | null
+            upperFrameFontBounds: Rect | null,
+            options?: PassivePreviewRenderOptions
         ): void;
     } | null;
     previewChromeOpacity: number;
+    outlineEditor?: {
+        isPreviewMode?: boolean;
+        spaceKeyPressed?: boolean;
+    };
+    textRunEditor?: {
+        paragraphLayouts: ParagraphLayoutInfo[];
+        paragraphWidth: number | null;
+        getEffectiveParagraphColumn: () => {
+            left: number;
+            width: number;
+            right: number;
+            isExplicit: boolean;
+        };
+        getUsedLineHeight: () => number;
+        setParagraphColumn: (
+            width: number | null,
+            originX: number,
+            options?: { skipShape?: boolean; silent?: boolean }
+        ) => void;
+        setParagraphWidth: (
+            width: number | null,
+            options?: {
+                originX?: number;
+                skipShape?: boolean;
+                silent?: boolean;
+            }
+        ) => void;
+        call: (event: string) => void;
+    } | null;
+    getTextModeVerticalMetricsBand?: () => {
+        lowest: number;
+        highest: number;
+    };
     getCanvasContentFrame(): {
         left: number;
         top: number;
@@ -56,6 +100,22 @@ export interface PreviewPanelInstance {
     addButton: HTMLButtonElement | null;
     closeButton: HTMLButtonElement;
     divider: HTMLDivElement;
+    textHovered: boolean;
+    hoveredHandle: {
+        paragraphIndex: number;
+        side: ParagraphWidthHandleSide;
+    } | null;
+    dragHandle: {
+        paragraphIndex: number;
+        side: ParagraphWidthHandleSide;
+        startClientX: number;
+        startLeft: number;
+        startWidth: number;
+        moved: boolean;
+    } | null;
+    lastMouseX: number | null;
+    lastMouseY: number | null;
+    expandedBand: ViewportFrame | null;
 }
 
 export type PreviewSplitState =
@@ -249,6 +309,31 @@ export function projectFontBoundsToScreen(
         top,
         width: Math.max(0, right - left),
         height: Math.max(0, bottom - top)
+    };
+}
+
+/**
+ * Compute size-responsive styling for a passive preview panel’s upper-viewport
+ * representation box: smaller projected frames get a noticeably darker outline
+ * (more prominent than fill) and shorter dashes so they read as zoomed out
+ * compared to a large frame.
+ */
+export function computeViewportFrameStyle(frameRect: {
+    width: number;
+    height: number;
+}): {
+    fillAlpha: number;
+    strokeAlpha: number;
+    dashOnPx: number;
+    dashOffPx: number;
+} {
+    const minSide = Math.max(0, Math.min(frameRect.width, frameRect.height));
+    const smallness = clamp((320 - minSide) / (320 - 36), 0, 1);
+    return {
+        fillAlpha: 0.05 + 0.03 * smallness,
+        strokeAlpha: 0.28 + 0.24 * smallness,
+        dashOnPx: 7 - 4 * smallness,
+        dashOffPx: 4.5 - 2.5 * smallness
     };
 }
 
@@ -568,14 +653,263 @@ export class PreviewSplitController {
         );
     }
 
-    render(): void {
-        if (this.state.kind === 'single') {
+    private expandedPanDrag: {
+        panel: PreviewPanelInstance;
+        lastX: number;
+        lastY: number;
+    } | null = null;
+    private readonly boundExpandedPanMove = (e: MouseEvent): void => {
+        const drag = this.expandedPanDrag;
+        if (!drag) return;
+        const dx = e.clientX - drag.lastX;
+        const dy = e.clientY - drag.lastY;
+        drag.lastX = e.clientX;
+        drag.lastY = e.clientY;
+        this.panPrimaryFromPreview(drag.panel, dx, dy);
+    };
+    private readonly boundExpandedPanUp = (): void => {
+        this.endExpandedPreviewPan();
+    };
+
+    /**
+     * True when Medium or Full Space preview is active and split panels should
+     * paint across the expanded full-window stage canvas following the upper field.
+     */
+    isExpandedSpacePreviewActive(): boolean {
+        if (this.state.kind === 'single') return false;
+        const inPreview =
+            this.host.previewChromeOpacity < 1 ||
+            this.host.outlineEditor?.isPreviewMode === true;
+        return inPreview && getPreviewArea() !== 'small';
+    }
+
+    hitTestExpandedPreviewPanel(
+        canvasLocalY: number
+    ): PreviewPanelInstance | null {
+        if (!this.isExpandedSpacePreviewActive()) return null;
+        if (this.state.kind === 'split-3') {
+            const b2 = this.state.panel2.expandedBand;
+            if (
+                b2 &&
+                canvasLocalY >= b2.top &&
+                canvasLocalY <= b2.top + b2.height
+            ) {
+                return this.state.panel2;
+            }
+        }
+        if (this.state.kind !== 'single') {
+            const b1 = this.state.panel1.expandedBand;
+            if (
+                b1 &&
+                canvasLocalY >= b1.top &&
+                canvasLocalY <= b1.top + b1.height
+            ) {
+                return this.state.panel1;
+            }
+        }
+        return null;
+    }
+
+    handleExpandedPreviewMouseDown(
+        e: MouseEvent,
+        canvasLocalY: number
+    ): boolean {
+        const panel = this.hitTestExpandedPreviewPanel(canvasLocalY);
+        if (!panel) return false;
+        this.endExpandedPreviewPan();
+        this.expandedPanDrag = {
+            panel,
+            lastX: e.clientX,
+            lastY: e.clientY
+        };
+        document.addEventListener('mousemove', this.boundExpandedPanMove);
+        document.addEventListener('mouseup', this.boundExpandedPanUp);
+        if (this.host.canvas) {
+            this.host.canvas.style.cursor = 'grabbing';
+        }
+        return true;
+    }
+
+    private endExpandedPreviewPan(): void {
+        if (!this.expandedPanDrag) return;
+        this.expandedPanDrag = null;
+        document.removeEventListener('mousemove', this.boundExpandedPanMove);
+        document.removeEventListener('mouseup', this.boundExpandedPanUp);
+        if (this.host.canvas) {
+            this.host.canvas.style.cursor = this.host.outlineEditor
+                ?.spaceKeyPressed
+                ? 'grab'
+                : 'default';
+        }
+    }
+
+    handleExpandedPreviewWheel(e: WheelEvent, canvasLocalY: number): boolean {
+        const panel = this.hitTestExpandedPreviewPanel(canvasLocalY);
+        if (!panel || !this.host.canvas) return false;
+        const rect = this.host.canvas.getBoundingClientRect();
+        const prevScale = panel.viewport.scale;
+        const prevPanX = panel.viewport.panX;
+        const prevPanY = panel.viewport.panY;
+
+        panel.viewport.handleWheel(e, rect, () => {});
+
+        if (panel.viewport.scale !== prevScale) {
+            this.syncPointSizeInput(panel);
+            this.persistState();
+            this.host.render();
+            return true;
+        }
+        const dx = panel.viewport.panX - prevPanX;
+        const dy = panel.viewport.panY - prevPanY;
+        if (dx !== 0 || dy !== 0) {
+            this.panPrimaryFromPreview(panel, dx, dy);
+        }
+        return true;
+    }
+
+    private computePanelParagraphHandles(
+        panel: PreviewPanelInstance,
+        width: number,
+        height: number
+    ): VisibleParagraphWidthHandle[] {
+        const textRun = this.host.textRunEditor;
+        if (!textRun || !(width > 0) || !(height > 0)) return [];
+        const column = textRun.getEffectiveParagraphColumn();
+        if (!(column.width > 0)) return [];
+        const band = this.host.getTextModeVerticalMetricsBand?.() ?? {
+            lowest: -250,
+            highest: 800
+        };
+        return computeVisibleParagraphWidthHandles({
+            paragraphs: textRun.paragraphLayouts,
+            columnLeft: column.left,
+            columnRight: column.right,
+            usedLineHeight: textRun.getUsedLineHeight(),
+            highestMetricY: band.highest,
+            lowestMetricY: band.lowest,
+            viewport: panel.viewport,
+            contentFrame: {
+                left: 0,
+                top: 0,
+                width,
+                height
+            },
+            isExplicitWidth: column.isExplicit
+        });
+    }
+
+    private isSpacePreviewActive(): boolean {
+        return (
+            this.host.outlineEditor?.isPreviewMode === true ||
+            this.host.previewChromeOpacity <= 0
+        );
+    }
+
+    private renderExpandedSpacePreview(sharedCenter: Point): void {
+        if (this.state.kind === 'single') return;
+        const stageCanvas = this.host.canvas;
+        const renderer = this.host.renderer;
+        if (!stageCanvas || !renderer) return;
+
+        const stageRect = stageCanvas.getBoundingClientRect();
+        const stageW =
+            (stageRect.width > 0 ? stageRect.width : stageCanvas.clientWidth) ||
+            0;
+        const stageH =
+            (stageRect.height > 0
+                ? stageRect.height
+                : stageCanvas.clientHeight) || 0;
+        if (stageW <= 0 || stageH <= 0) return;
+
+        const stageLeft = stageRect.width > 0 ? stageRect.left : 0;
+        const stageTop = stageRect.height > 0 ? stageRect.top : 0;
+
+        const panel1 = this.state.panel1;
+        const r1 = panel1.root.getBoundingClientRect();
+        const hasR1 = r1.width > 0 && r1.height > 0;
+        const fallbackTop1 =
+            this.state.kind === 'split-3'
+                ? stageH * this.state.ratio0
+                : stageH * this.state.ratio0;
+        const top1 = hasR1 ? Math.max(0, r1.top - stageTop) : fallbackTop1;
+        const center1X = hasR1
+            ? r1.left - stageLeft + r1.width / 2
+            : stageW / 2;
+        const center1Y = hasR1
+            ? r1.top - stageTop + r1.height / 2
+            : top1 + (stageH - top1) / 2;
+
+        if (this.state.kind === 'split-3') {
+            const panel2 = this.state.panel2;
+            const r2 = panel2.root.getBoundingClientRect();
+            const hasR2 = r2.width > 0 && r2.height > 0;
+            const top2 = hasR2
+                ? Math.max(top1, r2.top - stageTop)
+                : stageH * (this.state.ratio0 + this.state.ratio1);
+            const center2X = hasR2
+                ? r2.left - stageLeft + r2.width / 2
+                : stageW / 2;
+            const center2Y = hasR2
+                ? r2.top - stageTop + r2.height / 2
+                : top2 + (stageH - top2) / 2;
+
+            const band1: ViewportFrame = {
+                left: 0,
+                top: top1,
+                width: stageW,
+                height: Math.max(0, top2 - top1)
+            };
+            const band2: ViewportFrame = {
+                left: 0,
+                top: top2,
+                width: stageW,
+                height: Math.max(0, stageH - top2)
+            };
+            panel1.expandedBand = band1;
+            panel2.expandedBand = band2;
+
+            panel1.viewport.panX =
+                center1X - panel1.viewport.scale * sharedCenter.x;
+            panel1.viewport.panY =
+                center1Y + panel1.viewport.scale * sharedCenter.y;
+            renderer.renderPassivePreview(stageCanvas, panel1.viewport, null, {
+                clipRect: band1,
+                showViewportFrame: false,
+                drawTopDividerLine: true
+            });
+
+            panel2.viewport.panX =
+                center2X - panel2.viewport.scale * sharedCenter.x;
+            panel2.viewport.panY =
+                center2Y + panel2.viewport.scale * sharedCenter.y;
+            renderer.renderPassivePreview(stageCanvas, panel2.viewport, null, {
+                clipRect: band2,
+                showViewportFrame: false,
+                drawTopDividerLine: true
+            });
             return;
         }
-        if (
-            this.host.previewChromeOpacity <= 0 &&
-            getPreviewArea() !== 'small'
-        ) {
+
+        const band1: ViewportFrame = {
+            left: 0,
+            top: top1,
+            width: stageW,
+            height: Math.max(0, stageH - top1)
+        };
+        panel1.expandedBand = band1;
+        panel1.viewport.panX =
+            center1X - panel1.viewport.scale * sharedCenter.x;
+        panel1.viewport.panY =
+            center1Y + panel1.viewport.scale * sharedCenter.y;
+        renderer.renderPassivePreview(stageCanvas, panel1.viewport, null, {
+            clipRect: band1,
+            showViewportFrame: false,
+            drawTopDividerLine: true
+        });
+    }
+
+    render(): void {
+        if (this.state.kind === 'single') {
             return;
         }
         const primaryViewport = this.host.viewportManager;
@@ -593,12 +927,20 @@ export class PreviewSplitController {
             primaryViewport,
             primaryFrame
         );
+
+        if (this.isExpandedSpacePreviewActive()) {
+            this.renderExpandedSpacePreview(sharedCenter);
+            return;
+        }
+
+        const isSpacePreview = this.isSpacePreviewActive();
         const level0Bounds = computeFontBoundsFromFrame(
             primaryViewport,
             primaryFrame
         );
 
         const panel1 = this.state.panel1;
+        panel1.expandedBand = null;
         const size1 = this.syncPreviewCanvasBackingStore(panel1.canvas);
         const pan1 = computeCenteredPan(
             panel1.viewport.scale,
@@ -609,14 +951,30 @@ export class PreviewSplitController {
         );
         panel1.viewport.panX = pan1.panX;
         panel1.viewport.panY = pan1.panY;
+        const handles1 =
+            !isSpacePreview &&
+            (panel1.textHovered || panel1.dragHandle !== null)
+                ? this.computePanelParagraphHandles(
+                      panel1,
+                      size1.width,
+                      size1.height
+                  )
+                : undefined;
         renderer.renderPassivePreview(
             panel1.canvas,
             panel1.viewport,
-            level0Bounds
+            isSpacePreview ? null : level0Bounds,
+            {
+                showViewportFrame: !isSpacePreview,
+                paragraphHandles: handles1,
+                hoveredParagraphHandle: panel1.hoveredHandle,
+                draggedParagraphHandle: panel1.dragHandle
+            }
         );
 
         if (this.state.kind === 'split-3') {
             const panel2 = this.state.panel2;
+            panel2.expandedBand = null;
             const panel1Bounds = computeFontBoundsFromFrame(panel1.viewport, {
                 left: 0,
                 top: 0,
@@ -633,15 +991,31 @@ export class PreviewSplitController {
             );
             panel2.viewport.panX = pan2.panX;
             panel2.viewport.panY = pan2.panY;
+            const handles2 =
+                !isSpacePreview &&
+                (panel2.textHovered || panel2.dragHandle !== null)
+                    ? this.computePanelParagraphHandles(
+                          panel2,
+                          size2.width,
+                          size2.height
+                      )
+                    : undefined;
             renderer.renderPassivePreview(
                 panel2.canvas,
                 panel2.viewport,
-                panel1Bounds
+                isSpacePreview ? null : panel1Bounds,
+                {
+                    showViewportFrame: !isSpacePreview,
+                    paragraphHandles: handles2,
+                    hoveredParagraphHandle: panel2.hoveredHandle,
+                    draggedParagraphHandle: panel2.dragHandle
+                }
             );
         }
     }
 
     destroy(): void {
+        this.endExpandedPreviewPan();
         window.removeEventListener(
             SCREEN_UNIT_SCALE_CHANGED_EVENT,
             this.handleUnitScaleChanged
@@ -886,7 +1260,13 @@ export class PreviewSplitController {
             pointSizeArrowInput: pointSizeSpec.arrowInput,
             addButton,
             closeButton,
-            divider
+            divider,
+            textHovered: false,
+            hoveredHandle: null,
+            dragHandle: null,
+            lastMouseX: null,
+            lastMouseY: null,
+            expandedBand: null
         };
 
         this.bindCanvasInteraction(panel);
@@ -894,43 +1274,226 @@ export class PreviewSplitController {
         return panel;
     }
 
+    private updatePanelHoverState(
+        panel: PreviewPanelInstance,
+        mouseX: number,
+        mouseY: number
+    ): boolean {
+        if (
+            this.isSpacePreviewActive() ||
+            this.host.outlineEditor?.spaceKeyPressed
+        ) {
+            const changed = panel.textHovered || panel.hoveredHandle !== null;
+            panel.textHovered = false;
+            panel.hoveredHandle = null;
+            panel.canvas.classList.remove('col-resize');
+            return changed;
+        }
+        const rect = panel.canvas.getBoundingClientRect();
+        const width =
+            (rect.width > 0 ? rect.width : panel.canvas.clientWidth) || 0;
+        const height =
+            (rect.height > 0 ? rect.height : panel.canvas.clientHeight) || 0;
+        const textRun = this.host.textRunEditor;
+        if (!textRun || !(width > 0) || !(height > 0)) {
+            const changed = panel.textHovered || panel.hoveredHandle !== null;
+            panel.textHovered = false;
+            panel.hoveredHandle = null;
+            panel.canvas.classList.remove('col-resize');
+            return changed;
+        }
+        const handles = this.computePanelParagraphHandles(panel, width, height);
+        const hitHandle = hitTestParagraphWidthHandles(handles, mouseX, mouseY);
+        const column = textRun.getEffectiveParagraphColumn();
+        const band = this.host.getTextModeVerticalMetricsBand?.() ?? {
+            lowest: -250,
+            highest: 800
+        };
+        const overText =
+            hitHandle !== null ||
+            isPointerOverParagraphText({
+                paragraphs: textRun.paragraphLayouts,
+                columnLeft: column.left,
+                columnRight: column.right,
+                usedLineHeight: textRun.getUsedLineHeight(),
+                highestMetricY: band.highest,
+                lowestMetricY: band.lowest,
+                viewport: panel.viewport,
+                mouseX,
+                mouseY,
+                handles
+            });
+        const nextHandle =
+            overText && hitHandle
+                ? {
+                      paragraphIndex: hitHandle.paragraphIndex,
+                      side: hitHandle.side
+                  }
+                : null;
+        const changed =
+            panel.textHovered !== overText ||
+            panel.hoveredHandle?.paragraphIndex !==
+                nextHandle?.paragraphIndex ||
+            panel.hoveredHandle?.side !== nextHandle?.side;
+        panel.textHovered = overText;
+        panel.hoveredHandle = nextHandle;
+        panel.canvas.classList.toggle('col-resize', nextHandle !== null);
+        return changed;
+    }
+
     private bindCanvasInteraction(panel: PreviewPanelInstance): void {
         const { canvas } = panel;
-        let dragging = false;
+        let draggingPan = false;
         let lastX = 0;
         let lastY = 0;
 
         canvas.addEventListener('pointerdown', (e: PointerEvent) => {
             if (e.button !== 0 && e.button !== 1) return;
             e.preventDefault();
-            dragging = true;
+
+            const rect = canvas.getBoundingClientRect();
+            const localX = e.clientX - rect.left;
+            const localY = e.clientY - rect.top;
+            panel.lastMouseX = localX;
+            panel.lastMouseY = localY;
+
+            // Allow grabbing a paragraph column handle on primary button when
+            // not in Space-panning / Space-preview mode.
+            if (
+                e.button === 0 &&
+                !this.isSpacePreviewActive() &&
+                !this.host.outlineEditor?.spaceKeyPressed
+            ) {
+                this.updatePanelHoverState(panel, localX, localY);
+                const textRun = this.host.textRunEditor;
+                if (panel.hoveredHandle && textRun) {
+                    const column = textRun.getEffectiveParagraphColumn();
+                    if (column.width > 0) {
+                        panel.dragHandle = {
+                            paragraphIndex: panel.hoveredHandle.paragraphIndex,
+                            side: panel.hoveredHandle.side,
+                            startClientX: e.clientX,
+                            startLeft: column.left,
+                            startWidth: column.width,
+                            moved: false
+                        };
+                        canvas.setPointerCapture?.(e.pointerId);
+                        canvas.classList.add('col-resize');
+                        this.host.render();
+                        return;
+                    }
+                }
+            }
+
+            draggingPan = true;
             lastX = e.clientX;
             lastY = e.clientY;
-            canvas.setPointerCapture(e.pointerId);
+            canvas.setPointerCapture?.(e.pointerId);
             canvas.classList.add('panning');
         });
 
         canvas.addEventListener('pointermove', (e: PointerEvent) => {
-            if (!dragging) return;
-            const dx = e.clientX - lastX;
-            const dy = e.clientY - lastY;
-            lastX = e.clientX;
-            lastY = e.clientY;
-            this.panPrimaryFromPreview(panel, dx, dy);
+            const rect = canvas.getBoundingClientRect();
+            const localX = e.clientX - rect.left;
+            const localY = e.clientY - rect.top;
+            panel.lastMouseX = localX;
+            panel.lastMouseY = localY;
+
+            if (panel.dragHandle) {
+                const drag = panel.dragHandle;
+                const textRun = this.host.textRunEditor;
+                if (!textRun || !(panel.viewport.scale > 0)) return;
+                if (
+                    !drag.moved &&
+                    Math.abs(e.clientX - drag.startClientX) < 1
+                ) {
+                    return;
+                }
+                drag.moved = true;
+                const deltaFontX =
+                    (e.clientX - drag.startClientX) / panel.viewport.scale;
+                const next = computeDraggedParagraphColumn({
+                    side: drag.side,
+                    startLeft: drag.startLeft,
+                    startWidth: drag.startWidth,
+                    deltaFontX,
+                    upm: window.currentFontModel?.upm
+                });
+                textRun.setParagraphColumn(next.width, next.left, {
+                    silent: true
+                });
+                return;
+            }
+
+            if (draggingPan) {
+                const dx = e.clientX - lastX;
+                const dy = e.clientY - lastY;
+                lastX = e.clientX;
+                lastY = e.clientY;
+                this.panPrimaryFromPreview(panel, dx, dy);
+                return;
+            }
+
+            if (this.updatePanelHoverState(panel, localX, localY)) {
+                this.host.render();
+            }
         });
 
         const endDrag = (e: PointerEvent) => {
-            if (!dragging) return;
-            dragging = false;
+            if (panel.dragHandle) {
+                const didMove = panel.dragHandle.moved;
+                panel.dragHandle = null;
+                try {
+                    canvas.releasePointerCapture?.(e.pointerId);
+                } catch {
+                    // Ignore if pointer capture already released.
+                }
+                if (didMove) {
+                    this.host.textRunEditor?.call('layoutchanged');
+                }
+                const rect = canvas.getBoundingClientRect();
+                this.updatePanelHoverState(
+                    panel,
+                    e.clientX - rect.left,
+                    e.clientY - rect.top
+                );
+                this.host.render();
+                return;
+            }
+            if (!draggingPan) return;
+            draggingPan = false;
             canvas.classList.remove('panning');
             try {
-                canvas.releasePointerCapture(e.pointerId);
+                canvas.releasePointerCapture?.(e.pointerId);
             } catch {
                 // Ignore if pointer capture already released.
+            }
+            const rect = canvas.getBoundingClientRect();
+            if (
+                this.updatePanelHoverState(
+                    panel,
+                    e.clientX - rect.left,
+                    e.clientY - rect.top
+                )
+            ) {
+                this.host.render();
             }
         };
         canvas.addEventListener('pointerup', endDrag);
         canvas.addEventListener('pointercancel', endDrag);
+
+        canvas.addEventListener('pointerleave', () => {
+            panel.lastMouseX = null;
+            panel.lastMouseY = null;
+            if (panel.dragHandle || draggingPan) return;
+            const changed = panel.textHovered || panel.hoveredHandle !== null;
+            panel.textHovered = false;
+            panel.hoveredHandle = null;
+            canvas.classList.remove('col-resize');
+            if (changed) {
+                this.host.render();
+            }
+        });
 
         canvas.addEventListener(
             'wheel',
@@ -959,10 +1522,32 @@ export class PreviewSplitController {
             { passive: false }
         );
 
-        // Passive preview: never enter outline edit mode on double-click.
+        // Double-click on a paragraph width handle resets to unconstrained width;
+        // passive preview never enters outline edit mode.
         canvas.addEventListener('dblclick', (e: MouseEvent) => {
             e.preventDefault();
             e.stopPropagation();
+            if (
+                this.isSpacePreviewActive() ||
+                this.host.outlineEditor?.spaceKeyPressed
+            ) {
+                return;
+            }
+            const rect = canvas.getBoundingClientRect();
+            this.updatePanelHoverState(
+                panel,
+                e.clientX - rect.left,
+                e.clientY - rect.top
+            );
+            const textRun = this.host.textRunEditor;
+            if (
+                panel.hoveredHandle &&
+                textRun &&
+                textRun.paragraphWidth !== null
+            ) {
+                textRun.setParagraphWidth(null);
+                this.host.render();
+            }
         });
     }
 

@@ -205,6 +205,89 @@ export function hitTestParagraphWidthHandles(
 }
 
 /**
+ * True when `(mouseX, mouseY)` sits over any non-empty paragraph column area
+ * (including a small margin above the top line so moving from text up to the
+ * paragraph width handles never hides them) or directly over a visible handle.
+ */
+export function isPointerOverParagraphText(params: {
+    paragraphs: ParagraphLayoutInfo[];
+    columnLeft: number;
+    columnRight: number;
+    usedLineHeight: number;
+    highestMetricY: number;
+    lowestMetricY: number;
+    viewport: { scale: number; panX: number; panY: number };
+    mouseX: number;
+    mouseY: number;
+    handles?: VisibleParagraphWidthHandle[];
+}): boolean {
+    const {
+        paragraphs,
+        columnLeft,
+        columnRight,
+        usedLineHeight,
+        highestMetricY,
+        lowestMetricY,
+        viewport,
+        mouseX,
+        mouseY,
+        handles
+    } = params;
+
+    if (handles && handles.length > 0) {
+        if (hitTestParagraphWidthHandles(handles, mouseX, mouseY) !== null) {
+            return true;
+        }
+    }
+
+    const scale = viewport.scale;
+    if (!(scale > 0) || !Number.isFinite(scale)) {
+        return false;
+    }
+    if (!(columnRight - columnLeft > 0)) {
+        return false;
+    }
+
+    const { panX, panY } = viewport;
+    const leftScreenX = columnLeft * scale + panX;
+    const rightScreenX = columnRight * scale + panX;
+    const horizontalMarginPx = 16;
+    if (
+        mouseX < leftScreenX - horizontalMarginPx ||
+        mouseX > rightScreenX + horizontalMarginPx
+    ) {
+        return false;
+    }
+
+    const topPaddingPx =
+        PARAGRAPH_HANDLE_TOP_OFFSET_PX + PARAGRAPH_HANDLE_HIT_RADIUS_PX + 4;
+    const bottomPaddingPx = 8;
+
+    for (let i = 0; i < paragraphs.length; i++) {
+        const para = paragraphs[i];
+        if (para.isEmpty) continue;
+        const firstBaselineY = lineBaselineY(
+            para.firstVisualLineIndex,
+            usedLineHeight
+        );
+        const lastBaselineY = lineBaselineY(
+            para.lastVisualLineIndex,
+            usedLineHeight
+        );
+        const topScreenY = -(firstBaselineY + highestMetricY) * scale + panY;
+        const bottomScreenY = -(lastBaselineY + lowestMetricY) * scale + panY;
+        if (
+            mouseY >= topScreenY - topPaddingPx &&
+            mouseY <= bottomScreenY + bottomPaddingPx
+        ) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+/**
  * Resize the originless paragraph column from either side:
  * - Dragging the right handle keeps `startLeft` fixed and adjusts `width`.
  * - Dragging the left handle keeps `startLeft + startWidth` fixed and adjusts

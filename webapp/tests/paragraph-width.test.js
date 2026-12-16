@@ -1,7 +1,12 @@
 const {
+    DEFAULT_PASTE_COLUMN_EM_WIDTH,
+    defaultPasteParagraphWidthForUpm,
     layoutParagraphsToVisualLines,
     visualLineRangeAt
 } = require('../js/glyph-canvas/text-run-layout');
+const { TextRunEditor } = require('../js/glyph-canvas/textrun');
+const { GlyphCanvas } = require('../js/glyph-canvas');
+const { ViewportManager } = require('../js/glyph-canvas/viewport');
 const {
     PARAGRAPH_HANDLE_TOP_OFFSET_PX,
     PARAGRAPH_HANDLE_VIEWPORT_INSET,
@@ -304,5 +309,213 @@ describe('paragraph width handles', () => {
             slidLeft.screenY - 2
         );
         expect(hit).toEqual(slidLeft);
+    });
+});
+
+describe('paste default column width and cursor centering', () => {
+    function createStubbedTextRunEditor(upm = 1000) {
+        const editor = Object.create(TextRunEditor.prototype);
+        editor.textBuffer = '';
+        editor.shapedGlyphs = [];
+        editor.visualLines = [];
+        editor.paragraphLayouts = [];
+        editor.paragraphWidth = null;
+        editor.paragraphOriginX = 0;
+        editor.columnWidth = 0;
+        editor.textAlign = 'left';
+        editor.lineHeightPercent = 100;
+        editor.cursorPosition = 0;
+        editor.cursorX = 0;
+        editor.cursorY = 0;
+        editor.clusterMap = [];
+        editor.layoutVersion = 0;
+        editor.selectionStart = null;
+        editor.selectionEnd = null;
+        editor.typedCodepointsAwaitingCompile = new Set();
+        editor.editingFontNameToGid = new Map();
+        editor.pendingPanToCursorAfterCompile = false;
+        editor.pendingCenterCursorAfterCompile = false;
+        editor.pendingApplyDefaultPasteWidth = false;
+        editor._shapingDeferredSince = null;
+        editor._shapingDeferralTimer = null;
+        editor.events = [];
+        editor.call = jest.fn((event, ...args) => {
+            editor.events.push([event, ...args]);
+        });
+        editor.getUsedLineHeight = () => upm;
+        editor.isPositionRTL = () => false;
+        editor.saveTextBuffer = jest.fn();
+        editor.shapeText = jest.fn(() => {
+            editor.shapedGlyphs = makeLtrGlyphs(editor.textBuffer, 500);
+            editor.applyMultilineLayout();
+            editor.buildClusterMap();
+            editor.updateCursorVisualPosition();
+        });
+        return editor;
+    }
+
+    const prevFontModel = global.window?.currentFontModel;
+    const prevFontManager = global.window?.fontManager;
+
+    afterEach(() => {
+        if (global.window) {
+            global.window.currentFontModel = prevFontModel;
+            global.window.fontManager = prevFontManager;
+        }
+    });
+
+    test('defaultPasteParagraphWidthForUpm uses 15 em (~36 pt on A4)', () => {
+        expect(DEFAULT_PASTE_COLUMN_EM_WIDTH).toBe(15);
+        expect(defaultPasteParagraphWidthForUpm(1000)).toBe(15000);
+        expect(defaultPasteParagraphWidthForUpm(2048)).toBe(30720);
+        expect(defaultPasteParagraphWidthForUpm(undefined)).toBe(15000);
+    });
+
+    test('pasting long text into an unconstrained paragraph sets the default column width and emits paste cursor event', () => {
+        global.window.currentFontModel = { upm: 1000 };
+        global.window.fontManager = {
+            needsEditingCompileForText: () => false
+        };
+        const editor = createStubbedTextRunEditor(1000);
+        const longText = 'word '.repeat(25).trim(); // ~62,000 units > 15,000
+
+        editor.insertText(longText, { isPaste: true });
+
+        expect(editor.paragraphWidth).toBe(15000);
+        expect(editor.visualLines.length).toBeGreaterThan(2);
+        expect(editor.pendingApplyDefaultPasteWidth).toBe(false);
+        expect(editor.pendingCenterCursorAfterCompile).toBe(false);
+        expect(editor.events.some(([ev]) => ev === 'layoutchanged')).toBe(true);
+        expect(
+            editor.events.some(
+                ([ev, reason]) => ev === 'cursormoved' && reason === 'paste'
+            )
+        ).toBe(true);
+    });
+
+    test('pasting short text leaves unconstrained paragraph width unset', () => {
+        global.window.currentFontModel = { upm: 1000 };
+        global.window.fontManager = {
+            needsEditingCompileForText: () => false
+        };
+        const editor = createStubbedTextRunEditor(1000);
+
+        editor.insertText('Hello world', { isPaste: true });
+
+        expect(editor.paragraphWidth).toBeNull();
+        expect(editor.visualLines).toHaveLength(1);
+    });
+
+    test('pasting long text preserves an existing custom paragraph width', () => {
+        global.window.currentFontModel = { upm: 1000 };
+        global.window.fontManager = {
+            needsEditingCompileForText: () => false
+        };
+        const editor = createStubbedTextRunEditor(1000);
+        editor.paragraphWidth = 9000;
+
+        editor.insertText('word '.repeat(20).trim(), { isPaste: true });
+
+        expect(editor.paragraphWidth).toBe(9000);
+    });
+
+    test('pasting while a compile is required waits for compiled glyphs before locking default width and keeps post-compile center pending', () => {
+        let needsCompile = true;
+        global.window.currentFontModel = { upm: 1000 };
+        global.window.fontManager = {
+            needsEditingCompileForText: () => needsCompile
+        };
+        const editor = createStubbedTextRunEditor(1000);
+        const longText = 'word '.repeat(25).trim();
+
+        editor.insertText(longText, { isPaste: true });
+
+        // Still awaiting compile: width not locked yet, post-compile center armed
+        expect(editor.paragraphWidth).toBeNull();
+        expect(editor.pendingApplyDefaultPasteWidth).toBe(true);
+        expect(editor.pendingCenterCursorAfterCompile).toBe(true);
+
+        // Compile finishes and triggers post-compile reshape
+        needsCompile = false;
+        editor.shapeText(true);
+
+        expect(editor.paragraphWidth).toBe(15000);
+        expect(editor.pendingApplyDefaultPasteWidth).toBe(false);
+        expect(editor.visualLines.length).toBeGreaterThan(2);
+    });
+
+    test('applies default paste width when editingFontNameToGid contains all text codepoints even if needsEditingCompileForText stays true', () => {
+        global.window.currentFontModel = {
+            upm: 1000,
+            findGlyphByCodepoint: (cp) => ({
+                name: `g${cp}`,
+                exported: true
+            })
+        };
+        global.window.fontManager = {
+            // Simulates an unhydrated stylistic-set glyph (e.g. one.ss05)
+            // keeping needsEditingCompileForText true after text compile.
+            needsEditingCompileForText: () => true
+        };
+        const editor = createStubbedTextRunEditor(1000);
+        const longText = 'word '.repeat(25).trim();
+        for (const ch of longText) {
+            const cp = ch.codePointAt(0);
+            if (cp > 0x20) {
+                editor.editingFontNameToGid.set(`g${cp}`, 1);
+            }
+        }
+
+        editor.insertText(longText, { isPaste: true });
+
+        expect(editor.paragraphWidth).toBe(15000);
+        expect(editor.pendingApplyDefaultPasteWidth).toBe(false);
+        expect(editor.pendingCenterCursorAfterCompile).toBe(false);
+        expect(editor.visualLines.length).toBeGreaterThan(2);
+    });
+
+    test('centerCursorInViewport places cursor dead-center at any zoom level', () => {
+        const scales = [0.01, 0.06, 0.5];
+        const rect = {
+            left: 40,
+            top: 30,
+            right: 940,
+            bottom: 530,
+            width: 900,
+            height: 500
+        };
+        const band = { lowest: -250, highest: 750 }; // midpoint = +250
+
+        for (const scale of scales) {
+            const vm = new ViewportManager(980, 560, {
+                emitGlobalEvent: false
+            });
+            vm.scale = scale;
+            vm.panX = -12345;
+            vm.panY = 54321;
+            const cancelSpy = jest.spyOn(vm, 'cancelAnimation');
+
+            const canvas = Object.create(GlyphCanvas.prototype);
+            canvas.outlineEditor = { active: false };
+            canvas.viewportManager = vm;
+            canvas.textRunEditor = { cursorX: 8400, cursorY: -18000 };
+            canvas.getCanvasContentFrame = () => rect;
+            canvas.getTextModeVerticalMetricsBand = () => band;
+            canvas.editorTabs = null;
+            canvas.render = jest.fn();
+
+            const centered = canvas.centerCursorInViewport();
+
+            expect(centered).toBe(true);
+            expect(cancelSpy).toHaveBeenCalled();
+            expect(canvas.render).toHaveBeenCalledTimes(1);
+
+            const screenCenter = vm.fontToScreenCoordinates(
+                8400,
+                -18000 + (band.highest + band.lowest) / 2
+            );
+            expect(screenCenter.x).toBeCloseTo(rect.left + rect.width / 2, 6);
+            expect(screenCenter.y).toBeCloseTo(rect.top + rect.height / 2, 6);
+        }
     });
 });

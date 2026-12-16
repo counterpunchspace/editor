@@ -7020,6 +7020,15 @@ body.preview-mode-chrome.preview-area-full .app-shell {
     transition: none;
 }
 
+body.preview-mode-chrome.preview-area-small
+    #glyph-canvas-container
+    .glyph-preview-split-panel
+    > .view-title-field {
+    opacity: var(--preview-chrome-opacity, 1);
+    pointer-events: none;
+    transition: none;
+}
+
 body.preview-mode-chrome.preview-area-medium #view-editor .view-title-bar,
 body.preview-mode-chrome.preview-area-medium #view-editor .view-sidebar,
 body.preview-mode-chrome.preview-area-medium
@@ -7175,6 +7184,10 @@ body.has-full-window-glyph-canvas
 
 .glyph-preview-split-canvas.panning {
     cursor: grabbing;
+}
+
+.glyph-preview-split-canvas.col-resize {
+    cursor: ew-resize;
 }
 
 #glyph-canvas-container canvas {
