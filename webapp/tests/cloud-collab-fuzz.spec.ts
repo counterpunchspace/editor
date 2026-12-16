@@ -12158,7 +12158,7 @@ test.describe('cloud collaboration fuzz', () => {
                             kind: 'width',
                             glyph: 'l',
                             master: 'M1',
-                            width: expectedLWidthAfterCt43
+                            dw: 3
                         });
                     }
                     if (pGlyphIdForCt35) {
