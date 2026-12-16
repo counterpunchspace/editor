@@ -37393,7 +37393,7 @@ test.describe('cloud collaboration fuzz', () => {
                     record(
                         `component-in-place editing (FH-40 / PM-78): O2 adds & undoes temporary 'o' component on ${compositeGlyph}/M1 while M is editing it in-place`
                     );
-                    await ownerSecondPage.evaluate(async (compName) => {
+                    await o2Page.evaluate(async (compName) => {
                         const w = window as any;
                         const bridge = w.patchSyncEngine;
                         bridge.beginTransaction(
@@ -37481,7 +37481,7 @@ test.describe('cloud collaboration fuzz', () => {
                         isEditingComponent: true,
                         currentGlyphName: 'o'
                     });
-                    await ownerSecondPage.evaluate(async () => {
+                    await o2Page.evaluate(async () => {
                         const w = window as any;
                         await w.runBridgeUndoRedo?.('undo');
                         await w.patchSyncEngine?.waitForPendingCloudCommits?.();
