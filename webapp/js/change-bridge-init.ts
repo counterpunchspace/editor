@@ -1098,7 +1098,8 @@ export async function syncRustCacheAndRefreshCanvas(
     const oe = gc?.outlineEditor;
     const parsedStack = oe?.parseGlyphStack?.() || [];
     const refreshRootGlyphName =
-        rootGlyphName ?? parsedStack[0]?.glyphName ?? undefined;
+        unwrapAuthoringGlyphName(rootGlyphName ?? parsedStack[0]?.glyphName) ??
+        undefined;
     await refreshRustWorkerCache();
     await refreshCanvasFromCommittedModelSync(
         refreshRootGlyphName,
@@ -1123,7 +1124,8 @@ async function refreshCanvasFromCommittedModelSync(
     const oe = gc?.outlineEditor;
     const parsedStack = oe?.parseGlyphStack?.() || [];
     const refreshRootGlyphName =
-        rootGlyphName ?? parsedStack[0]?.glyphName ?? undefined;
+        unwrapAuthoringGlyphName(rootGlyphName ?? parsedStack[0]?.glyphName) ??
+        undefined;
     let selectedDrawingId = oe?.selectedDrawingId ?? undefined;
     if (gc) {
         // If a drag is in progress, loading drawing data from the model would

@@ -13,6 +13,7 @@ import {
     roomLayoutCounts
 } from '../cloud-room-layout';
 import { CloudWalPersistError } from '../../cloud-durable-wal';
+import { parseFeatureVariationGlyphName } from '../../babelfont-model';
 import {
     keepRowUntilSession,
     keptSessionRowCount,
@@ -1123,15 +1124,26 @@ export class CloudPlugin extends FilesystemPlugin {
         if (!sessionAllows) return false;
         const outlineEditor = window.glyphCanvas?.outlineEditor as
             { active?: boolean; currentGlyphName?: string | null } | undefined;
-        const outlineGlyphName =
+        const rawOutlineGlyphName =
             outlineEditor?.active &&
             typeof outlineEditor.currentGlyphName === 'string' &&
             outlineEditor.currentGlyphName &&
             outlineEditor.currentGlyphName !== 'undefined'
                 ? outlineEditor.currentGlyphName
                 : null;
-        const glyphName =
+        const outlineGlyphName = rawOutlineGlyphName
+            ? (parseFeatureVariationGlyphName(rawOutlineGlyphName)?.baseName ??
+              rawOutlineGlyphName)
+            : null;
+        const rawGlyphName =
             outlineGlyphName || window.glyphCanvas?.getCurrentGlyphName?.();
+        const glyphName =
+            typeof rawGlyphName === 'string' &&
+            rawGlyphName &&
+            rawGlyphName !== 'undefined'
+                ? (parseFeatureVariationGlyphName(rawGlyphName)?.baseName ??
+                  rawGlyphName)
+                : rawGlyphName;
         // Text mode reports the sentinel string "undefined" from
         // getCurrentGlyphName, and a sparse recompile can reshape the text run
         // so `getCurrentGlyphName()` drifts away from `outlineEditor.currentGlyphName`.
@@ -2801,9 +2813,16 @@ export class CloudPlugin extends FilesystemPlugin {
                 window.glyphCanvas.getCurrentGlyphName?.()
             ];
             const preserved: string[] = [];
-            for (const name of candidates) {
-                if (typeof name !== 'string' || !name || name === 'undefined')
+            for (const rawName of candidates) {
+                if (
+                    typeof rawName !== 'string' ||
+                    !rawName ||
+                    rawName === 'undefined'
+                )
                     continue;
+                const name =
+                    parseFeatureVariationGlyphName(rawName)?.baseName ??
+                    rawName;
                 const id = nameToId.get(name);
                 if (
                     id &&

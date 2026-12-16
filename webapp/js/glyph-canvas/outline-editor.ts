@@ -19416,11 +19416,16 @@ export class OutlineEditor {
     private resolveExactDrawingTarget(
         rootGlyphName?: string | null
     ): { glyphName: string; selectionGlyphName: string } | null {
-        const glyphName = rootGlyphName ?? this.getAuthoringRootGlyphName();
+        const glyphName =
+            (rootGlyphName
+                ? this.getAuthoringGlyphName(rootGlyphName)
+                : null) ?? this.getAuthoringRootGlyphName();
         const parsedStack = this.parseGlyphStack();
         const selectionGlyphName =
             this.isEditingComponent() && parsedStack.length > 0
-                ? parsedStack[parsedStack.length - 1].glyphName
+                ? this.getAuthoringGlyphName(
+                      parsedStack[parsedStack.length - 1].glyphName
+                  ) || glyphName
                 : glyphName;
         if (
             !glyphName ||
