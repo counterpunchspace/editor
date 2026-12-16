@@ -27477,7 +27477,9 @@ test.describe('cloud collaboration fuzz', () => {
                     oe.selectRootFeatureVariationForDrawing(varDrawing.id);
                     await oe.selectDrawing(varDrawing);
                     await w.glyphCanvas?.axesManager?.finishAnimations?.();
-                    if (!oe.drawingData) await oe.fetchDrawingData?.(true);
+                    if (!oe.drawingData || oe.drawingData.isInterpolated) {
+                        await oe.fetchDrawingData?.(true);
+                    }
                     const firstPathIdx = (varDrawing.shapes ?? []).findIndex(
                         (s: any) =>
                             s?.isPath?.() &&
