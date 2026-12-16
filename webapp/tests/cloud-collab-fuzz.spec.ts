@@ -19327,6 +19327,14 @@ test.describe('cloud collaboration fuzz', () => {
                                     }
                                 }
                             }
+                            const workingIds: string[] =
+                                bridge?.listSparseWorkingGlyphIds?.() ?? [];
+                            const closureIds = new Set<string>([
+                                ...workingIds,
+                                ...(bridge?._sparseWriteClosureGlyphIdsForSourceIds?.(
+                                    workingIds
+                                ) ?? [])
+                            ]);
                             let targetName: string | null = null;
                             let targetDocId: string | null = null;
                             let targetGlyphId: string | null = null;
@@ -19335,11 +19343,6 @@ test.describe('cloud collaboration fuzz', () => {
                                 docId: string | null;
                                 glyphId: string | null;
                             }> = [
-                                {
-                                    name: 'dieresiscomb',
-                                    docId: markDocId,
-                                    glyphId: markGlyphId
-                                },
                                 ...[
                                     'reh-ar',
                                     'alef-ar',
@@ -19357,12 +19360,18 @@ test.describe('cloud collaboration fuzz', () => {
                                             ? docId.slice('glyph:'.length)
                                             : null;
                                     return { name, docId, glyphId };
-                                })
+                                }),
+                                {
+                                    name: 'dieresiscomb',
+                                    docId: markDocId,
+                                    glyphId: markGlyphId
+                                }
                             ];
                             for (const c of candidates) {
                                 if (
                                     c.docId &&
                                     c.glyphId &&
+                                    !closureIds.has(c.glyphId) &&
                                     !desiredDocs.has(c.docId) &&
                                     !activeSubset.has(c.name) &&
                                     bridge?.hasResidentGlyphDocument?.(
