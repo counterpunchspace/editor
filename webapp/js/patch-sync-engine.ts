@@ -43,6 +43,7 @@ import {
     toRestingDrawingJson
 } from './resting-drawing-json';
 import {
+    NON_UNDO_COMPILE_CHANGE_SOURCES,
     type ChangeLogEntry,
     type ChangeOp,
     type HistoryStackItem,
@@ -408,22 +409,6 @@ export const EXTERNAL_SOURCE_RELOAD_SOURCE = 'external-source-reload';
 
 /** Compile source stamped on what a collaborator catch-up changed here. */
 export const CATCH_UP_COMPILE_SOURCE = 'remote-catch-up';
-
-/**
- * Compile sources emitted for system/housekeeping updates (collaborator
- * cascade settlement, room layout, font-deps, catalog projection) that are
- * never committed to the sender’s undo log and must never enter a linked
- * window’s `_changeLog` either (which would violate author-only undo and pin
- * affected glyphs against sparse eviction).
- */
-const NON_UNDO_COMPILE_CHANGE_SOURCES = new Set<string>([
-    'remote-cascade-preview',
-    'cloud-room-layout',
-    'cloud-font-deps',
-    'cloud-catalog',
-    'editor-tabs',
-    'editor-tabs-passive'
-]);
 
 /** A resident document as it was before a catch-up applied. */
 type CatchUpDescription =
@@ -17025,8 +17010,16 @@ export class PatchSyncEngine {
         }
         if (renewedGlyphOrder) docsTouched.add(FONT_CORE_DOCUMENT_ID);
         // Append to history only after every document transaction succeeded so
-        // a write error never leaves phantom uncommitted entries in _changeLog.
-        this._appendChangeLogEntries(changeLogEntries);
+        // a write error never leaves phantom uncommitted entries in _changeLog,
+        // and exclude non-undo housekeeping commits (e.g. editor-tabs, catalog).
+        const undoableChangeLogEntries = changeLogEntries.filter(
+            (entry) =>
+                !entry.compileChangeSource ||
+                !NON_UNDO_COMPILE_CHANGE_SOURCES.has(entry.compileChangeSource)
+        );
+        if (undoableChangeLogEntries.length) {
+            this._appendChangeLogEntries(undoableChangeLogEntries);
+        }
         // Every commit is sent, a commit made while a remote update applies
         // included: each touched room's packet is its queued updates.
         this._lastLocalUpdateLogIndex = this._changeLog.length;

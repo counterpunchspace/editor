@@ -65,6 +65,21 @@ export type UndoSurfaceAffinity = 'canvas' | 'overview';
 export const AUTOMATION_EDIT_SOURCES = new Set(['python', 'assistant']);
 
 /**
+ * Compile sources emitted for system/housekeeping updates (collaborator
+ * cascade settlement, room layout, font-deps, catalog projection, editor tabs)
+ * that are never committed to the sender’s undo log and must never enter a
+ * linked window’s `_changeLog` either.
+ */
+export const NON_UNDO_COMPILE_CHANGE_SOURCES = new Set<string>([
+    'remote-cascade-preview',
+    'cloud-room-layout',
+    'cloud-font-deps',
+    'cloud-catalog',
+    'editor-tabs',
+    'editor-tabs-passive'
+]);
+
+/**
  * True when a history item was produced by Scripts, Konsole, or Assistant
  * Python execution (including assistant prompt-grouped packets).
  */
@@ -1172,7 +1187,11 @@ function processHistoryEntry(
     const glyphScopeKey = getGlyphScopeKey(entryGlyphName);
 
     if (entry.historyAction === 'change') {
-        if (isCloudCatalogPath(entry.path)) {
+        if (
+            isCloudCatalogPath(entry.path) ||
+            (entry.compileChangeSource &&
+                NON_UNDO_COMPILE_CHANGE_SOURCES.has(entry.compileChangeSource))
+        ) {
             return;
         }
         const item = ensureItem(entry);
