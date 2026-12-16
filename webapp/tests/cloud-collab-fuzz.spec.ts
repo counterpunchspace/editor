@@ -19307,7 +19307,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 qWidthBefore:
                                     font
                                         ?.findGlyph?.('q')
-                                        ?.findDrawingById?.('M1')?.width ?? null
+                                        ?.findDrawingById?.('M2')?.width ?? null
                             };
                         },
                         { markDocId: evictedMarkInfo.docId! }
@@ -19318,7 +19318,7 @@ test.describe('cloud collaboration fuzz', () => {
                         ct32Pre.qWidthBefore !== null
                     ) {
                         record(
-                            'FH-34A (CT-32): O2 sparse reconnect catches up resident q/M1 while keeping evicted dieresiscomb untouched'
+                            'FH-34A (CT-32): O2 sparse reconnect catches up resident q/M2 while keeping evicted dieresiscomb untouched'
                         );
                         const ct32MarkFetches: string[] = [];
                         const onCt32O2Req = (req: any) => {
@@ -19363,7 +19363,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 const w = window as any;
                                 const bridge = w.patchSyncEngine;
                                 bridge.beginTransaction(
-                                    'FH-34A CT-32 q/M1 width edit',
+                                    'FH-34A CT-32 q/M2 width edit',
                                     null,
                                     {
                                         compileChangeSource:
@@ -19372,10 +19372,10 @@ test.describe('cloud collaboration fuzz', () => {
                                     }
                                 );
                                 try {
-                                    const qM1 = w.currentFontModel
+                                    const qM2 = w.currentFontModel
                                         .findGlyph('q')
-                                        ?.findDrawingById?.('M1');
-                                    if (qM1) qM1.width = nextWidth;
+                                        ?.findDrawingById?.('M2');
+                                    if (qM2) qM2.width = nextWidth;
                                 } finally {
                                     bridge.endTransaction();
                                 }
@@ -19392,14 +19392,14 @@ test.describe('cloud collaboration fuzz', () => {
                                             () =>
                                                 (window as any).currentFontModel
                                                     ?.findGlyph?.('q')
-                                                    ?.findDrawingById?.('M1')
+                                                    ?.findDrawingById?.('M2')
                                                     ?.width ?? null
                                         ),
                                     {
                                         timeout: 30000,
                                         intervals: [50, 100, 250],
                                         message:
-                                            'FH-34A (CT-32): O2 caught up resident q/M1 width after sparse reconnect'
+                                            'FH-34A (CT-32): O2 caught up resident q/M2 width after sparse reconnect'
                                     }
                                 )
                                 .toBe(ct32ExpectedWidth);
