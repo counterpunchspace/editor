@@ -37481,16 +37481,47 @@ test.describe('cloud collaboration fuzz', () => {
                         isEditingComponent: true,
                         currentGlyphName: 'o'
                     });
-                    await o2Page.evaluate(async (compName) => {
-                        const w = window as any;
-                        await w.runBridgeUndoRedo?.(
-                            'undo',
-                            compName,
-                            compName,
-                            'M1'
-                        );
-                        await w.patchSyncEngine?.waitForPendingCloudCommits?.();
-                    }, compositeGlyph);
+                    const removedOnO2 = await o2Page.evaluate(
+                        async (compName) => {
+                            const w = window as any;
+                            const bridge = w.patchSyncEngine;
+                            let removed = false;
+                            bridge.beginTransaction(
+                                'FH-40 remove temp component o',
+                                compName,
+                                {
+                                    compileChangeSource: 'component-property',
+                                    compileEditType: null
+                                }
+                            );
+                            try {
+                                const m1 = w.currentFontModel
+                                    .findGlyph(compName)
+                                    ?.findDrawingById?.('M1');
+                                const shapes = m1?.shapes ?? [];
+                                for (let i = shapes.length - 1; i >= 0; i--) {
+                                    if (
+                                        shapes[i]?.isComponent?.() &&
+                                        shapes[i].asComponent()?.reference ===
+                                            'o'
+                                    ) {
+                                        m1.removeShape(i);
+                                        removed = true;
+                                        break;
+                                    }
+                                }
+                            } finally {
+                                bridge.endTransaction();
+                            }
+                            await bridge.waitForPendingCloudCommits?.();
+                            return removed;
+                        },
+                        compositeGlyph
+                    );
+                    expect(
+                        removedOnO2,
+                        'FH-40 (PM-78): O2 removed temporary o component from adieresis/M1'
+                    ).toBe(true);
                     await expect
                         .poll(
                             () =>
