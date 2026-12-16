@@ -29375,7 +29375,8 @@ test.describe('cloud collaboration fuzz', () => {
                                         win.page.evaluate((marker) => {
                                             const raw = (
                                                 window as any
-                                            ).currentFontModel?.data
+                                            ).fontManager?.currentFont
+                                                ?.babelfontData
                                                 ?.format_specific?.[
                                                 'com.counterpunch.tabs'
                                             ];
@@ -29409,7 +29410,8 @@ test.describe('cloud collaboration fuzz', () => {
                             );
                             await w.patchSyncEngine.waitForPendingCloudCommits?.();
                             const raw =
-                                w.currentFontModel?.data?.format_specific?.[
+                                w.fontManager?.currentFont?.babelfontData
+                                    ?.format_specific?.[
                                     'com.counterpunch.tabs'
                                 ];
                             const serialized =
