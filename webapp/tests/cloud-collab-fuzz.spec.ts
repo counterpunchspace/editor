@@ -19295,13 +19295,38 @@ test.describe('cloud collaboration fuzz', () => {
                             const font = w.currentFontModel;
                             const qDocId =
                                 bridge?.glyphDocumentIdForName?.('q') ?? null;
-                            const text =
-                                w.glyphCanvas?.textRunEditor?.text ?? '';
-                            const activeSubset = new Set<string>(
-                                w.fontManager?.deriveSubsetGlyphsFromText?.(
-                                    text
-                                ) ?? []
+                            const bufNames: string[] = Array.isArray(
+                                w.glyphCanvas?.textRunEditor?.glyphNameBuffer
+                            )
+                                ? w.glyphCanvas.textRunEditor.glyphNameBuffer
+                                : [];
+                            const activeName =
+                                w.fontManager?.getActiveEditorGlyphName?.() ??
+                                w.glyphCanvas?.getCurrentGlyphName?.() ??
+                                null;
+                            const desiredDocs: Set<string> = new Set(
+                                w.cloudPlugin?._liveSession
+                                    ?._desiredDocumentIds ?? []
                             );
+                            const activeSubset = new Set<string>([
+                                ...bufNames,
+                                ...(activeName ? [activeName] : [])
+                            ]);
+                            // Include component dependencies of active/buffer
+                            // glyphs (e.g. idieresis -> dieresiscomb).
+                            for (const name of [...activeSubset]) {
+                                const glyph = font?.findGlyph?.(name);
+                                for (const drawing of glyph?.drawings ?? []) {
+                                    for (const shape of drawing?.shapes ?? []) {
+                                        if (shape?.isComponent?.()) {
+                                            const ref =
+                                                shape.asComponent()?.reference;
+                                            if (typeof ref === 'string')
+                                                activeSubset.add(ref);
+                                        }
+                                    }
+                                }
+                            }
                             let targetName: string | null = null;
                             let targetDocId: string | null = null;
                             let targetGlyphId: string | null = null;
@@ -19338,6 +19363,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 if (
                                     c.docId &&
                                     c.glyphId &&
+                                    !desiredDocs.has(c.docId) &&
                                     !activeSubset.has(c.name) &&
                                     bridge?.hasResidentGlyphDocument?.(
                                         c.docId
