@@ -12,6 +12,7 @@ import {
     viewportScaleToPointSize
 } from './point-size';
 import { showScreenCalibrationDialog } from './screen-calibration-dialog';
+import { editorTabsMenuControl } from './editor-tabs-menu';
 
 const ALIGN_BAR_WIDTHS = [14, 10, 14, 8];
 const ALIGN_BAR_XS: Record<TextAlign, number[]> = {
@@ -220,10 +221,14 @@ export class TextLayoutControls {
     }
 
     createSection(): HTMLElement {
+        const host = document.getElementById('editor-text-layout');
+        if (host && !host.querySelector('#editor-tabs-dropdown-btn')) {
+            host.appendChild(editorTabsMenuControl.createTriggerButton());
+        }
         const section = document.createElement('div');
         section.id = 'glyph-text-layout-section';
         this.section = section;
-        document.getElementById('editor-text-layout')?.appendChild(section);
+        host?.appendChild(section);
         this.render();
         return section;
     }

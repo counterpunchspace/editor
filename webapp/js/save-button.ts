@@ -131,6 +131,12 @@ class SaveButton {
             window as Window & {
                 glyphCanvas?: {
                     flushLiveKerningPreview?: () => void;
+                    editorTabs?: {
+                        flushToFont?: (options?: {
+                            markDirty?: boolean;
+                            force?: boolean;
+                        }) => boolean;
+                    };
                     outlineEditor?: {
                         flushPendingKeyboardPreviewCommit?: () => Promise<void>;
                     };
@@ -138,6 +144,7 @@ class SaveButton {
             }
         ).glyphCanvas;
         glyphCanvas?.flushLiveKerningPreview?.();
+        glyphCanvas?.editorTabs?.flushToFont?.({ force: true });
         await glyphCanvas?.outlineEditor?.flushPendingKeyboardPreviewCommit?.();
 
         // A linked window shows its main window's font. The main window holds

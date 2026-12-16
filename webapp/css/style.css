@@ -2729,6 +2729,102 @@ html[data-command-modifier='ctrl'] .shortcut-option-modifier::before {
     flex: 0 0 auto;
 }
 
+.view-title-button.editor-tabs-dropdown-btn {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    max-width: 170px;
+    min-width: 68px;
+    padding: 0 6px 0 8px;
+    margin-right: -1px;
+    color: var(--text-primary) !important;
+}
+
+.editor-tabs-dropdown-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 11px;
+    text-align: left;
+}
+
+.editor-tabs-dropdown-label.is-empty {
+    color: var(--text-secondary);
+    font-style: italic;
+}
+
+.editor-tabs-dropdown-count {
+    flex: 0 0 auto;
+    font-family: var(--font-families-mono);
+    font-size: 10px;
+    color: var(--text-secondary);
+}
+
+.editor-tabs-dropdown-chevron {
+    flex: 0 0 auto;
+    font-size: 15px !important;
+    color: var(--text-secondary);
+}
+
+.editor-tabs-menu {
+    min-width: 220px;
+    max-width: 320px;
+}
+
+.editor-tabs-menu-list {
+    max-height: 280px;
+    overflow-y: auto;
+}
+
+.editor-tabs-menu-item {
+    gap: 6px;
+}
+
+.editor-tabs-menu-label {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.editor-tabs-menu-label.is-empty {
+    color: var(--text-secondary);
+    font-style: italic;
+}
+
+.editor-tabs-menu-close-btn {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 18px;
+    margin-left: auto;
+    padding: 0;
+    border: none;
+    border-radius: 3px;
+    background: transparent;
+    color: var(--text-secondary);
+    opacity: 0;
+    cursor: pointer;
+}
+
+.editor-tabs-menu-item:hover .editor-tabs-menu-close-btn,
+.editor-tabs-menu-item:focus-within .editor-tabs-menu-close-btn,
+.editor-tabs-menu-close-btn:focus-visible {
+    opacity: 1;
+}
+
+.editor-tabs-menu-close-btn:hover {
+    background: var(--background-hover);
+    color: var(--text-primary);
+}
+
+.editor-tabs-menu-close-btn .material-symbols-outlined {
+    font-size: 14px;
+}
+
 #glyph-text-layout-section {
     display: flex;
     flex-direction: row;

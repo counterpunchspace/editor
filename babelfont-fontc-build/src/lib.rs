@@ -9740,6 +9740,7 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
             renamed_glyph_snapshots,
             mut masters_json,
             format_specific_json,
+            cache_neutral_tabs_fs,
             first_kern_groups_json,
             second_kern_groups_json,
             mut features_json,
@@ -9828,6 +9829,11 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
             } else {
                 None
             };
+            let cache_neutral_tabs_fs = if is_purely_cache_neutral {
+                read_editor_tabs_format_specific_from_core_txn(&txn)
+            } else {
+                None
+            };
             let first_kern_groups_json = if refresh_kern_groups {
                 top_level_core_json_or_js("first_kern_groups", &txn)?
             } else {
@@ -9909,6 +9915,7 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                 renamed_glyph_snapshots,
                 masters_json,
                 format_specific_json,
+                cache_neutral_tabs_fs,
                 first_kern_groups_json,
                 second_kern_groups_json,
                 features_json,
@@ -10063,6 +10070,9 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                 false,
                 "apply_yjs_update.top_level_refresh",
             )?;
+            if let Some((tabs_val, display_strings_val)) = cache_neutral_tabs_fs {
+                patch_editor_tabs_format_specific_in_font_cache(tabs_val, display_strings_val);
+            }
             // A packet of keys no compile cache reads (revision stamps,
             // font dependencies) says so explicitly; it is applied above so
             // the worker's copy has no gap. Anything else without metadata
@@ -13308,8 +13318,82 @@ fn compile_cached_font_inner(
     Ok(compiled_font)
 }
 
+const COUNTERPUNCH_TABS_FORMAT_KEY: &str = "com.counterpunch.tabs";
+const GLYPHS_DISPLAY_STRINGS_KEY: &str = "com.schriftgestalt.Glyphs.displayStrings";
+const GLYPHS_USER_DATA_FORMAT_KEY: &str = "com.schriftgestalt.Glyphs.userData";
+const UFO_LIB_FORMAT_KEY: &str = "norad.lib";
+
+/// Read the editor tab keys from `Y_DOC` `format_specific` without cloning the
+/// rest of `format_specific`.
+fn read_editor_tabs_format_specific_from_core_txn(
+    txn: &yrs::TransactionMut<'_>,
+) -> Option<(Option<serde_json::Value>, Option<serde_json::Value>)> {
+    let font_map = txn.get_map("font")?;
+    let fs_val = font_map.get(txn, "format_specific")?;
+    let yrs::types::Value::YMap(fs_map) = fs_val else {
+        return None;
+    };
+    let tabs = fs_map
+        .get(txn, COUNTERPUNCH_TABS_FORMAT_KEY)
+        .and_then(|v| yrs_value_to_json(v, txn).ok());
+    let display_strings = fs_map
+        .get(txn, GLYPHS_DISPLAY_STRINGS_KEY)
+        .and_then(|v| yrs_value_to_json(v, txn).ok());
+    if tabs.is_none() && display_strings.is_none() {
+        return None;
+    }
+    Some((tabs, display_strings))
+}
+
+/// Patch only the editor tab metadata keys in `FONT_CACHE.format_specific` so
+/// source saves (`save_cached_font_as_glyphs`, `export_cached_font_as_babelfont_json`,
+/// `save_cached_font_source_entries`) stay current without invalidating any
+/// compile cache or preview overlay.
+fn patch_editor_tabs_format_specific_in_font_cache(
+    tabs: Option<serde_json::Value>,
+    display_strings: Option<serde_json::Value>,
+) {
+    let mut cache = lock_unpoisoned(&FONT_CACHE);
+    let Some(font_arc) = cache.as_mut() else {
+        return;
+    };
+    let font = Arc::make_mut(font_arc);
+    if let Some(val) = tabs {
+        font.format_specific
+            .insert(COUNTERPUNCH_TABS_FORMAT_KEY.to_string(), val);
+    }
+    if let Some(val) = display_strings {
+        font.format_specific
+            .insert(GLYPHS_DISPLAY_STRINGS_KEY.to_string(), val);
+    }
+}
+
+/// Mirror `format_specific["com.counterpunch.tabs"]` into a format-native bag
+/// (`com.schriftgestalt.Glyphs.userData` for Glyphs or `norad.lib` for UFO /
+/// Designspace) right before serialization so tab data round-trips cleanly.
+fn font_with_mirrored_tabs_for_bag<'a>(
+    font: &'a babelfont::Font,
+    bag_key: &str,
+) -> std::borrow::Cow<'a, babelfont::Font> {
+    let Some(tabs_val) = font.format_specific.get(COUNTERPUNCH_TABS_FORMAT_KEY) else {
+        return std::borrow::Cow::Borrowed(font);
+    };
+    let mut cloned = font.clone();
+    let mut bag = match cloned.format_specific.get(bag_key) {
+        Some(serde_json::Value::Object(map)) => map.clone(),
+        _ => serde_json::Map::new(),
+    };
+    bag.insert(COUNTERPUNCH_TABS_FORMAT_KEY.to_string(), tabs_val.clone());
+    cloned
+        .format_specific
+        .insert(bag_key.to_string(), serde_json::Value::Object(bag));
+    std::borrow::Cow::Owned(cloned)
+}
+
 fn font_to_glyphs_string(font: &babelfont::Font) -> Result<String, JsValue> {
-    font.as_glyphslib()
+    let prepared = font_with_mirrored_tabs_for_bag(font, GLYPHS_USER_DATA_FORMAT_KEY);
+    prepared
+        .as_glyphslib()
         .map_err(|e| JsValue::from_str(&format!("Failed to convert font to Glyphs: {:?}", e)))?
         .to_string()
         .map_err(|e| JsValue::from_str(&format!("Failed to serialize Glyphs file: {}", e)))
@@ -13437,11 +13521,12 @@ fn save_font_source_entries_for_font(
     }
     let result = match format {
         "ufo" => {
+            let prepared = font_with_mirrored_tabs_for_bag(font, UFO_LIB_FORMAT_KEY);
             let layout =
                 babelfont::convertors::ufo::UfoLayout::from_entries(&request.layout_entries)
                     .map_err(js_error("Failed to read UFO layout"))?;
             let save = babelfont::convertors::ufo::save_entries(
-                font,
+                &prepared,
                 babelfont::convertors::ufo::UfoSaveRequest {
                     layout: Some(&layout),
                     glyphs: request.glyphs.as_deref(),
@@ -13452,11 +13537,14 @@ fn save_font_source_entries_for_font(
             serialize_ufo_save(save)
         }
         "designspace" => {
-            let layouts =
-                babelfont::convertors::designspace::layouts_for_font(font, &request.layout_entries)
-                    .map_err(js_error("Failed to read UFO layouts"))?;
+            let prepared = font_with_mirrored_tabs_for_bag(font, UFO_LIB_FORMAT_KEY);
+            let layouts = babelfont::convertors::designspace::layouts_for_font(
+                &prepared,
+                &request.layout_entries,
+            )
+            .map_err(js_error("Failed to read UFO layouts"))?;
             let save = babelfont::convertors::designspace::save_entries(
-                font,
+                &prepared,
                 babelfont::convertors::designspace::DesignspaceSaveRequest {
                     document: &request.document,
                     layouts: &layouts,
@@ -13469,9 +13557,11 @@ fn save_font_source_entries_for_font(
         }
         "glyphspackage" => {
             let versioned = font_with_glyphs_save_version(font, request.glyphs_save_version);
+            let prepared =
+                font_with_mirrored_tabs_for_bag(&versioned, GLYPHS_USER_DATA_FORMAT_KEY);
             serde_json::to_string(
                 &babelfont::convertors::glyphs3::save_package_entries(
-                    &versioned,
+                    &prepared,
                     babelfont::convertors::glyphs3::PackageSaveRequest {
                         glyphs: request.glyphs.as_deref(),
                         font_level: request.font_level,
@@ -32001,5 +32091,102 @@ mod tests {
             Some(610)
         );
         reset_ydoc_set();
+    }
+
+    #[test]
+    fn editor_tabs_roundtrip_in_glyphs_and_ufo() {
+        let mut font = babelfont::Font::default();
+        font.upm = 1000;
+        let master =
+            babelfont::Master::new("Regular", "m01", fontdrasil::coords::Location::new());
+        font.masters.push(master);
+        let tabs_json = serde_json::json!({
+            "version": 1,
+            "activeTabId": "tab-2",
+            "tabs": [
+                {
+                    "id": "tab-1",
+                    "text": "Hello world",
+                    "layout": {
+                        "lineHeightPercent": 120,
+                        "textAlign": "left",
+                        "paragraphWidth": 4200,
+                        "paragraphOriginX": 150,
+                        "viewport": {
+                            "scale": 0.25,
+                            "panX": 120,
+                            "panY": 340,
+                            "centerX": 2000,
+                            "centerY": -300,
+                            "pointSize": 48
+                        },
+                        "previewSplit": {
+                            "ratios": [0.6, 0.4],
+                            "panels": [{ "pointSize": 18 }]
+                        }
+                    }
+                },
+                {
+                    "id": "tab-2",
+                    "text": "Second\nParagraph",
+                    "cursorPosition": 6,
+                    "layout": {
+                        "lineHeightPercent": 100,
+                        "textAlign": "center"
+                    }
+                }
+            ]
+        });
+        let display_strings = serde_json::json!(["Hello world", "Second\nParagraph"]);
+        font.format_specific.insert(
+            COUNTERPUNCH_TABS_FORMAT_KEY.to_string(),
+            tabs_json.clone(),
+        );
+        font.format_specific.insert(
+            GLYPHS_DISPLAY_STRINGS_KEY.to_string(),
+            display_strings.clone(),
+        );
+
+        // 1. Round-trip through .glyphs: both DisplayStrings and userData["com.counterpunch.tabs"] survive.
+        let glyphs_str = font_to_glyphs_string(&font).expect("font_to_glyphs_string");
+        assert!(
+            glyphs_str.contains("DisplayStrings"),
+            "saved .glyphs must contain DisplayStrings"
+        );
+        assert!(
+            glyphs_str.contains("com.counterpunch.tabs"),
+            "saved .glyphs must contain com.counterpunch.tabs in userData"
+        );
+        let reloaded_glyphs = babelfont::convertors::glyphs3::load_str(&glyphs_str, "test.glyphs".into())
+            .expect("reload saved .glyphs");
+        assert_eq!(
+            reloaded_glyphs.format_specific.get(GLYPHS_DISPLAY_STRINGS_KEY),
+            Some(&display_strings),
+            "DisplayStrings must round-trip in .glyphs"
+        );
+        let reloaded_user_data = reloaded_glyphs
+            .format_specific
+            .get(GLYPHS_USER_DATA_FORMAT_KEY)
+            .and_then(|v| v.as_object())
+            .expect("userData object must exist after .glyphs reload");
+        let reloaded_tabs = reloaded_user_data
+            .get(COUNTERPUNCH_TABS_FORMAT_KEY)
+            .expect("com.counterpunch.tabs must exist in userData");
+        assert_eq!(reloaded_tabs["version"], serde_json::json!(1));
+        assert_eq!(reloaded_tabs["activeTabId"], serde_json::json!("tab-2"));
+        assert_eq!(reloaded_tabs["tabs"][0]["layout"]["paragraphWidth"], serde_json::json!(4200));
+        assert_eq!(
+            reloaded_tabs["tabs"][0]["layout"]["previewSplit"]["panels"][0]["pointSize"],
+            serde_json::json!(18)
+        );
+
+        // 2. Mirroring for UFO writes com.counterpunch.tabs into norad.lib.
+        let prepared_ufo = font_with_mirrored_tabs_for_bag(&font, UFO_LIB_FORMAT_KEY);
+        let ufo_lib = prepared_ufo
+            .format_specific
+            .get(UFO_LIB_FORMAT_KEY)
+            .and_then(|v| v.as_object())
+            .expect("norad.lib object must exist");
+        assert_eq!(ufo_lib.get(COUNTERPUNCH_TABS_FORMAT_KEY), Some(&tabs_json));
     }
 }

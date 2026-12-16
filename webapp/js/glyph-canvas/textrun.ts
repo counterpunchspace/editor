@@ -36,7 +36,6 @@ import {
     userTextBufferHasBeenWritten
 } from './text-buffer-session';
 import {
-    applyLineLayoutToGlyphs,
     computeEmLineHeightUnit,
     computeUsedLineHeight,
     DEFAULT_LINE_HEIGHT_PERCENT,
@@ -44,13 +43,18 @@ import {
     findLineIndexForFontY,
     getShapedGlyphPosition,
     isTextAlign,
+    layoutParagraphsToVisualLines,
     lineBaselineY,
     lineOriginX,
     lineRangeAt,
     normalizeTextNewlines,
     parseLineHeightPercent,
+    parseParagraphWidth,
     splitTextLines,
-    type TextAlign
+    visualLineRangeAt,
+    type ParagraphLayoutInfo,
+    type TextAlign,
+    type VisualLineInfo
 } from './text-run-layout';
 import { textLayoutControls } from './text-layout-controls';
 import { ensureRustKernelReady } from '../rust-kernel';
@@ -72,6 +76,7 @@ export interface ShapedGlyph {
     explicitGlyphName?: string;
     explicitTokenStart?: number;
     explicitTokenEnd?: number;
+    paragraphIndex?: number;
     lineIndex?: number;
     lineOriginX?: number;
     baselineY?: number;
@@ -155,6 +160,11 @@ export class TextRunEditor {
     clusterMap: any[];
     lineHeightPercent: number;
     textAlign: TextAlign;
+    paragraphWidth: number | null;
+    paragraphOriginX: number;
+    visualLines: VisualLineInfo[];
+    paragraphLayouts: ParagraphLayoutInfo[];
+    columnWidth: number;
     layoutVersion: number;
     embeddingLevels: any;
     callbacks: Record<string, Function[]>;
@@ -270,6 +280,11 @@ export class TextRunEditor {
         this.cursorY = 0;
         this.lineHeightPercent = DEFAULT_LINE_HEIGHT_PERCENT;
         this.textAlign = DEFAULT_TEXT_ALIGN;
+        this.paragraphWidth = null;
+        this.paragraphOriginX = 0;
+        this.visualLines = [];
+        this.paragraphLayouts = [];
+        this.columnWidth = 0;
         this.clusterMap = []; // Maps logical char positions to visual glyph info
         this.embeddingLevels = null; // BiDi embedding levels for cursor logic
 
@@ -515,6 +530,7 @@ export class TextRunEditor {
         if (!options?.skipShape) {
             this.relayoutLines();
         }
+        this.call('layoutchanged');
         textLayoutControls.render();
     }
 
@@ -526,7 +542,64 @@ export class TextRunEditor {
         if (!options?.skipShape) {
             this.relayoutLines();
         }
+        this.call('layoutchanged');
         textLayoutControls.render();
+    }
+
+    setParagraphWidth(
+        width: number | null,
+        options?: {
+            originX?: number;
+            skipShape?: boolean;
+            silent?: boolean;
+        }
+    ): void {
+        this.paragraphWidth = parseParagraphWidth(width);
+        if (
+            typeof options?.originX === 'number' &&
+            Number.isFinite(options.originX)
+        ) {
+            this.paragraphOriginX = options.originX;
+        }
+        if (!options?.skipShape) {
+            this.relayoutLines();
+        }
+        if (!options?.silent) {
+            this.call('layoutchanged');
+        }
+    }
+
+    setParagraphColumn(
+        width: number | null,
+        originX: number,
+        options?: { skipShape?: boolean; silent?: boolean }
+    ): void {
+        this.setParagraphWidth(width, {
+            originX,
+            skipShape: options?.skipShape,
+            silent: options?.silent
+        });
+    }
+
+    getEffectiveParagraphColumn(): {
+        left: number;
+        width: number;
+        right: number;
+        isExplicit: boolean;
+    } {
+        const left = Number.isFinite(this.paragraphOriginX)
+            ? this.paragraphOriginX
+            : 0;
+        const width =
+            this.paragraphWidth !== null
+                ? this.paragraphWidth
+                : this.columnWidth;
+        return {
+            left,
+            width,
+            right: left + width,
+            isExplicit: this.paragraphWidth !== null
+        };
     }
 
     getUsedLineHeight(): number {
@@ -537,10 +610,20 @@ export class TextRunEditor {
     }
 
     getLineCount(): number {
+        if (this.visualLines.length > 0) {
+            return this.visualLines.length;
+        }
         return splitTextLines(this.textBuffer || '').length;
     }
 
     getLineRangeAt(position: number) {
+        if (this.visualLines.length > 0) {
+            return visualLineRangeAt(
+                this.visualLines,
+                position,
+                (this.textBuffer || '').length
+            );
+        }
         return lineRangeAt(this.textBuffer || '', position);
     }
 
@@ -888,17 +971,25 @@ export class TextRunEditor {
 
     moveCursorToLineEdge(edge: 'start' | 'end', withSelection: boolean) {
         const line = this.getLineRangeAt(this.cursorPosition);
-        this.applyCursorMove(
-            edge === 'start' ? line.start : line.end,
-            withSelection
-        );
+        let target = edge === 'start' ? line.start : line.end;
+        if (
+            edge === 'end' &&
+            'isWrappedEnd' in line &&
+            line.isWrappedEnd &&
+            target > line.start
+        ) {
+            // Stay visually on the wrapped line rather than jumping to the
+            // start of the following visual line.
+            target = target - 1;
+        }
+        this.applyCursorMove(target, withSelection);
     }
 
     moveCursorVertically(direction: -1 | 1, withSelection: boolean) {
-        const lines = splitTextLines(this.textBuffer || '');
+        const lineCount = this.getLineCount();
         const currentLine = this.getLineRangeAt(this.cursorPosition);
         const nextIndex = currentLine.lineIndex + direction;
-        if (nextIndex < 0 || nextIndex >= lines.length) {
+        if (nextIndex < 0 || nextIndex >= lineCount) {
             return;
         }
         const target = this.getGlyphIndexAtClick(
@@ -1618,10 +1709,12 @@ export class TextRunEditor {
         }
         this.updateCursorVisualPosition();
 
-        // If text is now empty, reset cursor to origin
+        // If text is now empty, reset cursor to the paragraph column edge
         if (this.textBuffer.length === 0) {
             this.cursorPosition = 0;
-            this.cursorX = 0;
+            this.cursorX =
+                this.paragraphOriginX +
+                lineOriginX(this.textAlign, 0, this.paragraphWidth ?? 0);
             this.cursorY = 0;
         }
 
@@ -1632,8 +1725,22 @@ export class TextRunEditor {
         this.clusterMap = [];
         this.layoutVersion++;
 
-        const lines = splitTextLines(this.textBuffer || '');
         const usedLineHeight = this.getUsedLineHeight();
+        const visualLines =
+            this.visualLines.length > 0
+                ? this.visualLines
+                : splitTextLines(this.textBuffer || '').map((line) => ({
+                      lineIndex: line.lineIndex,
+                      paragraphIndex: line.lineIndex,
+                      start: line.start,
+                      end: line.end,
+                      newlineIndex: line.newlineIndex,
+                      isWrappedEnd: false,
+                      width: 0,
+                      inkWidth: 0,
+                      originX: this.paragraphOriginX,
+                      baselineY: lineBaselineY(line.lineIndex, usedLineHeight)
+                  }));
         const glyphsByLine = new Map<number, ShapedGlyph[]>();
         const glyphIndexByRef = new Map<ShapedGlyph, number>();
         const shapedGlyphs = this.shapedGlyphs || [];
@@ -1646,28 +1753,31 @@ export class TextRunEditor {
             glyphsByLine.set(lineIndex, lineGlyphs);
         }
 
-        const lineWidths = lines.map((_, lineIndex) => {
+        const lineWidths = visualLines.map((_, lineIndex) => {
             const lineGlyphs = glyphsByLine.get(lineIndex) || [];
             return lineGlyphs.reduce((sum, glyph) => sum + (glyph.ax || 0), 0);
         });
-        const maxWidth = lineWidths.reduce(
-            (max, width) => Math.max(max, width),
-            0
-        );
+        const fallbackMaxWidth =
+            this.paragraphWidth !== null
+                ? this.paragraphWidth
+                : lineWidths.reduce((max, width) => Math.max(max, width), 0);
 
         console.log('=== Building Cluster Map ===');
         console.log('Text buffer:', this.textBuffer);
 
-        for (const line of lines) {
+        for (const line of visualLines) {
             const lineGlyphs = glyphsByLine.get(line.lineIndex) || [];
             const baselineY = lineBaselineY(line.lineIndex, usedLineHeight);
             const originX =
                 lineGlyphs[0]?.lineOriginX ??
-                lineOriginX(
-                    this.textAlign,
-                    lineWidths[line.lineIndex] ?? 0,
-                    maxWidth
-                );
+                (Number.isFinite(line.originX)
+                    ? line.originX
+                    : this.paragraphOriginX +
+                      lineOriginX(
+                          this.textAlign,
+                          lineWidths[line.lineIndex] ?? 0,
+                          fallbackMaxWidth
+                      ));
             const clusterValues = new Set<number>();
             for (const glyph of lineGlyphs) {
                 clusterValues.add(glyph.cl || 0);
@@ -1775,8 +1885,13 @@ export class TextRunEditor {
 
     updateCursorVisualPosition() {
         // Calculate the visual X position of the cursor based on logical position
-        this.cursorX = 0;
         const caretLine = this.getLineRangeAt(this.cursorPosition);
+        this.cursorX =
+            'originX' in caretLine &&
+            typeof caretLine.originX === 'number' &&
+            Number.isFinite(caretLine.originX)
+                ? caretLine.originX
+                : this.paragraphOriginX;
         this.cursorY = lineBaselineY(
             caretLine.lineIndex,
             this.getUsedLineHeight()
@@ -2274,6 +2389,7 @@ export class TextRunEditor {
             this.bidiRuns = [];
             this.explicitGlyphTokens = [];
             this.intrinsicGlyphAdvances.clear();
+            this.applyMultilineLayout();
             this.buildClusterMap();
             this.updateCursorVisualPosition();
             this.call('render');
@@ -2507,8 +2623,9 @@ export class TextRunEditor {
 
         this.shapedGlyphs = this.explicitGlyphTokens.map((token) => {
             const glyph = this.buildExplicitTokenGlyph(token);
-            const line = this.getLineRangeAt(token.start);
-            glyph.lineIndex = line.lineIndex;
+            const para = lineRangeAt(this.textBuffer || '', token.start);
+            glyph.paragraphIndex = para.lineIndex;
+            glyph.lineIndex = para.lineIndex;
             return glyph;
         });
         this.glyphNameBuffer = this.explicitGlyphTokens.map(
@@ -3595,13 +3712,20 @@ export class TextRunEditor {
     }
 
     applyMultilineLayout() {
-        const lines = splitTextLines(this.textBuffer || '');
-        applyLineLayoutToGlyphs(
+        const result = layoutParagraphsToVisualLines(
+            this.textBuffer || '',
             this.shapedGlyphs,
-            lines.length,
-            this.getUsedLineHeight(),
-            this.textAlign
+            {
+                paragraphWidth: this.paragraphWidth,
+                paragraphOriginX: this.paragraphOriginX,
+                usedLineHeight: this.getUsedLineHeight(),
+                align: this.textAlign,
+                isPositionRTL: (pos) => this.isPositionRTL(pos)
+            }
         );
+        this.visualLines = result.visualLines;
+        this.paragraphLayouts = result.paragraphs;
+        this.columnWidth = result.columnWidth;
     }
 
     shapeLines(hbFont: any) {
@@ -3611,8 +3735,15 @@ export class TextRunEditor {
         this.shapedGlyphs =
             this.mergeExplicitGlyphTokensIntoShapedGlyphs(allGlyphs);
         for (const glyph of this.shapedGlyphs) {
-            if (glyph.lineIndex === undefined) {
-                glyph.lineIndex = this.getLineRangeAt(glyph.cl || 0).lineIndex;
+            if (glyph.paragraphIndex === undefined) {
+                const paraIndex = lineRangeAt(
+                    this.textBuffer || '',
+                    glyph.cl || 0
+                ).lineIndex;
+                glyph.paragraphIndex = paraIndex;
+                if (glyph.lineIndex === undefined) {
+                    glyph.lineIndex = paraIndex;
+                }
             }
         }
         this.bidiRuns = allBidiRuns;
@@ -3655,6 +3786,7 @@ export class TextRunEditor {
                       displayRange.end
                   );
             for (const glyph of lineGlyphs) {
+                glyph.paragraphIndex = line.lineIndex;
                 glyph.lineIndex = line.lineIndex;
             }
             allGlyphs.push(...lineGlyphs);

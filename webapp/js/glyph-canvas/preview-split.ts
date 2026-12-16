@@ -278,54 +278,137 @@ export class PreviewSplitController {
             textLayoutControls.syncPreviewSplitButton();
             return;
         }
+        this.applyState(saved, { persistLocalStorage: false, notify: false });
+    }
+
+    /** Export the current preview split levels, flex ratios, and point sizes. */
+    exportState(): SavedPreviewSplitState | null {
+        if (this.state.kind === 'single') {
+            return null;
+        }
         const upm = window.currentFontModel?.upm;
         const unitScale = getScreenUnitScale();
-        this.lastResolvedUpm =
-            typeof upm === 'number' && Number.isFinite(upm) && upm > 0
-                ? upm
-                : null;
+        const pt1 =
+            Math.round(
+                viewportScaleToPointSize(
+                    this.state.panel1.viewport.scale,
+                    upm,
+                    unitScale
+                ) * 10
+            ) / 10;
+        if (this.state.kind === 'split-2') {
+            const sum = this.state.ratio0 + this.state.ratio1;
+            const r0 =
+                sum > 0 ? this.state.ratio0 / sum : DEFAULT_SPLIT_2_RATIOS[0];
+            const r1 =
+                sum > 0 ? this.state.ratio1 / sum : DEFAULT_SPLIT_2_RATIOS[1];
+            return {
+                ratios: [r0, r1],
+                pointSizes: [pt1]
+            };
+        }
+        const pt2 =
+            Math.round(
+                viewportScaleToPointSize(
+                    this.state.panel2.viewport.scale,
+                    upm,
+                    unitScale
+                ) * 10
+            ) / 10;
+        const sum = this.state.ratio0 + this.state.ratio1 + this.state.ratio2;
+        const r0 =
+            sum > 0 ? this.state.ratio0 / sum : DEFAULT_SPLIT_3_RATIOS[0];
+        const r1 =
+            sum > 0 ? this.state.ratio1 / sum : DEFAULT_SPLIT_3_RATIOS[1];
+        const r2 =
+            sum > 0 ? this.state.ratio2 / sum : DEFAULT_SPLIT_3_RATIOS[2];
+        return {
+            ratios: [r0, r1, r2],
+            pointSizes: [pt1, pt2]
+        };
+    }
 
-        const scale1 = clamp(
-            pointSizeToViewportScale(saved.pointSizes[0], upm, unitScale),
-            MIN_PREVIEW_VIEWPORT_SCALE,
-            MAX_VIEWPORT_SCALE
-        );
-        const panel1 = this.createPreviewPanel(1, scale1);
-        this.host.container.append(panel1.divider, panel1.root);
+    /** Replace the open preview split panels with `saved` (or single panel if null). */
+    applyState(
+        saved: SavedPreviewSplitState | null,
+        options?: { persistLocalStorage?: boolean; notify?: boolean }
+    ): void {
+        if (this.state.kind === 'split-3') {
+            this.state.panel2.divider.remove();
+            this.state.panel2.root.remove();
+        }
+        if (this.state.kind !== 'single') {
+            this.state.panel1.divider.remove();
+            this.state.panel1.root.remove();
+        }
+        this.state = { kind: 'single' };
 
-        if (saved.ratios.length === 3 && saved.pointSizes.length === 2) {
-            const scale2 = clamp(
-                pointSizeToViewportScale(saved.pointSizes[1], upm, unitScale),
+        if (saved) {
+            const upm = window.currentFontModel?.upm;
+            const unitScale = getScreenUnitScale();
+            this.lastResolvedUpm =
+                typeof upm === 'number' && Number.isFinite(upm) && upm > 0
+                    ? upm
+                    : null;
+
+            const scale1 = clamp(
+                pointSizeToViewportScale(saved.pointSizes[0], upm, unitScale),
                 MIN_PREVIEW_VIEWPORT_SCALE,
                 MAX_VIEWPORT_SCALE
             );
-            const panel2 = this.createPreviewPanel(2, scale2);
-            this.host.container.append(panel2.divider, panel2.root);
-            if (panel1.addButton) {
-                panel1.addButton.hidden = true;
+            const panel1 = this.createPreviewPanel(1, scale1);
+            this.host.container.append(panel1.divider, panel1.root);
+
+            if (saved.ratios.length === 3 && saved.pointSizes.length === 2) {
+                const scale2 = clamp(
+                    pointSizeToViewportScale(
+                        saved.pointSizes[1],
+                        upm,
+                        unitScale
+                    ),
+                    MIN_PREVIEW_VIEWPORT_SCALE,
+                    MAX_VIEWPORT_SCALE
+                );
+                const panel2 = this.createPreviewPanel(2, scale2);
+                this.host.container.append(panel2.divider, panel2.root);
+                if (panel1.addButton) {
+                    panel1.addButton.hidden = true;
+                }
+                this.state = {
+                    kind: 'split-3',
+                    panel1,
+                    panel2,
+                    ratio0: saved.ratios[0],
+                    ratio1: saved.ratios[1],
+                    ratio2: saved.ratios[2]
+                };
+            } else {
+                this.state = {
+                    kind: 'split-2',
+                    panel1,
+                    ratio0: saved.ratios[0],
+                    ratio1: saved.ratios[1]
+                };
             }
-            this.state = {
-                kind: 'split-3',
-                panel1,
-                panel2,
-                ratio0: saved.ratios[0],
-                ratio1: saved.ratios[1],
-                ratio2: saved.ratios[2]
-            };
-        } else {
-            this.state = {
-                kind: 'split-2',
-                panel1,
-                ratio0: saved.ratios[0],
-                ratio1: saved.ratios[1]
-            };
         }
 
         this.applyFlexLayout();
         this.syncPointSizeInputs();
+        if (options?.persistLocalStorage !== false) {
+            savePreviewSplitState(saved);
+        }
         textLayoutControls.syncPreviewSplitButton();
         this.host.onResize();
         this.host.render();
+        if (options?.notify) {
+            this.notifyChanged();
+        }
+    }
+
+    private notifyChanged(): void {
+        if (typeof window !== 'undefined' && window.dispatchEvent) {
+            window.dispatchEvent(new CustomEvent('previewSplitChanged'));
+        }
     }
 
     getState(): PreviewSplitState {
@@ -579,39 +662,8 @@ export class PreviewSplitController {
     }
 
     private persistState(): void {
-        const upm = window.currentFontModel?.upm;
-        const unitScale = getScreenUnitScale();
-        if (this.state.kind === 'single') {
-            savePreviewSplitState(null);
-            return;
-        }
-        const pt1 =
-            Math.round(
-                viewportScaleToPointSize(
-                    this.state.panel1.viewport.scale,
-                    upm,
-                    unitScale
-                ) * 10
-            ) / 10;
-        if (this.state.kind === 'split-2') {
-            savePreviewSplitState({
-                ratios: [this.state.ratio0, this.state.ratio1],
-                pointSizes: [pt1]
-            });
-            return;
-        }
-        const pt2 =
-            Math.round(
-                viewportScaleToPointSize(
-                    this.state.panel2.viewport.scale,
-                    upm,
-                    unitScale
-                ) * 10
-            ) / 10;
-        savePreviewSplitState({
-            ratios: [this.state.ratio0, this.state.ratio1, this.state.ratio2],
-            pointSizes: [pt1, pt2]
-        });
+        savePreviewSplitState(this.exportState());
+        this.notifyChanged();
     }
 
     private resyncScalesForCurrentFontUpm(): void {

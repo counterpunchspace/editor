@@ -119,6 +119,7 @@ import {
     isStartupStateReady,
     resetStartupStateReady
 } from './state-restore';
+import { readTabsFromFontFormatSpecific } from './glyph-canvas/editor-tabs';
 import {
     decodeFeatures,
     formatUrl,
@@ -955,6 +956,7 @@ export class OpenedFont {
     private async saveToSource(options?: {
         stripOwned?: (fontJson: unknown) => unknown;
     }): Promise<void> {
+        window.glyphCanvas?.editorTabs?.flushToFont?.({ force: true });
         const folderFormat = folderSourceFormatForPath(this.path);
         if (folderFormat) {
             await this.saveFolderSource(folderFormat, options);
@@ -3664,6 +3666,18 @@ class FontManager {
             const urlText = readUrlState().text;
             if (urlText) return urlText;
             if (readUrlState().sparse === true) return '';
+            const loadedTabs = readTabsFromFontFormatSpecific(
+                this.currentFont?.babelfontData?.format_specific as
+                    Record<string, unknown> | undefined,
+                ''
+            );
+            if (loadedTabs.source !== 'default') {
+                const activeTab =
+                    loadedTabs.doc.tabs.find(
+                        (t) => t.id === loadedTabs.doc.activeTabId
+                    ) ?? loadedTabs.doc.tabs[0];
+                if (activeTab?.text) return activeTab.text;
+            }
             const stateText = window.stateManager?.editor_text_buffer;
             if (stateText) return stateText;
         }

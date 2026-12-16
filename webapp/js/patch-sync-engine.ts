@@ -412,7 +412,9 @@ const NON_UNDO_COMPILE_CHANGE_SOURCES = new Set<string>([
     'remote-cascade-preview',
     'cloud-room-layout',
     'cloud-font-deps',
-    'cloud-catalog'
+    'cloud-catalog',
+    'editor-tabs',
+    'editor-tabs-passive'
 ]);
 
 /** A resident document as it was before a catch-up applied. */
@@ -6604,6 +6606,65 @@ export class PatchSyncEngine {
                 fontRecord.format_specific = nextFormat;
             else delete fontRecord.format_specific;
         }
+    }
+    /**
+     * Persist editor tabs (`com.counterpunch.tabs`) and lean Glyphs
+     * `DisplayStrings` (`com.schriftgestalt.Glyphs.displayStrings`) into
+     * `font-core` `format_specific` without polluting undo history or
+     * invalidating compile caches.
+     */
+    syncEditorTabsFormatSpecific(
+        tabsDoc: Record<string, unknown>,
+        displayStrings: string[],
+        options?: { markDirty?: boolean }
+    ): void {
+        if (
+            this._tx.kind === 'open' ||
+            this._suppressRecording ||
+            this._isSyncing
+        ) {
+            return;
+        }
+        if (!this._docView()) this._ensureDoc();
+        const fontRecord = this._docView() as Record<string, unknown>;
+        const existingFormat =
+            fontRecord.format_specific &&
+            typeof fontRecord.format_specific === 'object' &&
+            !Array.isArray(fontRecord.format_specific)
+                ? (fontRecord.format_specific as Record<string, unknown>)
+                : {};
+        const tabsKey = 'com.counterpunch.tabs';
+        const displayStringsKey = 'com.schriftgestalt.Glyphs.displayStrings';
+        const compileChangeSource =
+            options?.markDirty === true ? 'editor-tabs' : 'editor-tabs-passive';
+        const operations: TransactionBufferedOperation[] = [];
+        if (!this._isDeepEqual(existingFormat[tabsKey], tabsDoc)) {
+            operations.push({
+                op: 'set',
+                path: ['format_specific', tabsKey],
+                oldValue: existingFormat[tabsKey],
+                newValue: cloneHistoryValue(tabsDoc),
+                compileChangeSource,
+                compileEditType: null
+            });
+        }
+        if (
+            !this._isDeepEqual(
+                existingFormat[displayStringsKey],
+                displayStrings
+            )
+        ) {
+            operations.push({
+                op: 'set',
+                path: ['format_specific', displayStringsKey],
+                oldValue: existingFormat[displayStringsKey],
+                newValue: cloneHistoryValue(displayStrings),
+                compileChangeSource,
+                compileEditType: null
+            });
+        }
+        if (!operations.length) return;
+        this._queueOrCommitOperations(operations, 'Update editor tabs');
     }
     /**
      * Write font-deps and send the delta with collaboration metadata. Peers
@@ -16740,7 +16801,14 @@ export class PatchSyncEngine {
             );
         }
         this._flushDestroyedGlyphDocs();
-        this._onDirty?.();
+        const isPassiveMetadataCommit =
+            effectiveOperations.length > 0 &&
+            effectiveOperations.every(
+                (op) => op.compileChangeSource === 'editor-tabs-passive'
+            );
+        if (!isPassiveMetadataCommit) {
+            this._onDirty?.();
+        }
         if (this._liveBurstDrawings.size > 0 && !this._isApplyingRemote) {
             this._finalizeLiveBursts(
                 changeLogEntries

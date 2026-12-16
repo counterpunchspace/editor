@@ -15,7 +15,15 @@ import { FeaturesManager } from './glyph-canvas/features';
 import { TextRunEditor } from './glyph-canvas/textrun';
 import { userTextBufferHasBeenWritten } from './glyph-canvas/text-buffer-session';
 import { lineBaselineY } from './glyph-canvas/text-run-layout';
+import {
+    computeDraggedParagraphColumn,
+    computeVisibleParagraphWidthHandles,
+    hitTestParagraphWidthHandles,
+    type ParagraphWidthHandleSide,
+    type VisibleParagraphWidthHandle
+} from './glyph-canvas/paragraph-width-handles';
 import { textLayoutControls } from './glyph-canvas/text-layout-controls';
+import { EditorTabsController } from './glyph-canvas/editor-tabs';
 import { PreviewSplitController } from './glyph-canvas/preview-split';
 import {
     MAX_VIEWPORT_SCALE,
@@ -536,6 +544,7 @@ class GlyphCanvas {
     canvasStage: HTMLElement | null = null;
     canvas: HTMLCanvasElement | null = null;
     previewSplit: PreviewSplitController | null = null;
+    editorTabs: EditorTabsController | null = null;
     previewChromeOpacity: number = 1;
     previewViewportGuide: ViewportFrame | null = null;
     ctx: CanvasRenderingContext2D | null = null;
@@ -1123,6 +1132,20 @@ class GlyphCanvas {
     textModeKerningOverlayCache: TextModeKerningOverlayCache | null = null;
     /** The pointer is over the kerning handle on the text caret. */
     textModeKerningHandleHovered = false;
+    /** The pointer is over a paragraph column width handle. */
+    paragraphWidthHandleHovered: {
+        paragraphIndex: number;
+        side: ParagraphWidthHandleSide;
+    } | null = null;
+    /** Active drag of a paragraph column width handle (left or right side). */
+    paragraphWidthHandleDrag: {
+        paragraphIndex: number;
+        side: ParagraphWidthHandleSide;
+        startClientX: number;
+        startLeft: number;
+        startWidth: number;
+        moved: boolean;
+    } | null = null;
     /** A drag of the kerning handle: value = start value ± pointer travel. */
     textModeKerningHandleDrag: {
         startClientX: number;
@@ -1724,6 +1747,7 @@ class GlyphCanvas {
         this.propertyPanel = createCanvasEl('div', 'glyph-property-panel');
         this.primarySlot.appendChild(this.propertyPanel);
         this.previewSplit = new PreviewSplitController(this);
+        this.editorTabs = new EditorTabsController(this);
         this.outlineEditor.canvas = this.canvas;
         this.syncCanvasBackingStore();
         const cutout = this.getCanvasCutoutFrame();
@@ -1752,6 +1776,16 @@ class GlyphCanvas {
         });
         window.addEventListener(PATH_FILL_OPACITY_CHANGED_EVENT, () => {
             this.render();
+        });
+        window.addEventListener('previewSplitChanged', () => {
+            if (isStartupStateReady()) {
+                this.editorTabs?.onUserTabContentOrLayoutChanged();
+            }
+        });
+        window.addEventListener('glyphCanvasViewportChanged', () => {
+            if (isStartupStateReady()) {
+                this.editorTabs?.onUserViewportChanged();
+            }
         });
         // Initial render
         this.previewSplit?.restore();
@@ -2975,6 +3009,14 @@ class GlyphCanvas {
         );
         this.textRunEditor!.on('textchanged', () => {
             this.onTextChange();
+            if (isStartupStateReady()) {
+                this.editorTabs?.onUserTabContentOrLayoutChanged();
+            }
+        });
+        this.textRunEditor!.on('layoutchanged', () => {
+            if (isStartupStateReady()) {
+                this.editorTabs?.onUserTabContentOrLayoutChanged();
+            }
         });
         this.textRunEditor!.on('render', () => {
             if (this.outlineEditor.active) {
@@ -3194,6 +3236,12 @@ class GlyphCanvas {
         }
         // Check for double-click
         if (e.detail === 2) {
+            if (
+                !this.outlineEditor.active &&
+                this.resetParagraphWidthOnHandleDoubleClick()
+            ) {
+                return;
+            }
             // In outline editor mode with drawing selected
             const doubleClickHandled = this.outlineEditor.onDoubleClick(e);
             if (doubleClickHandled) {
@@ -3210,6 +3258,15 @@ class GlyphCanvas {
                 return;
             }
         }
+        // Paragraph column width handles are canvas/view layout controls, so
+        // grab them before text clicks (and even for read-only viewers).
+        if (
+            !this.outlineEditor.active &&
+            e.button === 0 &&
+            !e.shiftKey &&
+            this.beginParagraphWidthHandleDrag(e)
+        )
+            return;
         // Viewer / sparse-hidden-glyph lock: still allow double-click to
         // select a glyph. Block only mutating click paths.
         if (window.cloudPlugin?.canMutateCurrentAsset?.() === false) return;
@@ -3281,6 +3338,9 @@ class GlyphCanvas {
             // The document listener of the drag moves the handle.
             return;
         }
+        if (this.paragraphWidthHandleDrag) {
+            return;
+        }
         this.outlineEditor.onMouseMove(e);
         if (this.outlineEditor.draggingSomething) {
             this.isDraggingCanvas = false;
@@ -3342,8 +3402,13 @@ class GlyphCanvas {
             !this.textModeKerningHandleDrag &&
             this.textModeKerningHandleHovered;
         if (hadKerningHandleHover) this.textModeKerningHandleHovered = false;
+        const hadParagraphHandleHover =
+            !this.paragraphWidthHandleDrag &&
+            this.paragraphWidthHandleHovered !== null;
+        if (hadParagraphHandleHover) this.paragraphWidthHandleHovered = null;
         // Re-render only if there was a hover state to clear
-        if (hadHover || hadKerningHandleHover) this.render();
+        if (hadHover || hadKerningHandleHover || hadParagraphHandleHover)
+            this.render();
     }
     private clearOutlineHoverState(): boolean {
         const hadHover =
@@ -3412,6 +3477,7 @@ class GlyphCanvas {
         this._pendingWheelEvent = null;
         if (!this.measurementTool.shouldBlockHitDetection()) {
             this.outlineEditor.performHitDetection(wheelEvent as any);
+            this.updateParagraphWidthHandleHover();
             this.updateHoveredGlyph(true);
             this.updateCursorStyle(wheelEvent as any);
         }
@@ -3420,6 +3486,7 @@ class GlyphCanvas {
     onMouseMoveHover(e: MouseEvent): void {
         if (this.isSelectingText) return;
         if (this.textModeKerningHandleDrag) return;
+        if (this.paragraphWidthHandleDrag) return;
         if (this.outlineEditor.draggingSomething) return; // Don't detect hover while dragging
         // Focus events are unreliable on Cmd+Tab; re-sync from hasFocus() here.
         this.syncBrowserWindowActiveState();
@@ -3427,7 +3494,9 @@ class GlyphCanvas {
         // (covers synthetic Meta keydowns that never receive a keyup).
         this.noteModifierPointerOrKeyEvent(e);
         this.updateMouseCanvasPositionAndHitTest(e);
-        if (this.updateTextModeKerningHandleHover()) this.render();
+        const kerningHoverChanged = this.updateTextModeKerningHandleHover();
+        const paragraphHoverChanged = this.updateParagraphWidthHandleHover();
+        if (kerningHoverChanged || paragraphHoverChanged) this.render();
         // Update cursor style based on position (after updating hover states)
         this.updateCursorStyle(e);
         // Re-render when auxiliary overlays depend on the pointer position.
@@ -3468,8 +3537,12 @@ class GlyphCanvas {
             this.outlineEditor.cursorStyle();
             return;
         }
-        // The kerning handle on the caret drags sideways.
-        if (this.textModeKerningHandleHovered) {
+        // The kerning handle on the caret and paragraph width handles drag sideways.
+        if (
+            this.textModeKerningHandleHovered ||
+            this.paragraphWidthHandleHovered !== null ||
+            this.paragraphWidthHandleDrag !== null
+        ) {
             this.canvas!.style.cursor = 'ew-resize';
             return;
         }
@@ -3483,6 +3556,16 @@ class GlyphCanvas {
         else this.canvas!.style.cursor = 'default';
     }
     updateHoveredGlyph(skipRender: boolean = false): void {
+        if (
+            this.paragraphWidthHandleDrag !== null ||
+            this.hitTestParagraphWidthHandleAtPointer() !== null
+        ) {
+            if (this.outlineEditor.hoveredGlyphIndex !== -1) {
+                this.outlineEditor.hoveredGlyphIndex = -1;
+                if (!skipRender) this.render();
+            }
+            return;
+        }
         if (this.stackPreviewAnimator.shouldRenderStackPreview()) {
             const hoveredDrawingTreeIndex =
                 this.renderer?.hitTestStackPreviewDrawing(
@@ -4186,12 +4269,20 @@ class GlyphCanvas {
         this.outlineEditor.glyphStack = '';
         this.outlineEditor.clearState();
         this.outlineEditor.clearDrawingSelectionStateCache();
+        this.endParagraphWidthHandleDrag();
+        this.paragraphWidthHandleHovered = null;
+        this.editorTabs?.cancelPendingSync();
         if (this.textRunEditor) {
             this.textRunEditor.selectedGlyphIndex = -1;
             this.textRunEditor.cursorPosition = 0;
             this.textRunEditor.selectedStationId = null;
             this.textRunEditor.selectionStart = null;
             this.textRunEditor.selectionEnd = null;
+            this.textRunEditor.paragraphWidth = null;
+            this.textRunEditor.paragraphOriginX = 0;
+            this.textRunEditor.visualLines = [];
+            this.textRunEditor.paragraphLayouts = [];
+            this.textRunEditor.columnWidth = 0;
             // Clear shaping state so the compile fallback chain doesn't feed
             // stale glyph names from the previous font into a new empty font,
             // which would cause a Rust panic. The text buffer and glyph name
@@ -8891,6 +8982,145 @@ class GlyphCanvas {
         document.removeEventListener(
             'mouseup',
             this.boundTextModeKerningHandleMouseUp
+        );
+    }
+    /**
+     * Paragraph column width handles sit slightly above each paragraph in text
+     * mode and slide down inside the visible viewport margin frame.
+     */
+    getVisibleParagraphWidthHandles(): VisibleParagraphWidthHandle[] {
+        if (
+            !this.textRunEditor ||
+            !this.viewportManager ||
+            this.outlineEditor.active ||
+            this.outlineEditor.isPreviewMode ||
+            this.featureChangeAnimator?.isActive() ||
+            this.measurementTool.shouldDrawTextModeMeasurements() ||
+            this.stackPreviewAnimator?.shouldRenderStackPreview()
+        ) {
+            return [];
+        }
+        const column = this.textRunEditor.getEffectiveParagraphColumn();
+        const metricsBand = this.getTextModeVerticalMetricsBand();
+        const frame = this.getCanvasContentFrame();
+        return computeVisibleParagraphWidthHandles({
+            paragraphs: this.textRunEditor.paragraphLayouts,
+            columnLeft: column.left,
+            columnRight: column.right,
+            usedLineHeight: this.textRunEditor.getUsedLineHeight(),
+            highestMetricY: metricsBand.highest,
+            lowestMetricY: metricsBand.lowest,
+            viewport: this.viewportManager,
+            contentFrame: frame,
+            isExplicitWidth: column.isExplicit
+        });
+    }
+    private hitTestParagraphWidthHandleAtPointer(): VisibleParagraphWidthHandle | null {
+        const handles = this.getVisibleParagraphWidthHandles();
+        if (handles.length === 0) return null;
+        return hitTestParagraphWidthHandles(handles, this.mouseX, this.mouseY);
+    }
+    private updateParagraphWidthHandleHover(): boolean {
+        const hit = this.paragraphWidthHandleDrag
+            ? {
+                  paragraphIndex: this.paragraphWidthHandleDrag.paragraphIndex,
+                  side: this.paragraphWidthHandleDrag.side
+              }
+            : this.hitTestParagraphWidthHandleAtPointer();
+        const next = hit
+            ? { paragraphIndex: hit.paragraphIndex, side: hit.side }
+            : null;
+        const prev = this.paragraphWidthHandleHovered;
+        if (
+            prev?.paragraphIndex === next?.paragraphIndex &&
+            prev?.side === next?.side
+        ) {
+            return false;
+        }
+        this.paragraphWidthHandleHovered = next;
+        return true;
+    }
+    private resetParagraphWidthOnHandleDoubleClick(): boolean {
+        const hit = this.hitTestParagraphWidthHandleAtPointer();
+        if (!hit || !this.textRunEditor) return false;
+        if (this.textRunEditor.paragraphWidth === null) return true;
+        this.textRunEditor.setParagraphWidth(null);
+        this.updateParagraphWidthHandleHover();
+        this.updateCursorStyle();
+        this.render();
+        return true;
+    }
+    private beginParagraphWidthHandleDrag(e: MouseEvent): boolean {
+        const hit = this.hitTestParagraphWidthHandleAtPointer();
+        if (!hit || !this.textRunEditor || !this.viewportManager) return false;
+        const column = this.textRunEditor.getEffectiveParagraphColumn();
+        if (!(column.width > 0)) return false;
+        this.paragraphWidthHandleDrag = {
+            paragraphIndex: hit.paragraphIndex,
+            side: hit.side,
+            startClientX: e.clientX,
+            startLeft: column.left,
+            startWidth: column.width,
+            moved: false
+        };
+        this.paragraphWidthHandleHovered = {
+            paragraphIndex: hit.paragraphIndex,
+            side: hit.side
+        };
+        document.addEventListener(
+            'mousemove',
+            this.boundParagraphWidthHandleMouseMove
+        );
+        document.addEventListener(
+            'mouseup',
+            this.boundParagraphWidthHandleMouseUp
+        );
+        this.canvas!.style.cursor = 'ew-resize';
+        this.render();
+        return true;
+    }
+    private boundParagraphWidthHandleMouseMove = (e: MouseEvent): void => {
+        const drag = this.paragraphWidthHandleDrag;
+        if (!drag || !this.textRunEditor || !this.viewportManager) return;
+        const deltaFontX =
+            (e.clientX - drag.startClientX) / this.viewportManager.scale;
+        if (!drag.moved && Math.abs(e.clientX - drag.startClientX) < 1) {
+            return;
+        }
+        drag.moved = true;
+        const next = computeDraggedParagraphColumn({
+            side: drag.side,
+            startLeft: drag.startLeft,
+            startWidth: drag.startWidth,
+            deltaFontX,
+            upm: window.currentFontModel?.upm
+        });
+        this.textRunEditor.setParagraphColumn(next.width, next.left, {
+            silent: true
+        });
+    };
+    private boundParagraphWidthHandleMouseUp = (e: MouseEvent): void => {
+        const drag = this.paragraphWidthHandleDrag;
+        if (!drag) return;
+        const didMove = drag.moved;
+        this.endParagraphWidthHandleDrag();
+        if (didMove) {
+            this.textRunEditor?.call('layoutchanged');
+        }
+        this.updateParagraphWidthHandleHover();
+        this.updateCursorStyle(e);
+        this.render();
+    };
+    private endParagraphWidthHandleDrag(): void {
+        if (!this.paragraphWidthHandleDrag) return;
+        this.paragraphWidthHandleDrag = null;
+        document.removeEventListener(
+            'mousemove',
+            this.boundParagraphWidthHandleMouseMove
+        );
+        document.removeEventListener(
+            'mouseup',
+            this.boundParagraphWidthHandleMouseUp
         );
     }
     getTextModeKerningOverlayState(): TextModeKerningOverlay | null {

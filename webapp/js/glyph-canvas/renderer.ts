@@ -252,6 +252,7 @@ export interface RendererThemePalette {
     accentGreen: string;
     accentRed: string;
     accentMagenta: string;
+    accentCyan: string;
     kerningAccentFirst: string;
     kerningAccentSecond: string;
 }
@@ -314,6 +315,7 @@ export class GlyphCanvasRenderer {
             accentGreen: read('--accent-green'),
             accentRed: read('--accent-red'),
             accentMagenta: read('--accent-magenta'),
+            accentCyan: read('--accent-cyan') || read('--accent-yellow'),
             kerningAccentFirst: read('--kerning-accent-first'),
             kerningAccentSecond: read('--kerning-accent-second')
         };
@@ -584,6 +586,7 @@ export class GlyphCanvasRenderer {
             // Draw cursor
             this.drawCursor();
             this.drawTextModeKerningHandle();
+            this.drawParagraphWidthHandles();
             this.ctx.restore();
             // Draw UI overlay (zoom level, etc.)
             this.drawUIOverlay();
@@ -5408,6 +5411,91 @@ export class GlyphCanvasRenderer {
             fillColor,
             APP_SETTINGS.OUTLINE_EDITOR.NODE_CHROME_STROKE_WIDTH * invScale
         );
+        this.ctx.restore();
+    }
+    /**
+     * Paragraph column width handles sit slightly above each paragraph and
+     * slide down inside the visible viewport margin frame.
+     */
+    private drawParagraphWidthHandles(): void {
+        const handles = this.glyphCanvas.getVisibleParagraphWidthHandles?.();
+        if (!handles || handles.length === 0) return;
+        const chromeOpacity = this.glyphCanvas.previewChromeOpacity ?? 1;
+        if (chromeOpacity <= 0) return;
+
+        const invScale = this.chromeInvScale();
+        const palette = this.getActiveThemePalette();
+        const drag = this.glyphCanvas.paragraphWidthHandleDrag;
+        const hovered = this.glyphCanvas.paragraphWidthHandleHovered;
+        const isAnyActive = drag !== null || hovered !== null;
+        const isExplicit = this.textRunEditor.paragraphWidth !== null;
+        const baseAccent =
+            isAnyActive || isExplicit
+                ? palette.accentCyan
+                : palette.textSecondary;
+        const fillAlpha =
+            APP_SETTINGS.OUTLINE_EDITOR.SIDEBEARING_HANDLE_FILL_ALPHA;
+        const strokeWidth =
+            APP_SETTINGS.OUTLINE_EDITOR.NODE_CHROME_STROKE_WIDTH * invScale;
+
+        this.ctx.save();
+        if (chromeOpacity < 1) {
+            this.ctx.globalAlpha *= chromeOpacity;
+        }
+
+        // Draw subtle dashed vertical column boundaries while hovering or
+        // dragging either paragraph width handle so both edges stay visible.
+        if (isAnyActive) {
+            this.ctx.save();
+            this.ctx.strokeStyle = withColorAlpha(palette.accentCyan, 0.45);
+            this.ctx.lineWidth = 1 * invScale;
+            this.ctx.setLineDash([4 * invScale, 4 * invScale]);
+            this.ctx.beginPath();
+            for (let i = 0; i < handles.length; i++) {
+                const handle = handles[i];
+                this.ctx.moveTo(handle.x, handle.y);
+                this.ctx.lineTo(handle.x, handle.bottomFontY);
+            }
+            this.ctx.stroke();
+            this.ctx.restore();
+        }
+
+        for (let i = 0; i < handles.length; i++) {
+            const handle = handles[i];
+            const isDraggingThis =
+                drag !== null &&
+                drag.paragraphIndex === handle.paragraphIndex &&
+                drag.side === handle.side;
+            const isHoveredThis =
+                isDraggingThis ||
+                (hovered !== null &&
+                    hovered.paragraphIndex === handle.paragraphIndex &&
+                    hovered.side === handle.side);
+            const accent =
+                isDraggingThis || isHoveredThis
+                    ? palette.accentCyan
+                    : baseAccent;
+            const fillColor = isDraggingThis
+                ? accent
+                : isHoveredThis
+                  ? withColorAlpha(accent, fillAlpha)
+                  : `rgba(255, 255, 255, ${fillAlpha})`;
+            const radius =
+                6 *
+                invScale *
+                outlineChromeStateScale(isDraggingThis, isHoveredThis);
+            this.ctx.save();
+            this.ctx.translate(handle.x, handle.y);
+            this.paintOutlineChrome(
+                'circle',
+                radius,
+                accent,
+                fillColor,
+                strokeWidth
+            );
+            this.ctx.restore();
+        }
+
         this.ctx.restore();
     }
     drawCursor() {
