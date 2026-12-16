@@ -12,6 +12,7 @@ import {
     fillPunchFillContoursOnContext,
     type PunchFillContour
 } from '../punch-fill-contours';
+import { expandStrokedPathContours } from '../path-stroke';
 import { Logger } from '../logger';
 import { isViewFocused } from '../undo-redo-context';
 import { getPathFillOpacity } from '../path-fill-opacity-pref';
@@ -1570,6 +1571,22 @@ export class GlyphCanvasRenderer {
             const nodes = getNodesFromOutlineShape(shape);
             if (!nodes || nodes.length === 0) continue;
             const closed = getClosedFromOutlineShape(shape);
+            const stroked = expandStrokedPathContours(
+                nodes,
+                closed,
+                getOutlineShapeFormatSpecific(shape)
+            );
+            if (stroked !== null) {
+                for (const expanded of stroked) {
+                    if (!expanded.nodes.length) continue;
+                    this.buildPathFromNodes(
+                        expanded.nodes as Babelfont.Node[],
+                        true
+                    );
+                    this.ctx.closePath();
+                }
+                continue;
+            }
             if (!closed) continue;
             this.buildPathFromNodes(nodes, closed);
             this.ctx.closePath();
@@ -2359,6 +2376,49 @@ export class GlyphCanvasRenderer {
             offscreen.height = 0;
         }
     }
+    private drawStrokedPathBackgroundOutlines(
+        drawingData: { shapes?: unknown[] },
+        isDarkTheme: boolean,
+        invScale: number
+    ): void {
+        const shapes = drawingData?.shapes;
+        if (!Array.isArray(shapes) || shapes.length === 0) return;
+        const strokeColor = isDarkTheme
+            ? `rgba(255, 255, 255, ${APP_SETTINGS.OUTLINE_EDITOR.OUTLINE_OPACITY})`
+            : `rgba(0, 0, 0, ${APP_SETTINGS.OUTLINE_EDITOR.OUTLINE_OPACITY})`;
+        let drewAny = false;
+        this.ctx.save();
+        this.ctx.beginPath();
+        for (const shape of shapes) {
+            if (!shape || typeof shape !== 'object') continue;
+            if ('reference' in shape || 'Component' in shape) continue;
+            const nodes = getNodesFromOutlineShape(shape);
+            if (!nodes || nodes.length === 0) continue;
+            const closed = getClosedFromOutlineShape(shape);
+            const expanded = expandStrokedPathContours(
+                nodes,
+                closed,
+                getOutlineShapeFormatSpecific(shape)
+            );
+            if (!expanded || expanded.length === 0) continue;
+            for (const contour of expanded) {
+                if (!contour.nodes.length) continue;
+                this.buildPathFromNodes(
+                    contour.nodes as Babelfont.Node[],
+                    true
+                );
+                this.ctx.closePath();
+                drewAny = true;
+            }
+        }
+        if (drewAny) {
+            this.ctx.strokeStyle = strokeColor;
+            this.ctx.lineWidth =
+                APP_SETTINGS.OUTLINE_EDITOR.OUTLINE_STROKE_WIDTH * invScale;
+            this.ctx.stroke();
+        }
+        this.ctx.restore();
+    }
     private placeholderGlyphName(): string {
         const stack = this.glyphCanvas.outlineEditor.parseGlyphStack();
         if (stack.length) return stack[stack.length - 1].glyphName || '';
@@ -2780,6 +2840,13 @@ export class GlyphCanvasRenderer {
         this.fillOutlineEditorPunchOut(
             currentDrawingData,
             this.getPathFillColor(isDarkTheme)
+        );
+        // Draw the real expanded outline contours of stroked paths in the
+        // background behind the editable skeleton.
+        this.drawStrokedPathBackgroundOutlines(
+            currentDrawingData,
+            isDarkTheme,
+            invScale
         );
         // Draw parent glyph outlines in background if editing a component
         if (this.glyphCanvas.outlineEditor.isEditingComponent()) {
@@ -5678,13 +5745,33 @@ export class GlyphCanvasRenderer {
                     componentShape.nodes &&
                     componentShape.nodes.length > 0
                 ) {
-                    outlineShapes.push({
-                        nodes: componentShape.nodes,
-                        transform: transform,
-                        closed: Boolean(componentShape.closed),
-                        subtract: outlineShapeIsSubtraction(componentShape),
-                        placeholder: componentShape.placeholder === true
-                    });
+                    const compClosed = Boolean(componentShape.closed);
+                    const compSub = outlineShapeIsSubtraction(componentShape);
+                    const expanded = expandStrokedPathContours(
+                        componentShape.nodes,
+                        compClosed,
+                        getOutlineShapeFormatSpecific(componentShape)
+                    );
+                    if (expanded !== null) {
+                        for (const contour of expanded) {
+                            if (!contour.nodes.length) continue;
+                            outlineShapes.push({
+                                nodes: contour.nodes as Babelfont.Node[],
+                                transform: transform,
+                                closed: true,
+                                subtract: compSub,
+                                placeholder: componentShape.placeholder === true
+                            });
+                        }
+                    } else {
+                        outlineShapes.push({
+                            nodes: componentShape.nodes,
+                            transform: transform,
+                            closed: compClosed,
+                            subtract: compSub,
+                            placeholder: componentShape.placeholder === true
+                        });
+                    }
                 }
             });
             return outlineShapes;

@@ -1080,7 +1080,192 @@ impl SessionArena {
                 } else {
                     path.format_specific.remove("fip001-boolean");
                 }
+                let attr_key = crate::expand_strokes::GLYPHS_ATTR_KEY;
+                let mut attr = path
+                    .format_specific
+                    .get(attr_key)
+                    .and_then(|v| v.as_object())
+                    .cloned()
+                    .unwrap_or_default();
+                if is_subtraction {
+                    attr.insert(
+                        "fip001-boolean".to_string(),
+                        serde_json::Value::String("subtraction".to_string()),
+                    );
+                } else {
+                    attr.remove("fip001-boolean");
+                }
+                if attr.is_empty() {
+                    path.format_specific.remove(attr_key);
+                } else {
+                    path.format_specific
+                        .insert(attr_key.to_string(), serde_json::Value::Object(attr));
+                }
                 Ok(())
+            },
+        )
+    }
+
+    /// Update or clear Glyphs 3 stroke attributes on a `Path` shape.
+    /// `patch_json = None` clears all stroke attributes while preserving other `attr` keys.
+    pub fn set_path_stroke_json(
+        &mut self,
+        handle: FontHandle,
+        glyph_name: &str,
+        drawing_id: &str,
+        shape_index: usize,
+        patch_json: Option<&str>,
+    ) -> CoreResult<()> {
+        let patch_val: Option<serde_json::Value> = match patch_json {
+            None => None,
+            Some(s) => Some(serde_json::from_str(s).map_err(|e| {
+                CoreError::InvalidArgument(format!("invalid stroke patch JSON: {e}"))
+            })?),
+        };
+        self.mutate_drawing(
+            handle,
+            "set_path_stroke",
+            glyph_name,
+            drawing_id,
+            false,
+            |drawing| {
+                let path = Self::find_path_mut(drawing, shape_index)?;
+                let attr_key = crate::expand_strokes::GLYPHS_ATTR_KEY;
+                let mut attr = path
+                    .format_specific
+                    .get(attr_key)
+                    .and_then(|v| v.as_object())
+                    .cloned()
+                    .unwrap_or_default();
+
+                let clear_all = match &patch_val {
+                    None => true,
+                    Some(v) => v
+                        .get("strokeWidth")
+                        .is_some_and(|w| w.is_null() || w.as_f64().is_some_and(|n| n <= 0.0)),
+                };
+
+                if clear_all {
+                    for k in [
+                        "strokeWidth",
+                        "strokeHeight",
+                        "strokePos",
+                        "lineCapStart",
+                        "lineCapEnd",
+                        "lineJoin",
+                    ] {
+                        attr.remove(k);
+                    }
+                } else if let Some(obj) = patch_val.as_ref().and_then(|v| v.as_object()) {
+                    if let Some(w) = obj.get("strokeWidth").and_then(|v| v.as_f64()) {
+                        attr.insert("strokeWidth".to_string(), serde_json::json!(w));
+                    }
+                    if let Some(h_val) = obj.get("strokeHeight") {
+                        let cur_w = attr.get("strokeWidth").and_then(|v| v.as_f64());
+                        match h_val.as_f64() {
+                            Some(h) if h > 0.0 && cur_w.map_or(true, |w| (h - w).abs() > 1e-6) => {
+                                attr.insert("strokeHeight".to_string(), serde_json::json!(h));
+                            }
+                            _ => {
+                                attr.remove("strokeHeight");
+                            }
+                        }
+                    }
+                    if let Some(pos_val) = obj.get("strokePos") {
+                        match pos_val.as_f64() {
+                            Some(p) if (p - 0.5).abs() >= 1e-6 => {
+                                attr.insert(
+                                    "strokePos".to_string(),
+                                    serde_json::json!(p.clamp(0.0, 1.0)),
+                                );
+                            }
+                            _ => {
+                                attr.remove("strokePos");
+                            }
+                        }
+                    }
+                    for key in ["lineCapStart", "lineCapEnd", "lineJoin"] {
+                        if let Some(v) = obj.get(key) {
+                            match v.as_i64() {
+                                Some(code) if code != 0 => {
+                                    attr.insert(key.to_string(), serde_json::json!(code));
+                                }
+                                _ => {
+                                    attr.remove(key);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if attr.is_empty() {
+                    path.format_specific.remove(attr_key);
+                } else {
+                    path.format_specific
+                        .insert(attr_key.to_string(), serde_json::Value::Object(attr));
+                }
+                Ok(())
+            },
+        )
+    }
+
+    /// Expand a single stroked `Path` in place on `drawing`, returning the number of inserted contours.
+    pub fn expand_path_stroke(
+        &mut self,
+        handle: FontHandle,
+        glyph_name: &str,
+        drawing_id: &str,
+        shape_index: usize,
+        remove_overlaps: bool,
+    ) -> CoreResult<usize> {
+        let mut inserted_count = 0usize;
+        self.mutate_drawing(
+            handle,
+            "expand_path_stroke",
+            glyph_name,
+            drawing_id,
+            false,
+            |drawing| {
+                let path = Self::find_path_mut(drawing, shape_index)?.clone();
+                let expanded =
+                    crate::expand_strokes::expand_stroked_path_with_options(&path, remove_overlaps)
+                        .map_err(|e| CoreError::Compile(format!("ExpandStrokes failed: {e}")))?;
+                let Some(contours) = expanded else {
+                    return Ok(());
+                };
+                if contours.is_empty() {
+                    return Ok(());
+                }
+                drawing.shapes.remove(shape_index);
+                inserted_count = contours.len();
+                for (offset, contour) in contours.into_iter().enumerate() {
+                    drawing
+                        .shapes
+                        .insert(shape_index + offset, babelfont::Shape::Path(contour));
+                }
+                Ok(())
+            },
+        )?;
+        Ok(inserted_count)
+    }
+
+    /// Expand all stroked paths in a single drawing in place.
+    pub fn expand_drawing_strokes(
+        &mut self,
+        handle: FontHandle,
+        glyph_name: &str,
+        drawing_id: &str,
+        remove_overlaps: bool,
+    ) -> CoreResult<()> {
+        self.mutate_drawing(
+            handle,
+            "expand_drawing_strokes",
+            glyph_name,
+            drawing_id,
+            false,
+            |drawing| {
+                crate::expand_strokes::expand_strokes_in_layer(drawing, remove_overlaps)
+                    .map_err(|e| CoreError::Compile(format!("ExpandStrokes failed: {e}")))
             },
         )
     }

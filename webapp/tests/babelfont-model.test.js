@@ -3081,12 +3081,12 @@ describe('Babelfont Object Model', () => {
             const path = drawing.paths[0];
             const before = drawing.fingerprint;
 
-            expect(path.isSubtraction).toBe(false);
+            expect(path.boolean.isSubtraction).toBe(false);
             expect(before).not.toContain(':subtraction');
 
-            path.isSubtraction = true;
+            path.boolean.isSubtraction = true;
 
-            expect(path.isSubtraction).toBe(true);
+            expect(path.boolean.isSubtraction).toBe(true);
             expect(path.format_specific['fip001-boolean']).toBe('subtraction');
             expect(
                 path.format_specific['com.schriftgestalt.Glyphs.attr'][
@@ -3097,8 +3097,8 @@ describe('Babelfont Object Model', () => {
                 'components[];paths[P:1:4:Line,Line,Line,Line:subtraction];anchors[]'
             );
 
-            path.isSubtraction = false;
-            expect(path.isSubtraction).toBe(false);
+            path.boolean.isSubtraction = false;
+            expect(path.boolean.isSubtraction).toBe(false);
             expect(path.format_specific?.['fip001-boolean']).toBeUndefined();
             expect(
                 path.format_specific?.['com.schriftgestalt.Glyphs.attr']

@@ -10,20 +10,29 @@
 //! - `lineCapStart`, `lineCapEnd`: `0` butt (default), `1` round, `2` round
 //!   inscribed (pulls endpoint back by `r - 2`), `3` square
 //! - `lineJoin`: `0` miter (default), `1` round, `2` bevel
+//!
+//! Supports two expansion modes:
+//! - `remove_overlaps = false` (**variable-font compatible**): uses a
+//!   deterministic fixed-topology Tiller–Hanson offset per segment with no
+//!   adaptive subdivision and no `linesweeper` boolean union, so compatible
+//!   skeleton stations with varying `strokeWidth`/`strokeHeight` always expand
+//!   to 100% point-for-point compatible contours for `glyf`/`gvar`.
+//! - `remove_overlaps = true` (**baked clean**): unions overlapping strokes
+//!   with `linesweeper` into clean non-overlapping silhouettes.
 
+use babelfont::{BabelfontError, Font, Layer, Path, Shape};
 use kurbo::{
-    Affine, BezPath, Cap, Join, ParamCurve, ParamCurveArclen, PathEl, Point, Shape as KurboShape,
-    Stroke, StrokeOpts, Vec2,
+    Affine, BezPath, CubicBez, ParamCurve, ParamCurveArclen, PathEl, PathSeg, Point,
+    Shape as KurboShape, Vec2,
 };
 use linesweeper::{binary_op, BinaryOp, FillRule};
 use smol_str::SmolStr;
 
-use babelfont::{BabelfontError, Font, Layer, Path, Shape};
-
-const GLYPHS_ATTR_KEY: &str = "com.schriftgestalt.Glyphs.attr";
-const STROKE_TOLERANCE: f64 = 0.25;
+/// `format_specific` key for Glyphs 3 path attributes.
+pub const GLYPHS_ATTR_KEY: &str = "com.schriftgestalt.Glyphs.attr";
 /// Cubic Bezier approximation constant for a 90-degree circular arc: 4*(sqrt(2)-1)/3.
 const KAPPA: f64 = 0.552_284_749_830_793_6;
+const MITER_LIMIT: f64 = 10.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GlyphsCap {
@@ -42,24 +51,33 @@ impl GlyphsCap {
             _ => Self::Butt,
         }
     }
+}
 
-    fn to_kurbo(self) -> Cap {
-        match self {
-            Self::Butt => Cap::Butt,
-            Self::Round | Self::RoundInscribed => Cap::Round,
-            Self::Square => Cap::Square,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GlyphsJoin {
+    Miter,
+    Round,
+    Bevel,
+}
+
+impl GlyphsJoin {
+    fn from_code(code: i64) -> Self {
+        match code {
+            1 => Self::Round,
+            2 => Self::Bevel,
+            _ => Self::Miter,
         }
     }
 }
 
 #[derive(Debug, Clone, Copy)]
-struct StrokeSettings {
-    width: f64,
-    height: f64,
-    pos: f64,
+pub struct StrokeSettings {
+    pub width: f64,
+    pub height: f64,
+    pub pos: f64,
     cap_start: GlyphsCap,
     cap_end: GlyphsCap,
-    join: Join,
+    join: GlyphsJoin,
 }
 
 fn json_as_f64(value: &serde_json::Value) -> Option<f64> {
@@ -78,7 +96,8 @@ fn json_as_i64(value: &serde_json::Value) -> Option<i64> {
         .or_else(|| value.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
 }
 
-fn stroke_settings(path: &Path) -> Option<StrokeSettings> {
+/// Extract Glyphs 3 stroke settings from a Babelfont `Path`, if stroked.
+pub fn stroke_settings(path: &Path) -> Option<StrokeSettings> {
     let attr = path.format_specific.get(GLYPHS_ATTR_KEY)?;
     let width = attr.get("strokeWidth").and_then(json_as_f64)?;
     if !width.is_finite() || width <= 0.0 {
@@ -105,11 +124,11 @@ fn stroke_settings(path: &Path) -> Option<StrokeSettings> {
         .and_then(json_as_i64)
         .map(GlyphsCap::from_code)
         .unwrap_or(GlyphsCap::Butt);
-    let join = match attr.get("lineJoin").and_then(json_as_i64).unwrap_or(0) {
-        1 => Join::Round,
-        2 => Join::Bevel,
-        _ => Join::Miter,
-    };
+    let join = attr
+        .get("lineJoin")
+        .and_then(json_as_i64)
+        .map(GlyphsJoin::from_code)
+        .unwrap_or(GlyphsJoin::Miter);
     Some(StrokeSettings {
         width,
         height,
@@ -118,6 +137,11 @@ fn stroke_settings(path: &Path) -> Option<StrokeSettings> {
         cap_end,
         join,
     })
+}
+
+/// True when the path has a positive `strokeWidth` in its Glyphs 3 attributes.
+pub fn path_has_stroke(path: &Path) -> bool {
+    stroke_settings(path).is_some()
 }
 
 /// Build a closed CCW ellipse centered at `center` with radii `(rx, ry)`.
@@ -172,7 +196,7 @@ fn trim_open_endpoints(bp: &BezPath, trim_start: f64, trim_end: f64) -> BezPath 
                     }
                 }
                 PathEl::CurveTo(c1, c2, p1) => {
-                    let seg = kurbo::CubicBez::new(p0, c1, c2, p1);
+                    let seg = CubicBez::new(p0, c1, c2, p1);
                     let total = seg.arclen(0.1);
                     if total > trim_start + 1e-3 {
                         let t = (trim_start / total).clamp(0.0, 0.45);
@@ -204,7 +228,7 @@ fn trim_open_endpoints(bp: &BezPath, trim_start: f64, trim_end: f64) -> BezPath 
                     }
                 }
                 PathEl::CurveTo(c1, c2, p1) => {
-                    let seg = kurbo::CubicBez::new(p0, c1, c2, p1);
+                    let seg = CubicBez::new(p0, c1, c2, p1);
                     let total = seg.arclen(0.1);
                     if total > trim_end + 1e-3 {
                         let t = (1.0 - trim_end / total).clamp(0.55, 1.0);
@@ -220,173 +244,425 @@ fn trim_open_endpoints(bp: &BezPath, trim_start: f64, trim_end: f64) -> BezPath 
     BezPath::from_vec(els)
 }
 
-/// Shift a `BezPath` by `delta` along its left-hand unit normal (for `strokePos != 0.5`).
-fn offset_centerline(bp: &BezPath, delta: f64) -> BezPath {
-    if delta.abs() < 1e-6 {
-        return bp.clone();
+#[inline]
+fn left_normal(v: Vec2) -> Vec2 {
+    let len = v.hypot();
+    if len > 1e-9 {
+        Vec2::new(-v.y / len, v.x / len)
+    } else {
+        Vec2::new(0.0, 1.0)
     }
-    let segs: Vec<kurbo::PathSeg> = bp.segments().collect();
-    if segs.is_empty() {
-        return bp.clone();
-    }
-    let closed = matches!(bp.elements().last(), Some(PathEl::ClosePath));
-
-    // Compute per-segment shifted geometry using start/end normals.
-    let seg_normal_start = |seg: &kurbo::PathSeg| -> Vec2 {
-        let t = match *seg {
-            kurbo::PathSeg::Line(l) => l.p1 - l.p0,
-            kurbo::PathSeg::Quad(q) => {
-                let d = q.p1 - q.p0;
-                if d.hypot2() > 1e-9 { d } else { q.p2 - q.p0 }
-            }
-            kurbo::PathSeg::Cubic(c) => {
-                let d = c.p1 - c.p0;
-                if d.hypot2() > 1e-9 {
-                    d
-                } else {
-                    let d2 = c.p2 - c.p0;
-                    if d2.hypot2() > 1e-9 { d2 } else { c.p3 - c.p0 }
-                }
-            }
-        };
-        let len = t.hypot();
-        if len > 1e-9 {
-            Vec2::new(-t.y / len, t.x / len)
-        } else {
-            Vec2::ZERO
-        }
-    };
-
-    let seg_normal_end = |seg: &kurbo::PathSeg| -> Vec2 {
-        let t = match *seg {
-            kurbo::PathSeg::Line(l) => l.p1 - l.p0,
-            kurbo::PathSeg::Quad(q) => {
-                let d = q.p2 - q.p1;
-                if d.hypot2() > 1e-9 { d } else { q.p2 - q.p0 }
-            }
-            kurbo::PathSeg::Cubic(c) => {
-                let d = c.p3 - c.p2;
-                if d.hypot2() > 1e-9 {
-                    d
-                } else {
-                    let d2 = c.p3 - c.p1;
-                    if d2.hypot2() > 1e-9 { d2 } else { c.p3 - c.p0 }
-                }
-            }
-        };
-        let len = t.hypot();
-        if len > 1e-9 {
-            Vec2::new(-t.y / len, t.x / len)
-        } else {
-            Vec2::ZERO
-        }
-    };
-
-    let miter_offset = |n1: Vec2, n2: Vec2| -> Vec2 {
-        let sum = n1 + n2;
-        let denom = n1.dot(sum);
-        if denom.abs() > 0.25 {
-            sum * (delta / denom)
-        } else {
-            n1 * delta
-        }
-    };
-
-    let n_segs = segs.len();
-    let mut start_offsets = vec![Vec2::ZERO; n_segs];
-    let mut end_offsets = vec![Vec2::ZERO; n_segs];
-
-    for i in 0..n_segs {
-        let ns = seg_normal_start(&segs[i]);
-        let ne = seg_normal_end(&segs[i]);
-        start_offsets[i] = if i > 0 {
-            miter_offset(seg_normal_end(&segs[i - 1]), ns)
-        } else if closed {
-            miter_offset(seg_normal_end(&segs[n_segs - 1]), ns)
-        } else {
-            ns * delta
-        };
-        end_offsets[i] = if i + 1 < n_segs {
-            miter_offset(ne, seg_normal_start(&segs[i + 1]))
-        } else if closed {
-            miter_offset(ne, seg_normal_start(&segs[0]))
-        } else {
-            ne * delta
-        };
-    }
-
-    let mut out = BezPath::new();
-    for (i, seg) in segs.iter().enumerate() {
-        let os = start_offsets[i];
-        let oe = end_offsets[i];
-        match *seg {
-            kurbo::PathSeg::Line(l) => {
-                if i == 0 {
-                    out.move_to(l.p0 + os);
-                }
-                out.line_to(l.p1 + oe);
-            }
-            kurbo::PathSeg::Quad(q) => {
-                let om = (os + oe) * 0.5;
-                if i == 0 {
-                    out.move_to(q.p0 + os);
-                }
-                out.quad_to(q.p1 + om, q.p2 + oe);
-            }
-            kurbo::PathSeg::Cubic(c) => {
-                let n0 = seg_normal_start(seg) * delta;
-                let n1 = seg_normal_end(seg) * delta;
-                if i == 0 {
-                    out.move_to(c.p0 + os);
-                }
-                out.curve_to(c.p1 + n0, c.p2 + n1, c.p3 + oe);
-            }
-        }
-    }
-    if closed {
-        out.close_path();
-    }
-    out
 }
 
-/// Ensure every non-empty subpath in `bp` is closed (linesweeper requires closed subpaths).
-fn ensure_closed_subpaths(bp: &BezPath) -> BezPath {
-    let mut out = BezPath::new();
-    let mut has_segments = false;
-    let mut in_subpath = false;
-    for el in bp.elements() {
-        match *el {
-            PathEl::MoveTo(p) => {
-                if in_subpath && has_segments {
-                    out.close_path();
-                }
-                out.move_to(p);
-                in_subpath = true;
-                has_segments = false;
-            }
-            PathEl::ClosePath => {
-                if in_subpath && has_segments {
-                    out.close_path();
-                }
-                in_subpath = false;
-                has_segments = false;
-            }
-            other => {
-                if in_subpath {
-                    out.push(other);
-                    has_segments = true;
+#[inline]
+fn unit_vec(v: Vec2) -> Vec2 {
+    let len = v.hypot();
+    if len > 1e-9 {
+        v / len
+    } else {
+        Vec2::new(1.0, 0.0)
+    }
+}
+
+/// Intersect lines `(a0, a0 + da)` and `(b0, b0 + db)`. Returns `None` if nearly parallel.
+fn intersect_lines(a0: Point, da: Vec2, b0: Point, db: Vec2) -> Option<Point> {
+    let denom = da.cross(db);
+    if denom.abs() < 1e-6 {
+        return None;
+    }
+    let t = (b0 - a0).cross(db) / denom;
+    Some(a0 + da * t)
+}
+
+/// Deterministic offset segment (either a single Line or a single Cubic).
+#[derive(Debug, Clone, Copy)]
+enum OffsetSeg {
+    Line(Point, Point),
+    Cubic(Point, Point, Point, Point),
+}
+
+impl OffsetSeg {
+    fn start(self) -> Point {
+        match self {
+            Self::Line(p0, _) | Self::Cubic(p0, _, _, _) => p0,
+        }
+    }
+
+    fn end(self) -> Point {
+        match self {
+            Self::Line(_, p1) | Self::Cubic(_, _, _, p1) => p1,
+        }
+    }
+
+    fn start_tangent(self) -> Vec2 {
+        match self {
+            Self::Line(p0, p1) => unit_vec(p1 - p0),
+            Self::Cubic(p0, c1, c2, p1) => {
+                let d1 = c1 - p0;
+                if d1.hypot2() > 1e-9 {
+                    unit_vec(d1)
+                } else {
+                    let d2 = c2 - p0;
+                    if d2.hypot2() > 1e-9 {
+                        unit_vec(d2)
+                    } else {
+                        unit_vec(p1 - p0)
+                    }
                 }
             }
         }
     }
-    if in_subpath && has_segments {
-        out.close_path();
+
+    fn end_tangent(self) -> Vec2 {
+        match self {
+            Self::Line(p0, p1) => unit_vec(p1 - p0),
+            Self::Cubic(p0, c1, c2, p1) => {
+                let d1 = p1 - c2;
+                if d1.hypot2() > 1e-9 {
+                    unit_vec(d1)
+                } else {
+                    let d2 = p1 - c1;
+                    if d2.hypot2() > 1e-9 {
+                        unit_vec(d2)
+                    } else {
+                        unit_vec(p1 - p0)
+                    }
+                }
+            }
+        }
     }
-    out
+
+    fn reversed(self) -> Self {
+        match self {
+            Self::Line(p0, p1) => Self::Line(p1, p0),
+            Self::Cubic(p0, c1, c2, p1) => Self::Cubic(p1, c2, c1, p0),
+        }
+    }
+
+    fn push_to(self, bp: &mut BezPath) {
+        match self {
+            Self::Line(_, p1) => bp.line_to(p1),
+            Self::Cubic(_, c1, c2, p1) => bp.curve_to(c1, c2, p1),
+        }
+    }
+}
+
+/// Tiller–Hanson offset of a single cubic Bezier by signed distance `d` along left normal.
+fn tiller_hanson_cubic(c: CubicBez, d: f64) -> OffsetSeg {
+    let e0 = c.p1 - c.p0;
+    let e1 = c.p2 - c.p1;
+    let e2 = c.p3 - c.p2;
+
+    let n0 = left_normal(if e0.hypot2() > 1e-9 {
+        e0
+    } else if (c.p2 - c.p0).hypot2() > 1e-9 {
+        c.p2 - c.p0
+    } else {
+        c.p3 - c.p0
+    });
+    let n2 = left_normal(if e2.hypot2() > 1e-9 {
+        e2
+    } else if (c.p3 - c.p1).hypot2() > 1e-9 {
+        c.p3 - c.p1
+    } else {
+        c.p3 - c.p0
+    });
+    let n1 = left_normal(if e1.hypot2() > 1e-9 { e1 } else { c.p3 - c.p0 });
+
+    let q0 = c.p0 + n0 * d;
+    let q3 = c.p3 + n2 * d;
+
+    let a0 = c.p0 + n0 * d;
+    let a1 = c.p1 + n0 * d;
+    let b0 = c.p1 + n1 * d;
+    let b1 = c.p2 + n1 * d;
+    let d0 = c.p2 + n2 * d;
+    let d1 = c.p3 + n2 * d;
+
+    let max_dev = d.abs() * 4.0 + 1e-3;
+    let q1 = intersect_lines(a0, a1 - a0, b0, b1 - b0)
+        .filter(|p| (*p - (c.p1 + n0 * d)).hypot() < max_dev)
+        .unwrap_or(c.p1 + n0 * d);
+    let q2 = intersect_lines(b0, b1 - b0, d0, d1 - d0)
+        .filter(|p| (*p - (c.p2 + n2 * d)).hypot() < max_dev)
+        .unwrap_or(c.p2 + n2 * d);
+
+    OffsetSeg::Cubic(q0, q1, q2, q3)
+}
+
+/// Convert a skeleton `PathSeg` into fixed-topology offset segments at signed left-normal distance `d`.
+/// Every Line -> 1 OffsetSeg::Line; every Cubic/Quad -> 2 OffsetSeg::Cubic (split at t = 0.5).
+fn offset_path_seg(seg: PathSeg, d: f64) -> Vec<OffsetSeg> {
+    match seg {
+        PathSeg::Line(l) => {
+            let n = left_normal(l.p1 - l.p0);
+            vec![OffsetSeg::Line(l.p0 + n * d, l.p1 + n * d)]
+        }
+        PathSeg::Quad(q) => {
+            let c = q.raise();
+            let c1 = c.subsegment(0.0..0.5);
+            let c2 = c.subsegment(0.5..1.0);
+            vec![tiller_hanson_cubic(c1, d), tiller_hanson_cubic(c2, d)]
+        }
+        PathSeg::Cubic(c) => {
+            let c1 = c.subsegment(0.0..0.5);
+            let c2 = c.subsegment(0.5..1.0);
+            vec![tiller_hanson_cubic(c1, d), tiller_hanson_cubic(c2, d)]
+        }
+    }
+}
+
+/// Emit a deterministic join between `prev` and `next` around skeleton vertex `center`.
+/// Always emits the exact same node topology for a given `GlyphsJoin` across stations.
+fn emit_join(
+    bp: &mut BezPath,
+    prev: OffsetSeg,
+    next: OffsetSeg,
+    center: Point,
+    radius: f64,
+    join: GlyphsJoin,
+) {
+    let p_end = prev.end();
+    let p_start = next.start();
+    match join {
+        GlyphsJoin::Bevel => {
+            bp.line_to(p_start);
+        }
+        GlyphsJoin::Miter => {
+            let t0 = prev.end_tangent();
+            let t1 = next.start_tangent();
+            let limit = radius.abs() * MITER_LIMIT;
+            let miter = intersect_lines(p_end, t0, p_start, t1)
+                .filter(|m| (*m - center).hypot() <= limit)
+                .unwrap_or_else(|| p_end.midpoint(p_start));
+            bp.line_to(miter);
+            bp.line_to(p_start);
+        }
+        GlyphsJoin::Round => {
+            let v0 = p_end - center;
+            let v1 = p_start - center;
+            let r0 = v0.hypot();
+            let r1 = v1.hypot();
+            if r0 > 1e-6 && r1 > 1e-6 {
+                let a0 = v0.atan2();
+                let a1 = v1.atan2();
+                let mut da = a1 - a0;
+                while da > std::f64::consts::PI {
+                    da -= std::f64::consts::TAU;
+                }
+                while da < -std::f64::consts::PI {
+                    da += std::f64::consts::TAU;
+                }
+                let k = (4.0 / 3.0) * (da / 4.0).tan();
+                let c1 = p_end + Vec2::new(-v0.y, v0.x) * k;
+                let c2 = p_start - Vec2::new(-v1.y, v1.x) * k;
+                bp.curve_to(c1, c2, p_start);
+            } else {
+                bp.curve_to(p_end, p_start, p_start);
+            }
+        }
+    }
+}
+
+/// Emit a deterministic cap from `from` to `to` with outward unit tangent `out_dir`.
+fn emit_cap(
+    bp: &mut BezPath,
+    from: Point,
+    to: Point,
+    out_dir: Vec2,
+    half_width: f64,
+    cap: GlyphsCap,
+) {
+    match cap {
+        GlyphsCap::Butt => {
+            bp.line_to(to);
+        }
+        GlyphsCap::Square => {
+            let ext = out_dir * half_width;
+            bp.line_to(from + ext);
+            bp.line_to(to + ext);
+            bp.line_to(to);
+        }
+        GlyphsCap::Round | GlyphsCap::RoundInscribed => {
+            let mid = from.midpoint(to);
+            let r_vec = (from - mid).hypot();
+            let apex = mid + out_dir * r_vec;
+            let c1 = from + out_dir * (r_vec * KAPPA);
+            let c2 = apex + (from - mid) * KAPPA;
+            let c3 = apex + (to - mid) * KAPPA;
+            let c4 = to + out_dir * (r_vec * KAPPA);
+            bp.curve_to(c1, c2, apex);
+            bp.curve_to(c3, c4, to);
+        }
+    }
+}
+
+/// Build deterministic, variable-font-compatible offset contours for `skeleton` in uniform space.
+fn stroke_deterministic(skeleton: &BezPath, settings: StrokeSettings, closed: bool) -> Vec<BezPath> {
+    let segs: Vec<PathSeg> = skeleton.segments().collect();
+    if segs.is_empty() {
+        return Vec::new();
+    }
+
+    let left_d = settings.width * settings.pos;
+    let right_d = settings.width * (1.0 - settings.pos);
+
+    // Group offset segments per skeleton segment so joins only occur at real skeleton vertices.
+    let left_groups: Vec<Vec<OffsetSeg>> = segs
+        .iter()
+        .map(|&s| offset_path_seg(s, left_d))
+        .collect();
+    let right_groups: Vec<Vec<OffsetSeg>> = segs
+        .iter()
+        .map(|&s| offset_path_seg(s, -right_d))
+        .collect();
+
+    if closed {
+        let mut left_bp = BezPath::new();
+        let n = segs.len();
+        left_bp.move_to(left_groups[0][0].start());
+        for i in 0..n {
+            for seg in &left_groups[i] {
+                seg.push_to(&mut left_bp);
+            }
+            let next_i = (i + 1) % n;
+            let prev_seg = *left_groups[i].last().unwrap();
+            let next_seg = left_groups[next_i][0];
+            emit_join(
+                &mut left_bp,
+                prev_seg,
+                next_seg,
+                segs[i].end(),
+                left_d,
+                settings.join,
+            );
+        }
+        left_bp.close_path();
+
+        // Right loop traversed in reverse so outer/inner have opposite winding
+        let mut right_bp = BezPath::new();
+        let rev_groups: Vec<Vec<OffsetSeg>> = right_groups
+            .iter()
+            .rev()
+            .map(|grp| grp.iter().rev().map(|s| s.reversed()).collect())
+            .collect();
+        let rev_verts: Vec<Point> = segs.iter().rev().map(|s| s.start()).collect();
+        right_bp.move_to(rev_groups[0][0].start());
+        for i in 0..n {
+            for seg in &rev_groups[i] {
+                seg.push_to(&mut right_bp);
+            }
+            let next_i = (i + 1) % n;
+            let prev_seg = *rev_groups[i].last().unwrap();
+            let next_seg = rev_groups[next_i][0];
+            emit_join(
+                &mut right_bp,
+                prev_seg,
+                next_seg,
+                rev_verts[i],
+                right_d,
+                settings.join,
+            );
+        }
+        right_bp.close_path();
+
+        // Normalize outer CCW (positive area) and inner CW (negative area)
+        let (a_left, a_right) = (left_bp.area(), right_bp.area());
+        let mut out = if a_right.abs() >= a_left.abs() {
+            vec![right_bp, left_bp]
+        } else {
+            vec![left_bp, right_bp]
+        };
+        if out[0].area() < 0.0 {
+            out[0] = out[0].reverse_subpaths();
+        }
+        if out[1].area() > 0.0 {
+            out[1] = out[1].reverse_subpaths();
+        }
+        return out;
+    }
+
+    // Open path: left forward -> end cap -> right backward -> start cap -> close
+    let n = segs.len();
+    let mut bp = BezPath::new();
+    let first_left = left_groups[0][0];
+    bp.move_to(first_left.start());
+
+    for i in 0..n {
+        for seg in &left_groups[i] {
+            seg.push_to(&mut bp);
+        }
+        if i + 1 < n {
+            emit_join(
+                &mut bp,
+                *left_groups[i].last().unwrap(),
+                left_groups[i + 1][0],
+                segs[i].end(),
+                left_d,
+                settings.join,
+            );
+        }
+    }
+
+    // End cap from last left point to last right point
+    let last_left = *left_groups[n - 1].last().unwrap();
+    let last_right = *right_groups[n - 1].last().unwrap();
+    emit_cap(
+        &mut bp,
+        last_left.end(),
+        last_right.end(),
+        last_left.end_tangent(),
+        settings.width * 0.5,
+        settings.cap_end,
+    );
+
+    // Right side backward
+    for i in (0..n).rev() {
+        for seg in right_groups[i].iter().rev() {
+            seg.reversed().push_to(&mut bp);
+        }
+        if i > 0 {
+            let prev_rev = right_groups[i][0].reversed();
+            let next_rev = right_groups[i - 1].last().unwrap().reversed();
+            emit_join(
+                &mut bp,
+                prev_rev,
+                next_rev,
+                segs[i].start(),
+                right_d,
+                settings.join,
+            );
+        }
+    }
+
+    // Start cap from first right point back to first left point
+    let first_right = right_groups[0][0];
+    emit_cap(
+        &mut bp,
+        first_right.start(),
+        first_left.start(),
+        -first_left.start_tangent(),
+        settings.width * 0.5,
+        settings.cap_start,
+    );
+    bp.close_path();
+
+    // Ensure CCW outer winding (positive area in y-up PostScript coordinates)
+    if bp.area() < 0.0 {
+        bp = bp.reverse_subpaths();
+    }
+    vec![bp]
 }
 
 /// Expand a single stroked `Path` into one or more closed filled `Path`s.
-pub fn expand_stroked_path(path: &Path) -> Result<Option<Vec<Path>>, BabelfontError> {
+///
+/// When `remove_overlaps` is `false`, uses deterministic fixed-topology
+/// expansion suitable for variable font interpolation (`glyf`/`gvar`).
+/// When `remove_overlaps` is `true`, cleans self-intersections with `linesweeper`.
+pub fn expand_stroked_path_with_options(
+    path: &Path,
+    remove_overlaps: bool,
+) -> Result<Option<Vec<Path>>, BabelfontError> {
     let Some(settings) = stroke_settings(path) else {
         return Ok(None);
     };
@@ -395,7 +671,7 @@ pub fn expand_stroked_path(path: &Path) -> Result<Option<Vec<Path>>, BabelfontEr
         return Ok(Some(Vec::new()));
     }
 
-    // Single-node or zero-length path -> dot / ellipse when round caps are used.
+    // Single-node or zero-length path -> dot / ellipse.
     let is_point = path.nodes.len() == 1
         || (path.nodes.len() == 2
             && (path.nodes[0].x - path.nodes[1].x).hypot(path.nodes[0].y - path.nodes[1].y) < 1e-4);
@@ -412,12 +688,6 @@ pub fn expand_stroked_path(path: &Path) -> Result<Option<Vec<Path>>, BabelfontEr
     let y_scale = settings.width / settings.height;
     if aniso {
         skeleton.apply_affine(Affine::scale_non_uniform(1.0, y_scale));
-    }
-
-    // Apply strokePos offset (in scaled uniform space).
-    let delta = (settings.pos - 0.5) * settings.width;
-    if delta.abs() > 1e-6 {
-        skeleton = offset_centerline(&skeleton, delta);
     }
 
     // Handle Glyphs inscribed round cap (cap == 2): pulls endpoint back by r - 2.
@@ -438,30 +708,28 @@ pub fn expand_stroked_path(path: &Path) -> Result<Option<Vec<Path>>, BabelfontEr
         }
     }
 
-    let stroke = Stroke::new(settings.width)
-        .with_start_cap(settings.cap_start.to_kurbo())
-        .with_end_cap(settings.cap_end.to_kurbo())
-        .with_join(settings.join)
-        .with_miter_limit(10.0);
-
-    let mut expanded = kurbo::stroke(skeleton, &stroke, &StrokeOpts::default(), STROKE_TOLERANCE);
+    let mut contours = stroke_deterministic(&skeleton, settings, path.closed);
 
     if aniso {
-        expanded.apply_affine(Affine::scale_non_uniform(1.0, 1.0 / y_scale));
+        let inv = Affine::scale_non_uniform(1.0, 1.0 / y_scale);
+        for c in &mut contours {
+            c.apply_affine(inv);
+        }
     }
 
-    // Clean up self-intersections and normalize PostScript winding (CCW outer, CW holes).
-    let closed_expanded = ensure_closed_subpaths(&expanded);
-    let contours = binary_op(
-        &closed_expanded,
-        &BezPath::new(),
-        FillRule::NonZero,
-        BinaryOp::Union,
-    )
-    .map_err(|e| BabelfontError::FilterError(format!("Failed to expand stroke: {e}")))?;
+    if !remove_overlaps {
+        return Ok(Some(contours.into_iter().map(Path::from).collect()));
+    }
+
+    let mut combined = BezPath::new();
+    for c in contours {
+        combined.extend(c);
+    }
+    let swept = binary_op(&combined, &BezPath::new(), FillRule::NonZero, BinaryOp::Union)
+        .map_err(|e| BabelfontError::FilterError(format!("Failed to expand stroke: {e}")))?;
 
     let mut out = Vec::new();
-    for contour in contours.contours() {
+    for contour in swept.contours() {
         let mut p = Path::from(contour.path.clone());
         let area = contour.path.area();
         if contour.outer {
@@ -476,6 +744,11 @@ pub fn expand_stroked_path(path: &Path) -> Result<Option<Vec<Path>>, BabelfontEr
     Ok(Some(out))
 }
 
+/// Expand a single stroked `Path` (deterministic variable-compatible mode by default).
+pub fn expand_stroked_path(path: &Path) -> Result<Option<Vec<Path>>, BabelfontError> {
+    expand_stroked_path_with_options(path, false)
+}
+
 /// Expand all stroked paths in a single layer.
 ///
 /// When `remove_overlaps` is true, all expanded strokes in the layer are
@@ -488,7 +761,7 @@ pub fn expand_strokes_in_layer(
         .shapes
         .iter()
         .filter_map(Shape::as_path)
-        .any(|p| stroke_settings(p).is_some());
+        .any(path_has_stroke);
     if !has_stroked {
         return Ok(());
     }
@@ -500,7 +773,7 @@ pub fn expand_strokes_in_layer(
 
     for shape in shapes {
         match shape {
-            Shape::Path(path) => match expand_stroked_path(&path)? {
+            Shape::Path(path) => match expand_stroked_path_with_options(&path, remove_overlaps)? {
                 Some(expanded) => {
                     had_expanded = true;
                     if remove_overlaps {
@@ -558,8 +831,7 @@ pub struct ExpandStrokes {
 }
 
 impl ExpandStrokes {
-    /// Create a new ExpandStrokes filter.
-    /// If `glyph_names` is empty, all glyphs are processed.
+    /// Create a new ExpandStrokes filter (variable-font compatible, no overlap removal).
     pub fn new(glyph_names: Vec<String>) -> Self {
         Self {
             glyphs: glyph_names.into_iter().map(SmolStr::from).collect(),
@@ -575,9 +847,7 @@ impl ExpandStrokes {
             remove_overlaps,
         }
     }
-}
 
-impl ExpandStrokes {
     /// Expand stroked paths across the font (skipping background layers).
     pub fn apply(&self, font: &mut Font) -> Result<(), BabelfontError> {
         for glyph in font.glyphs.iter_mut() {
@@ -617,6 +887,22 @@ mod tests {
                 })
                 .collect(),
             closed,
+            format_specific: fs,
+            id: None,
+        }
+    }
+
+    fn make_cubic_path(attr: serde_json::Value) -> Path {
+        let mut fs = FormatSpecific::default();
+        fs.insert(GLYPHS_ATTR_KEY.into(), attr);
+        Path {
+            nodes: vec![
+                Node { x: 100.0, y: 100.0, nodetype: NodeType::Line, smooth: false, format_specific: FormatSpecific::default(), id: None },
+                Node { x: 100.0, y: 400.0, nodetype: NodeType::OffCurve, smooth: false, format_specific: FormatSpecific::default(), id: None },
+                Node { x: 400.0, y: 400.0, nodetype: NodeType::OffCurve, smooth: false, format_specific: FormatSpecific::default(), id: None },
+                Node { x: 400.0, y: 100.0, nodetype: NodeType::Curve, smooth: false, format_specific: FormatSpecific::default(), id: None },
+            ],
+            closed: false,
             format_specific: fs,
             id: None,
         }
@@ -664,6 +950,23 @@ mod tests {
         assert!((x1 - 320.0).abs() < 0.5, "x1={x1}");
         assert!((y0 - 80.0).abs() < 0.5, "y0={y0}");
         assert!((y1 - 120.0).abs() < 0.5, "y1={y1}");
+    }
+
+    #[test]
+    fn mixed_start_end_caps() {
+        // Butt at start (x=100), Round at end (x=300+20=320)
+        let p = make_path(
+            &[(100.0, 100.0), (300.0, 100.0)],
+            false,
+            json!({"strokeWidth": 40, "lineCapStart": 0, "lineCapEnd": 1}),
+        );
+        let out = expand_stroked_path(&p).unwrap().unwrap();
+        assert_eq!(out.len(), 1);
+        let (x0, y0, x1, y1) = bbox(&out);
+        assert!((x0 - 100.0).abs() < 0.5, "x0={x0}");
+        assert!((x1 - 320.0).abs() < 0.5, "x1={x1}");
+        assert!((y0 - 80.0).abs() < 0.5);
+        assert!((y1 - 120.0).abs() < 0.5);
     }
 
     #[test]
@@ -740,5 +1043,18 @@ mod tests {
         assert!((x1 - 245.0).abs() < 0.5);
         assert!((y0 - 455.0).abs() < 0.5);
         assert!((y1 - 545.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn variable_font_station_topology_is_identical_across_widths() {
+        let thin = make_cubic_path(json!({"strokeWidth": 24, "strokeHeight": 24, "lineCapStart": 0, "lineCapEnd": 1, "lineJoin": 1}));
+        let bold = make_cubic_path(json!({"strokeWidth": 140, "strokeHeight": 96, "lineCapStart": 0, "lineCapEnd": 1, "lineJoin": 1}));
+        let out_thin = expand_stroked_path(&thin).unwrap().unwrap();
+        let out_bold = expand_stroked_path(&bold).unwrap().unwrap();
+        assert_eq!(out_thin.len(), out_bold.len());
+        assert_eq!(out_thin[0].nodes.len(), out_bold[0].nodes.len());
+        let types_thin: Vec<_> = out_thin[0].nodes.iter().map(|n| n.nodetype).collect();
+        let types_bold: Vec<_> = out_bold[0].nodes.iter().map(|n| n.nodetype).collect();
+        assert_eq!(types_thin, types_bold, "Thin and Bold must have identical node topology for gvar");
     }
 }

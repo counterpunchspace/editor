@@ -22,6 +22,7 @@ import {
     normalizeAffineTransform,
     transformPointWithAffine
 } from './glyph-path-geometry';
+import { expandStrokedPathContours } from './path-stroke';
 import { placeholderContoursForReference } from './skills/placeholder-outlines';
 
 export type PunchFillContour = {
@@ -127,9 +128,6 @@ export function collectPunchFillContours(
                 : 'closed' in shape
                   ? Boolean(shape.closed)
                   : defaultClosed;
-        if (!closed) {
-            continue;
-        }
         const nodes =
             Array.isArray(shape.nodes) && shape.nodes.length > 0
                 ? shape.nodes
@@ -137,11 +135,30 @@ export function collectPunchFillContours(
         if (!Array.isArray(nodes) || !nodes.length) {
             continue;
         }
+        const fs =
+            (data?.format_specific as Record<string, unknown> | undefined) ||
+            (shape?.format_specific as Record<string, unknown> | undefined);
+        const subtract =
+            pathHasSubtractionFlag(data?.format_specific) ||
+            pathHasSubtractionFlag(shape?.format_specific);
+        const stroked = expandStrokedPathContours(nodes, closed, fs);
+        if (stroked !== null) {
+            for (const expanded of stroked) {
+                if (!expanded.nodes.length) continue;
+                contours.push({
+                    nodes: transformOutlineNodes(expanded.nodes, affine),
+                    subtract,
+                    fillStyle
+                });
+            }
+            continue;
+        }
+        if (!closed) {
+            continue;
+        }
         contours.push({
             nodes: transformOutlineNodes(nodes, affine),
-            subtract:
-                pathHasSubtractionFlag(data?.format_specific) ||
-                pathHasSubtractionFlag(shape?.format_specific),
+            subtract,
             fillStyle
         });
     }

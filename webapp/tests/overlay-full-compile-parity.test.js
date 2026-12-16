@@ -726,7 +726,7 @@ describe('Overlay-to-Full-Compile 100% Point-Identity', () => {
             };
             drawing.data.shapes = [outer, cutter];
             const pathObj = drawing.paths[drawing.paths.length - 1];
-            pathObj.isSubtraction = true;
+            pathObj.boolean.isSubtraction = true;
         }
         const boolBaseJson = boolBaseModel.toJSON();
         const boolBaseState = buildCommittedYDocState(boolBaseJson);
@@ -740,7 +740,7 @@ describe('Overlay-to-Full-Compile 100% Point-Identity', () => {
             boolMaster.id
         );
         const boolCutter = boolDrawingA.paths[boolDrawingA.paths.length - 1];
-        expect(boolCutter.isSubtraction).toBe(true);
+        expect(boolCutter.boolean.isSubtraction).toBe(true);
         for (const node of boolCutter.nodes) {
             node.data.x += 40;
             node.data.y += 30;

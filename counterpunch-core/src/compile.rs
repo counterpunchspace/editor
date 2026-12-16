@@ -329,6 +329,10 @@ pub fn compile_materialized_font(
     }
 
     // Production filter pipeline
+    crate::expand_strokes::ExpandStrokes::new(Vec::new())
+        .apply(&mut font)
+        .map_err(|e| CoreError::Compile(format!("ExpandStrokes failed: {e:?}")))?;
+
     Fip001Boolean
         .apply(&mut font)
         .map_err(|e| CoreError::Compile(format!("Fip001Boolean failed: {e:?}")))?;
@@ -791,5 +795,180 @@ mod tests {
             serde_json::json!(-15),
         );
         assert_eq!(automatic_left_sidebearing_delta(&layer, &None), -15.0);
+    }
+
+    #[test]
+    fn variable_font_stroked_paths_compile_with_gvar() {
+        use babelfont::{Axis, FormatSpecific, Node, NodeType, Path, Shape};
+        use fontdrasil::coords::{DesignCoord, DesignLocation, UserCoord};
+        use read_fonts::{FontRef, TableProvider};
+
+        let mut font = babelfont::Font::new();
+        font.upm = 1000;
+
+        let wght_tag = babelfont::Tag::new(b"wght");
+        let mut axis = Axis::new("Weight".to_string(), wght_tag);
+        axis.min = Some(UserCoord::new(200.0));
+        axis.default = Some(UserCoord::new(200.0));
+        axis.max = Some(UserCoord::new(800.0));
+        font.axes.push(axis);
+
+        let mut thin_loc = DesignLocation::new();
+        thin_loc.insert(wght_tag, DesignCoord::new(200.0));
+        let mut thin_master = babelfont::Master::new("Thin", "m_thin", thin_loc);
+        thin_master
+            .metrics
+            .insert(babelfont::MetricType::Ascender, 800);
+        thin_master
+            .metrics
+            .insert(babelfont::MetricType::Descender, -200);
+        font.masters.push(thin_master);
+
+        let mut bold_loc = DesignLocation::new();
+        bold_loc.insert(wght_tag, DesignCoord::new(800.0));
+        let mut bold_master = babelfont::Master::new("Bold", "m_bold", bold_loc);
+        bold_master
+            .metrics
+            .insert(babelfont::MetricType::Ascender, 800);
+        bold_master
+            .metrics
+            .insert(babelfont::MetricType::Descender, -200);
+        font.masters.push(bold_master);
+
+        // .notdef
+        let mut notdef = babelfont::Glyph::new(".notdef");
+        notdef.exported = true;
+        for m in ["m_thin", "m_bold"] {
+            let mut l = babelfont::Layer::new(500.0);
+            l.master = babelfont::LayerType::DefaultForMaster(m.to_string());
+            notdef.layers.push(l);
+        }
+        font.glyphs.push(notdef);
+
+        // Open stroked cubic path ("A") with mixed Start/End caps and varying strokeWidth/strokeHeight
+        let make_open_cubic = |w: f64, h: f64| -> Path {
+            let mut fs = FormatSpecific::default();
+            fs.insert(
+                crate::expand_strokes::GLYPHS_ATTR_KEY.to_string(),
+                serde_json::json!({
+                    "strokeWidth": w,
+                    "strokeHeight": h,
+                    "strokePos": 0.5,
+                    "lineCapStart": 0,
+                    "lineCapEnd": 1,
+                    "lineJoin": 1
+                }),
+            );
+            Path {
+                nodes: vec![
+                    Node {
+                        x: 100.0,
+                        y: 100.0,
+                        nodetype: NodeType::Line,
+                        smooth: false,
+                        ..Default::default()
+                    },
+                    Node {
+                        x: 100.0,
+                        y: 600.0,
+                        nodetype: NodeType::OffCurve,
+                        smooth: false,
+                        ..Default::default()
+                    },
+                    Node {
+                        x: 400.0,
+                        y: 600.0,
+                        nodetype: NodeType::OffCurve,
+                        smooth: false,
+                        ..Default::default()
+                    },
+                    Node {
+                        x: 400.0,
+                        y: 100.0,
+                        nodetype: NodeType::Curve,
+                        smooth: false,
+                        ..Default::default()
+                    },
+                ],
+                closed: false,
+                format_specific: fs,
+                id: None,
+            }
+        };
+
+        let mut glyph_a = babelfont::Glyph::new("A");
+        glyph_a.exported = true;
+        glyph_a.codepoints.push(0x0041);
+        for (m, w, h) in [("m_thin", 24.0, 24.0), ("m_bold", 140.0, 96.0)] {
+            let mut l = babelfont::Layer::new(500.0);
+            l.master = babelfont::LayerType::DefaultForMaster(m.to_string());
+            l.shapes.push(Shape::Path(make_open_cubic(w, h)));
+            glyph_a.layers.push(l);
+        }
+        font.glyphs.push(glyph_a);
+
+        // Closed stroked rectangle ("O") with varying strokeWidth
+        let make_closed_rect = |w: f64| -> Path {
+            let mut fs = FormatSpecific::default();
+            fs.insert(
+                crate::expand_strokes::GLYPHS_ATTR_KEY.to_string(),
+                serde_json::json!({
+                    "strokeWidth": w,
+                    "strokePos": 0.5,
+                    "lineJoin": 0
+                }),
+            );
+            Path {
+                nodes: vec![
+                    Node { x: 100.0, y: 100.0, nodetype: NodeType::Line, smooth: false, ..Default::default() },
+                    Node { x: 400.0, y: 100.0, nodetype: NodeType::Line, smooth: false, ..Default::default() },
+                    Node { x: 400.0, y: 600.0, nodetype: NodeType::Line, smooth: false, ..Default::default() },
+                    Node { x: 100.0, y: 600.0, nodetype: NodeType::Line, smooth: false, ..Default::default() },
+                ],
+                closed: true,
+                format_specific: fs,
+                id: None,
+            }
+        };
+
+        let mut glyph_o = babelfont::Glyph::new("O");
+        glyph_o.exported = true;
+        glyph_o.codepoints.push(0x004F);
+        for (m, w) in [("m_thin", 30.0), ("m_bold", 110.0)] {
+            let mut l = babelfont::Layer::new(500.0);
+            l.master = babelfont::LayerType::DefaultForMaster(m.to_string());
+            l.shapes.push(Shape::Path(make_closed_rect(w)));
+            glyph_o.layers.push(l);
+        }
+        font.glyphs.push(glyph_o);
+
+        let ttf = compile_materialized_font(font, &CompileRequest::default())
+            .expect("variable font with stroked paths should compile");
+        let font_ref = FontRef::new(&ttf).expect("valid compiled variable TTF");
+        assert!(font_ref.fvar().is_ok(), "compiled variable font must have fvar table");
+        let gvar = font_ref.gvar().expect("compiled variable font must have gvar table");
+        let cmap = font_ref.cmap().expect("cmap table");
+        let loca = font_ref.loca(None).expect("loca table");
+        let glyf = font_ref.glyf().expect("glyf table");
+
+        for (name, cp) in [("A", 0x0041u32), ("O", 0x004Fu32)] {
+            let gid = cmap.map_codepoint(cp).unwrap_or_else(|| panic!("{name} in cmap"));
+            let glyph = loca
+                .get_glyf(gid, &glyf)
+                .expect("loca lookup")
+                .unwrap_or_else(|| panic!("{name} must have non-empty glyf outline"));
+            assert!(
+                glyph.x_max() > glyph.x_min() && glyph.y_max() > glyph.y_min(),
+                "{name} must have non-degenerate bounding box"
+            );
+            let var_data = gvar
+                .glyph_variation_data(gid)
+                .expect("gvar lookup")
+                .unwrap_or_else(|| panic!("{name} must have gvar variation deltas across stations"));
+            assert!(
+                var_data.tuples().count() > 0,
+                "{name} must have at least one gvar tuple"
+            );
+        }
     }
 }

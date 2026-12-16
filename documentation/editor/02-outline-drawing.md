@@ -25,6 +25,8 @@ Right-click a component and choose **Decompose** to replace it with the transfor
 
 With two or more closed paths selected, the same panel shows Union, Difference, Intersection, and Exclusion. Those rewrite the selected paths. Difference keeps the lowest path in shape order and subtracts the others. Linked drawings get the same operation. If the results would no longer match across those drawings, the editor asks before applying.
 
+**Stroke** in the property panel turns any selected open or closed path into a live stroked path using native Glyphs 3 stroke attributes. Unstroked paths show only the **Stroke** checkbox. Checking it reveals **W** and **H** (stroke width and optional vertical height, linked by default for a circular nib), **Pos** (alignment: outside, center, or inside), **Join** (miter, round, or bevel), and for open paths **Start** and **End** caps (butt, round, round inscribed, or square — linked by default, or unlinked for different caps at each end). The skeleton stays editable while the live stroke previews on the canvas, in overview tiles, and in compiled fonts — including variable fonts where stroke width or height varies across stations without removing overlaps. Click **Expand** to convert a stroked path into regular editable contours (`Cmd/Ctrl+Z` undoes it).
+
 Right-click selected shapes and open **Arrange** for **Bring Forward**, **Send Backward**, **Bring to Front**, and **Send to Back**. The same actions move mixed path and component selections together, including on linked drawings.
 
 Hold Tab in outline mode, then drag, to measure a custom distance.

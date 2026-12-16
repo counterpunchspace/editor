@@ -556,14 +556,300 @@ class Node(_HandleProxy):
         return f"<Node ({_format_repr_number(d['x'])}, {_format_repr_number(d['y'])}) {d['nodetype']}{smooth}>"
 
 
+_GLYPHS_ATTR_KEY = "com.schriftgestalt.Glyphs.attr"
+_FIP001_BOOLEAN_KEY = "fip001-boolean"
+_CAP_NAMES: tuple[str, ...] = ("butt", "round", "roundInscribed", "square")
+_JOIN_NAMES: tuple[str, ...] = ("miter", "round", "bevel")
+
+
+def _cap_code_to_name(code: Any) -> str:
+    try:
+        idx = int(round(float(code)))
+    except (TypeError, ValueError):
+        return "butt"
+    return _CAP_NAMES[idx] if 0 <= idx < len(_CAP_NAMES) else "butt"
+
+
+def _cap_name_to_code(value: str | int) -> int:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        r = int(round(value))
+        return r if r in (0, 1, 2, 3) else 0
+    norm = str(value).strip().lower()
+    if norm in ("round", "1"):
+        return 1
+    if norm in ("roundinscribed", "round_inscribed", "round-inscribed", "2"):
+        return 2
+    if norm in ("square", "3"):
+        return 3
+    if norm in ("butt", "flat", "0"):
+        return 0
+    raise ValueError(
+        f'Invalid stroke cap style: {value!r}. Expected "butt", "round", "roundInscribed", or "square".'
+    )
+
+
+def _join_code_to_name(code: Any) -> str:
+    try:
+        idx = int(round(float(code)))
+    except (TypeError, ValueError):
+        return "miter"
+    return _JOIN_NAMES[idx] if 0 <= idx < len(_JOIN_NAMES) else "miter"
+
+
+def _join_name_to_code(value: str | int) -> int:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        r = int(round(value))
+        return r if r in (0, 1, 2) else 0
+    norm = str(value).strip().lower()
+    if norm in ("round", "1"):
+        return 1
+    if norm in ("bevel", "2"):
+        return 2
+    if norm in ("miter", "0"):
+        return 0
+    raise ValueError(
+        f'Invalid stroke join style: {value!r}. Expected "miter", "round", or "bevel".'
+    )
+
+
+def _stroke_options_to_patch(options: dict[str, Any]) -> dict[str, Any]:
+    patch: dict[str, Any] = {}
+    if "width" in options:
+        patch["strokeWidth"] = options["width"]
+    if "height" in options:
+        patch["strokeHeight"] = options["height"]
+    if "position" in options:
+        patch["strokePos"] = options["position"]
+    if "cap" in options:
+        code = None if options["cap"] is None else _cap_name_to_code(options["cap"])
+        patch["lineCapStart"] = code
+        patch["lineCapEnd"] = code
+    if "capStart" in options:
+        patch["lineCapStart"] = (
+            None if options["capStart"] is None else _cap_name_to_code(options["capStart"])
+        )
+    if "capEnd" in options:
+        patch["lineCapEnd"] = (
+            None if options["capEnd"] is None else _cap_name_to_code(options["capEnd"])
+        )
+    if "join" in options:
+        patch["lineJoin"] = (
+            None if options["join"] is None else _join_name_to_code(options["join"])
+        )
+    return patch
+
+
+class PathStroke:
+    """Live Glyphs 3 stroke settings on a Path (`path.stroke`)."""
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+
+    def _attr(self) -> dict[str, Any]:
+        fs = self._path._data().get("format_specific") or {}
+        attr = fs.get(_GLYPHS_ATTR_KEY)
+        return attr if isinstance(attr, dict) else {}
+
+    def _apply(self, patch: dict[str, Any] | None) -> None:
+        _core.set_path_stroke_json(
+            self._path._font._handle,
+            self._path._glyph_name,
+            self._path._drawing_id,
+            self._path._shape_index,
+            None if patch is None else json.dumps(patch),
+        )
+
+    @property
+    def enabled(self) -> bool:
+        return self.width is not None
+
+    def __bool__(self) -> bool:
+        return self.enabled
+
+    @property
+    def width(self) -> float | None:
+        raw = self._attr().get("strokeWidth")
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0:
+            return float(raw)
+        return None
+
+    @width.setter
+    def width(self, value: float | None) -> None:
+        if value is None or float(value) <= 0:
+            self._apply(None)
+        else:
+            self._apply({"strokeWidth": float(value)})
+
+    @property
+    def height(self) -> float | None:
+        raw = self._attr().get("strokeHeight")
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0:
+            return float(raw)
+        return None
+
+    @height.setter
+    def height(self, value: float | None) -> None:
+        self._apply({"strokeHeight": None if value is None else float(value)})
+
+    @property
+    def position(self) -> float:
+        raw = self._attr().get("strokePos")
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            return float(raw)
+        return 0.5
+
+    @position.setter
+    def position(self, value: float) -> None:
+        self._apply({"strokePos": float(value)})
+
+    @property
+    def capStart(self) -> str:
+        return _cap_code_to_name(self._attr().get("lineCapStart", 0))
+
+    @capStart.setter
+    def capStart(self, value: str | int) -> None:
+        self._apply({"lineCapStart": _cap_name_to_code(value)})
+
+    @property
+    def capEnd(self) -> str:
+        return _cap_code_to_name(self._attr().get("lineCapEnd", 0))
+
+    @capEnd.setter
+    def capEnd(self, value: str | int) -> None:
+        self._apply({"lineCapEnd": _cap_name_to_code(value)})
+
+    @property
+    def join(self) -> str:
+        return _join_code_to_name(self._attr().get("lineJoin", 0))
+
+    @join.setter
+    def join(self, value: str | int) -> None:
+        self._apply({"lineJoin": _join_name_to_code(value)})
+
+    def set(self, options: dict[str, Any] | None = None, **kwargs: Any) -> None:
+        if options is None and not kwargs:
+            self._apply(None)
+            return
+        merged = dict(options or {})
+        merged.update(kwargs)
+        self._apply(_stroke_options_to_patch(merged))
+
+    def clear(self) -> None:
+        self._apply(None)
+
+    def expand(self, removeOverlaps: bool = False) -> list[Path]:
+        count = _core.expand_path_stroke(
+            self._path._font._handle,
+            self._path._glyph_name,
+            self._path._drawing_id,
+            self._path._shape_index,
+            bool(removeOverlaps),
+        )
+        return [
+            Path(
+                self._path._font,
+                self._path._glyph_name,
+                self._path._drawing_id,
+                self._path._shape_index + offset,
+            )
+            for offset in range(count)
+        ]
+
+    def __repr__(self) -> str:
+        if not self.enabled:
+            return "<PathStroke disabled>"
+        h = f", height={_format_repr_number(self.height)}" if self.height is not None else ""
+        return (
+            f"<PathStroke width={_format_repr_number(self.width or 0)}{h}"
+            f" position={_format_repr_number(self.position)}"
+            f" capStart={self.capStart!r} capEnd={self.capEnd!r} join={self.join!r}>"
+        )
+
+
+class PathBoolean:
+    """Non-destructive FIP001 boolean settings on a Path (`path.boolean`)."""
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+
+    @property
+    def isSubtraction(self) -> bool:
+        fs = self._path._data().get("format_specific") or {}
+        if fs.get(_FIP001_BOOLEAN_KEY) == "subtraction":
+            return True
+        attr = fs.get(_GLYPHS_ATTR_KEY)
+        return isinstance(attr, dict) and attr.get(_FIP001_BOOLEAN_KEY) == "subtraction"
+
+    @isSubtraction.setter
+    def isSubtraction(self, value: bool) -> None:
+        _core.set_path_is_subtraction(
+            self._path._font._handle,
+            self._path._glyph_name,
+            self._path._drawing_id,
+            self._path._shape_index,
+            bool(value),
+        )
+
+    @property
+    def operation(self) -> str | None:
+        return "subtraction" if self.isSubtraction else None
+
+    @operation.setter
+    def operation(self, value: str | None) -> None:
+        if value is None:
+            self.isSubtraction = False
+        elif value == "subtraction":
+            self.isSubtraction = True
+        else:
+            raise ValueError(
+                f'Invalid boolean operation: {value!r}. Expected "subtraction" or None.'
+            )
+
+    def clear(self) -> None:
+        self.isSubtraction = False
+
+    def __bool__(self) -> bool:
+        return self.operation is not None
+
+    def __repr__(self) -> str:
+        return f"<PathBoolean operation={self.operation!r}>"
+
+
 class Path(_ShapeProxy):
     closed = _data_prop("closed", bool, True)
-    isSubtraction = property(
-        lambda self: (self._data().get("format_specific") or {}).get("fip001-boolean") == "subtraction",
-        lambda self, v: _core.set_path_is_subtraction(
-            self._font._handle, self._glyph_name, self._drawing_id, self._shape_index, bool(v)
-        ),
-    )
+
+    @property
+    def boolean(self) -> PathBoolean:
+        return PathBoolean(self)
+
+    @boolean.setter
+    def boolean(self, value: str | dict[str, Any] | None) -> None:
+        if value is None:
+            self.boolean.clear()
+        elif isinstance(value, str):
+            self.boolean.operation = value
+        elif isinstance(value, dict):
+            if "operation" in value:
+                self.boolean.operation = value["operation"]
+            elif "isSubtraction" in value:
+                self.boolean.isSubtraction = bool(value["isSubtraction"])
+            else:
+                raise ValueError(f"Invalid path.boolean dict: {value!r}")
+        else:
+            raise TypeError(f"Invalid path.boolean value: {value!r}")
+
+    @property
+    def stroke(self) -> PathStroke:
+        return PathStroke(self)
+
+    @stroke.setter
+    def stroke(self, value: dict[str, Any] | None) -> None:
+        if value is None:
+            self.stroke.clear()
+        elif isinstance(value, dict):
+            self.stroke.set(value)
+        else:
+            raise TypeError(f"Invalid path.stroke value: {value!r}")
 
     @property
     def nodes(self) -> _DeletableSequence[Node]:
@@ -735,6 +1021,10 @@ class Drawing(_HandleProxy):
     def addPath(self, closed: bool = True) -> Path:
         _core.add_path(self._font._handle, self._glyph_name, self._id, bool(closed))
         return Path(self._font, self._glyph_name, self._id, len(self._data().get("shapes") or []) - 1)
+    def expandStrokes(self, removeOverlaps: bool = False) -> None:
+        _core.expand_drawing_strokes(
+            self._font._handle, self._glyph_name, self._id, bool(removeOverlaps)
+        )
     def addComponent(self, reference: str, *, automatic: bool = False) -> Component:
         _core.add_component(self._font._handle, self._glyph_name, self._id, str(reference), bool(automatic))
         return Component(self._font, self._glyph_name, self._id, len(self._data().get("shapes") or []) - 1)

@@ -77,9 +77,9 @@ describe('fip001-boolean Glyphs save/open/compile chain', () => {
     test('model flag survives Glyphs save and changes compiled outlines', () => {
         const font = makeBooleanFont();
         const cutter = font.glyphs[0].drawings[0].paths[1];
-        cutter.isSubtraction = true;
+        cutter.boolean.isSubtraction = true;
 
-        expect(cutter.isSubtraction).toBe(true);
+        expect(cutter.boolean.isSubtraction).toBe(true);
         expect(
             JSON.parse(font.toJSONString()).glyphs[0].layers[0].shapes[1]
                 .format_specific['fip001-boolean']

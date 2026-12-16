@@ -484,23 +484,6 @@ export function core_extend_axes_for_designspace_location(axes_json, design_loc_
 }
 
 /**
- * @param {string} code
- * @param {string} deleted_json
- * @returns {boolean}
- */
-export function core_feature_code_references_deleted_glyph(code, deleted_json) {
-    const ptr0 = passStringToWasm0(code, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len0 = WASM_VECTOR_LEN;
-    const ptr1 = passStringToWasm0(deleted_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len1 = WASM_VECTOR_LEN;
-    const ret = wasm.core_feature_code_references_deleted_glyph(ptr0, len0, ptr1, len1);
-    if (ret[2]) {
-        throw takeFromExternrefTable0(ret[1]);
-    }
-    return ret[0] !== 0;
-}
-
-/**
  * @param {string} paths_json
  * @param {number} x1
  * @param {number} y1
@@ -584,31 +567,6 @@ export function core_parse_metrics_key(raw_key, glyph_names_json) {
         return getStringFromWasm0(ptr3, len3);
     } finally {
         wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
-    }
-}
-
-/**
- * @param {string} paths_json
- * @returns {string}
- */
-export function core_paths_bounds(paths_json) {
-    let deferred3_0;
-    let deferred3_1;
-    try {
-        const ptr0 = passStringToWasm0(paths_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len0 = WASM_VECTOR_LEN;
-        const ret = wasm.core_paths_bounds(ptr0, len0);
-        var ptr2 = ret[0];
-        var len2 = ret[1];
-        if (ret[3]) {
-            ptr2 = 0; len2 = 0;
-            throw takeFromExternrefTable0(ret[2]);
-        }
-        deferred3_0 = ptr2;
-        deferred3_1 = len2;
-        return getStringFromWasm0(ptr2, len2);
-    } finally {
-        wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
     }
 }
 
@@ -864,33 +822,6 @@ export function doc_close(handle) {
 }
 
 /**
- * Collect all glyph names transitively referencing any glyph in `seed_glyphs_json`.
- * @param {number} handle
- * @param {string} seed_glyphs_json
- * @returns {string}
- */
-export function doc_collect_component_dependents(handle, seed_glyphs_json) {
-    let deferred3_0;
-    let deferred3_1;
-    try {
-        const ptr0 = passStringToWasm0(seed_glyphs_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len0 = WASM_VECTOR_LEN;
-        const ret = wasm.doc_collect_component_dependents(handle, ptr0, len0);
-        var ptr2 = ret[0];
-        var len2 = ret[1];
-        if (ret[3]) {
-            ptr2 = 0; len2 = 0;
-            throw takeFromExternrefTable0(ret[2]);
-        }
-        deferred3_0 = ptr2;
-        deferred3_1 = len2;
-        return getStringFromWasm0(ptr2, len2);
-    } finally {
-        wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
-    }
-}
-
-/**
  * @param {number} handle
  * @param {string} options_json
  * @returns {Uint8Array}
@@ -919,31 +850,6 @@ export function doc_compile(handle, options_json) {
 export function doc_component_set_translation(handle, glyph_idx, layer_idx, shape_idx, tx, ty) {
     const ret = wasm.doc_component_set_translation(handle, glyph_idx, layer_idx, shape_idx, tx, ty);
     return ret !== 0;
-}
-
-/**
- * Convert matching manual components to automatic in Rust.
- * @param {number} handle
- * @param {number} publish_mode
- * @returns {string}
- */
-export function doc_convert_matching_manual_components(handle, publish_mode) {
-    let deferred2_0;
-    let deferred2_1;
-    try {
-        const ret = wasm.doc_convert_matching_manual_components(handle, publish_mode);
-        var ptr1 = ret[0];
-        var len1 = ret[1];
-        if (ret[3]) {
-            ptr1 = 0; len1 = 0;
-            throw takeFromExternrefTable0(ret[2]);
-        }
-        deferred2_0 = ptr1;
-        deferred2_1 = len1;
-        return getStringFromWasm0(ptr1, len1);
-    } finally {
-        wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
-    }
 }
 
 /**
@@ -999,45 +905,6 @@ export function doc_drawing_get_width(handle, glyph_idx, layer_idx) {
 }
 
 /**
- * Compute drawing horizontal slice bounds `[min_x, max_x]` at `y` directly in Rust.
- * @param {number} handle
- * @param {number} glyph_idx
- * @param {number} layer_idx
- * @param {number} y
- * @returns {string}
- */
-export function doc_drawing_horizontal_slice_bounds(handle, glyph_idx, layer_idx, y) {
-    let deferred2_0;
-    let deferred2_1;
-    try {
-        const ret = wasm.doc_drawing_horizontal_slice_bounds(handle, glyph_idx, layer_idx, y);
-        var ptr1 = ret[0];
-        var len1 = ret[1];
-        if (ret[3]) {
-            ptr1 = 0; len1 = 0;
-            throw takeFromExternrefTable0(ret[2]);
-        }
-        deferred2_0 = ptr1;
-        deferred2_1 = len1;
-        return getStringFromWasm0(ptr1, len1);
-    } finally {
-        wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
-    }
-}
-
-/**
- * Compute drawing LSB directly in Rust (`counterpunch_core::metrics::drawing_lsb`).
- * @param {number} handle
- * @param {number} glyph_idx
- * @param {number} layer_idx
- * @returns {number}
- */
-export function doc_drawing_lsb(handle, glyph_idx, layer_idx) {
-    const ret = wasm.doc_drawing_lsb(handle, glyph_idx, layer_idx);
-    return ret;
-}
-
-/**
  * @param {number} handle
  * @param {number} glyph_idx
  * @param {number} layer_idx
@@ -1048,18 +915,6 @@ export function doc_drawing_path_indices(handle, glyph_idx, layer_idx) {
     var v1 = getArrayI32FromWasm0(ret[0], ret[1]).slice();
     wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
     return v1;
-}
-
-/**
- * Compute drawing RSB directly in Rust (`counterpunch_core::metrics::drawing_rsb`).
- * @param {number} handle
- * @param {number} glyph_idx
- * @param {number} layer_idx
- * @returns {number}
- */
-export function doc_drawing_rsb(handle, glyph_idx, layer_idx) {
-    const ret = wasm.doc_drawing_rsb(handle, glyph_idx, layer_idx);
-    return ret;
 }
 
 /**
@@ -1283,6 +1138,15 @@ export function doc_memory_diagnostics(handle) {
 }
 
 /**
+ * @param {number} handle
+ * @returns {number}
+ */
+export function doc_meta_revision(handle) {
+    const ret = wasm.doc_meta_revision(handle);
+    return ret;
+}
+
+/**
  * Coarse-grained single-call cascading edit: move anchor `(x, y)` + recompose
  * all automatic composite & metrics-key dependents in Rust + publish to shared
  * memory (`publish_mode`: 0=none, 1=preview, 2=active). Zero JSON on input!
@@ -1436,122 +1300,6 @@ export function doc_open_json(json) {
         throw takeFromExternrefTable0(ret[1]);
     }
     return ret[0] >>> 0;
-}
-
-/**
- * Parse a Glyphs/Babelfont metrics key expression using canonical Rust parser.
- * @param {string} raw
- * @returns {string}
- */
-export function doc_parse_metrics_key(raw) {
-    let deferred3_0;
-    let deferred3_1;
-    try {
-        const ptr0 = passStringToWasm0(raw, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len0 = WASM_VECTOR_LEN;
-        const ret = wasm.doc_parse_metrics_key(ptr0, len0);
-        var ptr2 = ret[0];
-        var len2 = ret[1];
-        if (ret[3]) {
-            ptr2 = 0; len2 = 0;
-            throw takeFromExternrefTable0(ret[2]);
-        }
-        deferred3_0 = ptr2;
-        deferred3_1 = len2;
-        return getStringFromWasm0(ptr2, len2);
-    } finally {
-        wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
-    }
-}
-
-/**
- * Collapse curve segment `segment_idx` back to a straight `Line` in place.
- * @param {number} handle
- * @param {number} glyph_idx
- * @param {number} layer_idx
- * @param {number} shape_idx
- * @param {number} segment_idx
- * @returns {boolean}
- */
-export function doc_path_collapse_segment(handle, glyph_idx, layer_idx, shape_idx, segment_idx) {
-    const ret = wasm.doc_path_collapse_segment(handle, glyph_idx, layer_idx, shape_idx, segment_idx);
-    if (ret[2]) {
-        throw takeFromExternrefTable0(ret[1]);
-    }
-    return ret[0] !== 0;
-}
-
-/**
- * Convert straight `Line` segment `segment_idx` into a cubic `Curve` in place.
- * @param {number} handle
- * @param {number} glyph_idx
- * @param {number} layer_idx
- * @param {number} shape_idx
- * @param {number} segment_idx
- * @returns {boolean}
- */
-export function doc_path_curve_segment(handle, glyph_idx, layer_idx, shape_idx, segment_idx) {
-    const ret = wasm.doc_path_curve_segment(handle, glyph_idx, layer_idx, shape_idx, segment_idx);
-    if (ret[2]) {
-        throw takeFromExternrefTable0(ret[1]);
-    }
-    return ret[0] !== 0;
-}
-
-/**
- * Delete nodes from a path in Rust using canonical `babelfont::Path::delete_keeping_shape`
- * (`join_bez` curve fitting). Returns JSON array of surviving nodes.
- * @param {number} handle
- * @param {number} glyph_idx
- * @param {number} layer_idx
- * @param {number} shape_idx
- * @param {string} node_indices_json
- * @param {number} tolerance
- * @returns {boolean}
- */
-export function doc_path_delete_keeping_shape(handle, glyph_idx, layer_idx, shape_idx, node_indices_json, tolerance) {
-    const ptr0 = passStringToWasm0(node_indices_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len0 = WASM_VECTOR_LEN;
-    const ret = wasm.doc_path_delete_keeping_shape(handle, glyph_idx, layer_idx, shape_idx, ptr0, len0, tolerance);
-    if (ret[2]) {
-        throw takeFromExternrefTable0(ret[1]);
-    }
-    return ret[0] !== 0;
-}
-
-/**
- * Split segment `segment_idx` at parameter `t ∈ (0, 1)` in place inside `RustDoc`.
- * Returns the inserted on-curve node index, or `-1` on failure.
- * @param {number} handle
- * @param {number} glyph_idx
- * @param {number} layer_idx
- * @param {number} shape_idx
- * @param {number} segment_idx
- * @param {number} t
- * @returns {number}
- */
-export function doc_path_insert_node(handle, glyph_idx, layer_idx, shape_idx, segment_idx, t) {
-    const ret = wasm.doc_path_insert_node(handle, glyph_idx, layer_idx, shape_idx, segment_idx, t);
-    if (ret[2]) {
-        throw takeFromExternrefTable0(ret[1]);
-    }
-    return ret[0];
-}
-
-/**
- * Reverse a path's contour direction in place inside `RustDoc`.
- * @param {number} handle
- * @param {number} glyph_idx
- * @param {number} layer_idx
- * @param {number} shape_idx
- * @returns {boolean}
- */
-export function doc_path_reverse(handle, glyph_idx, layer_idx, shape_idx) {
-    const ret = wasm.doc_path_reverse(handle, glyph_idx, layer_idx, shape_idx);
-    if (ret[2]) {
-        throw takeFromExternrefTable0(ret[1]);
-    }
-    return ret[0] !== 0;
 }
 
 /**
@@ -1910,25 +1658,6 @@ export function doc_recompose_for_kerning_pair_with_diff(handle, first_key, seco
 }
 
 /**
- * Resolve effective LTR kerning between `(left_glyph, right_glyph)` at `station_id`.
- * @param {number} handle
- * @param {string} station_id
- * @param {string} left_glyph
- * @param {string} right_glyph
- * @returns {number}
- */
-export function doc_resolve_ltr_kerning(handle, station_id, left_glyph, right_glyph) {
-    const ptr0 = passStringToWasm0(station_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len0 = WASM_VECTOR_LEN;
-    const ptr1 = passStringToWasm0(left_glyph, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len1 = WASM_VECTOR_LEN;
-    const ptr2 = passStringToWasm0(right_glyph, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len2 = WASM_VECTOR_LEN;
-    const ret = wasm.doc_resolve_ltr_kerning(handle, ptr0, len0, ptr1, len1, ptr2, len2);
-    return ret;
-}
-
-/**
  * @param {number} handle
  * @returns {number}
  */
@@ -2178,6 +1907,34 @@ export function dump_worker_cache_state_json() {
 }
 
 /**
+ * Expand Glyphs 3 stroked paths from a JSON array of Babelfont `Path` objects.
+ * Returns a JSON array of expanded closed `Path` objects (unstroked paths pass through).
+ * @param {string} paths_json
+ * @param {boolean} remove_overlaps
+ * @returns {string}
+ */
+export function expand_stroked_paths_json(paths_json, remove_overlaps) {
+    let deferred3_0;
+    let deferred3_1;
+    try {
+        const ptr0 = passStringToWasm0(paths_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.expand_stroked_paths_json(ptr0, len0, remove_overlaps);
+        var ptr2 = ret[0];
+        var len2 = ret[1];
+        if (ret[3]) {
+            ptr2 = 0; len2 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred3_0 = ptr2;
+        deferred3_1 = len2;
+        return getStringFromWasm0(ptr2, len2);
+    } finally {
+        wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+    }
+}
+
+/**
  * Serialize the worker's complete cached `FONT_CACHE` directly as `.babelfont` JSON.
  * @returns {string}
  */
@@ -2376,17 +2133,6 @@ export function get_glyphs_json_batch(glyph_names_json) {
 }
 
 /**
- * Get outlines for multiple glyphs with optional component flattening
- *
- * Requires that a font has been stored via store_font() first.
- *
- * # Arguments
- * * `glyph_names_json` - JSON array of glyph names, e.g., '["A", "B", "C"]'
- * * `location_json` - JSON object with axis tags and values in USER SPACE, e.g., '{"wght": 400.0}'. Empty object '{}' uses default location.
- * * `flatten_components` - If true, resolves and flattens all components into paths
- *
- * # Returns
- * * `String` - JSON array of glyph outline data: '[{"name": "A", "width": 600, "shapes": [...], "bounds": {...}}, ...]'
  * @param {string} glyph_names_json
  * @param {string} location_json
  * @param {boolean} flatten_components
@@ -3708,10 +3454,6 @@ export function yjs_assert_encodable_state(bytes, document_id) {
     }
 }
 
-export function yjs_clear_all_broken_documents() {
-    wasm.yjs_clear_all_broken_documents();
-}
-
 /**
  * @param {string} document_id
  */
@@ -3889,22 +3631,6 @@ export function yjs_is_complete_document_state(update, document_id) {
     const len1 = WASM_VECTOR_LEN;
     const ret = wasm.yjs_is_complete_document_state(ptr0, len0, ptr1, len1);
     return ret !== 0;
-}
-
-/**
- * @returns {string}
- */
-export function yjs_list_broken_documents_json() {
-    let deferred1_0;
-    let deferred1_1;
-    try {
-        const ret = wasm.yjs_list_broken_documents_json();
-        deferred1_0 = ret[0];
-        deferred1_1 = ret[1];
-        return getStringFromWasm0(ret[0], ret[1]);
-    } finally {
-        wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
-    }
 }
 
 /**
@@ -4317,24 +4043,6 @@ export function yrs_doc_get_text_ref(handle, name) {
 
 /**
  * @param {number} handle
- * @param {string} root_map_name
- * @param {string} key
- * @returns {boolean}
- */
-export function yrs_doc_has_deleted_map_key(handle, root_map_name, key) {
-    const ptr0 = passStringToWasm0(root_map_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len0 = WASM_VECTOR_LEN;
-    const ptr1 = passStringToWasm0(key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len1 = WASM_VECTOR_LEN;
-    const ret = wasm.yrs_doc_has_deleted_map_key(handle, ptr0, len0, ptr1, len1);
-    if (ret[2]) {
-        throw takeFromExternrefTable0(ret[1]);
-    }
-    return ret[0] !== 0;
-}
-
-/**
- * @param {number} handle
  * @returns {boolean}
  */
 export function yrs_doc_has_deletions(handle) {
@@ -4419,6 +4127,19 @@ export function yrs_doc_keys_changed_since_snapshot_json(handle, root_map_name, 
     } finally {
         wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
     }
+}
+
+/**
+ * CT-4: Release a cached sub-container ref (`kind`: 0 = map, 1 = array, 2 = text)
+ * from both the forward and reverse interning tables of a live `YrsDocEntry`.
+ * @param {number} handle
+ * @param {number} kind
+ * @param {number} id
+ * @returns {boolean}
+ */
+export function yrs_doc_release_ref(handle, kind, id) {
+    const ret = wasm.yrs_doc_release_ref(handle, kind, id);
+    return ret !== 0;
 }
 
 /**
@@ -4870,24 +4591,6 @@ export function yrs_map_replace_contents(handle, map_id, record_json) {
 }
 
 /**
- * Write a `YrsMap` entry by diffing/replacing JSON in place using `counterpunch_core::ydoc_write`.
- * @param {number} handle
- * @param {number} map_id
- * @param {string} key
- * @param {string} value_json
- */
-export function yrs_map_replace_json_entry(handle, map_id, key, value_json) {
-    const ptr0 = passStringToWasm0(key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len0 = WASM_VECTOR_LEN;
-    const ptr1 = passStringToWasm0(value_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len1 = WASM_VECTOR_LEN;
-    const ret = wasm.yrs_map_replace_json_entry(handle, map_id, ptr0, len0, ptr1, len1);
-    if (ret[1]) {
-        throw takeFromExternrefTable0(ret[0]);
-    }
-}
-
-/**
  * @param {number} handle
  * @param {number} map_id
  * @param {string} key
@@ -5111,35 +4814,6 @@ export function yrs_read_indexed_pair_ids(handle, by_id_ref, order_ref, array_ke
         const ptr0 = passStringToWasm0(array_key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         const len0 = WASM_VECTOR_LEN;
         const ret = wasm.yrs_read_indexed_pair_ids(handle, by_id_ref, order_ref, ptr0, len0);
-        var ptr2 = ret[0];
-        var len2 = ret[1];
-        if (ret[3]) {
-            ptr2 = 0; len2 = 0;
-            throw takeFromExternrefTable0(ret[2]);
-        }
-        deferred3_0 = ptr2;
-        deferred3_1 = len2;
-        return getStringFromWasm0(ptr2, len2);
-    } finally {
-        wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
-    }
-}
-
-/**
- * Read live deduplicated IDs of a keyed pair (`*ById` + `*Order`).
- * @param {number} handle
- * @param {number} by_id_map_id
- * @param {number} order_array_id
- * @param {string} array_key
- * @returns {string}
- */
-export function yrs_read_live_indexed_pair_ids(handle, by_id_map_id, order_array_id, array_key) {
-    let deferred3_0;
-    let deferred3_1;
-    try {
-        const ptr0 = passStringToWasm0(array_key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len0 = WASM_VECTOR_LEN;
-        const ret = wasm.yrs_read_live_indexed_pair_ids(handle, by_id_map_id, order_array_id, ptr0, len0);
         var ptr2 = ret[0];
         var len2 = ret[1];
         if (ret[3]) {

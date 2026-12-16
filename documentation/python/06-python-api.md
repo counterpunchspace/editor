@@ -14,6 +14,9 @@
   - [Drawing](#drawing) - A glyph’s drawing at a station, or a free drawing at a location of its own
   - [Shape](#shape) - Shape wrapper that can contain either a Component or a Path
   - [Path](#path) - Path (contour) in a drawing
+  - [PathStroke](#pathstroke) - Live Glyphs 3 stroke settings on a Path (`path.stroke`).
+Backed directly by `format_specific["com.schriftgestalt.Glyphs.attr"]`.
+  - [PathBoolean](#pathboolean) - Non-destructive FIP001 boolean settings on a Path (`path.boolean`).
   - [Node](#node) - Point in a path
   - [Component](#component) - 
   - [Anchor](#anchor) - Anchor point in a drawing
@@ -181,18 +184,27 @@ font.features.features[0][0]  # feature tag
 
 #### Read-Only Properties
 
+- **`MAX_HYDRATED_DRAWING_WRAPPER_GLYPHS`** (Any)
+- **`topologyVersion`** (float | int)
+- **`docHandle`** (float | int): Rust `RustDocStore` handle backing this font in WASM linear memory.
+- **`glyphCount`** (float | int)
 - **`glyphs`** (list[[Glyph](#glyph)])
 - **`counterpunchManagesFeatures`** (bool): Whether Counterpunch regenerates automatic OpenType features after glyph
 operations. An unset font infers it from existing generator stamps.
 
 ### Methods
 
-#### `rebuildAutomaticCompositesForGlyphs(changedGlyphNames: Set<string> | None = None, options: { allowedGlyphNames?: Set<string>; preferredDrawingId?: string | null; preferredSourceGlyphName?: string | null; /** Glyphs left as they are; their dependents still rebuild. */ preserveGlyphNames?: Set<string>; } | None = None) -> Set<string>`
-#### `rebuildAutomaticCompositesForKerningPair(firstKey: str, secondKey: str) -> Set<string>`
-Rebuild automatic ligatures whose unattached consecutive bases resolve
-to this kerning pair (glyph or `@group` keys, overlay precedence).
+#### `getRustDocView() -> Babelfont.Font`
+Stateless Rust-backed Proxy view over this font document (zero JS heap copy).
 
-#### `rebuildAutomaticCompositesForKerningGroupMembership(pairSide: 'first' | 'second', glyphNames: Iterable<string>) -> Set<string>`
+#### `toJSON() -> Babelfont.Font`
+#### `rebuildAutomaticCompositesForGlyphs(changedGlyphNames: Set<string> | None = None, options: { allowedGlyphNames?: Set<string>; preferredDrawingId?: string | null; preferredSourceGlyphName?: string | null; preserveGlyphNames?: Set<string>; stationId?: string; } | None = None) -> Set<string>`
+#### `rebuildAutomaticCompositesForKerningPair(firstKey: str, secondKey: str) -> Set<string>`
+Collect composite glyph names that reference any glyph matching a
+kerning operand (`glyphName` or `@groupName`) via the reverse component
+index.
+
+#### `rebuildAutomaticCompositesForKerningGroupMembership(_pairSide: 'first' | 'second', glyphNames: Iterable<string>) -> Set<string>`
 Rebuild automatic ligatures that use one of these glyphs as the
 corresponding unattached-base operand after a kern-group membership edit.
 
@@ -223,14 +235,7 @@ hidden reference and its own prerequisites have settled. The live
 recomposition closure uses this to close its allowed mutation set before
 running the same work queue as the all-scope commit path.
 
-#### `recomputeMetricsKeys(changedGlyphNames: Set<string> | None = None, options: { allowedGlyphNames?: Set<string>; skipAutomaticCompositeRebuild?: boolean; /** The caller already rebuilt automatic composites for the initial * sources | None = None, but metric-induced changes must still rebuild their * own automatic dependents. */ skipInitialAutomaticCompositeRebuild?: boolean; /** Glyphs whose sidebearings stay as they are; glyphs keyed to * them still follow them. */ preserveGlyphNames?: Set<string>; }) -> Set<string>`
-#### `getPluginSetting(pluginId: str, settingId: str) -> unknown`
-Read one font-scoped plugin setting. Missing and invalid values return
-`undefined` so the caller can use the plugin default.
-
-#### `setPluginSetting(pluginId: str, settingId: str, value: unknown) -> None`
-Write one font-scoped plugin setting as its own undoable edit.
-
+#### `recomputeMetricsKeys(changedGlyphNames: Set<string> | None = None, options: { allowedGlyphNames?: Set<string>; skipAutomaticCompositeRebuild?: boolean; skipInitialAutomaticCompositeRebuild?: boolean; preserveGlyphNames?: Set<string>; stationId?: string; } | None = None) -> Set<string>`
 #### `setCounterpunchManagesFeatures(on: bool) -> None`
 Set the switch as an undoable edit.
 
@@ -265,6 +270,18 @@ glyph = font.findGlyphByCodepoint(0x0041)  # Find 'A'
 ```
 
 #### `invalidateReverseComponentIndex() -> None`
+#### `carryPureTopologyCachesFrom(prev: [Font](#font)) -> None`
+Carry pure glyph-topology caches (`_reverseComponentIndex`,
+`_forwardComponentIndex`, `_glyphNamesByLengthDesc`, `_glyphNameSet`)
+from a previous `Font` wrapper backed by the same `RustDocStore` handle
+when the sync did not touch glyph membership, names, or component shapes.
+`_metricsKeyDependencyEntries` is left null so metrics-key edits rebuild
+it lazily on demand.
+
+#### `invalidateReverseComponentIndexForGlyphs(glyphNames: list[readonly string]) -> None`
+Incrementally update cached component & metrics-key dependency graphs
+for a small set of modified glyphs without re-scanning the entire font.
+
 #### `invalidateMetricsKeyDependencyEntries() -> None`
 Drop only the metrics-key dependency cache. Call when a metrics key is
 added, changed, or removed without the glyph set changing.
@@ -415,8 +432,13 @@ const analysis = font.analyzePrefix("myLookup")
 if (analysis.hasGSUB) console.log("Prefix contains substitution rules")
 ```
 
+#### `applyDelta(trial: [Font](#font), label: Any) -> list[str]`
+Merge a speculative `Font.copy()` trial back into this live `Font` as
+one atomic `patchSyncEngine` transaction (a single undo step).
+
 #### `copy() -> [Font](#font)`
-Create an isolated in-memory clone of this font (`trackChanges = false`).
+Create an isolated O(1) copy-on-write clone of this font (`trackChanges = false`)
+directly in Rust `RustDocStore` (Arc-per-glyph sharing, zero JS heap copy).
 Mutations on the clone never touch Yjs, undo history, or UI state, and
 can be compiled or shaped via `compile()` / `shape()` in Rust.
 
@@ -429,7 +451,7 @@ Compile and shape `text` using pure-Rust `harfrust` inside the shared
 Rust WASM kernel.
 
 #### `close() -> None`
-Release any associated Rust `FontHandle` immediately.
+Release the associated Rust `RustDocStore` handle immediately.
 
 ---
 
@@ -711,14 +733,10 @@ Copy kerning groups from resolved automatic bases onto this glyph.
 Invoked only when enabling automatic alignment makes the drawing automatic.
 
 #### `getAutomaticComponentTargetAnchorOptions(component: [Component](#component)) -> list[str]`
-#### `rebuildAutomaticComposition(sourceDataCache: WeakMap<object | None = None, AutomaticCompositionSourceData>) -> bool`
-#### `applyAutomaticCompositionToDrawingData(drawingData: { shapes?: Unsafe[]; width?: number; }, sourceDataCache: WeakMap<object | None = None, AutomaticCompositionSourceData>) -> bool`
+#### `rebuildAutomaticComposition(_sourceDataCache: WeakMap<object | None = None, AutomaticCompositionSourceData>) -> bool`
+#### `applyAutomaticCompositionToDrawingData(drawingData: { shapes?: Unsafe[]; width?: number; }, _sourceDataCache: WeakMap<object | None = None, AutomaticCompositionSourceData>) -> bool`
 Apply automatic component anchoring and derived width to mutable drawing
-data without mutating the model drawing itself.
-
-This is used by live editor interactions, such as resize-box scaling,
-where component transforms are already edited on a working copy and only
-the automatic translations and width need to be refreshed.
+data using canonical Rust layout computation.
 
 #### `resolveMetricsKey(side: SidebearingSide, stack: Set<string>) -> MetricsKeyResolution`
 #### `applySidebearingInput(side: SidebearingSide, rawValue: str) -> MetricsKeyResolution`
@@ -751,8 +769,6 @@ anchors = drawing.computedAnchors()
 top = anchors["top"]
 ```
 
-#### `getPluginSetting(pluginId: str, settingId: str) -> unknown`
-#### `setPluginSetting(pluginId: str, settingId: str, value: unknown) -> None`
 #### `addShape(shape: Babelfont.Shape) -> [Shape](#shape)`
 Add a new shape to the drawing
 
@@ -762,6 +778,14 @@ Add a new path to the drawing
 **Example:**
 ```python
 path = drawing.addPath(closed=True)
+```
+
+#### `expandStrokes() -> None`
+Expand all stroked paths in this drawing into editable closed contours in one undoable edit.
+
+**Example:**
+```python
+drawing.expandStrokes()
 ```
 
 #### `addComponent(reference: str, transform: list[float | int] | dict | None = None) -> [Component](#component)`
@@ -820,16 +844,16 @@ Handles the babelfont node format where:
 - For closed paths, the path can start with offcurve nodes
 
 #### `getPathSegmentDescriptors(pathData: { nodes: Unsafe[]; closed?: boolean; }) -> Array<{ segmentId: number; type: 'line' | 'quadratic' | 'cubic'; points: Array<{ x: number; y: number }>; startNodeIndex: number; endNodeIndex: number; controlNodeIndices: number[]; runStartNodeIndex: number; runEndNodeIndex: number; runControlNodeIndices: number[]; segmentIndexInRun: number; wrapsAround: boolean; }>`
-#### `calculatePathBounds(pathData: { nodes?: Unsafe[]; closed?: boolean; }) -> { minX: number; minY: number; maxX: number; maxY: number; width: number; height: number; } | None`
-#### `calculateShapeBounds(shapes: list[Unsafe] | None, parentTransform: list[float | int]) -> { minX: number; minY: number; maxX: number; maxY: number; width: number; height: number; } | None`
-#### `calculateSvgPathBounds(pathData: str) -> { minX: number; minY: number; maxX: number; maxY: number; width: number; height: number; } | None`
+#### `calculatePathBounds(pathData: { nodes?: Unsafe[]; closed?: boolean; }) -> GlyphBounds | None`
+#### `calculateShapeBounds(shapes: list[Unsafe] | None, parentTransform: list[float | int]) -> GlyphBounds | None`
+#### `calculateSvgPathBounds(pathData: str) -> GlyphBounds | None`
 #### `getAllPaths() -> list[Babelfont.Path]`
 Get all paths in this drawing including transformed paths from components (recursively flattened)
 
-#### `calculateBoundingBox(drawingData: Unsafe, includeAnchors: bool, font: [Font](#font) | None = None, stationId: str | None = None, matchingSource: [Drawing](#drawing) | None = None) -> { minX: number; minY: number; maxX: number; maxY: number; width: number; height: number; } | None`
+#### `calculateBoundingBox(drawingData: Unsafe, includeAnchors: bool, font: [Font](#font) | None = None, stationId: str | None = None, matchingSource: [Drawing](#drawing) | None = None) -> GlyphBounds | None`
 Calculate bounding box for drawing data
 
-#### `getBoundingBox(includeAnchors: bool) -> { minX: number; minY: number; maxX: number; maxY: number; width: number; height: number; } | None`
+#### `getBoundingBox(includeAnchors: bool) -> GlyphBounds | None`
 Calculate bounding box for this drawing
 
 #### `intersectPathsWithLine(paths: Array<{ nodes?: Unsafe[]; closed?: boolean }>, p1: { x: number; y: number }, p2: { x: number; y: number }) -> Array<{ x: number; y: number; t: number }>`
@@ -896,7 +920,8 @@ path = drawing.paths[0]
 - **`nodes`** (list[[Node](#node)])
 - **`closed`** (bool)
 - **`format_specific`** (dict | None)
-- **`isSubtraction`** (bool): Whether this path subtracts from shapes below it (`fip001-boolean`).
+- **`boolean`** ([PathBoolean](#pathboolean)): Non-destructive FIP001 boolean settings for this path (`path.boolean.isSubtraction`, `path.boolean.operation`).
+- **`stroke`** ([PathStroke](#pathstroke)): Live Glyphs 3 stroke settings for this path (`path.stroke.width`, `path.stroke.capStart`, `path.stroke.expand()`).
 
 #### Read-Only Properties
 
@@ -934,6 +959,78 @@ path.appendNode(300, 400, "Curve", smooth=True)
 ---
 
 
+## PathStroke
+
+Live Glyphs 3 stroke settings on a Path (`path.stroke`).
+Backed directly by `format_specific["com.schriftgestalt.Glyphs.attr"]`.
+
+**Access:**
+```python
+stroke = path.stroke
+```
+
+### Properties
+
+#### Read/Write Properties
+
+- **`width`** (float | int | None): Primary horizontal stroke width in font units (`None` when unstroked). Setting `<= 0` or `None` disables stroking.
+- **`height`** (float | int | None): Optional vertical nib height for calligraphic contrast (`None` means uniform nib equal to `width`).
+- **`position`** (float | int): Stroke alignment relative to the skeleton path: `0.0` outside, `0.5` center, `1.0` inside.
+- **`capStart`** (StrokeCapStyle): Start cap style for open paths: `"butt"`, `"round"`, `"roundInscribed"`, or `"square"`.
+- **`capEnd`** (StrokeCapStyle): End cap style for open paths: `"butt"`, `"round"`, `"roundInscribed"`, or `"square"`.
+- **`join`** (StrokeJoinStyle): Corner join style: `"miter"`, `"round"`, or `"bevel"`.
+
+#### Read-Only Properties
+
+- **`enabled`** (bool): Whether live stroking is active on this path (`width > 0`).
+
+### Methods
+
+#### `set(options: PathStrokeOptions | None) -> None`
+Update multiple stroke properties in a single undoable edit.
+Pass `cap` to set both `capStart` and `capEnd` at once, or `None` to clear stroking.
+
+**Example:**
+```python
+path.stroke.set({"width": 80, "height": 48, "cap": "round", "join": "round"})
+```
+
+#### `clear() -> None`
+Remove all stroke attributes from this path.
+
+#### `expand() -> list[[Path](#path)]`
+Bake this stroked path into editable closed contours on its parent drawing.
+Returns the newly created `Path` objects.
+
+#### `toString() -> str`
+---
+
+
+## PathBoolean
+
+Non-destructive FIP001 boolean settings on a Path (`path.boolean`).
+
+**Access:**
+```python
+boolean = path.boolean
+```
+
+### Properties
+
+All properties are read/write:
+
+- **`isSubtraction`** (bool): Whether this path subtracts from shapes below it (`fip001-boolean`).
+- **`operation`** ('subtraction' | None): Active FIP001 boolean operation (`"subtraction"` or `None`).
+
+### Methods
+
+#### `clear() -> None`
+Clear any FIP001 boolean operation, restoring a normal additive path.
+
+#### `toString() -> str`
+---
+
+
 ## Node
 
 Point in a path
@@ -945,17 +1042,12 @@ node = path.nodes[0]
 
 ### Properties
 
-#### Read/Write Properties
+All properties are read/write:
 
-- **`selected`** (bool): Whether this node is selected in the active outline editor.
 - **`x`** (float | int)
 - **`y`** (float | int)
 - **`nodetype`** (Babelfont.NodeType)
 - **`smooth`** (bool | None)
-
-#### Read-Only Properties
-
-- **`id`** (str | None): Stable identifier for CRDT addressing. Generated on load; preserved across edits.
 
 ### Methods
 
@@ -973,9 +1065,8 @@ component = drawing.components[0]
 
 ### Properties
 
-#### Read/Write Properties
+All properties are read/write:
 
-- **`selected`** (bool): Whether this component is selected in the active outline editor.
 - **`reference`** (str)
 - **`transform`** (dict): Decomposed affine: `translation` [x, y], `scale` [x, y],
 `rotation` (degrees), `skew` [x, y], `order` (`Glyphs` or
@@ -991,10 +1082,6 @@ component.transform.translation = [10, 0]
 - **`automaticAlignment`** (bool): Whether this component explicitly opts into Glyphs automatic alignment.
 Unlike isAutomaticAligned(), this is per-component metadata and does not
 depend on the rest of its containing drawing.
-
-#### Read-Only Properties
-
-- **`id`** (str | None): Stable identifier for CRDT addressing. Generated on load; preserved across edits.
 
 ### Methods
 
@@ -1040,16 +1127,11 @@ anchor = drawing.anchors[0]
 
 ### Properties
 
-#### Read/Write Properties
+All properties are read/write:
 
-- **`selected`** (bool): Whether this anchor is selected in the active outline editor.
 - **`x`** (float | int)
 - **`y`** (float | int)
 - **`name`** (str | None)
-
-#### Read-Only Properties
-
-- **`id`** (str | None): Stable identifier for CRDT addressing. Generated on load; preserved across edits.
 
 ### Methods
 
@@ -1069,7 +1151,7 @@ guide = station.guides[0]
 
 ### Properties
 
-#### Read/Write Properties
+All properties are read/write:
 
 - **`selected`** (bool): Whether this guide is selected in the active outline editor.
 - **`pos`** (dict): Guide position: `x`, `y`, optional `angle` in degrees.
@@ -1080,10 +1162,6 @@ guide.pos.y = 700
 ```
 - **`name`** (str | None)
 - **`color`** (dict | None): RGBA color channels `r`, `g`, `b`, `a`.
-
-#### Read-Only Properties
-
-- **`id`** (str | None): Stable identifier for CRDT addressing. Generated on load; preserved across edits.
 
 ### Methods
 
