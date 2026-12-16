@@ -3030,12 +3030,15 @@ class GlyphCanvas {
                 }
             }
         );
-        this.textRunEditor!.on('textchanged', () => {
-            this.onTextChange();
-            if (isStartupStateReady()) {
-                this.editorTabs?.onUserTabContentOrLayoutChanged();
+        this.textRunEditor!.on(
+            'textchanged',
+            (detail?: { programmatic?: boolean }) => {
+                this.onTextChange();
+                if (isStartupStateReady() && !detail?.programmatic) {
+                    this.editorTabs?.onUserTabContentOrLayoutChanged();
+                }
             }
-        });
+        );
         this.textRunEditor!.on('layoutchanged', () => {
             if (isStartupStateReady()) {
                 this.editorTabs?.onUserTabContentOrLayoutChanged();
@@ -12055,7 +12058,7 @@ class GlyphCanvas {
         this.viewportManager.panX = targetCenterX - scale * cursorFontX;
         this.viewportManager.panY = targetCenterY + scale * cursorFontY;
         if (isStartupStateReady()) {
-            this.editorTabs?.onUserTabContentOrLayoutChanged();
+            this.editorTabs?.onUserViewportChanged();
         }
         if (!options?.skipRender) {
             this.render();

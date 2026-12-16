@@ -155,7 +155,7 @@ export function applyGlyphRenameUiContext(
             textRun.shapeText();
             // Keep the editing subset/compile in sync with renamed names even
             // when the raw buffer string did not change.
-            textRun.call('textchanged');
+            textRun.call('textchanged', { programmatic: true });
         }
     }
 

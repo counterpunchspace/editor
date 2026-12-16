@@ -69,7 +69,7 @@ export function applyGlyphDeleteUiContext(
     const textRun = canvas?.textRunEditor;
     if (textRun) {
         textRun.shapeText?.();
-        textRun.call?.('textchanged');
+        textRun.call?.('textchanged', { programmatic: true });
     }
 
     if (!outlineEditor) {
