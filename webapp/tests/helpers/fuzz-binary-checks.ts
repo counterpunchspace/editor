@@ -13,7 +13,55 @@
  */
 import type { Page } from '@playwright/test';
 import type { FuzzEdit, FuzzSnapshot } from './cloud-collab-fuzz';
-import { expandStrokedPathContours } from '../../js/path-stroke';
+
+let cachedNodeWasmStrokeExpander:
+    | ((pathsJson: string, removeOverlaps: boolean) => string)
+    | null
+    | undefined;
+
+function expandStrokedModelPathNode(path: ModelPath): ModelPath[] | null {
+    const attr = (
+        path.format_specific as
+            | Record<string, Record<string, unknown> | undefined>
+            | undefined
+    )?.['com.schriftgestalt.Glyphs.attr'];
+    if (!attr || !(Number(attr.strokeWidth) > 0)) return null;
+    if (cachedNodeWasmStrokeExpander === undefined) {
+        try {
+            // eslint-disable-next-line @typescript-eslint/no-var-requires
+            const mod = require('../../wasm-dist-node/babelfont_fontc_web');
+            cachedNodeWasmStrokeExpander =
+                typeof mod?.expand_stroked_paths_json === 'function'
+                    ? mod.expand_stroked_paths_json
+                    : null;
+        } catch {
+            cachedNodeWasmStrokeExpander = null;
+        }
+    }
+    if (!cachedNodeWasmStrokeExpander) return null;
+    try {
+        const raw = cachedNodeWasmStrokeExpander(
+            JSON.stringify([
+                {
+                    nodes: (path.nodes ?? []).map((n) => ({
+                        x: Number(n.x),
+                        y: Number(n.y),
+                        nodetype: String(n.nodetype ?? 'Line')
+                    })),
+                    closed: Boolean(path.closed),
+                    format_specific: path.format_specific
+                }
+            ]),
+            false
+        );
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) && parsed.length > 0
+            ? (parsed as ModelPath[])
+            : null;
+    } catch {
+        return null;
+    }
+}
 
 export type Point = { x: number; y: number };
 export type ModelNode = { x: number; y: number; nodetype?: string };
@@ -5665,15 +5713,7 @@ export function modelContours(paths: ModelPath[]): ContourSummary[] {
         const rawNodes = path.nodes ?? [];
         const stroked =
             path.format_specific && rawNodes.length >= 2
-                ? expandStrokedPathContours(
-                      rawNodes.map((n) => ({
-                          x: Number(n.x),
-                          y: Number(n.y),
-                          nodetype: String(n.nodetype ?? 'Line')
-                      })),
-                      Boolean(path.closed),
-                      path.format_specific
-                  )
+                ? expandStrokedModelPathNode(path)
                 : null;
         if (stroked && stroked.length > 0) {
             for (const contour of stroked) {
