@@ -19519,16 +19519,15 @@ test.describe('cloud collaboration fuzz', () => {
                                     { timeout: 10000, intervals: [50, 100, 200] }
                                 )
                                 .toBe(true);
-                            const ct32ExpectedWidth = ct32Pre.qWidthBefore + 7;
-                            await mainPage.evaluate(async (nextWidth) => {
+                            const ct32Marker = `ct32-${Date.now()}`;
+                            await mainPage.evaluate(async (marker) => {
                                 const w = window as any;
                                 const bridge = w.patchSyncEngine;
                                 bridge.beginTransaction(
-                                    'FH-34A CT-32 q/M2 width edit',
+                                    'FH-34A CT-32 q/M2 metadata edit',
                                     null,
                                     {
-                                        compileChangeSource:
-                                            'keyboard-sidebearing',
+                                        compileChangeSource: 'property-panel',
                                         compileEditType: null
                                     }
                                 );
@@ -19536,12 +19535,17 @@ test.describe('cloud collaboration fuzz', () => {
                                     const qM2 = w.currentFontModel
                                         .findGlyph('q')
                                         ?.findDrawingById?.('M2');
-                                    if (qM2) qM2.width = nextWidth;
+                                    if (qM2) {
+                                        qM2.format_specific = {
+                                            ...(qM2.format_specific ?? {}),
+                                            'fuzz.ct32': marker
+                                        };
+                                    }
                                 } finally {
                                     bridge.endTransaction();
                                 }
                                 await bridge.waitForPendingCloudCommits?.();
-                            }, ct32ExpectedWidth);
+                            }, ct32Marker);
                             await o2Page.context().setOffline(false);
                             await o2Page.evaluate(() => {
                                 window.dispatchEvent(new Event('online'));
@@ -19554,16 +19558,18 @@ test.describe('cloud collaboration fuzz', () => {
                                                 (window as any).currentFontModel
                                                     ?.findGlyph?.('q')
                                                     ?.findDrawingById?.('M2')
-                                                    ?.width ?? null
+                                                    ?.format_specific?.[
+                                                    'fuzz.ct32'
+                                                ] ?? null
                                         ),
                                     {
                                         timeout: 30000,
                                         intervals: [50, 100, 250],
                                         message:
-                                            'FH-34A (CT-32): O2 caught up resident q/M2 width after sparse reconnect'
+                                            'FH-34A (CT-32): O2 caught up resident q/M2 edit after sparse reconnect'
                                     }
                                 )
-                                .toBe(ct32ExpectedWidth);
+                                .toBe(ct32Marker);
                             await new Promise<void>((r) => setTimeout(r, 200));
                             expect(
                                 ct32MarkFetches,
