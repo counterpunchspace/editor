@@ -76,6 +76,8 @@ export function applyFontPointScreenLock(
 
 export class ViewportManager {
     private _scale: number;
+    private readonly emitGlobalEvent: boolean;
+    private readonly minScale: number;
     panX: number;
     panY: number;
     lastWheelTime: number;
@@ -83,8 +85,15 @@ export class ViewportManager {
     detectedDevice: string | null;
     deviceLockDuration: number;
 
-    constructor(initialScale: number, panX: number = 0, panY: number = 0) {
+    constructor(
+        initialScale: number,
+        panX: number = 0,
+        panY: number = 0,
+        options?: { emitGlobalEvent?: boolean; minScale?: number }
+    ) {
         this._scale = initialScale;
+        this.emitGlobalEvent = options?.emitGlobalEvent ?? true;
+        this.minScale = options?.minScale ?? MIN_VIEWPORT_SCALE;
         this.panX = panX;
         this.panY = panY;
 
@@ -104,6 +113,9 @@ export class ViewportManager {
             return;
         }
         this._scale = value;
+        if (!this.emitGlobalEvent) {
+            return;
+        }
         // Canvas zoom (viewport.scale) changed. Detail keys: scale.
         window.dispatchEvent(
             new CustomEvent('glyphCanvasViewportChanged', {
@@ -194,7 +206,7 @@ export class ViewportManager {
         const newScale = this.scale * zoomFactor;
 
         // Limit zoom range
-        if (newScale < MIN_VIEWPORT_SCALE || newScale > MAX_VIEWPORT_SCALE)
+        if (newScale < this.minScale || newScale > MAX_VIEWPORT_SCALE)
             return false;
 
         // Adjust pan to zoom toward mouse position

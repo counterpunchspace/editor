@@ -16,6 +16,7 @@ import { TextRunEditor } from './glyph-canvas/textrun';
 import { userTextBufferHasBeenWritten } from './glyph-canvas/text-buffer-session';
 import { lineBaselineY } from './glyph-canvas/text-run-layout';
 import { textLayoutControls } from './glyph-canvas/text-layout-controls';
+import { PreviewSplitController } from './glyph-canvas/preview-split';
 import {
     MAX_VIEWPORT_SCALE,
     MIN_VIEWPORT_SCALE
@@ -529,9 +530,11 @@ function createCanvasEl<K extends keyof HTMLElementTagNameMap>(
 class GlyphCanvas {
     static COLLAPSED_EDITOR_VIEWPORT_FREEZE_WIDTH = 96;
     container: HTMLElement;
+    primarySlot: HTMLElement | null = null;
     canvasHost: HTMLElement | null = null;
     canvasStage: HTMLElement | null = null;
     canvas: HTMLCanvasElement | null = null;
+    previewSplit: PreviewSplitController | null = null;
     previewChromeOpacity: number = 1;
     previewViewportGuide: ViewportFrame | null = null;
     ctx: CanvasRenderingContext2D | null = null;
@@ -1703,8 +1706,10 @@ class GlyphCanvas {
     }
     init(): void {
         this.container.replaceChildren();
+        this.primarySlot = createCanvasEl('div', 'glyph-canvas-primary-slot');
+        this.container.appendChild(this.primarySlot);
         this.canvasHost = createCanvasEl('div', 'glyph-canvas-viewport');
-        this.container.appendChild(this.canvasHost);
+        this.primarySlot.appendChild(this.canvasHost);
         // Create canvas element
         this.canvas = document.createElement('canvas');
         this.canvas.style.width = '100%';
@@ -1716,7 +1721,8 @@ class GlyphCanvas {
         this.canvas.dataset.hasContextMenu = 'true';
         this.mountCanvasElement();
         this.propertyPanel = createCanvasEl('div', 'glyph-property-panel');
-        this.container.appendChild(this.propertyPanel);
+        this.primarySlot.appendChild(this.propertyPanel);
+        this.previewSplit = new PreviewSplitController(this);
         this.outlineEditor.canvas = this.canvas;
         this.syncCanvasBackingStore();
         const cutout = this.getCanvasCutoutFrame();
@@ -1747,6 +1753,7 @@ class GlyphCanvas {
             this.render();
         });
         // Initial render
+        this.previewSplit?.restore();
         this.render();
         this.textRunEditor!.init();
     }
@@ -1815,7 +1822,7 @@ class GlyphCanvas {
      */
     getCanvasCutoutFrame(): ViewportFrame {
         const canvasRect = this.canvas?.getBoundingClientRect();
-        const holeEl = this.container;
+        const holeEl = this.primarySlot || this.container;
         const holeRect = holeEl?.getBoundingClientRect();
         const host = this.canvasHost || this.container;
         const canvasWidth =
@@ -11016,6 +11023,7 @@ class GlyphCanvas {
             }
         }
         this.renderer!.render();
+        this.previewSplit?.render();
         const renderVerticalMetrics =
             this.outlineEditor.renderVerticalMetrics ?? {};
         const renderVerticalMetricEntries = Object.entries(
@@ -11153,10 +11161,14 @@ class GlyphCanvas {
         document.documentElement.style.removeProperty(
             '--preview-chrome-opacity'
         );
+        this.previewSplit?.destroy();
+        this.previewSplit = null;
         if (this.canvas && this.canvas.parentNode)
             this.canvas.parentNode.removeChild(this.canvas);
         if (this.propertyPanel && this.propertyPanel.parentNode)
             this.propertyPanel.parentNode.removeChild(this.propertyPanel);
+        if (this.primarySlot && this.primarySlot.parentNode)
+            this.primarySlot.parentNode.removeChild(this.primarySlot);
     }
     // ==================== Cursor Methods ====================
     onFocus(): void {

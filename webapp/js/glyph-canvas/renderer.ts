@@ -40,6 +40,8 @@ import {
     invertAffine,
     invertLinearAffine
 } from '../glyph-path-geometry';
+import { projectFontBoundsToScreen } from './preview-split';
+import type { Rect } from './viewport';
 
 const console = new Logger('Renderer');
 
@@ -518,6 +520,133 @@ export class GlyphCanvasRenderer {
             this._frameCanvasRect = undefined;
             this._frameContentFrame = undefined;
             this._frameThemePalette = null;
+        }
+    }
+    /**
+     * Render a passive preview copy of the current text run onto an auxiliary
+     * canvas, with a subtle background fill and preview-guide dashed border
+     * showing the viewport of the panel directly above it.
+     */
+    renderPassivePreview(
+        targetCanvas: HTMLCanvasElement,
+        viewport: ViewportManager,
+        upperFrameFontBounds: Rect | null
+    ): void {
+        const targetCtx = targetCanvas.getContext('2d');
+        if (!targetCtx) return;
+
+        const prevCanvas = this.canvas;
+        const prevCtx = this.ctx;
+        const prevFramePalette = this._frameThemePalette;
+
+        const rect = targetCanvas.getBoundingClientRect();
+        const cssWidth =
+            (rect.width > 0 ? rect.width : targetCanvas.clientWidth) || 0;
+        const cssHeight =
+            (rect.height > 0 ? rect.height : targetCanvas.clientHeight) || 0;
+        if (cssWidth <= 0 || cssHeight <= 0) return;
+
+        const cssToCanvasX = targetCanvas.width / cssWidth;
+        const cssToCanvasY = targetCanvas.height / cssHeight;
+        const cssToCanvas = cssToCanvasX;
+
+        const palette = this.getThemePalette();
+        const isDarkTheme = this.isDarkTheme();
+        const colors = this.getOutlineEditorColors(isDarkTheme);
+        const isEditorViewFocused = isViewFocused('view-editor');
+        const advertisingBackground = advertisingCanvasBackground();
+        const frameRect = upperFrameFontBounds
+            ? projectFontBoundsToScreen(upperFrameFontBounds, viewport)
+            : null;
+
+        this.canvas = targetCanvas;
+        this.ctx = targetCtx;
+        this._frameThemePalette = palette;
+
+        try {
+            targetCtx.save();
+            targetCtx.setTransform(1, 0, 0, 1, 0, 0);
+            targetCtx.clearRect(0, 0, targetCanvas.width, targetCanvas.height);
+
+            // Match primary editor background
+            if (advertisingBackground) {
+                targetCtx.fillStyle = advertisingBackground;
+            } else if (isEditorViewFocused) {
+                targetCtx.fillStyle = palette.backgroundPrimary;
+            } else {
+                targetCtx.fillStyle = palette.backgroundEditorSidebar;
+            }
+            targetCtx.fillRect(0, 0, targetCanvas.width, targetCanvas.height);
+
+            // Subtle light background fill for the upper panel's viewport frame
+            if (frameRect && frameRect.width > 0 && frameRect.height > 0) {
+                targetCtx.save();
+                targetCtx.fillStyle = palette.textMuted;
+                targetCtx.globalAlpha = 0.02;
+                targetCtx.fillRect(
+                    frameRect.left * cssToCanvasX,
+                    frameRect.top * cssToCanvasY,
+                    frameRect.width * cssToCanvasX,
+                    frameRect.height * cssToCanvasY
+                );
+                targetCtx.restore();
+            }
+
+            // Render shaped glyphs in pure preview mode (no edit chrome)
+            targetCtx.save();
+            targetCtx.setTransform(cssToCanvasX, 0, 0, cssToCanvasY, 0, 0);
+            this.applyMatrixTransform(
+                viewport.getTransformMatrix(),
+                'multiply'
+            );
+            this.forEachShapedGlyph(({ glyph, glyphId, x, y }) => {
+                const {
+                    glyphData,
+                    glyphPath2D,
+                    explicitOutline,
+                    useExplicitOutline,
+                    isNotdef
+                } = this.resolveShapedGlyphOutline(
+                    glyphId,
+                    glyph.explicitGlyphName
+                );
+                targetCtx.fillStyle = isNotdef
+                    ? colors.GLYPH_NOTDEF
+                    : colors.GLYPH_NORMAL;
+                this.paintShapedGlyphOutline(
+                    glyphData,
+                    glyphPath2D,
+                    explicitOutline,
+                    useExplicitOutline,
+                    x,
+                    y,
+                    false
+                );
+            });
+            targetCtx.restore();
+
+            // Viewport frame border matching medium/full Space preview guide
+            if (frameRect && frameRect.width > 0 && frameRect.height > 0) {
+                targetCtx.save();
+                targetCtx.setTransform(1, 0, 0, 1, 0, 0);
+                targetCtx.strokeStyle = palette.textMuted;
+                targetCtx.globalAlpha = 0.12;
+                targetCtx.lineWidth = 1 * cssToCanvas;
+                targetCtx.setLineDash([8 * cssToCanvas, 5 * cssToCanvas]);
+                targetCtx.strokeRect(
+                    frameRect.left * cssToCanvasX,
+                    frameRect.top * cssToCanvasY,
+                    frameRect.width * cssToCanvasX,
+                    frameRect.height * cssToCanvasY
+                );
+                targetCtx.restore();
+            }
+
+            targetCtx.restore();
+        } finally {
+            this.canvas = prevCanvas;
+            this.ctx = prevCtx;
+            this._frameThemePalette = prevFramePalette;
         }
     }
     private withEditOverlayFade(alpha: number, draw: () => void): void {
