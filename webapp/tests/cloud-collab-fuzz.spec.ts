@@ -31078,6 +31078,7 @@ test.describe('cloud collaboration fuzz', () => {
                             bridge.endTransaction();
                         }
                         await bridge.waitForPendingCloudCommits?.();
+                        await w.getCommittedChangeRefreshPromise?.();
                         tre?.setText?.('m');
                         await w.fontManager?.recompileEditingFont?.();
                         const beforeAdd = shapeM();
@@ -31103,6 +31104,7 @@ test.describe('cloud collaboration fuzz', () => {
                             bridge.endTransaction();
                         }
                         await bridge.waitForPendingCloudCommits?.();
+                        await w.getCommittedChangeRefreshPromise?.();
                         await w.fontManager?.awaitWorkerCacheUpdate?.();
                         await w.fontManager?.recompileEditingFont?.();
                         const afterAdd = shapeM();
@@ -31142,6 +31144,7 @@ test.describe('cloud collaboration fuzz', () => {
                             bridge.endTransaction();
                         }
                         await bridge.waitForPendingCloudCommits?.();
+                        await w.getCommittedChangeRefreshPromise?.();
                         w.fontManager?.clearEditingCompileContext?.();
                         await w.fontManager?.awaitWorkerCacheUpdate?.();
                         await w.fontManager?.recompileEditingFont?.();
@@ -31171,6 +31174,7 @@ test.describe('cloud collaboration fuzz', () => {
                             bridge.endTransaction();
                         }
                         await bridge.waitForPendingCloudCommits?.();
+                        await w.getCommittedChangeRefreshPromise?.();
                         await w.fontManager?.awaitWorkerCacheUpdate?.();
                         await w.fontManager?.recompileEditingFont?.();
                         const outlineAfterPartMutate =
@@ -31192,6 +31196,7 @@ test.describe('cloud collaboration fuzz', () => {
                             bridge.endTransaction();
                         }
                         await bridge.waitForPendingCloudCommits?.();
+                        await w.getCommittedChangeRefreshPromise?.();
                         await w.fontManager?.awaitWorkerCacheUpdate?.();
                         await w.fontManager?.recompileEditingFont?.();
                         const afterUnexport = shapeM();
@@ -31212,6 +31217,7 @@ test.describe('cloud collaboration fuzz', () => {
                             bridge.endTransaction();
                         }
                         await bridge.waitForPendingCloudCommits?.();
+                        await w.getCommittedChangeRefreshPromise?.();
                         await w.fontManager?.awaitWorkerCacheUpdate?.();
                         await w.fontManager?.recompileEditingFont?.();
                         const afterReexport = shapeM();
