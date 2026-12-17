@@ -25481,7 +25481,7 @@ test.describe('cloud collaboration fuzz', () => {
                     const refreshed = Boolean(
                         await session._fetchFreshCredentials?.()
                     );
-                    const coreAdapter = session._adapters?.get?.('font-core');
+                    const coreAdapter = session.coreAdapter;
                     return {
                         readOnlyBefore,
                         refreshed,
