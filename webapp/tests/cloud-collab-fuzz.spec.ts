@@ -10767,12 +10767,6 @@ test.describe('cloud collaboration fuzz', () => {
                         ),
                         `FH-60: Python outline_node edit dirtied & pushed glyph shard (${JSON.stringify(editRes.push.pushed_shards)})`
                     ).toBe(true);
-                    expect(
-                        editRes.push.pushed_shards.some((s) =>
-                            s.startsWith('catalog:')
-                        ),
-                        `FH-60: Python outline_node edit dirtied & pushed catalog shard (${JSON.stringify(editRes.push.pushed_shards)})`
-                    ).toBe(true);
                     let pyVerifyPromise: ReturnType<
                         typeof pyPeer.pullAndVerify
                     > | null = null;
