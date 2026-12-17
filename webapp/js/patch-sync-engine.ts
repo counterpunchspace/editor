@@ -4831,6 +4831,19 @@ export class PatchSyncEngine {
             this._bindDocUpdates(doc, docId);
             this._noteDocumentLoaded(docId);
             if (markStateLoaded) this._stateLoadedDocumentIds.add(docId);
+            // PM-160: Creating a brand-new glyph shard can push live glyph docs
+            // past MAX_LIVE_GLYPH_DOCS (64); mirror _wakeGlyphDoc and evict idle
+            // shards when eviction is not suspended, protecting the new glyph.
+            if (
+                this._glyphEvictionSuspendDepth === 0 &&
+                this._liveGlyphLruOrder.size >
+                    PatchSyncEngine.MAX_LIVE_GLYPH_DOCS
+            ) {
+                this._evictIdleLiveGlyphDocs(
+                    PatchSyncEngine.MAX_LIVE_GLYPH_DOCS,
+                    glyphId
+                );
+            }
         }
         return doc;
     }
