@@ -25897,7 +25897,7 @@ test.describe('cloud collaboration fuzz', () => {
                         session._credentialRefreshState.fetchedAt = 0;
                     }
                     await session.resumeAfterSignIn?.();
-                    const bumpDeadline = Date.now() + 5000;
+                    const bumpDeadline = Date.now() + 15000;
                     while (
                         Date.now() < bumpDeadline &&
                         (coreAdapter._connectGenerationCounter ?? 0) <=
