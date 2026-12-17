@@ -2065,6 +2065,8 @@ export class PatchSyncEngine {
     private _layoutCoreOutbox: YjsUpdate[] | null = null;
     /** Local font-core updates made while a layout move is pending publish (CT-75). */
     private _deferredCoreAfterLayoutOutbox: YjsUpdate[] = [];
+    /** Scoped change-log entries for `_deferredCoreAfterLayoutOutbox` (CT-78). */
+    private _deferredCoreEntriesAfterLayout: ChangeLogEntry[] = [];
     /** True while a room-layout move writes font-core. */
     private _capturingLayoutCore = false;
     private _lastEncodedShardBytes = new Map<string, number>();
@@ -2725,8 +2727,10 @@ export class PatchSyncEngine {
      */
     private _noteWholeStateDelivered(documentId: string): void {
         this._outbox.delete(documentId);
-        if (documentId === FONT_CORE_DOCUMENT_ID)
+        if (documentId === FONT_CORE_DOCUMENT_ID) {
             this._deferredCoreAfterLayoutOutbox = [];
+            this._deferredCoreEntriesAfterLayout = [];
+        }
     }
     /**
      * Send what a remote apply, catch-up or checkpoint left queued: local
@@ -3402,6 +3406,7 @@ export class PatchSyncEngine {
         this.dropRetiredLayoutDocs();
         this._layoutCoreOutbox = null;
         this._deferredCoreAfterLayoutOutbox = [];
+        this._deferredCoreEntriesAfterLayout = [];
     }
     private _ensureLayoutDoc(documentId: string): Y.Doc {
         let doc = this._layoutDocs.get(documentId);
@@ -4200,8 +4205,10 @@ export class PatchSyncEngine {
         const queued = this._layoutCoreOutbox;
         if (!queued || !this.roomLayout) return false;
         const deferred = this._deferredCoreAfterLayoutOutbox;
+        const deferredEntries = this._deferredCoreEntriesAfterLayout;
         this._layoutCoreOutbox = null;
         this._deferredCoreAfterLayoutOutbox = [];
+        this._deferredCoreEntriesAfterLayout = [];
         if (queued.length) {
             const update =
                 queued.length === 1 ? queued[0] : Y.mergeUpdates(queued);
@@ -4238,14 +4245,38 @@ export class PatchSyncEngine {
             const deferredUpdate =
                 deferred.length === 1 ? deferred[0] : Y.mergeUpdates(deferred);
             if (!isEmptyYjsUpdate(deferredUpdate)) {
+                let entriesToEmit = deferredEntries;
+                if (!entriesToEmit.length) {
+                    const fontMap = this.yDoc.getMap('font');
+                    const scopedTopKeys = [...fontMap.keys()].filter(
+                        (k) => k !== 'glyphs'
+                    );
+                    const historyItemId = this._createHistoryItemId();
+                    entriesToEmit = (
+                        scopedTopKeys.length ? scopedTopKeys : ['note']
+                    ).map((path) =>
+                        createLogEntry({
+                            timestamp: Date.now(),
+                            windowId: this.windowId,
+                            windowRoleLabel: this._getWindowRoleLabel(),
+                            historyItemId,
+                            historyAction: 'change',
+                            transactionLabel: 'Document update',
+                            transactionId: null,
+                            op: 'set',
+                            path,
+                            oldValue: undefined,
+                            newValue: undefined,
+                            replayOldValue: undefined,
+                            replayNewValue: undefined,
+                            compileChangeSource: null,
+                            compileEditType: null
+                        })
+                    );
+                }
                 this._emitLocalUpdate(
                     deferredUpdate,
-                    [
-                        this._wholeDocumentEntry(
-                            FONT_CORE_DOCUMENT_ID,
-                            'Document update'
-                        )
-                    ],
+                    entriesToEmit,
                     FONT_CORE_DOCUMENT_ID,
                     { skipCollaborationLog: true }
                 );
@@ -10501,6 +10532,7 @@ export class PatchSyncEngine {
         this._outbox.clear();
         this._layoutCoreOutbox = null;
         this._deferredCoreAfterLayoutOutbox = [];
+        this._deferredCoreEntriesAfterLayout = [];
     }
     private _stabilizeRecordedPath(
         path: (string | number)[]
@@ -17179,6 +17211,19 @@ export class PatchSyncEngine {
                     for (const documentId of docsTouched) {
                         const update = this._takeOutbox(documentId);
                         if (isEmptyYjsUpdate(update)) {
+                            if (
+                                documentId === FONT_CORE_DOCUMENT_ID &&
+                                this._layoutCoreOutbox !== null &&
+                                this._deferredCoreAfterLayoutOutbox.length > 0
+                            ) {
+                                const coreEntries =
+                                    entriesByDocumentId.get(documentId) ?? [];
+                                if (coreEntries.length) {
+                                    this._deferredCoreEntriesAfterLayout.push(
+                                        ...coreEntries
+                                    );
+                                }
+                            }
                             // A room a whole-value write could reach but
                             // did not.
                             continue;

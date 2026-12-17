@@ -98,7 +98,7 @@ describe('Cycle 18 Wave 1 Collab & Memory fixes', () => {
         expect(engine.publishAdoptedRoomLayout()).toBe(true);
         expect(emittedCore).toHaveLength(2);
         expect(emittedCore[0].label).toBe('Room layout');
-        expect(emittedCore[1].label).toBe('Document update');
+        expect(emittedCore[1].label).toBe('Edit UPM');
         engine.destroy();
     });
 
