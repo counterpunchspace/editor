@@ -2323,6 +2323,13 @@ export class WindowSync {
                 ? [...this._heldUntilLoaded.take(documentId), packet]
                 : [packet];
         }
+        if (
+            documentId.startsWith('glyph:') &&
+            this._bridge.isDeletedGlyphDocument?.(documentId) === true
+        ) {
+            this._heldUntilLoaded.take(documentId);
+            return [];
+        }
         const isDeltaCatchUp =
             (
                 packet.collaborationMessage?.metadata as
@@ -2369,10 +2376,13 @@ export class WindowSync {
             this._destroyed ||
             !documentId.startsWith('glyph:') ||
             !this._heldUntilLoaded.has(documentId) ||
-            documentIsLoaded(this._bridge, documentId) ||
-            this._bridge.isDeletedGlyphDocument?.(documentId) === true
+            documentIsLoaded(this._bridge, documentId)
         )
             return;
+        if (this._bridge.isDeletedGlyphDocument?.(documentId) === true) {
+            this._heldUntilLoaded.take(documentId);
+            return;
+        }
         this._enqueueMissingGlyphIds([documentId.slice('glyph:'.length)], {
             immediate: true
         });
