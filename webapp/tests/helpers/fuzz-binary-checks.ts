@@ -85,6 +85,12 @@ export type ModelPath = {
      * `if xform.determinant() < 0.0 { contour.reverse_subpaths() }`).
      */
     decomposedNegativeDet?: boolean;
+    /**
+     * FH-81f: Optional component affine `[a, b, c, d, tx, ty]` deferred until
+     * AFTER `expandStrokedModelPathNode` runs on the component's local skeleton,
+     * matching Rust `ExpandStrokes` -> `DecomposeComponents` order.
+     */
+    componentTransform?: [number, number, number, number, number, number];
 };
 export type Location = Record<string, number>;
 
@@ -3555,30 +3561,115 @@ export async function collectBinaryFacts(
                 decomposeComponents = false
             ) => {
                 let paths: any[] | null = null;
+                const hasStrokeOrPenPath = (p: any): boolean => {
+                    const fs = p?.format_specific;
+                    if (!fs || typeof fs !== 'object') return false;
+                    const attr = fs['com.schriftgestalt.Glyphs.attr'];
+                    return Boolean(
+                        fs['com.counterpunch.pen'] ||
+                            attr?.['com.counterpunch.pen'] ||
+                            (attr && Number(attr.strokeWidth) > 0)
+                    );
+                };
+                const compAffine6 = (
+                    transformRaw: unknown
+                ): [number, number, number, number, number, number] => {
+                    const [a, b, c, d] = linear2x2(transformRaw);
+                    let tx = 0;
+                    let ty = 0;
+                    if (Array.isArray(transformRaw) && transformRaw.length >= 6) {
+                        tx = Number(transformRaw[4]) || 0;
+                        ty = Number(transformRaw[5]) || 0;
+                    } else if (
+                        transformRaw &&
+                        typeof transformRaw === 'object' &&
+                        Array.isArray((transformRaw as any).translation)
+                    ) {
+                        tx = Number((transformRaw as any).translation[0]) || 0;
+                        ty = Number((transformRaw as any).translation[1]) || 0;
+                    }
+                    return [a, b, c, d, tx, ty];
+                };
+                const resolveCompDrawingForStroke = (
+                    parentDrawing: any,
+                    refName: string
+                ): any => {
+                    const refGlyph = font.findGlyph?.(refName);
+                    if (!refGlyph) return null;
+                    const stationId =
+                        parentDrawing?.station?.master ??
+                        parentDrawing?.master?.master ??
+                        null;
+                    if (stationId) {
+                        const byStation =
+                            refGlyph.findDrawingByStationId?.(stationId);
+                        if (byStation) return byStation;
+                    }
+                    if (parentDrawing?.id) {
+                        const byId = refGlyph.findDrawingById?.(
+                            parentDrawing.id
+                        );
+                        if (byId) return byId;
+                    }
+                    return refGlyph.drawings?.[0] ?? null;
+                };
+                const getCompPathsForModel = (
+                    comp: any,
+                    markNegativeDet: boolean
+                ): any[] => {
+                    const rawTransform = plain(comp?.transform);
+                    const det = transformDet(rawTransform);
+                    const refDrawing = resolveCompDrawingForStroke(
+                        drawing,
+                        String(comp?.reference ?? '')
+                    );
+                    const refDirectPaths: any[] = refDrawing
+                        ? plain(refDrawing.paths ?? [])
+                        : [];
+                    if (
+                        refDrawing &&
+                        (refDrawing.components ?? []).length === 0 &&
+                        refDirectPaths.some(hasStrokeOrPenPath)
+                    ) {
+                        const affine = compAffine6(rawTransform);
+                        return refDirectPaths.map((refPath) => ({
+                            ...refPath,
+                            componentTransform: affine,
+                            ...(markNegativeDet && det < 0
+                                ? { decomposedNegativeDet: true }
+                                : {})
+                        }));
+                    }
+                    const compPaths: any[] = plain(
+                        comp?.getTransformedPaths?.() ?? []
+                    );
+                    if (markNegativeDet && det < 0) {
+                        for (const compPath of compPaths) {
+                            if (compPath && typeof compPath === 'object') {
+                                compPath.decomposedNegativeDet = true;
+                            }
+                        }
+                    }
+                    return compPaths;
+                };
                 try {
                     const components: any[] = drawing.components ?? [];
-                    if (decomposeComponents && components.length > 0) {
+                    if (components.length > 0) {
                         // In mixed glyphs, `fontir` decomposes components and
                         // reverses contours whenever `xform.determinant() < 0`
                         // (`fontir/src/glyph.rs`) before `fontbe` flips CCW→CW.
+                        // FH-81f: Also defer component affine transforms on
+                        // stroked/Pen component paths until after Node stroke
+                        // expansion (matching Rust ExpandStrokes -> Decompose).
                         const directPaths: any[] = plain(drawing.paths ?? []);
                         const combined: any[] = [...directPaths];
                         for (const comp of components) {
-                            const det = transformDet(plain(comp?.transform));
-                            const compPaths: any[] = plain(
-                                comp?.getTransformedPaths?.() ?? []
+                            combined.push(
+                                ...getCompPathsForModel(
+                                    comp,
+                                    decomposeComponents
+                                )
                             );
-                            if (det < 0) {
-                                for (const compPath of compPaths) {
-                                    if (
-                                        compPath &&
-                                        typeof compPath === 'object'
-                                    ) {
-                                        compPath.decomposedNegativeDet = true;
-                                    }
-                                }
-                            }
-                            combined.push(...compPaths);
                         }
                         paths = combined;
                     } else {
@@ -3647,6 +3738,17 @@ export async function collectBinaryFacts(
                         ) => {
                             if (dx === 0 && dy === 0) return;
                             for (const p of list) {
+                                if (Array.isArray(p?.componentTransform)) {
+                                    p.componentTransform = [
+                                        p.componentTransform[0],
+                                        p.componentTransform[1],
+                                        p.componentTransform[2],
+                                        p.componentTransform[3],
+                                        p.componentTransform[4] + dx,
+                                        p.componentTransform[5] + dy
+                                    ];
+                                    continue;
+                                }
                                 if (!Array.isArray(p?.nodes)) continue;
                                 for (const node of p.nodes) {
                                     if (node && typeof node.x === 'number') {
@@ -3660,20 +3762,10 @@ export async function collectBinaryFacts(
                         const rebuilt: any[] = [...directPaths];
                         const ownDelta = ownAutoLeftDelta(drawing);
                         for (const comp of components) {
-                            const det = transformDet(plain(comp?.transform));
-                            const compPaths: any[] = plain(
-                                comp?.getTransformedPaths?.() ?? []
+                            const compPaths: any[] = getCompPathsForModel(
+                                comp,
+                                decomposeComponents
                             );
-                            if (decomposeComponents && det < 0) {
-                                for (const compPath of compPaths) {
-                                    if (
-                                        compPath &&
-                                        typeof compPath === 'object'
-                                    ) {
-                                        compPath.decomposedNegativeDet = true;
-                                    }
-                                }
-                            }
                             const ref = String(comp?.reference ?? '');
                             const child = ref
                                 ? resolveCompDrawing(drawing, ref)
@@ -5726,6 +5818,22 @@ function summarize(segments: Segment[]): ContourSummary | null {
  * Curve, QCurve). Open paths count as closed, as the compiler closes them.
  */
 export function modelContours(paths: ModelPath[]): ContourSummary[] {
+    const applyCompTransform = (
+        nodes: ModelNode[],
+        affine?: [number, number, number, number, number, number]
+    ): ModelNode[] => {
+        if (!affine) return nodes;
+        const [a, b, c, d, tx, ty] = affine;
+        return nodes.map((n) => {
+            const x = Number(n.x);
+            const y = Number(n.y);
+            return {
+                ...n,
+                x: a * x + c * y + tx,
+                y: b * x + d * y + ty
+            };
+        });
+    };
     const expandedPaths: ModelPath[] = [];
     for (const path of paths) {
         const rawNodes = path.nodes ?? [];
@@ -5736,13 +5844,21 @@ export function modelContours(paths: ModelPath[]): ContourSummary[] {
         if (stroked && stroked.length > 0) {
             for (const contour of stroked) {
                 expandedPaths.push({
-                    nodes: contour.nodes,
+                    nodes: applyCompTransform(
+                        contour.nodes,
+                        path.componentTransform
+                    ),
                     closed: contour.closed,
                     ...(path.decomposedNegativeDet
                         ? { decomposedNegativeDet: true }
                         : {})
                 });
             }
+        } else if (path.componentTransform) {
+            expandedPaths.push({
+                ...path,
+                nodes: applyCompTransform(rawNodes, path.componentTransform)
+            });
         } else {
             expandedPaths.push(path);
         }
