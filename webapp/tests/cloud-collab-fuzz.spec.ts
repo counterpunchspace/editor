@@ -23100,11 +23100,34 @@ test.describe('cloud collaboration fuzz', () => {
                     // auto-hydrated, drained to 0, and leave brokenDocuments empty.
                     {
                         record(
-                            `linked delta catch-up hold (FH-76 / CT-79): I commits +2 on ${heldDeltaGlyph}, L2 re-evicts ${heldDeltaDocId}, receives deltaCatchUp packet -> holds, auto-hydrates, drains cleanly`
+                            `linked delta catch-up hold (FH-76 / CT-79): L2 evicts ${heldDeltaDocId}, M commits +2 on ${heldDeltaGlyph}, L2 receives deltaCatchUp packet -> holds, auto-hydrates, drains cleanly`
                         );
-                        const { deltaBytes, iWindowId, expectedWidth } =
-                            await iPage.evaluate(
-                                ({ name, docId }) => {
+                        const iWindowId = await iPage.evaluate(() =>
+                            String(
+                                (window as any).windowSync?.windowId ?? 'fuzz-i'
+                            )
+                        );
+                        await l2Page.evaluate(
+                            ({ rawId }) => {
+                                const w = window as any;
+                                const bridge = w.patchSyncEngine;
+                                const liveIds: string[] =
+                                    bridge?.listLiveGlyphDocumentIds?.() ?? [];
+                                const keepIds = liveIds
+                                    .map((d: string) =>
+                                        d.replace(/^glyph:/, '')
+                                    )
+                                    .filter((id: string) => id !== rawId);
+                                bridge?.beginSparseWorkingSet?.(keepIds);
+                                bridge?.unloadCleanGlyphDocuments?.(keepIds, {
+                                    ignorePeers: true
+                                });
+                            },
+                            { rawId: heldDeltaRawId }
+                        );
+                        const { deltaBytes, expectedWidth } =
+                            await mainPage.evaluate(
+                                async ({ name, docId }) => {
                                     const w = window as any;
                                     const bridge = w.patchSyncEngine;
                                     let capturedDelta: Uint8Array | null = null;
@@ -23141,13 +23164,11 @@ test.describe('cloud collaboration fuzz', () => {
                                         bridge._cloudHold?.flushAll?.();
                                         unsub?.();
                                     }
+                                    await bridge.waitForPendingCloudCommits?.();
                                     const delta: Uint8Array =
                                         capturedDelta ?? new Uint8Array();
                                     return {
                                         deltaBytes: Array.from(delta),
-                                        iWindowId: String(
-                                            w.windowSync?.windowId ?? 'fuzz-i'
-                                        ),
                                         expectedWidth: m1.width as number
                                     };
                                 },
@@ -23157,6 +23178,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 }
                             );
                         await Promise.all([
+                            waitForCloudLiveIdle(mainPage, 60000),
                             waitForCloudLiveIdle(iPage, 60000),
                             waitForCloudLiveIdle(l2Page, 30000)
                         ]);
