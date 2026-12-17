@@ -360,6 +360,9 @@ export class AddGlyphsDialog {
     constructor() {
         this.buildContent();
         this.registerEvents();
+        window.addEventListener('fontLoaded', () => {
+            if (this.isOpen()) this.close();
+        });
     }
 
     async open(): Promise<void> {
@@ -443,6 +446,7 @@ export class AddGlyphsDialog {
     private close(): void {
         this.openSession += 1;
         this.isSubmitting = false;
+        this.selectedKeys.clear();
         if (this.searchTimer !== null) {
             window.clearTimeout(this.searchTimer);
             this.searchTimer = null;
@@ -1699,12 +1703,14 @@ export class AddGlyphsDialog {
             return;
         }
         const font = window.currentFontModel as Font | null;
+        const openedFont = window.fontManager?.currentFont;
         if (!font || this.selectedKeys.size === 0) {
             return;
         }
         const session = this.openSession;
         const isStillCurrent = (): boolean =>
-            window.currentFontModel === font &&
+            window.fontManager?.currentFont === openedFont &&
+            Boolean(window.currentFontModel) &&
             this.isOpen() &&
             session === this.openSession;
         this.clearQuotaError();
@@ -1862,7 +1868,11 @@ export class AddGlyphsDialog {
                     return;
                 }
             }
-            applyCompositionPlan(font, plan, 'Add glyphs');
+            const liveFont = window.currentFontModel as Font | null;
+            if (!liveFont || !isStillCurrent()) {
+                return;
+            }
+            applyCompositionPlan(liveFont, plan, 'Add glyphs');
             this.close();
         } catch (error) {
             if (!isStillCurrent()) {

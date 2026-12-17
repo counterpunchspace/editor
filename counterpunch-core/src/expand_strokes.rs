@@ -802,22 +802,12 @@ fn build_arc_table(segs: &[PathSeg]) -> ArcTable {
                 sub_samples.push(vec![0.0, len]);
                 total += len;
             }
-            PathSeg::Quad(q) => {
-                let c = q.raise();
-                let mut samples = Vec::with_capacity(SAMPLES + 1);
-                samples.push(0.0);
-                let mut acc = 0.0;
-                let mut prev = c.p0;
-                for k in 1..=SAMPLES {
-                    let pt = c.eval(k as f64 / SAMPLES as f64);
-                    acc += (pt - prev).hypot();
-                    samples.push(acc);
-                    prev = pt;
-                }
-                sub_samples.push(samples);
-                total += acc;
-            }
-            PathSeg::Cubic(c) => {
+            PathSeg::Quad(_) | PathSeg::Cubic(_) => {
+                let c = match seg {
+                    PathSeg::Quad(q) => q.raise(),
+                    PathSeg::Cubic(c) => c,
+                    PathSeg::Line(_) => unreachable!(),
+                };
                 let mut samples = Vec::with_capacity(SAMPLES + 1);
                 samples.push(0.0);
                 let mut acc = 0.0;

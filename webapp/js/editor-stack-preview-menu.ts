@@ -2,7 +2,6 @@ import type { Instance as TippyInstance } from 'tippy.js';
 import 'tippy.js/dist/tippy.css';
 import {
     createBackdropTippyMenu,
-    getTheme,
     keyboardShortcutHtml,
     setupMenuKeyboardNav
 } from './tippy-utils';

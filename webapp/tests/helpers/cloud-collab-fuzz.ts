@@ -1978,7 +1978,11 @@ export async function openFuzzGlyph(
                     },
                     { name: glyphName }
                 ),
-            { timeout: 15000, message: `open ${glyphName} at ${stationId}` }
+            {
+                timeout: 15000,
+                intervals: [25, 50, 100, 200],
+                message: `open ${glyphName} at ${stationId}`
+            }
         )
         .toBe(stationId)
         .catch(async (error) => {

@@ -26,6 +26,7 @@ pub fn calculate_outline_compatibility(glyph: &Glyph) -> OutlineCompatibility {
         .iter()
         .filter(|d| {
             !d.is_background
+                && !d.is_feature_variation()
                 && match &d.master {
                     babelfont::LayerType::DefaultForMaster(_) => true,
                     babelfont::LayerType::AssociatedWithMaster(_) => d
@@ -1150,5 +1151,47 @@ mod tests {
         let expected = compute_drawing_fingerprint_from_json(&json_val).unwrap();
         let actual = compute_drawing_fingerprint_from_layer(&layer);
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn cw126_outline_compatibility_skips_feature_variation_layers() {
+        let mut glyph = Glyph::new("dollar");
+        let make_rect = |id: &str, master: babelfont::LayerType, extra_node: bool| -> babelfont::Layer {
+            let mut l = babelfont::Layer::new(500.0);
+            l.id = Some(id.to_string());
+            l.master = master;
+            let mut p = babelfont::Path {
+                nodes: vec![
+                    babelfont::Node { x: 0.0, y: 0.0, nodetype: babelfont::NodeType::Line, smooth: false, id: None, format_specific: Default::default() },
+                    babelfont::Node { x: 100.0, y: 0.0, nodetype: babelfont::NodeType::Line, smooth: false, id: None, format_specific: Default::default() },
+                    babelfont::Node { x: 100.0, y: 100.0, nodetype: babelfont::NodeType::Line, smooth: false, id: None, format_specific: Default::default() },
+                ],
+                closed: true,
+                ..Default::default()
+            };
+            if extra_node {
+                p.nodes.push(babelfont::Node { x: 0.0, y: 100.0, nodetype: babelfont::NodeType::Line, smooth: false, id: None, format_specific: Default::default() });
+            }
+            l.shapes.push(babelfont::Shape::Path(p));
+            l
+        };
+        glyph.layers.push(make_rect("M1", babelfont::LayerType::DefaultForMaster("M1".into()), false));
+        glyph.layers.push(make_rect("M2", babelfont::LayerType::DefaultForMaster("M2".into()), false));
+        // Add an AssociatedWithMaster feature-variation layer with incompatible topology + location.
+        let mut fv = make_rect("FV1", babelfont::LayerType::AssociatedWithMaster("M1".into()), true);
+        let mut loc = babelfont::DesignLocation::new();
+        loc.insert(babelfont::Tag::new(b"wght"), babelfont::DesignCoord::new(700.0));
+        fv.location = Some(loc);
+        fv.format_specific.insert(
+            babelfont::FEATURE_VARIATION_ATTRIBUTES_KEY.to_string(),
+            serde_json::json!({ "axisRules": [{ "min": 600, "max": 900 }] }),
+        );
+        assert!(fv.is_feature_variation());
+        glyph.layers.push(fv);
+
+        let compat = calculate_outline_compatibility(&glyph);
+        assert!(compat.compatible, "CW-126: feature variation layer must not mark base glyph incompatible");
+        assert_eq!(compat.drawing_count, 2);
+        assert!(compat.incompatible_drawing_ids.is_empty());
     }
 }

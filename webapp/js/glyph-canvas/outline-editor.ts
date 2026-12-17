@@ -14911,29 +14911,16 @@ export class OutlineEditor {
         this.updateHoveredGuideHandle();
         this.updateHoveredResizeHandle();
         if (this.hoveredResizeHandle) {
-            this.hoveredPenPointHandle = null;
-            this.hoveredGuideHandle = null;
-            this.hoveredSidebearingHandle = null;
-            this.hoveredComponentIndex = null;
-            this.hoveredAnchorIndex = null;
-            this.hoveredPointIndex = null;
-            this.hoveredPathSegment = null;
-            this.hoveredAddPointPreview = null;
-            this.hoveredCommandCurvePreview = null;
-            this.hoveredGlyphIndex = -1;
+            const keep = this.hoveredResizeHandle;
+            this.clearHoverState(true);
+            this.hoveredResizeHandle = keep;
             return;
         }
         this.updateHoveredPenPointHandle();
         if (this.hoveredPenPointHandle) {
-            this.hoveredGuideHandle = null;
-            this.hoveredSidebearingHandle = null;
-            this.hoveredComponentIndex = null;
-            this.hoveredAnchorIndex = null;
-            this.hoveredPointIndex = null;
-            this.hoveredPathSegment = null;
-            this.hoveredAddPointPreview = null;
-            this.hoveredCommandCurvePreview = null;
-            this.hoveredGlyphIndex = -1;
+            const keep = this.hoveredPenPointHandle;
+            this.clearHoverState(true);
+            this.hoveredPenPointHandle = keep;
             return;
         }
         this.updateHoveredSidebearingHandle();

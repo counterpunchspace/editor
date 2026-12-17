@@ -309,11 +309,17 @@ export const cloudPluginSaveAsMethods = {
                         typeof this._liveSession.relayForwardedUpdate ===
                         'function'
                     ) {
-                        await this._liveSession.relayForwardedUpdate(
-                            delta,
-                            envelope,
-                            shard.documentId
-                        );
+                        const relayed =
+                            await this._liveSession.relayForwardedUpdate(
+                                delta,
+                                envelope,
+                                shard.documentId
+                            );
+                        if (!relayed) {
+                            throw new Error(
+                                `Failed to relay Save As delta for ${shard.documentId}`
+                            );
+                        }
                     } else if (
                         typeof this._liveSession.sendForwardedUpdate ===
                         'function'

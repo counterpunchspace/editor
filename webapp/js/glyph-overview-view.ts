@@ -134,7 +134,7 @@ export type ResizeFocusAnchor =
           glyphId: string;
       };
 
-const SHARED_OUTLINE_GLYPH_LIMIT = 150;
+const SHARED_OUTLINE_GLYPH_LIMIT = 96;
 let sharedOutlineFont = '';
 let sharedOutlineLocation = '';
 const sharedOutlines = new Map<string, CompiledTileGlyph>();
@@ -442,8 +442,6 @@ export class GlyphOverviewView {
     protected lastObservedScrollTop = 0;
     protected lastScrollDirection = 1;
     protected batchMicrotaskScheduled = false;
-    protected tileDimensionsCache: { width: number; height: number } | null =
-        null;
     /** Holds the controls unless `controlsHost` was given. */
     public readonly controlsElement: HTMLDivElement;
     protected readonly controlElements: HTMLElement[];

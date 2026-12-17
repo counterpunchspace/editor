@@ -2372,6 +2372,11 @@ test.describe('cloud collaboration fuzz', () => {
                             readCompiledOutlines(entry.window.page, {
                                 skipFreshCompile: true,
                                 skipSeedHash: true,
+                                checkStateMachines: {
+                                    expectLinked:
+                                        entry.window.name === 'L1' ||
+                                        entry.window.name === 'L2'
+                                },
                                 awaitEditingOutlinesMatch: {
                                     expectedJson: referenceRun,
                                     timeoutMs: 60000
@@ -2382,6 +2387,10 @@ test.describe('cloud collaboration fuzz', () => {
                         );
                         entry.compiled = awaited;
                         entry.run = JSON.stringify(entry.compiled.editing);
+                        if (awaited.stateMachineIssues !== undefined) {
+                            entry.stateMachineIssues =
+                                awaited.stateMachineIssues;
+                        }
                         if (
                             entry.compiled.error ||
                             entry.run !== referenceRun
@@ -10752,6 +10761,18 @@ test.describe('cloud collaboration fuzz', () => {
                         editRes.push.pushed_shards.length,
                         'Phase 2f-py (1/7): Python pushed outline shard'
                     ).toBeGreaterThan(0);
+                    expect(
+                        editRes.push.pushed_shards.some((s) =>
+                            s.startsWith('glyph:')
+                        ),
+                        `FH-60: Python outline_node edit dirtied & pushed glyph shard (${JSON.stringify(editRes.push.pushed_shards)})`
+                    ).toBe(true);
+                    expect(
+                        editRes.push.pushed_shards.some((s) =>
+                            s.startsWith('catalog:')
+                        ),
+                        `FH-60: Python outline_node edit dirtied & pushed catalog shard (${JSON.stringify(editRes.push.pushed_shards)})`
+                    ).toBe(true);
                     let pyVerifyPromise: ReturnType<
                         typeof pyPeer.pullAndVerify
                     > | null = null;
@@ -22254,8 +22275,10 @@ test.describe('cloud collaboration fuzz', () => {
                 record(
                     'linked sparse eviction (FG-2): evict beh-ar on I + L2, remote edit +5 on M, hydrate via L2 with /pack 503 retry, edit +3 + undo + redo on L2'
                 );
-                await openFuzzGlyph(iPage, 'a', FUZZ_STATIONS[0].id);
-                await openFuzzGlyph(l2Page, 'a', FUZZ_STATIONS[0].id);
+                await Promise.all([
+                    openFuzzGlyph(iPage, 'a', FUZZ_STATIONS[0].id),
+                    openFuzzGlyph(l2Page, 'a', FUZZ_STATIONS[0].id)
+                ]);
                 await Promise.all(
                     [iPage, l2Page].map((page) =>
                         page.evaluate(async () => {
@@ -24082,8 +24105,10 @@ test.describe('cloud collaboration fuzz', () => {
                             });
                         })
                         .catch(() => {});
-                    await openFuzzGlyph(iPage, 'a', FUZZ_STATIONS[0].id);
-                    await openFuzzGlyph(l2Page, 'a', FUZZ_STATIONS[0].id);
+                    await Promise.all([
+                        openFuzzGlyph(iPage, 'a', FUZZ_STATIONS[0].id),
+                        openFuzzGlyph(l2Page, 'a', FUZZ_STATIONS[0].id)
+                    ]);
                 }
 
                 // Finish FH-204 (CT-320 / CT-322): O2 undo + redo of the sparse
@@ -25443,6 +25468,43 @@ test.describe('cloud collaboration fuzz', () => {
                         )
                         .catch(() => {});
                 }
+                // FH-57: Test in-place viewer → editor promotion without sign-out
+                // (requestCredentialRefresh with editor JWT clears read-only & restores idle outbox).
+                const inPlacePromotion = await o2Page.evaluate(async () => {
+                    const w = window as any;
+                    const plugin = w.cloudPlugin;
+                    const session = plugin?._liveSession;
+                    if (!session) return null;
+                    session._transitionSessionLifecycle?.({
+                        kind: 'active',
+                        writeAccess: 'read-only'
+                    });
+                    plugin?._syncEngineReadOnly?.();
+                    const readOnlyBefore = Boolean(
+                        w.patchSyncEngine?.isReadOnly
+                    );
+                    await session.requestCredentialRefresh?.();
+                    return {
+                        readOnlyBefore,
+                        readOnlyAfter: Boolean(w.patchSyncEngine?.isReadOnly),
+                        outboundKind:
+                            session.outboundQueueState?.kind ?? null
+                    };
+                });
+                if (inPlacePromotion) {
+                    expect(
+                        inPlacePromotion.readOnlyBefore,
+                        'FH-57: O2 entered read-only state before in-place viewer→editor refresh'
+                    ).toBe(true);
+                    expect(
+                        inPlacePromotion.readOnlyAfter,
+                        'FH-57: in-place requestCredentialRefresh with editor JWT cleared read-only'
+                    ).toBe(false);
+                    expect(
+                        inPlacePromotion.outboundKind,
+                        'FH-57: in-place promotion restored outboundQueueState idle'
+                    ).toBe('idle');
+                }
                 // Trigger sign-out + resume with real editor JWT to verify
                 // viewer → editor promotion clears WRITE_ACCESS_ERROR_KEY and
                 // restores writable outboundQueueState.
@@ -26364,8 +26426,10 @@ test.describe('cloud collaboration fuzz', () => {
                 record(
                     'offline pause (FG-5/FG-1): I enters OfflineEditLimit paused → both I and linked L2 lock patchSyncEngine and refuse edits → reset restores writability'
                 );
-                await openFuzzGlyph(iPage, 'beh-ar', FUZZ_STATIONS[0].id);
-                await openFuzzGlyph(l2Page, 'beh-ar', FUZZ_STATIONS[0].id);
+                await Promise.all([
+                    openFuzzGlyph(iPage, 'beh-ar', FUZZ_STATIONS[0].id),
+                    openFuzzGlyph(l2Page, 'beh-ar', FUZZ_STATIONS[0].id)
+                ]);
                 const pauseWidthBefore = Number(
                     (snapshot.glyphs['beh-ar'] as any)?.M1?.width ?? 0
                 );
@@ -29126,7 +29190,8 @@ test.describe('cloud collaboration fuzz', () => {
                             p1.appendNode(380, 120, 'Curve');
                             p1.stroke.set({
                                 width: 44,
-                                cap: 'round',
+                                capStart: 'roundInscribed',
+                                capEnd: 'round',
                                 join: 'round'
                             });
                             // FH-48: attach compatible on-node (t=1) and mid-segment (t=0.5)
@@ -29153,7 +29218,8 @@ test.describe('cloud collaboration fuzz', () => {
                             p2.appendNode(390, 110, 'Curve');
                             p2.stroke.set({
                                 width: 68,
-                                cap: 'round',
+                                capStart: 'roundInscribed',
+                                capEnd: 'round',
                                 join: 'round'
                             });
                             const p2Curve = p2.nodes?.[3];
@@ -29178,14 +29244,23 @@ test.describe('cloud collaboration fuzz', () => {
                     }
                     return before;
                 }, strokeGlyph);
+                let strokePyVerifyPromise: ReturnType<
+                    NonNullable<typeof pyPeer>['pullAndVerify']
+                > | null = null;
                 snapshot = await checkAll('Phase 4b-stroke: stroked path added', {
-                    expectChange: true
+                    expectChange: true,
+                    onConverged: pyPeer
+                        ? (convergedSnap) => {
+                              strokePyVerifyPromise = pyPeer!.pullAndVerify(
+                                  convergedSnap,
+                                  'Phase 4b-stroke: stroked path pyPeer parity'
+                              );
+                              strokePyVerifyPromise.catch(() => {});
+                          }
+                        : undefined
                 });
-                if (pyPeer) {
-                    await pyPeer.pullAndVerify(
-                        snapshot,
-                        'Phase 4b-stroke: stroked path pyPeer parity'
-                    );
+                if (strokePyVerifyPromise) {
+                    await strokePyVerifyPromise;
                 }
                 const interpStrokePath = await mainPage.evaluate((gName) => {
                     const tr = (window as any).glyphCanvas?.textRunEditor;
@@ -29224,11 +29299,23 @@ test.describe('cloud collaboration fuzz', () => {
                         w.patchSyncEngine.endTransaction();
                     }
                     await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                    const expandedPaths = d1.paths ?? [];
+                    const startNodes = expandedPaths
+                        .flatMap((p: any) => p.nodes ?? [])
+                        .filter(
+                            (n: any) =>
+                                Math.abs(Number(n.x) - 120) <= 45 &&
+                                Number(n.y) <= 180
+                        );
+                    const minYNearStart = startNodes.length
+                        ? Math.min(...startNodes.map((n: any) => Number(n.y)))
+                        : null;
                     return {
-                        m1StrokeCount: (d1.paths ?? []).filter(
+                        m1StrokeCount: expandedPaths.filter(
                             (p: any) => p.stroke?.width != null
                         ).length,
-                        m1Paths: d1.paths?.length ?? 0
+                        m1Paths: expandedPaths.length,
+                        minYNearStart
                     };
                 }, strokeGlyph);
                 expect(
@@ -29237,6 +29324,10 @@ test.describe('cloud collaboration fuzz', () => {
                 ).toMatchObject({
                     m1StrokeCount: 0
                 });
+                expect(
+                    o2Expanded?.minYNearStart,
+                    'Phase 4b-stroke (FH-59): roundInscribed capStart stays inset near start (120, 120)'
+                ).toBeGreaterThanOrEqual(115);
                 await expect
                     .poll(
                         () =>
@@ -29395,6 +29486,7 @@ test.describe('cloud collaboration fuzz', () => {
                             }, strokeGlyph),
                         {
                             timeout: 15000,
+                            intervals: [25, 50, 100, 200],
                             message:
                                 `Phase 4b-stroke (FH-45): M + O2 undo restored original path counts on ${strokeGlyph}`
                         }
@@ -29835,7 +29927,7 @@ test.describe('cloud collaboration fuzz', () => {
                         );
                         if (target?.[1]) {
                             target[1].code =
-                                'sub adieresis by adieresis.ss01; # @fuzzRenamed';
+                                'sub adieresis by adieresis.ss01;\nsub [m - n] by [p - q]; # @fuzzRenamed';
                         }
                         font.features = features;
                     } finally {
@@ -29850,6 +29942,41 @@ test.describe('cloud collaboration fuzz', () => {
                     (snapshot.featureSet as any)?.classes?.fuzzRenamed,
                     'renamed class fuzzRenamed present across all 5 windows'
                 ).toBeDefined();
+
+                // FH-58: Narrow mainPage text to 'm', recompile editing font,
+                // shape 'm' with ss01 via HarfBuzz and assert range-class
+                // substitution `sub [m - n] by [p - q];` resolves to `p`.
+                const fh58ShapedName = await mainPage.evaluate(async () => {
+                    const w = window as any;
+                    const tre = w.glyphCanvas?.textRunEditor;
+                    tre?.setText?.('m');
+                    await w.fontManager?.recompileEditingFont?.();
+                    const hb = tre?.hb;
+                    const hbFont = tre?.hbFont;
+                    if (!hb || !hbFont) return null;
+                    const buf = hb.createBuffer();
+                    try {
+                        buf.addText('m');
+                        buf.guessSegmentProperties();
+                        hb.shape(hbFont, buf, 'ss01=1');
+                        const shaped = buf.json(hbFont);
+                        const gid = shaped?.[0]?.g;
+                        return typeof gid === 'number'
+                            ? (hbFont.glyphName?.(gid) ?? null)
+                            : null;
+                    } finally {
+                        buf.destroy();
+                    }
+                });
+                await mainPage.evaluate(async (text) => {
+                    const w = window as any;
+                    w.glyphCanvas?.textRunEditor?.setText?.(text);
+                    await w.fontManager?.recompileEditingFont?.();
+                }, FUZZ_TEXT);
+                expect(
+                    fh58ShapedName,
+                    'FH-58: range-class `sub [m - n] by [p - q];` in ss01 shapes `m` to `p` on subset compile'
+                ).toBe('p');
 
                 record('features: M undoes class rename on class:fuzzRenamed');
                 await mainPage.evaluate(async () => {

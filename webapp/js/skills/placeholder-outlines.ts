@@ -763,6 +763,30 @@ function paintLeaf(
     ctx.restore();
 }
 
+function resolvePlaceholderGlyphState(
+    name: string,
+    depth: number
+): { components: PlaceholderComponentRef[]; isComposed: boolean } | null {
+    if (!name || name === '.notdef' || depth > 5) {
+        return null;
+    }
+    const cache = getPlaceholderRevisionCache();
+    if (cache) {
+        const status = getGlyphPlaceholderStatus(name, cache);
+        if (!status.exists || status.hasPathInk || !status.needsPlaceholder) {
+            return null;
+        }
+        return { components: status.components, isComposed: status.isComposed };
+    }
+    if (!fontModel()?.findGlyph?.(name) || glyphHasPathInk(name)) {
+        return null;
+    }
+    return {
+        components: modelComponents(name),
+        isComposed: glyphIsComposed(name)
+    };
+}
+
 /** Faint sample outline or CSS character. Nothing here is part of the font. */
 export function paintPlaceholderGlyph(
     ctx: CanvasRenderingContext2D,
@@ -770,26 +794,11 @@ export function paintPlaceholderGlyph(
     options: PlaceholderPaintOptions = {}
 ): void {
     const depth = options.depth ?? 0;
-    if (!name || name === '.notdef' || depth > 5) {
+    const resolved = resolvePlaceholderGlyphState(name, depth);
+    if (!resolved) {
         return;
     }
-    const cache = getPlaceholderRevisionCache();
-    let components: PlaceholderComponentRef[];
-    let isComposed: boolean;
-    if (cache) {
-        const status = getGlyphPlaceholderStatus(name, cache);
-        if (!status.exists || status.hasPathInk || !status.needsPlaceholder) {
-            return;
-        }
-        components = status.components;
-        isComposed = status.isComposed;
-    } else {
-        if (!fontModel()?.findGlyph?.(name) || glyphHasPathInk(name)) {
-            return;
-        }
-        components = modelComponents(name);
-        isComposed = glyphIsComposed(name);
-    }
+    const { components, isComposed } = resolved;
     queuePlaceholderNames([name]);
     const appearance = options.appearance ?? 'edit';
     const emphasis = options.emphasis ?? 'rest';
@@ -836,26 +845,11 @@ export function paintPlaceholderGlyph(
  * Null when this glyph has real ink, or no vector sample is loaded yet.
  */
 export function buildPlaceholderPath(name: string, depth = 0): Path2D | null {
-    if (!name || name === '.notdef' || depth > 5) {
+    const resolved = resolvePlaceholderGlyphState(name, depth);
+    if (!resolved) {
         return null;
     }
-    const cache = getPlaceholderRevisionCache();
-    let components: PlaceholderComponentRef[];
-    let isComposed: boolean;
-    if (cache) {
-        const status = getGlyphPlaceholderStatus(name, cache);
-        if (!status.exists || status.hasPathInk || !status.needsPlaceholder) {
-            return null;
-        }
-        components = status.components;
-        isComposed = status.isComposed;
-    } else {
-        if (!fontModel()?.findGlyph?.(name) || glyphHasPathInk(name)) {
-            return null;
-        }
-        components = modelComponents(name);
-        isComposed = glyphIsComposed(name);
-    }
+    const { components, isComposed } = resolved;
     if (components.length) {
         const built = new Path2D();
         let hasChild = false;

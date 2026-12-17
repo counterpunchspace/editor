@@ -26,7 +26,6 @@ import {
 import { Logger } from './logger';
 import {
     createBackdropTippyMenu,
-    getTheme,
     keyboardShortcutHtml,
     MENU_SHIFT_SYMBOL,
     setupMenuKeyboardNav
@@ -2709,6 +2708,7 @@ class GlyphOverview extends GlyphOverviewView {
         rawValue: string
     ): Promise<void> {
         const fontBefore = window.currentFontModel;
+        const openedFont = window.fontManager?.currentFont;
         const targetGlyphNames = this.getSelectedGlyphNames();
         if (!fontBefore || targetGlyphNames.length === 0) {
             this.updatePropertyPanel();
@@ -2746,7 +2746,10 @@ class GlyphOverview extends GlyphOverviewView {
                 return;
             }
         }
-        if (window.currentFontModel !== fontBefore) {
+        if (
+            window.currentFontModel !== fontBefore ||
+            window.fontManager?.currentFont !== openedFont
+        ) {
             this.updatePropertyPanel();
             return;
         }
@@ -2854,7 +2857,11 @@ class GlyphOverview extends GlyphOverviewView {
     private commitOverviewGlyphCodepoints(rawValue: string): void {
         const singleGlyph = this.getSelectedGlyphModel();
         const fontModel = window.currentFontModel;
-        if (!singleGlyph || !fontModel) {
+        if (
+            !singleGlyph ||
+            !fontModel ||
+            !this.canEditSparseGlyphs([singleGlyph.name])
+        ) {
             this.updatePropertyPanel();
             return;
         }

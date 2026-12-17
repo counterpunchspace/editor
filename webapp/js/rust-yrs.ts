@@ -571,8 +571,17 @@ export class RustYrsDoc {
         cleanupReg?.unregister(this);
         b().yrs_doc_destroy(prev);
         this._handle = nh;
-        this._refs.clear();
+        this._clearRefs();
         cleanupReg?.register(this, this._handle, this);
+    }
+    private _clearRefs(): void {
+        if (refCleanupReg) {
+            for (const wr of this._refs.values()) {
+                const r = wr.deref();
+                if (r) refCleanupReg.unregister(r);
+            }
+        }
+        this._refs.clear();
     }
     get _isDestroyed(): boolean {
         return this._destroyed;
@@ -970,7 +979,7 @@ export class RustYrsDoc {
         this._ls.destroy.clear();
         this._ls.afterTransaction.clear();
         this._ls.update.clear();
-        this._refs.clear();
+        this._clearRefs();
         cleanupReg?.unregister(this);
         b().yrs_doc_destroy(this._handle);
     };

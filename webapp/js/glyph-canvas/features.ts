@@ -273,6 +273,7 @@ export class FeaturesManager {
     callbacks: Record<string, Function[]>;
     private renderGeneration = 0;
     private lastRenderedFeaturesSignature: string | null = null;
+    private hasLoadedFontFeatures = false;
 
     constructor() {
         this.callbacks = {};
@@ -495,11 +496,17 @@ export class FeaturesManager {
         }
         console.log('[Features]', 'Updating features');
 
+        const isFirstLoad = !this.hasLoadedFontFeatures;
+        this.hasLoadedFontFeatures = true;
         if (features.length === 0) {
             console.log(
                 '[Features]',
                 'No discretionary features found in font'
             );
+            this.defaultFeatureSettings = {};
+            if (!isFirstLoad) {
+                this.featureSettings = {};
+            }
             this.featureAvailabilityInEditingSubset = {};
             if (
                 this.lastRenderedFeaturesSignature !== '' ||
@@ -516,6 +523,25 @@ export class FeaturesManager {
             }
             this.call('updated');
             return; // No discretionary features
+        }
+
+        const currentTags = new Set<string>(
+            features.map((feature: any) => feature.tag)
+        );
+        const nextDefaults: Record<string, boolean> = {};
+        features.forEach((feature: any) => {
+            nextDefaults[feature.tag] = feature.defaultOn;
+            if (this.featureSettings[feature.tag] === undefined) {
+                this.featureSettings[feature.tag] = feature.defaultOn;
+            }
+        });
+        this.defaultFeatureSettings = nextDefaults;
+        if (!isFirstLoad) {
+            for (const tag of Object.keys(this.featureSettings)) {
+                if (!currentTags.has(tag)) {
+                    delete this.featureSettings[tag];
+                }
+            }
         }
 
         const featuresSignature = features
@@ -538,10 +564,6 @@ export class FeaturesManager {
         ) {
             this.featureAvailabilityInEditingSubset = {};
             features.forEach((feature: any) => {
-                this.defaultFeatureSettings[feature.tag] = feature.defaultOn;
-                if (this.featureSettings[feature.tag] === undefined) {
-                    this.featureSettings[feature.tag] = feature.defaultOn;
-                }
                 this.featureAvailabilityInEditingSubset[feature.tag] =
                     feature.availableInEditingFont !== false;
             });
@@ -567,10 +589,6 @@ export class FeaturesManager {
 
         this.featureAvailabilityInEditingSubset = {};
         features.forEach((feature: any) => {
-            this.defaultFeatureSettings[feature.tag] = feature.defaultOn;
-            if (this.featureSettings[feature.tag] === undefined) {
-                this.featureSettings[feature.tag] = feature.defaultOn;
-            }
             const isAvailable = feature.availableInEditingFont !== false;
             this.featureAvailabilityInEditingSubset[feature.tag] = isAvailable;
 

@@ -3,11 +3,7 @@ import './tab-lifecycle';
 import './critical-error-handler';
 import { isSafariUserAgent } from './state-manager'; // Initialize state manager early
 import { Logger } from './logger';
-import {
-    timelineMark,
-    timelineSpanEnd,
-    timelineSpanStart
-} from './perf-timeline';
+import { timelineMark } from './perf-timeline';
 
 const console = new Logger('Bootstrap');
 
@@ -270,49 +266,6 @@ function showUnsupportedBrowserOverlay() {
     console.warn('Unsupported browser detected; warning overlay shown.');
 }
 
-// Status text was replaced by the static app version on the loading screen;
-// keep as a no-op so existing callers stay safe.
-window.updateLoadingStatus = function () {};
-
-// Handle URL-based font opening special case
-const handleURLFontOpen = () => {
-    const urlOpenSpan = timelineSpanStart('app.urlFontOpen');
-    const urlParams = new URLSearchParams(window.location.search);
-    const fileParam = urlParams.get('file');
-    const legacyPath = urlParams.get('path');
-
-    let fontPath: string | null = null;
-
-    // Try new file URI format first
-    if (fileParam) {
-        const legacyCloudPath =
-            fileParam.startsWith('cloud://') &&
-            !fileParam.startsWith('cloud:///')
-                ? fileParam.slice('cloud://'.length)
-                : null;
-
-        // parseFileUri will be available after font-files.ts loads.
-        // For bootstrap, parse inline to avoid dependency.
-        const match = fileParam.match(/^([^:]+):\/\/\/(.*)$/);
-        if (legacyCloudPath) {
-            fontPath = '/' + legacyCloudPath;
-        } else if (match) {
-            fontPath = '/' + match[2];
-        }
-    } else if (legacyPath) {
-        // Fall back to legacy format
-        fontPath = legacyPath;
-    }
-
-    if (fontPath) {
-        timelineMark('app.urlFontOpen.fontPathDetected');
-    }
-
-    timelineSpanEnd(urlOpenSpan);
-};
-
-// Initialize on DOM ready
-onDomReady(handleURLFontOpen);
 if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', () =>
         timelineMark('app.domContentLoaded')

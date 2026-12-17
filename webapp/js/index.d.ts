@@ -532,9 +532,6 @@ declare global {
             bottom?: string[];
         }) => void;
 
-        // From bootstrap.ts (loading status)
-        updateLoadingStatus: (message: string, isReady?: boolean) => void;
-
         // From matplotlib-handler.js
         showMatplotlibPlot: (element: HTMLElement) => void;
         closePlotModal: () => void;

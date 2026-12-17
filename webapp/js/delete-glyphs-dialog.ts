@@ -289,6 +289,7 @@ export class DeleteGlyphsDialog {
                 typeof name === 'string' && name.length > 0
         );
         const font = window.currentFontModel;
+        const openedFont = window.fontManager?.currentFont;
         if (!font || selectedNames.length === 0) {
             return;
         }
@@ -307,13 +308,16 @@ export class DeleteGlyphsDialog {
                         'Failed to hydrate glyphs before deletion',
                         error
                     );
-                    if (window.currentFontModel === font) {
+                    if (window.fontManager?.currentFont === openedFont) {
                         reportRefusedEdit(error);
                     }
                     return;
                 }
                 const activeFont = window.currentFontModel;
-                if (!activeFont || activeFont !== font) {
+                if (
+                    !activeFont ||
+                    window.fontManager?.currentFont !== openedFont
+                ) {
                     return;
                 }
                 if (missingTargets.length > 0) {
@@ -341,11 +345,14 @@ export class DeleteGlyphsDialog {
                     uniqueNames,
                     preflight
                 );
-                if (!confirmed || window.currentFontModel !== activeFont) {
+                if (
+                    !confirmed ||
+                    window.fontManager?.currentFont !== openedFont
+                ) {
                     return;
                 }
                 try {
-                    activeFont.deleteGlyphs(uniqueNames);
+                    window.currentFontModel?.deleteGlyphs(uniqueNames);
                 } catch (error) {
                     console.error('Failed to delete glyphs', error);
                     reportRefusedEdit(error);
@@ -421,6 +428,7 @@ export class DeleteGlyphsDialog {
                     </div>`;
 
             const previewTippyInstances: TippyInstance[] = [];
+            let onFontLoadedDismiss: (() => void) | null = null;
             const { overlay, close } = mountModalOverlay({
                 zIndex: '10002',
                 innerHTML: `
@@ -443,12 +451,24 @@ export class DeleteGlyphsDialog {
             `,
                 focusSelector: '[data-action="delete"]',
                 onCleanup: () => {
+                    if (onFontLoadedDismiss) {
+                        window.removeEventListener(
+                            'fontLoaded',
+                            onFontLoadedDismiss
+                        );
+                        onFontLoadedDismiss = null;
+                    }
                     for (const instance of previewTippyInstances) {
                         instance.destroy();
                     }
                 },
                 onDismiss: () => resolve(false)
             });
+            onFontLoadedDismiss = () => {
+                close();
+                resolve(false);
+            };
+            window.addEventListener('fontLoaded', onFontLoadedDismiss);
 
             const deletedNameSet = new Set(names);
             overlay

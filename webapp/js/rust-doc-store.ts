@@ -207,9 +207,14 @@ function invalidateProxySubtree(
     const exact = proxyCacheKey(basePath);
     if (includeSelf) deleteProxyCacheEntry(cache, exact);
     const prefix = basePath.length === 0 ? '' : exact + '\0';
-    for (const key of [...cache.keys()]) {
-        if ((prefix === '' || key.startsWith(prefix)) && key !== exact)
-            deleteProxyCacheEntry(cache, key);
+    for (const [key, entry] of cache) {
+        if (
+            entry.ref.deref() === undefined ||
+            ((prefix === '' || key.startsWith(prefix)) && key !== exact)
+        ) {
+            proxyCleanupRegistry?.unregister(entry.token);
+            cache.delete(key);
+        }
     }
 }
 
@@ -872,7 +877,7 @@ function isArrayIndexKey(prop: string | symbol): number | null {
  * `doc_meta_revision(handle)` (when exported by WASM) so glyph-only edits
  * never discard and re-parse `masters`/`features`/`glyphCatalog`.
  */
-const MAX_GLYPH_READ_WINDOW = 16;
+const MAX_GLYPH_READ_WINDOW = 8;
 const glyphReadWindows = new Map<
     number,
     {
@@ -970,13 +975,9 @@ const CACHED_SMALL_META_KEYS = new Set([
     'version',
     'note',
     'date',
-    'features',
     'format_specific',
-    'glyphCatalog',
     'glyphOrder',
-    'codepointIndex',
-    'first_kern_groups',
-    'second_kern_groups'
+    'codepointIndex'
 ]);
 
 function readCachedMetaField(

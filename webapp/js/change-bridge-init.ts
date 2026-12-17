@@ -3008,18 +3008,36 @@ export async function handleCommittedChangeRefresh(
                     localUndoRedoVisualSync!
                         .deferAdvanceRefreshUntilCommittedCanvas) &&
                 Object.keys(liveAdvanceDeltas).length > 0;
+            const isDirectLocalOutlineCommit =
+                !isUndoRedoPacket &&
+                !requiresBackgroundDrawingRefresh &&
+                canPreferExactVisualRefresh &&
+                Boolean(window.glyphCanvas?.outlineEditor?.active) &&
+                typeof changeSource === 'string' &&
+                (changeSource.startsWith('mouse-drag-') ||
+                    changeSource.startsWith('keyboard-')) &&
+                (changeSource.includes('outline') ||
+                    changeSource.includes('anchor') ||
+                    changeSource.includes('sidebearing')) &&
+                !entries.some(
+                    (entry) =>
+                        entry.compileChangeSource === 'metrics-key-cascade' ||
+                        entry.compileChangeSource === 'auto-composition-cascade'
+                );
             refreshOptions = {
                 skipDeferredCanvasRepaint:
                     (appliedIdleViewLock ||
                         isUndoRedoPacket ||
-                        isSidebearingCommit) &&
+                        isSidebearingCommit ||
+                        isDirectLocalOutlineCommit) &&
                     !requiresBackgroundDrawingRefresh &&
                     !localUndoRedoVisualSync!
                         .deferAdvanceRefreshUntilCommittedCanvas,
                 skipLayerDataFetch:
                     localUndoRedoVisualSync!.skipLayerDataFetch ||
                     isOutlineUnaffectedCommit ||
-                    isUnrelatedGlyphOnlyCommit,
+                    isUnrelatedGlyphOnlyCommit ||
+                    isDirectLocalOutlineCommit,
                 preferExactDrawingDataRefresh: canPreferExactVisualRefresh,
                 ...(includeLiveAdvanceDeltas ? { liveAdvanceDeltas } : {})
             };

@@ -86,11 +86,6 @@
             `Installing packages on-demand: ${packages.join(', ')}`
         );
 
-        // Show status update if available
-        if (window.updateLoadingStatus) {
-            window.updateLoadingStatus(`Installing ${packages.join(', ')}...`);
-        }
-
         try {
             // Install packages sequentially
             for (const pkg of packages) {
@@ -166,11 +161,6 @@
         } finally {
             // Remove from installing set
             packages.forEach((pkg) => installingPackages.delete(pkg));
-
-            // Clear status if available
-            if (window.updateLoadingStatus) {
-                window.updateLoadingStatus('');
-            }
         }
     }
 

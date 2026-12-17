@@ -3897,6 +3897,22 @@ class FontManager {
             Record<string, unknown> | undefined;
         const docHandle = getRustDocHandle(fontJson);
         let catalogCount = 0;
+        const countActiveCatalogGlyphs = (): number => {
+            const catalogObject =
+                fontJson?.glyphCatalog &&
+                typeof fontJson.glyphCatalog === 'object' &&
+                !Array.isArray(fontJson.glyphCatalog)
+                    ? (fontJson.glyphCatalog as Record<string, unknown>)
+                    : null;
+            return catalogObject
+                ? Object.values(catalogObject).filter(
+                      (entry) =>
+                          !!entry &&
+                          typeof entry === 'object' &&
+                          (entry as { deleted?: unknown }).deleted !== true
+                  ).length
+                : 0;
+        };
         if (docHandle !== null && docHandle > 0) {
             const metaRevision = getRustDocMetaRevision(docHandle);
             if (
@@ -3906,20 +3922,7 @@ class FontManager {
             ) {
                 catalogCount = this._catalogCountCache.count;
             } else {
-                const catalogObject =
-                    fontJson?.glyphCatalog &&
-                    typeof fontJson.glyphCatalog === 'object' &&
-                    !Array.isArray(fontJson.glyphCatalog)
-                        ? (fontJson.glyphCatalog as Record<string, unknown>)
-                        : null;
-                catalogCount = catalogObject
-                    ? Object.values(catalogObject).filter((entry) => {
-                          if (!entry || typeof entry !== 'object') return false;
-                          return (
-                              (entry as { deleted?: unknown }).deleted !== true
-                          );
-                      }).length
-                    : 0;
+                catalogCount = countActiveCatalogGlyphs();
                 this._catalogCountCache = {
                     docHandle,
                     metaRevision,
@@ -3927,18 +3930,7 @@ class FontManager {
                 };
             }
         } else {
-            const catalogObject =
-                fontJson?.glyphCatalog &&
-                typeof fontJson.glyphCatalog === 'object' &&
-                !Array.isArray(fontJson.glyphCatalog)
-                    ? (fontJson.glyphCatalog as Record<string, unknown>)
-                    : null;
-            catalogCount = catalogObject
-                ? Object.values(catalogObject).filter((entry) => {
-                      if (!entry || typeof entry !== 'object') return false;
-                      return (entry as { deleted?: unknown }).deleted !== true;
-                  }).length
-                : 0;
+            catalogCount = countActiveCatalogGlyphs();
         }
         const tokenCount =
             window.patchSyncEngine?.listGlyphRevisionTokens?.()?.length ?? 0;
@@ -6422,7 +6414,6 @@ class FontManager {
         const isSupersededSession = this.createSessionFence();
         const canRunSynchronously =
             this._workerYjsSendInFlight === 0 &&
-            this._workerPreviewSendInFlight === 0 &&
             this._workerMirrorState.kind === 'synced' &&
             fontCompilation?.isSharedMemoryUnifiedMode?.() === true &&
             fontCompilation?.isWorkerDocReadySynchronously?.() === true;

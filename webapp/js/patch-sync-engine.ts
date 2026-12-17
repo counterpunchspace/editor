@@ -1493,15 +1493,15 @@ export function estimateValueApproxBytes(
     const kind = typeof value;
     if (kind === 'boolean') return 4;
     if (kind === 'number') return 8;
-    if (kind === 'string') return (value as string).length * 2 + 16;
+    if (kind === 'string') return (value as string).length * 2 + 24;
     if (kind !== 'object') return 8;
-    if (value instanceof Uint8Array) return value.byteLength + 32;
-    if (value instanceof ArrayBuffer) return value.byteLength + 32;
+    if (value instanceof Uint8Array) return value.byteLength + 48;
+    if (value instanceof ArrayBuffer) return value.byteLength + 48;
     if (Array.isArray(value)) {
         const len = value.length;
-        if (len === 0) return 32;
+        if (len === 0) return 64;
         if (depth >= 8 || budget.nodes <= 0) {
-            return 32 + len * 64;
+            return 64 + len * 64;
         }
         budget.nodes -= 1;
         const maxSamples = Math.min(len, 16);
@@ -1509,20 +1509,18 @@ export function estimateValueApproxBytes(
         let sampledCount = 0;
         for (let i = 0; i < maxSamples; i += 1) {
             if (sampledCount > 0 && budget.nodes <= 0) break;
-            sampledBytes += estimateValueApproxBytes(
-                value[i],
-                depth + 1,
-                budget
-            );
+            sampledBytes +=
+                16 +
+                estimateValueApproxBytes(value[i], depth + 1, budget);
             sampledCount += 1;
         }
-        return 32 + Math.round((sampledBytes / sampledCount) * len);
+        return 64 + Math.round((sampledBytes / sampledCount) * len);
     }
     const keys = Object.keys(value as Record<string, unknown>);
     const keyCount = keys.length;
-    if (keyCount === 0) return 32;
+    if (keyCount === 0) return 96;
     if (depth >= 8 || budget.nodes <= 0) {
-        return 32 + keyCount * 64;
+        return 96 + keyCount * 96;
     }
     budget.nodes -= 1;
     const maxSamples = Math.min(keyCount, 16);
@@ -1534,11 +1532,11 @@ export function estimateValueApproxBytes(
         const k = keys[i];
         sampledBytes +=
             k.length * 2 +
-            16 +
+            32 +
             estimateValueApproxBytes(record[k], depth + 1, budget);
         sampledCount += 1;
     }
-    return 32 + Math.round((sampledBytes / sampledCount) * keyCount);
+    return 96 + Math.round((sampledBytes / sampledCount) * keyCount);
 }
 
 function getChangeLogEntryApproxBytes(entry: ChangeLogEntry): number {
@@ -12004,11 +12002,6 @@ export class PatchSyncEngine {
             replaceExistingIds
         );
         this._adoptIndexedArrayIds(
-            previousDrawing.anchors,
-            nextDrawing.anchors,
-            replaceExistingIds
-        );
-        this._adoptIndexedArrayIds(
             previousDrawing.guides,
             nextDrawing.guides,
             replaceExistingIds
@@ -13386,10 +13379,19 @@ export class PatchSyncEngine {
             this._bindAppliedGlyphDocument(resolvedDocumentId);
             this._renameWholeDocumentGlyphEntries(wholeDocumentGlyphEntries);
             if (options?.fromCollaborator) {
-                this._noteCollaboratorTouches(
-                    effectiveRemoteEntries.flatMap(conflictTouchPathsForEntry),
-                    effectiveRemoteEntries
+                const collabTouchEntries = effectiveRemoteEntries.filter(
+                    (entry) =>
+                        !entry.compileChangeSource ||
+                        !NON_UNDO_COMPILE_CHANGE_SOURCES.has(
+                            entry.compileChangeSource
+                        )
                 );
+                if (collabTouchEntries.length > 0) {
+                    this._noteCollaboratorTouches(
+                        collabTouchEntries.flatMap(conflictTouchPathsForEntry),
+                        collabTouchEntries
+                    );
+                }
             }
             if (effectiveRemoteEntries.length)
                 this._syncRemoteJsonFromYDoc(effectiveRemoteEntries);
@@ -15468,7 +15470,10 @@ export class PatchSyncEngine {
         return this._collaborationLog;
     }
     /** Import change log entries (e.g. from another window). */
-    importChangeLog(entries: ChangeLogEntry[]): void {
+    importChangeLog(
+        entries: ChangeLogEntry[],
+        collaboratorTouchState?: CollaboratorTouchSnapshot | null
+    ): void {
         this._changeLog = entries.map((entry) =>
             normalizeChangeLogEntry(entry)
         );
@@ -15477,6 +15482,13 @@ export class PatchSyncEngine {
             0
         );
         this._lastLocalUpdateLogIndex = this._changeLog.length;
+        this._collaboratorTouches = [];
+        this._collaboratorDrawingSetTouches = [];
+        this._droppedCollaboratorTouchMaxSeq = null;
+        this._stationIdByHistoryEntryId.clear();
+        if (collaboratorTouchState) {
+            this.importCollaboratorTouchState(collaboratorTouchState);
+        }
         invalidateHistoryStateCache(this._changeLog);
         this._historyGlyphNames = null;
         this._trimChangeLogIfNeeded();
@@ -16425,6 +16437,12 @@ export class PatchSyncEngine {
             operations
         });
     }
+    private _hasCollabSubmitGate(): boolean {
+        return (
+            typeof this._collabSubmitPlugin()?.canSubmitCollabUpdate ===
+            'function'
+        );
+    }
     private _collabSubmitPlugin(): {
         getId?: () => string;
         canSubmitCollabUpdate?: (
@@ -16841,7 +16859,7 @@ export class PatchSyncEngine {
             this._routeOperationsThroughPendingRenames(effectiveOperations);
         // Permission is decided before anything is written: a refused commit
         // never reaches a document, so it leaves no clock behind unsent.
-        if (!this._isApplyingRemote) {
+        if (!this._isApplyingRemote && this._hasCollabSubmitGate()) {
             const decision = this._askCollabSubmitPermission(
                 this._estimateCommitSubmitRequests(routedOperations)
             );
@@ -17065,7 +17083,7 @@ export class PatchSyncEngine {
                         // A glyph the commit deleted may have left; its
                         // queued updates are sent all the same.
                         const doc = this._docForId(documentId);
-                        if (doc) {
+                        if (doc && this._hasCollabSubmitGate()) {
                             const measured = measureShardBytesForSubmit({
                                 lastEncodedBytes:
                                     this._lastEncodedShardBytes.get(

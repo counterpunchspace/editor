@@ -88,6 +88,7 @@ const MAX_CATCH_UP_RETRIES = 8;
 export type GlyphCatchUpState =
     | {
           kind: 'in-flight';
+          session: CloudLiveSession;
           rerunAfter: boolean;
           attempts: number;
           forceBody: boolean;
@@ -693,6 +694,8 @@ export const cloudPluginCatchUpMethods = {
         if (!targets.length) {
             return;
         }
+        const session = this._liveSession;
+        const assetId = this._activeAssetId;
         for (const target of targets) {
             const existing = this._glyphCatchUpStates.get(target.documentId);
             if (
@@ -707,6 +710,7 @@ export const cloudPluginCatchUpMethods = {
                 }
                 this._glyphCatchUpStates.set(target.documentId, {
                     kind: 'in-flight',
+                    session,
                     rerunAfter: false,
                     attempts: existing?.attempts ?? 0,
                     forceBody: existing?.forceBody ?? false
@@ -718,8 +722,6 @@ export const cloudPluginCatchUpMethods = {
         // write even when a concurrent writer's stamp won.
         let reachedTail = new Set<string>();
         let failure: unknown = null;
-        const session = this._liveSession;
-        const assetId = this._activeAssetId;
         void session
             .catchUpDocuments(targets, { includeLiveDocuments: true })
             .then((succeeded) => {
@@ -744,6 +746,15 @@ export const cloudPluginCatchUpMethods = {
                     const reenqueueIds: string[] = [];
                     const reachedTargets: CatchUpTarget[] = [];
                     for (const target of targets) {
+                        const currentState = this._glyphCatchUpStates.get(
+                            target.documentId
+                        );
+                        const ownsInFlight =
+                            !sameBridge ||
+                            (this._activeAssetId === assetId &&
+                                currentState?.kind === 'in-flight' &&
+                                currentState.session === session);
+                        if (!ownsInFlight) continue;
                         bridge.noteGlyphCatchUpInFlight?.(
                             target.documentId,
                             false

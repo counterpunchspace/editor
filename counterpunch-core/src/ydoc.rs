@@ -5727,146 +5727,111 @@ fn from_ydrawing_map_inner<T: ReadTxn>(
     };
     obj.insert("shapes".to_string(), JsonValue::Array(shapes));
 
-    // Anchors: indexed pair or legacy flat list
-    match (
-        drawing_map.get(txn, "anchorsById"),
-        drawing_map.get(txn, "anchorOrder"),
-    ) {
-        (Some(Value::YMap(by_id)), Some(Value::YArray(order))) => {
-            let (ids, deleted, repeated) = read_keyed_pair_ids(txn, &by_id, &order, "anchors")?;
-            if !deleted.is_empty() || !repeated.is_empty() {
-                traces.push(SkippedPairTrace {
-                    glyphs: glyph_name.map(|g| vec![g.to_string()]).unwrap_or_default(),
-                    order: "anchorOrder".to_string(),
-                    deleted,
-                    repeated,
-                });
-            }
-            let mut anchors = Vec::with_capacity(ids.len());
-            for anchor_id in ids {
-                let Some(val) = by_id.get(txn, &anchor_id) else {
-                    return Err(YDocReadError::MissingDrawing(format!(
-                        "Indexed-map integrity error: anchorOrder references missing anchor id {anchor_id}."
-                    )));
-                };
-                let anchor_json = from_yval(txn, val, None, traces)?;
-                let valid_id = anchor_json
-                    .as_object()
-                    .and_then(|m| m.get("id"))
-                    .and_then(JsonValue::as_str);
-                if valid_id != Some(anchor_id.as_str()) {
-                    let actual = match valid_id {
-                        Some(s) if !s.is_empty() => format!("the id “{s}”"),
-                        _ => "no id".to_string(),
+    // CW-134: Shared indexed-pair / legacy flat-list decoder for anchors and guides.
+    fn read_drawing_indexed_collection<T: ReadTxn>(
+        txn: &T,
+        drawing_map: &yrs::MapRef,
+        glyph_name: Option<&str>,
+        traces: &mut Vec<SkippedPairTrace>,
+        collection_key: &str,
+        by_id_key: &str,
+        order_key: &str,
+        singular: &str,
+        validate_id: bool,
+    ) -> Result<Option<JsonValue>, YDocReadError> {
+        match (
+            drawing_map.get(txn, by_id_key),
+            drawing_map.get(txn, order_key),
+        ) {
+            (Some(Value::YMap(by_id)), Some(Value::YArray(order))) => {
+                let (ids, deleted, repeated) =
+                    read_keyed_pair_ids(txn, &by_id, &order, collection_key)?;
+                if !deleted.is_empty() || !repeated.is_empty() {
+                    traces.push(SkippedPairTrace {
+                        glyphs: glyph_name.map(|g| vec![g.to_string()]).unwrap_or_default(),
+                        order: order_key.to_string(),
+                        deleted,
+                        repeated,
+                    });
+                }
+                let mut items = Vec::with_capacity(ids.len());
+                for item_id in ids {
+                    let Some(val) = by_id.get(txn, &item_id) else {
+                        return Err(YDocReadError::MissingDrawing(format!(
+                            "Indexed-map integrity error: {order_key} references missing {singular} id {item_id}."
+                        )));
                     };
-                    return Err(YDocReadError::MissingDrawing(format!(
-                        "Anchor “{anchor_id}” has {actual} in the document."
-                    )));
-                }
-                anchors.push(anchor_json);
-            }
-            obj.insert("anchors".to_string(), JsonValue::Array(anchors));
-        }
-        (None, None) => {
-            if let Some(flat) = drawing_map.get(txn, "anchors") {
-                match flat {
-                    Value::YArray(arr) => {
-                        let mut out = Vec::new();
-                        for item in arr.iter(txn) {
-                            out.push(from_yval(txn, item, None, traces)?);
+                    let item_json = from_yval(txn, val, None, traces)?;
+                    if validate_id {
+                        let valid_id = item_json
+                            .as_object()
+                            .and_then(|m| m.get("id"))
+                            .and_then(JsonValue::as_str);
+                        if valid_id != Some(item_id.as_str()) {
+                            let actual = match valid_id {
+                                Some(s) if !s.is_empty() => format!("the id “{s}”"),
+                                _ => "no id".to_string(),
+                            };
+                            let label = if singular == "anchor" { "Anchor" } else { singular };
+                            return Err(YDocReadError::MissingDrawing(format!(
+                                "{label} “{item_id}” has {actual} in the document."
+                            )));
                         }
-                        obj.insert("anchors".to_string(), JsonValue::Array(out));
                     }
-                    Value::Any(Any::Array(arr)) => {
-                        obj.insert(
-                            "anchors".to_string(),
-                            JsonValue::Array(arr.iter().map(any_to_json).collect()),
-                        );
-                    }
-                    _ => {
-                        return Err(YDocReadError::MissingDrawing(
-                            "The anchors are damaged in the document: the flat anchors entry is not a list.".to_string(),
-                        ));
-                    }
+                    items.push(item_json);
                 }
+                Ok(Some(JsonValue::Array(items)))
             }
-        }
-        (Some(Value::YMap(_)), _) => {
-            return Err(YDocReadError::MissingDrawing(
-                "The anchors are damaged in the document: anchorOrder is missing or not a list."
-                    .to_string(),
-            ));
-        }
-        _ => {
-            return Err(YDocReadError::MissingDrawing(
-                "The anchors are damaged in the document: anchorsById is missing or not a map."
-                    .to_string(),
-            ));
+            (None, None) => match drawing_map.get(txn, collection_key) {
+                None => Ok(None),
+                Some(Value::YArray(arr)) => {
+                    let mut out = Vec::new();
+                    for item in arr.iter(txn) {
+                        out.push(from_yval(txn, item, None, traces)?);
+                    }
+                    Ok(Some(JsonValue::Array(out)))
+                }
+                Some(Value::Any(Any::Array(arr))) => Ok(Some(JsonValue::Array(
+                    arr.iter().map(any_to_json).collect(),
+                ))),
+                Some(_) => Err(YDocReadError::MissingDrawing(format!(
+                    "The {collection_key} are damaged in the document: the flat {collection_key} entry is not a list."
+                ))),
+            },
+            (Some(Value::YMap(_)), _) => Err(YDocReadError::MissingDrawing(format!(
+                "The {collection_key} are damaged in the document: {order_key} is missing or not a list."
+            ))),
+            _ => Err(YDocReadError::MissingDrawing(format!(
+                "The {collection_key} are damaged in the document: {by_id_key} is missing or not a map."
+            ))),
         }
     }
 
-    // Guides: indexed pair or legacy flat list
-    match (
-        drawing_map.get(txn, "guidesById"),
-        drawing_map.get(txn, "guideOrder"),
-    ) {
-        (Some(Value::YMap(by_id)), Some(Value::YArray(order))) => {
-            let (ids, deleted, repeated) = read_keyed_pair_ids(txn, &by_id, &order, "guides")?;
-            if !deleted.is_empty() || !repeated.is_empty() {
-                traces.push(SkippedPairTrace {
-                    glyphs: glyph_name.map(|g| vec![g.to_string()]).unwrap_or_default(),
-                    order: "guideOrder".to_string(),
-                    deleted,
-                    repeated,
-                });
-            }
-            let mut guides = Vec::with_capacity(ids.len());
-            for guide_id in ids {
-                let Some(val) = by_id.get(txn, &guide_id) else {
-                    return Err(YDocReadError::MissingDrawing(format!(
-                        "Indexed-map integrity error: guideOrder references missing guide id {guide_id}."
-                    )));
-                };
-                guides.push(from_yval(txn, val, None, traces)?);
-            }
-            obj.insert("guides".to_string(), JsonValue::Array(guides));
-        }
-        (None, None) => {
-            if let Some(flat) = drawing_map.get(txn, "guides") {
-                match flat {
-                    Value::YArray(arr) => {
-                        let mut out = Vec::new();
-                        for item in arr.iter(txn) {
-                            out.push(from_yval(txn, item, None, traces)?);
-                        }
-                        obj.insert("guides".to_string(), JsonValue::Array(out));
-                    }
-                    Value::Any(Any::Array(arr)) => {
-                        obj.insert(
-                            "guides".to_string(),
-                            JsonValue::Array(arr.iter().map(any_to_json).collect()),
-                        );
-                    }
-                    _ => {
-                        return Err(YDocReadError::MissingDrawing(
-                            "The guides are damaged in the document: the flat guides entry is not a list.".to_string(),
-                        ));
-                    }
-                }
-            }
-        }
-        (Some(Value::YMap(_)), _) => {
-            return Err(YDocReadError::MissingDrawing(
-                "The guides are damaged in the document: guideOrder is missing or not a list."
-                    .to_string(),
-            ));
-        }
-        _ => {
-            return Err(YDocReadError::MissingDrawing(
-                "The guides are damaged in the document: guidesById is missing or not a map."
-                    .to_string(),
-            ));
-        }
+    if let Some(anchors) = read_drawing_indexed_collection(
+        txn,
+        drawing_map,
+        glyph_name,
+        traces,
+        "anchors",
+        "anchorsById",
+        "anchorOrder",
+        "anchor",
+        true,
+    )? {
+        obj.insert("anchors".to_string(), anchors);
+    }
+    if let Some(guides) = read_drawing_indexed_collection(
+        txn,
+        drawing_map,
+        glyph_name,
+        traces,
+        "guides",
+        "guidesById",
+        "guideOrder",
+        "guide",
+        false,
+    )? {
+        obj.insert("guides".to_string(), guides);
     }
 
     if !obj.contains_key("master") {
@@ -8015,6 +7980,21 @@ pub enum GetPathOutcome {
 }
 
 /// Canonical `getYPath` executed directly on `yrs::Doc`.
+fn resolve_feature_tuple_key<T: ReadTxn>(txn: &T, map: &yrs::MapRef, seg_str: String) -> String {
+    if map.contains_key(txn, "tag")
+        && map.contains_key(txn, "code")
+        && matches!(seg_str.as_str(), "0" | "1" | "tag" | "code")
+    {
+        if seg_str == "0" || seg_str == "tag" {
+            "tag".to_string()
+        } else {
+            "code".to_string()
+        }
+    } else {
+        seg_str
+    }
+}
+
 pub fn get_ypath<T: ReadTxn>(
     txn: &T,
     root: &yrs::MapRef,
@@ -8122,18 +8102,7 @@ pub fn get_ypath<T: ReadTxn>(
                     }
                 }
 
-                let lookup_key = if map.contains_key(txn, "tag")
-                    && map.contains_key(txn, "code")
-                    && matches!(seg_str.as_str(), "0" | "1" | "tag" | "code")
-                {
-                    if seg_str == "0" || seg_str == "tag" {
-                        "tag".to_string()
-                    } else {
-                        "code".to_string()
-                    }
-                } else {
-                    seg_str
-                };
+                let lookup_key = resolve_feature_tuple_key(txn, &map, seg_str);
 
                 let Some(next_val) = map.get(txn, &lookup_key) else {
                     return Ok(GetPathOutcome::Undefined);
@@ -9134,18 +9103,7 @@ fn resolve_raw_y_parent(
                         continue;
                     }
                 }
-                let lookup_key = if map.contains_key(txn, "tag")
-                    && map.contains_key(txn, "code")
-                    && matches!(seg_str.as_str(), "0" | "1" | "tag" | "code")
-                {
-                    if seg_str == "0" || seg_str == "tag" {
-                        "tag".to_string()
-                    } else {
-                        "code".to_string()
-                    }
-                } else {
-                    seg_str
-                };
+                let lookup_key = resolve_feature_tuple_key(txn, &map, seg_str);
                 cur = match map.get(txn, &lookup_key) {
                     Some(YValue::YMap(m)) => RawYContainer::Map(m),
                     Some(YValue::YArray(a)) => RawYContainer::Arr(a),
@@ -9466,37 +9424,28 @@ fn write_normalized_shape_path(
         };
         let topo = crate::drawing_geometry::decode_geometry_topology(&raw_topo)
             .map_err(|e| format!("TYPE:{e}"))?;
+        let missing_err = |detail: String| -> String {
+            let joined = rest[1..]
+                .iter()
+                .map(PathSeg::as_str)
+                .collect::<Vec<_>>()
+                .join(".");
+            format!("MISSING_DRAWING:Cannot write shapes.{joined}: {detail}")
+        };
         let PathSeg::Index(shape_idx) = rest[1] else {
-            return Err(format!(
-                "MISSING_DRAWING:Cannot write shapes.{}: the drawing has no shape {}.",
-                rest[1..].iter().map(PathSeg::as_str).collect::<Vec<_>>().join("."),
-                rest[1].as_str()
-            ));
+            return Err(missing_err(format!("the drawing has no shape {}.", rest[1].as_str())));
         };
         let Some(topo_shape) = topo.shapes.get(shape_idx) else {
-            return Err(format!(
-                "MISSING_DRAWING:Cannot write shapes.{}: the drawing has no shape {shape_idx}.",
-                rest[1..].iter().map(PathSeg::as_str).collect::<Vec<_>>().join(".")
-            ));
+            return Err(missing_err(format!("the drawing has no shape {shape_idx}.")));
         };
         let crate::drawing_geometry::TopologyShape::Path { n, .. } = topo_shape else {
-            return Err(format!(
-                "MISSING_DRAWING:Cannot write shapes.{}: shape {shape_idx} is not a path.",
-                rest[1..].iter().map(PathSeg::as_str).collect::<Vec<_>>().join(".")
-            ));
+            return Err(missing_err(format!("shape {shape_idx} is not a path.")));
         };
         let PathSeg::Index(node_idx) = rest[3] else {
-            return Err(format!(
-                "MISSING_DRAWING:Cannot write shapes.{}: the path has no node {}.",
-                rest[1..].iter().map(PathSeg::as_str).collect::<Vec<_>>().join("."),
-                rest[3].as_str()
-            ));
+            return Err(missing_err(format!("the path has no node {}.", rest[3].as_str())));
         };
         let Some(node_id) = n.get(node_idx) else {
-            return Err(format!(
-                "MISSING_DRAWING:Cannot write shapes.{}: the path has no node {node_idx}.",
-                rest[1..].iter().map(PathSeg::as_str).collect::<Vec<_>>().join(".")
-            ));
+            return Err(missing_err(format!("the path has no node {node_idx}.")));
         };
         let Some(YValue::YMap(pos_map)) = drawing_map.get(txn, DRAWING_NODE_POSITIONS_KEY) else {
             return Err(
@@ -9548,18 +9497,19 @@ fn write_normalized_shape_path(
         return Ok(false);
     };
 
+    let missing_err = |detail: String| -> String {
+        let joined = rest[1..]
+            .iter()
+            .map(PathSeg::as_str)
+            .collect::<Vec<_>>()
+            .join(".");
+        format!("MISSING_DRAWING:Cannot write shapes.{joined}: {detail}")
+    };
     let PathSeg::Index(shape_idx) = rest[1] else {
-        return Err(format!(
-            "MISSING_DRAWING:Cannot write shapes.{}: the drawing has no shape {}.",
-            rest[1..].iter().map(PathSeg::as_str).collect::<Vec<_>>().join("."),
-            rest[1].as_str()
-        ));
+        return Err(missing_err(format!("the drawing has no shape {}.", rest[1].as_str())));
     };
     if shape_idx > shapes.len() || (rest.len() > 2 && shape_idx == shapes.len()) {
-        return Err(format!(
-            "MISSING_DRAWING:Cannot write shapes.{}: the drawing has no shape {shape_idx}.",
-            rest[1..].iter().map(PathSeg::as_str).collect::<Vec<_>>().join(".")
-        ));
+        return Err(missing_err(format!("the drawing has no shape {shape_idx}.")));
     }
     if rest.len() == 2 {
         if insert || shape_idx == shapes.len() {
@@ -9585,23 +9535,13 @@ fn write_normalized_shape_path(
             .get_mut("nodes")
             .and_then(JsonValue::as_array_mut)
         else {
-            return Err(format!(
-                "MISSING_DRAWING:Cannot write shapes.{}: shape {shape_idx} is not a path.",
-                rest[1..].iter().map(PathSeg::as_str).collect::<Vec<_>>().join(".")
-            ));
+            return Err(missing_err(format!("shape {shape_idx} is not a path.")));
         };
         let PathSeg::Index(node_idx) = rest[3] else {
-            return Err(format!(
-                "MISSING_DRAWING:Cannot write shapes.{}: the path has no node {}.",
-                rest[1..].iter().map(PathSeg::as_str).collect::<Vec<_>>().join("."),
-                rest[3].as_str()
-            ));
+            return Err(missing_err(format!("the path has no node {}.", rest[3].as_str())));
         };
         if node_idx > nodes.len() || (rest.len() > 4 && node_idx == nodes.len()) {
-            return Err(format!(
-                "MISSING_DRAWING:Cannot write shapes.{}: the path has no node {node_idx}.",
-                rest[1..].iter().map(PathSeg::as_str).collect::<Vec<_>>().join(".")
-            ));
+            return Err(missing_err(format!("the path has no node {node_idx}.")));
         }
         if rest.len() == 4 {
             if insert || node_idx == nodes.len() {

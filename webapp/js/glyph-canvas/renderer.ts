@@ -287,11 +287,6 @@ export class GlyphCanvasRenderer {
     glyphCanvas: GlyphCanvas;
     viewportManager: ViewportManager;
     textRunEditor: TextRunEditor;
-    // FPS tracking - measure actual frame render rate
-    private frameCount: number = 0;
-    private fpsStartTime: number = 0;
-    private fps: number = 0;
-    private readonly FPS_UPDATE_INTERVAL = 500; // Update FPS display every 500ms
     private punchOutScratch: HTMLCanvasElement | null = null;
     private decomposedPlaceholderBlob: Uint8Array | null = null;
     private decomposedPlaceholderCache = new Map<
@@ -524,21 +519,6 @@ export class GlyphCanvasRenderer {
     }
     render() {
         if (!this.ctx || !this.canvas) return;
-        // Track FPS by counting frames over time intervals
-        const now = performance.now();
-        // Initialize FPS tracking on first render
-        if (this.fpsStartTime === 0) {
-            this.fpsStartTime = now;
-            this.frameCount = 0;
-        }
-        this.frameCount++;
-        // Update FPS calculation every FPS_UPDATE_INTERVAL ms
-        const elapsed = now - this.fpsStartTime;
-        if (elapsed >= this.FPS_UPDATE_INTERVAL) {
-            this.fps = (this.frameCount / elapsed) * 1000;
-            this.frameCount = 0;
-            this.fpsStartTime = now;
-        }
         // Clear canvas
         this._inRenderFrame = true;
         this._frameCanvasRect = undefined;

@@ -118,7 +118,6 @@ export class AxesManager {
     pendingSliderMouseUp: boolean;
     lastSliderReleaseTime: number;
     isLoopAnimating: boolean;
-    loopAnimationStopCallbacks: (() => void)[];
     /** Per-axis persistent play-loop state (survives axes UI DOM rebuilds). */
     loopAnimationStates: Map<string, LoopAnimationState>;
     /** Drawing-location values disarmed for snap until the pointer leaves them. */
@@ -148,7 +147,6 @@ export class AxesManager {
         this.pendingSliderMouseUp = false;
         this.lastSliderReleaseTime = 0;
         this.isLoopAnimating = false;
-        this.loopAnimationStopCallbacks = [];
         this.loopAnimationStates = new Map();
         this.sliderSnapDisarmedValues = new Map();
         this.globalMouseUpBound = false;
@@ -169,12 +167,6 @@ export class AxesManager {
                 }
                 state.active = false;
             }
-        }
-        // Also call legacy-style stop callbacks for safety.
-        if (this.loopAnimationStopCallbacks.length > 0) {
-            console.log('[AxesManager] Stopping all loop animations');
-            this.loopAnimationStopCallbacks.forEach((stop) => stop());
-            this.loopAnimationStopCallbacks = [];
         }
         this.isLoopAnimating = false;
         // Update any remaining button DOM to play icon

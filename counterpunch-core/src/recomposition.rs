@@ -327,7 +327,7 @@ pub fn compute_automatic_layout(
         );
 
         let mut sticky_first_base_x = orig_coeffs[4];
-        if base_advance_cursor == 0.0
+        if prev_unattached_base.is_none()
             && left_offset.abs() > METRIC_EPSILON
             && (sticky_first_base_x - left_offset).abs() <= METRIC_EPSILON
         {
@@ -356,7 +356,10 @@ pub fn compute_automatic_layout(
                 )
             }
             None => {
-                let tx = if base_advance_cursor == 0.0 {
+                // CW-129: Check `prev_unattached_base.is_none()` rather than
+                // `base_advance_cursor == 0.0` so a zero-width first base still
+                // applies kerning and places the second base deterministically.
+                let tx = if prev_unattached_base.is_none() {
                     sticky_first_base_x
                 } else {
                     round_metric(base_advance_cursor + kern_delta) as f64
@@ -1645,5 +1648,66 @@ mod tests {
         assert_eq!(c_glyph.layers[0].width, 440.0, "CW-54: C/m1 auto-aligned width must update");
         let c_m2_lsb = drawing_lsb(&layer, &c_glyph.layers[1]);
         assert_eq!(c_m2_lsb, 80.0, "CW-54: C/m2 manual drawing must still apply metric_left =A");
+    }
+
+    #[test]
+    fn cw129_zero_width_first_base_preserves_kerning_for_second_base() {
+        let mut font = babelfont::Font::new();
+        font.upm = 1000;
+        let mut m1 = babelfont::Master::new("Regular", "m1", babelfont::DesignLocation::new());
+        m1.id = "m1".to_string();
+        m1.kerning
+            .insert((SmolStr::new("zw"), SmolStr::new("A")), -40);
+        font.masters.push(m1);
+
+        // Zero-width first base `zw` + 500-width second base `A`.
+        let mut g_zw = Glyph::new("zw");
+        let mut l_zw = Layer::new(0.0);
+        l_zw.id = Some("m1".into());
+        l_zw.master = LayerType::DefaultForMaster("m1".into());
+        g_zw.layers.push(l_zw);
+        font.glyphs.push(g_zw);
+
+        let mut g_a = Glyph::new("A");
+        let mut l_a = Layer::new(500.0);
+        l_a.id = Some("m1".into());
+        l_a.master = LayerType::DefaultForMaster("m1".into());
+        g_a.layers.push(l_a);
+        font.glyphs.push(g_a);
+
+        // Automatic composite `zw_A` = [zw, A] where A initially had stale translation x=999.
+        let mut g_comp = Glyph::new("zw_A");
+        let mut l_comp = Layer::new(500.0);
+        l_comp.id = Some("m1".into());
+        l_comp.master = LayerType::DefaultForMaster("m1".into());
+        let mut c1 = babelfont::Component {
+            reference: SmolStr::new("zw"),
+            ..Default::default()
+        };
+        set_component_automatic(&mut c1, true);
+        let mut c2 = babelfont::Component {
+            reference: SmolStr::new("A"),
+            ..Default::default()
+        };
+        c2.transform.translation = (999.0, 0.0);
+        set_component_automatic(&mut c2, true);
+        l_comp.shapes.push(Shape::Component(c1));
+        l_comp.shapes.push(Shape::Component(c2));
+        g_comp.layers.push(l_comp);
+        font.glyphs.push(g_comp);
+
+        let mut layer = FontLayer::from_base(Arc::new(font));
+        recompose_cascade(&mut layer, &[SmolStr::new("zw")], None);
+
+        let comp = layer.get_glyph("zw_A").unwrap();
+        let l = &comp.layers[0];
+        let Shape::Component(c2_out) = &l.shapes[1] else {
+            panic!("expected component");
+        };
+        assert_eq!(
+            c2_out.transform.translation.0, -40.0,
+            "CW-129: second base after zero-width first base must apply kerning (-40), not sticky_first_base_x (999)"
+        );
+        assert_eq!(l.width, 500.0);
     }
 }

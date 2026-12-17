@@ -3296,9 +3296,10 @@ class FontInfoManager {
             this.currentTab === 'masters' ||
             this.currentTab === 'instances' ||
             this.currentTab === 'axes' ||
-            this.currentTab === 'custom_ot_values'
+            this.currentTab === 'custom_ot_values' ||
+            this.currentTab === 'compile_filters'
         )
-            this.scheduleVisibleTabRefresh(this.currentTab);
+            this.scheduleVisibleTabRefresh(this.currentTab, { force: true });
         // Load features data if we're on the features tab
         if (this.currentTab === 'features') {
             console.log('[FontInfo] Loading features lists (onFontLoaded)');
@@ -5527,8 +5528,8 @@ class FontInfoManager {
                     options.label,
                     null,
                     {
-                        compileChangeSource: 'font-info',
-                        compileEditType: null
+                        compileChangeSource,
+                        compileEditType
                     },
                     () => {
                         const operations = options.changes.map((c) =>
@@ -6179,13 +6180,7 @@ class FontInfoManager {
                 ? `Delete ${options.singularLabel} “${names}”?${suffix}`
                 : `Delete ${count} ${options.pluralLabel} (${names})?${suffix}`;
         const remainingCount = Math.max(0, records.length - count);
-        const firstRemaining = [...Array(records.length).keys()].find(
-            (i) => !indicesToRemove.has(i)
-        );
-        const primary =
-            firstRemaining !== undefined
-                ? firstRemaining
-                : Math.max(0, remainingCount - 1);
+        const primary = 0;
         const nextSelection = {
             primary,
             indices: remainingCount > 0 ? new Set([primary]) : new Set<number>()

@@ -31,7 +31,7 @@ import {
     CCMP_PLUGIN_ID,
     COMPOSITION_OUTPUT_SETTING,
     CYRILLIC_TRADS,
-    CYRILLIC_TRAD_OF,
+    DIGITS,
     FIGURE_SETS,
     LANGUAGES_HINTS_SETTING,
     LANGUAGES_PLUGIN_ID,
@@ -671,23 +671,7 @@ export class ManageLanguagesDialog {
                 defInfo.height === 'lining' ? 'oldstyle' : 'lining';
             helperText = `Your OpenType features pair default 0–9 (${defInfo.height}) with ${pairList} (${otherHeight}), but don’t specify whether they are proportional or tabular. Confirm the default 0–9 to identify both sets.`;
         }
-        const sampleSvg = renderFontGlyphsSvg(
-            font,
-            [
-                'zero',
-                'one',
-                'two',
-                'three',
-                'four',
-                'five',
-                'six',
-                'seven',
-                'eight',
-                'nine'
-            ],
-            44,
-            true
-        );
+        const sampleSvg = renderFontGlyphsSvg(font, [...DIGITS], 44, true);
         const cards = FIGURE_SETS.map((f) => {
             const alreadyIn = st.lcg.sets[f.s];
             const resolvedSuffix = figAnalysis.resolvedByKey[f.s] || `.${f.s}`;

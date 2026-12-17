@@ -179,29 +179,37 @@ fn with_doc_mut_result<R>(
     })
 }
 
+/// CW-128: Atomically merge updated glyph `Arc`s into `SHARED_ACTIVE_FONT` via
+/// `ArcSwapOption::rcu` so concurrent publishes never clobber each other.
 fn merge_glyph_arcs_into_shared_active_font(
-    prev: &SharedUnifiedFont,
-    updated_arcs: Vec<Arc<babelfont::Glyph>>,
+    updated_arcs: &[Arc<babelfont::Glyph>],
     push_to_universe: bool,
     min_revision: u64,
-) -> u64 {
-    let mut next = prev.clone();
-    for g_arc in updated_arcs {
-        if let Some(&idx) = next.glyph_index.get(g_arc.name.as_str()) {
-            next.glyphs[idx] = g_arc;
-        } else {
-            let idx = next.glyphs.len();
-            Arc::make_mut(&mut next.glyph_index).insert(g_arc.name.clone(), idx);
-            if push_to_universe && !next.glyph_universe.iter().any(|n| n == &g_arc.name) {
-                Arc::make_mut(&mut next.glyph_universe).push(g_arc.name.clone());
+) -> Option<u64> {
+    let mut final_rev = None;
+    SHARED_ACTIVE_FONT.rcu(|current| {
+        let Some(prev) = current.as_deref() else {
+            final_rev = None;
+            return None;
+        };
+        let mut next = prev.clone();
+        for g_arc in updated_arcs {
+            if let Some(&idx) = next.glyph_index.get(g_arc.name.as_str()) {
+                next.glyphs[idx] = Arc::clone(g_arc);
+            } else {
+                let idx = next.glyphs.len();
+                Arc::make_mut(&mut next.glyph_index).insert(g_arc.name.clone(), idx);
+                if push_to_universe && !next.glyph_universe.iter().any(|n| n == &g_arc.name) {
+                    Arc::make_mut(&mut next.glyph_universe).push(g_arc.name.clone());
+                }
+                next.glyphs.push(Arc::clone(g_arc));
             }
-            next.glyphs.push(g_arc);
         }
-    }
-    next.revision = min_revision.max(next.revision + 1);
-    let rev = next.revision;
-    SHARED_ACTIVE_FONT.store(Some(Arc::new(next)));
-    rev
+        next.revision = min_revision.max(next.revision + 1);
+        final_rev = Some(next.revision);
+        Some(Arc::new(next))
+    });
+    final_rev
 }
 
 fn pack_hydrated_glyph_shards(encoded_glyphs: Vec<(String, serde_json::Value, Vec<u8>)>) -> Vec<u8> {
@@ -374,9 +382,10 @@ pub fn doc_publish_shared_active_font_delta(
         return doc_publish_shared_active_font(handle, merge_into_existing);
     }
     let prev_guard = SHARED_ACTIVE_FONT.load();
-    let Some(prev) = prev_guard.as_deref() else {
+    if prev_guard.is_none() {
         return doc_publish_shared_active_font(handle, merge_into_existing);
-    };
+    }
+    drop(prev_guard);
     let mut updated_arcs: Vec<Arc<babelfont::Glyph>> = Vec::with_capacity(changed.len());
     let mut doc_rev = 0u64;
     let mut all_found = true;
@@ -405,50 +414,63 @@ pub fn doc_publish_shared_active_font_delta(
     if !all_found {
         return doc_publish_shared_active_font(handle, merge_into_existing);
     }
-    let rev = merge_glyph_arcs_into_shared_active_font(prev, updated_arcs, true, doc_rev) as f64;
-    Ok(rev)
+    let Some(rev) = merge_glyph_arcs_into_shared_active_font(&updated_arcs, true, doc_rev) else {
+        return doc_publish_shared_active_font(handle, merge_into_existing);
+    };
+    Ok(rev as f64)
 }
 
 /// Publish live-drag preview `Arc<babelfont::Glyph>` pointers into
 /// `SHARED_PREVIEW_GLYPHS` in shared WASM memory (zero geometry cloning, zero
-/// JSON across `postMessage`). Merges into any existing preview map so
-/// subsequent ticks that only touch a subset of targets never wipe out earlier
-/// drag targets (e.g. recomposed composites) before the worker consumes them.
+/// JSON across `postMessage`). Merges atomically via `rcu` so subsequent ticks
+/// that only touch a subset of targets never wipe out earlier drag targets.
 fn merge_and_store_shared_preview_glyphs<'a>(
     doc: &RustDoc,
     names: impl IntoIterator<Item = &'a str>,
     clear_if_empty: bool,
 ) -> usize {
-    let prev_guard = SHARED_PREVIEW_GLYPHS.load();
-    let mut map: std::collections::HashMap<String, Arc<babelfont::Glyph>> = prev_guard
-        .as_deref()
-        .map(|prev| {
-            let mut cloned = std::collections::HashMap::with_capacity(prev.glyphs.len() + 4);
-            for (k, v) in prev.glyphs.iter() {
-                cloned.insert(k.clone(), Arc::clone(v));
-            }
-            cloned
-        })
-        .unwrap_or_default();
-    let mut published = 0usize;
+    // CW-125: Pre-collect `(name, Arc<Glyph>)` entries and merge atomically via `rcu`.
+    let mut entries: Vec<(String, Arc<babelfont::Glyph>)> = Vec::new();
     for name in names {
         if let Some(&idx) = doc.glyph_index.get(name) {
             if let Some(g_arc) = doc.glyphs[idx].to_babelfont_glyph_arc() {
-                map.insert(name.to_string(), g_arc);
-                published += 1;
+                entries.push((name.to_string(), g_arc));
             }
         }
     }
-    if map.is_empty() {
+    let published = entries.len();
+    if entries.is_empty() {
         if clear_if_empty {
-            SHARED_PREVIEW_GLYPHS.store(None);
+            SHARED_PREVIEW_GLYPHS.rcu(|prev| {
+                if prev.as_deref().is_none_or(|p| p.glyphs.is_empty()) {
+                    None
+                } else {
+                    prev.clone()
+                }
+            });
         }
-    } else {
-        SHARED_PREVIEW_GLYPHS.store(Some(Arc::new(SharedPreviewSnapshot {
+        return 0;
+    }
+    SHARED_PREVIEW_GLYPHS.rcu(|prev_guard| {
+        let mut map: std::collections::HashMap<String, Arc<babelfont::Glyph>> = prev_guard
+            .as_deref()
+            .map(|prev| {
+                let mut cloned =
+                    std::collections::HashMap::with_capacity(prev.glyphs.len() + entries.len());
+                for (k, v) in prev.glyphs.iter() {
+                    cloned.insert(k.clone(), Arc::clone(v));
+                }
+                cloned
+            })
+            .unwrap_or_else(|| std::collections::HashMap::with_capacity(entries.len()));
+        for (name, g_arc) in &entries {
+            map.insert(name.clone(), Arc::clone(g_arc));
+        }
+        Some(Arc::new(SharedPreviewSnapshot {
             generation: next_shared_preview_generation(),
             glyphs: map,
-        })));
-    }
+        }))
+    });
     published
 }
 
@@ -936,10 +958,9 @@ pub fn ydoc_hydrate_local_glyphs_from_shared_worker(
 
     // Keep SHARED_ACTIVE_FONT pointing at the exact same ID-stamped Arc<babelfont::Glyph>
     // instances as DOC_STORE without dropping any still-unhydrated glyphs.
-    if !updated_arcs.is_empty() {
-        if let Some(prev) = unified_guard.as_deref() {
-            merge_glyph_arcs_into_shared_active_font(prev, updated_arcs, false, 0);
-        }
+    if !updated_arcs.is_empty() && unified_guard.is_some() {
+        drop(unified_guard);
+        merge_glyph_arcs_into_shared_active_font(&updated_arcs, false, 0);
     }
 
     Ok(pack_hydrated_glyph_shards(encoded_glyphs))
@@ -997,11 +1018,21 @@ pub fn doc_shape(
 // ============================================================================
 
 /// Register compiled TTF bytes in the `harfrust` font store. Returns a monotonic font ID.
+/// CW-132: Takes `Vec<u8>` directly (zero extra wasm-bindgen copy) and shares the
+/// worker's `LAST_COMPILED_TTF_CACHE` `Arc<Vec<u8>>` in unified mode when bytes match.
 #[wasm_bindgen]
-pub fn harfrust_create_font(ttf_bytes: &[u8]) -> Result<u32, JsValue> {
-    let entry = Arc::new(
-        CachedShaperFont::new(Arc::new(ttf_bytes.to_vec())).map_err(err_to_js)?,
-    );
+pub fn harfrust_create_font(ttf_bytes: Vec<u8>) -> Result<u32, JsValue> {
+    let bytes_arc = if SHARED_MEMORY_UNIFIED_MODE.load(Ordering::Relaxed) {
+        if let Some(shared) = crate::shared_last_compiled_ttf_if_eq(&ttf_bytes) {
+            drop(ttf_bytes);
+            shared
+        } else {
+            Arc::new(ttf_bytes)
+        }
+    } else {
+        Arc::new(ttf_bytes)
+    };
+    let entry = Arc::new(CachedShaperFont::new(bytes_arc).map_err(err_to_js)?);
     let id = HARFRUST_NEXT_ID.fetch_add(1, Ordering::Relaxed);
     lock_hf().insert(id, entry);
     Ok(id)
@@ -1139,17 +1170,22 @@ fn publish_modified_glyphs_from_doc(doc: &RustDoc, modified: &[SmolStr], publish
     if publish_mode == 1 {
         merge_and_store_shared_preview_glyphs(doc, modified.iter().map(SmolStr::as_str), false);
     } else if publish_mode == 2 && SHARED_MEMORY_UNIFIED_MODE.load(Ordering::Relaxed) {
-        if let Some(prev) = SHARED_ACTIVE_FONT.load().as_deref() {
+        if SHARED_ACTIVE_FONT.load().is_some() {
             let mut updated_arcs = Vec::with_capacity(modified.len());
             for name in modified {
                 if let Some(&idx) = doc.glyph_index.get(name.as_str()) {
                     if let Some(g_arc) = doc.glyphs[idx].to_babelfont_glyph_arc() {
-                        updated_arcs.push(g_arc);
+                        // CW-128: Strip arbitrary non-compile blobs while keeping `norad.*` (CW-124).
+                        updated_arcs.push(
+                            counterpunch_core::doc_store::strip_non_compile_format_specific_glyph_arc(
+                                &g_arc,
+                            ),
+                        );
                     }
                 }
             }
             if !updated_arcs.is_empty() {
-                merge_glyph_arcs_into_shared_active_font(prev, updated_arcs, true, doc.revision);
+                merge_glyph_arcs_into_shared_active_font(&updated_arcs, true, doc.revision);
             }
         }
     }
@@ -2218,6 +2254,13 @@ impl<T> YrsRefTable<T> {
         } else {
             self.ids.retain(|_, v| *v != id);
         }
+        // CW-133: Shrink over-allocated interning tables after bulk eviction.
+        if self.by_id.capacity() >= 256 && self.by_id.len() * 4 < self.by_id.capacity() {
+            self.by_id.shrink_to_fit();
+        }
+        if self.ids.capacity() >= 256 && self.ids.len() * 4 < self.ids.capacity() {
+            self.ids.shrink_to_fit();
+        }
         true
     }
 }
@@ -2517,7 +2560,14 @@ pub fn yrs_doc_create(client_id: Option<f64>, skip_gc: bool) -> u32 {
 
 #[wasm_bindgen]
 pub fn yrs_doc_destroy(handle: u32) -> bool {
-    YRS_DOC_ARENA.with(|arena| arena.borrow_mut().remove(&handle).is_some())
+    YRS_DOC_ARENA.with(|arena| {
+        let mut map = arena.borrow_mut();
+        let removed = map.remove(&handle).is_some();
+        if removed && map.capacity() >= 256 && map.len() * 4 < map.capacity() {
+            map.shrink_to_fit();
+        }
+        removed
+    })
 }
 
 /// CT-4: Release a cached sub-container ref (`kind`: 0 = map, 1 = array, 2 = text)

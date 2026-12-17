@@ -631,16 +631,6 @@ pub fn apply_direct_lsb_at_y_delta(
     Some(dx)
 }
 
-/// Apply target LSB, optionally measuring at horizontal baseline offset `y`.
-pub fn apply_direct_lsb_at_y(
-    layer: &FontLayer,
-    drawing: &mut Layer,
-    target_lsb: f64,
-    offset_y: Option<f64>,
-) -> bool {
-    apply_direct_lsb_at_y_delta(layer, drawing, target_lsb, offset_y).is_some()
-}
-
 /// Adjust `width` so that `rsb == target_rsb`.
 /// On an empty drawing (no geometry bounds), matches `babelfont-model.ts` by
 /// setting `width` to `round_metric(target_rsb)`.
@@ -1079,21 +1069,40 @@ pub fn extend_axes_for_designspace_location(
             next_map.retain(|(u, d)| *u != userspace && *d != design_value);
             next_map.push((userspace, design_value));
             next_map.sort_by(|a, b| a.0.total_cmp(&b.0));
-            if design_value > max_design {
-                next_max = next_max.max(userspace);
-            } else {
-                next_min = next_min.min(userspace);
+            // CW-127: Update both bounds with finite guards so mapped axes without
+            // min/max never emit `null` and negatively sloped maps extend both bounds.
+            if userspace.is_finite() {
+                next_min = if next_min.is_finite() {
+                    next_min.min(userspace)
+                } else {
+                    userspace
+                };
+                next_max = if next_max.is_finite() {
+                    next_max.max(userspace)
+                } else {
+                    userspace
+                };
             }
             changed = true;
         } else {
             let userspace_at = piecewise_linear_designspace_to_userspace(&map, design_value);
             if userspace_at.is_finite() {
-                if userspace_at < next_min {
-                    next_min = userspace_at;
+                let updated_min = if next_min.is_finite() {
+                    next_min.min(userspace_at)
+                } else {
+                    userspace_at
+                };
+                let updated_max = if next_max.is_finite() {
+                    next_max.max(userspace_at)
+                } else {
+                    userspace_at
+                };
+                if !next_min.is_finite() || updated_min != next_min {
+                    next_min = updated_min;
                     changed = true;
                 }
-                if userspace_at > next_max {
-                    next_max = userspace_at;
+                if !next_max.is_finite() || updated_max != next_max {
+                    next_max = updated_max;
                     changed = true;
                 }
             }
@@ -1224,5 +1233,38 @@ mod cw1_tests {
                 "parse_metrics_key_with_glyphs({raw})"
             );
         }
+    }
+
+    #[test]
+    fn cw127_extend_axes_handles_missing_bounds_and_negative_slope_maps() {
+        // 1. Mapped axis with missing min/max and in-range design value must emit finite bounds (not null).
+        let axes_missing = vec![serde_json::json!({
+            "tag": "wght",
+            "map": [[400.0, 0.0], [700.0, 100.0]]
+        })];
+        let loc1 = serde_json::json!({ "wght": 50.0 });
+        let res = locations::extend_axes_for_designspace_location(
+            &axes_missing,
+            loc1.as_object(),
+        );
+        assert_eq!(res["changed"], serde_json::json!(true));
+        assert_eq!(res["axes"][0]["min"], serde_json::json!(550.0));
+        assert_eq!(res["axes"][0]["max"], serde_json::json!(550.0));
+
+        // 2. Negatively sloped map: design_value > max_design extrapolates to smaller userspace -> extends min!
+        let axes_neg = vec![serde_json::json!({
+            "tag": "slnt",
+            "min": -12.0,
+            "max": 0.0,
+            "map": [[-12.0, 100.0], [0.0, 0.0]]
+        })];
+        let loc2 = serde_json::json!({ "slnt": 150.0 });
+        let res2 = locations::extend_axes_for_designspace_location(
+            &axes_neg,
+            loc2.as_object(),
+        );
+        assert_eq!(res2["changed"], serde_json::json!(true));
+        assert_eq!(res2["axes"][0]["min"], serde_json::json!(-18.0));
+        assert_eq!(res2["axes"][0]["max"], serde_json::json!(0.0));
     }
 }

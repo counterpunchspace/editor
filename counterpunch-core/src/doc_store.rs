@@ -969,6 +969,7 @@ pub fn is_compile_relevant_format_specific_key(key: &str) -> bool {
         || key.starts_with("fonttools.")
         || key.starts_with("com.github.")
         || key.starts_with("com.fontlab.")
+        || key.starts_with("norad.")
         || matches!(
             key,
             "metric_left"
@@ -6898,5 +6899,20 @@ mod tests {
         assert!(!doc.delete_path(&bad_del_path));
         let shared3 = doc.to_shared_unified_arc().expect("shared after failed delete");
         assert_eq!(shared3.get_glyph("a").unwrap().name.as_str(), "a");
+    }
+
+    #[test]
+    fn cw124_norad_lib_preserved_in_shared_active_font() {
+        assert!(is_compile_relevant_format_specific_key("norad.lib"));
+        assert!(is_compile_relevant_format_specific_key("norad.custom"));
+        assert!(!is_compile_relevant_format_specific_key("fuzz.blob"));
+        let mut g = babelfont::Glyph::new("a");
+        g.format_specific
+            .insert("norad.lib".to_string(), serde_json::json!({"public.markColor": "1,0,0,1"}));
+        g.format_specific
+            .insert("fuzz.blob".to_string(), serde_json::json!("drop-me"));
+        let stripped = strip_non_compile_format_specific_glyph_arc(&Arc::new(g));
+        assert!(stripped.format_specific.contains_key("norad.lib"));
+        assert!(!stripped.format_specific.contains_key("fuzz.blob"));
     }
 }

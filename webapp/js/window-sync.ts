@@ -2774,12 +2774,10 @@ export class WindowSync {
                     return;
                 }
                 if (!this._acceptInboundTransfer(msg.transferId)) return;
-                this._bridge.importChangeLog(msg.changeLog);
-                if (msg.collaboratorTouchState) {
-                    this._bridge.importCollaboratorTouchState?.(
-                        msg.collaboratorTouchState
-                    );
-                }
+                this._bridge.importChangeLog(
+                    msg.changeLog,
+                    msg.collaboratorTouchState
+                );
                 this._bridge.importCollaborationMessages(
                     msg.collaborationLog ?? []
                 );

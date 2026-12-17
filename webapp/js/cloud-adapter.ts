@@ -2591,9 +2591,11 @@ export class CloudAdapter {
                 if (isStale()) return false;
             }
         }
-        this._checkpointLogId = parsedCheckpointLogId;
-        if (parsedCheckpointLogId !== null)
-            this._appliedLogId = parsedCheckpointLogId;
+        if (!this._bridge || stateApplied) {
+            this._checkpointLogId = parsedCheckpointLogId;
+            if (parsedCheckpointLogId !== null)
+                this._appliedLogId = parsedCheckpointLogId;
+        }
         if (this._bridge && stateApplied) {
             // The document holds the state through this log id; an HTTP
             // catch-up of it asks only for rows after it. A state the

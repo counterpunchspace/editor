@@ -150,9 +150,6 @@ function checkCrossOriginIsolation(): boolean {
             '[FontEditor]',
             '[COI] SharedArrayBuffer not available - reloading to enable service worker headers...'
         );
-        if (window.updateLoadingStatus) {
-            window.updateLoadingStatus('Enabling cross-origin isolation...');
-        }
         setTimeout(() => {
             window.sessionStorage.setItem('coiReloadedBySelf', 'true');
             window.location.reload();
@@ -359,10 +356,6 @@ async function initAppStartup(): Promise<boolean> {
             }
         }
         timelineSpanEnd(exampleFontsSpanId);
-
-        if (window.updateLoadingStatus) {
-            window.updateLoadingStatus('READY', true);
-        }
 
         const lastActiveView = getFocusViewId() || 'view-editor';
         if (window.focusView) {
