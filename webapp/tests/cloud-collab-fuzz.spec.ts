@@ -30210,7 +30210,7 @@ test.describe('cloud collaboration fuzz', () => {
                             null,
                             {
                                 compileChangeSource: 'glyph-property',
-                                compileEditType: 'glyph-property'
+                                compileEditType: null
                             }
                         );
                         try {
