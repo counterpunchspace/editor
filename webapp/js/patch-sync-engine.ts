@@ -8302,7 +8302,10 @@ export class PatchSyncEngine {
         }
         for (const glyphId of displaced) {
             const mapped = this._glyphNameById.get(glyphId);
-            if (!mapped || !remaining.has(mapped)) {
+            const activeId = mapped
+                ? this._glyphIdByName.get(mapped)
+                : undefined;
+            if (!mapped || !remaining.has(mapped) || activeId !== glyphId) {
                 const docId = glyphDocumentId(glyphId);
                 if (!this._hasHeldGlyphDoc(glyphId)) {
                     this._forgetGlyphNameForId(glyphId);
@@ -8313,6 +8316,9 @@ export class PatchSyncEngine {
                     !this.isDocumentIdBroken(docId)
                 ) {
                     this._teardownGlyphShard(glyphId);
+                    this._forgetGlyphNameForId(glyphId);
+                    this._sparseWorkingGlyphIds.delete(glyphId);
+                    this._workerDocumentUnloadCallback?.([docId]);
                 }
             }
         }
@@ -13655,6 +13661,37 @@ export class PatchSyncEngine {
                     !this.isDocumentIdBroken(resolvedDocumentId)
                 ) {
                     this._teardownGlyphShard(glyphId);
+                    this._forgetGlyphNameForId(glyphId);
+                    this._sparseWorkingGlyphIds.delete(glyphId);
+                    this._workerDocumentUnloadCallback?.([resolvedDocumentId]);
+                }
+            } else if (resolvedDocumentId.startsWith('catalog:')) {
+                // PM-153: When catalog:0 marks a resident glyph shard deleted
+                // (including delete+recreate under the same name, where glyphOrder
+                // still contains the name), tear down the tombstoned shard so it
+                // does not leak until an explicit unloadCleanGlyphDocuments call.
+                const unloadedDocIds: string[] = [];
+                for (const glyphId of [...this._glyphShards.keys()]) {
+                    const docId = glyphDocumentId(glyphId);
+                    const mappedName = this._glyphNameById.get(glyphId);
+                    if (
+                        this._isTombstonedGlyphDocument(docId) &&
+                        !this._glyphHasRetainedLocalState(
+                            glyphId,
+                            mappedName
+                        ) &&
+                        !this.hasGlyphCatchUp(docId) &&
+                        !this.isDocumentIdBroken(docId)
+                    ) {
+                        this._teardownGlyphShard(glyphId);
+                        this._forgetGlyphNameForId(glyphId);
+                        this._deleteGlyphNameIfOwned(mappedName, glyphId);
+                        this._sparseWorkingGlyphIds.delete(glyphId);
+                        unloadedDocIds.push(docId);
+                    }
+                }
+                if (unloadedDocIds.length > 0) {
+                    this._workerDocumentUnloadCallback?.(unloadedDocIds);
                 }
             }
             return didChange;
