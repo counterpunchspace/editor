@@ -253,7 +253,7 @@ pub fn path_has_pen_points(path: &Path) -> bool {
 
 /// True when the path has a positive `strokeWidth` in its Glyphs 3/4 attributes.
 pub fn path_has_stroke(path: &Path) -> bool {
-    stroke_settings(path).is_some()
+    stroke_settings(path).is_some() || crate::pen::path_has_pen(path)
 }
 
 /// Build a closed CCW ellipse centered at `center` with radii `(rx, ry)`.
@@ -1538,6 +1538,9 @@ pub fn expand_stroked_path_with_options(
     path: &Path,
     remove_overlaps: bool,
 ) -> Result<Option<Vec<Path>>, BabelfontError> {
+    if let Some(pen_contours) = crate::pen::expand_pen_path(path) {
+        return Ok(Some(pen_contours));
+    }
     // In Glyphs 4, `path.attr.strokeWidth > 0` (`Kontur`) is the master switch
     // and base stroke; `penPoints` are local overrides on top of it.
     let Some(settings) = stroke_settings(path) else {

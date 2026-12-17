@@ -4836,6 +4836,12 @@ fn accumulate_typed_path_bounds(
     transform: kurbo::Affine,
     bounds: &mut Option<kurbo::Rect>,
 ) {
+    if let Some(expanded) = crate::pen::expand_pen_path(path) {
+        for exp in &expanded {
+            accumulate_typed_path_bounds(exp, transform, bounds);
+        }
+        return;
+    }
     if path.nodes.is_empty() {
         return;
     }
@@ -5021,6 +5027,20 @@ fn accumulate_path_bounds(
     transform: kurbo::Affine,
     bounds: &mut Option<kurbo::Rect>,
 ) {
+    if let Some(expanded) = crate::pen::expand_pen_path_json_value(path_obj) {
+        for contour in &expanded {
+            let mut pts: Vec<(kurbo::Point, bool)> = Vec::with_capacity(contour.nodes.len());
+            for n in &contour.nodes {
+                if !n.x.is_finite() || !n.y.is_finite() {
+                    continue;
+                }
+                let is_off = n.nodetype == "OffCurve" || n.nodetype == "o";
+                pts.push((transform * kurbo::Point::new(n.x, n.y), is_off));
+            }
+            accumulate_points_bounds(&pts, contour.closed, bounds);
+        }
+        return;
+    }
     let Some(nodes) = path_obj.get("nodes").and_then(Value::as_array) else {
         return;
     };

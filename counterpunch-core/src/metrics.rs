@@ -399,6 +399,12 @@ fn for_each_drawing_path_segment(
     for shape in &drawing.shapes {
         match shape {
             Shape::Path(path) => {
+                let expanded_pen = crate::pen::expand_pen_path(path);
+                let paths_slice: &[babelfont::Path] = match &expanded_pen {
+                    Some(v) => v.as_slice(),
+                    None => std::slice::from_ref(path),
+                };
+                for path in paths_slice {
                 let nodes = &path.nodes;
                 if nodes.is_empty() {
                     continue;
@@ -477,6 +483,7 @@ fn for_each_drawing_path_segment(
                         idx = k;
                         steps += k_steps;
                     }
+                }
                 }
             }
             Shape::Component(comp) => {

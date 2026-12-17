@@ -74,6 +74,7 @@ import {
     strokeCapNameToCode,
     strokeJoinNameToCode
 } from './path-stroke';
+import { pathHasPenFlag } from './pen-engine';
 import { runBridgeTransaction } from './bridge-transaction';
 
 export {
@@ -8633,8 +8634,18 @@ export class Drawing extends ArrayElementBase {
      * @returns Bounding box {minX, minY, maxX, maxY, width, height} or null if no geometry
      */
     getBoundingBox(includeAnchors: boolean = false): GlyphBounds | null {
+        const hasPenShape =
+            Array.isArray(this.data?.shapes) &&
+            this.data.shapes.some((s: Unsafe) => {
+                if (!s || typeof s !== 'object') return false;
+                const r = s as Record<string, Unsafe>;
+                const p = (r.Path ?? r) as Record<string, Unsafe>;
+                return pathHasPenFlag(
+                    p?.format_specific as Record<string, unknown> | undefined
+                );
+            });
         const addr = this._getRustDocAddress();
-        if (addr && !this._virtualBackgroundOwner) {
+        if (addr && !this._virtualBackgroundOwner && !hasPenShape) {
             const raw = getRustDocBackend().doc_drawing_bounds(
                 addr.handle,
                 addr.glyphIdx,
@@ -9070,9 +9081,9 @@ export class Glyph extends ArrayElementBase {
             this._drawingWrappers = null;
             throw error;
         }
-        (this.parent() as Font | null)?.invalidateReverseComponentIndexForGlyphs([
-            this.name
-        ]);
+        (
+            this.parent() as Font | null
+        )?.invalidateReverseComponentIndexForGlyphs([this.name]);
         return new Drawing(this.data.layers, index, this);
     }
     getFeatureVariationDrawingEntries(
@@ -9845,9 +9856,9 @@ export class Glyph extends ArrayElementBase {
             this._drawingWrappers = null;
             throw error;
         }
-        (this.parent() as Font | null)?.invalidateReverseComponentIndexForGlyphs([
-            this.name
-        ]);
+        (
+            this.parent() as Font | null
+        )?.invalidateReverseComponentIndexForGlyphs([this.name]);
         return new Drawing(layers, index, this);
     }
     /**
