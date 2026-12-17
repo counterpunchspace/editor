@@ -23231,6 +23231,7 @@ test.describe('cloud collaboration fuzz', () => {
                                         ) === true;
                                     w.windowSync?._handleMessage?.({
                                         type: 'yjs-update',
+                                        sessionId: w.windowSync?._sessionId,
                                         windowId: senderWindowId,
                                         documentId: docId,
                                         update: new Uint8Array(bytes),
@@ -23982,6 +23983,7 @@ test.describe('cloud collaboration fuzz', () => {
                             const ws = w.windowSync;
                             ws?._handleMessage?.({
                                 type: 'yjs-update',
+                                sessionId: ws?._sessionId,
                                 windowId: 'fuzz-late-sender',
                                 documentId: docId,
                                 update: new Uint8Array([0, 0]),
