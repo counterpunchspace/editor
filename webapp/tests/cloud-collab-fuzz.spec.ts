@@ -29823,38 +29823,49 @@ test.describe('cloud collaboration fuzz', () => {
                             const nD1 = nGlyph?.findDrawingByStationId?.('M1');
                             const nD2 = nGlyph?.findDrawingByStationId?.('M2');
                             if (nD1 && nD2) {
+                                // Keep the temporary Pen skeleton inside both M1 & M2's
+                                // existing x-bounds and with identical geometry/widths so
+                                // adaptive Pen subdivision produces compatible outlines
+                                // across stations (metrics keys =l / =n stay intact too).
+                                const readX = (drawing: any) => {
+                                    const bb = drawing.getBoundingBox?.();
+                                    const lo = Number.isFinite(bb?.minX)
+                                        ? bb.minX
+                                        : Number.isFinite(bb?.xMin)
+                                          ? bb.xMin
+                                          : 120;
+                                    const hi = Number.isFinite(bb?.maxX)
+                                        ? bb.maxX
+                                        : Number.isFinite(bb?.xMax)
+                                          ? bb.xMax
+                                          : 420;
+                                    return { lo, hi };
+                                };
+                                const b1 = readX(nD1);
+                                const b2 = readX(nD2);
+                                const sharedLo = Math.max(b1.lo, b2.lo);
+                                const sharedHi = Math.min(b1.hi, b2.hi);
+                                const x0 =
+                                    sharedHi - sharedLo > 120
+                                        ? Math.round(
+                                              sharedLo +
+                                                  (sharedHi - sharedLo) * 0.3
+                                          )
+                                        : 200;
+                                const x3 =
+                                    sharedHi - sharedLo > 120
+                                        ? Math.round(
+                                              sharedLo +
+                                                  (sharedHi - sharedLo) * 0.7
+                                          )
+                                        : 300;
+                                const x1 = Math.round(x0 + (x3 - x0) * 0.3);
+                                const x2 = Math.round(x0 + (x3 - x0) * 0.7);
                                 const addPenSkeleton = (
                                     drawing: any,
                                     defaultWidth: number,
                                     midW: number
                                 ) => {
-                                    // Keep the temporary Pen skeleton inside n's existing
-                                    // x-bounds so n's LSB/RSB metrics keys (=l / =n) stay intact.
-                                    const bb = drawing.getBoundingBox?.();
-                                    const minX = Number.isFinite(bb?.minX)
-                                        ? bb.minX
-                                        : Number.isFinite(bb?.xMin)
-                                          ? bb.xMin
-                                          : null;
-                                    const maxX = Number.isFinite(bb?.maxX)
-                                        ? bb.maxX
-                                        : Number.isFinite(bb?.xMax)
-                                          ? bb.xMax
-                                          : null;
-                                    const x0 =
-                                        minX !== null && maxX !== null
-                                            ? Math.round(
-                                                  minX + (maxX - minX) * 0.3
-                                              )
-                                            : 200;
-                                    const x3 =
-                                        minX !== null && maxX !== null
-                                            ? Math.round(
-                                                  minX + (maxX - minX) * 0.7
-                                              )
-                                            : 340;
-                                    const x1 = Math.round(x0 + (x3 - x0) * 0.3);
-                                    const x2 = Math.round(x0 + (x3 - x0) * 0.7);
                                     const penPath = drawing.addPath(false);
                                     penPath.appendNode(x0, 120, 'Move');
                                     penPath.appendNode(x1, 320, 'OffCurve');
@@ -29898,8 +29909,8 @@ test.describe('cloud collaboration fuzz', () => {
                                         }
                                     };
                                 };
-                                addPenSkeleton(nD1, 50, 36);
-                                addPenSkeleton(nD2, 74, 52);
+                                addPenSkeleton(nD1, 40, 28);
+                                addPenSkeleton(nD2, 40, 28);
                             }
                         } finally {
                             w.patchSyncEngine.endTransaction();
