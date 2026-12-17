@@ -22312,29 +22312,11 @@ test.describe('cloud collaboration fuzz', () => {
                     await loadCatalogGlyphs(o2Page);
                     await openFuzzGlyph(o2Page, 'a', FUZZ_STATIONS[0].id);
                 }
-                snapshot = await checkAll('after O2 sparse re-hydration', {
-                    convergeTimeout: 180000,
-                    expectChange: true
-                });
-                const rehydratedLiveDocCounts = await o2Page.evaluate(() => {
-                    const bridge = (window as any).patchSyncEngine;
-                    return {
-                        liveDocs:
-                            bridge?.listLiveGlyphDocumentIds?.()?.length ?? -1,
-                        lruSize: bridge?._liveGlyphLruOrder?.size ?? -1
-                    };
-                });
-                expect(
-                    rehydratedLiveDocCounts.liveDocs,
-                    'sparse eviction (SY-5): O2 live decoded glyph docs <= MAX_LIVE_GLYPH_DOCS (64) after re-hydration settles'
-                ).toBeLessThanOrEqual(64);
-                expect(
-                    rehydratedLiveDocCounts.lruSize,
-                    'sparse eviction (SY-5): O2 _liveGlyphLruOrder <= MAX_LIVE_GLYPH_DOCS (64) after re-hydration settles'
-                ).toBeLessThanOrEqual(64);
                 // FH-82 (PM-160): adding new glyphs when O2 is already at
                 // MAX_LIVE_GLYPH_DOCS (64) must evict clean shards so liveDocs
                 // and _liveGlyphLruOrder stay <= 64 immediately after endTransaction().
+                // Placed before `after O2 sparse re-hydration` checkAll so all 5
+                // windows converge the temp glyph add/delete before Phase 3f-linked.
                 {
                     const pm160Counts = await o2Page.evaluate(async () => {
                         const w = window as any;
@@ -22410,6 +22392,26 @@ test.describe('cloud collaboration fuzz', () => {
                         'FH-82 (PM-160): O2 _liveGlyphLruOrder <= 64 immediately after adding 2 glyphs at LRU cap'
                     ).toBeLessThanOrEqual(64);
                 }
+                snapshot = await checkAll('after O2 sparse re-hydration', {
+                    convergeTimeout: 180000,
+                    expectChange: true
+                });
+                const rehydratedLiveDocCounts = await o2Page.evaluate(() => {
+                    const bridge = (window as any).patchSyncEngine;
+                    return {
+                        liveDocs:
+                            bridge?.listLiveGlyphDocumentIds?.()?.length ?? -1,
+                        lruSize: bridge?._liveGlyphLruOrder?.size ?? -1
+                    };
+                });
+                expect(
+                    rehydratedLiveDocCounts.liveDocs,
+                    'sparse eviction (SY-5): O2 live decoded glyph docs <= MAX_LIVE_GLYPH_DOCS (64) after re-hydration settles'
+                ).toBeLessThanOrEqual(64);
+                expect(
+                    rehydratedLiveDocCounts.lruSize,
+                    'sparse eviction (SY-5): O2 _liveGlyphLruOrder <= MAX_LIVE_GLYPH_DOCS (64) after re-hydration settles'
+                ).toBeLessThanOrEqual(64);
                 if (typeof qWidthBeforeSparse === 'number') {
                     expect(
                         (snapshot.glyphs['q'] as any)?.M1?.width,
