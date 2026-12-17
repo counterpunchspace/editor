@@ -23233,12 +23233,18 @@ test.describe('cloud collaboration fuzz', () => {
                                         type: 'yjs-update',
                                         sessionId: w.windowSync?._sessionId,
                                         windowId: senderWindowId,
-                                        documentId: docId,
-                                        update: new Uint8Array(bytes),
-                                        collaborationMessage: {
-                                            source: 'window-sync.catch-up',
-                                            metadata: { deltaCatchUp: true }
-                                        }
+                                        updates: [
+                                            {
+                                                documentId: docId,
+                                                update: new Uint8Array(bytes),
+                                                collaborationMessage: {
+                                                    source: 'window-sync.catch-up',
+                                                    metadata: {
+                                                        deltaCatchUp: true
+                                                    }
+                                                }
+                                            }
+                                        ]
                                     });
                                     return { residentAfterEvict };
                                 },
@@ -23985,9 +23991,13 @@ test.describe('cloud collaboration fuzz', () => {
                                 type: 'yjs-update',
                                 sessionId: ws?._sessionId,
                                 windowId: 'fuzz-late-sender',
-                                documentId: docId,
-                                update: new Uint8Array([0, 0]),
-                                fromCollaborator: true
+                                updates: [
+                                    {
+                                        documentId: docId,
+                                        update: new Uint8Array([0, 0]),
+                                        fromCollaborator: true
+                                    }
+                                ]
                             });
                             const afterLate = {
                                 heldCount:
