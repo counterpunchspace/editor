@@ -31081,9 +31081,36 @@ test.describe('cloud collaboration fuzz', () => {
                         tre?.setText?.('m');
                         await w.fontManager?.recompileEditingFont?.();
                         const beforeAdd = shapeM();
-                        // 2. Add glyph m.cw144 + unexported component part m.cw152_part (FH-78).
+                        // 2. Add glyph m.cw144 alone first (FH-72 / CW-144).
+                        bridge.beginTransaction('FH-72 add m.cw144', null, {
+                            compileChangeSource: 'glyph-add',
+                            compileEditType: null
+                        });
+                        try {
+                            const g = font.addGlyph('m.cw144', 'Base');
+                            for (const stId of ['M1', 'M2']) {
+                                const d = g?.findDrawingByStationId?.(stId);
+                                if (d) {
+                                    d.width = 520;
+                                    const p = d.addPath(true);
+                                    p.appendNode(60, 0, 'Line');
+                                    p.appendNode(460, 0, 'Line');
+                                    p.appendNode(460, 500, 'Line');
+                                    p.appendNode(60, 500, 'Line');
+                                }
+                            }
+                        } finally {
+                            bridge.endTransaction();
+                        }
+                        await bridge.waitForPendingCloudCommits?.();
+                        await w.fontManager?.awaitWorkerCacheUpdate?.();
+                        await w.fontManager?.recompileEditingFont?.();
+                        const afterAdd = shapeM();
+                        // 2b. FH-78 (CW-152): add unexported m.cw152_part referenced
+                        // by GSUB-reachable m.cw144, then mutate m.cw152_part and
+                        // verify m.cw144's unified-mode compiled outline updates.
                         bridge.beginTransaction(
-                            'FH-72/FH-78 add m.cw144 and m.cw152_part',
+                            'FH-78 add unexported m.cw152_part component',
                             null,
                             {
                                 compileChangeSource: 'glyph-add',
@@ -31093,7 +31120,7 @@ test.describe('cloud collaboration fuzz', () => {
                         try {
                             const part = font.addGlyph('m.cw152_part', 'Base');
                             if (part) part.exported = false;
-                            const g = font.addGlyph('m.cw144', 'Base');
+                            const g = font.findGlyph('m.cw144');
                             for (const stId of ['M1', 'M2']) {
                                 const pd = part?.findDrawingByStationId?.(stId);
                                 if (pd) {
@@ -31106,12 +31133,6 @@ test.describe('cloud collaboration fuzz', () => {
                                 }
                                 const d = g?.findDrawingByStationId?.(stId);
                                 if (d) {
-                                    d.width = 520;
-                                    const p = d.addPath(true);
-                                    p.appendNode(60, 0, 'Line');
-                                    p.appendNode(460, 0, 'Line');
-                                    p.appendNode(460, 500, 'Line');
-                                    p.appendNode(60, 500, 'Line');
                                     d.addComponent('m.cw152_part', [
                                         1, 0, 0, 1, 10, 10
                                     ]);
@@ -31122,8 +31143,8 @@ test.describe('cloud collaboration fuzz', () => {
                         }
                         await bridge.waitForPendingCloudCommits?.();
                         w.fontManager?.clearEditingCompileContext?.();
+                        await w.fontManager?.awaitWorkerCacheUpdate?.();
                         await w.fontManager?.recompileEditingFont?.();
-                        const afterAdd = shapeM();
                         const readGlyphOutline = (name: string): string => {
                             const gid = tre?.editingFontNameToGid?.get(name);
                             if (gid == null || !tre?.hbFont) return '';
@@ -31131,8 +31152,6 @@ test.describe('cloud collaboration fuzz', () => {
                         };
                         const outlineBeforePartMutate =
                             readGlyphOutline('m.cw144');
-                        // FH-78 (CW-152): mutate unexported m.cw152_part and
-                        // verify m.cw144's unified-mode compiled outline updates.
                         bridge.beginTransaction(
                             'FH-78 mutate unexported m.cw152_part',
                             'm.cw152_part',
@@ -31152,6 +31171,7 @@ test.describe('cloud collaboration fuzz', () => {
                             bridge.endTransaction();
                         }
                         await bridge.waitForPendingCloudCommits?.();
+                        await w.fontManager?.awaitWorkerCacheUpdate?.();
                         await w.fontManager?.recompileEditingFont?.();
                         const outlineAfterPartMutate =
                             readGlyphOutline('m.cw144');
