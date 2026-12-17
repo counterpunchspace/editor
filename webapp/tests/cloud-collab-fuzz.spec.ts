@@ -27392,29 +27392,68 @@ test.describe('cloud collaboration fuzz', () => {
                 snapshot = await checkAll('after L2 reload', {
                     expectChange: true
                 });
-                // FH-64: verify L2's collaborator touch state matches I after reload (0 extra checkAll).
+                // FH-64: verify L2's collaborator touch state matches I's shifted
+                // bootstrap slice after reload (0 extra checkAll).
                 const [iTouchState, l2TouchState] = await Promise.all([
                     inviteePage.evaluate(() => {
                         const b = (window as any).patchSyncEngine;
                         return {
-                            touches: [...(b?._collaboratorTouches ?? [])].sort(),
+                            changeLogLen: b?._changeLog?.length ?? 0,
+                            touches: (b?._collaboratorTouches ?? []).map(
+                                (t: any) => ({
+                                    seq: t.seq,
+                                    path: t.path,
+                                    ...(t.isBackground
+                                        ? { isBackground: true }
+                                        : {})
+                                })
+                            ),
                             droppedMaxSeq:
-                                b?._droppedCollaboratorTouchMaxSeq ?? 0
+                                b?._droppedCollaboratorTouchMaxSeq ?? null
                         };
                     }),
                     inviteeLinkedPage.evaluate(() => {
                         const b = (window as any).patchSyncEngine;
                         return {
-                            touches: [...(b?._collaboratorTouches ?? [])].sort(),
+                            changeLogLen: b?._changeLog?.length ?? 0,
+                            touches: (b?._collaboratorTouches ?? []).map(
+                                (t: any) => ({
+                                    seq: t.seq,
+                                    path: t.path,
+                                    ...(t.isBackground
+                                        ? { isBackground: true }
+                                        : {})
+                                })
+                            ),
                             droppedMaxSeq:
-                                b?._droppedCollaboratorTouchMaxSeq ?? 0
+                                b?._droppedCollaboratorTouchMaxSeq ?? null
                         };
                     })
                 ]);
+                const touchSliceOffset = Math.max(
+                    0,
+                    iTouchState.changeLogLen - l2TouchState.changeLogLen
+                );
+                const expectedL2TouchState = {
+                    touches: iTouchState.touches
+                        .filter((t: any) => t.seq > touchSliceOffset)
+                        .map((t: any) => ({
+                            ...t,
+                            seq: t.seq - touchSliceOffset
+                        })),
+                    droppedMaxSeq:
+                        iTouchState.droppedMaxSeq !== null &&
+                        iTouchState.droppedMaxSeq > touchSliceOffset
+                            ? iTouchState.droppedMaxSeq - touchSliceOffset
+                            : null
+                };
                 expect(
-                    l2TouchState,
-                    'FH-64: reloaded L2 collaborator touch state matches main window I'
-                ).toEqual(iTouchState);
+                    {
+                        touches: l2TouchState.touches,
+                        droppedMaxSeq: l2TouchState.droppedMaxSeq
+                    },
+                    'FH-64: reloaded L2 collaborator touch state matches main window I bootstrap slice'
+                ).toEqual(expectedL2TouchState);
                 if (typeof behArWidthBeforePhase4 === 'number') {
                     expect(
                         (snapshot.glyphs['beh-ar'] as any)?.M1?.width,
