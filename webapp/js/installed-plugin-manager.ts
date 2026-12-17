@@ -241,13 +241,6 @@ export async function removeRevokedPlugins(
     return removed;
 }
 
-export async function applyBlockedPlugins(
-    blocked: BlockedPlugin[],
-    installedPaths: string[]
-): Promise<string[]> {
-    return removeRevokedPlugins({ blocked, plugins: [] }, installedPaths);
-}
-
 function showPluginRemovedToast(names: string[]): void {
     const text = names
         .map((name) => `${name} was removed after your refund.`)
@@ -349,7 +342,10 @@ export async function refreshPluginUpdateCount(): Promise<number> {
         const installed =
             await fontDestinationPluginManager.getInstalledWheelFiles();
         const paths = installed.map((file) => file.path);
-        await applyBlockedPlugins(catalog.blocked, paths);
+        await removeRevokedPlugins(
+            { blocked: catalog.blocked, plugins: [] },
+            paths
+        );
         const removedSet = new Set(
             revokedWheelPaths({ blocked: catalog.blocked, revoked: [] }, paths)
         );

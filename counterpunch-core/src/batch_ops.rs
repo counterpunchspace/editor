@@ -87,11 +87,21 @@ pub enum BackgroundAction {
     FollowOwners(Vec<String>),
 }
 
+/// CW-143: Clone a `Master` field-by-field without cloning `kerning`,
+/// `kerning_rtl`, or `guides` (shared with `babelfont-fontc-build`).
 pub fn clone_master_without_kerning(master: &Master) -> Master {
-    let mut cloned = master.clone();
-    cloned.kerning.clear();
-    cloned.kerning_rtl.clear();
-    cloned
+    Master {
+        name: master.name.clone(),
+        id: master.id.clone(),
+        location: master.location.clone(),
+        active: master.active,
+        guides: Vec::new(),
+        metrics: master.metrics.clone(),
+        kerning: Default::default(),
+        kerning_rtl: Default::default(),
+        custom_ot_values: master.custom_ot_values.clone(),
+        format_specific: master.format_specific.clone(),
+    }
 }
 
 pub fn layer_id_for_batch(glyph_name: &str, layer: &Layer) -> Result<String, String> {

@@ -1,7 +1,6 @@
 const fs = require('fs');
 const path = require('path');
 const {
-    formatMenuShortcut,
     formatPlainShortcut,
     formatShortcutHtml,
     keyboardShortcutHtml,
@@ -47,10 +46,6 @@ describe('unified keyboard shortcut chips', () => {
         expect(html).not.toContain(MENU_SHIFT_SYMBOL);
         expect(html).not.toContain(MENU_COMMAND_SYMBOL);
         expect(keyboardShortcutHtml('⌘S')).toContain('keyboard-shortcut');
-    });
-
-    test('formatMenuShortcut is an alias of formatShortcutHtml', () => {
-        expect(formatMenuShortcut('⌘Z')).toBe(formatShortcutHtml('⌘Z'));
     });
 
     test('parses handbook Cmd/Ctrl chords', () => {
@@ -100,7 +95,6 @@ describe('unified keyboard shortcut chips', () => {
                     line.includes('plugin-menu-shortcut') &&
                     line.includes(MENU_COMMAND_SYMBOL) &&
                     !line.includes('keyboardShortcutHtml') &&
-                    !line.includes('formatMenuShortcut') &&
                     !line.includes('formatShortcutHtml')
                 ) {
                     offenders.push(

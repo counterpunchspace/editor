@@ -14,6 +14,7 @@ import {
 } from '../cloud-room-layout';
 import { CloudWalPersistError } from '../../cloud-durable-wal';
 import { parseFeatureVariationGlyphName } from '../../babelfont-model';
+import { broadcastBridgeSparseResidency } from '../../local-sparse-hydrator';
 import {
     keepRowUntilSession,
     keptSessionRowCount,
@@ -3211,17 +3212,7 @@ export class CloudPlugin extends FilesystemPlugin {
             if (isCurrent()) {
                 this._sparsePreviewOnly =
                     isSparseSession && result.previewOnly === true;
-                const liveIds = bridge.listLiveGlyphDocumentIds?.() ?? [];
-                window.windowSync?.broadcastSparseResidency?.({
-                    sparse: bridge.hasSparseWorkingSet?.() === true,
-                    workingGlyphIds: bridge.listSparseWorkingGlyphIds?.() ?? [],
-                    residentGlyphIds: liveIds.map((documentId) =>
-                        documentId.startsWith('glyph:')
-                            ? documentId.slice('glyph:'.length)
-                            : documentId
-                    ),
-                    previewOnly: this._sparsePreviewOnly
-                });
+                broadcastBridgeSparseResidency(bridge, this._sparsePreviewOnly);
             }
             const changedNames = [...new Set(loadedNames)];
             if (!changedNames.length) {
@@ -4422,9 +4413,17 @@ export class CloudPlugin extends FilesystemPlugin {
         const newLayoutIds = (bridge.layoutDocumentIds?.() ?? []).filter(
             (documentId) => !previousLayoutIds.has(documentId)
         );
-        await this._syncLiveEditorDocuments(bridge, session);
-        await session.waitForLiveRoomsSynced(60_000);
-        await session.waitForLayoutRoomsStored(60_000, newLayoutIds);
+        try {
+            await this._syncLiveEditorDocuments(bridge, session);
+            await session.waitForLiveRoomsSynced(60_000);
+            await session.waitForLayoutRoomsStored(60_000, newLayoutIds);
+        } catch (error) {
+            if (isStale()) return;
+            console.warn(
+                '[CloudPlugin] Waiting for adopted room layout failed; publishing pending core updates anyway:',
+                error
+            );
+        }
         if (isStale()) return;
         if (bridge.publishAdoptedRoomLayout() && bridge.roomLayout) {
             const layoutBatch: Array<{

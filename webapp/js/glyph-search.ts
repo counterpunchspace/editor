@@ -235,14 +235,6 @@ export function getExactNonAsciiCharacterCodepoint(
     return codepoint;
 }
 
-/**
- * Unicode codepoints a search term can match via non-ASCII character forms.
- * Hex matching is handled separately so partial hex fragments can match.
- */
-export function getUnicodeTargetsForSearchTerm(term: string): number[] {
-    return getNonAsciiCharacterCodepoints(term);
-}
-
 function glyphHasAnyCodepoint(
     codepoints: readonly number[] | undefined,
     targets: readonly number[]

@@ -318,6 +318,27 @@ export function computeLocalWorkingSetNames(
     return [...result];
 }
 
+export function broadcastBridgeSparseResidency(
+    bridge: {
+        listLiveGlyphDocumentIds?: () => string[];
+        hasSparseWorkingSet?: () => boolean;
+        listSparseWorkingGlyphIds?: () => string[];
+    },
+    previewOnly: boolean
+): void {
+    const liveIds = bridge.listLiveGlyphDocumentIds?.() ?? [];
+    window.windowSync?.broadcastSparseResidency?.({
+        sparse: bridge.hasSparseWorkingSet?.() === true,
+        workingGlyphIds: bridge.listSparseWorkingGlyphIds?.() ?? [],
+        residentGlyphIds: liveIds.map((documentId) =>
+            documentId.startsWith('glyph:')
+                ? documentId.slice('glyph:'.length)
+                : documentId
+        ),
+        previewOnly
+    });
+}
+
 export class LocalSparseHydrator {
     private bootstrap: LocalSparseBootstrapPayload;
     private queue: Promise<void> = Promise.resolve();
@@ -500,17 +521,7 @@ export class LocalSparseHydrator {
                 window.windowSync?.broadcastDocumentCatchUpBatch?.(
                     catchUpBatch
                 );
-                const liveIds = bridge.listLiveGlyphDocumentIds?.() ?? [];
-                window.windowSync?.broadcastSparseResidency?.({
-                    sparse: bridge.hasSparseWorkingSet?.() === true,
-                    workingGlyphIds: bridge.listSparseWorkingGlyphIds?.() ?? [],
-                    residentGlyphIds: liveIds.map((documentId) =>
-                        documentId.startsWith('glyph:')
-                            ? documentId.slice('glyph:'.length)
-                            : documentId
-                    ),
-                    previewOnly: false
-                });
+                broadcastBridgeSparseResidency(bridge, false);
             }
         }
         console.log(`Hydrated ${missing.length} local sparse glyphs on demand`);

@@ -8,12 +8,11 @@ import tippy, {
     type Props as TippyProps
 } from 'tippy.js';
 import {
-    formatMenuShortcut,
     keyboardShortcutHtml,
     MENU_SHIFT_SYMBOL
 } from './keyboard-shortcut-display';
 
-export { formatMenuShortcut, keyboardShortcutHtml, MENU_SHIFT_SYMBOL };
+export { keyboardShortcutHtml, MENU_SHIFT_SYMBOL };
 
 type EscapeHandler = () => void;
 

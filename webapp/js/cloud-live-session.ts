@@ -1188,9 +1188,9 @@ export class CloudLiveSession {
                 adapter.keepUnsentEditsWhileReadOnly?.();
             // Packets still being written finish their WAL rows first.
             await Promise.allSettled([...this._httpEnqueueInFlight]);
-            if (this._sessionLifecycle.kind !== 'active') return;
+            if (this._sessionLifecycle !== losingState) return;
             await this._ensureWalLoaded();
-            if (this._sessionLifecycle.kind !== 'active') return;
+            if (this._sessionLifecycle !== losingState) return;
             const kept = this._keptEditCount();
             this._clearAllHttpOutboxes();
             this._notifyHttpFlushWaiters();

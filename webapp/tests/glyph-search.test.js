@@ -4,7 +4,6 @@ const {
     countUnicodeCharacterCaseMismatches,
     formatCodepointsHexList,
     getNonAsciiCharacterCodepoints,
-    getUnicodeTargetsForSearchTerm,
     glyphMatchesSearchTerms,
     glyphNameMatchesSearchTerms,
     parseCodepointsHexList,
@@ -96,11 +95,11 @@ describe('glyph search', () => {
         const letterA = { name: 'x', codepoints: [0x61] };
 
         // "o" is not a hex digit; ASCII character matching is also excluded.
-        expect(getUnicodeTargetsForSearchTerm('o')).toEqual([]);
+        expect(getNonAsciiCharacterCodepoints('o')).toEqual([]);
         expect(glyphMatchesSearchTerms(letterO, ['o'])).toBe(false);
 
         // "a" can still accidentally match as bare hex containing "a" (e.g. U+000A).
-        expect(getUnicodeTargetsForSearchTerm('a')).toEqual([]);
+        expect(getNonAsciiCharacterCodepoints('a')).toEqual([]);
         expect(glyphMatchesSearchTerms(letterA, ['a'])).toBe(false);
         expect(
             glyphMatchesSearchTerms({ name: 'x', codepoints: [0xa] }, ['a'])

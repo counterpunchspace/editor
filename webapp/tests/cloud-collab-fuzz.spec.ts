@@ -2364,14 +2364,22 @@ test.describe('cloud collaboration fuzz', () => {
                             return;
                         }
                         const prevSeedHash = entry.compiled.seedHash ?? null;
-                        // FG-5: wait in-page on `editingFontCompiled` so
-                        // lagging peers resolve on the exact frame without
-                        // Node-side `expect.poll` CDP round-trips.
+                        // FG-5 / FS-2: wait in-page on `editingFontCompiled` and
+                        // piggyback seedHash (if missing) + overview tiles (after
+                        // editing outlines settle) in the same CDP round-trip.
                         entry.outlinePolls++;
                         const awaited = await withinTime(
                             readCompiledOutlines(entry.window.page, {
                                 skipFreshCompile: true,
-                                skipSeedHash: true,
+                                skipSeedHash: prevSeedHash !== null,
+                                readTiles:
+                                    entry.outlinesHash !== referenceTilesHash
+                                        ? {
+                                              glyphs: FUZZ_GLYPHS,
+                                              location: FUZZ_COMPARE_LOCATION,
+                                              onlyFixedOutlines: true
+                                          }
+                                        : undefined,
                                 checkStateMachines: {
                                     expectLinked:
                                         entry.window.name === 'L1' ||
@@ -2406,34 +2414,35 @@ test.describe('cloud collaboration fuzz', () => {
                                 `${label}: compiled outlines in ${entry.window.name} are stale\n${why}\n${entry.compiled.error ?? ''}\nediting ${entry.run}\nref     ${referenceRun}`
                             );
                         }
-                        // Reuse the seedHash already computed on the converged
-                        // model (saving a Playwright IPC + buildWorkerSeedDocumentSet
-                        // + SHA-256), or compute it once if the initial read
-                        // skipped it because compileReady was false.
-                        const [seedHash, refreshedTiles] = await Promise.all([
+                        const seedHash =
                             prevSeedHash !== null && prevSeedHash !== undefined
-                                ? Promise.resolve(prevSeedHash)
-                                : withinTime(
-                                      readWorkerSeedHash(entry.window.page),
-                                      60000,
-                                      `${entry.window.name}: reading its worker seed hash`
-                                  ),
-                            entry.outlinesHash !== referenceTilesHash
-                                ? withinTime(
-                                      overviewTileDigest(
-                                          entry.window.page,
-                                          FUZZ_GLYPHS,
-                                          FUZZ_COMPARE_LOCATION,
-                                          { onlyFixedOutlines: true }
-                                      ),
-                                      60000,
-                                      `${entry.window.name}: refreshing its overview tile digest`
-                                  )
-                                : Promise.resolve(null)
-                        ]);
+                                ? prevSeedHash
+                                : awaited.seedHash !== null &&
+                                    awaited.seedHash !== undefined
+                                  ? awaited.seedHash
+                                  : await withinTime(
+                                        readWorkerSeedHash(entry.window.page),
+                                        60000,
+                                        `${entry.window.name}: reading its worker seed hash`
+                                    );
                         entry.compiled = { ...entry.compiled, seedHash };
-                        if (refreshedTiles) {
-                            entry.outlinesHash = refreshedTiles.outlinesHash;
+                        if (awaited.tiles?.outlinesHash) {
+                            entry.outlinesHash = awaited.tiles.outlinesHash;
+                        } else if (entry.outlinesHash !== referenceTilesHash) {
+                            const refreshedTiles = await withinTime(
+                                overviewTileDigest(
+                                    entry.window.page,
+                                    FUZZ_GLYPHS,
+                                    FUZZ_COMPARE_LOCATION,
+                                    { onlyFixedOutlines: true }
+                                ),
+                                60000,
+                                `${entry.window.name}: refreshing its overview tile digest`
+                            );
+                            if (refreshedTiles) {
+                                entry.outlinesHash =
+                                    refreshedTiles.outlinesHash;
+                            }
                         }
                     })
                 ]);
@@ -13684,7 +13693,7 @@ test.describe('cloud collaboration fuzz', () => {
                                         );
                                     },
                                     wsPartedDocId,
-                                    { timeout: 10000 }
+                                    { timeout: 10000, polling: 25 }
                                 )
                                 .catch(() => {});
                         }
@@ -14317,7 +14326,7 @@ test.describe('cloud collaboration fuzz', () => {
                                     );
                                 },
                                 partedDocId,
-                                { timeout: 10000 }
+                                { timeout: 10000, polling: 25 }
                             )
                             .catch(() => {});
                         // FG-1: arm forceBody before releasing
@@ -16792,7 +16801,7 @@ test.describe('cloud collaboration fuzz', () => {
                                     docId
                                 ) ?? 0) > 0,
                             pDocIdOnI,
-                            { timeout: 15000 }
+                            { timeout: 15000, polling: 25 }
                         );
                         refusedQueuedCount = await inviteePage.evaluate(
                             (docId) =>
@@ -27383,6 +27392,29 @@ test.describe('cloud collaboration fuzz', () => {
                 snapshot = await checkAll('after L2 reload', {
                     expectChange: true
                 });
+                // FH-64: verify L2's collaborator touch state matches I after reload (0 extra checkAll).
+                const [iTouchState, l2TouchState] = await Promise.all([
+                    inviteePage.evaluate(() => {
+                        const b = (window as any).patchSyncEngine;
+                        return {
+                            touches: [...(b?._collaboratorTouches ?? [])].sort(),
+                            droppedMaxSeq:
+                                b?._droppedCollaboratorTouchMaxSeq ?? 0
+                        };
+                    }),
+                    inviteeLinkedPage.evaluate(() => {
+                        const b = (window as any).patchSyncEngine;
+                        return {
+                            touches: [...(b?._collaboratorTouches ?? [])].sort(),
+                            droppedMaxSeq:
+                                b?._droppedCollaboratorTouchMaxSeq ?? 0
+                        };
+                    })
+                ]);
+                expect(
+                    l2TouchState,
+                    'FH-64: reloaded L2 collaborator touch state matches main window I'
+                ).toEqual(iTouchState);
                 if (typeof behArWidthBeforePhase4 === 'number') {
                     expect(
                         (snapshot.glyphs['beh-ar'] as any)?.M1?.width,
@@ -27481,7 +27513,7 @@ test.describe('cloud collaboration fuzz', () => {
                     (window as any).cloudPlugin?.connectionStatus ===
                     'connected',
                 undefined,
-                { timeout: 60000 }
+                { timeout: 60000, polling: 25 }
             );
             await installEditingFontCompileTracker(inviteePage);
             await waitForEditingCompile(inviteePage, { settleMs: 0 });
@@ -28069,13 +28101,6 @@ test.describe('cloud collaboration fuzz', () => {
                 } finally {
                     await ownerSecondContext.setOffline(false);
                 }
-                await reopenedSecond.waitForFunction(
-                    () =>
-                        (window as any).cloudPlugin?.connectionStatus ===
-                        'connected',
-                    null,
-                    { timeout: 90000 }
-                );
                 await waitForCloudLiveIdle(reopenedSecond, 120000);
                 snapshot = await checkAll('concurrent Axis.map + axisRules', {
                     expectChange: true
@@ -28548,13 +28573,6 @@ test.describe('cloud collaboration fuzz', () => {
                 } finally {
                     await ownerSecondContext.setOffline(false);
                 }
-                await reopenedSecond.waitForFunction(
-                    () =>
-                        (window as any).cloudPlugin?.connectionStatus ===
-                        'connected',
-                    null,
-                    { timeout: 90000 }
-                );
                 await waitForCloudLiveIdle(reopenedSecond, 120000);
                 snapshot = await checkAll(
                     'after O2 offline slnt edit vs remote axis removal (FH-207)',
@@ -28874,8 +28892,10 @@ test.describe('cloud collaboration fuzz', () => {
                             `FG-2 (CC-1, ${winName}): kerning:* shards store all copied M2_slnt_copy pairs`
                         ).toBe(expectedCopyM2PairCount);
                     };
-                    await verifyCopiedOn(mainPage, 'M');
-                    await verifyCopiedOn(inviteePage, 'I');
+                    await Promise.all([
+                        verifyCopiedOn(mainPage, 'M'),
+                        verifyCopiedOn(inviteePage, 'I')
+                    ]);
 
                     record(
                         'axis-copies (FG-2): O2 undoes addAxisWithStationCopies (or removes stations+axis if collaborator cascade settled)'
@@ -29216,6 +29236,21 @@ test.describe('cloud collaboration fuzz', () => {
                                 progIn: 0.65,
                                 progOut: 1.35
                             });
+                            // FH-66: also append a closed stroked contour with a Pen Point.
+                            const c1 = d1.addPath(true);
+                            c1.appendNode(500, 120, 'Line');
+                            c1.appendNode(680, 120, 'Line');
+                            c1.appendNode(680, 340, 'Line');
+                            c1.appendNode(500, 340, 'Line');
+                            c1.stroke.set({
+                                width: 32,
+                                join: 'round'
+                            });
+                            c1.nodes?.[1]?.addPenPoint?.({
+                                t: 1,
+                                width: 48,
+                                angle: 10
+                            });
                             const p2 = d2.addPath(false);
                             p2.appendNode(110, 110, 'Move');
                             p2.appendNode(175, 375, 'OffCurve');
@@ -29241,6 +29276,20 @@ test.describe('cloud collaboration fuzz', () => {
                                 position: 0.55,
                                 progIn: 0.7,
                                 progOut: 1.3
+                            });
+                            const c2 = d2.addPath(true);
+                            c2.appendNode(490, 110, 'Line');
+                            c2.appendNode(690, 110, 'Line');
+                            c2.appendNode(690, 350, 'Line');
+                            c2.appendNode(490, 350, 'Line');
+                            c2.stroke.set({
+                                width: 48,
+                                join: 'round'
+                            });
+                            c2.nodes?.[1]?.addPenPoint?.({
+                                t: 1,
+                                width: 64,
+                                angle: 15
                             });
                         } finally {
                             w.patchSyncEngine.endTransaction();
@@ -29322,20 +29371,48 @@ test.describe('cloud collaboration fuzz', () => {
                     const minYNearStart = startNodes.length
                         ? Math.min(...startNodes.map((n: any) => Number(n.y)))
                         : null;
+                    const signedArea = (nodes: any[]): number => {
+                        const on = (nodes ?? []).filter(
+                            (n: any) =>
+                                String(n.nodetype ?? '').toLowerCase() !==
+                                'offcurve'
+                        );
+                        let sum = 0;
+                        for (let i = 0; i < on.length; i++) {
+                            const a = on[i];
+                            const b = on[(i + 1) % on.length];
+                            sum +=
+                                Number(a.x) * Number(b.y) -
+                                Number(b.x) * Number(a.y);
+                        }
+                        return sum / 2;
+                    };
+                    const closedPairAreas = expandedStrokePaths
+                        .slice(-2)
+                        .map((p: any) => signedArea(p.nodes ?? []));
                     return {
                         m1StrokeCount: expandedPaths.filter(
                             (p: any) => p.stroke?.width != null
                         ).length,
                         m1Paths: expandedPaths.length,
+                        expandedStrokeContourCount: expandedStrokePaths.length,
+                        closedPairOppositeWinding:
+                            closedPairAreas.length === 2 &&
+                            closedPairAreas[0] * closedPairAreas[1] < 0,
                         minYNearStart
                     };
                 }, strokeGlyph);
                 expect(
                     o2Expanded,
-                    'Phase 4b-stroke (FH-45): O2 expandStrokes() replaced stroked path with closed contour'
+                    'Phase 4b-stroke (FH-45/FH-66): O2 expandStrokes() replaced open+closed stroked paths with >= 3 closed contours and opposite-winding closed-stroke pair'
                 ).toMatchObject({
-                    m1StrokeCount: 0
+                    m1StrokeCount: 0,
+                    closedPairOppositeWinding: true
                 });
+                expect(
+                    o2Expanded?.expandedStrokeContourCount ?? 0,
+                    'Phase 4b-stroke (FH-66): expandStrokes() produced >= 3 expanded closed contours'
+                ).toBeGreaterThanOrEqual(3);
                 expect(
                     o2Expanded?.minYNearStart,
                     'Phase 4b-stroke (FH-59): roundInscribed capStart stays inset near start (120, 120)'
@@ -29557,7 +29634,64 @@ test.describe('cloud collaboration fuzz', () => {
                             }
                         )
                         .toEqual([true, true, true]);
-                    // Confirm undo() does NOT revert com.counterpunch.tabs.
+                    // FH-63: O2 flushes an editor-tabs update; verify M observes it without
+                    // recording an editor-tabs collaborator touch and M's undo still succeeds.
+                    const fh63Marker = 'FH63 O2 tab';
+                    const o2CreatedTab = await windows[2].page.evaluate(
+                        async (marker) => {
+                            const w = window as any;
+                            const tabs = w.glyphCanvas?.editorTabs;
+                            if (!tabs) return null;
+                            const prevActiveId =
+                                tabs.getActiveTab?.()?.id ?? null;
+                            const created = tabs.createTab(marker);
+                            tabs.flushToFont({ markDirty: true, force: true });
+                            await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                            return { id: created?.id ?? null, prevActiveId };
+                        },
+                        fh63Marker
+                    );
+                    if (o2CreatedTab?.id) {
+                        await expect
+                            .poll(
+                                () =>
+                                    mainPage.evaluate((marker) => {
+                                        const raw = (window as any).fontManager
+                                            ?.currentFont?.babelfontData
+                                            ?.format_specific?.[
+                                            'com.counterpunch.tabs'
+                                        ];
+                                        const serialized =
+                                            typeof raw === 'string'
+                                                ? raw
+                                                : JSON.stringify(raw ?? null);
+                                        return serialized.includes(marker);
+                                    }, fh63Marker),
+                                {
+                                    timeout: 30000,
+                                    intervals: [25, 50, 100],
+                                    message:
+                                        'Phase 4b-tabs (FH-63): M observed O2 com.counterpunch.tabs update'
+                                }
+                            )
+                            .toBe(true);
+                        const mHasEditorTabsTouch = await mainPage.evaluate(
+                            () => {
+                                const touches: string[] = [
+                                    ...((window as any).patchSyncEngine
+                                        ?._collaboratorTouches ?? [])
+                                ];
+                                return touches.some((t) =>
+                                    String(t).includes('editor-tabs')
+                                );
+                            }
+                        );
+                        expect(
+                            mHasEditorTabsTouch,
+                            'Phase 4b-tabs (FH-63): M._collaboratorTouches must not contain editor-tabs'
+                        ).toBe(false);
+                    }
+                    // Confirm undo() does NOT revert com.counterpunch.tabs (and still succeeds after O2 tab flush).
                     const tabsAfterUndo = await mainPage.evaluate(
                         async (marker) => {
                             const w = window as any;
@@ -29601,6 +29735,19 @@ test.describe('cloud collaboration fuzz', () => {
                         );
                         await w.patchSyncEngine.waitForPendingCloudCommits?.();
                     });
+                    if (o2CreatedTab?.id) {
+                        await windows[2].page.evaluate(async (tabInfo) => {
+                            const w = window as any;
+                            const tabs = w.glyphCanvas?.editorTabs;
+                            if (!tabs) return;
+                            tabs.closeTab?.(tabInfo.id);
+                            if (tabInfo.prevActiveId) {
+                                tabs.switchToTab?.(tabInfo.prevActiveId);
+                            }
+                            tabs.flushToFont({ markDirty: true, force: true });
+                            await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                        }, o2CreatedTab);
+                    }
                     // Clean up the temporary tab and restore previous active tab.
                     await mainPage.evaluate(async (tabInfo) => {
                         const w = window as any;
@@ -29749,13 +29896,6 @@ test.describe('cloud collaboration fuzz', () => {
                 } finally {
                     await ownerSecondContext.setOffline(false);
                 }
-                await o2Page.waitForFunction(
-                    () =>
-                        (window as any).cloudPlugin?.connectionStatus ===
-                        'connected',
-                    null,
-                    { timeout: 90000 }
-                );
                 await waitForCloudLiveIdle(o2Page, 120000);
                 snapshot = await checkAll('concurrent os2_panose', {
                     expectChange: true
@@ -30012,6 +30152,31 @@ test.describe('cloud collaboration fuzz', () => {
                     (snapshot.featureSet as any)?.classes?.fuzzRenamed,
                     'class fuzzRenamed removed after undo'
                 ).toBeUndefined();
+                // FH-65: shape 'm' with 'ss01=1' via tre.hb/hbFont and assert it
+                // resolves back to 'm' (not stale 'p' from SUBSET_HEADER_CACHE / GSUB_CLOSURE_GRAPH_CACHE).
+                const fh65ShapedName = await mainPage.evaluate(() => {
+                    const tre = (window as any).glyphCanvas?.textRunEditor;
+                    const hb = tre?.hb;
+                    const hbFont = tre?.hbFont;
+                    if (!hb || !hbFont) return null;
+                    const buf = hb.createBuffer();
+                    try {
+                        buf.addText('m');
+                        buf.guessSegmentProperties();
+                        hb.shape(hbFont, buf, 'ss01=1');
+                        const shaped = buf.json(hbFont);
+                        const gid = shaped?.[0]?.g;
+                        return typeof gid === 'number'
+                            ? (hbFont.glyphName?.(gid) ?? null)
+                            : null;
+                    } finally {
+                        buf.destroy();
+                    }
+                });
+                expect(
+                    fh65ShapedName,
+                    'FH-65: after undoing ss01 range-class rename, `m` with ss01=1 resolves back to `m`'
+                ).toBe('m');
 
                 // Author-only undo on feature:ss01:1: M edits ss01, O2 edits
                 // ss01, M's undo must be refused while O2's undo succeeds.
@@ -40219,13 +40384,6 @@ test.describe('cloud collaboration fuzz', () => {
                     await ownerSecondContext.setOffline(false);
                 }
 
-                await o2Page.waitForFunction(
-                    () =>
-                        (window as any).cloudPlugin?.connectionStatus ===
-                        'connected',
-                    null,
-                    { timeout: 90000 }
-                );
                 await waitForCloudLiveIdle(o2Page, 120000);
                 snapshot = await checkAll(
                     'after server-side compaction + O2 offline WAL catch-up',

@@ -2823,11 +2823,15 @@ export async function collectBinaryFacts(
                     'Fresh compile could not keep fullFontCompilation seeded across concurrent resets'
                 );
             };
-            const tilesPromise = compileReadyPromise.then(() =>
-                awaitCompileReady && !isCompileReady()
-                    ? undefined
-                    : readOverviewTiles()
-            );
+            const startTilesPromise = () =>
+                compileReadyPromise.then(() =>
+                    awaitCompileReady && !isCompileReady()
+                        ? undefined
+                        : readOverviewTiles()
+                );
+            const tilesPromise = awaitEditingOutlinesMatch
+                ? null
+                : startTilesPromise();
             if (skipBinary) {
                 await compileReadyPromise;
                 const composites = checkCompositesNow();
@@ -2837,7 +2841,7 @@ export async function collectBinaryFacts(
                         composites &&
                         !composites.compileReady)
                 ) {
-                    const tiles = await tilesPromise;
+                    const tiles = await (tilesPromise ?? startTilesPromise());
                     return {
                         ...empty,
                         compiledOutlines: {
@@ -2984,7 +2988,8 @@ export async function collectBinaryFacts(
                             editingBytes,
                             readOutlines
                         );
-                        const tiles = await tilesPromise;
+                        const tiles = await (tilesPromise ??
+                            startTilesPromise());
                         if (!editingOutlines) {
                             w.__fuzzLastShapedEditingFont = null;
                             return {
@@ -3041,7 +3046,7 @@ export async function collectBinaryFacts(
                         const seedHashPromise = hashDocumentSet(documents);
                         const [seedHash, tiles] = await Promise.all([
                             seedHashPromise,
-                            tilesPromise
+                            tilesPromise ?? startTilesPromise()
                         ]);
                         if (!editingOutlines) {
                             w.__fuzzLastShapedEditingFont = null;
@@ -3089,7 +3094,8 @@ export async function collectBinaryFacts(
                     }
                     if (!editingBytes) {
                         w.__fuzzLastShapedEditingFont = null;
-                        const tiles = await tilesPromise;
+                        const tiles = await (tilesPromise ??
+                            startTilesPromise());
                         return {
                             ...empty,
                             error: 'not compiled',

@@ -953,134 +953,6 @@ fn is_known_babelfont_layer_key(key: &str) -> bool {
 
 pub use crate::layer::{FontDelta, FontLayer, SharedUnifiedFont};
 
-/// CW-51: Keys in glyph/layer `format_specific` that are read by `counterpunch-core`,
-/// `babelfont-rs`, or `babelfont-fontc-build` during compilation, recomposition, or
-/// outline rendering. Unknown/arbitrary blobs (e.g. `fuzz.*` or non-compile user data)
-/// are stripped ONLY when projecting into `SHARED_ACTIVE_FONT`, while `DOC_STORE`
-/// remains 100% lossless.
-pub fn is_compile_relevant_format_specific_key(key: &str) -> bool {
-    key.starts_with("com.schriftgestalt.")
-        || key.starts_with("public.")
-        || key.starts_with("com.counterpunch.")
-        || key.starts_with("com.google.")
-        || key.starts_with("com.typemytype.")
-        || key.starts_with("org.")
-        || key.starts_with("babelfont.")
-        || key.starts_with("fonttools.")
-        || key.starts_with("com.github.")
-        || key.starts_with("com.fontlab.")
-        || key.starts_with("norad.")
-        || matches!(
-            key,
-            "metric_left"
-                | "metric_right"
-                | "metric_width"
-                | "metric_vert_width"
-                | "kerningRTL"
-                | "note"
-                | "color"
-                | "axisRules"
-                | "attributes"
-        )
-}
-
-fn glyph_has_non_compile_format_specific(glyph: &babelfont::Glyph) -> bool {
-    glyph
-        .format_specific
-        .iter()
-        .any(|(k, _)| !is_compile_relevant_format_specific_key(k))
-        || glyph.layers.iter().any(|l| {
-            l.format_specific
-                .iter()
-                .any(|(k, _)| !is_compile_relevant_format_specific_key(k))
-        })
-}
-
-fn clone_compile_relevant_format_specific(
-    fs: &babelfont::FormatSpecific,
-) -> babelfont::FormatSpecific {
-    let mut out = babelfont::FormatSpecific::default();
-    for (k, v) in fs.iter() {
-        if is_compile_relevant_format_specific_key(k) {
-            out.insert(k.clone(), v.clone());
-        }
-    }
-    out
-}
-
-fn clone_layer_without_non_compile_format_specific(l: &babelfont::Layer) -> babelfont::Layer {
-    babelfont::Layer {
-        active: l.active,
-        width: l.width,
-        vertical_advance: l.vertical_advance,
-        vertical_origin: l.vertical_origin,
-        name: l.name.clone(),
-        id: l.id.clone(),
-        master: l.master.clone(),
-        guides: l.guides.clone(),
-        shapes: l.shapes.clone(),
-        anchors: l.anchors.clone(),
-        color: l.color,
-        layer_index: l.layer_index,
-        is_background: l.is_background,
-        background_layer_id: l.background_layer_id.clone(),
-        location: l.location.clone(),
-        smart_component_location: l.smart_component_location.clone(),
-        format_specific: clone_compile_relevant_format_specific(&l.format_specific),
-    }
-}
-
-fn clone_glyph_without_non_compile_format_specific(g: &babelfont::Glyph) -> babelfont::Glyph {
-    babelfont::Glyph {
-        name: g.name.clone(),
-        production_name: g.production_name.clone(),
-        category: g.category.clone(),
-        codepoints: g.codepoints.clone(),
-        layers: g
-            .layers
-            .iter()
-            .map(clone_layer_without_non_compile_format_specific)
-            .collect(),
-        exported: g.exported,
-        direction: g.direction,
-        component_axes: g.component_axes.clone(),
-        format_specific: clone_compile_relevant_format_specific(&g.format_specific),
-    }
-}
-
-/// CW-76: Strip non-compile `format_specific` keys from a single `Arc<babelfont::Glyph>`
-/// for `SHARED_ACTIVE_FONT` delta publishes, returning a zero-copy `Arc::clone` when
-/// no non-compile keys are present.
-pub fn strip_non_compile_format_specific_glyph_arc(
-    g_arc: &Arc<babelfont::Glyph>,
-) -> Arc<babelfont::Glyph> {
-    if !glyph_has_non_compile_format_specific(g_arc) {
-        return Arc::clone(g_arc);
-    }
-    Arc::new(clone_glyph_without_non_compile_format_specific(g_arc))
-}
-
-fn strip_non_compile_format_specific_for_shared(
-    shared: &Arc<SharedUnifiedFont>,
-) -> Arc<SharedUnifiedFont> {
-    if !shared
-        .glyphs
-        .iter()
-        .any(|g| glyph_has_non_compile_format_specific(g))
-    {
-        return Arc::clone(shared);
-    }
-    let mut next = (**shared).clone();
-    for g_arc in &mut next.glyphs {
-        if glyph_has_non_compile_format_specific(g_arc) {
-            // CW-66: Construct the pruned Glyph/Layers directly without cloning
-            // non-compile `format_specific` blobs first.
-            *g_arc = strip_non_compile_format_specific_glyph_arc(g_arc);
-        }
-    }
-    Arc::new(next)
-}
-
 #[derive(Debug, Clone)]
 pub struct RustDoc {
     /// All top-level fields EXCEPT `"glyphs"`.
@@ -1092,11 +964,13 @@ pub struct RustDoc {
     pub glyph_index: HashMap<SmolStr, usize>,
     /// Monotonic revision counter bumped on every mutation.
     pub revision: u64,
-    /// Monotonic revision counter bumped ONLY when `meta` changes, so
-    /// `to_shared_unified()` can reuse the cached `header` `Arc` on glyph-only edits.
+    /// Monotonic revision counter bumped ONLY when `meta` changes.
     pub meta_revision: u64,
+    /// CW-139: Monotonic revision counter bumped ONLY when `meta` keys that
+    /// affect `parse_header_font()` change (excluding `"glyphOrder"` and `"glyphCatalog"`).
+    pub header_revision: u64,
     /// Cached parsed `header` (`babelfont::Font` with empty `glyphs`) paired with
-    /// the `meta_revision` it was built for.
+    /// the `header_revision` it was built for.
     pub cached_header: Option<(u64, Arc<babelfont::Font>)>,
     /// Cached `Arc<SharedUnifiedFont>` paired with the `revision` it was built for,
     /// enabling O(1) `with_layer` / `with_layer_mut` entry into `counterpunch-core`.
@@ -1139,6 +1013,7 @@ impl RustDoc {
             glyph_index,
             revision: 1,
             meta_revision: 1,
+            header_revision: 1,
             cached_header: None,
             cached_shared: None,
             topology_revision: 1,
@@ -1181,13 +1056,10 @@ impl RustDoc {
         Ok(unified)
     }
 
-    /// CW-51: Build a `SharedUnifiedFont` view for `SHARED_ACTIVE_FONT` with
-    /// arbitrary non-compile `format_specific` blobs stripped from glyphs/layers,
-    /// while `DOC_STORE` (`self.glyphs` & `self.cached_shared`) remains 100% lossless.
-    /// Zero-copy (`Arc::clone`) when no glyph carries non-compile `format_specific` keys.
+    /// CW-138: Share `DOC_STORE`'s exact lossless `Arc<babelfont::Glyph>` pointers
+    /// into `SHARED_ACTIVE_FONT` (0 glyph clones, 100% lossless saves/exports).
     pub fn to_shared_active_font_arc(&mut self) -> Result<Arc<SharedUnifiedFont>, String> {
-        let shared = self.to_shared_unified_arc()?;
-        Ok(strip_non_compile_format_specific_for_shared(&shared))
+        self.to_shared_unified_arc()
     }
 
     /// Detach `self.cached_shared`'s `Arc<babelfont::Glyph>` reference for `g_idx`
@@ -1584,6 +1456,7 @@ impl RustDoc {
         }
         if meta_changed {
             self.meta_revision += 1;
+            self.header_revision += 1;
             self.cached_header = None;
             self.cached_shared = None;
         } else if !had_delete {
@@ -1614,19 +1487,24 @@ impl RustDoc {
 
     /// Build or update a `SharedUnifiedFont` view sharing this doc's exact
     /// `Arc<babelfont::Glyph>` pointers. Reuses `cached_header` in O(1) when
-    /// `meta` has not changed since the last publish.
+    /// `header_revision` has not changed since the last publish.
     pub fn to_shared_unified(&mut self) -> Result<SharedUnifiedFont, String> {
         let header = if let Some((rev, ref cached)) = self.cached_header {
-            if rev == self.meta_revision {
+            if rev == self.header_revision {
                 Arc::clone(cached)
             } else {
+                // CW-139: Drop old cached header & shared view BEFORE parsing replacement
+                // so old + new header fonts never overlap in WASM linear memory.
+                self.cached_header = None;
+                self.cached_shared = None;
                 let h = Arc::new(self.parse_header_font()?);
-                self.cached_header = Some((self.meta_revision, Arc::clone(&h)));
+                self.cached_header = Some((self.header_revision, Arc::clone(&h)));
                 h
             }
         } else {
+            self.cached_shared = None;
             let h = Arc::new(self.parse_header_font()?);
-            self.cached_header = Some((self.meta_revision, Arc::clone(&h)));
+            self.cached_header = Some((self.header_revision, Arc::clone(&h)));
             h
         };
 
@@ -2411,6 +2289,7 @@ impl RustDoc {
                 self.glyph_index = next.glyph_index;
                 self.revision += 1;
                 self.meta_revision += 1;
+                self.header_revision += 1;
                 self.cached_header = None;
                 self.cached_shared = None;
                 return true;
@@ -2512,10 +2391,14 @@ impl RustDoc {
             }
 
             let meta_mut = Arc::make_mut(&mut self.meta);
+            let affects_header = k != "glyphOrder" && k != "glyphCatalog";
             if path.len() == 1 {
                 meta_mut.insert(k.clone(), value);
                 self.revision += 1;
                 self.meta_revision += 1;
+                if affects_header {
+                    self.header_revision += 1;
+                }
                 return true;
             }
             let entry = meta_mut
@@ -2525,6 +2408,9 @@ impl RustDoc {
             if ok {
                 self.revision += 1;
                 self.meta_revision += 1;
+                if affects_header {
+                    self.header_revision += 1;
+                }
             }
             return ok;
         }
@@ -2576,11 +2462,15 @@ impl RustDoc {
             }
 
             let meta_mut = Arc::make_mut(&mut self.meta);
+            let affects_header = k != "glyphOrder" && k != "glyphCatalog";
             if path.len() == 1 {
                 let removed = meta_mut.remove(k).is_some();
                 if removed {
                     self.revision += 1;
                     self.meta_revision += 1;
+                    if affects_header {
+                        self.header_revision += 1;
+                    }
                 }
                 return removed;
             }
@@ -2591,6 +2481,9 @@ impl RustDoc {
             if ok {
                 self.revision += 1;
                 self.meta_revision += 1;
+                if affects_header {
+                    self.header_revision += 1;
+                }
             }
             return ok;
         }
@@ -2659,6 +2552,10 @@ impl RustDoc {
             let len = arr.len() as i32;
             self.revision += 1;
             self.meta_revision += 1;
+            if !matches!(path.first(), Some(PathSeg::Key(k)) if k == "glyphOrder" || k == "glyphCatalog")
+            {
+                self.header_revision += 1;
+            }
             return len;
         }
         -1
@@ -2776,6 +2673,10 @@ impl RustDoc {
         };
         self.revision += 1;
         self.meta_revision += 1;
+        if !matches!(path.first(), Some(PathSeg::Key(k)) if k == "glyphOrder" || k == "glyphCatalog")
+        {
+            self.header_revision += 1;
+        }
         Some(removed)
     }
 
@@ -5974,19 +5875,20 @@ mod tests {
         let s2 = doc.to_shared_unified_arc().expect("O(1) cached_shared hit");
         assert_eq!(s2.glyphs[0].layers[0].width, 620.0);
 
-        // CW-51: SHARED_ACTIVE_FONT view strips arbitrary non-compile blobs while keeping
-        // compile-relevant keys, and DOC_STORE itself remains 100% lossless!
+        // CW-138: SHARED_ACTIVE_FONT shares DOC_STORE's exact lossless Arc<Glyph> pointers
+        // (0 clones, 100% lossless format_specific preservation for saves/exports).
         let active = doc.to_shared_active_font_arc().expect("shared active font");
+        assert!(Arc::ptr_eq(&s2, &active));
         let active_g = &active.glyphs[0];
         assert!(active_g.format_specific.contains_key("metric_left"));
         assert!(active_g
             .format_specific
             .contains_key("com.schriftgestalt.Glyphs.glyph.leftMetricsKey"));
-        assert!(!active_g.format_specific.contains_key("fuzz.hugeBlob"));
+        assert!(active_g.format_specific.contains_key("fuzz.hugeBlob"));
         assert!(active_g.layers[0]
             .format_specific
             .contains_key("com.schriftgestalt.Glyphs.alignment"));
-        assert!(!active_g.layers[0]
+        assert!(active_g.layers[0]
             .format_specific
             .contains_key("fuzz.layerPayload"));
 
@@ -6068,54 +5970,60 @@ mod tests {
     }
 
     #[test]
-    fn cw66_strip_non_compile_format_specific_clones_only_compile_relevant_keys() {
-        let mut g = babelfont::Glyph::new("A");
-        g.production_name = Some(SmolStr::new("uni0041"));
-        g.category = babelfont::GlyphCategory::Base;
-        g.codepoints = vec![65];
-        g.exported = true;
-        g.format_specific.insert(
-            "com.schriftgestalt.Glyphs.glyph.leftMetricsKey".to_string(),
-            serde_json::json!("=H"),
-        );
-        g.format_specific
-            .insert("metric_left".to_string(), serde_json::json!("=H"));
-        g.format_specific
-            .insert("fuzz.blob1".to_string(), serde_json::json!("x".repeat(2048)));
-        let mut l = babelfont::Layer::new(600.0);
-        l.id = Some("M1".to_string());
-        l.name = Some("Regular".to_string());
-        l.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
-        l.format_specific.insert(
-            "com.schriftgestalt.Glyphs.alignment".to_string(),
-            serde_json::json!(1),
-        );
-        l.format_specific
-            .insert("fuzz.layerBlob".to_string(), serde_json::json!("y".repeat(2048)));
-        g.layers.push(l);
+    fn cw139_header_revision_ignores_glyph_order_and_catalog_mutations() {
+        let mut doc = RustDoc::from_value(serde_json::json!({
+            "upm": 1000,
+            "axes": [],
+            "masters": [{
+                "id": "M1",
+                "name": {"dflt": "Regular"},
+                "location": {},
+                "metrics": {},
+                "kerning": {}
+            }],
+            "glyphOrder": ["a"],
+            "glyphCatalog": {},
+            "glyphs": [{
+                "name": "a",
+                "category": "Base",
+                "exported": true,
+                "layers": [{
+                    "id": "M1",
+                    "width": 500.0,
+                    "master": {"type": "DefaultForMaster", "master": "M1"},
+                    "shapes": []
+                }]
+            }]
+        }))
+        .expect("doc");
 
-        let pruned = clone_glyph_without_non_compile_format_specific(&g);
-        assert_eq!(pruned.name, g.name);
-        assert_eq!(pruned.production_name, g.production_name);
-        assert_eq!(pruned.category, g.category);
-        assert_eq!(pruned.codepoints, g.codepoints);
-        assert_eq!(pruned.exported, g.exported);
-        assert!(pruned
-            .format_specific
-            .contains_key("com.schriftgestalt.Glyphs.glyph.leftMetricsKey"));
-        assert!(pruned.format_specific.contains_key("metric_left"));
-        assert!(!pruned.format_specific.contains_key("fuzz.blob1"));
+        let s1 = doc.to_shared_unified_arc().expect("shared 1");
+        let h_rev_1 = doc.header_revision;
+        let m_rev_1 = doc.meta_revision;
 
-        assert_eq!(pruned.layers.len(), 1);
-        assert_eq!(pruned.layers[0].width, 600.0);
-        assert_eq!(pruned.layers[0].id.as_deref(), Some("M1"));
-        assert_eq!(pruned.layers[0].name.as_deref(), Some("Regular"));
-        assert!(pruned.layers[0]
-            .format_specific
-            .contains_key("com.schriftgestalt.Glyphs.alignment"));
-        assert!(!pruned.layers[0]
-            .format_specific
-            .contains_key("fuzz.layerBlob"));
+        // Mutating glyphOrder or glyphCatalog must bump meta_revision but NOT header_revision.
+        assert!(doc.set_path(
+            &[PathSeg::Key("glyphOrder".into())],
+            serde_json::json!(["a", "b"]),
+        ));
+        assert!(doc.set_path(
+            &[PathSeg::Key("glyphCatalog".into()), PathSeg::Key("g1".into())],
+            serde_json::json!({"name": "a"}),
+        ));
+        assert!(doc.meta_revision > m_rev_1);
+        assert_eq!(doc.header_revision, h_rev_1);
+        let s2 = doc.to_shared_unified_arc().expect("shared 2");
+        assert!(
+            Arc::ptr_eq(&s1.header, &s2.header),
+            "CW-139: glyphOrder/glyphCatalog edits must reuse cached_header Arc"
+        );
+
+        // Mutating upm must bump header_revision and rebuild cached_header.
+        assert!(doc.set_path(&[PathSeg::Key("upm".into())], serde_json::json!(2000)));
+        assert_eq!(doc.header_revision, h_rev_1 + 1);
+        let s3 = doc.to_shared_unified_arc().expect("shared 3");
+        assert!(!Arc::ptr_eq(&s2.header, &s3.header));
+        assert_eq!(s3.header.upm, 2000);
     }
 
     #[test]
@@ -6316,26 +6224,6 @@ mod tests {
         assert_eq!(doc.cached_shared.as_ref().map(|(r, _)| *r), Some(doc.revision));
         let shared2 = doc.to_shared_unified_arc().unwrap();
         assert_eq!(shared2.glyphs[0].layers[0].width, 750.0);
-    }
-
-    #[test]
-    fn cw76_strip_non_compile_format_specific_glyph_arc_zero_copy_when_clean() {
-        let clean = Arc::new(babelfont::Glyph::new("A"));
-        let res_clean = strip_non_compile_format_specific_glyph_arc(&clean);
-        assert!(Arc::ptr_eq(&clean, &res_clean));
-
-        let mut dirty_g = babelfont::Glyph::new("B");
-        dirty_g
-            .format_specific
-            .insert("fuzz.blob".to_string(), serde_json::json!("x".repeat(512)));
-        dirty_g
-            .format_specific
-            .insert("metric_left".to_string(), serde_json::json!("=A"));
-        let dirty = Arc::new(dirty_g);
-        let res_dirty = strip_non_compile_format_specific_glyph_arc(&dirty);
-        assert!(!Arc::ptr_eq(&dirty, &res_dirty));
-        assert!(!res_dirty.format_specific.contains_key("fuzz.blob"));
-        assert!(res_dirty.format_specific.contains_key("metric_left"));
     }
 
     #[test]
@@ -6899,20 +6787,5 @@ mod tests {
         assert!(!doc.delete_path(&bad_del_path));
         let shared3 = doc.to_shared_unified_arc().expect("shared after failed delete");
         assert_eq!(shared3.get_glyph("a").unwrap().name.as_str(), "a");
-    }
-
-    #[test]
-    fn cw124_norad_lib_preserved_in_shared_active_font() {
-        assert!(is_compile_relevant_format_specific_key("norad.lib"));
-        assert!(is_compile_relevant_format_specific_key("norad.custom"));
-        assert!(!is_compile_relevant_format_specific_key("fuzz.blob"));
-        let mut g = babelfont::Glyph::new("a");
-        g.format_specific
-            .insert("norad.lib".to_string(), serde_json::json!({"public.markColor": "1,0,0,1"}));
-        g.format_specific
-            .insert("fuzz.blob".to_string(), serde_json::json!("drop-me"));
-        let stripped = strip_non_compile_format_specific_glyph_arc(&Arc::new(g));
-        assert!(stripped.format_specific.contains_key("norad.lib"));
-        assert!(!stripped.format_specific.contains_key("fuzz.blob"));
     }
 }

@@ -88,6 +88,7 @@ import {
     sanitizeGlyphEmptyReferenceComponents,
     type LocalSparseBootstrapPayload
 } from './local-sparse-hydrator';
+import { clearPathStrokeCaches } from './path-stroke';
 import { Logger } from './logger';
 import type {
     LivePreviewCompile,
@@ -2690,6 +2691,8 @@ class FontManager {
         this.pendingBabelfontJsonSyncAfterDrag = false;
         this.forceFullEditingCacheRefresh = false;
         this.editingCompileContextsByRevision.clear();
+        this._boundaryCrossingStats.transmittedGlyphs.clear();
+        clearPathStrokeCaches();
         fontCompilation.resetStoreFontJsonState();
         this.resetWorkerMirrorState();
         window.currentFontModel = null;

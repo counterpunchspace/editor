@@ -399,11 +399,8 @@ pub fn doc_publish_shared_active_font_delta(
         for name in &changed {
             if let Some(&idx) = doc.glyph_index.get(name.as_str()) {
                 if let Some(g_arc) = doc.glyphs[idx].to_babelfont_glyph_arc() {
-                    updated_arcs.push(
-                        counterpunch_core::doc_store::strip_non_compile_format_specific_glyph_arc(
-                            &g_arc,
-                        ),
-                    );
+                    // CW-138: Share exact lossless Arc<Glyph> with DOC_STORE (0 clones).
+                    updated_arcs.push(g_arc);
                     continue;
                 }
             }
@@ -1038,6 +1035,18 @@ pub fn harfrust_create_font(ttf_bytes: Vec<u8>) -> Result<u32, JsValue> {
     Ok(id)
 }
 
+/// CW-137: Create a `harfrust` font handle directly from the worker's
+/// `LAST_COMPILED_TTF_CACHE` `Arc<Vec<u8>>` when its byte length matches
+/// `expected_len`, avoiding the transient `wasm-bindgen` `Vec<u8>` copy.
+#[wasm_bindgen]
+pub fn harfrust_create_font_from_last_compiled(expected_len: usize) -> Option<u32> {
+    let bytes_arc = crate::shared_last_compiled_ttf_if_len(expected_len)?;
+    let entry = Arc::new(CachedShaperFont::new(bytes_arc).ok()?);
+    let id = HARFRUST_NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    lock_hf().insert(id, entry);
+    Some(id)
+}
+
 /// Destroy a registered `harfrust` font handle.
 #[wasm_bindgen]
 pub fn harfrust_destroy_font(font_id: u32) {
@@ -1175,12 +1184,8 @@ fn publish_modified_glyphs_from_doc(doc: &RustDoc, modified: &[SmolStr], publish
             for name in modified {
                 if let Some(&idx) = doc.glyph_index.get(name.as_str()) {
                     if let Some(g_arc) = doc.glyphs[idx].to_babelfont_glyph_arc() {
-                        // CW-128: Strip arbitrary non-compile blobs while keeping `norad.*` (CW-124).
-                        updated_arcs.push(
-                            counterpunch_core::doc_store::strip_non_compile_format_specific_glyph_arc(
-                                &g_arc,
-                            ),
-                        );
+                        // CW-138: Share exact lossless Arc<Glyph> with DOC_STORE (0 clones).
+                        updated_arcs.push(g_arc);
                     }
                 }
             }

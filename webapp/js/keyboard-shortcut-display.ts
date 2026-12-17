@@ -74,11 +74,6 @@ export function formatShortcutHtml(shortcut: string): string {
     return html;
 }
 
-/** @deprecated Use formatShortcutHtml */
-export function formatMenuShortcut(shortcut: string): string {
-    return formatShortcutHtml(shortcut);
-}
-
 export function keyboardShortcutHtml(
     shortcut: string,
     extraClass = '',

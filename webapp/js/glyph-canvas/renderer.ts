@@ -299,9 +299,12 @@ export class GlyphCanvasRenderer {
     private _inRenderFrame = false;
     private _frameCanvasRect: DOMRect | null | undefined = undefined;
     private _frameContentFrame: ContentFrameRect | null | undefined = undefined;
-    destroy(): void {
+    clearDecomposedPlaceholderCache(): void {
         this.decomposedPlaceholderBlob = null;
         this.decomposedPlaceholderCache.clear();
+    }
+    destroy(): void {
+        this.clearDecomposedPlaceholderCache();
         if (this.punchOutScratch) {
             this.punchOutScratch.width = 0;
             this.punchOutScratch.height = 0;

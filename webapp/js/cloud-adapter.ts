@@ -1173,6 +1173,7 @@ export class CloudAdapter {
     }
     /** Keep `_directConnection.token` aligned when the session refreshes its shared token. */
     updateDirectToken(token: string): void {
+        const previousRole = this.getCachedAssetRole(this._assetId);
         if (this._directConnection && token) {
             this._directConnection = {
                 ...this._directConnection,
@@ -1183,18 +1184,32 @@ export class CloudAdapter {
             const role = extractRoleFromRoomToken(token);
             if (role !== null) {
                 this.cacheAssetRole(this._assetId, role);
-                if (role !== 'viewer') this.restoreWriteAccess();
+                if (role !== 'viewer') {
+                    this.restoreWriteAccess({
+                        fromViewerRole: previousRole === 'viewer'
+                    });
+                }
             }
         }
     }
-    /** Restore outbound sending when write access returns after a read-only period (CT-53). */
-    restoreWriteAccess(): void {
+    /** Restore outbound sending when write access returns after a read-only period (CT-53, CT-74). */
+    restoreWriteAccess(options?: { fromViewerRole?: boolean }): void {
         if (
-            this._outboundQueueState.kind === 'read-only-kept' &&
-            this._isReadOnlyOption?.() !== true &&
-            this.getCachedAssetRole(this._assetId) !== 'viewer'
-        ) {
-            this._transitionOutboundQueue({ kind: 'idle' });
+            this._isReadOnlyOption?.() === true ||
+            this.getCachedAssetRole(this._assetId) === 'viewer'
+        )
+            return;
+        const wasKept = this._outboundQueueState.kind === 'read-only-kept';
+        const promotedFromViewer = options?.fromViewerRole === true;
+        if (wasKept) this._transitionOutboundQueue({ kind: 'idle' });
+        if ((wasKept || promotedFromViewer) && this._ws) {
+            const readyState = this._ws.readyState;
+            if (
+                readyState === WebSocket.OPEN ||
+                readyState === WebSocket.CONNECTING
+            ) {
+                this._closeForReconnect('role-upgraded', 'connecting');
+            }
         }
     }
     markAccessRevoked(detail = 'Access revoked'): void {

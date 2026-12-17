@@ -2037,6 +2037,8 @@ export class PatchSyncEngine {
      * in progress.
      */
     private _layoutCoreOutbox: YjsUpdate[] | null = null;
+    /** Local font-core updates made while a layout move is pending publish (CT-75). */
+    private _deferredCoreAfterLayoutOutbox: YjsUpdate[] = [];
     /** True while a room-layout move writes font-core. */
     private _capturingLayoutCore = false;
     private _lastEncodedShardBytes = new Map<string, number>();
@@ -2647,10 +2649,13 @@ export class PatchSyncEngine {
     private _queueLocalUpdate(documentId: string, update: YjsUpdate): void {
         if (
             documentId === FONT_CORE_DOCUMENT_ID &&
-            this._capturingLayoutCore &&
-            this._layoutCoreOutbox
+            this._layoutCoreOutbox !== null
         ) {
-            this._layoutCoreOutbox.push(update);
+            if (this._capturingLayoutCore) {
+                this._layoutCoreOutbox.push(update);
+            } else {
+                this._deferredCoreAfterLayoutOutbox.push(update);
+            }
             return;
         }
         const queue = this._outbox.get(documentId);
@@ -2679,6 +2684,12 @@ export class PatchSyncEngine {
     }
     /** True while this window holds updates of `documentId` no packet carried. */
     hasUnsentLocalUpdates(documentId: string): boolean {
+        if (
+            documentId === FONT_CORE_DOCUMENT_ID &&
+            (this._layoutCoreOutbox?.length ||
+                this._deferredCoreAfterLayoutOutbox.length)
+        )
+            return true;
         return (this._outbox.get(documentId)?.length ?? 0) > 0;
     }
     /**
@@ -2688,6 +2699,8 @@ export class PatchSyncEngine {
      */
     private _noteWholeStateDelivered(documentId: string): void {
         this._outbox.delete(documentId);
+        if (documentId === FONT_CORE_DOCUMENT_ID)
+            this._deferredCoreAfterLayoutOutbox = [];
     }
     /**
      * Send what a remote apply, catch-up or checkpoint left queued: local
@@ -3362,6 +3375,7 @@ export class PatchSyncEngine {
         this._layoutDocs.clear();
         this.dropRetiredLayoutDocs();
         this._layoutCoreOutbox = null;
+        this._deferredCoreAfterLayoutOutbox = [];
     }
     private _ensureLayoutDoc(documentId: string): Y.Doc {
         let doc = this._layoutDocs.get(documentId);
@@ -4159,38 +4173,59 @@ export class PatchSyncEngine {
     publishAdoptedRoomLayout(): boolean {
         const queued = this._layoutCoreOutbox;
         if (!queued || !this.roomLayout) return false;
+        const deferred = this._deferredCoreAfterLayoutOutbox;
         this._layoutCoreOutbox = null;
-        if (!queued.length) return false;
-        const update = queued.length === 1 ? queued[0] : Y.mergeUpdates(queued);
-        const historyItemId = this._createHistoryItemId();
-        const entries = [
-            LAYOUT_MAP_KEY,
-            'features',
-            CORE_GLYPH_CATALOG_KEY,
-            'masters'
-        ].map((path) =>
-            createLogEntry({
-                timestamp: Date.now(),
-                windowId: this.windowId,
-                windowRoleLabel: this._getWindowRoleLabel(),
-                historyItemId,
-                historyAction: 'change',
-                transactionLabel: 'Room layout',
-                transactionId: null,
-                op: 'set',
-                path,
-                oldValue: undefined,
-                newValue: undefined,
-                replayOldValue: undefined,
-                replayNewValue: undefined,
-                compileChangeSource: 'cloud-room-layout',
-                compileEditType: null
-            })
-        );
-        this._emitLocalUpdate(update, entries, FONT_CORE_DOCUMENT_ID, {
-            skipCollaborationLog: true
-        });
-        return true;
+        this._deferredCoreAfterLayoutOutbox = [];
+        if (queued.length) {
+            const update =
+                queued.length === 1 ? queued[0] : Y.mergeUpdates(queued);
+            const historyItemId = this._createHistoryItemId();
+            const entries = [
+                LAYOUT_MAP_KEY,
+                'features',
+                CORE_GLYPH_CATALOG_KEY,
+                'masters'
+            ].map((path) =>
+                createLogEntry({
+                    timestamp: Date.now(),
+                    windowId: this.windowId,
+                    windowRoleLabel: this._getWindowRoleLabel(),
+                    historyItemId,
+                    historyAction: 'change',
+                    transactionLabel: 'Room layout',
+                    transactionId: null,
+                    op: 'set',
+                    path,
+                    oldValue: undefined,
+                    newValue: undefined,
+                    replayOldValue: undefined,
+                    replayNewValue: undefined,
+                    compileChangeSource: 'cloud-room-layout',
+                    compileEditType: null
+                })
+            );
+            this._emitLocalUpdate(update, entries, FONT_CORE_DOCUMENT_ID, {
+                skipCollaborationLog: true
+            });
+        }
+        if (deferred.length) {
+            const deferredUpdate =
+                deferred.length === 1 ? deferred[0] : Y.mergeUpdates(deferred);
+            if (!isEmptyYjsUpdate(deferredUpdate)) {
+                this._emitLocalUpdate(
+                    deferredUpdate,
+                    [
+                        this._wholeDocumentEntry(
+                            FONT_CORE_DOCUMENT_ID,
+                            'Document update'
+                        )
+                    ],
+                    FONT_CORE_DOCUMENT_ID,
+                    { skipCollaborationLog: true }
+                );
+            }
+        }
+        return queued.length > 0;
     }
     documentIdForPath(path: Array<string | number>): string {
         const layout = this._routingLayout();
@@ -10418,14 +10453,7 @@ export class PatchSyncEngine {
         this._glyphCatchUpInFlight.clear();
         this._glyphCatchUpPending.clear();
         this._attachDoc(null);
-        this._clearEncodedDocCache();
-        this._changeLog = [];
-        this._changeLogApproxBytes = 0;
-        this._stationIdByHistoryEntryId.clear();
-        this._collaboratorTouches = [];
-        this._collaboratorDrawingSetTouches = [];
-        this._droppedCollaboratorTouchMaxSeq = null;
-        this._collaborationLog = [];
+        this._clearHistoryAndTouchState();
         this._onRemoteChange = null;
         this._localUpdateListeners.clear();
         this._committedChangeListeners.clear();
@@ -10446,6 +10474,7 @@ export class PatchSyncEngine {
         this._tx = { kind: 'idle' };
         this._outbox.clear();
         this._layoutCoreOutbox = null;
+        this._deferredCoreAfterLayoutOutbox = [];
     }
     private _stabilizeRecordedPath(
         path: (string | number)[]
@@ -12862,13 +12891,29 @@ export class PatchSyncEngine {
                 let dependentRollbacks: HistoryReplayDependentRollback[];
                 let failure: { error: unknown } | null = null;
                 const syncedTargets = new Set<string>();
+                const replayBucketGlyphIds = this._isApplyingRemote
+                    ? []
+                    : prepared.buckets
+                          .map(([documentId]) =>
+                              glyphIdFromDocumentId(documentId)
+                          )
+                          .filter((id): id is string => Boolean(id));
+                const preStampedTokens =
+                    this._allocateGlyphRevisionTokens(replayBucketGlyphIds);
+                const preStampedByGlyphId = new Map(
+                    preStampedTokens.map((token) => [
+                        token.glyphId,
+                        token.revision
+                    ])
+                );
                 try {
                     writtenTargets = this._applyHistoryItem(
                         historyItem,
                         historyAction,
                         prepared,
                         committed,
-                        syncedTargets
+                        syncedTargets,
+                        preStampedByGlyphId
                     );
                 } catch (error) {
                     failure = { error };
@@ -12942,12 +12987,21 @@ export class PatchSyncEngine {
                 );
                 this._onDirty?.();
                 if (!this._isApplyingRemote) {
+                    const sentGlyphIds =
+                        this._glyphIdsFromDocumentIds(localUpdateBaselines);
+                    const reusePreStampedTokens =
+                        preStampedTokens.length > 0 &&
+                        sentGlyphIds.length === preStampedTokens.length &&
+                        sentGlyphIds.every((glyphId) =>
+                            preStampedByGlyphId.has(glyphId)
+                        );
                     this._withGlyphRevisionCatchUp(
-                        this._glyphIdsFromDocumentIds(localUpdateBaselines),
+                        sentGlyphIds,
                         () =>
                             this._emitCanonicalLocalUpdatesSince(
                                 localUpdateBaselines
-                            )
+                            ),
+                        reusePreStampedTokens ? preStampedTokens : undefined
                     );
                 }
                 this._flushDestroyedGlyphDocs();
@@ -15637,8 +15691,7 @@ export class PatchSyncEngine {
         this._lastLocalUpdateLogIndex = this._changeLog.length;
         return entries;
     }
-    /** Reset state (for tests). */
-    reset(): void {
+    private _clearHistoryAndTouchState(): void {
         this._clearEncodedDocCache();
         this._changeLog = [];
         this._changeLogApproxBytes = 0;
@@ -15647,6 +15700,10 @@ export class PatchSyncEngine {
         this._collaboratorDrawingSetTouches = [];
         this._droppedCollaboratorTouchMaxSeq = null;
         this._collaborationLog = [];
+    }
+    /** Reset state (for tests). */
+    reset(): void {
+        this._clearHistoryAndTouchState();
         this._lastLocalUpdateLogIndex = 0;
         this._glyphRevisionClock = 0;
         this._resetGlyphRevisionTracking();
@@ -17731,15 +17788,16 @@ export class PatchSyncEngine {
     private _stampGlyphCatchUpRevisions(
         tokens: Array<{ glyphId: string; revision: string }>
     ): void {
+        if (!tokens.length) return;
+        const catalog = catalogFromCoreJson(
+            this._docView() as Record<string, unknown>
+        )?.glyphCatalog;
         for (const { glyphId, revision } of tokens) {
             const doc = this._wakeGlyphDoc(glyphId);
             if (!doc) continue;
             doc.transact(() => {
                 const sync = doc.getMap(GLYPH_SYNC_MAP_KEY);
                 sync.set(GLYPH_SYNC_REVISION_KEY, revision);
-                const catalog = catalogFromCoreJson(
-                    this._docView() as Record<string, unknown>
-                )?.glyphCatalog;
                 const generation = catalog?.[glyphId]?.generation;
                 // An unchanged value is not written again (no new item).
                 if (generation != null && sync.get('generation') !== generation)
@@ -17931,10 +17989,17 @@ export class PatchSyncEngine {
         direction: 'undo' | 'redo',
         prepared: PreparedHistoryReplay,
         committed: Array<[string, ChangeLogEntry[]]>,
-        syncedTargets?: Set<string>
+        syncedTargets?: Set<string>,
+        revisionByGlyphId?: Map<string, string>
     ): WorkerReplayTarget[] {
         const { resettleDerivedDrawings } = prepared;
-        this._replayHistoryEntries(prepared, direction, committed);
+        this._replayHistoryEntries(
+            prepared,
+            direction,
+            committed,
+            false,
+            revisionByGlyphId
+        );
         if (
             prepared.itemRenames.length > 0 ||
             this._collectGlyphRenamesFromEntries(item.entries).length > 0
@@ -18854,15 +18919,26 @@ export class PatchSyncEngine {
         prepared: PreparedHistoryReplay,
         direction: 'undo' | 'redo',
         committed: Array<[string, ChangeLogEntry[]]>,
-        collectDeletedContent = false
+        collectDeletedContent = false,
+        revisionByGlyphId?: Map<string, string>
     ): void {
         const { replayEntries, itemRenames } = prepared;
+        const replayGlyphCatalog =
+            revisionByGlyphId && revisionByGlyphId.size > 0
+                ? catalogFromCoreJson(
+                      this._docView() as Record<string, unknown>
+                  )?.glyphCatalog
+                : undefined;
         if (direction === 'undo')
             this._applyGlyphNameRemapsFromEntries(replayEntries, direction);
         for (const [documentId, entries] of prepared.buckets) {
             const doc = this._requireDocForId(documentId);
             assertDocumentWritable(doc, documentId, this._brokenScope);
             const keepGc = doc.gc;
+            const glyphIdForDoc = glyphIdFromDocumentId(documentId);
+            const stampRevision = glyphIdForDoc
+                ? revisionByGlyphId?.get(glyphIdForDoc)
+                : undefined;
             // Yjs GCs a transaction's deletions at cleanup when doc.gc is set.
             doc.gc = keepGc || collectDeletedContent;
             try {
@@ -18876,6 +18952,17 @@ export class PatchSyncEngine {
                                 direction,
                                 itemRenames
                             );
+                        }
+                        if (stampRevision && glyphIdForDoc) {
+                            const sync = doc.getMap(GLYPH_SYNC_MAP_KEY);
+                            sync.set(GLYPH_SYNC_REVISION_KEY, stampRevision);
+                            const generation =
+                                replayGlyphCatalog?.[glyphIdForDoc]?.generation;
+                            if (
+                                generation != null &&
+                                sync.get('generation') !== generation
+                            )
+                                sync.set('generation', generation);
                         }
                     },
                     HISTORY_REPLAY_ORIGIN

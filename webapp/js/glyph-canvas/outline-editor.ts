@@ -1397,6 +1397,7 @@ export class OutlineEditor {
         return this._snapDragStartNodePos;
     }
     private _snapCandidateCache: SnapCandidateCache | null = null;
+    private static readonly MAX_ADJACENT_SNAP_CACHE = 32;
     private _adjacentSnapInterpolatedDrawingCache: Map<
         string,
         Babelfont.Layer | null
@@ -3689,12 +3690,9 @@ export class OutlineEditor {
         }
         return true;
     }
-    /**
-     * Copy the current outline selection. With a copy/cut event, writes the
-     * sync DataTransfer and kicks off the async ClipboardItem publish. Without
-     * an event (Edit menu), only the async write runs.
-     */
-    copySelectionToClipboard(event?: ClipboardEvent | null): boolean {
+    private _prepareAndWriteSelectionClipboard(
+        event?: ClipboardEvent | null
+    ): ReturnType<OutlineEditor['prepareSelectionClipboardWrite']> {
         if (this._keyboardPreviewCommitState?.kind === 'pending')
             this.commitPendingKeyboardPreviewNow('clipboard');
         const prepared = this.prepareSelectionClipboardWrite();
@@ -3702,7 +3700,17 @@ export class OutlineEditor {
             !prepared ||
             !this.writePreparedSelectionToClipboard(prepared, event)
         )
-            return false;
+            return null;
+        return prepared;
+    }
+    /**
+     * Copy the current outline selection. With a copy/cut event, writes the
+     * sync DataTransfer and kicks off the async ClipboardItem publish. Without
+     * an event (Edit menu), only the async write runs.
+     */
+    copySelectionToClipboard(event?: ClipboardEvent | null): boolean {
+        const prepared = this._prepareAndWriteSelectionClipboard(event);
+        if (!prepared) return false;
         void writeClipboardDocumentAsync(
             prepared.document,
             prepared.document.paths,
@@ -3721,14 +3729,8 @@ export class OutlineEditor {
     async cutSelectionToClipboard(
         event?: ClipboardEvent | null
     ): Promise<boolean> {
-        if (this._keyboardPreviewCommitState?.kind === 'pending')
-            this.commitPendingKeyboardPreviewNow('clipboard');
-        const prepared = this.prepareSelectionClipboardWrite();
-        if (
-            !prepared ||
-            !this.writePreparedSelectionToClipboard(prepared, event)
-        )
-            return false;
+        const prepared = this._prepareAndWriteSelectionClipboard(event);
+        if (!prepared) return false;
         if (event) {
             void writeClipboardDocumentAsync(
                 prepared.document,
@@ -4326,8 +4328,7 @@ export class OutlineEditor {
                 this.getDrawingSelectionStorageKey(previousDrawing);
             this.pendingGlyphSwitchSourceDrawing = previousDrawing;
         } else {
-            this.pendingGlyphSwitchSourceDrawingKey = null;
-            this.pendingGlyphSwitchSourceDrawing = null;
+            this.abortDrawingSwitch();
         }
         this.clearAllSelections();
     }
@@ -8618,6 +8619,10 @@ export class OutlineEditor {
         this.hoveredResizeHandle = null;
         this.storeSelectionStateForDrawing(drawing, nextState, glyphName);
     }
+    private abortDrawingSwitch(): void {
+        this.pendingGlyphSwitchSourceDrawingKey = null;
+        this.pendingGlyphSwitchSourceDrawing = null;
+    }
     private getSelectionStateForDrawingTransition(
         previousDrawing: any,
         nextDrawing: any
@@ -8625,8 +8630,7 @@ export class OutlineEditor {
         const emptyState = this.cloneSelectionState(null);
         if (!nextDrawing) return emptyState;
         if (!previousDrawing) {
-            this.pendingGlyphSwitchSourceDrawingKey = null;
-            this.pendingGlyphSwitchSourceDrawing = null;
+            this.abortDrawingSwitch();
             return (
                 this.getStoredSelectionStateForDrawing(
                     nextDrawing,
@@ -8653,8 +8657,7 @@ export class OutlineEditor {
                 this.getDrawingGlyphName(previousDrawing)
             );
         }
-        this.pendingGlyphSwitchSourceDrawingKey = null;
-        this.pendingGlyphSwitchSourceDrawing = null;
+        this.abortDrawingSwitch();
         const nextGlyphName = this.getActiveSelectionScopeGlyphName();
         if (isCrossGlyphTransition) {
             return (
@@ -10950,17 +10953,8 @@ export class OutlineEditor {
         this.clearSnapDragState();
         this._lastDragSaveTime = 0;
         this._lastPropertyPanelUpdateTime = 0;
-        this.cancelPendingDragMetricsUpdate();
-        this.resetLiveOutlineRefreshState();
-        this.resetLiveAnchorRefreshState();
-        this.resetLiveSidebearingRefreshState();
-        this._anchorAffectedGlyphNames = new Set();
-        this._sidebearingAffectedGlyphNames = new Set();
-        this._metricsKeyInteractionSide = null;
+        this._resetDragInteractionState();
         this.pendingRemoteRefreshAfterDrag = false;
-        this._pointDragDeltaX = 0;
-        this._componentDragDeltaX = 0;
-        this._pendingSidebearingBackgroundDeltaX = 0;
         this._pointDragPreserveHandlePositions = false;
         this.activePathDrawingSession = null;
         this.suppressSelectedEndpointCommandSeedUntilCommandRelease = false;
@@ -12309,7 +12303,7 @@ export class OutlineEditor {
                         '[OutlineEditor] Failed to fetch adjacent snap outlines:',
                         response.error
                     );
-                    this._adjacentSnapInterpolatedDrawingCache.set(
+                    this._setAdjacentSnapInterpolatedDrawingCache(
                         cacheKey,
                         null
                     );
@@ -12320,7 +12314,7 @@ export class OutlineEditor {
                     (candidate: any) => candidate?.name === glyphName
                 );
                 if (!outline) {
-                    this._adjacentSnapInterpolatedDrawingCache.set(
+                    this._setAdjacentSnapInterpolatedDrawingCache(
                         cacheKey,
                         null
                     );
@@ -12333,7 +12327,7 @@ export class OutlineEditor {
                     },
                     true
                 );
-                this._adjacentSnapInterpolatedDrawingCache.set(
+                this._setAdjacentSnapInterpolatedDrawingCache(
                     cacheKey,
                     normalizedDrawing
                 );
@@ -12345,7 +12339,7 @@ export class OutlineEditor {
                     '[OutlineEditor] Adjacent snap outline request failed:',
                     error
                 );
-                this._adjacentSnapInterpolatedDrawingCache.set(cacheKey, null);
+                this._setAdjacentSnapInterpolatedDrawingCache(cacheKey, null);
             })
             .finally(() => {
                 if (sessionId !== this._adjacentSnapInterpolationSessionId)
@@ -13984,6 +13978,37 @@ export class OutlineEditor {
         )
             this.cancelActivePointerDrag();
     }
+    private _setAdjacentSnapInterpolatedDrawingCache(
+        cacheKey: string,
+        value: Babelfont.Layer | null
+    ): void {
+        if (this._adjacentSnapInterpolatedDrawingCache.has(cacheKey)) {
+            this._adjacentSnapInterpolatedDrawingCache.delete(cacheKey);
+        } else if (
+            this._adjacentSnapInterpolatedDrawingCache.size >=
+            OutlineEditor.MAX_ADJACENT_SNAP_CACHE
+        ) {
+            const oldestKey = this._adjacentSnapInterpolatedDrawingCache
+                .keys()
+                .next().value;
+            if (oldestKey !== undefined)
+                this._adjacentSnapInterpolatedDrawingCache.delete(oldestKey);
+        }
+        this._adjacentSnapInterpolatedDrawingCache.set(cacheKey, value);
+    }
+    private _resetDragInteractionState(revertSidebearings = false): void {
+        this._pointDragDeltaX = 0;
+        this._componentDragDeltaX = 0;
+        this._pendingSidebearingBackgroundDeltaX = 0;
+        this._sidebearingAffectedGlyphNames = new Set();
+        this._anchorAffectedGlyphNames = new Set();
+        this._metricsKeyInteractionSide = null;
+        this.cancelPendingDragMetricsUpdate();
+        this.resetLiveOutlineRefreshState();
+        this.resetLiveAnchorRefreshState();
+        if (revertSidebearings) this.revertLiveSidebearingSessionAdvances();
+        this.resetLiveSidebearingRefreshState();
+    }
     private cancelActivePointerDrag(): void {
         this._pointerReleaseGeneration =
             (this._pointerReleaseGeneration ?? 0) + 1;
@@ -14000,18 +14025,8 @@ export class OutlineEditor {
         this._preDragDesc = null;
         this.selectionResizeSnapshot = null;
         this.resetDragTeardownFlags();
-        this._pointDragDeltaX = 0;
-        this._componentDragDeltaX = 0;
-        this._pendingSidebearingBackgroundDeltaX = 0;
-        this._sidebearingAffectedGlyphNames = new Set();
-        this._anchorAffectedGlyphNames = new Set();
-        this._metricsKeyInteractionSide = null;
         this.hoveredResizeHandle = null;
-        this.cancelPendingDragMetricsUpdate();
-        this.resetLiveOutlineRefreshState();
-        this.resetLiveAnchorRefreshState();
-        this.revertLiveSidebearingSessionAdvances();
-        this.resetLiveSidebearingRefreshState();
+        this._resetDragInteractionState(true);
         fontManager.clearLiveDragPreview?.();
         this.syncCurrentExactDrawingDataFromModel();
         this.flushPendingRemoteRefreshAfterDrag();

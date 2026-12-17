@@ -582,6 +582,7 @@ export class RustYrsDoc {
             }
         }
         this._refs.clear();
+        this.share.clear();
     }
     get _isDestroyed(): boolean {
         return this._destroyed;

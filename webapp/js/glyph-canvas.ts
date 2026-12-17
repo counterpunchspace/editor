@@ -1696,6 +1696,7 @@ class GlyphCanvas {
     private _fontModelSyncRafId: number | null = null;
     _lastCompiledAxesSignature: string | null = null;
     _lastCompiledSubsetKey: string | null = null;
+    private _lastPropertyPanelSignature: string | null = null;
     private handleQaCorpusReady = (): void => {
         this.updatePropertyPanel();
     };
@@ -4301,6 +4302,7 @@ class GlyphCanvas {
         this.initialFontLoaded = false;
         this._lastCompiledAxesSignature = null;
         this._lastCompiledSubsetKey = null;
+        this._lastPropertyPanelSignature = null;
         this.glyphSelectionSequence++;
         this.textChangeLastSubsetKey = '';
         latestAppliedEditingRevision = -1;
@@ -10106,8 +10108,64 @@ class GlyphCanvas {
         control.append(labelEl, input);
         return control;
     }
+    private _computeOutlinePropertyPanelSignature(): string | null {
+        if (!this.outlineEditor.active || this.outlineEditor.draggingSomething)
+            return null;
+        const docHandle = getRustDocHandle(fontManager.currentFont?.babelfontData);
+        if (docHandle === null) return null;
+        let docRevision: number;
+        try {
+            docRevision = getRustDocBackend().doc_revision(docHandle);
+        } catch {
+            return null;
+        }
+        const oe = this.outlineEditor;
+        const pts = oe.selectedPoints;
+        const ptsKey =
+            pts && pts.length
+                ? pts.map((p) => `${p.contourIndex}:${p.nodeIndex}`).join(',')
+                : '';
+        const compsKey = oe.selectedComponents?.length
+            ? oe.selectedComponents.join(',')
+            : '';
+        const anchorsKey = oe.selectedAnchors?.length
+            ? oe.selectedAnchors.join(',')
+            : '';
+        const guideKey = oe.selectedGuideHandle
+            ? `${oe.selectedGuideHandle.scope}:${oe.selectedGuideHandle.index}`
+            : '';
+        const penPt = oe.selectedPenPoint;
+        const penKey = penPt
+            ? `${penPt.contourIndex}:${penPt.nodeIndex}:${penPt.t}`
+            : '';
+        const sbKey = oe.selectedSidebearingHandle ?? '';
+        return [
+            docHandle,
+            docRevision,
+            this.getCurrentGlyphName() ?? '',
+            oe.selectedDrawingId ?? '',
+            oe.isEditingBackgroundDrawing() ? 1 : 0,
+            ptsKey,
+            compsKey,
+            anchorsKey,
+            guideKey,
+            penKey,
+            sbKey,
+            this.lastUsedStrokeWidth,
+            window.patchSyncEngine?.isReadOnly?.() ? 1 : 0
+        ].join('|');
+    }
     updatePropertyPanel(): void {
         if (!this.propertyPanel) return;
+        const nextSignature = this._computeOutlinePropertyPanelSignature();
+        if (
+            nextSignature !== null &&
+            nextSignature === this._lastPropertyPanelSignature &&
+            this.propertyPanel.childNodes.length > 0
+        ) {
+            return;
+        }
+        this._lastPropertyPanelSignature = nextSignature;
         destroyAutoQaTippy();
         const activeInputState = this.getActivePropertyInputState();
         this.propertyPanel.classList.remove(
@@ -12655,7 +12713,8 @@ function setupFontLoadingListener() {
                         );
                         swapCompiledFontBytes(fontBytesArray);
                         gc.outlineEditor.clearPendingLiveOutlineAdvanceSync();
-                        timelineSpanEnd(setFontSpanId);
+                        gc.renderer?.clearDecomposedPlaceholderCache?.();
+                    timelineSpanEnd(setFontSpanId);
                         forceShapeWithAnchors(true);
                         gc.requestRepaintAfterCompile();
                         gc.renderSuppressed = false;
@@ -12783,6 +12842,7 @@ function setupFontLoadingListener() {
                                 deferPropertiesUiUpdate
                         });
                     }
+                    gc.renderer?.clearDecomposedPlaceholderCache?.();
                     timelineSpanEnd(setFontSpanId);
                     timelineMark('canvas.editingFontCompiled.fontApplied');
                     console.log(

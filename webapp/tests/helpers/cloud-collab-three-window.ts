@@ -331,7 +331,7 @@ export async function waitForCloudLiveIdle(
                     );
                 },
                 null,
-                { timeout: timeoutMs }
+                { timeout: timeoutMs, polling: 25 }
             );
         }
     } catch (error) {

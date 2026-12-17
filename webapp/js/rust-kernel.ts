@@ -7,7 +7,8 @@
  */
 
 import { Logger } from './logger';
-import init, {
+import init, * as wasmBindings from '../wasm-dist/babelfont_fontc_web';
+const {
     harfrust_create_font,
     harfrust_destroy_font,
     harfrust_set_variations,
@@ -15,7 +16,7 @@ import init, {
     harfrust_glyph_h_advance,
     harfrust_glyph_to_path,
     harfrust_glyph_name
-} from '../wasm-dist/babelfont_fontc_web';
+} = wasmBindings;
 
 const console = new Logger('RustKernel');
 
@@ -373,11 +374,25 @@ function buildHarfrustHbCompat(): HarfrustHbCompatApi {
             };
         },
         createFont(face: HarfrustCompatFace): HarfrustCompatFont {
-            const id = harfrust_create_font(face.blob.bytes);
+            const fromLastCompiled = (
+                wasmBindings as {
+                    harfrust_create_font_from_last_compiled?: (
+                        expectedLen: number
+                    ) => number | null | undefined;
+                }
+            ).harfrust_create_font_from_last_compiled;
+            const fastId =
+                typeof fromLastCompiled === 'function'
+                    ? fromLastCompiled(face.blob.bytes.length)
+                    : undefined;
+            const id =
+                typeof fastId === 'number'
+                    ? fastId
+                    : harfrust_create_font(face.blob.bytes);
             let destroyed = false;
             let lastVariationsJson: string | null = null;
             let variationEpoch = 0;
-            const MAX_HARFRUST_PATH_CACHE = 512;
+            const MAX_HARFRUST_PATH_CACHE = 64;
             const pathCache = new Map<number, string>();
             return {
                 id,

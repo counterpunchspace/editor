@@ -167,7 +167,9 @@ pub fn stroke_settings(path: &Path) -> Option<StrokeSettings> {
 }
 
 /// Extract Glyphs 4 `penPoints` from a single Babelfont `Node`.
-pub fn node_pen_points(node: &babelfont::Node) -> Vec<PenPointSpec> {
+/// Parse Glyphs 4 `penPoints` on `node`, preserving each entry's original
+/// raw array index before sorting by `t` (CW-140).
+pub fn node_pen_points_indexed(node: &babelfont::Node) -> Vec<(usize, PenPointSpec)> {
     let Some(arr) = node
         .format_specific
         .get(GLYPHS_USER_DATA_KEY)
@@ -177,7 +179,7 @@ pub fn node_pen_points(node: &babelfont::Node) -> Vec<PenPointSpec> {
         return Vec::new();
     };
     let mut out = Vec::with_capacity(arr.len());
-    for item in arr {
+    for (raw_idx, item) in arr.iter().enumerate() {
         let Some(obj) = item.as_object() else {
             continue;
         };
@@ -216,18 +218,32 @@ pub fn node_pen_points(node: &babelfont::Node) -> Vec<PenPointSpec> {
             .filter(|v| v.is_finite())
             .map(|v| v.clamp(0.0, 4.0))
             .unwrap_or(1.0);
-        out.push(PenPointSpec {
-            t,
-            width,
-            height,
-            angle,
-            stroke_pos,
-            prog_in,
-            prog_out,
-        });
+        out.push((
+            raw_idx,
+            PenPointSpec {
+                t,
+                width,
+                height,
+                angle,
+                stroke_pos,
+                prog_in,
+                prog_out,
+            },
+        ));
     }
-    out.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+    out.sort_by(|a, b| {
+        a.1.t
+            .partial_cmp(&b.1.t)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     out
+}
+
+pub fn node_pen_points(node: &babelfont::Node) -> Vec<PenPointSpec> {
+    node_pen_points_indexed(node)
+        .into_iter()
+        .map(|(_, spec)| spec)
+        .collect()
 }
 
 /// True when any node on `path` carries Glyphs 4 `penPoints`.
@@ -1365,8 +1381,9 @@ fn stroke_with_pen_points(
         }
     }
 
-    let mut left_groups: Vec<Vec<OffsetSeg>> = Vec::with_capacity(num_segs);
-    let mut right_groups: Vec<Vec<OffsetSeg>> = Vec::with_capacity(num_segs);
+    // CW-141: Track original `seg_idx` alongside `(lg, rg)` so zero-length / degenerate
+    // segments never misalign join vertex coordinates or `arc_table.cum_lengths` indices.
+    let mut seg_groups: Vec<(usize, Vec<OffsetSeg>, Vec<OffsetSeg>)> = Vec::with_capacity(num_segs);
     for (seg_idx, &seg) in segs.iter().enumerate() {
         let subs = split_seg_at_params(seg, &interior_ts[seg_idx]);
         let mut lg = Vec::new();
@@ -1380,29 +1397,29 @@ fn stroke_with_pen_points(
             ));
         }
         if !lg.is_empty() && !rg.is_empty() {
-            left_groups.push(lg);
-            right_groups.push(rg);
+            seg_groups.push((seg_idx, lg, rg));
         }
     }
-    if left_groups.is_empty() {
+    if seg_groups.is_empty() {
         return Vec::new();
     }
 
-    let n = left_groups.len();
+    let n = seg_groups.len();
     if path.closed {
         let mut left_bp = BezPath::new();
-        left_bp.move_to(left_groups[0][0].start());
+        left_bp.move_to(seg_groups[0].1[0].start());
         for i in 0..n {
-            for s in &left_groups[i] {
+            for s in &seg_groups[i].1 {
                 s.push_to(&mut left_bp);
             }
             let next_i = (i + 1) % n;
-            let nib = eval_nib_spline(&spline, arc_table.cum_lengths[next_i]);
+            let orig_seg_idx = seg_groups[i].0;
+            let nib = eval_nib_spline(&spline, arc_table.cum_lengths[orig_seg_idx + 1]);
             emit_join(
                 &mut left_bp,
-                *left_groups[i].last().unwrap(),
-                left_groups[next_i][0],
-                segs[i].end(),
+                *seg_groups[i].1.last().unwrap(),
+                seg_groups[next_i].1[0],
+                segs[orig_seg_idx].end(),
                 nib.width * nib.pos,
                 settings.join,
             );
@@ -1410,18 +1427,19 @@ fn stroke_with_pen_points(
         left_bp.close_path();
 
         let mut right_bp = BezPath::new();
-        right_bp.move_to(right_groups[0][0].start());
+        right_bp.move_to(seg_groups[0].2[0].start());
         for i in 0..n {
-            for s in &right_groups[i] {
+            for s in &seg_groups[i].2 {
                 s.push_to(&mut right_bp);
             }
             let next_i = (i + 1) % n;
-            let nib = eval_nib_spline(&spline, arc_table.cum_lengths[next_i]);
+            let orig_seg_idx = seg_groups[i].0;
+            let nib = eval_nib_spline(&spline, arc_table.cum_lengths[orig_seg_idx + 1]);
             emit_join(
                 &mut right_bp,
-                *right_groups[i].last().unwrap(),
-                right_groups[next_i][0],
-                segs[i].end(),
+                *seg_groups[i].2.last().unwrap(),
+                seg_groups[next_i].2[0],
+                segs[orig_seg_idx].end(),
                 nib.width * (1.0 - nib.pos),
                 settings.join,
             );
@@ -1441,18 +1459,19 @@ fn stroke_with_pen_points(
     }
 
     let mut bp = BezPath::new();
-    bp.move_to(left_groups[0][0].start());
+    bp.move_to(seg_groups[0].1[0].start());
     for i in 0..n {
-        for s in &left_groups[i] {
+        for s in &seg_groups[i].1 {
             s.push_to(&mut bp);
         }
         if i + 1 < n {
-            let nib = eval_nib_spline(&spline, arc_table.cum_lengths[i + 1]);
+            let orig_seg_idx = seg_groups[i].0;
+            let nib = eval_nib_spline(&spline, arc_table.cum_lengths[orig_seg_idx + 1]);
             emit_join(
                 &mut bp,
-                *left_groups[i].last().unwrap(),
-                left_groups[i + 1][0],
-                segs[i].end(),
+                *seg_groups[i].1.last().unwrap(),
+                seg_groups[i + 1].1[0],
+                segs[orig_seg_idx].end(),
                 nib.width * nib.pos,
                 settings.join,
             );
@@ -1460,8 +1479,8 @@ fn stroke_with_pen_points(
     }
 
     let end_nib = eval_nib_spline(&spline, arc_table.total_length);
-    let last_left = *left_groups[n - 1].last().unwrap();
-    let last_right = *right_groups[n - 1].last().unwrap();
+    let last_left = *seg_groups[n - 1].1.last().unwrap();
+    let last_right = *seg_groups[n - 1].2.last().unwrap();
     emit_cap(
         &mut bp,
         last_left.end(),
@@ -1472,18 +1491,19 @@ fn stroke_with_pen_points(
     );
 
     for i in (0..n).rev() {
-        for s in right_groups[i].iter().rev() {
+        for s in seg_groups[i].2.iter().rev() {
             s.reversed().push_to(&mut bp);
         }
         if i > 0 {
-            let nib = eval_nib_spline(&spline, arc_table.cum_lengths[i]);
-            let prev_rev = right_groups[i][0].reversed();
-            let next_rev = right_groups[i - 1].last().unwrap().reversed();
+            let orig_seg_idx = seg_groups[i].0;
+            let nib = eval_nib_spline(&spline, arc_table.cum_lengths[orig_seg_idx]);
+            let prev_rev = seg_groups[i].2[0].reversed();
+            let next_rev = seg_groups[i - 1].2.last().unwrap().reversed();
             emit_join(
                 &mut bp,
                 prev_rev,
                 next_rev,
-                segs[i].start(),
+                segs[orig_seg_idx].start(),
                 nib.width * (1.0 - nib.pos),
                 settings.join,
             );
@@ -1491,8 +1511,8 @@ fn stroke_with_pen_points(
     }
 
     let start_nib = eval_nib_spline(&spline, 0.0);
-    let first_left = left_groups[0][0];
-    let first_right = right_groups[0][0];
+    let first_left = seg_groups[0].1[0];
+    let first_right = seg_groups[0].2[0];
     emit_cap(
         &mut bp,
         first_right.start(),
@@ -1798,8 +1818,9 @@ pub fn evaluate_pen_point_handles(path: &Path) -> Vec<PenPointHandle> {
         } else {
             continue;
         };
-        let pps = node_pen_points(node);
-        for (pp_idx, pp) in pps.iter().enumerate() {
+        // CW-140: Emit original raw array index (`raw_idx`) rather than sorted index.
+        let pps = node_pen_points_indexed(node);
+        for (raw_idx, pp) in &pps {
             let nib = resolve_nib_state(pp, settings);
             let (pt, tan) = eval_seg_point_and_tan(segs[seg_index], pp.t);
             let (left, right) = nib_offset_vectors(tan, nib);
@@ -1809,7 +1830,7 @@ pub fn evaluate_pen_point_handles(path: &Path) -> Vec<PenPointHandle> {
                 node_index,
                 on_curve_index: this_oc,
                 seg_index,
-                pen_point_index: pp_idx,
+                pen_point_index: *raw_idx,
                 t: pp.t,
                 center: [pt.x, pt.y],
                 left: [lp.x, lp.y],
@@ -2272,5 +2293,62 @@ mod tests {
                 "CW-117: closed seam duplicate stop must not produce NaN/overshoot at s={s}: {nib:?}"
             );
         }
+    }
+
+    #[test]
+    fn cw140_evaluate_pen_point_handles_preserves_raw_indices() {
+        let mut p = Path {
+            nodes: vec![
+                Node { x: 0.0, y: 0.0, nodetype: NodeType::Move, smooth: false, id: None, format_specific: Default::default() },
+                Node { x: 400.0, y: 0.0, nodetype: NodeType::Line, smooth: false, id: None, format_specific: Default::default() },
+            ],
+            closed: false,
+            ..Default::default()
+        };
+        p.format_specific.insert(
+            "com.schriftgestalt.Glyphs.attr".to_string(),
+            json!({ "strokeWidth": 40 }),
+        );
+        // Unsorted raw array: index 0 has t=0.8, index 1 has t=0.2.
+        attach_pen_points(
+            &mut p.nodes[1],
+            json!([
+                { "t": 0.8, "width": 60 },
+                { "t": 0.2, "width": 30 }
+            ]),
+        );
+        let handles = evaluate_pen_point_handles(&p);
+        assert_eq!(handles.len(), 2);
+        // Sorted by t, but pen_point_index must preserve the original raw indices (1 then 0)!
+        assert!((handles[0].t - 0.2).abs() < 1e-6);
+        assert_eq!(handles[0].pen_point_index, 1);
+        assert!((handles[1].t - 0.8).abs() < 1e-6);
+        assert_eq!(handles[1].pen_point_index, 0);
+    }
+
+    #[test]
+    fn cw141_stroke_with_pen_points_handles_zero_length_segment_cleanly() {
+        let mut p = Path {
+            nodes: vec![
+                Node { x: 0.0, y: 0.0, nodetype: NodeType::Move, smooth: false, id: None, format_specific: Default::default() },
+                // Zero-length degenerate segment (0,0) -> (0,0) before real segments!
+                Node { x: 0.0, y: 0.0, nodetype: NodeType::Line, smooth: false, id: None, format_specific: Default::default() },
+                Node { x: 200.0, y: 0.0, nodetype: NodeType::Line, smooth: false, id: None, format_specific: Default::default() },
+                Node { x: 200.0, y: 200.0, nodetype: NodeType::Line, smooth: false, id: None, format_specific: Default::default() },
+            ],
+            closed: false,
+            ..Default::default()
+        };
+        p.format_specific.insert(
+            "com.schriftgestalt.Glyphs.attr".to_string(),
+            json!({ "strokeWidth": 40, "lineJoin": 1 }),
+        );
+        attach_pen_points(&mut p.nodes[2], json!([{ "t": 0.5, "width": 50 }]));
+        let out = expand_stroked_path(&p).unwrap().unwrap();
+        assert_eq!(out.len(), 1);
+        let bbox = out[0].to_kurbo().unwrap().bounding_box();
+        assert!(bbox.x0.is_finite() && bbox.x1.is_finite() && bbox.y0.is_finite() && bbox.y1.is_finite());
+        // Corner join at (200, 0) must stay near [180..220, -25..25], not jump back to (0, 0).
+        assert!(bbox.x1 > 210.0 && bbox.y1 > 195.0, "unexpected bbox: {bbox:?}");
     }
 }

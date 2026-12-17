@@ -1880,7 +1880,16 @@ export class GlyphOverviewView {
     }
     protected tileCacheBytes(tile: GlyphTile): number {
         if (tile.canvas) return overviewTileCanvasBackingBytes(tile.canvas);
-        return tile.cachedData ? 4096 : 0;
+        const data = tile.cachedData;
+        if (!data) return 0;
+        if (isCompiledTileGlyph(data)) {
+            let totalNodes = 0;
+            for (const contour of data.contours) {
+                totalNodes += contour.nodes?.length ?? 0;
+            }
+            return 512 + data.contours.length * 1024 + totalNodes * 64;
+        }
+        return 4096;
     }
     protected tileHoldsCache(tile: GlyphTile): boolean {
         return Boolean(tile.cachedData) || this.tileCacheBytes(tile) > 0;

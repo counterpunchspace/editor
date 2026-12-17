@@ -54,6 +54,7 @@ class HistoryViewController {
     private attachedTextRunEditor: TextRunSelectionEmitter | null = null;
     private metadataTooltips: TippyInstance[] = [];
     private pendingRenderHandle: number | null = null;
+    private dirtyWhileHidden = false;
     private collaborationItems: CollaborationLogItem[] = [];
     private showUnreachable = false;
     private revealHiddenRunIndex: number | null = null;
@@ -354,6 +355,11 @@ class HistoryViewController {
         ]) {
             window.addEventListener(eventName, () => this.scheduleRender());
         }
+        document.addEventListener('visibilitychange', () => {
+            if (!document.hidden && this.dirtyWhileHidden) {
+                this.scheduleRender();
+            }
+        });
     }
 
     private connectToBridge(): void {
@@ -400,6 +406,12 @@ class HistoryViewController {
         }
 
         this.destroyMetadataTooltips();
+
+        if (this.rootEl && this.rootEl.offsetParent === null) {
+            this.dirtyWhileHidden = true;
+            return;
+        }
+        this.dirtyWhileHidden = false;
 
         if (!window.patchSyncEngine) {
             this.listEl.innerHTML =

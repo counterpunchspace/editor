@@ -3,9 +3,14 @@ import { generateStableId } from './change-bridge-ydoc';
 import { glyphsAttrFromFormatSpecific } from './punch-fill-contours';
 import { getRustDocBackend } from './rust-doc-store';
 
-const STROKE_CACHE_MAX_ENTRIES = 256;
+const STROKE_CACHE_MAX_ENTRIES = 128;
 const strokeExpansionCache = new Map<string, ExpandedStrokeContour[] | null>();
 const penPointHandlesCache = new Map<string, PenPointHandleGeometry[]>();
+
+export function clearPathStrokeCaches(): void {
+    strokeExpansionCache.clear();
+    penPointHandlesCache.clear();
+}
 
 function lruGet<V>(cache: Map<string, V>, key: string): V | undefined {
     const hit = cache.get(key);

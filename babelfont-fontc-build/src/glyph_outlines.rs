@@ -207,6 +207,7 @@ fn record_component_dependencies(font: &babelfont::Font, layer: &Layer, glyph_na
 /// threshold (so single-glyph slider frames on large fonts never allocate a
 /// 17k-entry HashMap for 1–3 component lookups).
 const COMPONENT_DEP_INDEX_THRESHOLD: usize = 8;
+const MAX_COMPONENT_DEPENDENTS_BASES: usize = 256;
 
 fn record_component_dependencies_batch(font: &babelfont::Font, entries: &[(&str, &Layer)]) {
     if entries.is_empty() {
@@ -214,48 +215,75 @@ fn record_component_dependencies_batch(font: &babelfont::Font, entries: &[(&str,
     }
     let mut glyph_index: Option<HashMap<&str, &babelfont::Glyph>> = None;
     let mut lookup_count: usize = 0;
-    let mut deps = crate::lock_unpoisoned(&COMPONENT_DEPENDENTS);
-    let dep_map = deps.get_or_insert_with(HashMap::new);
-    let mut visited: HashSet<String> = HashSet::new();
-    let mut pending: Vec<(String, Vec<String>)> = Vec::with_capacity(entries.len());
+    let needs_prune = {
+        let mut deps = crate::lock_unpoisoned(&COMPONENT_DEPENDENTS);
+        let dep_map = deps.get_or_insert_with(HashMap::new);
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut pending: Vec<(String, Vec<String>)> = Vec::with_capacity(entries.len());
 
-    for &(glyph_name, layer) in entries {
-        let refs = component_references(layer.shapes.iter());
-        if !refs.is_empty() {
-            pending.push((glyph_name.to_string(), refs));
-        }
-    }
-
-    while let Some((dependent, references)) = pending.pop() {
-        for reference in references {
-            dep_map
-                .entry(reference.clone())
-                .or_insert_with(HashSet::new)
-                .insert(dependent.clone());
-            if !visited.insert(reference.clone()) {
-                continue;
+        for &(glyph_name, layer) in entries {
+            let refs = component_references(layer.shapes.iter());
+            if !refs.is_empty() {
+                pending.push((glyph_name.to_string(), refs));
             }
-            lookup_count += 1;
-            let glyph = if let Some(ref index) = glyph_index {
-                index.get(reference.as_str()).copied()
-            } else if lookup_count >= COMPONENT_DEP_INDEX_THRESHOLD {
-                let index =
-                    glyph_index.insert(font.glyphs.iter().map(|g| (g.name.as_str(), g)).collect());
-                index.get(reference.as_str()).copied()
-            } else {
-                font.glyphs.get(reference.as_str())
-            };
-            if let Some(glyph) = glyph {
-                let nested = component_references(
-                    glyph
-                        .layers
-                        .iter()
-                        .filter(|layer| !layer.is_background)
-                        .flat_map(|layer| layer.shapes.iter()),
-                );
-                if !nested.is_empty() {
-                    pending.push((reference, nested));
+        }
+
+        while let Some((dependent, references)) = pending.pop() {
+            for reference in references {
+                dep_map
+                    .entry(reference.clone())
+                    .or_insert_with(HashSet::new)
+                    .insert(dependent.clone());
+                if !visited.insert(reference.clone()) {
+                    continue;
                 }
+                lookup_count += 1;
+                let glyph = if let Some(ref index) = glyph_index {
+                    index.get(reference.as_str()).copied()
+                } else if lookup_count >= COMPONENT_DEP_INDEX_THRESHOLD {
+                    let index = glyph_index
+                        .insert(font.glyphs.iter().map(|g| (g.name.as_str(), g)).collect());
+                    index.get(reference.as_str()).copied()
+                } else {
+                    font.glyphs.get(reference.as_str())
+                };
+                if let Some(glyph) = glyph {
+                    let nested = component_references(
+                        glyph
+                            .layers
+                            .iter()
+                            .filter(|layer| !layer.is_background)
+                            .flat_map(|layer| layer.shapes.iter()),
+                    );
+                    if !nested.is_empty() {
+                        pending.push((reference, nested));
+                    }
+                }
+            }
+        }
+        dep_map.len() > MAX_COMPONENT_DEPENDENTS_BASES
+    };
+    // CW-142: Prune evicted dependents when `COMPONENT_DEPENDENTS` exceeds cap,
+    // acquiring cache locks sequentially (CW-05 non-nested mutex discipline).
+    if needs_prune {
+        let mut live: HashSet<String> = HashSet::new();
+        if let Some(c) = crate::lock_unpoisoned(&OUTLINE_CACHE).as_ref() {
+            live.extend(c.results.keys().cloned());
+        }
+        if let Some(c) = crate::lock_unpoisoned(&OVERVIEW_BINARY_CACHE).as_ref() {
+            live.extend(c.records.keys().cloned());
+        }
+        if let Some(c) = crate::lock_unpoisoned(&LAYER_CACHE).as_ref() {
+            live.extend(c.layers.keys().cloned());
+        }
+        let mut deps = crate::lock_unpoisoned(&COMPONENT_DEPENDENTS);
+        if let Some(ref mut dep_map) = *deps {
+            dep_map.retain(|_, dependents| {
+                dependents.retain(|d| live.contains(d));
+                !dependents.is_empty()
+            });
+            if dep_map.len() > MAX_COMPONENT_DEPENDENTS_BASES {
+                dep_map.clear();
             }
         }
     }

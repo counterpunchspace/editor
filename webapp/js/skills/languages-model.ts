@@ -412,13 +412,6 @@ export const CYRILLIC_TRADS: Record<CyrillicTradKey, CyrillicTradDef> = {
     }
 };
 
-export const CYRILLIC_TRAD_OF: Record<string, CyrillicTradKey> = {
-    bul_Cyrl: 'bulgarian',
-    srp_Cyrl: 'serbian',
-    bos_Cyrl: 'serbian',
-    mkd_Cyrl: 'macedonian'
-};
-
 const BULGARIAN_UPRIGHT_CYRILLIC = [
     've-cy', 'ghe-cy', 'de-cy', 'zhe-cy', 'ze-cy', 'ii-cy', 'ka-cy',
     'el-cy', 'pe-cy', 'te-cy', 'tse-cy', 'sha-cy', 'shcha-cy', 'yu-cy'

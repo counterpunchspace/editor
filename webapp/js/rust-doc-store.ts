@@ -977,7 +977,9 @@ const CACHED_SMALL_META_KEYS = new Set([
     'date',
     'format_specific',
     'glyphOrder',
-    'codepointIndex'
+    'codepointIndex',
+    'first_kern_groups',
+    'second_kern_groups'
 ]);
 
 function readCachedMetaField(

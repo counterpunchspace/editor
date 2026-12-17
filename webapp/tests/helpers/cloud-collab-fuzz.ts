@@ -592,7 +592,7 @@ export async function loadFuzzFont(page: Page, familyName: string) {
             );
         },
         fontPath,
-        { timeout: 30000 }
+        { timeout: 30000, polling: 25 }
     );
     await waitForAutomaticComposites(page);
 }
@@ -609,7 +609,7 @@ export async function waitForAutomaticComposites(page: Page) {
             );
         },
         FUZZ_COMPOSITES,
-        { timeout: 30000 }
+        { timeout: 30000, polling: 25 }
     );
 }
 
@@ -727,7 +727,7 @@ export async function loadCatalogGlyphs(page: Page): Promise<string[]> {
             return !plugin || plugin.connectionStatus === 'connected';
         },
         undefined,
-        { timeout: 60000 }
+        { timeout: 60000, polling: 25 }
     );
     return page.evaluate(async (text) => {
         const w = window as any;
