@@ -25463,7 +25463,8 @@ test.describe('cloud collaboration fuzz', () => {
                         .catch(() => {});
                 }
                 // FH-57: Test in-place viewer → editor promotion without sign-out
-                // (requestCredentialRefresh with editor JWT clears read-only & restores idle outbox).
+                // (CT-63: initial viewer lifecycle `{ kind: 'active', writeAccess: 'writable' }`
+                // with viewer token → `_fetchFreshCredentials()` with editor JWT clears read-only).
                 const inPlacePromotion = await o2Page.evaluate(async () => {
                     const w = window as any;
                     const plugin = w.cloudPlugin;
@@ -25471,28 +25472,36 @@ test.describe('cloud collaboration fuzz', () => {
                     if (!session) return null;
                     session._transitionSessionLifecycle?.({
                         kind: 'active',
-                        writeAccess: 'read-only'
+                        writeAccess: 'writable'
                     });
                     plugin?._syncEngineReadOnly?.();
                     const readOnlyBefore = Boolean(
                         w.patchSyncEngine?.isReadOnly
                     );
-                    await session.requestCredentialRefresh?.();
+                    const refreshed = Boolean(
+                        await session._fetchFreshCredentials?.()
+                    );
+                    const coreAdapter = session._adapters?.get?.('font-core');
                     return {
                         readOnlyBefore,
+                        refreshed,
                         readOnlyAfter: Boolean(w.patchSyncEngine?.isReadOnly),
                         outboundKind:
-                            session.outboundQueueState?.kind ?? null
+                            coreAdapter?.outboundQueueState?.kind ?? null
                     };
                 });
                 if (inPlacePromotion) {
                     expect(
                         inPlacePromotion.readOnlyBefore,
-                        'FH-57: O2 entered read-only state before in-place viewer→editor refresh'
+                        'FH-57: O2 stayed read-only with viewer JWT before in-place refresh'
+                    ).toBe(true);
+                    expect(
+                        inPlacePromotion.refreshed,
+                        'FH-57: in-place _fetchFreshCredentials() succeeded'
                     ).toBe(true);
                     expect(
                         inPlacePromotion.readOnlyAfter,
-                        'FH-57: in-place requestCredentialRefresh with editor JWT cleared read-only'
+                        'FH-57: in-place _fetchFreshCredentials with editor JWT cleared read-only'
                     ).toBe(false);
                     expect(
                         inPlacePromotion.outboundKind,
