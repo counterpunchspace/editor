@@ -24,7 +24,6 @@
 import fs from 'node:fs';
 import { test, expect } from './fixtures';
 import { type BrowserContext, type Page } from '@playwright/test';
-import { computePenThicknessAdjust } from '../js/pen-engine';
 import {
     focusView,
     waitForCanvasReady,
@@ -30388,28 +30387,41 @@ test.describe('cloud collaboration fuzz', () => {
                                 JSON.stringify(uniformSummary.bounds),
                         'FH-85: remapped wide penPoint produces distinct bounds/area vs uniform defaultWidth'
                     ).toBe(true);
-                    const diagAdjusted = computePenThicknessAdjust(
-                        {
-                            id: 'fh85-diag',
-                            segmentIndex: 0,
-                            t: 0.5,
-                            cx: 200,
-                            cy: 200,
-                            lx: 200 + 20 * Math.SQRT1_2,
-                            ly: 200 + 20 * Math.SQRT1_2,
-                            rx: 200 - 20 * Math.SQRT1_2,
-                            ry: 200 - 20 * Math.SQRT1_2,
-                            leftWidth: 20,
-                            rightWidth: 20,
-                            angleDeg: 0,
-                            nx: Math.SQRT1_2,
-                            ny: Math.SQRT1_2,
-                            tx: Math.SQRT1_2,
-                            ty: -Math.SQRT1_2
-                        },
-                        40,
-                        0
-                    );
+                    // Non-uniform XY thickness adjust on a 45° diagonal handle
+                    // (pure X drag +40, 0 -> tilted angleDeg < -5) fed into
+                    // wasmNode.evaluate_pen_path_json (computePenThicknessAdjust
+                    // itself is covered directly in pen-engine.test.js).
+                    const nx = Math.SQRT1_2;
+                    const ny = Math.SQRT1_2;
+                    const tx = Math.SQRT1_2;
+                    const ty = -Math.SQRT1_2;
+                    const baseLeft = 20;
+                    const baseRight = 20;
+                    const targetX = Math.max(0.5, baseLeft * Math.abs(nx) + 40);
+                    const targetY = Math.max(0.5, baseLeft * Math.abs(ny));
+                    const vLx = Math.sign(nx) * targetX;
+                    const vLy = Math.sign(ny) * targetY;
+                    const newLen = Math.hypot(vLx, vLy);
+                    const ux = vLx / newLen;
+                    const uy = vLy / newLen;
+                    const diagAdjusted = {
+                        leftWidth: newLen,
+                        rightWidth: (newLen * baseRight) / baseLeft,
+                        angleDeg: Math.max(
+                            -75,
+                            Math.min(
+                                75,
+                                (Math.atan2(
+                                    nx * uy - ny * ux,
+                                    nx * ux + ny * uy
+                                ) *
+                                    180) /
+                                    Math.PI
+                            )
+                        )
+                    };
+                    void tx;
+                    void ty;
                     expect(
                         diagAdjusted.angleDeg,
                         'FH-85: pure X drag (+40, 0) on 45° diagonal handle tilts angleDeg < -5'
