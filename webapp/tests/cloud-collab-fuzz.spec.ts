@@ -29828,11 +29828,28 @@ test.describe('cloud collaboration fuzz', () => {
                                     defaultWidth: number,
                                     midW: number
                                 ) => {
+                                    // Keep the temporary Pen skeleton inside n's existing
+                                    // x-bounds so n's LSB/RSB metrics keys (=l / =n) stay intact.
+                                    const bb = drawing.getBoundingBox?.();
+                                    const x0 = bb
+                                        ? Math.round(
+                                              bb.xMin +
+                                                  (bb.xMax - bb.xMin) * 0.3
+                                          )
+                                        : 200;
+                                    const x3 = bb
+                                        ? Math.round(
+                                              bb.xMin +
+                                                  (bb.xMax - bb.xMin) * 0.7
+                                          )
+                                        : 340;
+                                    const x1 = Math.round(x0 + (x3 - x0) * 0.3);
+                                    const x2 = Math.round(x0 + (x3 - x0) * 0.7);
                                     const penPath = drawing.addPath(false);
-                                    penPath.appendNode(90, 90, 'Move');
-                                    penPath.appendNode(160, 340, 'OffCurve');
-                                    penPath.appendNode(290, 340, 'OffCurve');
-                                    penPath.appendNode(360, 90, 'Curve');
+                                    penPath.appendNode(x0, 120, 'Move');
+                                    penPath.appendNode(x1, 320, 'OffCurve');
+                                    penPath.appendNode(x2, 320, 'OffCurve');
+                                    penPath.appendNode(x3, 120, 'Curve');
                                     const penData = {
                                         version: 1,
                                         defaultWidth,
