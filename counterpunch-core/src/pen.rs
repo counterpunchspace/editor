@@ -43,6 +43,8 @@ pub struct PenPointInput {
     pub right_width: f64,
     #[serde(default)]
     pub angle_deg: f64,
+    #[serde(default)]
+    pub last_pos: Option<[f64; 2]>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -512,6 +514,29 @@ fn reverse_cubic(c: CubicBez) -> CubicBez {
     CubicBez::new(c.p3, c.p2, c.p1, c.p0)
 }
 
+fn reverse_cubic_chain(cubics: Vec<CubicBez>) -> Vec<CubicBez> {
+    cubics.into_iter().rev().map(reverse_cubic).collect()
+}
+
+/// Exact signed area of a closed chain of cubic Bézier segments using Green’s theorem.
+/// Positive = counter-clockwise (Babelfont/PostScript outer contour convention).
+fn cubic_chain_signed_area(cubics: &[CubicBez]) -> f64 {
+    let mut area2 = 0.0;
+    for c in cubics {
+        let (x0, y0) = (c.p0.x, c.p0.y);
+        let (x1, y1) = (c.p1.x, c.p1.y);
+        let (x2, y2) = (c.p2.x, c.p2.y);
+        let (x3, y3) = (c.p3.x, c.p3.y);
+        area2 += (3.0 * (x0 * (2.0 * y1 + y2)
+            + x1 * (-2.0 * y0 + y2 + y3)
+            + x2 * (-y0 - y1 + 2.0 * y3)
+            + x3 * (-y1 - 2.0 * y2))
+            + 10.0 * (x0 * y3 - x3 * y0))
+            / 20.0;
+    }
+    area2 * 0.5
+}
+
 fn line_cubic(a: Point, b: Point) -> CubicBez {
     CubicBez::new(a, a.lerp(b, 1.0 / 3.0), a.lerp(b, 2.0 / 3.0), b)
 }
@@ -729,6 +754,81 @@ fn evaluate_handle_at(
     })
 }
 
+/// Intersect ray `origin + d * dir` (`d >= 0`) with a single `CubicBez`,
+/// returning the positive ray distance `d` whose curve parameter is closest to `u_guess`.
+fn ray_intersect_cubic_distance(
+    origin: Point,
+    dir: Vec2,
+    cubic: &CubicBez,
+    u_guess: f64,
+) -> Option<f64> {
+    let perp = Vec2::new(-dir.y, dir.x);
+    let eval_f = |u: f64| -> f64 { (cubic.eval(u) - origin).dot(perp) };
+
+    const STEPS: usize = 32;
+    let mut best: Option<(f64, f64)> = None; // (|u - u_guess|, d)
+    let mut prev_u = 0.0;
+    let mut prev_f = eval_f(0.0);
+
+    for i in 1..=STEPS {
+        let cur_u = i as f64 / STEPS as f64;
+        let cur_f = eval_f(cur_u);
+        if prev_f.abs() < 1e-9 || (prev_f <= 0.0 && cur_f >= 0.0) || (prev_f >= 0.0 && cur_f <= 0.0)
+        {
+            let mut a = prev_u;
+            let mut b = cur_u;
+            let mut fa = prev_f;
+            if fa.abs() < 1e-9 {
+                b = a;
+            } else {
+                for _ in 0..24 {
+                    let m = 0.5 * (a + b);
+                    let fm = eval_f(m);
+                    if (fa <= 0.0 && fm <= 0.0) || (fa >= 0.0 && fm >= 0.0) {
+                        a = m;
+                        fa = fm;
+                    } else {
+                        b = m;
+                    }
+                }
+            }
+            let u_root = 0.5 * (a + b);
+            let d = (cubic.eval(u_root) - origin).dot(dir);
+            if d >= -1e-4 {
+                let d_clamped = d.max(0.0);
+                let score = (u_root - u_guess).abs();
+                if best.is_none_or(|(best_score, _)| score < best_score) {
+                    best = Some((score, d_clamped));
+                }
+            }
+        }
+        prev_u = cur_u;
+        prev_f = cur_f;
+    }
+
+    best.map(|(_, d)| d)
+}
+
+/// Fallback ray intersection across a chain of offset cubics (used when a tilted
+/// pen ray crosses just past the local sub-segment into a neighboring cubic).
+fn ray_intersect_chain_distance(
+    origin: Point,
+    dir: Vec2,
+    cubics: &[CubicBez],
+    expected_d: f64,
+) -> Option<f64> {
+    let mut best: Option<(f64, f64)> = None; // (|d - expected_d|, d)
+    for c in cubics {
+        if let Some(d) = ray_intersect_cubic_distance(origin, dir, c, 0.5) {
+            let err = (d - expected_d).abs();
+            if best.is_none_or(|(best_err, _)| err < best_err) {
+                best = Some((err, d));
+            }
+        }
+    }
+    best.map(|(_, d)| d)
+}
+
 /// Evaluate a pen path into materialized contours, evaluated handles, and optional preview.
 pub fn evaluate_pen_path(input: &PenEvalInput) -> PenEvalOutput {
     let segs = parse_skeleton_segments(&input.nodes, input.closed);
@@ -772,24 +872,6 @@ pub fn evaluate_pen_path(input: &PenEvalInput) -> PenEvalOutput {
         }
     }
 
-    let preview = input.preview_query.as_ref().and_then(|q| {
-        if q.segment_index >= segs.len() {
-            return None;
-        }
-        let tc = q.t.clamp(0.0, 1.0);
-        let s = seg_starts[q.segment_index] + luts[q.segment_index].s_of_t(tc);
-        let prof = profile.eval_sample(s);
-        evaluate_handle_at(
-            "__preview__".to_string(),
-            q.segment_index,
-            tc,
-            prof.left_width,
-            prof.right_width,
-            prof.angle_rad.to_degrees(),
-            &segs,
-        )
-    });
-
     let mut seg_splits: Vec<Vec<f64>> = vec![vec![0.0, 1.0]; segs.len()];
     for p in &input.pen_points {
         if p.segment_index < segs.len() {
@@ -806,6 +888,7 @@ pub fn evaluate_pen_path(input: &PenEvalInput) -> PenEvalOutput {
 
     let mut left_cubics: Vec<CubicBez> = Vec::new();
     let mut right_cubics: Vec<CubicBez> = Vec::new();
+    let mut preview_sub_cubics: Option<(CubicBez, CubicBez, f64)> = None;
 
     for (seg_idx, seg) in segs.iter().enumerate() {
         let splits = &seg_splits[seg_idx];
@@ -838,37 +921,108 @@ pub fn evaluate_pen_path(input: &PenEvalInput) -> PenEvalOutput {
             let r0 = p0 - d0 * st0.right_width;
             let r3 = p3 - d1 * st1.right_width;
 
-            seg_left.push(offset_subsegment_xy_scale(&sub, l0, l3));
-            seg_right.push(offset_subsegment_xy_scale(&sub, r0, r3));
+            let lc = offset_subsegment_xy_scale(&sub, l0, l3);
+            let rc = offset_subsegment_xy_scale(&sub, r0, r3);
+
+            if let Some(q) = &input.preview_query {
+                if q.segment_index == seg_idx && preview_sub_cubics.is_none() {
+                    let tc = q.t.clamp(0.0, 1.0);
+                    if tc >= t0 - 1e-6 && tc <= t1 + 1e-6 {
+                        let u_guess = ((tc - t0) / (t1 - t0).max(1e-6)).clamp(0.0, 1.0);
+                        preview_sub_cubics = Some((lc, rc, u_guess));
+                    }
+                }
+            }
+
+            seg_left.push(lc);
+            seg_right.push(rc);
         }
         append_joined_cubics(&mut left_cubics, seg_left);
         append_joined_cubics(&mut right_cubics, seg_right);
     }
 
+    // Fit preview pen point directly to the actual rendered left/right offset outlines
+    // along the interpolated pen ray so freely added pen points stay locked to the outline.
+    let preview = input.preview_query.as_ref().and_then(|q| {
+        if q.segment_index >= segs.len() {
+            return None;
+        }
+        let tc = q.t.clamp(0.0, 1.0);
+        let s = seg_starts[q.segment_index] + luts[q.segment_index].s_of_t(tc);
+        let prof = profile.eval_sample(s);
+        let seg = &segs[q.segment_index];
+        let origin = seg.eval(tc);
+        let tan = seg_unit_tangent(seg, tc);
+        let normal = Vec2::new(-tan.y, tan.x);
+        let dir = rotate_vec(normal, prof.angle_rad);
+
+        let left_width = preview_sub_cubics
+            .and_then(|(lc, _, u_guess)| ray_intersect_cubic_distance(origin, dir, &lc, u_guess))
+            .or_else(|| ray_intersect_chain_distance(origin, dir, &left_cubics, prof.left_width))
+            .unwrap_or(prof.left_width);
+        let right_width = preview_sub_cubics
+            .and_then(|(_, rc, u_guess)| ray_intersect_cubic_distance(origin, -dir, &rc, u_guess))
+            .or_else(|| ray_intersect_chain_distance(origin, -dir, &right_cubics, prof.right_width))
+            .unwrap_or(prof.right_width);
+
+        evaluate_handle_at(
+            "__preview__".to_string(),
+            q.segment_index,
+            tc,
+            left_width,
+            right_width,
+            prof.angle_rad.to_degrees(),
+            &segs,
+        )
+    });
+
     let mut contours = Vec::new();
     if input.closed {
-        if let Some(c_left) = cubics_to_closed_contour(left_cubics) {
-            contours.push(c_left);
+        let left_area = cubic_chain_signed_area(&left_cubics);
+        let right_area = cubic_chain_signed_area(&right_cubics);
+        let (outer, inner) = if left_area.abs() >= right_area.abs() {
+            (left_cubics, right_cubics)
+        } else {
+            (right_cubics, left_cubics)
+        };
+        // Babelfont/PostScript convention: outer contour CCW (area > 0), inner CW (area < 0).
+        let outer = if cubic_chain_signed_area(&outer) < 0.0 {
+            reverse_cubic_chain(outer)
+        } else {
+            outer
+        };
+        let inner = if cubic_chain_signed_area(&inner) > 0.0 {
+            reverse_cubic_chain(inner)
+        } else {
+            inner
+        };
+        if let Some(c_outer) = cubics_to_closed_contour(outer) {
+            contours.push(c_outer);
         }
-        let rev_right: Vec<CubicBez> = right_cubics.into_iter().rev().map(reverse_cubic).collect();
-        if let Some(c_right) = cubics_to_closed_contour(rev_right) {
-            contours.push(c_right);
+        if let Some(c_inner) = cubics_to_closed_contour(inner) {
+            contours.push(c_inner);
         }
     } else if !left_cubics.is_empty() && !right_cubics.is_empty() {
         let mut combined = Vec::with_capacity(left_cubics.len() + right_cubics.len() + 2);
-        let l_end = left_cubics.last().unwrap().p3;
         let r_end = right_cubics.last().unwrap().p3;
-        let r_start = right_cubics[0].p0;
+        let l_end = left_cubics.last().unwrap().p3;
         let l_start = left_cubics[0].p0;
+        let r_start = right_cubics[0].p0;
 
-        combined.extend(left_cubics);
-        if l_end.distance(r_end) > 1e-3 {
-            combined.push(line_cubic(l_end, r_end));
+        // Right side forward + end cap + left side reversed + start cap is naturally CCW.
+        combined.extend(right_cubics);
+        if r_end.distance(l_end) > 1e-3 {
+            combined.push(line_cubic(r_end, l_end));
         }
-        combined.extend(right_cubics.into_iter().rev().map(reverse_cubic));
-        if r_start.distance(l_start) > 1e-3 {
-            combined.push(line_cubic(r_start, l_start));
+        combined.extend(reverse_cubic_chain(left_cubics));
+        if l_start.distance(r_start) > 1e-3 {
+            combined.push(line_cubic(l_start, r_start));
         }
+        let combined = if cubic_chain_signed_area(&combined) < 0.0 {
+            reverse_cubic_chain(combined)
+        } else {
+            combined
+        };
         if let Some(c) = cubics_to_closed_contour(combined) {
             contours.push(c);
         }
@@ -890,7 +1044,88 @@ struct StoredPathPenData {
     #[serde(default = "default_pen_width")]
     default_width: f64,
     #[serde(default)]
+    segment_count: Option<usize>,
+    #[serde(default)]
     pen_points: Vec<PenPointInput>,
+}
+
+/// Remap pen points via `last_pos` if a structural skeleton edit changed the segment count
+/// (mirrors `pen-engine.ts::resolveEffectivePenPoints` so Rust compilation & metrics stay in sync).
+fn resolve_stored_pen_points(
+    nodes: &[PenSkeletonNode],
+    closed: bool,
+    stored: StoredPathPenData,
+) -> (f64, Vec<PenPointInput>) {
+    let segs = parse_skeleton_segments(nodes, closed);
+    if segs.is_empty() {
+        return (stored.default_width, stored.pen_points);
+    }
+    let needs_remap = stored
+        .segment_count
+        .is_some_and(|sc| sc != segs.len());
+    if !needs_remap {
+        return (stored.default_width, stored.pen_points);
+    }
+
+    let remapped = stored
+        .pen_points
+        .into_iter()
+        .map(|mut p| {
+            if let Some([lx, ly]) = p.last_pos {
+                let target = Point::new(lx, ly);
+                let mut best_seg = 0usize;
+                let mut best_t = 0.0f64;
+                let mut best_dist = f64::INFINITY;
+                for (si, seg) in segs.iter().enumerate() {
+                    const SAMPLES: usize = 24;
+                    let mut seg_best_t = 0.0;
+                    let mut seg_best_d = f64::INFINITY;
+                    for i in 0..=SAMPLES {
+                        let t = i as f64 / SAMPLES as f64;
+                        let d = seg.eval(t).distance(target);
+                        if d < seg_best_d {
+                            seg_best_d = d;
+                            seg_best_t = t;
+                        }
+                    }
+                    let mut lo = (seg_best_t - 1.0 / SAMPLES as f64).max(0.0);
+                    let mut hi = (seg_best_t + 1.0 / SAMPLES as f64).min(1.0);
+                    for _ in 0..10 {
+                        let t1 = lo + (hi - lo) / 3.0;
+                        let t2 = hi - (hi - lo) / 3.0;
+                        let d1 = seg.eval(t1).distance(target);
+                        let d2 = seg.eval(t2).distance(target);
+                        if d1 < d2 {
+                            hi = t2;
+                            if d1 < seg_best_d {
+                                seg_best_d = d1;
+                                seg_best_t = t1;
+                            }
+                        } else {
+                            lo = t1;
+                            if d2 < seg_best_d {
+                                seg_best_d = d2;
+                                seg_best_t = t2;
+                            }
+                        }
+                    }
+                    if seg_best_d < best_dist {
+                        best_dist = seg_best_d;
+                        best_seg = si;
+                        best_t = seg_best_t;
+                    }
+                }
+                p.segment_index = best_seg;
+                p.t = best_t;
+            } else {
+                p.segment_index = p.segment_index.min(segs.len() - 1);
+                p.t = p.t.clamp(0.0, 1.0);
+            }
+            p
+        })
+        .collect();
+
+    (stored.default_width, remapped)
 }
 
 fn default_pen_width() -> f64 {
@@ -944,19 +1179,21 @@ pub fn expand_pen_path(path: &babelfont::Path) -> Option<Vec<babelfont::Path>> {
     if path.nodes.len() < 2 {
         return Some(Vec::new());
     }
+    let nodes: Vec<PenSkeletonNode> = path
+        .nodes
+        .iter()
+        .map(|n| PenSkeletonNode {
+            x: n.x,
+            y: n.y,
+            nodetype: babelfont_nodetype_str(n.nodetype).to_string(),
+        })
+        .collect();
+    let (default_width, pen_points) = resolve_stored_pen_points(&nodes, path.closed, stored);
     let input = PenEvalInput {
-        nodes: path
-            .nodes
-            .iter()
-            .map(|n| PenSkeletonNode {
-                x: n.x,
-                y: n.y,
-                nodetype: babelfont_nodetype_str(n.nodetype).to_string(),
-            })
-            .collect(),
+        nodes,
         closed: path.closed,
-        default_width: stored.default_width,
-        pen_points: stored.pen_points,
+        default_width,
+        pen_points,
         preview_query: None,
     };
     let output = evaluate_pen_path(&input);
@@ -1015,11 +1252,12 @@ pub fn expand_pen_path_json_value(path_obj: &serde_json::Value) -> Option<Vec<Pe
             .to_string();
         nodes.push(PenSkeletonNode { x, y, nodetype });
     }
+    let (default_width, pen_points) = resolve_stored_pen_points(&nodes, closed, stored);
     let output = evaluate_pen_path(&PenEvalInput {
         nodes,
         closed,
-        default_width: stored.default_width,
-        pen_points: stored.pen_points,
+        default_width,
+        pen_points,
         preview_query: None,
     });
     Some(output.contours)
@@ -1084,7 +1322,7 @@ mod tests {
                     t: 0.0,
                     left_width: 40.0,
                     right_width: 40.0,
-                    angle_deg: 0.0,
+                    angle_deg: 0.0, last_pos: None,
                 },
                 PenPointInput {
                     id: "p1".into(),
@@ -1092,7 +1330,7 @@ mod tests {
                     t: 1.0,
                     left_width: 40.0,
                     right_width: 40.0,
-                    angle_deg: 0.0,
+                    angle_deg: 0.0, last_pos: None,
                 },
             ],
             preview_query: None,
@@ -1132,8 +1370,8 @@ mod tests {
             }
         }
         let prev = out.preview.expect("preview should be returned");
-        assert!((prev.left_width - 40.0).abs() < 1e-3);
-        assert!((prev.right_width - 40.0).abs() < 1e-3);
+        assert!((prev.left_width - 40.0).abs() < 0.25);
+        assert!((prev.right_width - 40.0).abs() < 0.25);
     }
 
     #[test]
@@ -1155,9 +1393,9 @@ mod tests {
             closed: false,
             default_width: 80.0,
             pen_points: vec![
-                PenPointInput { id: "p0".into(), segment_index: 0, t: 0.0, left_width: 20.0, right_width: 20.0, angle_deg: 0.0 },
-                PenPointInput { id: "p1".into(), segment_index: 1, t: 0.0, left_width: 50.0, right_width: 50.0, angle_deg: -35.0 },
-                PenPointInput { id: "p2".into(), segment_index: 1, t: 1.0, left_width: 30.0, right_width: 30.0, angle_deg: 15.0 },
+                PenPointInput { id: "p0".into(), segment_index: 0, t: 0.0, left_width: 20.0, right_width: 20.0, angle_deg: 0.0 , last_pos: None},
+                PenPointInput { id: "p1".into(), segment_index: 1, t: 0.0, left_width: 50.0, right_width: 50.0, angle_deg: -35.0 , last_pos: None},
+                PenPointInput { id: "p2".into(), segment_index: 1, t: 1.0, left_width: 30.0, right_width: 30.0, angle_deg: 15.0 , last_pos: None},
             ],
             preview_query: None,
         });
@@ -1215,7 +1453,7 @@ mod tests {
                 t: 0.0,
                 left_width: 40.0,
                 right_width: 40.0,
-                angle_deg: 0.0,
+                angle_deg: 0.0, last_pos: None,
             },
             PenPointInput {
                 id: "p1".into(),
@@ -1223,7 +1461,7 @@ mod tests {
                 t: 1.0,
                 left_width: 40.0 / 30.0_f64.to_radians().cos(),
                 right_width: 40.0 / 30.0_f64.to_radians().cos(),
-                angle_deg: 30.0,
+                angle_deg: 30.0, last_pos: None,
             },
         ];
         let out1 = evaluate_pen_path(&PenEvalInput {
@@ -1268,10 +1506,10 @@ mod tests {
                 closed: false,
                 default_width: 85.0,
                 pen_points: vec![
-                    PenPointInput { id: "p6".into(), segment_index: 0, t: 0.0, left_width: 23.12, right_width: 23.12, angle_deg: -26.09 },
-                    PenPointInput { id: "p7".into(), segment_index: 1, t: 0.1272, left_width: 45.31, right_width: 46.32, angle_deg: 9.01 },
-                    PenPointInput { id: "p8".into(), segment_index: 1, t: 0.9335, left_width: 44.46, right_width: 44.46, angle_deg: -19.48 },
-                    PenPointInput { id: "p9".into(), segment_index: 2, t: 1.0, left_width: 29.94, right_width: 29.94, angle_deg: -60.77 },
+                    PenPointInput { id: "p6".into(), segment_index: 0, t: 0.0, left_width: 23.12, right_width: 23.12, angle_deg: -26.09 , last_pos: None},
+                    PenPointInput { id: "p7".into(), segment_index: 1, t: 0.1272, left_width: 45.31, right_width: 46.32, angle_deg: 9.01 , last_pos: None},
+                    PenPointInput { id: "p8".into(), segment_index: 1, t: 0.9335, left_width: 44.46, right_width: 44.46, angle_deg: -19.48 , last_pos: None},
+                    PenPointInput { id: "p9".into(), segment_index: 2, t: 1.0, left_width: 29.94, right_width: 29.94, angle_deg: -60.77 , last_pos: None},
                 ],
                 preview_query: None,
             });
@@ -1362,6 +1600,60 @@ mod tests {
             if let Err(e) = compile_materialized_font(font, &CompileRequest::default()) {
                 panic!("fontc compile failed at dx={}: {:?}", dx, e);
             }
+        }
+    }
+
+    #[test]
+    fn preview_pen_point_on_curved_bowl_lands_on_actual_outline() {
+        let bowl = vec![
+            PenSkeletonNode { x: 444.17, y: 302.29, nodetype: "Line".into() },
+            PenSkeletonNode { x: 322.17, y: 256.29, nodetype: "OffCurve".into() },
+            PenSkeletonNode { x: 126.45, y: 244.09, nodetype: "OffCurve".into() },
+            PenSkeletonNode { x: 126.45, y: 119.70, nodetype: "Curve".into() },
+            PenSkeletonNode { x: 126.45, y: 48.20, nodetype: "OffCurve".into() },
+            PenSkeletonNode { x: 189.11, y: 23.08, nodetype: "OffCurve".into() },
+            PenSkeletonNode { x: 252.55, y: 23.08, nodetype: "Curve".into() },
+        ];
+        let pen_pts = vec![
+            PenPointInput { id: "p0".into(), segment_index: 0, t: 0.0, left_width: 23.1, right_width: 23.1, angle_deg: -26.0 , last_pos: None},
+            PenPointInput { id: "p1".into(), segment_index: 1, t: 0.0, left_width: 50.0, right_width: 51.0, angle_deg: 23.4 , last_pos: None},
+            PenPointInput { id: "p2".into(), segment_index: 1, t: 1.0, left_width: 44.5, right_width: 44.5, angle_deg: -19.5 , last_pos: None},
+        ];
+
+        for &(seg_idx, t) in &[(0usize, 0.5), (1usize, 0.35), (1usize, 0.7)] {
+            let out = evaluate_pen_path(&PenEvalInput {
+                nodes: bowl.clone(),
+                closed: false,
+                default_width: 85.0,
+                pen_points: pen_pts.clone(),
+                preview_query: Some(PenPreviewQuery { segment_index: seg_idx, t }),
+            });
+            let prev = out.preview.expect("preview should be returned");
+            // Parse the output contour's cubics and verify both (lx, ly) and (rx, ry) sit on it
+            let out_segs = parse_skeleton_segments(
+                &out.contours[0]
+                    .nodes
+                    .iter()
+                    .map(|n| PenSkeletonNode { x: n.x, y: n.y, nodetype: n.nodetype.clone() })
+                    .collect::<Vec<_>>(),
+                true,
+            );
+            let min_dist_to_outline = |pt: Point| -> f64 {
+                let mut best = f64::INFINITY;
+                for s in &out_segs {
+                    for k in 0..=1000 {
+                        let d = s.eval(k as f64 / 1000.0).distance(pt);
+                        if d < best {
+                            best = d;
+                        }
+                    }
+                }
+                best
+            };
+            let dl = min_dist_to_outline(Point::new(prev.lx, prev.ly));
+            let dr = min_dist_to_outline(Point::new(prev.rx, prev.ry));
+            assert!(dl < 0.25, "preview left handle ({}, {}) off outline by {} at seg={} t={}", prev.lx, prev.ly, dl, seg_idx, t);
+            assert!(dr < 0.25, "preview right handle ({}, {}) off outline by {} at seg={} t={}", prev.rx, prev.ry, dr, seg_idx, t);
         }
     }
 }
