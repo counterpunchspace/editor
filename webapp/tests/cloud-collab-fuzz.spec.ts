@@ -23107,8 +23107,21 @@ test.describe('cloud collaboration fuzz', () => {
                                 ({ name, docId }) => {
                                     const w = window as any;
                                     const bridge = w.patchSyncEngine;
-                                    const svBefore: Uint8Array =
-                                        bridge.encodeStateVector(docId);
+                                    let capturedDelta: Uint8Array | null = null;
+                                    const unsub = bridge.onCommittedChange?.(
+                                        (_entries: unknown, meta: any) => {
+                                            if (
+                                                meta?.origin === 'local' &&
+                                                meta?.documentId === docId &&
+                                                meta?.update instanceof
+                                                    Uint8Array
+                                            ) {
+                                                capturedDelta = new Uint8Array(
+                                                    meta.update
+                                                );
+                                            }
+                                        }
+                                    );
                                     const m1 = w.currentFontModel
                                         ?.findGlyph?.(name)
                                         ?.findDrawingById?.('M1');
@@ -23126,12 +23139,10 @@ test.describe('cloud collaboration fuzz', () => {
                                     } finally {
                                         bridge.endTransaction();
                                         bridge._cloudHold?.flushAll?.();
+                                        unsub?.();
                                     }
                                     const delta: Uint8Array =
-                                        bridge.encodeStateAsUpdate(
-                                            docId,
-                                            svBefore
-                                        );
+                                        capturedDelta ?? new Uint8Array();
                                     return {
                                         deltaBytes: Array.from(delta),
                                         iWindowId: String(
