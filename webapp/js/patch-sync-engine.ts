@@ -1557,11 +1557,14 @@ export function estimateValueApproxBytes(
     return 96 + Math.round((sampledBytes / sampledCount) * keyCount);
 }
 
-function getChangeLogEntryApproxBytes(entry: ChangeLogEntry): number {
+function getChangeLogEntryApproxBytes(
+    entry: ChangeLogEntry,
+    isSubEntry: boolean = false
+): number {
     const cached = changeLogEntryApproxBytesCache.get(entry);
     if (cached !== undefined) return cached;
     let total =
-        1024 +
+        (isSubEntry ? 128 : 512) +
         (entry.path?.length ?? 0) * 2 +
         (entry.transactionLabel?.length ?? 0) * 2 +
         (entry.glyphRenames?.length ?? 0) * 128 +
@@ -1582,7 +1585,7 @@ function getChangeLogEntryApproxBytes(entry: ChangeLogEntry): number {
     }
     if (entry.semanticChangeLogEntries?.length) {
         for (const sub of entry.semanticChangeLogEntries) {
-            total += getChangeLogEntryApproxBytes(sub);
+            total += getChangeLogEntryApproxBytes(sub, true);
         }
     }
     changeLogEntryApproxBytesCache.set(entry, total);
@@ -20981,8 +20984,8 @@ export class PatchSyncEngine {
         const MAX_CHANGE_LOG_BYTES =
             typeof window !== 'undefined' &&
             window.windowRole?.isLinkedWindow?.() === true
-                ? 512 * 1024
-                : 1 * 1024 * 1024;
+                ? 768 * 1024
+                : Math.round(1.5 * 1024 * 1024);
         if (
             this._changeLog.length <= MAX_CHANGE_LOG_ITEMS &&
             this._changeLogApproxBytes <= MAX_CHANGE_LOG_BYTES
