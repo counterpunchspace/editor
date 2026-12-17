@@ -6530,17 +6530,15 @@ class FontManager {
                     glyphRenames.length > 0 ||
                     !documentId ||
                     !documentId.startsWith('glyph:');
+                // Kerning & kerning-group edits can shift auto-aligned ligature
+                // widths/positions (e.g. a_o), so only feature-code / cache-neutral
+                // meta edits safely preserve COMPILED_OUTLINE_CACHE.
                 const isOutlinePreservingMeta =
                     metaChanged &&
                     glyphRenames.length === 0 &&
                     nonGlyphChangeHints.length > 0 &&
                     nonGlyphChangeHints.every(
-                        (h) =>
-                            h === 'kerning' ||
-                            h === 'kerning-value' ||
-                            h === 'kerning-groups' ||
-                            h === 'feature-code' ||
-                            h === 'cache-neutral'
+                        (h) => h === 'feature-code' || h === 'cache-neutral'
                     );
                 const synced = await fontCompilation.syncSharedFont({
                     changedGlyphs,
