@@ -31049,6 +31049,24 @@ test.describe('cloud collaboration fuzz', () => {
                                 buf.destroy();
                             }
                         };
+                        const recompileAndApply = async () => {
+                            await bridge.waitForPendingCloudCommits?.();
+                            await w.getCommittedChangeRefreshPromise?.();
+                            await w.fontManager?.awaitWorkerCacheUpdate?.();
+                            const hbBefore = tre?.hbFont;
+                            await w.fontManager?.recompileEditingFont?.();
+                            const deadline = Date.now() + 3000;
+                            while (Date.now() < deadline) {
+                                if (
+                                    tre?.hbFont &&
+                                    tre.hbFont !== hbBefore &&
+                                    !w.fontManager?.isCompiling
+                                ) {
+                                    break;
+                                }
+                                await new Promise((r) => setTimeout(r, 15));
+                            }
+                        };
                         // 1. Add dangling `sub m by m.cw144;` to ss01 before m.cw144 exists.
                         bridge.beginTransaction(
                             'FH-72 dangling ss01 rule',
@@ -31077,10 +31095,8 @@ test.describe('cloud collaboration fuzz', () => {
                         } finally {
                             bridge.endTransaction();
                         }
-                        await bridge.waitForPendingCloudCommits?.();
-                        await w.getCommittedChangeRefreshPromise?.();
                         tre?.setText?.('m');
-                        await w.fontManager?.recompileEditingFont?.();
+                        await recompileAndApply();
                         const beforeAdd = shapeM();
                         // 2. Add glyph m.cw144 alone first (FH-72 / CW-144).
                         bridge.beginTransaction('FH-72 add m.cw144', null, {
@@ -31103,10 +31119,7 @@ test.describe('cloud collaboration fuzz', () => {
                         } finally {
                             bridge.endTransaction();
                         }
-                        await bridge.waitForPendingCloudCommits?.();
-                        await w.getCommittedChangeRefreshPromise?.();
-                        await w.fontManager?.awaitWorkerCacheUpdate?.();
-                        await w.fontManager?.recompileEditingFont?.();
+                        await recompileAndApply();
                         const afterAdd = shapeM();
                         // 2b. FH-78 (CW-152): add unexported m.cw152_part referenced
                         // by GSUB-reachable m.cw144, then mutate m.cw152_part and
@@ -31143,11 +31156,8 @@ test.describe('cloud collaboration fuzz', () => {
                         } finally {
                             bridge.endTransaction();
                         }
-                        await bridge.waitForPendingCloudCommits?.();
-                        await w.getCommittedChangeRefreshPromise?.();
                         w.fontManager?.clearEditingCompileContext?.();
-                        await w.fontManager?.awaitWorkerCacheUpdate?.();
-                        await w.fontManager?.recompileEditingFont?.();
+                        await recompileAndApply();
                         const readGlyphOutline = (name: string): string => {
                             const gid = tre?.editingFontNameToGid?.get(name);
                             if (gid == null || !tre?.hbFont) return '';
@@ -31173,10 +31183,7 @@ test.describe('cloud collaboration fuzz', () => {
                         } finally {
                             bridge.endTransaction();
                         }
-                        await bridge.waitForPendingCloudCommits?.();
-                        await w.getCommittedChangeRefreshPromise?.();
-                        await w.fontManager?.awaitWorkerCacheUpdate?.();
-                        await w.fontManager?.recompileEditingFont?.();
+                        await recompileAndApply();
                         const outlineAfterPartMutate =
                             readGlyphOutline('m.cw144');
                         // FH-79 (CW-153): toggle m.cw144.exported false -> true
@@ -31195,10 +31202,7 @@ test.describe('cloud collaboration fuzz', () => {
                         } finally {
                             bridge.endTransaction();
                         }
-                        await bridge.waitForPendingCloudCommits?.();
-                        await w.getCommittedChangeRefreshPromise?.();
-                        await w.fontManager?.awaitWorkerCacheUpdate?.();
-                        await w.fontManager?.recompileEditingFont?.();
+                        await recompileAndApply();
                         const afterUnexport = shapeM();
                         const compileErrorAfterUnexport =
                             w.fontManager?.lastEditingCompileError ?? null;
@@ -31216,10 +31220,7 @@ test.describe('cloud collaboration fuzz', () => {
                         } finally {
                             bridge.endTransaction();
                         }
-                        await bridge.waitForPendingCloudCommits?.();
-                        await w.getCommittedChangeRefreshPromise?.();
-                        await w.fontManager?.awaitWorkerCacheUpdate?.();
-                        await w.fontManager?.recompileEditingFont?.();
+                        await recompileAndApply();
                         const afterReexport = shapeM();
                         // 3. Clean up m.cw144 & m.cw152_part and restore FUZZ_TEXT.
                         bridge.beginTransaction(
