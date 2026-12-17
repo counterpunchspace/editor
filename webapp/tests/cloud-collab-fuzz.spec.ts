@@ -29716,21 +29716,26 @@ test.describe('cloud collaboration fuzz', () => {
                             .toBe(true);
                         const mHasEditorTabsTouch = await mainPage.evaluate(
                             () => {
-                                const touches: string[] = [
+                                const touches: any[] = [
                                     ...((window as any).patchSyncEngine
                                         ?._collaboratorTouches ?? [])
                                 ];
                                 return touches.some((t) =>
-                                    String(t).includes('editor-tabs')
+                                    String(t?.path ?? '').includes(
+                                        'com.counterpunch.tabs'
+                                    )
                                 );
                             }
                         );
                         expect(
                             mHasEditorTabsTouch,
-                            'Phase 4b-tabs (FH-63): M._collaboratorTouches must not contain editor-tabs'
+                            'Phase 4b-tabs (FH-63): M._collaboratorTouches must not contain com.counterpunch.tabs'
                         ).toBe(false);
                     }
                     // Confirm undo() does NOT revert com.counterpunch.tabs (and still succeeds after O2 tab flush).
+                    const expectedTabsMarkerAfterUndo = o2CreatedTab?.id
+                        ? fh63Marker
+                        : fh50Marker;
                     const tabsAfterUndo = await mainPage.evaluate(
                         async (marker) => {
                             const w = window as any;
@@ -29754,7 +29759,7 @@ test.describe('cloud collaboration fuzz', () => {
                                     : JSON.stringify(raw ?? null);
                             return serialized.includes(marker);
                         },
-                        fh50Marker
+                        expectedTabsMarkerAfterUndo
                     );
                     expect(
                         tabsAfterUndo,
