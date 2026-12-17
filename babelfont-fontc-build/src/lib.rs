@@ -4458,6 +4458,30 @@ fn apply_filter_pipeline_inner(
     // compiler's own pruning does not reach those rules. A font with nothing
     // to drop skips the re-parse.
     if retain_exported_glyphs || filtered.glyphs.iter().any(|glyph| !glyph.exported) {
+        // CW-165: In editing mode (`drop_incompatible_paths`), a transient
+        // multi-shard catch-up or live glyph deletion can leave an exported
+        // glyph referencing a missing component target. `RetainGlyphs` tries
+        // to decompose every non-retained component target and errors with
+        // `GlyphNotFound` if the target is absent from `filtered.glyphs`.
+        // Strip dangling component references before `RetainGlyphs` so editing
+        // compiles never latch into `failed-latched` on transient shard order.
+        if options.drop_incompatible_paths {
+            let present_names: HashSet<SmolStr> = filtered
+                .glyphs
+                .iter()
+                .map(|g| g.name.clone())
+                .collect();
+            for glyph in filtered.glyphs.iter_mut() {
+                for layer in glyph.layers.iter_mut() {
+                    layer.shapes.retain(|shape| match shape {
+                        babelfont::Shape::Component(comp) => {
+                            present_names.contains(&comp.reference)
+                        }
+                        _ => true,
+                    });
+                }
+            }
+        }
         let exported_names: Vec<String> = filtered
             .glyphs
             .iter()
