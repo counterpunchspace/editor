@@ -23968,23 +23968,25 @@ test.describe('cloud collaboration fuzz', () => {
                         await expect
                             .poll(
                                 () =>
-                                    l2Page.evaluate(
-                                        (docId) =>
-                                            (
-                                                window as any
-                                            ).patchSyncEngine?.isDeletedGlyphDocument?.(
+                                    l2Page.evaluate((docId) => {
+                                        const w = window as any;
+                                        return (
+                                            w.patchSyncEngine?.isDeletedGlyphDocument?.(
                                                 docId
-                                            ) === true,
-                                        heldDeltaDocId as string
-                                    ),
+                                            ) === true &&
+                                            (w.windowSync
+                                                ?.missingGlyphHydrationState
+                                                ?.kind ?? 'idle') === 'idle'
+                                        );
+                                    }, heldDeltaDocId as string),
                                 {
                                     timeout: 30000,
                                     intervals: [15, 30, 50, 100],
-                                    message: `FH-77 (CT-81): L2 observed catalog tombstone for deleted ${heldDeltaGlyph}`
+                                    message: `FH-77 (CT-81): L2 observed catalog tombstone for deleted ${heldDeltaGlyph} and settled hydration`
                                 }
                             )
                             .toBe(true);
-                        const fh77State = await l2Page.evaluate((docId) => {
+                        const fh77State = await l2Page.evaluate(async (docId) => {
                             const w = window as any;
                             const ws = w.windowSync;
                             ws?._handleMessage?.({
@@ -23999,6 +24001,8 @@ test.describe('cloud collaboration fuzz', () => {
                                     }
                                 ]
                             });
+                            await Promise.resolve();
+                            await Promise.resolve();
                             const afterLate = {
                                 heldCount:
                                     ws?.heldUntilLoadedCount?.(docId) ?? -1,
