@@ -20,12 +20,14 @@ let cachedNodeWasmStrokeExpander:
     | undefined;
 
 function expandStrokedModelPathNode(path: ModelPath): ModelPath[] | null {
-    const attr = (
-        path.format_specific as
-            | Record<string, Record<string, unknown> | undefined>
-            | undefined
-    )?.['com.schriftgestalt.Glyphs.attr'];
-    if (!attr || !(Number(attr.strokeWidth) > 0)) return null;
+    const fs = path.format_specific as
+        | Record<string, Record<string, unknown> | undefined>
+        | undefined;
+    const attr = fs?.['com.schriftgestalt.Glyphs.attr'];
+    const hasPen = Boolean(
+        fs?.['com.counterpunch.pen'] || attr?.['com.counterpunch.pen']
+    );
+    if (!hasPen && (!attr || !(Number(attr.strokeWidth) > 0))) return null;
     if (cachedNodeWasmStrokeExpander === undefined) {
         try {
             // eslint-disable-next-line @typescript-eslint/no-var-requires
