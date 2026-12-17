@@ -5304,13 +5304,26 @@ pub(crate) fn shared_last_compiled_ttf_if_eq(ttf_bytes: &[u8]) -> Option<Arc<Vec
     }
 }
 
+pub(crate) fn fnv1a_32(bytes: &[u8]) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for &b in bytes {
+        hash ^= b as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
 /// CW-137: Return a shared `Arc<Vec<u8>>` from `LAST_COMPILED_TTF_CACHE` when its
-/// byte length matches `expected_len` so `harfrust_create_font_from_last_compiled`
-/// avoids copying TTF bytes across the JS/WASM boundary.
-pub(crate) fn shared_last_compiled_ttf_if_len(expected_len: usize) -> Option<Arc<Vec<u8>>> {
+/// byte length AND FNV-1a content hash match `(expected_len, expected_hash)`, so
+/// `harfrust_create_font_from_last_compiled` avoids copying TTF bytes across the
+/// JS/WASM boundary without ever colliding on same-length live-drag TTFs.
+pub(crate) fn shared_last_compiled_ttf_if_match(
+    expected_len: usize,
+    expected_hash: u32,
+) -> Option<Arc<Vec<u8>>> {
     let guard = lock_unpoisoned(&LAST_COMPILED_TTF_CACHE);
     let entry = guard.as_ref()?;
-    if entry.ttf_bytes.len() == expected_len {
+    if entry.ttf_bytes.len() == expected_len && fnv1a_32(&entry.ttf_bytes) == expected_hash {
         Some(Arc::clone(&entry.ttf_bytes))
     } else {
         None
@@ -34124,12 +34137,17 @@ mod tests {
             ttf_bytes: Arc::clone(&ttf_arc),
             overlay: CompiledTtfOverlayKind::Clean,
         });
+        let ttf_hash = fnv1a_32(&ttf_arc);
         assert!(
-            shared_last_compiled_ttf_if_len(ttf_arc.len())
+            shared_last_compiled_ttf_if_match(ttf_arc.len(), ttf_hash)
                 .is_some_and(|a| Arc::ptr_eq(&a, &ttf_arc)),
-            "CW-137: shared_last_compiled_ttf_if_len must share exact Arc"
+            "CW-137: shared_last_compiled_ttf_if_match must share exact Arc"
         );
-        assert!(shared_last_compiled_ttf_if_len(ttf_arc.len() + 1).is_none());
+        assert!(shared_last_compiled_ttf_if_match(ttf_arc.len() + 1, ttf_hash).is_none());
+        assert!(
+            shared_last_compiled_ttf_if_match(ttf_arc.len(), ttf_hash ^ 1).is_none(),
+            "same-length different-content TTF must never collide with stale cache"
+        );
 
         // 1. Off-subset edit (`B`) must preserve LAST_COMPILED_TTF_CACHE and NOT clear layout closure.
         let resp_off = sync_shared_font_on_worker(r#"["B"]"#, false).expect("sync B");

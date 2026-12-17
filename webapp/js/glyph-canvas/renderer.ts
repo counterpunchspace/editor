@@ -2942,6 +2942,11 @@ export class GlyphCanvasRenderer {
                 activePoints,
                 penData.defaultWidth
             );
+            this.drawPenExpandedOutlineHandles(
+                evalRes.contours,
+                isDarkTheme,
+                invScale
+            );
             for (const h of evalRes.handles) {
                 const key = `${ci}:${h.id}`;
                 const isSelected = editor.selectedPenPointIds.has(key);
@@ -2982,6 +2987,85 @@ export class GlyphCanvasRenderer {
                 isPreview: true
             });
         }
+    }
+    private drawPenExpandedOutlineHandles(
+        contours: Array<{
+            nodes: Array<{
+                x: number;
+                y: number;
+                nodetype: string;
+                smooth?: boolean;
+            }>;
+            closed: boolean;
+        }>,
+        isDarkTheme: boolean,
+        invScale: number
+    ): void {
+        const ctx = this.glyphCanvas.ctx;
+        if (!ctx || !contours || contours.length === 0) return;
+
+        const handleLineColor = isDarkTheme
+            ? 'rgba(251, 146, 60, 0.55)'
+            : 'rgba(234, 88, 12, 0.5)';
+        const offDotColor = isDarkTheme
+            ? 'rgba(251, 146, 60, 0.8)'
+            : 'rgba(234, 88, 12, 0.75)';
+        const onDotColor = isDarkTheme
+            ? 'rgba(248, 113, 113, 0.8)'
+            : 'rgba(220, 38, 38, 0.75)';
+
+        const offR = 2.4 * invScale;
+        const onR = 2.6 * invScale;
+
+        ctx.save();
+        ctx.lineWidth = 0.85 * invScale;
+
+        for (const contour of contours) {
+            const pts = contour.nodes;
+            const n = pts.length;
+            if (n < 2) continue;
+
+            // Draw handle lines connecting each OffCurve to its adjacent OnCurve
+            ctx.strokeStyle = handleLineColor;
+            ctx.beginPath();
+            for (let i = 0; i < n; i++) {
+                const nd = pts[i];
+                if (nd.nodetype !== 'OffCurve') continue;
+                const prev = pts[(i - 1 + n) % n];
+                const next = pts[(i + 1) % n];
+                if (prev && prev.nodetype !== 'OffCurve') {
+                    ctx.moveTo(prev.x, prev.y);
+                    ctx.lineTo(nd.x, nd.y);
+                }
+                if (next && next.nodetype !== 'OffCurve') {
+                    ctx.moveTo(next.x, next.y);
+                    ctx.lineTo(nd.x, nd.y);
+                }
+            }
+            ctx.stroke();
+
+            // Draw off-curve handle dots
+            ctx.fillStyle = offDotColor;
+            for (let i = 0; i < n; i++) {
+                const nd = pts[i];
+                if (nd.nodetype !== 'OffCurve') continue;
+                ctx.beginPath();
+                ctx.arc(nd.x, nd.y, offR, 0, Math.PI * 2);
+                ctx.fill();
+            }
+
+            // Draw expanded on-curve node dots
+            ctx.fillStyle = onDotColor;
+            for (let i = 0; i < n; i++) {
+                const nd = pts[i];
+                if (nd.nodetype === 'OffCurve') continue;
+                ctx.beginPath();
+                ctx.arc(nd.x, nd.y, onR, 0, Math.PI * 2);
+                ctx.fill();
+            }
+        }
+
+        ctx.restore();
     }
     private drawStrokedPathPenPointHandles(
         drawingData: { shapes?: unknown[] },

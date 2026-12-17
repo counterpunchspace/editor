@@ -1036,11 +1036,15 @@ pub fn harfrust_create_font(ttf_bytes: Vec<u8>) -> Result<u32, JsValue> {
 }
 
 /// CW-137: Create a `harfrust` font handle directly from the worker's
-/// `LAST_COMPILED_TTF_CACHE` `Arc<Vec<u8>>` when its byte length matches
-/// `expected_len`, avoiding the transient `wasm-bindgen` `Vec<u8>` copy.
+/// `LAST_COMPILED_TTF_CACHE` `Arc<Vec<u8>>` when its byte length and FNV-1a
+/// content hash match `(expected_len, expected_hash)`, avoiding the transient
+/// `wasm-bindgen` `Vec<u8>` copy without colliding on same-length live-drag TTFs.
 #[wasm_bindgen]
-pub fn harfrust_create_font_from_last_compiled(expected_len: usize) -> Option<u32> {
-    let bytes_arc = crate::shared_last_compiled_ttf_if_len(expected_len)?;
+pub fn harfrust_create_font_from_last_compiled(
+    expected_len: usize,
+    expected_hash: u32,
+) -> Option<u32> {
+    let bytes_arc = crate::shared_last_compiled_ttf_if_match(expected_len, expected_hash)?;
     let entry = Arc::new(CachedShaperFont::new(bytes_arc).ok()?);
     let id = HARFRUST_NEXT_ID.fetch_add(1, Ordering::Relaxed);
     lock_hf().insert(id, entry);

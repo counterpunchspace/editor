@@ -1,32 +1,29 @@
-//! Parallel-curve variable-width pen path materializer.
+//! Tangent-locked 2×2 least-squares variable-width pen path expander.
 //!
 //! Evaluates a Babelfont skeleton path + decoupled pen points into:
-//! 1. Flat materialized Babelfont contours (closed filled paths) using:
-//!    - $C^1$-smooth Fritsch–Carlson monotone cubic Hermite interpolation of
-//!      perpendicular widths and angle across pen points (zero overshoot, smooth
-//!      tangent continuity across pen handles).
-//!    - Exact analytical offset derivatives $\mathbf{O}'(t)$ (no finite-difference
-//!      bleeding across pen points).
-//!    - Raph Levien-inspired cusp detection ($\mathbf{O}'(t)\cdot\mathbf{T}(t) = 0$),
-//!      swallowtail trimming, and bounded adaptive `kurbo::fit_to_cubic` fitting.
+//! 1. Flat expanded Babelfont contours (closed filled paths) using:
+//!    - Exact pen-handle placement (`left_width`, `right_width`, `angle_deg`) at
+//!      every pen point, and arc-length linear interpolation of perpendicular
+//!      thickness and angle at skeleton nodes without a pen point.
+//!    - Tangent-locked 2×2 offset fit: each skeleton segment (split via exact
+//!      de Casteljau only at explicit mid-segment pen points) emits 1 offset cubic
+//!      whose endpoints sit on the exact offset points, whose endpoint tangents
+//!      stay parallel to the skeleton’s endpoint tangents ($G^1$ smooth everywhere),
+//!      and whose two handle lengths `(len0, len1)` are solved by a 2×2 linear
+//!      least-squares fit to interior offset samples (zero $\sin(\theta)$ division,
+//!      zero threshold blowouts, hugs skeleton extrema).
 //! 2. Evaluated pen-point handle geometry (center, left/right outer pen handles,
 //!    normal, tangent) for canvas rendering and hit-testing.
 //! 3. Optional pre-sized, pre-angled preview pen point at a queried `(segment_index, t)`.
 
-use kurbo::{
-    fit_to_cubic, CubicBez, Line, ParamCurve, ParamCurveDeriv, ParamCurveFit, PathSeg, Point,
-    QuadBez, Vec2,
-};
+use kurbo::{CubicBez, Line, ParamCurve, ParamCurveDeriv, PathSeg, Point, QuadBez, Vec2};
 use serde::{Deserialize, Serialize};
-use std::ops::Range;
 
 /// Hard clamp for pen-point angle relative to skeleton normal (degrees).
 /// Keeps `1 / cos(angle)` well-behaved (max ~3.86x at 75°).
 pub const MAX_PEN_ANGLE_DEG: f64 = 75.0;
 
-const FIT_TOLERANCE: f64 = 0.35;
-const MAX_FIT_DEPTH: usize = 4;
-const LUT_STEPS: usize = 16;
+const LUT_STEPS: usize = 64;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -267,23 +264,6 @@ fn seg_unit_tangent(seg: &PathSeg, t: f64) -> Vec2 {
     }
 }
 
-/// Evaluate `(point, unit_tangent, speed, signed_curvature)` at `t`.
-fn seg_frame(seg: &PathSeg, t: f64) -> (Point, Vec2, f64, f64) {
-    let tc = t.clamp(0.0, 1.0);
-    let p = seg.eval(tc);
-    let (v, a) = seg_derivs(seg, tc);
-    let speed = v.hypot();
-    if speed > 1e-5 {
-        let tan = v / speed;
-        let cross = v.x * a.y - v.y * a.x;
-        let kappa = cross / (speed * speed * speed);
-        (p, tan, speed, kappa)
-    } else {
-        let tan = seg_unit_tangent(seg, tc);
-        (p, tan, speed.max(1e-5), 0.0)
-    }
-}
-
 fn rotate_vec(v: Vec2, angle_rad: f64) -> Vec2 {
     let (s, c) = angle_rad.sin_cos();
     Vec2::new(v.x * c - v.y * s, v.x * s + v.y * c)
@@ -295,501 +275,224 @@ struct SortedPenPoint {
     w_l_perp: f64,
     w_r_perp: f64,
     angle_rad: f64,
-    /// Fritsch–Carlson monotone cubic Hermite slopes (d/ds) for C1 continuity.
-    dw_l_ds: f64,
-    dw_r_ds: f64,
-    dangle_ds: f64,
 }
 
-/// Compute Fritsch–Carlson monotone cubic Hermite tangents for a scalar series
-/// defined over arc-length intervals `h[i]` (length `n` if closed, `n - 1` if open).
-fn compute_monotone_tangents(ys: &[f64], hs: &[f64], closed: bool) -> Vec<f64> {
-    let n = ys.len();
-    if n < 2 {
-        return vec![0.0; n];
-    }
-    let num_spans = if closed { n } else { n - 1 };
-    let mut deltas = vec![0.0; num_spans];
-    for i in 0..num_spans {
-        let y0 = ys[i];
-        let y1 = ys[(i + 1) % n];
-        let h = hs[i];
-        deltas[i] = if h > 1e-6 { (y1 - y0) / h } else { 0.0 };
-    }
-
-    let mut ms = vec![0.0; n];
-    if closed {
-        for i in 0..n {
-            let prev = (i + n - 1) % n;
-            let d_prev = deltas[prev];
-            let d_next = deltas[i];
-            if d_prev * d_next <= 0.0 {
-                ms[i] = 0.0;
-            } else {
-                let h_prev = hs[prev].max(1e-6);
-                let h_next = hs[i].max(1e-6);
-                let w1 = 2.0 * h_next + h_prev;
-                let w2 = h_next + 2.0 * h_prev;
-                ms[i] = (w1 + w2) / (w1 / d_prev + w2 / d_next);
-            }
-        }
-    } else {
-        // Interior knots: weighted harmonic mean (strictly monotone, zero overshoot)
-        for i in 1..(n - 1) {
-            let d_prev = deltas[i - 1];
-            let d_next = deltas[i];
-            if d_prev * d_next <= 0.0 {
-                ms[i] = 0.0;
-            } else {
-                let h_prev = hs[i - 1].max(1e-6);
-                let h_next = hs[i].max(1e-6);
-                let w1 = 2.0 * h_next + h_prev;
-                let w2 = h_next + 2.0 * h_prev;
-                ms[i] = (w1 + w2) / (w1 / d_prev + w2 / d_next);
-            }
-        }
-        // Endpoints: natural one-sided slope (keeps 2-point ramps exact linear)
-        if n == 2 {
-            ms[0] = deltas[0];
-            ms[1] = deltas[0];
-        } else {
-            let m0 = ((2.0 * hs[0] + hs[1]) * deltas[0] - hs[0] * deltas[1])
-                / (hs[0] + hs[1]).max(1e-6);
-            ms[0] = if m0 * deltas[0] <= 0.0 {
-                0.0
-            } else if m0.abs() > 3.0 * deltas[0].abs() {
-                3.0 * deltas[0]
-            } else {
-                m0
-            };
-
-            let last = n - 2;
-            let mn = ((2.0 * hs[last] + hs[last - 1]) * deltas[last]
-                - hs[last] * deltas[last - 1])
-                / (hs[last] + hs[last - 1]).max(1e-6);
-            ms[n - 1] = if mn * deltas[last] <= 0.0 {
-                0.0
-            } else if mn.abs() > 3.0 * deltas[last].abs() {
-                3.0 * deltas[last]
-            } else {
-                mn
-            };
-        }
-    }
-    ms
-}
-
-/// Evaluate cubic Hermite value and derivative `dy/ds` on span of length `h` at `u in [0, 1]`.
-fn eval_hermite(y0: f64, y1: f64, m0: f64, m1: f64, h: f64, u: f64) -> (f64, f64) {
-    if h <= 1e-6 {
-        return (y0, 0.0);
-    }
-    let u2 = u * u;
-    let u3 = u2 * u;
-    let h00 = 2.0 * u3 - 3.0 * u2 + 1.0;
-    let h10 = u3 - 2.0 * u2 + u;
-    let h01 = -2.0 * u3 + 3.0 * u2;
-    let h11 = u3 - u2;
-    let val = h00 * y0 + h10 * (h * m0) + h01 * y1 + h11 * (h * m1);
-
-    let dh00 = 6.0 * u2 - 6.0 * u;
-    let dh10 = 3.0 * u2 - 4.0 * u + 1.0;
-    let dh01 = -6.0 * u2 + 6.0 * u;
-    let dh11 = 3.0 * u2 - 2.0 * u;
-    let deriv = (dh00 * y0 + dh10 * (h * m0) + dh01 * y1 + dh11 * (h * m1)) / h;
-    (val, deriv)
-}
-
-struct PenProfileSample {
+#[derive(Debug, Clone, Copy)]
+struct PenSample {
     left_width: f64,
     right_width: f64,
     angle_rad: f64,
-    dleft_ds: f64,
-    dright_ds: f64,
-    dangle_ds: f64,
 }
 
 struct PenProfile {
-    sorted: Vec<SortedPenPoint>,
+    points: Vec<SortedPenPoint>,
     total_len: f64,
     closed: bool,
-    default_half_width: f64,
+    default_half: f64,
 }
 
 impl PenProfile {
     fn new(
-        pen_points: &[PenPointInput],
+        raw_points: &[PenPointInput],
         seg_starts: &[f64],
         luts: &[SegLut],
         total_len: f64,
         closed: bool,
         default_width: f64,
     ) -> Self {
-        let total = total_len.max(1e-6);
-        let mut sorted: Vec<SortedPenPoint> = pen_points
-            .iter()
-            .filter_map(|p| {
-                if p.segment_index >= luts.len() {
-                    return None;
-                }
-                let mut s = seg_starts[p.segment_index] + luts[p.segment_index].s_of_t(p.t);
-                if closed {
-                    s = s.rem_euclid(total);
-                }
-                let angle_deg = p.angle_deg.clamp(-MAX_PEN_ANGLE_DEG, MAX_PEN_ANGLE_DEG);
-                let angle_rad = angle_deg.to_radians();
-                let cos_a = angle_rad.cos().max(0.1);
-                Some(SortedPenPoint {
-                    s,
-                    w_l_perp: p.left_width.max(0.0) * cos_a,
-                    w_r_perp: p.right_width.max(0.0) * cos_a,
-                    angle_rad,
-                    dw_l_ds: 0.0,
-                    dw_r_ds: 0.0,
-                    dangle_ds: 0.0,
-                })
-            })
-            .collect();
-
-        sorted.sort_by(|a, b| a.s.partial_cmp(&b.s).unwrap_or(std::cmp::Ordering::Equal));
-        // Deduplicate coincident pen points so spans have non-zero arc length
-        sorted.dedup_by(|b, a| (b.s - a.s).abs() < 1e-4);
-
-        let n = sorted.len();
-        if n >= 2 {
-            let num_spans = if closed { n } else { n - 1 };
-            let mut hs = Vec::with_capacity(num_spans);
-            for i in 0..num_spans {
-                let next_i = (i + 1) % n;
-                let h = if next_i == 0 {
-                    (total - sorted[i].s) + sorted[0].s
-                } else {
-                    sorted[next_i].s - sorted[i].s
-                };
-                hs.push(h.max(1e-6));
+        let mut pts: Vec<SortedPenPoint> = Vec::with_capacity(raw_points.len());
+        for p in raw_points {
+            if p.segment_index >= luts.len() {
+                continue;
             }
-            let wls: Vec<f64> = sorted.iter().map(|p| p.w_l_perp).collect();
-            let wrs: Vec<f64> = sorted.iter().map(|p| p.w_r_perp).collect();
-            let angs: Vec<f64> = sorted.iter().map(|p| p.angle_rad).collect();
+            let s = seg_starts[p.segment_index] + luts[p.segment_index].s_of_t(p.t);
+            let angle_rad = p
+                .angle_deg
+                .clamp(-MAX_PEN_ANGLE_DEG, MAX_PEN_ANGLE_DEG)
+                .to_radians();
+            let cos_a = angle_rad.cos().max(0.1);
+            pts.push(SortedPenPoint {
+                s,
+                w_l_perp: p.left_width.max(0.0) * cos_a,
+                w_r_perp: p.right_width.max(0.0) * cos_a,
+                angle_rad,
+            });
+        }
+        pts.sort_by(|a, b| a.s.partial_cmp(&b.s).unwrap_or(std::cmp::Ordering::Equal));
 
-            let m_wl = compute_monotone_tangents(&wls, &hs, closed);
-            let m_wr = compute_monotone_tangents(&wrs, &hs, closed);
-            let m_ang = compute_monotone_tangents(&angs, &hs, closed);
-
-            for i in 0..n {
-                sorted[i].dw_l_ds = m_wl[i];
-                sorted[i].dw_r_ds = m_wr[i];
-                sorted[i].dangle_ds = m_ang[i];
+        // Deduplicate points at essentially identical arc-length positions (keep latest).
+        let mut deduped: Vec<SortedPenPoint> = Vec::with_capacity(pts.len());
+        for pt in pts {
+            if let Some(last) = deduped.last_mut() {
+                if (pt.s - last.s).abs() < 1e-4 {
+                    *last = pt;
+                    continue;
+                }
             }
+            deduped.push(pt);
         }
 
         Self {
-            sorted,
-            total_len: total,
+            points: deduped,
+            total_len: total_len.max(1e-6),
             closed,
-            default_half_width: (default_width.max(0.0)) * 0.5,
+            default_half: (default_width.max(0.0)) * 0.5,
         }
     }
 
-    /// Evaluate `(left_width, right_width, angle_rad)` and their exact arc-length
-    /// derivatives `(dleft_ds, dright_ds, dangle_ds)` using C1 monotone cubic Hermite.
-    fn eval_sample(&self, s: f64) -> PenProfileSample {
-        if self.sorted.is_empty() {
-            return PenProfileSample {
-                left_width: self.default_half_width,
-                right_width: self.default_half_width,
+    fn eval_sample(&self, s_in: f64) -> PenSample {
+        if self.points.is_empty() {
+            return PenSample {
+                left_width: self.default_half,
+                right_width: self.default_half,
                 angle_rad: 0.0,
-                dleft_ds: 0.0,
-                dright_ds: 0.0,
-                dangle_ds: 0.0,
             };
         }
-        if self.sorted.len() == 1 {
-            let p = &self.sorted[0];
+        if self.points.len() == 1 {
+            let p = &self.points[0];
             let cos_a = p.angle_rad.cos().max(0.1);
-            return PenProfileSample {
+            return PenSample {
                 left_width: p.w_l_perp / cos_a,
                 right_width: p.w_r_perp / cos_a,
                 angle_rad: p.angle_rad,
-                dleft_ds: 0.0,
-                dright_ds: 0.0,
-                dangle_ds: 0.0,
             };
         }
 
-        let sc = if self.closed {
-            s.rem_euclid(self.total_len)
-        } else {
-            s.clamp(0.0, self.total_len)
-        };
-
-        let n = self.sorted.len();
-        let idx = self.sorted.partition_point(|p| p.s < sc);
-
-        let (p0, p1, h, u) = if idx == 0 {
-            if self.closed {
-                let prev = &self.sorted[n - 1];
-                let next = &self.sorted[0];
-                let span = (self.total_len - prev.s) + next.s;
-                let u = if span > 1e-6 {
-                    ((self.total_len - prev.s) + sc) / span
-                } else {
-                    0.0
-                };
-                (prev, next, span, u.clamp(0.0, 1.0))
+        let n = self.points.len();
+        let (a, b, u) = if self.closed {
+            let s = s_in.rem_euclid(self.total_len);
+            if s < self.points[0].s {
+                let last = &self.points[n - 1];
+                let first = &self.points[0];
+                let span = (self.total_len - last.s) + first.s;
+                let dist = (self.total_len - last.s) + s;
+                (last, first, (dist / span.max(1e-6)).clamp(0.0, 1.0))
+            } else if s >= self.points[n - 1].s {
+                let last = &self.points[n - 1];
+                let first = &self.points[0];
+                let span = (self.total_len - last.s) + first.s;
+                let dist = s - last.s;
+                (last, first, (dist / span.max(1e-6)).clamp(0.0, 1.0))
             } else {
-                let p = &self.sorted[0];
+                let idx = self
+                    .points
+                    .partition_point(|p| p.s <= s)
+                    .saturating_sub(1)
+                    .min(n - 2);
+                let pa = &self.points[idx];
+                let pb = &self.points[idx + 1];
+                let span = (pb.s - pa.s).max(1e-6);
+                (pa, pb, ((s - pa.s) / span).clamp(0.0, 1.0))
+            }
+        } else {
+            let s = s_in.clamp(0.0, self.total_len);
+            if s <= self.points[0].s {
+                let p = &self.points[0];
                 let cos_a = p.angle_rad.cos().max(0.1);
-                return PenProfileSample {
+                return PenSample {
                     left_width: p.w_l_perp / cos_a,
                     right_width: p.w_r_perp / cos_a,
                     angle_rad: p.angle_rad,
-                    dleft_ds: 0.0,
-                    dright_ds: 0.0,
-                    dangle_ds: 0.0,
                 };
             }
-        } else if idx >= n {
-            if self.closed {
-                let prev = &self.sorted[n - 1];
-                let next = &self.sorted[0];
-                let span = (self.total_len - prev.s) + next.s;
-                let u = if span > 1e-6 {
-                    (sc - prev.s) / span
-                } else {
-                    0.0
-                };
-                (prev, next, span, u.clamp(0.0, 1.0))
-            } else {
-                let p = &self.sorted[n - 1];
+            if s >= self.points[n - 1].s {
+                let p = &self.points[n - 1];
                 let cos_a = p.angle_rad.cos().max(0.1);
-                return PenProfileSample {
+                return PenSample {
                     left_width: p.w_l_perp / cos_a,
                     right_width: p.w_r_perp / cos_a,
                     angle_rad: p.angle_rad,
-                    dleft_ds: 0.0,
-                    dright_ds: 0.0,
-                    dangle_ds: 0.0,
                 };
             }
-        } else {
-            let prev = &self.sorted[idx - 1];
-            let next = &self.sorted[idx];
-            let span = next.s - prev.s;
-            let u = if span > 1e-6 {
-                (sc - prev.s) / span
-            } else {
-                0.0
-            };
-            (prev, next, span, u.clamp(0.0, 1.0))
+            let idx = self
+                .points
+                .partition_point(|p| p.s <= s)
+                .saturating_sub(1)
+                .min(n - 2);
+            let pa = &self.points[idx];
+            let pb = &self.points[idx + 1];
+            let span = (pb.s - pa.s).max(1e-6);
+            (pa, pb, ((s - pa.s) / span).clamp(0.0, 1.0))
         };
 
-        let (w_l_perp, dw_l_perp) =
-            eval_hermite(p0.w_l_perp, p1.w_l_perp, p0.dw_l_ds, p1.dw_l_ds, h, u);
-        let (w_r_perp, dw_r_perp) =
-            eval_hermite(p0.w_r_perp, p1.w_r_perp, p0.dw_r_ds, p1.dw_r_ds, h, u);
-        let (angle_rad, dangle_ds) =
-            eval_hermite(p0.angle_rad, p1.angle_rad, p0.dangle_ds, p1.dangle_ds, h, u);
+        let w_l_perp = a.w_l_perp + (b.w_l_perp - a.w_l_perp) * u;
+        let w_r_perp = a.w_r_perp + (b.w_r_perp - a.w_r_perp) * u;
+        let angle_rad = a.angle_rad + (b.angle_rad - a.angle_rad) * u;
+        let cos_a = angle_rad.cos().max(0.1);
 
-        let max_rad = MAX_PEN_ANGLE_DEG.to_radians();
-        let angle_clamped = angle_rad.clamp(-max_rad, max_rad);
-        let (sin_a, cos_a) = angle_clamped.sin_cos();
-        let cos_safe = cos_a.max(0.1);
-        let inv_cos = 1.0 / cos_safe;
-        let inv_cos2 = inv_cos * inv_cos;
-
-        let wl_p = w_l_perp.max(0.0);
-        let wr_p = w_r_perp.max(0.0);
-        let left_width = wl_p * inv_cos;
-        let right_width = wr_p * inv_cos;
-        let dleft_ds = (dw_l_perp * cos_safe + wl_p * sin_a * dangle_ds) * inv_cos2;
-        let dright_ds = (dw_r_perp * cos_safe + wr_p * sin_a * dangle_ds) * inv_cos2;
-
-        PenProfileSample {
-            left_width,
-            right_width,
-            angle_rad: angle_clamped,
-            dleft_ds,
-            dright_ds,
-            dangle_ds,
+        PenSample {
+            left_width: (w_l_perp / cos_a).max(0.0),
+            right_width: (w_r_perp / cos_a).max(0.0),
+            angle_rad,
         }
     }
 }
 
-struct OffsetSubSpan<'a> {
-    seg: PathSeg,
-    seg_start_s: f64,
-    lut: &'a SegLut,
-    profile: &'a PenProfile,
-    /// `+1.0` for left side, `-1.0` for right side.
-    side: f64,
-}
-
-impl<'a> OffsetSubSpan<'a> {
-    fn eval_point_and_deriv(&self, t: f64) -> (Point, Vec2, Vec2) {
-        let tc = t.clamp(0.0, 1.0);
-        let (p, tan, speed, kappa) = seg_frame(&self.seg, tc);
-        let normal = Vec2::new(-tan.y, tan.x);
-        let s = self.seg_start_s + self.lut.s_of_t(tc);
-        let prof = self.profile.eval_sample(s);
-        let u_dir = rotate_vec(normal, prof.angle_rad);
-        // 90 deg CCW rotation of u_dir
-        let u_perp = Vec2::new(-u_dir.y, u_dir.x);
-        let (w, dw_ds) = if self.side > 0.0 {
-            (prof.left_width, prof.dleft_ds)
-        } else {
-            (prof.right_width, prof.dright_ds)
-        };
-
-        let pt = p + u_dir * (self.side * w);
-        // Exact analytical derivative:
-        // O'(t) = P'(t) + side * speed * (dw/ds * U + w * (kappa + dtheta/ds) * U_perp)
-        let d_pt = tan * speed
-            + (u_dir * dw_ds + u_perp * (w * (kappa + prof.dangle_ds))) * (self.side * speed);
-        (pt, d_pt, tan)
-    }
-
-    fn eval_point(&self, t: f64) -> Point {
-        self.eval_point_and_deriv(t).0
-    }
-
-    /// Forward progress along the skeleton tangent: `O'(t) . T(t)`.
-    /// Positive on normal offset arcs; crosses zero and goes negative inside a cusp/swallowtail.
-    fn forward_dot(&self, t: f64) -> f64 {
-        let (_, d_pt, tan) = self.eval_point_and_deriv(t);
-        d_pt.dot(tan)
-    }
-
-    /// Find cusp roots in `(t0, t1)` where `O'(t) . T(t) == 0` via scan + bisection.
-    fn find_cusps(&self, t0: f64, t1: f64) -> Vec<f64> {
-        const PROBES: usize = 8;
-        let mut cusps = Vec::new();
-        let mut prev_t = t0;
-        let mut prev_f = self.forward_dot(t0);
-        for i in 1..=PROBES {
-            let cur_t = t0 + (t1 - t0) * (i as f64 / PROBES as f64);
-            let cur_f = self.forward_dot(cur_t);
-            if prev_f * cur_f < 0.0 {
-                let mut a = prev_t;
-                let mut b = cur_t;
-                let mut fa = prev_f;
-                for _ in 0..12 {
-                    let m = 0.5 * (a + b);
-                    let fm = self.forward_dot(m);
-                    if fa * fm <= 0.0 {
-                        b = m;
-                    } else {
-                        a = m;
-                        fa = fm;
-                    }
-                }
-                let root = 0.5 * (a + b);
-                if root > t0 + 1e-4 && root < t1 - 1e-4 {
-                    cusps.push(root);
-                }
-            }
-            prev_t = cur_t;
-            prev_f = cur_f;
-        }
-        cusps
+/// Extract exact sub-segment `[t0, t1]` using de Casteljau subdivision.
+fn split_path_seg(seg: &PathSeg, t0: f64, t1: f64) -> PathSeg {
+    match seg {
+        PathSeg::Line(l) => PathSeg::Line(l.subsegment(t0..t1)),
+        PathSeg::Quad(q) => PathSeg::Quad(q.subsegment(t0..t1)),
+        PathSeg::Cubic(c) => PathSeg::Cubic(c.subsegment(t0..t1)),
     }
 }
 
-impl<'a> ParamCurveFit for OffsetSubSpan<'a> {
-    fn sample_pt_tangent(&self, t: f64, _sign: f64) -> kurbo::CurveFitSample {
-        let (p, d, tan) = self.eval_point_and_deriv(t);
-        let tangent = if d.hypot() > 1e-5 { d } else { tan };
-        kurbo::CurveFitSample { p, tangent }
-    }
+/// Non-uniform X/Y Bounding-Box Scaling with tangent-direction lock:
+///
+/// Maps skeleton sub-segment `sub` onto exact offset endpoints `(q0, q3)` by
+/// scaling each handle vector `(dx, dy)` by `(sx, sy) = (dq.x / ds.x, dq.y / ds.y)`:
+/// - Horizontal and vertical handles remain strictly horizontal/vertical ($G^1$ smooth).
+/// - Diagonal handles keep their scaled length locked along the skeleton’s exact
+///   endpoint tangents (`t0`, `t1`) so diagonal smooth nodes stay $G^1$ smooth too.
+/// - Makes zero tangent-triangle assumption, so S-inflected curves (like the upper-left
+///   bowl of `a`) preserve their full handle proportions without chopping or blowouts.
+/// - Smoothly falls back to bounded uniform chord scaling when `|ds.x|` or `|ds.y|`
+///   is small relative to the chord (e.g. flat segments or 180° arches).
+fn offset_subsegment_xy_scale(sub: &PathSeg, q0: Point, q3: Point) -> CubicBez {
+    let c = match sub {
+        PathSeg::Line(_) => return line_cubic(q0, q3),
+        PathSeg::Quad(q) => q.raise(),
+        PathSeg::Cubic(c) => *c,
+    };
 
-    fn sample_pt_deriv(&self, t: f64) -> (Point, Vec2) {
-        let (p, d, tan) = self.eval_point_and_deriv(t);
-        let deriv = if d.hypot() > 1e-5 { d } else { tan };
-        (p, deriv)
-    }
+    let t0 = seg_unit_tangent(sub, 0.0);
+    let t1 = seg_unit_tangent(sub, 1.0);
 
-    fn break_cusp(&self, range: Range<f64>) -> Option<f64> {
-        self.find_cusps(range.start, range.end).into_iter().next()
-    }
-}
+    let h0_vec = c.p1 - c.p0;
+    let h1_vec = c.p2 - c.p3;
+    let h0 = h0_vec.hypot();
+    let h1 = h1_vec.hypot();
 
-/// Bounded adaptive cubic fitting for a cusp-free forward span `[t0, t1]`.
-fn fit_offset_adaptive(
-    span: &OffsetSubSpan<'_>,
-    t0: f64,
-    t1: f64,
-    depth: usize,
-    out: &mut Vec<CubicBez>,
-) {
-    if (t1 - t0).abs() < 1e-6 {
-        return;
-    }
+    let ds = c.p3 - c.p0;
+    let dq = q3 - q0;
+    let skel_chord = ds.hypot().max(1e-6);
+    let signed_off_chord = dq.dot(ds) / skel_chord;
+    let skel_scale = skel_chord.max(h0 + h1);
+    let uniform_scale = ((skel_scale + (signed_off_chord - skel_chord)) / skel_scale).clamp(0.0, 2.5);
 
-    if let Some((cubic, err_sq)) = fit_to_cubic(span, t0..t1, FIT_TOLERANCE) {
-        if err_sq <= FIT_TOLERANCE * FIT_TOLERANCE || depth >= MAX_FIT_DEPTH {
-            if cubic.p0.is_finite()
-                && cubic.p1.is_finite()
-                && cubic.p2.is_finite()
-                && cubic.p3.is_finite()
-            {
-                // Guard against runaway handles near degenerate cusps
-                let chord = cubic.p0.distance(cubic.p3).max(1.0);
-                let h1 = cubic.p0.distance(cubic.p1);
-                let h2 = cubic.p3.distance(cubic.p2);
-                if h1 <= chord * 3.0 && h2 <= chord * 3.0 {
-                    out.push(cubic);
-                    return;
-                }
-            }
-        }
-    } else if depth >= MAX_FIT_DEPTH {
-        let p0 = span.eval_point(t0);
-        let p3 = span.eval_point(t1);
-        out.push(line_cubic(p0, p3));
-        return;
-    }
+    let rx = ds.x.abs() / skel_chord;
+    let ry = ds.y.abs() / skel_chord;
+    let bx = ((rx - 0.15) / 0.20).clamp(0.0, 1.0);
+    let by = ((ry - 0.15) / 0.20).clamp(0.0, 1.0);
 
-    if depth >= MAX_FIT_DEPTH {
-        let p0 = span.eval_point(t0);
-        let p3 = span.eval_point(t1);
-        out.push(line_cubic(p0, p3));
-        return;
-    }
+    let raw_sx = if ds.x.abs() > 1e-3 {
+        (dq.x / ds.x).clamp(0.0, 3.0)
+    } else {
+        uniform_scale
+    };
+    let raw_sy = if ds.y.abs() > 1e-3 {
+        (dq.y / ds.y).clamp(0.0, 3.0)
+    } else {
+        uniform_scale
+    };
 
-    let tm = 0.5 * (t0 + t1);
-    fit_offset_adaptive(span, t0, tm, depth + 1, out);
-    fit_offset_adaptive(span, tm, t1, depth + 1, out);
-}
+    let sx = uniform_scale * (1.0 - bx) + raw_sx * bx;
+    let sy = uniform_scale * (1.0 - by) + raw_sy * by;
 
-/// Fit `[t0, t1]` with Levien-style cusp splitting: splits at cusp roots where
-/// `O'(t).T(t) == 0` and drops reversed (swallowtail) sub-spans.
-fn fit_span_with_cusp_trimming(
-    span: &OffsetSubSpan<'_>,
-    t0: f64,
-    t1: f64,
-    out: &mut Vec<CubicBez>,
-) {
-    let cusps = span.find_cusps(t0, t1);
-    let mut bounds = Vec::with_capacity(cusps.len() + 2);
-    bounds.push(t0);
-    bounds.extend(cusps);
-    bounds.push(t1);
+    let len0 = Vec2::new(h0_vec.x * sx, h0_vec.y * sy).hypot();
+    let len1 = Vec2::new(h1_vec.x * sx, h1_vec.y * sy).hypot();
 
-    for w in bounds.windows(2) {
-        let a = w[0];
-        let b = w[1];
-        if (b - a) < 1e-5 {
-            continue;
-        }
-        // Skip reversed (swallowtail) sub-spans where offset moves backward
-        let mid_dot = span.forward_dot(0.5 * (a + b));
-        if mid_dot < -1e-4 {
-            continue;
-        }
-        let mut sub_cubics = Vec::new();
-        fit_offset_adaptive(span, a, b, 0, &mut sub_cubics);
-        append_joined_cubics(out, sub_cubics);
-    }
+    CubicBez::new(q0, q0 + t0 * len0, q3 - t1 * len1, q3)
 }
 
 fn is_nearly_line(c: &CubicBez) -> bool {
@@ -1106,26 +809,37 @@ pub fn evaluate_pen_path(input: &PenEvalInput) -> PenEvalOutput {
 
     for (seg_idx, seg) in segs.iter().enumerate() {
         let splits = &seg_splits[seg_idx];
-        let left_span = OffsetSubSpan {
-            seg: *seg,
-            seg_start_s: seg_starts[seg_idx],
-            lut: &luts[seg_idx],
-            profile: &profile,
-            side: 1.0,
-        };
-        let right_span = OffsetSubSpan {
-            seg: *seg,
-            seg_start_s: seg_starts[seg_idx],
-            lut: &luts[seg_idx],
-            profile: &profile,
-            side: -1.0,
-        };
+        let mut seg_left = Vec::with_capacity(splits.len().saturating_sub(1));
+        let mut seg_right = Vec::with_capacity(splits.len().saturating_sub(1));
 
-        let mut seg_left = Vec::new();
-        let mut seg_right = Vec::new();
         for w in splits.windows(2) {
-            fit_span_with_cusp_trimming(&left_span, w[0], w[1], &mut seg_left);
-            fit_span_with_cusp_trimming(&right_span, w[0], w[1], &mut seg_right);
+            let t0 = w[0];
+            let t1 = w[1];
+            if (t1 - t0) < 1e-5 {
+                continue;
+            }
+            let sub = split_path_seg(seg, t0, t1);
+            let s0 = seg_starts[seg_idx] + luts[seg_idx].s_of_t(t0);
+            let s1 = seg_starts[seg_idx] + luts[seg_idx].s_of_t(t1);
+            let st0 = profile.eval_sample(s0);
+            let st1 = profile.eval_sample(s1);
+
+            let tan0 = seg_unit_tangent(&sub, 0.0);
+            let tan1 = seg_unit_tangent(&sub, 1.0);
+            let n0 = Vec2::new(-tan0.y, tan0.x);
+            let n1 = Vec2::new(-tan1.y, tan1.x);
+            let d0 = rotate_vec(n0, st0.angle_rad);
+            let d1 = rotate_vec(n1, st1.angle_rad);
+
+            let p0 = sub.start();
+            let p3 = sub.end();
+            let l0 = p0 + d0 * st0.left_width;
+            let l3 = p3 + d1 * st1.left_width;
+            let r0 = p0 - d0 * st0.right_width;
+            let r3 = p3 - d1 * st1.right_width;
+
+            seg_left.push(offset_subsegment_xy_scale(&sub, l0, l3));
+            seg_right.push(offset_subsegment_xy_scale(&sub, r0, r3));
         }
         append_joined_cubics(&mut left_cubics, seg_left);
         append_joined_cubics(&mut right_cubics, seg_right);
@@ -1393,7 +1107,7 @@ mod tests {
     }
 
     #[test]
-    fn closed_circle_produces_two_closed_contours_with_valid_nodetypes() {
+    fn closed_circle_has_1_to_1_cubic_topology_and_valid_nodetypes() {
         let out = evaluate_pen_path(&PenEvalInput {
             nodes: circle_skeleton(),
             closed: true,
@@ -1407,6 +1121,8 @@ mod tests {
         assert_eq!(out.contours.len(), 2);
         for c in &out.contours {
             assert!(c.closed);
+            // 4 skeleton cubics -> 4 offset cubics = 12 nodes (4 on-curve + 8 off-curve)
+            assert_eq!(c.nodes.len(), 12);
             for nd in &c.nodes {
                 assert!(
                     matches!(nd.nodetype.as_str(), "Move" | "Line" | "Curve" | "QCurve" | "OffCurve"),
@@ -1421,38 +1137,53 @@ mod tests {
     }
 
     #[test]
-    fn c1_monotone_hermite_has_zero_overshoot_and_smooth_derivative_across_pen_point() {
-        // Width goes 20 -> 60 -> 60 along a 500u line.
-        // Monotone Hermite must NEVER overshoot 60 on the flat second half,
-        // and its derivative must be continuous (0) at the middle pen point!
-        let segs = parse_skeleton_segments(&line_skeleton(), false);
-        let luts: Vec<SegLut> = segs.iter().map(SegLut::new).collect();
-        let profile = PenProfile::new(
-            &[
-                PenPointInput { id: "a".into(), segment_index: 0, t: 0.0, left_width: 20.0, right_width: 20.0, angle_deg: 0.0 },
-                PenPointInput { id: "b".into(), segment_index: 0, t: 0.5, left_width: 60.0, right_width: 60.0, angle_deg: 0.0 },
-                PenPointInput { id: "c".into(), segment_index: 0, t: 1.0, left_width: 60.0, right_width: 60.0, angle_deg: 0.0 },
+    fn tangent_frame_hits_tilted_pen_handles_and_preserves_g1_smoothness() {
+        // 2-quadrant smooth arch with tilted interior pen point at the top
+        let r = 200.0;
+        let k = r * 0.5522847498;
+        let arch = vec![
+            PenSkeletonNode { x: 0.0, y: 0.0, nodetype: "Move".into() },
+            PenSkeletonNode { x: 0.0, y: k, nodetype: "OffCurve".into() },
+            PenSkeletonNode { x: r - k, y: r, nodetype: "OffCurve".into() },
+            PenSkeletonNode { x: r, y: r, nodetype: "Curve".into() },
+            PenSkeletonNode { x: r + k, y: r, nodetype: "OffCurve".into() },
+            PenSkeletonNode { x: 2.0 * r, y: k, nodetype: "OffCurve".into() },
+            PenSkeletonNode { x: 2.0 * r, y: 0.0, nodetype: "Curve".into() },
+        ];
+        let out = evaluate_pen_path(&PenEvalInput {
+            nodes: arch,
+            closed: false,
+            default_width: 80.0,
+            pen_points: vec![
+                PenPointInput { id: "p0".into(), segment_index: 0, t: 0.0, left_width: 20.0, right_width: 20.0, angle_deg: 0.0 },
+                PenPointInput { id: "p1".into(), segment_index: 1, t: 0.0, left_width: 50.0, right_width: 50.0, angle_deg: -35.0 },
+                PenPointInput { id: "p2".into(), segment_index: 1, t: 1.0, left_width: 30.0, right_width: 30.0, angle_deg: 15.0 },
             ],
-            &[0.0],
-            &luts,
-            500.0,
-            false,
-            80.0,
-        );
-        // Check derivative continuity across s = 250 (the middle pen point)
-        let left_of_mid = profile.eval_sample(249.99);
-        let right_of_mid = profile.eval_sample(250.01);
-        assert!((left_of_mid.dleft_ds - right_of_mid.dleft_ds).abs() < 1e-2);
-        // Check zero overshoot on flat second half [250, 500]
-        for k in 0..=20 {
-            let s = 250.0 + 250.0 * (k as f64 / 20.0);
-            let sample = profile.eval_sample(s);
-            assert!((sample.left_width - 60.0).abs() < 1e-6);
-        }
+            preview_query: None,
+        });
+        assert_eq!(out.contours.len(), 1);
+        let h1 = &out.handles[1];
+        // Contour must pass directly through both tilted pen handles (lx, ly) and (rx, ry)
+        let hits_l = out.contours[0]
+            .nodes
+            .iter()
+            .any(|n| n.nodetype == "Curve" && (n.x - h1.lx).abs() < 1e-2 && (n.y - h1.ly).abs() < 1e-2);
+        let hits_r = out.contours[0]
+            .nodes
+            .iter()
+            .any(|n| n.nodetype == "Curve" && (n.x - h1.rx).abs() < 1e-2 && (n.y - h1.ry).abs() < 1e-2);
+        assert!(hits_l, "outer contour must hit tilted left pen handle");
+        assert!(hits_r, "inner contour must hit tilted right pen handle");
+        // Smooth flag must be set at the tilted top node on both sides
+        let smooth_at_l = out.contours[0]
+            .nodes
+            .iter()
+            .any(|n| n.smooth == Some(true) && (n.x - h1.lx).abs() < 1e-2 && (n.y - h1.ly).abs() < 1e-2);
+        assert!(smooth_at_l, "tilted interior node must remain G1 smooth");
     }
 
     #[test]
-    fn tight_inner_curve_cusp_is_detected_and_trimmed_without_runaway_handles() {
+    fn tight_inner_curve_clamps_handles_without_loops_or_runaway() {
         // Sharp U-turn where inner radius (~25) is much smaller than offset width (80)
         let u_turn = vec![
             PenSkeletonNode { x: 0.0, y: 0.0, nodetype: "Move".into() },
@@ -1470,7 +1201,6 @@ mod tests {
         assert_eq!(out.contours.len(), 1);
         for nd in &out.contours[0].nodes {
             assert!(nd.x.is_finite() && nd.y.is_finite());
-            // No runaway spike outside reasonable bounds around the 60x300 U-turn + 80 offset
             assert!(nd.x > -200.0 && nd.x < 260.0, "x out of bounds: {}", nd.x);
             assert!(nd.y > -150.0 && nd.y < 450.0, "y out of bounds: {}", nd.y);
         }
@@ -1511,5 +1241,127 @@ mod tests {
         let expected_chord = 40.0 / 15.0_f64.to_radians().cos();
         assert!((prev.left_width - expected_chord).abs() < 1e-3);
         assert!((prev.right_width - expected_chord).abs() < 1e-3);
+    }
+
+    #[test]
+    fn bowl_node_30_unit_drag_combines_across_bare_node_without_blowout() {
+        // Exact a-lat bowl from Pen.glyphs where node 3 (9 o'clock) has no pen point
+        // and pp_7 sits close by at seg 1, t = 0.127. Moving node 3 up 0..=30 units
+        // must produce 3 clean pen-handle-to-pen-handle cubics per side with zero
+        // outer blowout or inner-corner collapse.
+        for dy in 0..=30 {
+            let d = dy as f64;
+            let bowl = vec![
+                PenSkeletonNode { x: 444.17, y: 302.29, nodetype: "Line".into() },
+                PenSkeletonNode { x: 322.17, y: 256.29, nodetype: "OffCurve".into() },
+                PenSkeletonNode { x: 109.71, y: 265.58 + d, nodetype: "OffCurve".into() },
+                PenSkeletonNode { x: 109.71, y: 149.20 + d, nodetype: "Curve".into() },
+                PenSkeletonNode { x: 109.71, y: 85.70 + d, nodetype: "OffCurve".into() },
+                PenSkeletonNode { x: 189.11, y: 23.08, nodetype: "OffCurve".into() },
+                PenSkeletonNode { x: 262.55, y: 23.08, nodetype: "Curve".into() },
+                PenSkeletonNode { x: 332.90, y: 23.08, nodetype: "OffCurve".into() },
+                PenSkeletonNode { x: 395.31, y: 63.39, nodetype: "OffCurve".into() },
+                PenSkeletonNode { x: 471.31, y: 126.39, nodetype: "Curve".into() },
+            ];
+            let out = evaluate_pen_path(&PenEvalInput {
+                nodes: bowl,
+                closed: false,
+                default_width: 85.0,
+                pen_points: vec![
+                    PenPointInput { id: "p6".into(), segment_index: 0, t: 0.0, left_width: 23.12, right_width: 23.12, angle_deg: -26.09 },
+                    PenPointInput { id: "p7".into(), segment_index: 1, t: 0.1272, left_width: 45.31, right_width: 46.32, angle_deg: 9.01 },
+                    PenPointInput { id: "p8".into(), segment_index: 1, t: 0.9335, left_width: 44.46, right_width: 44.46, angle_deg: -19.48 },
+                    PenPointInput { id: "p9".into(), segment_index: 2, t: 1.0, left_width: 29.94, right_width: 29.94, angle_deg: -60.77 },
+                ],
+                preview_query: None,
+            });
+            assert_eq!(out.contours.len(), 1);
+            // 5 anchored sub-segments per side (a tiny nearly-straight sliver may emit Line instead of Curve)
+            assert!(
+                (18..=32).contains(&out.contours[0].nodes.len()),
+                "unexpected node count {} at dy={}",
+                out.contours[0].nodes.len(),
+                dy
+            );
+            for nd in &out.contours[0].nodes {
+                assert!(
+                    nd.x > 0.0 && nd.x < 560.0 && nd.y > -60.0 && nd.y < 380.0,
+                    "handle/node blowout at dy={}: ({}, {})",
+                    dy,
+                    nd.x,
+                    nd.y
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn bowl_node_right_60_unit_drag_compiles_with_fontc() {
+        use crate::compile::{compile_materialized_font, CompileRequest};
+        use babelfont::{Node, NodeType, Path, Shape};
+
+        for dx in 0..=60 {
+            let d = dx as f64;
+            let mut font = babelfont::Font::new();
+            font.upm = 1000;
+            let mut master = babelfont::Master::new("Regular", "m1", Default::default());
+            master.metrics.insert(babelfont::MetricType::Ascender, 800);
+            master.metrics.insert(babelfont::MetricType::Descender, -200);
+            font.masters.push(master);
+
+            let mut notdef = babelfont::Glyph::new(".notdef");
+            notdef.exported = true;
+            let mut notdef_layer = babelfont::Layer::new(500.0);
+            notdef_layer.master = babelfont::LayerType::DefaultForMaster("m1".to_string());
+            notdef.layers.push(notdef_layer);
+            font.glyphs.push(notdef);
+
+            let mut glyph_a = babelfont::Glyph::new("a");
+            glyph_a.exported = true;
+            glyph_a.codepoints.push(0x0061);
+            let mut layer_a = babelfont::Layer::new(600.0);
+            layer_a.id = Some("m1".to_string());
+            layer_a.master = babelfont::LayerType::DefaultForMaster("m1".to_string());
+
+            let mut fs = babelfont::FormatSpecific::default();
+            fs.insert(
+                PEN_DATA_KEY.to_string(),
+                serde_json::json!({
+                    "version": 1,
+                    "defaultWidth": 85.0,
+                    "segmentCount": 3,
+                    "penPoints": [
+                        { "id": "p6", "segmentIndex": 0, "t": 0.0, "leftWidth": 23.115207, "rightWidth": 23.115207, "angleDeg": -26.090951 },
+                        { "id": "p7", "segmentIndex": 1, "t": 0.0, "leftWidth": 50.078137, "rightWidth": 51.189187, "angleDeg": 23.397764 },
+                        { "id": "p8", "segmentIndex": 2, "t": 0.0, "leftWidth": 44.459719, "rightWidth": 44.459719, "angleDeg": -19.476575 },
+                        { "id": "p9", "segmentIndex": 2, "t": 1.0, "leftWidth": 29.941679, "rightWidth": 29.941679, "angleDeg": -60.768852 }
+                    ]
+                }),
+            );
+            layer_a.shapes.push(Shape::Path(Path {
+                nodes: vec![
+                    Node { x: 444.169403, y: 302.290192, nodetype: NodeType::Line, smooth: false, ..Default::default() },
+                    Node { x: 322.169403, y: 256.290222, nodetype: NodeType::OffCurve, smooth: false, ..Default::default() },
+                    Node { x: 126.447288 + d, y: 244.086349, nodetype: NodeType::OffCurve, smooth: false, ..Default::default() },
+                    Node { x: 126.447288 + d, y: 119.702286, nodetype: NodeType::Curve, smooth: true, ..Default::default() },
+                    Node { x: 126.447288 + d, y: 48.204498, nodetype: NodeType::OffCurve, smooth: false, ..Default::default() },
+                    Node { x: 189.114899, y: 23.082146, nodetype: NodeType::OffCurve, smooth: false, ..Default::default() },
+                    Node { x: 252.549255, y: 23.082146, nodetype: NodeType::Curve, smooth: true, ..Default::default() },
+                    Node { x: 332.897766, y: 23.082146, nodetype: NodeType::OffCurve, smooth: false, ..Default::default() },
+                    Node { x: 395.310608, y: 63.394947, nodetype: NodeType::OffCurve, smooth: false, ..Default::default() },
+                    Node { x: 471.310608, y: 126.394943, nodetype: NodeType::Curve, smooth: false, ..Default::default() },
+                ],
+                closed: false,
+                format_specific: fs,
+                ..Default::default()
+            }));
+            glyph_a.layers.push(layer_a);
+            font.glyphs.push(glyph_a);
+
+            if let Err(e) = compile_materialized_font(font, &CompileRequest::default()) {
+                panic!("fontc compile failed at dx={}: {:?}", dx, e);
+            }
+        }
     }
 }

@@ -377,14 +377,21 @@ function buildHarfrustHbCompat(): HarfrustHbCompatApi {
             const fromLastCompiled = (
                 wasmBindings as {
                     harfrust_create_font_from_last_compiled?: (
-                        expectedLen: number
+                        expectedLen: number,
+                        expectedHash: number
                     ) => number | null | undefined;
                 }
             ).harfrust_create_font_from_last_compiled;
-            const fastId =
-                typeof fromLastCompiled === 'function'
-                    ? fromLastCompiled(face.blob.bytes.length)
-                    : undefined;
+            let fastId: number | null | undefined;
+            if (typeof fromLastCompiled === 'function') {
+                const bytes = face.blob.bytes;
+                let hash = 0x811c9dc5;
+                for (let i = 0; i < bytes.length; i++) {
+                    hash ^= bytes[i];
+                    hash = Math.imul(hash, 0x01000193) >>> 0;
+                }
+                fastId = fromLastCompiled(bytes.length, hash >>> 0);
+            }
             const id =
                 typeof fastId === 'number'
                     ? fastId

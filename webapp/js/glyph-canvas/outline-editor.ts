@@ -14991,6 +14991,7 @@ export class OutlineEditor {
         return (
             this.active &&
             (Boolean(this.draggingPenPoint) ||
+                Boolean(this.activePenDrag) ||
                 (this._interactionState?.kind ?? 'idle') !== 'idle')
         );
     }
@@ -16758,11 +16759,71 @@ export class OutlineEditor {
                 penPoints: activePoints
             }
         );
+        const now = performance.now();
+        if (now - this._lastPropertyPanelUpdateTime >= 100) {
+            this._lastPropertyPanelUpdateTime = now;
+            this.glyphCanvas.updatePropertyPanel();
+        }
+        this.schedulePenDragLiveCompile();
         this.glyphCanvas.render();
+    }
+    private _penLiveCompileTimer: number | null = null;
+    private _penLiveCompileInFlight = false;
+    private _penLiveCompileDirty = false;
+    private schedulePenDragLiveCompile(): void {
+        this._penLiveCompileDirty = true;
+        if (
+            this._penLiveCompileInFlight ||
+            this._penLiveCompileTimer !== null
+        ) {
+            return;
+        }
+        const elapsed = performance.now() - this._lastDragSaveTime;
+        const delay = Math.max(0, 50 - elapsed);
+        this._penLiveCompileTimer = window.setTimeout(() => {
+            this._penLiveCompileTimer = null;
+            if (!this.activePenDrag || !this._penLiveCompileDirty) return;
+            this._penLiveCompileDirty = false;
+            this._penLiveCompileInFlight = true;
+            this._lastDragSaveTime = performance.now();
+            const parsed = this.parseGlyphStack();
+            const rawGlyphName =
+                parsed.length > 0
+                    ? parsed[parsed.length - 1]?.glyphName
+                    : this.glyphCanvas.getCurrentGlyphName();
+            const activeGlyphName = this.getAuthoringGlyphName(rawGlyphName);
+            void this.saveDrawingData('mouse-drag-outline')
+                .then(() => {
+                    if (this.activePenDrag && activeGlyphName) {
+                        this.queueLiveVisibleOutlineDependentRefresh(
+                            'mouse-drag-outline',
+                            new Set([activeGlyphName])
+                        );
+                    }
+                })
+                .catch((error) => {
+                    console.error(
+                        '[OutlineEditor] Error during live pen drag compile:',
+                        error
+                    );
+                })
+                .finally(() => {
+                    this._penLiveCompileInFlight = false;
+                    if (this.activePenDrag && this._penLiveCompileDirty) {
+                        this.schedulePenDragLiveCompile();
+                    }
+                });
+        }, delay);
     }
     private finishPenEditDrag(): void {
         const drag = this.activePenDrag;
         this.activePenDrag = null;
+        this._penLiveCompileDirty = false;
+        if (this._penLiveCompileTimer !== null) {
+            window.clearTimeout(this._penLiveCompileTimer);
+            this._penLiveCompileTimer = null;
+        }
+        this.liveDragEditFunnel.clearQueued();
         this.glyphCanvas.updateCursorStyle();
         if (drag?.moved) {
             void this.commitPenMutation('Edit pen handle', 'pen-drag');
