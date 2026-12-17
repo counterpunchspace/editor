@@ -2671,6 +2671,33 @@ pub fn yrs_glyph_doc_to_rust_doc(
     if with_yrs_glyph_map(yrs_handle, |txn, gmap| Ok(gmap.len(txn) == 0))? {
         return Ok(false);
     }
+    // CW-158: In unified mode, BEFORE replacing `glyphs[glyph_idx]`, strip ONLY
+    // non-compile-relevant `format_specific` keys on the existing glyph and publish
+    // that valid stripped `Arc<Glyph>` into `SHARED_ACTIVE_FONT`. That drops the old
+    // multi-MB non-compile `format_specific` to `strong_count == 0` while keeping all
+    // compile-relevant keys intact in `SHARED_ACTIVE_FONT`, AND keeps the Phase-1
+    // `Arc<Glyph>` at `strong_count == 1` during `attach_glyph_format_specific` (zero
+    // double-clone!).
+    let unified = SHARED_MEMORY_UNIFIED_MODE.load(Ordering::Relaxed);
+    let published_pre_strip = if unified {
+        let stripped_arc_rev = DOC_STORE.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let doc = borrow.get_mut(doc_handle)?;
+            if !doc.strip_glyph_non_compile_format_specific(glyph_idx) {
+                return None;
+            }
+            let g_arc = doc.glyphs.get(glyph_idx)?.to_babelfont_glyph_arc()?;
+            Some((g_arc, doc.revision))
+        });
+        if let Some((g_arc, rev)) = stripped_arc_rev {
+            merge_glyph_arcs_into_shared_active_font(&[g_arc], false, rev);
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     let Some((prev_rev, old_name)) = with_doc_mut_result(
         doc_handle,
         || None,
@@ -2720,37 +2747,25 @@ pub fn yrs_glyph_doc_to_rust_doc(
         return Ok(false);
     }
     if needs_phase2 {
-        // CW-154: In unified mode, swap the lightweight Phase-1 `Arc<Glyph>` (empty
-        // `format_specific`) into `SHARED_ACTIVE_FONT` BEFORE reading Phase-2
-        // `format_specific` so the old 1.2–2.4 MB `Arc` drops to strong_count == 0 first.
-        let unified = SHARED_MEMORY_UNIFIED_MODE.load(Ordering::Relaxed);
-        if unified {
-            let phase1_arc_rev = DOC_STORE.with(|cell| {
-                let borrow = cell.borrow();
-                let doc = borrow.get(doc_handle)?;
-                let g_arc = doc.glyphs.get(glyph_idx)?.to_babelfont_glyph_arc()?;
-                Some((g_arc, doc.revision))
-            });
-            if let Some((g_arc, rev)) = phase1_arc_rev {
-                merge_glyph_arcs_into_shared_active_font(&[g_arc], false, rev);
-            }
-        }
         let (glyph_fs, layer_fs) = with_yrs_glyph_map(yrs_handle, |txn, glyph_map| {
             Ok(counterpunch_core::ydoc_read::read_yglyph_format_specific(
                 txn, glyph_map, &layer_ids,
             ))
         })?;
-        let final_arc_rev = with_doc_mut_result(doc_handle, || None, |doc| {
+        let _ = with_doc_mut_result(doc_handle, || (), |doc| {
             doc.attach_glyph_format_specific(glyph_idx, glyph_fs, layer_fs);
-            Ok(if unified {
-                doc.glyphs
-                    .get(glyph_idx)
-                    .and_then(|s| s.to_babelfont_glyph_arc())
-                    .map(|a| (a, doc.revision))
-            } else {
-                None
-            })
-        })?;
+            Ok(())
+        });
+    }
+    // CW-158: Always publish the final complete `Arc<Glyph>` into `SHARED_ACTIVE_FONT`
+    // whenever we pre-stripped (or when Phase 2 attached format_specific in unified mode).
+    if unified && (published_pre_strip || needs_phase2) {
+        let final_arc_rev = DOC_STORE.with(|cell| {
+            let borrow = cell.borrow();
+            let doc = borrow.get(doc_handle)?;
+            let g_arc = doc.glyphs.get(glyph_idx)?.to_babelfont_glyph_arc()?;
+            Some((g_arc, doc.revision))
+        });
         if let Some((g_arc, rev)) = final_arc_rev {
             merge_glyph_arcs_into_shared_active_font(&[g_arc], false, rev);
         }
@@ -2813,14 +2828,16 @@ fn yrs_drawing_to_rust_doc_str(
     let Some((layer_val, fs_ymap, has_layer_fs)) = decoded else {
         return Ok(false);
     };
-    // Step 2: Free the old layer's `format_specific` & geometry BEFORE reading the
-    // new `format_specific` (which is infallible).
+    // Step 2 (CW-158): Strip ONLY non-compile-relevant `format_specific` keys from the
+    // old layer (NEVER install `Layer::default()` into `SHARED_ACTIVE_FONT`) so old multi-MB
+    // non-compile `format_specific` drops before reading `fs_ymap` with zero torn reads.
     let unified = SHARED_MEMORY_UNIFIED_MODE.load(Ordering::Relaxed);
     let Some((prev_rev, layer_idx, stripped_arc_rev)) = DOC_STORE.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let doc = borrow.get_mut(doc_handle)?;
-        let (prev_rev, layer_idx) = doc.prepare_glyph_layer_replace(glyph_idx, drawing_id)?;
-        let stripped = if unified && fs_ymap.is_some() {
+        let (prev_rev, layer_idx, stripped_any) =
+            doc.prepare_glyph_layer_replace_preserving_compile_keys(glyph_idx, drawing_id)?;
+        let stripped = if unified && stripped_any && fs_ymap.is_some() {
             doc.glyphs
                 .get(glyph_idx)
                 .and_then(|s| s.to_babelfont_glyph_arc())
@@ -2832,8 +2849,7 @@ fn yrs_drawing_to_rust_doc_str(
     }) else {
         return Ok(false);
     };
-    // CW-154: In unified mode, swap the stripped `Arc<Glyph>` into `SHARED_ACTIVE_FONT`
-    // BEFORE reading `fs_ymap` so the old layer's `format_specific` drops first.
+    let published_stripped = stripped_arc_rev.is_some();
     if let Some((g_arc, rev)) = stripped_arc_rev {
         merge_glyph_arcs_into_shared_active_font(&[g_arc], false, rev);
     }
@@ -2864,7 +2880,9 @@ fn yrs_drawing_to_rust_doc_str(
             layer_fs,
             has_layer_fs,
         );
-        let final_arc = if ok && unified && has_layer_fs {
+        // CW-158: ALWAYS publish the final `Arc<Glyph>` whenever we published the stripped
+        // glyph (regardless of `has_layer_fs`) so `SHARED_ACTIVE_FONT` never stays stripped.
+        let final_arc = if ok && unified && published_stripped {
             doc.glyphs
                 .get(glyph_idx)
                 .and_then(|s| s.to_babelfont_glyph_arc())
@@ -3090,29 +3108,36 @@ pub fn yrs_doc_apply_update_with_integrity(
     Ok(did_change)
 }
 
-/// CW-58: Apply an array of JS `Uint8Array` Yjs updates sequentially inside a
-/// single `yrs` transaction, decoding and immediately dropping each raw `Vec<u8>`
-/// buffer before copying the next one, and returning `did_change: bool`.
+/// CW-58 / CW-161: Apply an array of JS `Uint8Array` Yjs updates sequentially,
+/// decoding and immediately dropping each raw `Vec<u8>` buffer before copying the next one,
+/// and committing + reopening the `yrs::TransactionMut` after any large (>128 KiB) update
+/// so `yrs` runs transaction GC between >1 MiB parts.
 #[wasm_bindgen]
 pub fn yrs_doc_apply_updates_with_integrity(
     handle: u32,
     updates: &js_sys::Array,
     document_id: &str,
 ) -> Result<bool, JsValue> {
+    const SPLIT_TXN_THRESHOLD_BYTES: usize = 128 * 1024;
     if updates.length() == 0 {
         return Ok(false);
     }
     counterpunch_core::update_integrity::assert_document_not_broken(document_id)
         .map_err(err_to_js)?;
-    let (outcome, did_change) = apply_yrs_update_in_entry(handle, |txn| {
+    let (outcome, did_change) = with_yrs_entry_mut(handle, |entry| {
+        use yrs::{ReadTxn, Transact};
         let mut outcome: Result<
             Result<(), counterpunch_core::update_integrity::PreparedApplyError>,
             String,
         > = Ok(Ok(()));
+        let mut any_changed = false;
+        let initial_sv = entry.doc.transact().state_vector();
+        let mut txn = Some(entry.doc.transact_mut());
         for i in 0..updates.length() {
             let val = updates.get(i);
             let buf = js_sys::Uint8Array::new(&val).to_vec();
-            if buf.is_empty() {
+            let buf_len = buf.len();
+            if buf_len == 0 {
                 continue;
             }
             let prepared = match counterpunch_core::update_integrity::decode_prepared_update(
@@ -3126,16 +3151,31 @@ pub fn yrs_doc_apply_updates_with_integrity(
                 }
             };
             drop(buf);
+            let active_txn = txn.get_or_insert_with(|| entry.doc.transact_mut());
+            let part_before_sv = active_txn.state_vector();
             if let Err(e) = counterpunch_core::update_integrity::apply_prepared_update_in_txn(
-                txn,
+                active_txn,
                 prepared,
                 document_id,
             ) {
                 outcome = Ok(Err(e));
                 break;
             }
+            if active_txn.state_vector() != part_before_sv || !active_txn.delete_set().is_empty() {
+                any_changed = true;
+            }
+            // CW-161: Commit and reopen the yrs transaction after large (>128 KiB)
+            // updates so yrs runs transaction GC between >1 MiB parts.
+            if buf_len > SPLIT_TXN_THRESHOLD_BYTES {
+                txn.take();
+            }
         }
-        outcome
+        txn.take();
+        let final_txn = entry.doc.transact();
+        entry.last_sync_revisions = final_txn
+            .store()
+            .extract_root_map_string_values_since("sync", "revision", &initial_sv);
+        Ok((outcome, any_changed))
     })?;
     let inner_res = outcome.map_err(err_to_js)?;
     counterpunch_core::update_integrity::finish_prepared_apply(document_id, inner_res)

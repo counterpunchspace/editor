@@ -132,7 +132,7 @@ struct SubsetHeaderCacheEntry {
     subset_key: String,
     features_epoch: u64,
     header_revision: u64,
-    features: babelfont::Features,
+    features: Arc<babelfont::Features>,
     first_kern_groups: Vec<(SmolStr, Vec<SmolStr>)>,
     second_kern_groups: Vec<(SmolStr, Vec<SmolStr>)>,
     pruned_masters: Vec<babelfont::Master>,
@@ -141,12 +141,10 @@ struct SubsetHeaderCacheEntry {
 }
 
 static SUBSET_HEADER_CACHE: Mutex<Option<SubsetHeaderCacheEntry>> = Mutex::new(None);
-/// CW-146 / CW-153: Lightweight pruned-FEA cache keyed by `(subset_key, features_epoch, closure_subset)`
-/// that survives `meta_changed && !invalidate_layout_closure` (e.g. kerning/master/axes metadata
-/// edits that don't touch features or glyph names) while missing whenever `closure_subset` changes
-/// (e.g. glyph delete, `exported` toggle, or component-ref change).
+/// CW-146 / CW-153 / CW-162: Lightweight pruned-FEA cache keyed by `(subset_key, features_epoch, closure_subset)`
+/// sharing `Arc<babelfont::Features>` with `SUBSET_HEADER_CACHE` (zero double-clone).
 static SUBSET_PRUNED_FEATURES_CACHE: Mutex<
-    Option<(String, u64, Vec<String>, babelfont::Features)>,
+    Option<(String, u64, Vec<String>, Arc<babelfont::Features>)>,
 > = Mutex::new(None);
 static SUBSET_FEATURES_EPOCH: AtomicU64 = AtomicU64::new(1);
 
@@ -168,12 +166,12 @@ fn store_subset_header_cache(
         .iter()
         .map(|g| (g.name.clone(), (g.exported, collect_component_refs(g))))
         .collect();
-    let pruned_features = subset_font.features.clone();
+    let pruned_features = Arc::new(subset_font.features.clone());
     *lock_unpoisoned(&SUBSET_HEADER_CACHE) = Some(SubsetHeaderCacheEntry {
         subset_key: subset_key.to_string(),
         features_epoch,
         header_revision,
-        features: pruned_features.clone(),
+        features: Arc::clone(&pruned_features),
         first_kern_groups: subset_font
             .first_kern_groups
             .iter()
@@ -197,17 +195,44 @@ fn store_subset_header_cache(
     ));
 }
 
-/// CW-155: Keep only compile/filter-relevant `format_specific` keys when cloning glyphs or
-/// layers into transient compile/subset/filter caches (dropping arbitrary `fuzz.*`, `norad.*`,
-/// `com.counterpunch.*`, and `userData` blobs while preserving all Glyphs/FIP-001 compile keys).
+/// CW-155 / CW-162: Keep only compile/filter-relevant `format_specific` keys when cloning glyphs,
+/// layers, or font headers into transient compile/subset/filter caches.
 fn is_compile_relevant_format_specific_key(key: &str) -> bool {
     key == babelfont::FEATURE_VARIATION_ATTRIBUTES_KEY
         || key == "metric_left"
         || key == "metric_right"
         || key == "fip001-boolean"
+        || key == "com.counterpunch.pen"
         || (key.starts_with("com.schriftgestalt.Glyphs.")
             && key != "com.schriftgestalt.Glyphs.userData"
-            && key != "com.schriftgestalt.Glyphs.layer.userData")
+            && key != "com.schriftgestalt.Glyphs.layer.userData"
+            && key != "com.schriftgestalt.Glyphs.displayStrings")
+}
+
+/// CW-162: Strip known large editor-only font-level `format_specific` keys while
+/// preserving all compile/filter-relevant font metadata (`com.schriftgestalt.Glyphs.*`,
+/// custom parameters, kerningRTL, etc.).
+fn is_non_compile_font_format_specific_key(key: &str) -> bool {
+    key == "com.counterpunch.tabs"
+        || key == "com.schriftgestalt.Glyphs.displayStrings"
+        || key == "com.schriftgestalt.Glyphs.userData"
+        || key.starts_with("fuzz.")
+        || key.starts_with("norad.")
+}
+
+fn clone_font_format_specific_for_compile(
+    fs: &babelfont::FormatSpecific,
+) -> babelfont::FormatSpecific {
+    if babelfont::FormatSpecific::is_empty(fs) {
+        return babelfont::FormatSpecific::default();
+    }
+    let mut out = babelfont::FormatSpecific::default();
+    for (k, v) in fs.iter() {
+        if !is_non_compile_font_format_specific_key(k.as_str()) {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    out
 }
 
 fn clone_format_specific_for_compile(
@@ -231,7 +256,8 @@ fn clone_layer_for_compile(layer: &babelfont::Layer) -> babelfont::Layer {
         name: layer.name.clone(),
         id: layer.id.clone(),
         master: layer.master.clone(),
-        guides: layer.guides.clone(),
+        // CW-162: Guides are editor-only and never read by fontc or compile filters.
+        guides: Vec::new(),
         shapes: layer.shapes.clone(),
         anchors: layer.anchors.clone(),
         color: layer.color,
@@ -253,7 +279,13 @@ fn clone_glyph_for_compile(glyph: &babelfont::Glyph) -> babelfont::Glyph {
         production_name: glyph.production_name.clone(),
         category: glyph.category.clone(),
         codepoints: glyph.codepoints.clone(),
-        layers: glyph.layers.iter().map(clone_layer_for_compile).collect(),
+        // CW-162: Background layers are editor-only and never compiled into TTFs.
+        layers: glyph
+            .layers
+            .iter()
+            .filter(|layer| !layer.is_background)
+            .map(clone_layer_for_compile)
+            .collect(),
         exported: glyph.exported,
         direction: glyph.direction,
         component_axes: glyph.component_axes.clone(),
@@ -892,14 +924,16 @@ fn subset_font_has_fip001_boolean(subset_key: &str) -> bool {
 
 /// CW-47: Return `true` when any unexported glyph (`!g.exported`) in `font`
 /// transitively references one of `dirty_names` (e.g. `A -> _mid (unexported) -> D`).
+/// CW-47 / CW-164: Return `true` when any unexported glyph (`!g.exported`) in `glyphs`
+/// transitively references one of `dirty_names` (e.g. `A -> _mid (unexported) -> D`).
 /// Because `RetainGlyphs` decomposes & drops unexported glyphs from `FILTERED_FONT_CACHE`,
 /// an in-place patch to `A` would leave `D`'s baked contours stale.
-fn font_has_unexported_component_dep(font: &babelfont::Font, dirty_names: &[&str]) -> bool {
-    if dirty_names.is_empty() || !font.glyphs.iter().any(|g| !g.exported) {
-        return false;
-    }
-    let mut reverse_deps: HashMap<&str, Vec<&babelfont::Glyph>> = HashMap::new();
-    for glyph in font.glyphs.iter() {
+fn glyphs_have_unexported_component_dep<'a>(
+    glyphs: impl IntoIterator<Item = &'a babelfont::Glyph>,
+    dirty_names: &[&str],
+) -> bool {
+    let mut reverse_deps: HashMap<&'a str, Vec<&'a babelfont::Glyph>> = HashMap::new();
+    for glyph in glyphs {
         for layer in &glyph.layers {
             if layer.is_background {
                 continue;
@@ -934,9 +968,16 @@ fn font_has_unexported_component_dep(font: &babelfont::Font, dirty_names: &[&str
     false
 }
 
-/// CW-47 / CW-150: Acquire `SUBSET_FONT_CACHE` (with `FONT_CACHE` / `SHARED_ACTIVE_FONT`
-/// fallback) sequentially BEFORE `FILTERED_FONT_CACHE` (preserving CW-05 non-nested mutex
-/// discipline).
+fn font_has_unexported_component_dep(font: &babelfont::Font, dirty_names: &[&str]) -> bool {
+    if dirty_names.is_empty() || !font.glyphs.iter().any(|g| !g.exported) {
+        return false;
+    }
+    glyphs_have_unexported_component_dep(font.glyphs.iter(), dirty_names)
+}
+
+/// CW-47 / CW-150 / CW-152 / CW-164: Acquire `SUBSET_FONT_CACHE` (with `FONT_CACHE` /
+/// `SHARED_ACTIVE_FONT` fallback) sequentially BEFORE `FILTERED_FONT_CACHE` (preserving
+/// CW-05 non-nested mutex discipline).
 fn subset_font_has_unexported_component_dep(subset_key: &str, dirty_names: &[&str]) -> bool {
     if dirty_names.is_empty() {
         return false;
@@ -951,71 +992,31 @@ fn subset_font_has_unexported_component_dep(subset_key: &str, dirty_names: &[&st
         return font_has_unexported_component_dep(font, dirty_names);
     }
     drop(guard);
-    // CW-150 / CW-152: Inspect `SHARED_ACTIVE_FONT` directly. Use `SUBSET_HEADER_CACHE`
-    // retained names (plus their component closure) when warm; if cold and the font has
-    // features, scan `shared.glyphs` so GSUB-reachable glyphs are never missed.
     let header_retained = header_cache_retained_names_for_subset(subset_key);
     if let Some(shared) = crate::model_bridge::SHARED_ACTIVE_FONT.load().as_deref() {
         if !shared.glyphs.iter().any(|g| !g.exported) {
             return false;
         }
-        let mut reverse_deps: HashMap<&str, Vec<&babelfont::Glyph>> = HashMap::new();
-        fn record_glyph_reverse_deps<'a>(
-            glyph: &'a babelfont::Glyph,
-            reverse_deps: &mut HashMap<&'a str, Vec<&'a babelfont::Glyph>>,
-        ) {
-            for layer in &glyph.layers {
-                if layer.is_background {
-                    continue;
-                }
-                for shape in &layer.shapes {
-                    if let babelfont::Shape::Component(comp) = shape {
-                        reverse_deps
-                            .entry(comp.reference.as_str())
-                            .or_default()
-                            .push(glyph);
-                    }
-                }
-            }
-        }
         if let Some(retained) = header_retained {
             let roots: Vec<&str> = retained.iter().map(SmolStr::as_str).collect();
             let closure = shared.collect_component_closure(&roots, false);
-            for name in closure {
-                if let Some(glyph) = shared.get_glyph(name) {
-                    record_glyph_reverse_deps(glyph, &mut reverse_deps);
-                }
-            }
-        } else if subset_key.is_empty() || header_has_non_empty_features(shared.header.as_ref()) {
-            for glyph in &shared.glyphs {
-                record_glyph_reverse_deps(glyph.as_ref(), &mut reverse_deps);
-            }
-        } else {
-            let roots: Vec<&str> = subset_key.split('\u{1F}').collect();
-            let closure = shared.collect_component_closure(&roots, false);
-            for name in closure {
-                if let Some(glyph) = shared.get_glyph(name) {
-                    record_glyph_reverse_deps(glyph, &mut reverse_deps);
-                }
-            }
+            return glyphs_have_unexported_component_dep(
+                closure.into_iter().filter_map(|name| shared.get_glyph(name)),
+                dirty_names,
+            );
         }
-        let mut visited: HashSet<&str> = dirty_names.iter().copied().collect();
-        let mut queue: Vec<&str> = dirty_names.to_vec();
-        let mut idx = 0;
-        while idx < queue.len() {
-            let cur = queue[idx];
-            idx += 1;
-            if let Some(deps) = reverse_deps.get(cur) {
-                for &dep in deps {
-                    if !dep.exported {
-                        return true;
-                    }
-                    if visited.insert(dep.name.as_str()) {
-                        queue.push(dep.name.as_str());
-                    }
-                }
-            }
+        if subset_key.is_empty() || header_has_non_empty_features(shared.header.as_ref()) {
+            return glyphs_have_unexported_component_dep(
+                shared.glyphs.iter().map(Arc::as_ref),
+                dirty_names,
+            );
         }
+        let roots: Vec<&str> = subset_key.split('\u{1F}').collect();
+        let closure = shared.collect_component_closure(&roots, false);
+        return glyphs_have_unexported_component_dep(
+            closure.into_iter().filter_map(|name| shared.get_glyph(name)),
+            dirty_names,
+        );
     }
     false
 }
@@ -2682,6 +2683,7 @@ pub fn sync_shared_font_on_worker(
     meta_changed: bool,
     invalidate_layout_closure: Option<bool>,
     clear_outlines: Option<bool>,
+    clear_ligature_outlines_only: Option<bool>,
 ) -> Result<String, JsValue> {
     let changed_glyphs: Vec<String> = if changed_glyphs_json.is_empty()
         || changed_glyphs_json == "[]"
@@ -2712,6 +2714,33 @@ pub fn sync_shared_font_on_worker(
         }
         if should_clear_outlines {
             glyph_outlines::clear_outline_cache();
+        } else if clear_ligature_outlines_only.unwrap_or(false) {
+            // CW-163: Kerning-only metadata edits affect auto-aligned multi-component
+            // ligatures (>= 2 components) without altering simple or 1-component outlines.
+            if let Some(shared) = shared_guard.as_deref() {
+                let ligature_names: Vec<&str> = shared
+                    .glyphs
+                    .iter()
+                    .filter(|g| {
+                        g.layers.iter().any(|l| {
+                            !l.is_background
+                                && l.shapes
+                                    .iter()
+                                    .filter(|s| matches!(s, babelfont::Shape::Component(_)))
+                                    .count()
+                                    >= 2
+                        })
+                    })
+                    .map(|g| g.name.as_str())
+                    .collect();
+                if !ligature_names.is_empty() {
+                    glyph_outlines::clear_outline_cache_for_glyphs(ligature_names);
+                }
+            }
+        } else if !changed_glyphs.is_empty() {
+            glyph_outlines::clear_outline_cache_for_glyphs(
+                changed_glyphs.iter().map(String::as_str),
+            );
         }
         let next_epoch = FONT_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
         FONT_CACHE_BUILT_AT_EPOCH.store(next_epoch, Ordering::Relaxed);
@@ -3307,10 +3336,10 @@ fn try_assemble_subset_from_header_cache(
         names: cached.names.clone(),
         custom_ot_values: cached.custom_ot_values.clone(),
         variation_sequences: cached.variation_sequences.clone(),
-        features: entry.features.clone(),
+        features: (*entry.features).clone(),
         first_kern_groups: entry.first_kern_groups.iter().cloned().collect(),
         second_kern_groups: entry.second_kern_groups.iter().cloned().collect(),
-        format_specific: cached.format_specific.clone(),
+        format_specific: clone_font_format_specific_for_compile(&cached.format_specific),
         source: cached.source.clone(),
     })
 }
@@ -3343,7 +3372,7 @@ fn build_subset_font_from_closure_subset_with_key(
             .filter(|(k, ep, cached_closure, _)| {
                 k == key && *ep == features_epoch && cached_closure.as_slice() == closure_subset
             })
-            .map(|(_, _, _, f)| f.clone())
+            .map(|(_, _, _, f)| Arc::clone(f))
     });
     let subset_font = if let Some(pruned_features) = cached_pruned_features {
         let (mut subset_font, _source_header) =
@@ -3351,7 +3380,7 @@ fn build_subset_font_from_closure_subset_with_key(
         RetainGlyphs::new(closure_subset.to_vec())
             .apply(&mut subset_font)
             .map_err(|error| JsValue::from_str(&format!("Subsetting failed: {:?}", error)))?;
-        subset_font.features = pruned_features;
+        subset_font.features = (*pruned_features).clone();
         subset_font
     } else {
         let (mut subset_font, source_header) =
@@ -3392,11 +3421,38 @@ fn collect_component_closure<'a, S: AsRef<str>>(
     })
 }
 
+/// CW-164: Build a compile-stripped `babelfont::GlyphList` from an iterator of `&Glyph`,
+/// optionally inserting name-only stub glyphs for FEA parsing.
+fn build_subset_glyph_list<'a>(
+    glyphs: impl IntoIterator<Item = &'a babelfont::Glyph>,
+    needed: &HashSet<&str>,
+    include_name_stubs: bool,
+) -> babelfont::GlyphList {
+    babelfont::GlyphList(if include_name_stubs {
+        glyphs
+            .into_iter()
+            .map(|glyph| {
+                if needed.contains(glyph.name.as_str()) {
+                    clone_glyph_for_compile(glyph)
+                } else {
+                    babelfont::Glyph::new(glyph.name.as_str())
+                }
+            })
+            .collect()
+    } else {
+        glyphs
+            .into_iter()
+            .filter(|glyph| needed.contains(glyph.name.as_str()))
+            .map(clone_glyph_for_compile)
+            .collect()
+    })
+}
+
 /// The cached font as `RetainGlyphs` needs it to keep `closure_subset`:
 /// the kept glyphs and every glyph their components reach in full (they are
 /// decomposed from), every other glyph by name only. Those are dropped, and
 /// feature subsetting reads only their names, so copying them is wasted work.
-/// CW-28: Build the subset source font without cloning `cached.features`,
+/// CW-28 / CW-164: Build the subset source font without cloning `cached.features`,
 /// returning `(subset_font, source_header)` so feature subsetting reads
 /// `&source_header.features` directly and assigns only the pruned `Features`.
 fn subset_source_font_with_header(
@@ -3406,26 +3462,11 @@ fn subset_source_font_with_header(
     if let Some(shared) = crate::model_bridge::SHARED_ACTIVE_FONT.load().as_deref() {
         if lock_unpoisoned(&FONT_CACHE).is_none() {
             let needed = shared.collect_component_closure(closure_subset, true);
-            let glyphs = babelfont::GlyphList(if include_name_stubs {
-                shared
-                    .glyphs
-                    .iter()
-                    .map(|glyph| {
-                        if needed.contains(glyph.name.as_str()) {
-                            clone_glyph_for_compile(glyph)
-                        } else {
-                            babelfont::Glyph::new(glyph.name.as_str())
-                        }
-                    })
-                    .collect()
-            } else {
-                shared
-                    .glyphs
-                    .iter()
-                    .filter(|glyph| needed.contains(glyph.name.as_str()))
-                    .map(|glyph| clone_glyph_for_compile(glyph))
-                    .collect()
-            });
+            let glyphs = build_subset_glyph_list(
+                shared.glyphs.iter().map(Arc::as_ref),
+                &needed,
+                include_name_stubs,
+            );
             let font = assemble_subset_font_from_header(
                 shared.header.as_ref(),
                 glyphs,
@@ -3436,26 +3477,7 @@ fn subset_source_font_with_header(
     }
     let cached = get_or_rebuild_font_cache()?;
     let needed = collect_component_closure(&cached.glyphs, closure_subset, true);
-    let glyphs = babelfont::GlyphList(if include_name_stubs {
-        cached
-            .glyphs
-            .iter()
-            .map(|glyph| {
-                if needed.contains(glyph.name.as_str()) {
-                    clone_glyph_for_compile(glyph)
-                } else {
-                    babelfont::Glyph::new(glyph.name.as_str())
-                }
-            })
-            .collect()
-    } else {
-        cached
-            .glyphs
-            .iter()
-            .filter(|glyph| needed.contains(glyph.name.as_str()))
-            .map(clone_glyph_for_compile)
-            .collect()
-    });
+    let glyphs = build_subset_glyph_list(cached.glyphs.iter(), &needed, include_name_stubs);
     let font = assemble_subset_font_from_header(&cached, glyphs, closure_subset);
     Ok((font, cached))
 }
@@ -3493,7 +3515,7 @@ fn assemble_subset_font_from_header(
         features: babelfont::Features::default(),
         first_kern_groups: prune_kern_groups(&cached.first_kern_groups, &retained),
         second_kern_groups: prune_kern_groups(&cached.second_kern_groups, &retained),
-        format_specific: cached.format_specific.clone(),
+        format_specific: clone_font_format_specific_for_compile(&cached.format_specific),
         source: cached.source.clone(),
     };
     font.masters = clone_pruned_masters_with_retained(
@@ -20363,10 +20385,17 @@ mod tests {
                     continue; // An empty closure means the whole font.
                 }
                 let mut whole = font.clone();
+                // CW-162: compile/subset copies drop editor-only background layers before
+                // `RetainGlyphs` so background-layer component refs cannot expand `DecomposeComponentReferences`.
+                for g in whole.glyphs.0.iter_mut() {
+                    g.layers.retain(|l| !l.is_background);
+                }
                 let expected = subset_font_using_cached_fea(&mut whole, &closure)
                     .map(|_| {
-                        // CW-155: subset/compile copies intentionally strip non-compile
-                        // `format_specific` keys on glyphs and layers.
+                        // CW-155 / CW-162: subset/compile copies intentionally strip non-compile
+                        // `format_specific` keys (font/glyph/layer), background layers, and guides.
+                        whole.format_specific =
+                            clone_font_format_specific_for_compile(&whole.format_specific);
                         for g in whole.glyphs.0.iter_mut() {
                             *g = clone_glyph_for_compile(g);
                         }
@@ -32809,7 +32838,7 @@ mod tests {
             counterpunch_core::doc_store::SharedUnifiedFont::from_font(edited_font.clone()),
         )));
 
-        let result_json = sync_shared_font_on_worker(r#"["A"]"#, false, None, None)
+        let result_json = sync_shared_font_on_worker(r#"["A"]"#, false, None, None, None)
             .expect("CW-32: sync_shared_font_on_worker should succeed");
         let parsed: serde_json::Value = serde_json::from_str(&result_json).unwrap();
         let next_epoch = parsed["epoch"].as_u64().unwrap();
@@ -32854,7 +32883,7 @@ mod tests {
         crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(
             counterpunch_core::doc_store::SharedUnifiedFont::from_font(topo_font),
         )));
-        sync_shared_font_on_worker(r#"["A"]"#, false, None, None)
+        sync_shared_font_on_worker(r#"["A"]"#, false, None, None, None)
             .expect("CW-32: topology-changing sync should succeed");
         assert!(
             lock_unpoisoned(&FILTERED_FONT_CACHE).is_none(),
@@ -32986,7 +33015,7 @@ mod tests {
 
         // 1. Off-subset edit on B: keeps active subset + compiled TTF + pinned closure + unrelated off-subset C,
         //    but evicts the stale off-subset closure containing B.
-        let edit_json = sync_shared_font_on_worker(r#"["B"]"#, false, None, None)
+        let edit_json = sync_shared_font_on_worker(r#"["B"]"#, false, None, None, None)
             .expect("CW-39: off-subset edit sync should succeed");
         let edit_parsed: serde_json::Value = serde_json::from_str(&edit_json).unwrap();
         assert_eq!(edit_parsed["layoutClosureCleared"], serde_json::json!(false));
@@ -33014,7 +33043,7 @@ mod tests {
         crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(
             counterpunch_core::doc_store::SharedUnifiedFont::from_font(deleted_font),
         )));
-        let del_json = sync_shared_font_on_worker(r#"["C"]"#, false, None, None)
+        let del_json = sync_shared_font_on_worker(r#"["C"]"#, false, None, None, None)
             .expect("CW-39: off-subset delete sync should succeed");
         let del_parsed: serde_json::Value = serde_json::from_str(&del_json).unwrap();
         assert_eq!(del_parsed["layoutClosureCleared"], serde_json::json!(true));
@@ -33096,7 +33125,7 @@ mod tests {
 
         // 1. Mixed edit batch ["A", "C"] where A is in-subset (patched in place) and C is off-subset:
         //    must keep subset + filtered cache + pinned::A + off::B, while evicting off::C.
-        let mixed_edit_json = sync_shared_font_on_worker(r#"["A","C"]"#, false, None, None)
+        let mixed_edit_json = sync_shared_font_on_worker(r#"["A","C"]"#, false, None, None, None)
             .expect("CW-41: mixed edit sync should succeed");
         let mixed_edit_parsed: serde_json::Value = serde_json::from_str(&mixed_edit_json).unwrap();
         assert_eq!(
@@ -33123,7 +33152,7 @@ mod tests {
         crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(
             counterpunch_core::doc_store::SharedUnifiedFont::from_font(deleted_font),
         )));
-        let mixed_del_json = sync_shared_font_on_worker(r#"["A","C"]"#, false, None, None)
+        let mixed_del_json = sync_shared_font_on_worker(r#"["A","C"]"#, false, None, None, None)
             .expect("CW-41: mixed delete sync should succeed");
         let mixed_del_parsed: serde_json::Value = serde_json::from_str(&mixed_del_json).unwrap();
         assert_eq!(
@@ -33536,7 +33565,7 @@ mod tests {
             header_revision: 1,
         };
         crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(shared)));
-        let _ = sync_shared_font_on_worker(r#"["A"]"#, false, None, None);
+        let _ = sync_shared_font_on_worker(r#"["A"]"#, false, None, None, None);
         crate::model_bridge::SHARED_ACTIVE_FONT.store(None);
         assert!(
             lock_unpoisoned(&FILTERED_FONT_CACHE).is_none(),
@@ -33768,7 +33797,7 @@ mod tests {
             header_revision: 1,
         };
         crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(shared)));
-        let _ = sync_shared_font_on_worker(r#"["A"]"#, false, None, None);
+        let _ = sync_shared_font_on_worker(r#"["A"]"#, false, None, None, None);
         crate::model_bridge::SHARED_ACTIVE_FONT.store(None);
         assert!(
             lock_unpoisoned(&FILTERED_FONT_CACHE).is_none(),
@@ -33897,7 +33926,7 @@ mod tests {
             header_revision: 1,
         };
         crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(shared)));
-        let _ = sync_shared_font_on_worker(r#"["A"]"#, false, None, None);
+        let _ = sync_shared_font_on_worker(r#"["A"]"#, false, None, None, None);
         crate::model_bridge::SHARED_ACTIVE_FONT.store(None);
         assert!(
             lock_unpoisoned(&SUBSET_FONT_CACHE).is_none(),
@@ -33976,7 +34005,7 @@ mod tests {
             header_revision: 1,
             };
             crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(shared)));
-            let _ = sync_shared_font_on_worker(r#"["A"]"#, false, None, None);
+            let _ = sync_shared_font_on_worker(r#"["A"]"#, false, None, None, None);
             crate::model_bridge::SHARED_ACTIVE_FONT.store(None);
             assert!(
                 lock_unpoisoned(&SUBSET_FONT_CACHE).is_none(),
@@ -34093,7 +34122,7 @@ mod tests {
             header_revision: 1,
         };
         crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(shared)));
-        let _ = sync_shared_font_on_worker(r#"["A"]"#, false, None, None);
+        let _ = sync_shared_font_on_worker(r#"["A"]"#, false, None, None, None);
         crate::model_bridge::SHARED_ACTIVE_FONT.store(None);
 
         assert!(
@@ -34174,7 +34203,7 @@ mod tests {
             header_revision: 1,
         };
         crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(shared)));
-        let _ = sync_shared_font_on_worker(r#"["f_i"]"#, false, None, None);
+        let _ = sync_shared_font_on_worker(r#"["f_i"]"#, false, None, None, None);
         crate::model_bridge::SHARED_ACTIVE_FONT.store(None);
 
         assert!(
@@ -34292,7 +34321,7 @@ mod tests {
             header_revision: 1,
         };
         crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(shared)));
-        let _ = sync_shared_font_on_worker(r#"["f_i"]"#, false, None, None);
+        let _ = sync_shared_font_on_worker(r#"["f_i"]"#, false, None, None, None);
         crate::model_bridge::SHARED_ACTIVE_FONT.store(None);
 
         assert!(
@@ -34746,7 +34775,7 @@ mod tests {
         );
 
         // 1. Off-subset edit (`B`) must preserve LAST_COMPILED_TTF_CACHE and NOT clear layout closure.
-        let resp_off = sync_shared_font_on_worker(r#"["B"]"#, false, None, None).expect("sync B");
+        let resp_off = sync_shared_font_on_worker(r#"["B"]"#, false, None, None, None).expect("sync B");
         assert!(resp_off.contains(r#""layoutClosureCleared":false"#), "{resp_off}");
         assert!(
             lock_unpoisoned(&LAST_COMPILED_TTF_CACHE).is_some(),
@@ -34754,7 +34783,7 @@ mod tests {
         );
 
         // 2. In-subset outline edit (`A`, unchanged topology) must NOT clear layout closure.
-        let resp_in = sync_shared_font_on_worker(r#"["A"]"#, false, None, None).expect("sync A");
+        let resp_in = sync_shared_font_on_worker(r#"["A"]"#, false, None, None, None).expect("sync A");
         assert!(
             resp_in.contains(r#""layoutClosureCleared":false"#),
             "CW-135: in-subset outline edit must not clear layout closure: {resp_in}"
@@ -34826,7 +34855,7 @@ mod tests {
         crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(shared)));
         lock_unpoisoned(&LAYOUT_CLOSURE_CACHE).insert("k".to_string(), vec!["A".to_string()]);
         let feat_ep_before = SUBSET_FEATURES_EPOCH.load(Ordering::Relaxed);
-        let resp = sync_shared_font_on_worker("[]", true, Some(false), Some(false))
+        let resp = sync_shared_font_on_worker("[]", true, Some(false), Some(false), None)
             .expect("sync meta preserve");
         assert!(resp.contains(r#""layoutClosureCleared":false"#), "{resp}");
         assert!(lock_unpoisoned(&LAYOUT_CLOSURE_CACHE).contains_key("k"));
@@ -35004,5 +35033,99 @@ mod tests {
             rebuilt.push_str(std::str::from_utf8(&bytes[prefix_len..]).unwrap());
             assert_eq!(rebuilt, s);
         }
+    }
+
+    #[test]
+    fn cw163_clear_ligature_outlines_only_preserves_simple_glyph_outlines() {
+        clear_font_cache();
+        let mut font = babelfont::Font::new();
+        let m1 = babelfont::Master::new("Regular", "M1", Default::default());
+        font.masters.push(m1);
+
+        let mut g_a = babelfont::Glyph::new("a");
+        let mut l_a = babelfont::Layer::new(500.0);
+        l_a.id = Some("M1".to_string());
+        l_a.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        g_a.layers.push(l_a);
+        font.glyphs.push(g_a);
+
+        let mut g_o = babelfont::Glyph::new("o");
+        let mut l_o = babelfont::Layer::new(500.0);
+        l_o.id = Some("M1".to_string());
+        l_o.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        g_o.layers.push(l_o);
+        font.glyphs.push(g_o);
+
+        // 2-component ligature `a_o`
+        let mut g_ao = babelfont::Glyph::new("a_o");
+        let mut l_ao = babelfont::Layer::new(1000.0);
+        l_ao.id = Some("M1".to_string());
+        l_ao.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        for comp_ref in ["a", "o"] {
+            l_ao.shapes.push(babelfont::Shape::Component(babelfont::Component {
+                reference: SmolStr::new(comp_ref),
+                transform: Default::default(),
+                location: Default::default(),
+                id: None,
+                format_specific: Default::default(),
+            }));
+        }
+        g_ao.layers.push(l_ao);
+        font.glyphs.push(g_ao);
+
+        let font_arc = Arc::new(font.clone());
+        crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(
+            counterpunch_core::layer::SharedUnifiedFont::from_font(font),
+        )));
+
+        // Warm glyph_outlines cache for both simple `a` and 2-component ligature `a_o`.
+        let _ = glyph_outlines::get_glyphs_outlines(
+            &font_arc,
+            &["a".to_string(), "a_o".to_string()],
+            "{}",
+            true,
+        )
+        .expect("warm outlines");
+
+        // Kerning-only meta sync: clear_outlines=false, clear_ligature_outlines_only=true.
+        let resp = sync_shared_font_on_worker("[]", true, Some(false), Some(false), Some(true))
+            .expect("sync ligature-only");
+        assert!(resp.contains(r#""layoutClosureCleared":false"#), "{resp}");
+
+        // `a` must remain a cache hit (loader NOT invoked).
+        let a_loaded = std::cell::Cell::new(false);
+        let _ = glyph_outlines::get_glyphs_outlines_lazy(
+            &["a".to_string()],
+            "{}",
+            true,
+            |_| {
+                a_loaded.set(true);
+                Ok(Arc::clone(&font_arc))
+            },
+        )
+        .expect("query a");
+        assert!(
+            !a_loaded.get(),
+            "CW-163: simple glyph `a` must stay cached when clear_ligature_outlines_only=true"
+        );
+
+        // `a_o` must be invalidated (loader IS invoked).
+        let ao_loaded = std::cell::Cell::new(false);
+        let _ = glyph_outlines::get_glyphs_outlines_lazy(
+            &["a_o".to_string()],
+            "{}",
+            true,
+            |_| {
+                ao_loaded.set(true);
+                Ok(Arc::clone(&font_arc))
+            },
+        )
+        .expect("query a_o");
+        assert!(
+            ao_loaded.get(),
+            "CW-163: 2-component ligature `a_o` must be invalidated when clear_ligature_outlines_only=true"
+        );
+
+        clear_font_cache();
     }
 }

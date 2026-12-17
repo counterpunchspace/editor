@@ -951,6 +951,90 @@ fn is_known_babelfont_layer_key(key: &str) -> bool {
     )
 }
 
+/// CW-158: Keys on glyph/layer `format_specific` that affect compilation/filtering and must
+/// NEVER be dropped during pre-hydration memory-release publishes into `SHARED_ACTIVE_FONT`.
+fn is_compile_relevant_fs_key(key: &str) -> bool {
+    key == babelfont::FEATURE_VARIATION_ATTRIBUTES_KEY
+        || key == "metric_left"
+        || key == "metric_right"
+        || key == "fip001-boolean"
+        || key == "com.counterpunch.pen"
+        || (key.starts_with("com.schriftgestalt.Glyphs.")
+            && key != "com.schriftgestalt.Glyphs.userData"
+            && key != "com.schriftgestalt.Glyphs.layer.userData")
+}
+
+fn clone_fs_compile_relevant(fs: &babelfont::FormatSpecific) -> babelfont::FormatSpecific {
+    if babelfont::FormatSpecific::is_empty(fs) {
+        return babelfont::FormatSpecific::default();
+    }
+    let mut out = babelfont::FormatSpecific::default();
+    for (k, v) in fs.iter() {
+        if is_compile_relevant_fs_key(k.as_str()) {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    out
+}
+
+fn clone_layer_stripping_non_compile_fs(layer: &babelfont::Layer) -> babelfont::Layer {
+    babelfont::Layer {
+        width: layer.width,
+        name: layer.name.clone(),
+        id: layer.id.clone(),
+        master: layer.master.clone(),
+        guides: layer.guides.clone(),
+        shapes: layer.shapes.clone(),
+        anchors: layer.anchors.clone(),
+        color: layer.color,
+        layer_index: layer.layer_index,
+        is_background: layer.is_background,
+        background_layer_id: layer.background_layer_id.clone(),
+        location: layer.location.clone(),
+        smart_component_location: layer.smart_component_location.clone(),
+        active: layer.active,
+        vertical_advance: layer.vertical_advance,
+        vertical_origin: layer.vertical_origin,
+        format_specific: clone_fs_compile_relevant(&layer.format_specific),
+    }
+}
+
+fn clone_glyph_stripping_non_compile_fs(
+    glyph: &babelfont::Glyph,
+    only_layer_idx: Option<usize>,
+) -> babelfont::Glyph {
+    babelfont::Glyph {
+        name: glyph.name.clone(),
+        production_name: glyph.production_name.clone(),
+        category: glyph.category.clone(),
+        codepoints: glyph.codepoints.clone(),
+        layers: glyph
+            .layers
+            .iter()
+            .enumerate()
+            .map(|(idx, l)| {
+                if only_layer_idx.is_none_or(|target| target == idx) {
+                    clone_layer_stripping_non_compile_fs(l)
+                } else {
+                    l.clone()
+                }
+            })
+            .collect(),
+        exported: glyph.exported,
+        direction: glyph.direction,
+        component_axes: glyph.component_axes.clone(),
+        format_specific: if only_layer_idx.is_none() {
+            clone_fs_compile_relevant(&glyph.format_specific)
+        } else {
+            glyph.format_specific.clone()
+        },
+    }
+}
+
+fn strip_non_compile_fs_in_place(fs: &mut babelfont::FormatSpecific) {
+    *fs = clone_fs_compile_relevant(fs);
+}
+
 pub use crate::layer::{FontDelta, FontLayer, SharedUnifiedFont};
 
 #[derive(Debug, Clone)]
@@ -1166,6 +1250,82 @@ impl RustDoc {
         true
     }
 
+    /// CW-158: Strip ONLY non-compile-relevant `format_specific` keys from `glyphs[glyph_idx]`
+    /// (preserving all shapes, `id`, `width`, `master`, and compile-relevant keys) so callers
+    /// can publish a valid stripped `Arc<Glyph>` into `SHARED_ACTIVE_FONT` to release old
+    /// multi-MB `format_specific` before reading replacement data.
+    pub fn strip_glyph_non_compile_format_specific(&mut self, glyph_idx: usize) -> bool {
+        let has_non_compile = match self.glyphs.get(glyph_idx) {
+            Some(GlyphSlot::Typed(t)) => {
+                t.glyph
+                    .format_specific
+                    .iter()
+                    .any(|(k, _)| !is_compile_relevant_fs_key(k.as_str()))
+                    || t.glyph.layers.iter().any(|l| {
+                        l.format_specific
+                            .iter()
+                            .any(|(k, _)| !is_compile_relevant_fs_key(k.as_str()))
+                    })
+            }
+            _ => return false,
+        };
+        if !has_non_compile {
+            return false;
+        }
+        let prev_rev = self.revision;
+        self.detach_cached_shared_glyph(prev_rev, glyph_idx, true);
+        if let GlyphSlot::Typed(t) = &mut self.glyphs[glyph_idx] {
+            if let Some(g_mut) = Arc::get_mut(&mut t.glyph) {
+                strip_non_compile_fs_in_place(&mut g_mut.format_specific);
+                for l in &mut g_mut.layers {
+                    strip_non_compile_fs_in_place(&mut l.format_specific);
+                }
+            } else {
+                t.glyph = Arc::new(clone_glyph_stripping_non_compile_fs(&t.glyph, None));
+            }
+        }
+        self.update_cached_shared_glyph(prev_rev, glyph_idx);
+        true
+    }
+
+    /// CW-158: Prepare a single-layer replacement by stripping ONLY non-compile-relevant
+    /// `format_specific` keys from `layers[layer_idx]` (never installing `Layer::default()`),
+    /// so publishing to `SHARED_ACTIVE_FONT` before reading `fs_ymap` never exposes a torn layer.
+    pub fn prepare_glyph_layer_replace_preserving_compile_keys(
+        &mut self,
+        glyph_idx: usize,
+        drawing_id: &str,
+    ) -> Option<(u64, usize, bool)> {
+        let (layer_idx, has_non_compile) = match self.glyphs.get(glyph_idx)? {
+            GlyphSlot::Typed(t) => {
+                let idx = t
+                    .glyph
+                    .layers
+                    .iter()
+                    .position(|l| l.id.as_deref() == Some(drawing_id))?;
+                let has_nc = t.glyph.layers[idx]
+                    .format_specific
+                    .iter()
+                    .any(|(k, _)| !is_compile_relevant_fs_key(k.as_str()));
+                (idx, has_nc)
+            }
+            GlyphSlot::Raw(_) => return None,
+        };
+        let prev_rev = self.revision;
+        self.detach_cached_shared_glyph(prev_rev, glyph_idx, true);
+        if has_non_compile {
+            if let GlyphSlot::Typed(t) = &mut self.glyphs[glyph_idx] {
+                if let Some(g_mut) = Arc::get_mut(&mut t.glyph) {
+                    strip_non_compile_fs_in_place(&mut g_mut.layers[layer_idx].format_specific);
+                } else {
+                    t.glyph =
+                        Arc::new(clone_glyph_stripping_non_compile_fs(&t.glyph, Some(layer_idx)));
+                }
+            }
+        }
+        Some((prev_rev, layer_idx, has_non_compile))
+    }
+
     /// CW-87: Release `cached_shared`'s `Arc` ref and swap `layers[layer_idx]` to a tiny
     /// default `babelfont::Layer` BEFORE reading the drawing from `yrs::Doc`, so the old
     /// layer's `format_specific` and geometry are freed before allocating the new one.
@@ -1266,8 +1426,9 @@ impl RustDoc {
                         && !lo.keys().any(|key| !is_known_babelfont_layer_key(key))
                         && !guides_have_legacy_shape(lo)
                     {
+                        // CW-160: Deserialize borrowing `&layer_val` directly (zero `.clone()`).
                         if let Ok(mut layer) =
-                            serde_json::from_value::<babelfont::Layer>(layer_val.clone())
+                            <babelfont::Layer as serde::Deserialize>::deserialize(&layer_val)
                         {
                             if layer.shapes.iter().all(is_non_opaque_shape) {
                                 update_layer_json_flags(lo, &mut t.json_flags);
@@ -1277,7 +1438,14 @@ impl RustDoc {
                                 if let Some(fs) = layer_fs.take() {
                                     layer.format_specific = fs;
                                 }
-                                Arc::make_mut(&mut t.glyph).layers[layer_idx] = layer;
+                                if let Some(g_mut) = Arc::get_mut(&mut t.glyph) {
+                                    g_mut.layers[layer_idx] = layer;
+                                } else {
+                                    let mut cloned =
+                                        clone_glyph_replacing_layer_with_default(&t.glyph, layer_idx);
+                                    cloned.layers[layer_idx] = layer;
+                                    t.glyph = Arc::new(cloned);
+                                }
                                 parsed_fast = true;
                             }
                         }
@@ -1612,60 +1780,236 @@ impl RustDoc {
         })
     }
 
-    /// CW-27: Deserialize `babelfont::Font` header directly from `&*self.meta`
-    /// via a borrowed `Serialize` view (`NormalizedHeaderMap`), skipping huge
-    /// non-Babelfont keys (`glyphCatalog`, `glyphOrder`) and avoiding a full
-    /// `(*self.meta).clone()` in WASM linear memory.
+    /// CW-27 / CW-160: Deserialize `babelfont::Font` header directly from `&*self.meta`
+    /// via a borrowed `serde::Deserializer` (`BorrowedHeaderDeserializer`), skipping huge
+    /// non-Babelfont keys (`glyphCatalog`, `glyphOrder`) with ZERO `Vec<u8>` serialization
+    /// and ZERO `(*self.meta).clone()`.
     fn parse_header_font(&self) -> Result<babelfont::Font, String> {
-        use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
+        use serde::de::{
+            self, Deserialize, DeserializeSeed, Deserializer, EnumAccess, IntoDeserializer,
+            MapAccess, SeqAccess, VariantAccess, Visitor,
+        };
 
-        struct NormalizedValRef<'a>(&'a Value);
-        impl Serialize for NormalizedValRef<'_> {
-            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        #[derive(Clone, Copy)]
+        struct NormalizedValDe<'de>(&'de Value);
+
+        fn int_float_as_i64(n: &serde_json::Number) -> Option<i64> {
+            let f = n.as_f64()?;
+            if f.is_finite()
+                && f.fract() == 0.0
+                && f >= (i64::MIN as f64)
+                && f <= (i64::MAX as f64)
+                && n.as_i64().is_none()
+                && n.as_u64().is_none()
+            {
+                Some(f as i64)
+            } else {
+                None
+            }
+        }
+
+        struct NormalizedSeqDe<'de>(std::slice::Iter<'de, Value>);
+        impl<'de> SeqAccess<'de> for NormalizedSeqDe<'de> {
+            type Error = serde_json::Error;
+            fn next_element_seed<T: DeserializeSeed<'de>>(
+                &mut self,
+                seed: T,
+            ) -> Result<Option<T::Value>, Self::Error> {
+                match self.0.next() {
+                    Some(v) => seed.deserialize(NormalizedValDe(v)).map(Some),
+                    None => Ok(None),
+                }
+            }
+            fn size_hint(&self) -> Option<usize> {
+                Some(self.0.len())
+            }
+        }
+
+        struct NormalizedMapDe<'de> {
+            iter: serde_json::map::Iter<'de>,
+            val: Option<&'de Value>,
+        }
+        impl<'de> MapAccess<'de> for NormalizedMapDe<'de> {
+            type Error = serde_json::Error;
+            fn next_key_seed<K: DeserializeSeed<'de>>(
+                &mut self,
+                seed: K,
+            ) -> Result<Option<K::Value>, Self::Error> {
+                match self.iter.next() {
+                    Some((k, v)) => {
+                        self.val = Some(v);
+                        seed.deserialize(k.as_str().into_deserializer()).map(Some)
+                    }
+                    None => Ok(None),
+                }
+            }
+            fn next_value_seed<V: DeserializeSeed<'de>>(
+                &mut self,
+                seed: V,
+            ) -> Result<V::Value, Self::Error> {
+                let v = self.val.take().expect("value without key");
+                seed.deserialize(NormalizedValDe(v))
+            }
+            fn size_hint(&self) -> Option<usize> {
+                Some(self.iter.len())
+            }
+        }
+
+        struct NormalizedEnumDe<'de> {
+            variant: &'de str,
+            value: Option<&'de Value>,
+        }
+        impl<'de> EnumAccess<'de> for NormalizedEnumDe<'de> {
+            type Error = serde_json::Error;
+            type Variant = NormalizedVariantDe<'de>;
+            fn variant_seed<V: DeserializeSeed<'de>>(
+                self,
+                seed: V,
+            ) -> Result<(V::Value, Self::Variant), Self::Error> {
+                let v = seed.deserialize(self.variant.into_deserializer())?;
+                Ok((v, NormalizedVariantDe(self.value)))
+            }
+        }
+        struct NormalizedVariantDe<'de>(Option<&'de Value>);
+        impl<'de> VariantAccess<'de> for NormalizedVariantDe<'de> {
+            type Error = serde_json::Error;
+            fn unit_variant(self) -> Result<(), Self::Error> {
                 match self.0 {
-                    Value::Null => s.serialize_unit(),
-                    Value::Bool(b) => s.serialize_bool(*b),
-                    Value::Number(n) => {
-                        if let Some(f) = n.as_f64() {
-                            if f.is_finite()
-                                && f.fract() == 0.0
-                                && f >= (i64::MIN as f64)
-                                && f <= (i64::MAX as f64)
-                                && n.as_i64().is_none()
-                                && n.as_u64().is_none()
-                            {
-                                return s.serialize_i64(f as i64);
-                            }
-                        }
-                        n.serialize(s)
-                    }
-                    Value::String(st) => s.serialize_str(st),
-                    Value::Array(arr) => {
-                        let mut seq = s.serialize_seq(Some(arr.len()))?;
-                        for item in arr {
-                            seq.serialize_element(&NormalizedValRef(item))?;
-                        }
-                        seq.end()
-                    }
-                    Value::Object(obj) => {
-                        let mut map = s.serialize_map(Some(obj.len()))?;
-                        for (k, v) in obj {
-                            map.serialize_entry(k, &NormalizedValRef(v))?;
-                        }
-                        map.end()
-                    }
+                    None => Ok(()),
+                    Some(v) => Deserialize::deserialize(NormalizedValDe(v)),
+                }
+            }
+            fn newtype_variant_seed<T: DeserializeSeed<'de>>(
+                self,
+                seed: T,
+            ) -> Result<T::Value, Self::Error> {
+                match self.0 {
+                    Some(v) => seed.deserialize(NormalizedValDe(v)),
+                    None => Err(de::Error::invalid_type(de::Unexpected::UnitVariant, &"newtype variant")),
+                }
+            }
+            fn tuple_variant<V: Visitor<'de>>(
+                self,
+                _len: usize,
+                visitor: V,
+            ) -> Result<V::Value, Self::Error> {
+                match self.0 {
+                    Some(Value::Array(arr)) => visitor.visit_seq(NormalizedSeqDe(arr.iter())),
+                    Some(v) => v.deserialize_any(visitor),
+                    None => Err(de::Error::invalid_type(de::Unexpected::UnitVariant, &"tuple variant")),
+                }
+            }
+            fn struct_variant<V: Visitor<'de>>(
+                self,
+                _fields: &'static [&'static str],
+                visitor: V,
+            ) -> Result<V::Value, Self::Error> {
+                match self.0 {
+                    Some(Value::Object(obj)) => visitor.visit_map(NormalizedMapDe {
+                        iter: obj.iter(),
+                        val: None,
+                    }),
+                    Some(v) => v.deserialize_any(visitor),
+                    None => Err(de::Error::invalid_type(de::Unexpected::UnitVariant, &"struct variant")),
                 }
             }
         }
 
-        struct BorrowedHeaderMap<'a> {
-            meta: &'a Map<String, Value>,
-            overrides: &'a [(&'static str, Value)],
+        impl<'de> Deserializer<'de> for NormalizedValDe<'de> {
+            type Error = serde_json::Error;
+
+            fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+                match self.0 {
+                    Value::Null => visitor.visit_unit(),
+                    Value::Bool(b) => visitor.visit_bool(*b),
+                    Value::Number(n) => {
+                        if let Some(i) = int_float_as_i64(n) {
+                            visitor.visit_i64(i)
+                        } else {
+                            self.0.deserialize_any(visitor)
+                        }
+                    }
+                    Value::String(s) => visitor.visit_borrowed_str(s.as_str()),
+                    Value::Array(arr) => visitor.visit_seq(NormalizedSeqDe(arr.iter())),
+                    Value::Object(obj) => visitor.visit_map(NormalizedMapDe {
+                        iter: obj.iter(),
+                        val: None,
+                    }),
+                }
+            }
+
+            fn deserialize_option<V: Visitor<'de>>(
+                self,
+                visitor: V,
+            ) -> Result<V::Value, Self::Error> {
+                match self.0 {
+                    Value::Null => visitor.visit_none(),
+                    _ => visitor.visit_some(self),
+                }
+            }
+
+            fn deserialize_newtype_struct<V: Visitor<'de>>(
+                self,
+                _name: &'static str,
+                visitor: V,
+            ) -> Result<V::Value, Self::Error> {
+                visitor.visit_newtype_struct(self)
+            }
+
+            fn deserialize_enum<V: Visitor<'de>>(
+                self,
+                _name: &'static str,
+                _variants: &'static [&'static str],
+                visitor: V,
+            ) -> Result<V::Value, Self::Error> {
+                match self.0 {
+                    Value::String(s) => visitor.visit_enum(NormalizedEnumDe {
+                        variant: s.as_str(),
+                        value: None,
+                    }),
+                    Value::Object(obj) => {
+                        let mut iter = obj.iter();
+                        let Some((k, v)) = iter.next() else {
+                            return Err(de::Error::invalid_value(
+                                de::Unexpected::Map,
+                                &"map with a single key",
+                            ));
+                        };
+                        if iter.next().is_some() {
+                            return Err(de::Error::invalid_value(
+                                de::Unexpected::Map,
+                                &"map with a single key",
+                            ));
+                        }
+                        visitor.visit_enum(NormalizedEnumDe {
+                            variant: k.as_str(),
+                            value: Some(v),
+                        })
+                    }
+                    other => other.deserialize_any(visitor),
+                }
+            }
+
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf unit unit_struct seq tuple tuple_struct map struct
+                identifier ignored_any
+            }
         }
-        impl Serialize for BorrowedHeaderMap<'_> {
-            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-                let mut map = s.serialize_map(None)?;
-                for (k, v) in self.meta {
+
+        struct BorrowedHeaderMapAccess<'de> {
+            meta_iter: serde_json::map::Iter<'de>,
+            overrides: &'de [(&'static str, Value)],
+            override_idx: usize,
+            pending_val: Option<&'de Value>,
+        }
+        impl<'de> MapAccess<'de> for BorrowedHeaderMapAccess<'de> {
+            type Error = serde_json::Error;
+            fn next_key_seed<K: DeserializeSeed<'de>>(
+                &mut self,
+                seed: K,
+            ) -> Result<Option<K::Value>, Self::Error> {
+                for (k, v) in self.meta_iter.by_ref() {
                     if k == "glyphCatalog"
                         || k == "glyphOrder"
                         || k == "glyphs"
@@ -1673,12 +2017,43 @@ impl RustDoc {
                     {
                         continue;
                     }
-                    map.serialize_entry(k, &NormalizedValRef(v))?;
+                    self.pending_val = Some(v);
+                    return seed.deserialize(k.as_str().into_deserializer()).map(Some);
                 }
-                for (k, v) in self.overrides {
-                    map.serialize_entry(k, &NormalizedValRef(v))?;
+                if let Some((k, v)) = self.overrides.get(self.override_idx) {
+                    self.override_idx += 1;
+                    self.pending_val = Some(v);
+                    return seed.deserialize((*k).into_deserializer()).map(Some);
                 }
-                map.end()
+                Ok(None)
+            }
+            fn next_value_seed<V: DeserializeSeed<'de>>(
+                &mut self,
+                seed: V,
+            ) -> Result<V::Value, Self::Error> {
+                let v = self.pending_val.take().expect("value without key");
+                seed.deserialize(NormalizedValDe(v))
+            }
+        }
+
+        struct BorrowedHeaderDeserializer<'de> {
+            meta: &'de Map<String, Value>,
+            overrides: &'de [(&'static str, Value)],
+        }
+        impl<'de> Deserializer<'de> for BorrowedHeaderDeserializer<'de> {
+            type Error = serde_json::Error;
+            fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+                visitor.visit_map(BorrowedHeaderMapAccess {
+                    meta_iter: self.meta.iter(),
+                    overrides: self.overrides,
+                    override_idx: 0,
+                    pending_val: None,
+                })
+            }
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf option unit unit_struct newtype_struct seq tuple
+                tuple_struct map struct enum identifier ignored_any
             }
         }
 
@@ -1830,13 +2205,11 @@ impl RustDoc {
             }
         }
 
-        let view = BorrowedHeaderMap {
+        let view = BorrowedHeaderDeserializer {
             meta,
             overrides: &overrides,
         };
-        let bytes = serde_json::to_vec(&view)
-            .map_err(|e| format!("Failed to serialize babelfont header view: {e}"))?;
-        serde_json::from_slice::<babelfont::Font>(&bytes)
+        babelfont::Font::deserialize(view)
             .map_err(|e| format!("Failed to parse babelfont header: {e}"))
     }
 
@@ -2393,21 +2766,25 @@ impl RustDoc {
                             return true;
                         }
                         PathSeg::Key(name) => {
-                            let prev_rev = self.revision;
-                            let slot = GlyphSlot::from_value(value);
                             if let Some(&idx) = self.glyph_index.get(name.as_str()) {
-                                let old_name = self.glyphs[idx].name().map(SmolStr::new);
+                                // CW-160: Release old glyph Arc from both `self.glyphs[idx]`
+                                // and uniquely-owned `self.cached_shared` BEFORE allocating.
+                                let (prev_rev, old_name) =
+                                    self.prepare_glyph_slot_replace(idx).unwrap();
+                                let slot = GlyphSlot::from_value(value);
                                 let new_name = slot.name().map(SmolStr::new);
                                 self.glyphs[idx] = slot;
                                 let renamed = old_name != new_name;
                                 if renamed {
                                     self.rebuild_glyph_index();
+                                    self.cached_shared = None;
                                 }
                                 self.revision += 1;
                                 if !renamed {
                                     self.update_cached_shared_glyph(prev_rev, idx);
                                 }
                             } else {
+                                let slot = GlyphSlot::from_value(value);
                                 let idx = self.glyphs.len();
                                 let final_name = slot
                                     .name()
@@ -4348,13 +4725,15 @@ fn set_glyph_slot_path(slot: &mut GlyphSlot, sub: &[PathSeg], mut value: Value) 
                                 && !lo.keys().any(|key| !is_known_babelfont_layer_key(key))
                                 && !guides_have_legacy_shape(lo)
                             {
-                                // CW-89: Stash `format_specific` before cloning `value` for
-                                // `babelfont::Layer` parse, drop old layer first, then move
-                                // `format_specific` by value (CW-79 pattern).
+                                // CW-89 / CW-160: Stash `format_specific`, borrow `&value` for
+                                // `babelfont::Layer::deserialize` (zero `.clone()`), drop old
+                                // layer without cloning 600+ old `format_specific` keys, then
+                                // move `format_specific` by value.
                                 let stashed_fs = lo.remove("format_specific");
                                 let fs_is_valid = stashed_fs.as_ref().is_none_or(Value::is_object);
                                 let parsed_layer = if fs_is_valid {
-                                    serde_json::from_value::<babelfont::Layer>(value.clone()).ok()
+                                    <babelfont::Layer as serde::Deserialize>::deserialize(&value)
+                                        .ok()
                                 } else {
                                     None
                                 };
@@ -4366,8 +4745,15 @@ fn set_glyph_slot_path(slot: &mut GlyphSlot, sub: &[PathSeg], mut value: Value) 
                                         if stashed_fs.is_some() {
                                             t.json_flags |= FLAG_EMIT_EMPTY_LAYER_FORMAT_SPECIFIC;
                                         }
-                                        Arc::make_mut(&mut t.glyph).layers[*l] =
-                                            babelfont::Layer::default();
+                                        if let Some(g_mut) = Arc::get_mut(&mut t.glyph) {
+                                            g_mut.layers[*l] = babelfont::Layer::default();
+                                        } else {
+                                            t.glyph = Arc::new(
+                                                clone_glyph_replacing_layer_with_default(
+                                                    &t.glyph, *l,
+                                                ),
+                                            );
+                                        }
                                         if let Some(fs_val) = stashed_fs {
                                             layer.format_specific =
                                                 serde_json::from_value::<babelfont::FormatSpecific>(

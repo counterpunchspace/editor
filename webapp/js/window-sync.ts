@@ -2323,13 +2323,6 @@ export class WindowSync {
                 ? [...this._heldUntilLoaded.take(documentId), packet]
                 : [packet];
         }
-        if (
-            documentId.startsWith('glyph:') &&
-            this._bridge.isDeletedGlyphDocument?.(documentId) === true
-        ) {
-            this._heldUntilLoaded.take(documentId);
-            return [];
-        }
         const isDeltaCatchUp =
             (
                 packet.collaborationMessage?.metadata as
@@ -2351,12 +2344,20 @@ export class WindowSync {
             // document, and what waited for it applies after it, in order.
             return [packet, ...this._heldUntilLoaded.take(documentId)];
         }
+        const isMain = window.windowRole?.isMainWindow?.() === true;
+        const isLinked = window.windowRole?.isLinkedWindow?.() === true;
+        if (
+            documentId.startsWith('glyph:') &&
+            !(isMain && packet.fromCollaborator !== true) &&
+            this._bridge.isDeletedGlyphDocument?.(documentId) === true
+        ) {
+            this._heldUntilLoaded.take(documentId);
+            return [];
+        }
         this._heldUntilLoaded.hold(documentId, packet);
         console.log(
             `holding a packet for ${documentId} until it is loaded (${this._heldUntilLoaded.count(documentId)} waiting)`
         );
-        const isMain = window.windowRole?.isMainWindow?.() === true;
-        const isLinked = window.windowRole?.isLinkedWindow?.() === true;
         if (
             documentId.startsWith('glyph:') &&
             ((isMain && packet.fromCollaborator !== true) || isLinked)
@@ -2380,8 +2381,16 @@ export class WindowSync {
         )
             return;
         if (this._bridge.isDeletedGlyphDocument?.(documentId) === true) {
-            this._heldUntilLoaded.take(documentId);
-            return;
+            const isMain = window.windowRole?.isMainWindow?.() === true;
+            const heldPacketsContainLinkedLocalWrite =
+                isMain &&
+                this._heldUntilLoaded
+                    .peek(documentId)
+                    .some((p) => p.fromCollaborator !== true);
+            if (!heldPacketsContainLinkedLocalWrite) {
+                this._heldUntilLoaded.take(documentId);
+                return;
+            }
         }
         this._enqueueMissingGlyphIds([documentId.slice('glyph:'.length)], {
             immediate: true

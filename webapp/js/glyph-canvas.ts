@@ -4363,13 +4363,17 @@ class GlyphCanvas {
             this.textRunEditor.explicitGlyphTokens = [];
             this.textRunEditor.intrinsicGlyphAdvances.clear();
             this.textRunEditor.fontBlob = null;
-            this.textRunEditor.shapingFontBlob = null;
-            this.textRunEditor.hbFont = null;
-            this.textRunEditor.hbFace = null;
-            this.textRunEditor.hbBlob = null;
-            this.textRunEditor.shapingHbFont = null;
-            this.textRunEditor.shapingHbFace = null;
-            this.textRunEditor.shapingHbBlob = null;
+            if (typeof this.textRunEditor.destroyHarfbuzz === 'function') {
+                this.textRunEditor.destroyHarfbuzz();
+            } else {
+                this.textRunEditor.shapingFontBlob = null;
+                this.textRunEditor.hbFont = null;
+                this.textRunEditor.hbFace = null;
+                this.textRunEditor.hbBlob = null;
+                this.textRunEditor.shapingHbFont = null;
+                this.textRunEditor.shapingHbFace = null;
+                this.textRunEditor.shapingHbBlob = null;
+            }
         }
         if (this.propertiesSection) this.propertiesSection.replaceChildren();
         if (this.axesSection) this.axesSection.replaceChildren();

@@ -77,11 +77,15 @@ type PenWasmBackend = {
     evaluate_pen_path_json?: (inputJson: string) => string;
 };
 
-const PEN_EVAL_CACHE_MAX = 512;
+const PEN_EVAL_CACHE_MAX = 64;
 const penEvalCache = new Map<string, PenEvalResult>();
 
 export function clearPenEvalCache(): void {
     penEvalCache.clear();
+}
+
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('fontLoaded', clearPenEvalCache);
 }
 
 function lruGet<V>(cache: Map<string, V>, key: string): V | undefined {

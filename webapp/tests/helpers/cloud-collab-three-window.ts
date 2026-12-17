@@ -871,6 +871,7 @@ export async function expectGlyphEditOverWebSocket(
                 ).length,
             {
                 timeout: 10000,
+                intervals: [10, 25, 50, 100],
                 message: `${label}: the sender sends the edit on the glyph’s socket`
             }
         )
@@ -883,6 +884,7 @@ export async function expectGlyphEditOverWebSocket(
                 ).length,
             {
                 timeout: 10000,
+                intervals: [10, 25, 50, 100],
                 message: `${label}: the receiver gets the edit on the glyph’s socket`
             }
         )

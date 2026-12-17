@@ -1189,8 +1189,17 @@ function nodesStructureSignature(nodes: unknown): string | null {
  * caps/joins, boolean subtraction) while leaving numeric stroke metrics
  * (`strokeWidth` > 0, `strokeHeight`, `strokePos`) non-structural (CT-54).
  */
+function hasPenFlag(fs: unknown): boolean {
+    if (!isPlainRecord(fs)) return false;
+    if (fs['com.counterpunch.pen']) return true;
+    const glyphsAttr = fs['com.schriftgestalt.Glyphs.attr'];
+    return (
+        isPlainRecord(glyphsAttr) && Boolean(glyphsAttr['com.counterpunch.pen'])
+    );
+}
+
 function shapeFormatSpecificTopologySignature(fs: unknown): string {
-    if (!isPlainRecord(fs)) return '0||||0';
+    if (!isPlainRecord(fs)) return '0||||0|0';
     const stroked =
         typeof fs.strokeWidth === 'number' && fs.strokeWidth > 0 ? '1' : '0';
     const capStart =
@@ -1206,7 +1215,8 @@ function shapeFormatSpecificTopologySignature(fs: unknown): string {
             ? String(fs.lineJoin)
             : '';
     const sub = fs['fip001-boolean'] === 'subtraction' ? '1' : '0';
-    return `${stroked}|${capStart}|${capEnd}|${join}|${sub}`;
+    const pen = hasPenFlag(fs) ? '1' : '0';
+    return `${stroked}|${capStart}|${capEnd}|${join}|${sub}|${pen}`;
 }
 
 function formatSpecificSubPathChangesTopology(
@@ -1220,6 +1230,22 @@ function formatSpecificSubPathChangesTopology(
             shapeFormatSpecificTopologySignature(oldValue) !==
             shapeFormatSpecificTopologySignature(newValue)
         );
+    }
+    const joined = subRest.join('.');
+    if (
+        joined === 'com.counterpunch.pen' ||
+        joined === 'com.schriftgestalt.Glyphs.attr.com.counterpunch.pen'
+    ) {
+        return Boolean(oldValue) !== Boolean(newValue);
+    }
+    if (joined === 'com.schriftgestalt.Glyphs.attr') {
+        const oldPen =
+            isPlainRecord(oldValue) &&
+            Boolean(oldValue['com.counterpunch.pen']);
+        const newPen =
+            isPlainRecord(newValue) &&
+            Boolean(newValue['com.counterpunch.pen']);
+        return oldPen !== newPen;
     }
     if (subRest.length !== 1) return false;
     const prop = subRest[0];
@@ -1299,7 +1325,7 @@ function isBackgroundDrawingEntry(entry: ChangeLogEntry): boolean {
     );
 }
 
-function historyEntryChangesInterpolationStructure(
+export function historyEntryChangesInterpolationStructure(
     entry: ChangeLogEntry
 ): boolean {
     const segments = historyPathSegments(String(entry.path || ''));
@@ -7420,21 +7446,21 @@ export class PatchSyncEngine {
         this._workerDocumentUnloadCallback?.([documentId]);
         return true;
     }
+    private _hasConnectedLinkedPeers(): boolean {
+        if (typeof window === 'undefined') return false;
+        const peers = (
+            window as Window & {
+                windowSync?: { peers?: { size?: number } };
+            }
+        ).windowSync?.peers;
+        return Boolean(peers && Number(peers.size) > 0);
+    }
     private _unloadCleanGlyphDocuments(
         keepIds: Iterable<string>,
         options?: { ignorePeers?: boolean }
     ): string[] {
         const keep = new Set([...keepIds].filter(Boolean));
-        const linkedPeers = (
-            window as Window & {
-                windowSync?: { peers?: { size?: number } };
-            }
-        ).windowSync?.peers;
-        if (
-            !options?.ignorePeers &&
-            linkedPeers &&
-            Number(linkedPeers.size) > 0
-        )
+        if (!options?.ignorePeers && this._hasConnectedLinkedPeers())
             return [];
         const liveName =
             (
@@ -8310,6 +8336,7 @@ export class PatchSyncEngine {
                 if (!this._hasHeldGlyphDoc(glyphId)) {
                     this._forgetGlyphNameForId(glyphId);
                 } else if (
+                    !this._hasConnectedLinkedPeers() &&
                     this._isTombstonedGlyphDocument(docId) &&
                     !this._glyphHasRetainedLocalState(glyphId, mapped) &&
                     !this.hasGlyphCatchUp(docId) &&
@@ -13515,6 +13542,13 @@ export class PatchSyncEngine {
                 );
             }
             if (!didChange) {
+                if (clearedFormatSpecific && remoteGlyphNameBefore) {
+                    try {
+                        this._patchGlyphFromYDoc(remoteGlyphNameBefore);
+                    } catch {
+                        // best-effort restore on noop remote apply
+                    }
+                }
                 // This document already had every byte (the integrity gate
                 // refuses an update that would wait for an earlier one).
                 // If we created a fresh placeholder glyph or layout doc for
@@ -13554,6 +13588,17 @@ export class PatchSyncEngine {
             }
             if (effectiveRemoteEntries.length)
                 this._syncRemoteJsonFromYDoc(effectiveRemoteEntries);
+            if (clearedFormatSpecific && resolvedDocumentId.startsWith('glyph:')) {
+                const glyphId = resolvedDocumentId.slice('glyph:'.length);
+                const postApplyGlyphName =
+                    this._glyphNameById.get(glyphId) ?? remoteGlyphNameBefore;
+                if (
+                    postApplyGlyphName &&
+                    !this._isTombstonedGlyphDocument(resolvedDocumentId)
+                ) {
+                    this._patchGlyphFromYDoc(postApplyGlyphName);
+                }
+            }
             // A document-wide envelope on a document that holds no glyph
             // data (font-core in a sharded font, a layout room) has nothing
             // to re-read: its kept paths describe the rest.
@@ -13646,7 +13691,10 @@ export class PatchSyncEngine {
                         : undefined)
                 });
             }
-            if (resolvedDocumentId.startsWith('glyph:')) {
+            if (
+                resolvedDocumentId.startsWith('glyph:') &&
+                !this._hasConnectedLinkedPeers()
+            ) {
                 const glyphId = resolvedDocumentId.slice('glyph:'.length);
                 const mappedName = this._glyphNameById.get(glyphId);
                 const activeIdForMappedName = mappedName
@@ -13665,7 +13713,10 @@ export class PatchSyncEngine {
                     this._sparseWorkingGlyphIds.delete(glyphId);
                     this._workerDocumentUnloadCallback?.([resolvedDocumentId]);
                 }
-            } else if (resolvedDocumentId.startsWith('catalog:')) {
+            } else if (
+                resolvedDocumentId.startsWith('catalog:') &&
+                !this._hasConnectedLinkedPeers()
+            ) {
                 // PM-153: When catalog:0 marks a resident glyph shard deleted
                 // (including delete+recreate under the same name, where glyphOrder
                 // still contains the name), tear down the tombstoned shard so it

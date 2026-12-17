@@ -3500,25 +3500,35 @@ function initializeBridge(detail: FontModelReadyDetail): void {
         // synced the touched drawings into the live fontModel in place.
         if (options?.drawingScoped === true && fm.currentFont.fontModel) return;
         const prevModel = fm.currentFont.fontModel;
-        // PM-151: Kerning-only syncs already patched babelfontData in place;
-        // skip rebuilding Font.fromData and tag fontModelSync as kerningOnly.
-        if (prevModel && options?.syncedEntries?.length) {
+        // PM-151 / PM-159: Outline-unaffected metadata/kerning/feature/instance
+        // syncs already patched babelfontData in place (and Font getters read
+        // live from _doc()); skip rebuilding Font.fromData and tag fontModelSync.
+        if (
+            prevModel &&
+            options?.syncedEntries?.length &&
+            !syncedEntriesTouchGlyphTopology(options.syncedEntries) &&
+            !committedEntriesTouchAxes(options.syncedEntries)
+        ) {
             const flatEntries = flattenCommittedSemanticEntries(
                 options.syncedEntries
             );
             if (
                 flatEntries.length > 0 &&
-                flatEntries.every((entry) => {
+                flatEntries.every(isOverviewOutlineUnaffectedEntry)
+            ) {
+                const kerningOnly = flatEntries.every((entry) => {
                     const p = entry.path ?? '';
                     return (
                         isStationKerningPath(p) ||
                         pathTouchesRtlKerningFormatSpecific(p)
                     );
-                })
-            ) {
+                });
                 window.dispatchEvent(
                     new CustomEvent('fontModelSync', {
-                        detail: { kerningOnly: true }
+                        detail: {
+                            outlineUnaffected: true,
+                            ...(kerningOnly ? { kerningOnly: true } : undefined)
+                        }
                     })
                 );
                 return;

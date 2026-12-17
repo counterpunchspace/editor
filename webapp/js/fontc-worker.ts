@@ -2051,7 +2051,8 @@ const handleSyncSharedFontMessage = typedWorkerHandler(
         changedGlyphs,
         metaChanged,
         invalidateLayoutClosure,
-        clearOutlines
+        clearOutlines,
+        clearLigatureOutlinesOnly
     }) => {
         if (!isWasmInitialized()) {
             return { success: false, error: 'WASM not initialized' };
@@ -2062,13 +2063,15 @@ const handleSyncSharedFontMessage = typedWorkerHandler(
                 changedGlyphsJson: string,
                 metaChanged: boolean,
                 invalidateLayoutClosure?: boolean,
-                clearOutlines?: boolean
+                clearOutlines?: boolean,
+                clearLigatureOutlinesOnly?: boolean
             ) => string
         )(
             JSON.stringify(glyphsArr),
             Boolean(metaChanged),
             invalidateLayoutClosure !== false,
-            clearOutlines !== false
+            clearOutlines !== false,
+            Boolean(clearLigatureOutlinesOnly)
         );
         const parsed = JSON.parse(raw);
         if (

@@ -1647,7 +1647,7 @@ export async function readFuzzConvergeState(
                     if (remaining <= 0) {
                         break;
                     }
-                    const tickMs = Math.min(40, Math.max(1, remaining));
+                    const tickMs = Math.min(15, Math.max(1, remaining));
                     await new Promise<void>((resolve) => {
                         let done = false;
                         const finish = () => {

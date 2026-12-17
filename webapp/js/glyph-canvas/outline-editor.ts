@@ -16072,7 +16072,6 @@ export class OutlineEditor {
             this.clearHoveredAddPointPreview();
             return;
         }
-        const { glyphX, glyphY } = this.transformMouseToComponentSpace();
         let bestPreview: HoveredAddPointPreview | null = null;
         const bestHit = this.findClosestPathSegmentHit();
         if (bestHit) {
@@ -16323,6 +16322,10 @@ export class OutlineEditor {
             new Set(this.selectedPoints.map((p) => p.contourIndex))
         ).sort((a, b) => a - b);
         if (selectedContourIndexes.length === 0) return;
+        const penActionLabel = enabled
+            ? 'Enable pen path'
+            : 'Disable pen path';
+        if (!this.checkOutlineWriteAllowed(penActionLabel)) return;
 
         const defaultWidth = inferDefaultPenWidth(
             fontManager.currentFont?.fontModel as any,
@@ -16388,32 +16391,74 @@ export class OutlineEditor {
         }
 
         if (!changed) return;
-        await this.commitPenMutation(
-            enabled ? 'Enable pen path' : 'Disable pen path',
-            'pen-toggle'
-        );
+        await this.commitPenMutation(penActionLabel, 'pen-toggle');
     }
     private async commitPenMutation(
         label: string,
         changeSource: string
     ): Promise<void> {
-        await this.saveDrawingData(changeSource);
-        this.withSyncTransaction(label, () => {
-            this._syncCurrentGlyphToYDoc(
-                label,
-                undefined,
-                undefined,
-                null,
-                undefined,
-                {
-                    editSource: 'outline-editor',
-                    changeSource,
-                    editType: 'outline'
-                }
-            );
-        });
-        this.glyphCanvas.updatePropertyPanel();
-        this.glyphCanvas.render();
+        const prev = this._activeDragCommitPromise;
+        const commitPromise = (async () => {
+            if (prev) {
+                await prev.catch(() => undefined);
+            }
+            await this.saveDrawingData(changeSource, undefined, {
+                suppressCompile: true
+            });
+            const parsed = this.parseGlyphStack();
+            const rawActiveGlyphName =
+                parsed.length > 0
+                    ? parsed[parsed.length - 1].glyphName
+                    : this.glyphCanvas.getCurrentGlyphName();
+            const activeGlyphName =
+                this.getAuthoringGlyphName(rawActiveGlyphName);
+            const activeDrawingId =
+                this.getCurrentDrawingId() ?? this.selectedDrawingId;
+            const sourceTarget =
+                activeDrawingId && activeGlyphName
+                    ? [
+                          {
+                              glyphName: activeGlyphName,
+                              layerId: activeDrawingId
+                          }
+                      ]
+                    : [];
+            const closure = this.computeRecompositionClosure({
+                sourceTargets: sourceTarget,
+                editKinds: new Set(['outline']),
+                scope: 'all',
+                activeDrawingId: activeDrawingId ?? undefined
+            });
+            const { changedDrawingTargets, workerReplayTargets } =
+                resolveDrawingSyncTargetsFromClosure(closure, sourceTarget, []);
+            this.withSyncTransaction(label, () => {
+                this._syncCurrentGlyphToYDoc(
+                    label,
+                    undefined,
+                    undefined,
+                    null,
+                    {
+                        changedDrawingTargets,
+                        workerReplayTargets
+                    },
+                    {
+                        editSource: 'outline-editor',
+                        changeSource,
+                        editType: 'outline'
+                    }
+                );
+            });
+            this.glyphCanvas.updatePropertyPanel();
+            this.glyphCanvas.render();
+        })();
+        this._activeDragCommitPromise = commitPromise;
+        try {
+            await commitPromise;
+        } finally {
+            if (this._activeDragCommitPromise === commitPromise) {
+                this._activeDragCommitPromise = null;
+            }
+        }
     }
     private updateHoveredPenEditTarget(): void {
         this.hoveredPenTarget = null;
@@ -16526,6 +16571,7 @@ export class OutlineEditor {
         this.updateHoveredPenEditTarget();
 
         if (this.hoveredPenTarget) {
+            if (!this.checkOutlineWriteAllowed('Edit pen handle')) return false;
             const t = this.hoveredPenTarget;
             const key = `${t.contourIndex}:${t.pointId}`;
             this.selectedPoints = [];
@@ -16601,6 +16647,7 @@ export class OutlineEditor {
         }
 
         if (this.hoveredPenAddPreview) {
+            if (!this.checkOutlineWriteAllowed('Add pen point')) return false;
             const add = this.hoveredPenAddPreview;
             const pRec = this.getPenShapeRecord(
                 currentDrawingData.shapes?.[add.contourIndex]
@@ -16781,6 +16828,7 @@ export class OutlineEditor {
         ) {
             return;
         }
+        if (!this.checkOutlineWriteAllowed('Delete pen point')) return;
         let removed = false;
         for (let ci = 0; ci < currentDrawingData.shapes.length; ci++) {
             const pRec = this.getPenShapeRecord(currentDrawingData.shapes[ci]);
@@ -21988,7 +22036,8 @@ export class OutlineEditor {
     }
     async saveDrawingData(
         changeSource: string = 'unknown',
-        fallbackDrawingId?: string | null
+        fallbackDrawingId?: string | null,
+        options?: { suppressCompile?: boolean }
     ): Promise<void> {
         // Save drawing data back to Python using from_dict()
         if (!this.drawingData) return;
@@ -22051,7 +22100,8 @@ export class OutlineEditor {
                     rootGlyphName,
                     activeDrawingId,
                     currentDrawingData,
-                    changeSource
+                    changeSource,
+                    options
                 );
             } else {
                 // Nested component editing mode: persist only the glyph that is
@@ -22083,7 +22133,8 @@ export class OutlineEditor {
                         componentGlyphName,
                         currentDrawingId,
                         currentDrawingData,
-                        changeSource
+                        changeSource,
+                        options
                     );
                 }
             }

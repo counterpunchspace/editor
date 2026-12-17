@@ -6530,21 +6530,41 @@ class FontManager {
                     glyphRenames.length > 0 ||
                     !documentId ||
                     !documentId.startsWith('glyph:');
-                // Kerning & kerning-group edits can shift auto-aligned ligature
-                // widths/positions (e.g. a_o), so only feature-code / cache-neutral
-                // meta edits safely preserve COMPILED_OUTLINE_CACHE.
-                const isOutlinePreservingMeta =
+                // CW-163 / PM-159: Kerning & kerning-group edits can shift
+                // auto-aligned ligature widths/positions (e.g. a_o), so evict
+                // only ligature outlines while keeping simple glyph outlines
+                // warm. Feature-code / cache-neutral meta edits preserve all
+                // compiled outlines.
+                const isKerningHint = (h: string): boolean =>
+                    h === 'kerning' ||
+                    h === 'kerning-value' ||
+                    h === 'kerning-groups';
+                const isOutlinePreservingHint = (h: string): boolean =>
+                    isKerningHint(h) ||
+                    h === 'feature-code' ||
+                    h === 'cache-neutral';
+                const allHintsOutlinePreserving =
                     metaChanged &&
                     glyphRenames.length === 0 &&
                     nonGlyphChangeHints.length > 0 &&
-                    nonGlyphChangeHints.every(
-                        (h) => h === 'feature-code' || h === 'cache-neutral'
-                    );
+                    nonGlyphChangeHints.every(isOutlinePreservingHint);
+                const clearLigatureOutlinesOnly =
+                    allHintsOutlinePreserving &&
+                    nonGlyphChangeHints.some(isKerningHint);
+                const preserveSimpleOutlines =
+                    allHintsOutlinePreserving ||
+                    (metaChanged &&
+                        glyphRenames.length === 0 &&
+                        nonGlyphChangeHints.length === 0 &&
+                        changedGlyphs.length > 0);
                 const synced = await fontCompilation.syncSharedFont({
                     changedGlyphs,
                     metaChanged,
                     invalidateLayoutClosure,
-                    clearOutlines: !isOutlinePreservingMeta,
+                    clearOutlines: !preserveSimpleOutlines,
+                    ...(clearLigatureOutlinesOnly
+                        ? { clearLigatureOutlinesOnly: true }
+                        : undefined),
                     mergeIntoExisting: this.isLocalSparseFont?.() === true
                 });
                 if (synced) return !isSupersededSession();
@@ -7461,7 +7481,8 @@ class FontManager {
         glyphName: string,
         drawingId: string,
         drawingData: Babelfont.Layer,
-        changeSource: string = 'unknown'
+        changeSource: string = 'unknown',
+        options?: { suppressCompile?: boolean }
     ) {
         const drawingDataCopy = this.serializeDrawingForStorage(
             glyphName,
@@ -7546,13 +7567,16 @@ class FontManager {
             if (!this.syncBabelfontJsonFromCurrentModel()) return;
             this.pendingBabelfontJsonSyncAfterDrag = false;
         }
-        if (isInteractiveEdit) this.clearEditingCompileContext();
-        else this.setEditingCompileContext(changeSource, null);
-        if (isInteractiveEdit) {
+        const suppressCompile = Boolean(options?.suppressCompile);
+        if (isInteractiveEdit || suppressCompile) {
+            this.clearEditingCompileContext();
             this.currentFont!.markDirty(changeSource, {
                 requestEditingCompile: false
             });
-        } else this.currentFont!.markDirty(changeSource);
+        } else {
+            this.setEditingCompileContext(changeSource, null);
+            this.currentFont!.markDirty(changeSource);
+        }
         await this.updateDirtyIndicator();
     }
     /**

@@ -1618,6 +1618,7 @@ export class FontCompilation {
         metaChanged?: boolean;
         invalidateLayoutClosure?: boolean;
         clearOutlines?: boolean;
+        clearLigatureOutlinesOnly?: boolean;
         mergeIntoExisting?: boolean;
         skipSyncTracking?: boolean;
         skipPublish?: boolean;
@@ -1657,6 +1658,12 @@ export class FontCompilation {
                             : undefined),
                         ...(options?.clearOutlines !== undefined
                             ? { clearOutlines: options.clearOutlines }
+                            : undefined),
+                        ...(options?.clearLigatureOutlinesOnly !== undefined
+                            ? {
+                                  clearLigatureOutlinesOnly:
+                                      options.clearLigatureOutlinesOnly
+                              }
                             : undefined)
                     },
                     undefined,

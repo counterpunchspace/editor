@@ -260,9 +260,17 @@ class GlyphOverview extends GlyphOverviewView {
     // each one fires fontModelSync. Every refresh walks all tiles, so
     // refresh once per frame instead of once per shard.
     private onFontModelSyncBound = (event?: Event): void => {
+        const detail = (
+            event as
+                | CustomEvent<{
+                      kerningOnly?: boolean;
+                      outlineUnaffected?: boolean;
+                  }>
+                | undefined
+        )?.detail;
         if (
-            (event as CustomEvent<{ kerningOnly?: boolean }> | undefined)
-                ?.detail?.kerningOnly === true
+            detail?.outlineUnaffected === true ||
+            detail?.kerningOnly === true
         ) {
             return;
         }
@@ -403,12 +411,13 @@ class GlyphOverview extends GlyphOverviewView {
             const overviewView = document.getElementById('view-overview');
             if (overviewView) {
                 this.overviewVisibilityObserver = new MutationObserver(() => {
-                    if (
-                        this.pendingHiddenFontModelSync &&
-                        !this.isOverviewHidden()
-                    ) {
+                    if (this.isOverviewHidden()) return;
+                    if (this.pendingHiddenFontModelSync) {
                         this.pendingHiddenFontModelSync = false;
                         this.onFontModelSyncBound();
+                    }
+                    if (this.pendingChangedGlyphs.size > 0) {
+                        this.schedulePendingChangedGlyphRefresh(true);
                     }
                 });
                 this.overviewVisibilityObserver.observe(overviewView, {
@@ -901,6 +910,12 @@ class GlyphOverview extends GlyphOverviewView {
 
     private schedulePendingChangedGlyphRefresh(forceImmediate = false): void {
         if (this.pendingChangedGlyphs.size === 0) {
+            return;
+        }
+        // PM-158: Keep invalidated glyph names queued while the overview is
+        // hidden instead of compiling overview worker outlines off-screen;
+        // overviewVisibilityObserver flushes them on return to the overview.
+        if (!forceImmediate && this.isOverviewHidden()) {
             return;
         }
         if (this.changedGlyphRefreshTimer !== null) {

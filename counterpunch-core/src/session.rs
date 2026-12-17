@@ -512,7 +512,6 @@ impl SessionArena {
     /// in a minimal temporary `babelfont::Font`, and writes back changed glyphs via
     /// `put_glyph` so `slot.layer.delta` and `FontParent` lineage are preserved.
     pub fn expand_strokes(&mut self, handle: FontHandle, remove_overlaps: bool) -> CoreResult<()> {
-        const GLYPHS_ATTR_KEY: &str = "com.schriftgestalt.Glyphs.attr";
         let slot = self.slot_mut_writable(handle, "expand_strokes")?;
         let mut tmp_font = babelfont::Font::new();
         for name in slot.layer.glyph_order() {
@@ -522,7 +521,7 @@ impl SessionArena {
             let has_stroke_attr = old_ref.layers.iter().any(|l| {
                 !l.is_background
                     && l.shapes.iter().any(|s| match s {
-                        Shape::Path(p) => p.format_specific.contains_key(GLYPHS_ATTR_KEY),
+                        Shape::Path(p) => crate::expand_strokes::path_has_stroke(p),
                         _ => false,
                     })
             });
@@ -3024,6 +3023,66 @@ mod tests {
         assert_eq!(attrs.get("color"), Some(&serde_json::json!(true)));
         assert_eq!(attrs.get("scale"), Some(&serde_json::json!([1.0, 1.0])));
         assert_eq!(attrs.get("reverse"), Some(&serde_json::json!(true)));
+    }
+
+    #[test]
+    fn cw159_expand_strokes_expands_pen_only_path_without_glyphs_attr() {
+        let mut font = babelfont::Font::new();
+        let m1 = babelfont::Master::new("Regular", "M1", Default::default());
+        font.masters.push(m1);
+
+        let mut g = babelfont::Glyph::new("A");
+        let mut layer = babelfont::Layer::new(500.0);
+        layer.id = Some("M1".to_string());
+        layer.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        let mut path = babelfont::Path {
+            nodes: vec![
+                babelfont::Node {
+                    x: 100.0,
+                    y: 100.0,
+                    nodetype: babelfont::NodeType::Move,
+                    smooth: false,
+                    format_specific: Default::default(),
+                    id: None,
+                },
+                babelfont::Node {
+                    x: 400.0,
+                    y: 100.0,
+                    nodetype: babelfont::NodeType::Line,
+                    smooth: false,
+                    format_specific: Default::default(),
+                    id: None,
+                },
+            ],
+            closed: false,
+            format_specific: Default::default(),
+            id: None,
+        };
+        // Pen-only format_specific key (no `com.schriftgestalt.Glyphs.attr`).
+        path.format_specific.insert(
+            "com.counterpunch.pen".to_string(),
+            serde_json::json!({
+                "nib": { "width": 40.0, "height": 20.0, "angle": 0.0 }
+            }),
+        );
+        layer.shapes.push(babelfont::Shape::Path(path));
+        g.layers.push(layer);
+        font.glyphs.push(g);
+
+        let mut arena = crate::SessionArena::new();
+        let h = arena.open_font(font, crate::FontOpenOptions::speculative_clone(false));
+        arena.expand_strokes(h, false).unwrap();
+
+        let out = arena.materialize_font(h, None).unwrap();
+        let out_layer = &out.glyphs.get("A").unwrap().layers[0];
+        let expanded_closed_path = out_layer.shapes.iter().any(|s| match s {
+            babelfont::Shape::Path(p) => p.closed && p.nodes.len() >= 4,
+            _ => false,
+        });
+        assert!(
+            expanded_closed_path,
+            "CW-159: Pen-only path without com.schriftgestalt.Glyphs.attr must be expanded"
+        );
     }
 }
 

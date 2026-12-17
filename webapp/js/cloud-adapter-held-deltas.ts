@@ -101,6 +101,10 @@ export class HeldDocumentDeltas<T> {
         return this._held.has(documentId);
     }
 
+    peek(documentId: string): readonly T[] {
+        return this._held.get(documentId) ?? [];
+    }
+
     count(documentId: string): number {
         return this._held.get(documentId)?.length ?? 0;
     }

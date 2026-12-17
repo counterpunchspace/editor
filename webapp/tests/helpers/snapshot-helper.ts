@@ -430,42 +430,27 @@ export async function waitForCanvasReady(page: any) {
         // on a cold page. The previous waitForFunction arity bug hid this by
         // burning the full test timeout; keep a real cap below that budget.
         await waitForStartupState(
-            'loading overlay hidden',
+            'canvas and view helpers ready',
             () => {
                 const loadingOverlay =
                     document.getElementById('loading-overlay');
-                return !!(
-                    loadingOverlay &&
-                    loadingOverlay.classList.contains('hidden')
-                );
-            },
-            180000
-        );
-
-        await waitForStartupState(
-            'glyph canvas ready',
-            () => {
+                if (
+                    !loadingOverlay ||
+                    !loadingOverlay.classList.contains('hidden')
+                ) {
+                    return false;
+                }
                 const win = window as any;
                 return (
                     !!win.glyphCanvas?.canvas &&
                     !!win.glyphCanvas?.renderer &&
-                    !!win.stateManager
-                );
-            },
-            60000
-        );
-
-        await waitForStartupState(
-            'view helpers ready',
-            () => {
-                const win = window as any;
-                return (
+                    !!win.stateManager &&
                     !!win.VIEW_SETTINGS &&
                     typeof win.getCurrentFocusedView === 'function' &&
                     typeof win.focusView === 'function'
                 );
             },
-            60000
+            180000
         );
     });
 }
@@ -592,7 +577,7 @@ export async function waitForStableEditorMetrics(
                 return Date.now() - previous.since >= stableIdleMs;
             },
             idleMs,
-            { timeout, polling: 100 }
+            { timeout, polling: 25 }
         );
     });
 }
@@ -632,7 +617,7 @@ export async function waitForStableCanvasBox(
                 return Date.now() - previous.since >= stableIdleMs;
             },
             idleMs,
-            { timeout, polling: 50 }
+            { timeout, polling: 25 }
         );
     });
 }
@@ -901,7 +886,7 @@ export async function waitForFontLoaded(
                         return Date.now() - startedAt > 2000;
                     },
                     waitStart,
-                    { timeout: 10000, polling: 100 }
+                    { timeout: 10000, polling: 25 }
                 );
             } catch (error) {
                 const debugState = await page.evaluate(() => {
@@ -1034,7 +1019,7 @@ export async function waitForOverviewTilesRendered(page: any) {
                 return true;
             },
             undefined,
-            { timeout: 30000 }
+            { timeout: 30000, polling: 25 }
         );
 
         await page.evaluate(async () => {
@@ -1369,7 +1354,7 @@ export async function waitForFeatureCompilationError(
                 return sidebarVisible;
             },
             undefined,
-            { timeout }
+            { timeout, polling: 25 }
         );
 
         await page.evaluate(async () => {
