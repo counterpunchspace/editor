@@ -2741,14 +2741,17 @@ export class CloudLiveSession {
         }
         this._sessionErrors.delete(WRITE_ACCESS_ERROR_KEY);
         this._reportedKeptEdits = 0;
-        for (const adapter of this._allAdapters())
-            adapter.restoreWriteAccess?.(
-                options?.fromViewerRole ? { fromViewerRole: true } : undefined
-            );
+        // CT-84: Clear read-only state via onWriteAccessRestored BEFORE
+        // adapter.restoreWriteAccess checks `_isReadOnlyOption?.() === true`,
+        // otherwise promoted viewer sockets return early without reconnecting.
         if (wasRestricted) {
             this._notifyAfterErrorCleared();
             this._options.onWriteAccessRestored?.();
         }
+        for (const adapter of this._allAdapters())
+            adapter.restoreWriteAccess?.(
+                options?.fromViewerRole ? { fromViewerRole: true } : undefined
+            );
         if (options?.pumpHttp !== false) {
             this._pumpHttpPublishQueue();
             void this._replayPendingHttpWal({
