@@ -31192,6 +31192,7 @@ test.describe('cloud collaboration fuzz', () => {
                             bridge.endTransaction();
                         }
                         await bridge.waitForPendingCloudCommits?.();
+                        await w.fontManager?.awaitWorkerCacheUpdate?.();
                         await w.fontManager?.recompileEditingFont?.();
                         const afterUnexport = shapeM();
                         const compileErrorAfterUnexport =
@@ -31211,6 +31212,7 @@ test.describe('cloud collaboration fuzz', () => {
                             bridge.endTransaction();
                         }
                         await bridge.waitForPendingCloudCommits?.();
+                        await w.fontManager?.awaitWorkerCacheUpdate?.();
                         await w.fontManager?.recompileEditingFont?.();
                         const afterReexport = shapeM();
                         // 3. Clean up m.cw144 & m.cw152_part and restore FUZZ_TEXT.
