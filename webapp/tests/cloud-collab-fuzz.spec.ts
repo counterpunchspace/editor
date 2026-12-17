@@ -25476,7 +25476,7 @@ test.describe('cloud collaboration fuzz', () => {
                     });
                     plugin?._syncEngineReadOnly?.();
                     const readOnlyBefore = Boolean(
-                        w.patchSyncEngine?.isReadOnly
+                        w.patchSyncEngine?.isReadOnly?.()
                     );
                     const refreshed = Boolean(
                         await session._fetchFreshCredentials?.()
@@ -25485,7 +25485,9 @@ test.describe('cloud collaboration fuzz', () => {
                     return {
                         readOnlyBefore,
                         refreshed,
-                        readOnlyAfter: Boolean(w.patchSyncEngine?.isReadOnly),
+                        readOnlyAfter: Boolean(
+                            w.patchSyncEngine?.isReadOnly?.()
+                        ),
                         outboundKind:
                             coreAdapter?.outboundQueueState?.kind ?? null
                     };
