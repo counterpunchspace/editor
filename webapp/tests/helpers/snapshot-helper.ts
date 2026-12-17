@@ -12,7 +12,7 @@ export async function waitForPredicate(
     timeout: number,
     arg?: unknown
 ): Promise<void> {
-    await page.waitForFunction(predicate, arg, { timeout });
+    await page.waitForFunction(predicate, arg, { timeout, polling: 25 });
 }
 
 export async function waitForEditingFontBytes(
@@ -658,7 +658,7 @@ export async function focusView(
                     return !!view?.classList.contains('focused');
                 },
                 viewId,
-                { timeout }
+                { timeout, polling: 25 }
             );
         };
 
@@ -671,7 +671,7 @@ export async function focusView(
                 );
             },
             undefined,
-            { timeout: 15000 }
+            { timeout: 15000, polling: 25 }
         );
 
         if (expand) {
@@ -727,7 +727,7 @@ export async function collapseView(page: any, viewId: string) {
                 return !view.classList.contains('focused');
             },
             viewId,
-            { timeout: 5000 }
+            { timeout: 5000, polling: 25 }
         );
     });
 }
@@ -746,7 +746,7 @@ export async function openMemoryFont(page: any, fileName: string) {
         await page.waitForFunction(
             () => !!(window as any).fontManager?.currentFont,
             undefined,
-            { timeout: 180000 }
+            { timeout: 180000, polling: 25 }
         );
         await page.waitForFunction(
             async (path: string) => {
@@ -754,7 +754,7 @@ export async function openMemoryFont(page: any, fileName: string) {
                 return !!(await memory?.getAdapter().fileExists(path));
             },
             fullPath,
-            { timeout: 30000 }
+            { timeout: 30000, polling: 25 }
         );
         await page.evaluate(async (path: string) => {
             const win = window as any;
@@ -776,7 +776,7 @@ export async function openMemoryFont(page: any, fileName: string) {
                 );
             },
             fileName,
-            { timeout: 20000 }
+            { timeout: 20000, polling: 25 }
         );
     });
 }
@@ -816,7 +816,7 @@ export async function waitForFontLoaded(
                     );
                 },
                 undefined,
-                { timeout: 180000 }
+                { timeout: 180000, polling: 25 }
             );
         });
 

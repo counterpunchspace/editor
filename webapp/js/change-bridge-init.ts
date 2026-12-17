@@ -1,4 +1,5 @@
 import { ensureRustKernelReady } from './rust-kernel';
+import { NON_COMPILING_EDIT_TYPES } from './compiled-edit-funnel';
 import {
     getRustDocHandle,
     isRustDocReady,
@@ -3024,12 +3025,16 @@ export async function handleCommittedChangeRefresh(
                         entry.compileChangeSource === 'metrics-key-cascade' ||
                         entry.compileChangeSource === 'auto-composition-cascade'
                 );
+            const willTriggerEditingCompile = !(
+                editType && NON_COMPILING_EDIT_TYPES.has(editType)
+            );
             refreshOptions = {
                 skipDeferredCanvasRepaint:
                     (appliedIdleViewLock ||
                         isUndoRedoPacket ||
                         isSidebearingCommit ||
-                        isDirectLocalOutlineCommit) &&
+                        isDirectLocalOutlineCommit ||
+                        willTriggerEditingCompile) &&
                     !requiresBackgroundDrawingRefresh &&
                     !localUndoRedoVisualSync!
                         .deferAdvanceRefreshUntilCommittedCanvas,
@@ -3115,11 +3120,17 @@ export async function handleCommittedChangeRefresh(
                           beforeWorkerFetch: () => workerSettledPromise
                       })
                     : workerSettledPromise.then(() => runCanvasRefresh());
-                await Promise.all([
+                const parallelTasks: Promise<unknown>[] = [
                     compilePromise,
                     canvasRefreshPromise,
                     workerSettledPromise
-                ]);
+                ];
+                if (!committedEntriesTouchAxes(entries)) {
+                    parallelTasks.push(
+                        workerSettledPromise.then(() => refreshPostCommitUi())
+                    );
+                }
+                await Promise.all(parallelTasks);
                 compileCompleted = true;
                 return;
             }

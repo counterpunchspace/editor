@@ -605,6 +605,7 @@ pub fn interpolate_glyph_json_cached_for_domain(
     .map_err(|e| JsValue::from_str(&e))
 }
 
+#[cfg(test)]
 pub fn get_glyphs_outlines(
     font: &babelfont::Font,
     glyph_names: &[String],

@@ -1836,11 +1836,16 @@ pub fn assert_encodable_state_v1(bytes: &[u8], document_id: &str) -> Result<(), 
     if bytes.is_empty() {
         return Ok(());
     }
-    let probe = yrs::Doc::new();
-    let update = Update::decode_v1(bytes).map_err(|e| decode_error(document_id, e))?;
-    let mut txn = probe.transact_mut();
-    txn.apply_update(update);
-    assert_no_pending_state(&txn, document_id)
+    // CW-147: Validate update wire structure directly against an empty StateVector
+    // without allocating a probe `yrs::Doc` or `Update::decode_v1`.
+    let (client_segments, references, delete_set) = parse_update_structure(bytes, document_id)?;
+    check_structure_against(
+        &client_segments,
+        &references,
+        &delete_set,
+        &StateVector::default(),
+        document_id,
+    )
 }
 
 /// Pre-apply integrity check on an existing `Doc` without mutating it.
@@ -1849,11 +1854,13 @@ pub fn assert_update_integrates_on_doc(
     update: &[u8],
     document_id: &str,
 ) -> Result<(), String> {
-    let prepared = prepare_update_for_apply(update, document_id)?;
+    assert_document_not_broken(document_id)?;
+    // CW-147: Parse wire structure directly without `Update::decode_v1`.
+    let (client_segments, references, delete_set) = parse_update_structure(update, document_id)?;
     let txn = doc.transact();
     assert_no_pending_state(&txn, document_id)?;
     let sv = txn.state_vector();
-    prepared.check_against(&sv, document_id)
+    check_structure_against(&client_segments, &references, &delete_set, &sv, document_id)
 }
 
 /// Verify that `update` contains a complete glyph state (either a non-empty `name`
@@ -2110,57 +2117,72 @@ fn parse_update_structure(
     Ok((client_segments, references, delete_set))
 }
 
-impl PreparedUpdate {
-    fn check_against(&self, local: &StateVector, document_id: &str) -> Result<(), String> {
-        let mut ranges: HashMap<ClientID, (u32, u32)> =
-            HashMap::with_capacity(self.client_segments.len());
-        for &(client, start, clock) in &self.client_segments {
-            let have = local.get(&client);
-            if start > have {
-                return Err(clock_gap(
-                    document_id,
-                    format!("client {client} needs clock {start}, have {have}"),
-                ));
-            }
-            let entry = ranges.entry(client).or_insert((start, clock));
-            entry.0 = entry.0.min(start);
-            entry.1 = entry.1.max(clock);
+fn check_structure_against(
+    client_segments: &[(ClientID, u32, u32)],
+    references: &[ID],
+    delete_set: &DeleteSet,
+    local: &StateVector,
+    document_id: &str,
+) -> Result<(), String> {
+    let mut ranges: HashMap<ClientID, (u32, u32)> = HashMap::with_capacity(client_segments.len());
+    for &(client, start, clock) in client_segments {
+        let have = local.get(&client);
+        if start > have {
+            return Err(clock_gap(
+                document_id,
+                format!("client {client} needs clock {start}, have {have}"),
+            ));
         }
+        let entry = ranges.entry(client).or_insert((start, clock));
+        entry.0 = entry.0.min(start);
+        entry.1 = entry.1.max(clock);
+    }
 
-        // Every update range starts at or below the local clock, so the clocks
-        // the document will hold for a client are exactly 0..known_end.
-        let known_end = |client: &ClientID| -> u32 {
-            let have = local.get(client);
-            ranges.get(client).map_or(have, |(_, end)| have.max(*end))
-        };
-        for id in &self.references {
-            if id.clock >= known_end(&id.client) {
+    // Every update range starts at or below the local clock, so the clocks
+    // the document will hold for a client are exactly 0..known_end.
+    let known_end = |client: &ClientID| -> u32 {
+        let have = local.get(client);
+        ranges.get(client).map_or(have, |(_, end)| have.max(*end))
+    };
+    for id in references {
+        if id.clock >= known_end(&id.client) {
+            return Err(clock_gap(
+                document_id,
+                format!(
+                    "update references client {} clock {}, have {}",
+                    id.client,
+                    id.clock,
+                    known_end(&id.client)
+                ),
+            ));
+        }
+    }
+    for (client, range) in delete_set.iter() {
+        let end = known_end(client);
+        for deleted in range.iter() {
+            if deleted.end > end {
                 return Err(clock_gap(
                     document_id,
                     format!(
-                        "update references client {} clock {}, have {}",
-                        id.client,
-                        id.clock,
-                        known_end(&id.client)
+                        "update deletes client {} clocks {}..{}, have {}",
+                        client, deleted.start, deleted.end, end
                     ),
                 ));
             }
         }
-        for (client, range) in self.delete_set.iter() {
-            let end = known_end(client);
-            for deleted in range.iter() {
-                if deleted.end > end {
-                    return Err(clock_gap(
-                        document_id,
-                        format!(
-                            "update deletes client {} clocks {}..{}, have {}",
-                            client, deleted.start, deleted.end, end
-                        ),
-                    ));
-                }
-            }
-        }
-        Ok(())
+    }
+    Ok(())
+}
+
+impl PreparedUpdate {
+    fn check_against(&self, local: &StateVector, document_id: &str) -> Result<(), String> {
+        check_structure_against(
+            &self.client_segments,
+            &self.references,
+            &self.delete_set,
+            local,
+            document_id,
+        )
     }
 }
 

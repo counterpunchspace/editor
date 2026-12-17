@@ -42,6 +42,7 @@ impl GsubClosureGraph {
     }
 
     /// Build a precomputed closure graph from a font's features and glyph universe.
+    #[cfg(test)]
     pub fn build(font: &Font) -> Result<Self, String> {
         Self::build_with_universe(font, &[])
     }

@@ -1616,6 +1616,8 @@ export class FontCompilation {
     async syncSharedFont(options?: {
         changedGlyphs?: string[];
         metaChanged?: boolean;
+        invalidateLayoutClosure?: boolean;
+        clearOutlines?: boolean;
         mergeIntoExisting?: boolean;
         skipSyncTracking?: boolean;
         skipPublish?: boolean;
@@ -1646,7 +1648,16 @@ export class FontCompilation {
                     {
                         type: 'syncSharedFont',
                         changedGlyphs: options?.changedGlyphs ?? [],
-                        metaChanged: options?.metaChanged ?? false
+                        metaChanged: options?.metaChanged ?? false,
+                        ...(options?.invalidateLayoutClosure !== undefined
+                            ? {
+                                  invalidateLayoutClosure:
+                                      options.invalidateLayoutClosure
+                              }
+                            : undefined),
+                        ...(options?.clearOutlines !== undefined
+                            ? { clearOutlines: options.clearOutlines }
+                            : undefined)
                     },
                     undefined,
                     { skipSyncTracking: true }

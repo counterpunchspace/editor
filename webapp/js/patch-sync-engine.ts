@@ -1519,21 +1519,39 @@ export function estimateValueApproxBytes(
     const keys = Object.keys(value as Record<string, unknown>);
     const keyCount = keys.length;
     if (keyCount === 0) return 96;
+    const record = value as Record<string, unknown>;
     if (depth >= 8 || budget.nodes <= 0) {
-        return 96 + keyCount * 96;
+        const cap = Math.min(keyCount, 32);
+        let fallbackBytes = 0;
+        for (let i = 0; i < cap; i += 1) {
+            const k = keys[i];
+            const v = record[k];
+            if (typeof v === 'string') {
+                fallbackBytes += k.length * 2 + 32 + v.length * 2 + 24;
+            } else if (v instanceof Uint8Array || v instanceof ArrayBuffer) {
+                fallbackBytes += k.length * 2 + 32 + v.byteLength + 48;
+            } else {
+                fallbackBytes += 96;
+            }
+        }
+        return 96 + Math.round((fallbackBytes / cap) * keyCount);
     }
     budget.nodes -= 1;
     const maxSamples = Math.min(keyCount, 16);
     let sampledBytes = 0;
     let sampledCount = 0;
-    const record = value as Record<string, unknown>;
     for (let i = 0; i < maxSamples; i += 1) {
         if (sampledCount > 0 && budget.nodes <= 0) break;
         const k = keys[i];
+        const childBudget =
+            (k === 'format_specific' || k === 'features' || k === 'layers') &&
+            budget.nodes <= 16
+                ? { nodes: 64 }
+                : budget;
         sampledBytes +=
             k.length * 2 +
             32 +
-            estimateValueApproxBytes(record[k], depth + 1, budget);
+            estimateValueApproxBytes(record[k], depth + 1, childBudget);
         sampledCount += 1;
     }
     return 96 + Math.round((sampledBytes / sampledCount) * keyCount);
@@ -1542,7 +1560,12 @@ export function estimateValueApproxBytes(
 function getChangeLogEntryApproxBytes(entry: ChangeLogEntry): number {
     const cached = changeLogEntryApproxBytesCache.get(entry);
     if (cached !== undefined) return cached;
-    let total = 256 + (entry.path?.length ?? 0) * 2;
+    let total =
+        1024 +
+        (entry.path?.length ?? 0) * 2 +
+        (entry.transactionLabel?.length ?? 0) * 2 +
+        (entry.glyphRenames?.length ?? 0) * 128 +
+        (entry.workerReplayTargets?.length ?? 0) * 96;
     total += estimateValueApproxBytes(entry.oldValue);
     total += estimateValueApproxBytes(entry.newValue);
     if (
@@ -13510,6 +13533,7 @@ export class PatchSyncEngine {
             if (replayEntriesToAppend) {
                 this._appendChangeLogEntries(replayEntriesToAppend);
                 this._lastLocalUpdateLogIndex = this._changeLog.length;
+                this._trimChangeLogIfNeeded();
             }
             const firstPart = parts[0];
             if (remoteCollaborationMessages?.length) {
@@ -13539,6 +13563,23 @@ export class PatchSyncEngine {
                         ? { fromLinkedWindow: true }
                         : undefined)
                 });
+            }
+            if (resolvedDocumentId.startsWith('glyph:')) {
+                const glyphId = resolvedDocumentId.slice('glyph:'.length);
+                const mappedName = this._glyphNameById.get(glyphId);
+                const activeIdForMappedName = mappedName
+                    ? this._glyphIdByName.get(mappedName)
+                    : undefined;
+                if (
+                    this._hasHeldGlyphDoc(glyphId) &&
+                    this._isTombstonedGlyphDocument(resolvedDocumentId) &&
+                    activeIdForMappedName !== glyphId &&
+                    !this._glyphHasRetainedLocalState(glyphId, mappedName) &&
+                    !this.hasGlyphCatchUp(resolvedDocumentId) &&
+                    !this.isDocumentIdBroken(resolvedDocumentId)
+                ) {
+                    this._teardownGlyphShard(glyphId);
+                }
             }
             return didChange;
         } finally {
@@ -15451,6 +15492,7 @@ export class PatchSyncEngine {
                 localUpdateLogIndexBeforeCommit
             ) {
                 this._lastLocalUpdateLogIndex = this._changeLog.length;
+                this._trimChangeLogIfNeeded();
                 // Peers fetch glyph shards outside their live set only when
                 // the shard's revision changes, like for any other edit.
                 // Stamp every touched glyph so the stamp travels in its
@@ -17104,6 +17146,7 @@ export class PatchSyncEngine {
         // Every commit is sent, a commit made while a remote update applies
         // included: each touched room's packet is its queued updates.
         this._lastLocalUpdateLogIndex = this._changeLog.length;
+        this._trimChangeLogIfNeeded();
         this._catalogDeferDepth += 1;
         const persistChainBeforeEmit = this._cloudEmitPersistChain;
         try {
@@ -20935,7 +20978,11 @@ export class PatchSyncEngine {
     private _trimChangeLogIfNeeded(): void {
         const MAX_CHANGE_LOG_ITEMS = 2000;
         const MAX_CHANGE_LOG_ENTRIES = 20000;
-        const MAX_CHANGE_LOG_BYTES = 2 * 1024 * 1024;
+        const MAX_CHANGE_LOG_BYTES =
+            typeof window !== 'undefined' &&
+            window.windowRole?.isLinkedWindow?.() === true
+                ? 512 * 1024
+                : 1 * 1024 * 1024;
         if (
             this._changeLog.length <= MAX_CHANGE_LOG_ITEMS &&
             this._changeLogApproxBytes <= MAX_CHANGE_LOG_BYTES

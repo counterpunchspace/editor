@@ -1373,7 +1373,10 @@ export class CloudLiveSession {
             )
                 void this.keepUnsentEditsAfterWriteAccessLost();
             if (nextWriteAccess === 'writable') {
-                this._restoreWriteAccess({ pumpHttp: false });
+                this._restoreWriteAccess({
+                    pumpHttp: false,
+                    fromViewerRole: roleBeforeResume === 'viewer'
+                });
             }
             for (const adapter of this._allAdapters())
                 adapter.resumeAfterSignIn?.();
@@ -2739,7 +2742,9 @@ export class CloudLiveSession {
         this._sessionErrors.delete(WRITE_ACCESS_ERROR_KEY);
         this._reportedKeptEdits = 0;
         for (const adapter of this._allAdapters())
-            adapter.restoreWriteAccess?.();
+            adapter.restoreWriteAccess?.(
+                options?.fromViewerRole ? { fromViewerRole: true } : undefined
+            );
         if (wasRestricted) {
             this._notifyAfterErrorCleared();
             this._options.onWriteAccessRestored?.();

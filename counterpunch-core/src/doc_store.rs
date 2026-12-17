@@ -1185,9 +1185,73 @@ impl RustDoc {
         let prev_rev = self.revision;
         self.detach_cached_shared_glyph(prev_rev, glyph_idx, true);
         if let GlyphSlot::Typed(t) = &mut self.glyphs[glyph_idx] {
-            Arc::make_mut(&mut t.glyph).layers[layer_idx] = babelfont::Layer::default();
+            // CW-149: Avoid `Arc::make_mut` cloning 600+ `format_specific` keys when
+            // `SHARED_ACTIVE_FONT` still holds a ref to the old `Arc<Glyph>`.
+            if let Some(g_mut) = Arc::get_mut(&mut t.glyph) {
+                g_mut.layers[layer_idx] = babelfont::Layer::default();
+            } else {
+                t.glyph = Arc::new(clone_glyph_replacing_layer_with_default(&t.glyph, layer_idx));
+            }
         }
         Some((prev_rev, layer_idx))
+    }
+
+    /// CW-148: Attach Phase-2 `format_specific` maps directly onto `glyphs[glyph_idx]`
+    /// after Phase-1 `glyph_val` JSON has been parsed and dropped.
+    pub fn attach_glyph_format_specific(
+        &mut self,
+        glyph_idx: usize,
+        glyph_fs: Option<babelfont::FormatSpecific>,
+        layer_fs: Vec<Option<babelfont::FormatSpecific>>,
+    ) {
+        let Some(slot) = self.glyphs.get_mut(glyph_idx) else {
+            return;
+        };
+        match slot {
+            GlyphSlot::Typed(t) => {
+                let g_mut = Arc::make_mut(&mut t.glyph);
+                if let Some(fs) = glyph_fs {
+                    g_mut.format_specific = fs;
+                }
+                for (layer, l_fs) in g_mut.layers.iter_mut().zip(layer_fs.into_iter()) {
+                    if let Some(fs) = l_fs {
+                        layer.format_specific = fs;
+                    }
+                }
+            }
+            GlyphSlot::Raw(arc_v) => {
+                if let Some(obj) = Arc::make_mut(arc_v).as_object_mut() {
+                    if let Some(fs) = glyph_fs {
+                        if let Ok(v) = serde_json::to_value(fs) {
+                            obj.insert("format_specific".to_string(), v);
+                        }
+                    }
+                    if let Some(layers) = obj.get_mut("layers").and_then(Value::as_array_mut) {
+                        for (lv, l_fs) in layers.iter_mut().zip(layer_fs.into_iter()) {
+                            if let (Some(lo), Some(fs)) = (lv.as_object_mut(), l_fs) {
+                                if let Ok(v) = serde_json::to_value(fs) {
+                                    lo.insert("format_specific".to_string(), v);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Keep `cached_shared` pointing at the updated `Arc<Glyph>` if warm at `self.revision`.
+        if let Some((crev, ref mut cached)) = self.cached_shared {
+            if crev == self.revision {
+                if let Some(g_arc) = self.glyphs[glyph_idx].to_babelfont_glyph_arc() {
+                    if let Some(shared_mut) = Arc::get_mut(cached) {
+                        if let Some(&s_idx) = shared_mut.glyph_index.get(g_arc.name.as_str()) {
+                            shared_mut.glyphs[s_idx] = g_arc;
+                        }
+                    } else {
+                        self.cached_shared = None;
+                    }
+                }
+            }
+        }
     }
 
     /// CW-87: Complete a single-layer replacement prepared by `prepare_glyph_layer_replace`.
@@ -1553,6 +1617,7 @@ impl RustDoc {
             glyph_index: Arc::new(glyph_index),
             glyph_universe: Arc::new(glyph_universe),
             revision: self.revision,
+            header_revision: self.header_revision,
         })
     }
 
@@ -2008,9 +2073,15 @@ impl RustDoc {
                     .iter()
                     .any(|l| !babelfont::FormatSpecific::is_empty(&l.format_specific));
                 if any_non_empty {
-                    let g_mut = Arc::make_mut(&mut t.glyph);
-                    for layer in &mut g_mut.layers {
-                        layer.format_specific = babelfont::FormatSpecific::default();
+                    // CW-149: When `Arc::strong_count > 1` (e.g. `SHARED_ACTIVE_FONT` still
+                    // holds the old Arc), clone without `layer.format_specific` instead of
+                    // calling `Arc::make_mut` which would deep-clone all 600+ keys only to drop them!
+                    if let Some(g_mut) = Arc::get_mut(&mut t.glyph) {
+                        for layer in &mut g_mut.layers {
+                            layer.format_specific = babelfont::FormatSpecific::default();
+                        }
+                    } else {
+                        t.glyph = Arc::new(clone_glyph_without_layer_format_specific(&t.glyph));
                     }
                 }
                 t.json_flags &= !FLAG_EMIT_EMPTY_LAYER_FORMAT_SPECIFIC;
@@ -3998,6 +4069,74 @@ fn typed_glyph_path_f64(t: &TypedGlyph, sub: &[PathSeg]) -> Option<f64> {
 
 /// CW-18: Return `true` if a replaced glyph changed its component reference set
 /// or glyph/layer metrics keys (which invalidates `cached_dep_maps`).
+/// CW-149: Clone a `babelfont::Glyph` with every layer's `format_specific` empty,
+/// avoiding a deep clone of large `format_specific` blobs when `Arc::strong_count > 1`.
+fn clone_glyph_without_layer_format_specific(g: &babelfont::Glyph) -> babelfont::Glyph {
+    babelfont::Glyph {
+        name: g.name.clone(),
+        production_name: g.production_name.clone(),
+        category: g.category.clone(),
+        codepoints: g.codepoints.clone(),
+        layers: g
+            .layers
+            .iter()
+            .map(|l| babelfont::Layer {
+                active: l.active,
+                width: l.width,
+                vertical_advance: l.vertical_advance,
+                vertical_origin: l.vertical_origin,
+                name: l.name.clone(),
+                id: l.id.clone(),
+                master: l.master.clone(),
+                guides: l.guides.clone(),
+                shapes: l.shapes.clone(),
+                anchors: l.anchors.clone(),
+                color: l.color,
+                layer_index: l.layer_index,
+                is_background: l.is_background,
+                background_layer_id: l.background_layer_id.clone(),
+                location: l.location.clone(),
+                smart_component_location: l.smart_component_location.clone(),
+                format_specific: babelfont::FormatSpecific::default(),
+            })
+            .collect(),
+        exported: g.exported,
+        direction: g.direction,
+        component_axes: g.component_axes.clone(),
+        format_specific: g.format_specific.clone(),
+    }
+}
+
+/// CW-149: Clone a `babelfont::Glyph` replacing `layers[layer_idx]` with `Layer::default()`,
+/// avoiding deep-cloning the displaced layer's geometry and `format_specific` when shared.
+fn clone_glyph_replacing_layer_with_default(
+    g: &babelfont::Glyph,
+    layer_idx: usize,
+) -> babelfont::Glyph {
+    babelfont::Glyph {
+        name: g.name.clone(),
+        production_name: g.production_name.clone(),
+        category: g.category.clone(),
+        codepoints: g.codepoints.clone(),
+        layers: g
+            .layers
+            .iter()
+            .enumerate()
+            .map(|(i, l)| {
+                if i == layer_idx {
+                    babelfont::Layer::default()
+                } else {
+                    l.clone()
+                }
+            })
+            .collect(),
+        exported: g.exported,
+        direction: g.direction,
+        component_axes: g.component_axes.clone(),
+        format_specific: g.format_specific.clone(),
+    }
+}
+
 pub fn hash_json_value<H: std::hash::Hasher>(val: &Value, h: &mut H) {
     use std::hash::Hash;
     match val {

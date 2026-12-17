@@ -512,7 +512,6 @@ impl SessionArena {
     /// in a minimal temporary `babelfont::Font`, and writes back changed glyphs via
     /// `put_glyph` so `slot.layer.delta` and `FontParent` lineage are preserved.
     pub fn expand_strokes(&mut self, handle: FontHandle, remove_overlaps: bool) -> CoreResult<()> {
-        use babelfont::filters::FontFilter;
         const GLYPHS_ATTR_KEY: &str = "com.schriftgestalt.Glyphs.attr";
         let slot = self.slot_mut_writable(handle, "expand_strokes")?;
         let mut tmp_font = babelfont::Font::new();

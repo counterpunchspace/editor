@@ -608,11 +608,33 @@ pub fn doc_reorder_glyphs(handle: u32, keep_indices: &[u32]) -> u8 {
     with_doc_mut_result(handle, || 0u8, |doc| Ok(doc.reorder_glyphs(&indices))).unwrap_or(0)
 }
 
-/// CW-106: Clear `layer.format_specific` on every layer of `glyph_idx` in place
-/// without bumping `topology_revision`.
+/// CW-106 / CW-149: Clear `layer.format_specific` on every layer of `glyph_idx`
+/// without bumping `topology_revision`, and immediately swap the cleared `Arc<Glyph>`
+/// into `SHARED_ACTIVE_FONT` in unified mode so the old ~1.6 MiB `Arc` drops to
+/// `strong_count == 0` BEFORE `applyUpdatesWithIntegrity` allocates.
 #[wasm_bindgen]
 pub fn doc_clear_glyph_format_specific(handle: u32, glyph_idx: u32) -> bool {
-    with_doc_mut(handle, |d| d.clear_glyph_format_specific(glyph_idx as usize)).unwrap_or(false)
+    let idx = glyph_idx as usize;
+    let cleared: Option<(Option<Arc<babelfont::Glyph>>, u64)> = with_doc_mut(handle, |d| {
+        if !d.clear_glyph_format_specific(idx) {
+            return None;
+        }
+        let g_arc = d
+            .glyphs
+            .get(idx)
+            .and_then(|slot| slot.to_babelfont_glyph_arc());
+        Some((g_arc, d.revision))
+    })
+    .flatten();
+    let Some((g_arc_opt, rev)) = cleared else {
+        return false;
+    };
+    if SHARED_MEMORY_UNIFIED_MODE.load(Ordering::Relaxed) {
+        if let Some(g_arc) = g_arc_opt {
+            merge_glyph_arcs_into_shared_active_font(&[g_arc], false, rev);
+        }
+    }
+    true
 }
 
 #[wasm_bindgen]
@@ -1035,12 +1057,15 @@ pub fn harfrust_create_font(ttf_bytes: Vec<u8>) -> Result<u32, JsValue> {
     Ok(id)
 }
 
-/// CW-137: Create a `harfrust` font handle directly from the worker's
-/// `LAST_COMPILED_TTF_CACHE` `Arc<Vec<u8>>` when its byte length matches
-/// `expected_len`, avoiding the transient `wasm-bindgen` `Vec<u8>` copy.
+/// CW-137 / CW-145: Create a `harfrust` font handle directly from the worker's
+/// `LAST_COMPILED_TTF_CACHE` `Arc<Vec<u8>>` when BOTH its byte length and FNV-1a
+/// 32-bit content hash match, avoiding the transient `wasm-bindgen` `Vec<u8>` copy.
 #[wasm_bindgen]
-pub fn harfrust_create_font_from_last_compiled(expected_len: usize) -> Option<u32> {
-    let bytes_arc = crate::shared_last_compiled_ttf_if_len(expected_len)?;
+pub fn harfrust_create_font_from_last_compiled(
+    expected_len: usize,
+    expected_hash: u32,
+) -> Option<u32> {
+    let bytes_arc = crate::shared_last_compiled_ttf_if_len_and_hash(expected_len, expected_hash)?;
     let entry = Arc::new(CachedShaperFont::new(bytes_arc).ok()?);
     let id = HARFRUST_NEXT_ID.fetch_add(1, Ordering::Relaxed);
     lock_hf().insert(id, entry);
@@ -2479,18 +2504,36 @@ pub fn yjs_merge_updates(updates: &js_sys::Array) -> Result<Vec<u8>, JsValue> {
     use yrs::updates::decoder::Decode;
     use yrs::updates::encoder::Encode;
     use yrs::Update;
-    let len = updates.length() as usize;
-    let mut decoded: Vec<Update> = Vec::with_capacity(len);
-    for i in 0..updates.length() {
+    let len = updates.length();
+    // CW-148: Fast-path when there is only 1 non-empty input buffer — return it
+    // directly without `Update::decode_v1` / `merge_updates` / `encode_v1`.
+    let mut single_non_empty: Option<u32> = None;
+    let mut non_empty_count = 0u32;
+    for i in 0..len {
+        let val = updates.get(i);
+        if js_sys::Uint8Array::new(&val).length() > 0 {
+            non_empty_count += 1;
+            single_non_empty = Some(i);
+            if non_empty_count > 1 {
+                break;
+            }
+        }
+    }
+    if non_empty_count == 0 {
+        return Ok(counterpunch_core::yjs_utils::empty_doc_state_v1());
+    }
+    if non_empty_count == 1 {
+        let val = updates.get(single_non_empty.unwrap());
+        return Ok(js_sys::Uint8Array::new(&val).to_vec());
+    }
+    let mut decoded: Vec<Update> = Vec::with_capacity(len as usize);
+    for i in 0..len {
         let val = updates.get(i);
         let buf = js_sys::Uint8Array::new(&val).to_vec();
         if !buf.is_empty() {
             decoded.push(Update::decode_v1(&buf).map_err(err_to_js)?);
         }
         // `buf` drops immediately here before copying the next JS Uint8Array (CW-58).
-    }
-    if decoded.is_empty() {
-        return Ok(counterpunch_core::yjs_utils::empty_doc_state_v1());
     }
     Ok(Update::merge_updates(decoded).encode_v1())
 }
@@ -2636,10 +2679,13 @@ pub fn yrs_glyph_doc_to_rust_doc(
     else {
         return Ok(false);
     };
-    let (glyph_val, glyph_fs, layer_fs, has_glyph_fs, layer_has_fs) =
+    // CW-148: Two-phase decode — Phase 1 decodes non-`format_specific` fields into
+    // `glyph_val`, parses into `babelfont::Glyph`, and drops `glyph_val` BEFORE Phase 2
+    // reads glyph/layer `format_specific` maps from `YRS_DOC_ARENA`.
+    let (glyph_val, layer_ids, has_glyph_fs, layer_has_fs) =
         match with_yrs_glyph_map(yrs_handle, |txn, glyph_map| {
             let mut traces = Vec::new();
-            counterpunch_core::ydoc_read::from_yglyph_map_split_fs(txn, glyph_map, &mut traces)
+            counterpunch_core::ydoc_read::from_yglyph_map_without_fs(txn, glyph_map, &mut traces)
                 .map_err(|e| JsValue::from_str(&format!("{e:?}")))
         }) {
             Ok(val) => val,
@@ -2653,7 +2699,7 @@ pub fn yrs_glyph_doc_to_rust_doc(
                 return Err(err);
             }
         };
-    with_doc_mut_result(
+    let ok = with_doc_mut_result(
         doc_handle,
         || false,
         |doc| {
@@ -2662,13 +2708,28 @@ pub fn yrs_glyph_doc_to_rust_doc(
                 prev_rev,
                 old_name,
                 glyph_val,
-                glyph_fs,
-                layer_fs,
+                None,
+                Vec::new(),
                 has_glyph_fs,
                 layer_has_fs,
             ))
         },
-    )
+    )?;
+    if !ok {
+        return Ok(false);
+    }
+    if has_glyph_fs || !layer_ids.is_empty() {
+        let (glyph_fs, layer_fs) = with_yrs_glyph_map(yrs_handle, |txn, glyph_map| {
+            Ok(counterpunch_core::ydoc_read::read_yglyph_format_specific(
+                txn, glyph_map, &layer_ids,
+            ))
+        })?;
+        let _ = with_doc_mut_result(doc_handle, || (), |doc| {
+            doc.attach_glyph_format_specific(glyph_idx, glyph_fs, layer_fs);
+            Ok(())
+        });
+    }
+    Ok(true)
 }
 
 /// CW-87 / CW-97: Convert a single drawing `Y.Map` (`glyph.layers[drawing_id]`) directly

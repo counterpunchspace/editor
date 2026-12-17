@@ -646,7 +646,7 @@ test.describe('cloud collaboration fuzz', () => {
             record('setup: open M');
             await gotoEditorPage(mainPage, `${LOCAL_EDITOR_ORIGIN}/?test=true`);
             await waitForCanvasReady(mainPage);
-            await waitForBridgeReady(mainPage);
+            await waitForBridgeReady(mainPage, { settleMs: 0 });
             const familyName = `Fuzz-${runId}`;
             record('setup: load fixture font');
             await loadFuzzFont(mainPage, familyName);
@@ -667,7 +667,7 @@ test.describe('cloud collaboration fuzz', () => {
                 )
             ).toMatchObject(FUZZ_ROOM_LAYOUT);
             await waitForOpenSessionReady(mainPage, assetId);
-            await waitForBridgeReady(mainPage);
+            await waitForBridgeReady(mainPage, { settleMs: 0 });
             await installEditingFontCompileTracker(mainPage);
             await waitForEditingCompile(mainPage, { settleMs: 0 });
             await waitForCloudLiveIdle(mainPage);
@@ -698,7 +698,7 @@ test.describe('cloud collaboration fuzz', () => {
                 await waitForCanvasReady(linked);
                 await waitForFontLoaded(linked);
                 await waitForFullStateSync(linked);
-                await waitForBridgeReady(linked);
+                await waitForBridgeReady(linked, { settleMs: 0 });
                 await waitForWindowSyncReady(linked);
                 await installEditingFontCompileTracker(linked);
                 await waitForWindowSyncPeers(main, linked);
@@ -717,7 +717,7 @@ test.describe('cloud collaboration fuzz', () => {
                 await waitForCanvasReady(page);
                 await waitForFontLoaded(page);
                 await waitForOpenSessionReady(page, assetId);
-                await waitForBridgeReady(page);
+                await waitForBridgeReady(page, { settleMs: 0 });
                 try {
                     await page.waitForFunction(
                         (allowSyncing) => {
@@ -733,7 +733,7 @@ test.describe('cloud collaboration fuzz', () => {
                             return cp?.connectionStatus === 'connected';
                         },
                         options?.allowSyncing === true,
-                        { timeout: 60000 }
+                        { timeout: 60000, polling: 25 }
                     );
                 } catch (err) {
                     const diag = await page
@@ -13244,7 +13244,7 @@ test.describe('cloud collaboration fuzz', () => {
                             );
                         },
                         partedGlyph,
-                        { timeout: 30000 }
+                        { timeout: 30000, polling: 25 }
                     );
                 };
                 const releaseLivePartedPin = async (page: Page) => {
@@ -13521,7 +13521,7 @@ test.describe('cloud collaboration fuzz', () => {
                                     );
                                 },
                                 partedGlyph,
-                                { timeout: 30000 }
+                                { timeout: 30000, polling: 25 }
                             );
                         await Promise.all([
                             waitForPartedInbound(mainPage),
@@ -13635,7 +13635,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 );
                             },
                             partedGlyph,
-                            { timeout: 15000 }
+                            { timeout: 15000, polling: 25 }
                         );
                         // FG-2 (WS mid-part): while O2 still holds Part 2/N,
                         // trigger an HTTP GET /live catch-up on I (passing
@@ -13870,7 +13870,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 );
                             },
                             partedGlyph,
-                            { timeout: 30000 }
+                            { timeout: 30000, polling: 25 }
                         );
                         const iSyncPageBroken = await inviteePage.evaluate(
                             () =>
@@ -14065,7 +14065,7 @@ test.describe('cloud collaboration fuzz', () => {
                             );
                         },
                         partedDocId,
-                        { timeout: 30000 }
+                        { timeout: 30000, polling: 25 }
                     );
                     record(
                         `multipart split (FG-2): O2 commits >1 MiB HTTP /live geometry + key deletion update on ${partedGlyph} with overlapping I GET /live`
@@ -17663,7 +17663,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 return false;
                             },
                             undefined,
-                            { timeout: 10000 }
+                            { timeout: 10000, polling: 25 }
                         )
                         .catch(() => {});
                 } finally {
@@ -25519,6 +25519,32 @@ test.describe('cloud collaboration fuzz', () => {
                         'FH-57: in-place promotion restored outboundQueueState idle'
                     ).toBe('idle');
                 }
+                // FH-67 (CT-74): verify in-place viewer→editor promotion immediately
+                // accepts and syncs a live edit without needing sign-out/sign-in first.
+                await waitForCloudLiveIdle(o2Page, 60000);
+                await applyFuzzEdit(
+                    o2Page,
+                    { kind: 'width', glyph: 'a', master: 'M1', dw: 2 },
+                    { skipOpen: true }
+                );
+                await expect
+                    .poll(
+                        () =>
+                            mainPage.evaluate(
+                                () =>
+                                    (window as any).currentFontModel
+                                        ?.findGlyph?.('a')
+                                        ?.findDrawingByStationId?.('M1')
+                                        ?.width ?? null
+                            ),
+                        {
+                            timeout: 30000,
+                            intervals: [25, 50, 100, 200],
+                            message:
+                                'FH-67 (CT-74): O2 edit (+2) immediately after in-place viewer→editor promotion converged on M'
+                        }
+                    )
+                    .toBe(aM1WidthBeforeSignOut + 2);
                 // Trigger sign-out + resume with real editor JWT to verify
                 // viewer → editor promotion clears WRITE_ACCESS_ERROR_KEY and
                 // restores writable outboundQueueState.
@@ -25559,7 +25585,7 @@ test.describe('cloud collaboration fuzz', () => {
                 });
                 await applyFuzzEdit(
                     o2Page,
-                    { kind: 'width', glyph: 'a', master: 'M1', dw: 5 },
+                    { kind: 'width', glyph: 'a', master: 'M1', dw: 3 },
                     { skipOpen: true }
                 );
                 snapshot = await checkAll('after sign-out/sign-in recovery', {
@@ -27334,7 +27360,9 @@ test.describe('cloud collaboration fuzz', () => {
                                 .__fuzzFullStateEndLiveEditsFired;
                         })
                         .catch(() => {});
-                    await waitForBridgeReady(inviteeLinkedPage);
+                    await waitForBridgeReady(inviteeLinkedPage, {
+                        settleMs: 0
+                    });
                     await waitForWindowSyncReady(inviteeLinkedPage);
                     await installEditingFontCompileTracker(inviteeLinkedPage);
                     await waitForWindowSyncPeers(
@@ -27546,7 +27574,7 @@ test.describe('cloud collaboration fuzz', () => {
             await waitForCanvasReady(inviteePage);
             await waitForFontLoaded(inviteePage);
             await waitForOpenSessionReady(inviteePage, assetId);
-            await waitForBridgeReady(inviteePage);
+            await waitForBridgeReady(inviteePage, { settleMs: 0 });
             await inviteePage.waitForFunction(
                 () =>
                     (window as any).cloudPlugin?.connectionStatus ===
@@ -29375,6 +29403,60 @@ test.describe('cloud collaboration fuzz', () => {
                     interpStrokePath!.length,
                     `Phase 4b-stroke (FH-45/FH-52): compiled glyph ${strokeGlyph} at wght=550 has non-empty stroked outline`
                 ).toBeGreaterThan(0);
+                // FH-70 (CW-140): verify evaluate_pen_point_handles_json preserves original
+                // penPointIndex when penPoints are stored out-of-order by `t`.
+                {
+                    // eslint-disable-next-line @typescript-eslint/no-var-requires
+                    const wasmNode = require('../wasm-dist-node/babelfont_fontc_web');
+                    const outOfOrderPathJson = JSON.stringify({
+                        closed: false,
+                        format_specific: {
+                            'com.schriftgestalt.Glyphs.attr': {
+                                strokeWidth: 44,
+                                strokeCapStart: 2,
+                                strokeCapEnd: 2,
+                                strokeJoin: 2
+                            }
+                        },
+                        nodes: [
+                            { x: 120, y: 120, nodetype: 'Move' },
+                            { x: 180, y: 360, nodetype: 'OffCurve' },
+                            { x: 320, y: 360, nodetype: 'OffCurve' },
+                            {
+                                x: 380,
+                                y: 120,
+                                nodetype: 'Curve',
+                                format_specific: {
+                                    'com.schriftgestalt.Glyphs.userData': {
+                                        penPoints: [
+                                            { t: 1, width: 62, angle: 15 },
+                                            { t: 0.5, width: 84, angle: 25 }
+                                        ]
+                                    }
+                                }
+                            }
+                        ]
+                    });
+                    const handles = JSON.parse(
+                        wasmNode.evaluate_pen_point_handles_json(
+                            outOfOrderPathJson
+                        )
+                    ) as Array<{ t: number; penPointIndex: number }>;
+                    const midHandle = handles.find(
+                        (h) => Math.abs(h.t - 0.5) < 1e-4
+                    );
+                    const endHandle = handles.find(
+                        (h) => Math.abs(h.t - 1) < 1e-4
+                    );
+                    expect(
+                        midHandle?.penPointIndex,
+                        'FH-70 (CW-140): t=0.5 handle preserves original penPointIndex 1'
+                    ).toBe(1);
+                    expect(
+                        endHandle?.penPointIndex,
+                        'FH-70 (CW-140): t=1 handle preserves original penPointIndex 0'
+                    ).toBe(0);
+                }
                 // O2 expands strokes on m/M1, waits for M to observe it, then undoes; M removes the temporary stroked paths.
                 const o2LivePage = windows[2].page;
                 const o2Expanded = await o2LivePage.evaluate(async (gName) => {
@@ -29858,6 +29940,26 @@ test.describe('cloud collaboration fuzz', () => {
                             ...(st.custom_ot_values ?? {}),
                             os2_us_weight_class: 350
                         };
+                    }
+                    // FH-69 (CW-138): seed custom glyph & layer format_specific keys
+                    // to verify lossless export_cached_font_as_babelfont_json in Phase 5.
+                    const gA = font.findGlyph?.('a');
+                    if (gA) {
+                        gA.format_specific = {
+                            ...(gA.format_specific ?? {}),
+                            'com.counterpunch.cw138-glyph': {
+                                tag: 'lossless-glyph'
+                            }
+                        };
+                        const dA = gA.findDrawingByStationId?.('M1');
+                        if (dA) {
+                            dA.format_specific = {
+                                ...(dA.format_specific ?? {}),
+                                'com.counterpunch.cw138-layer': {
+                                    tag: 'lossless-layer'
+                                }
+                            };
+                        }
                     }
                 } finally {
                     bridge.endTransaction();
@@ -39105,7 +39207,7 @@ test.describe('cloud collaboration fuzz', () => {
                         );
                     });
                     try {
-                        await mainPage.evaluate(async (id) => {
+                        const ct75Check = await mainPage.evaluate(async (id) => {
                             const w = window as any;
                             const bridge = w.patchSyncEngine;
                             const plugin = w.cloudPlugin;
@@ -39121,6 +39223,31 @@ test.describe('cloud collaboration fuzz', () => {
                                 glyphs: 3000,
                                 kerningPairs: 60_000
                             });
+                            // FH-68 (CT-75): wrap publishAdoptedRoomLayout once to commit a
+                            // concurrent font-core note while _layoutCoreOutbox is active.
+                            const origPublish =
+                                bridge.publishAdoptedRoomLayout?.bind(bridge);
+                            let layoutOutboxWasActive = false;
+                            let deferredCoreCount = 0;
+                            let wrappedFired = false;
+                            if (origPublish) {
+                                bridge.publishAdoptedRoomLayout = (
+                                    ...args: any[]
+                                ) => {
+                                    if (!wrappedFired) {
+                                        wrappedFired = true;
+                                        layoutOutboxWasActive =
+                                            bridge._layoutCoreOutbox !== null;
+                                        w.currentFontModel.note =
+                                            'ct75-rebase-concurrent-note';
+                                        deferredCoreCount =
+                                            bridge
+                                                ._deferredCoreAfterLayoutOutbox
+                                                ?.length ?? 0;
+                                    }
+                                    return origPublish(...args);
+                                };
+                            }
                             try {
                                 await plugin._upgradeRoomLayoutOnOpen(
                                     bridge,
@@ -39128,9 +39255,30 @@ test.describe('cloud collaboration fuzz', () => {
                                     id
                                 );
                             } finally {
+                                if (origPublish) {
+                                    bridge.publishAdoptedRoomLayout =
+                                        origPublish;
+                                }
                                 bridge.roomLayoutFill = () => null;
                             }
+                            return {
+                                wrappedFired,
+                                layoutOutboxWasActive,
+                                deferredCoreCount
+                            };
                         }, assetId);
+                        expect(
+                            ct75Check.wrappedFired,
+                            'FH-68 (CT-75): publishAdoptedRoomLayout wrapper fired during kerning rebase'
+                        ).toBe(true);
+                        expect(
+                            ct75Check.layoutOutboxWasActive,
+                            'FH-68 (CT-75): _layoutCoreOutbox was active during publishAdoptedRoomLayout'
+                        ).toBe(true);
+                        expect(
+                            ct75Check.deferredCoreCount,
+                            'FH-68 (CT-75): concurrent font-core note queued in _deferredCoreAfterLayoutOutbox'
+                        ).toBeGreaterThan(0);
 
                         // 3. Poll M, L1, I, L2 until all 4 adopt the rebased layout
                         //    and both M and read-only I hold retired kerning:0..2
@@ -39492,6 +39640,10 @@ test.describe('cloud collaboration fuzz', () => {
                             'Phase 4e (CT-8 / FH-10): pyPeer pruned retired kerning:0..2 shards after rebase'
                         ).toEqual([]);
                     }
+                    expect(
+                        (snapshot.font as any).info?.note,
+                        'FH-68 (CT-75): concurrent font-core note committed during kerning rebase converged across all 5 windows'
+                    ).toBe('ct75-rebase-concurrent-note');
                     expect(
                         snapshot.kerning.M1?.[pairA],
                         `room layout rebase (FG-1): converged snapshot preserves late forwarded ${pairA}=${vLate}`
@@ -40853,30 +41005,38 @@ test.describe('cloud collaboration fuzz', () => {
                     intervals: [25, 50, 100, 200]
                 })
                 .toEqual(flatten(snapshot));
-            const freshCompiled = await readCompiledOutlines(freshPage);
+            // FS-7: fuse freshPage state-machine check into readCompiledOutlines
+            // and run in parallel with mainCompiled.
+            const [freshCompiled, mainCompiled] = await Promise.all([
+                readCompiledOutlines(freshPage, {
+                    checkStateMachines: { expectLinked: false }
+                }),
+                readCompiledOutlines(mainPage, {
+                    skipFreshCompile: true,
+                    skipSeedHash: true
+                })
+            ]);
             expect(freshCompiled.error).toBeUndefined();
             expect(freshCompiled.editing).toEqual(freshCompiled.fresh);
-            await expect
-                .poll(
-                    async () => {
-                        const res = await collectBinaryFacts(freshPage, {
-                            skipBinary: true,
-                            onlyStateMachines: { expectLinked: false }
-                        });
-                        return res.stateMachineIssues ?? [];
-                    },
-                    {
-                        timeout: 15000,
-                        intervals: [25, 50, 75, 100, 150],
-                        message:
-                            'Phase 5 (FG-1): freshPage explicit state machines settled cleanly after _scheduleOpenRetry recovery'
-                    }
-                )
-                .toEqual([]);
-            const mainCompiled = await readCompiledOutlines(mainPage, {
-                skipFreshCompile: true,
-                skipSeedHash: true
-            });
+            if ((freshCompiled.stateMachineIssues ?? []).length > 0) {
+                await expect
+                    .poll(
+                        async () => {
+                            const res = await collectBinaryFacts(freshPage, {
+                                skipBinary: true,
+                                onlyStateMachines: { expectLinked: false }
+                            });
+                            return res.stateMachineIssues ?? [];
+                        },
+                        {
+                            timeout: 15000,
+                            intervals: [25, 50, 75, 100, 150],
+                            message:
+                                'Phase 5 (FG-1): freshPage explicit state machines settled cleanly after _scheduleOpenRetry recovery'
+                        }
+                    )
+                    .toEqual([]);
+            }
             expect(
                 JSON.stringify(freshCompiled.editing),
                 'a new window compiles the same font'
@@ -40989,14 +41149,49 @@ test.describe('cloud collaboration fuzz', () => {
                     }
                     return canonicalize(raw);
                 });
-            const [mainBabelfont, freshBabelfont] = await Promise.all([
-                readNormalizedBabelfont(mainPage),
-                readNormalizedBabelfont(freshPage)
-            ]);
+            const [mainBabelfont, freshBabelfont, workerExportJson] =
+                await Promise.all([
+                    readNormalizedBabelfont(mainPage),
+                    readNormalizedBabelfont(freshPage),
+                    mainPage.evaluate(async () => {
+                        const res = await (
+                            window as any
+                        ).fontCompilation.sendMessage({
+                            type: 'sourceWasmOp',
+                            op: 'export_cached_font_as_babelfont_json',
+                            args: []
+                        });
+                        if (res?.error) throw new Error(res.error);
+                        return String(res?.result ?? '');
+                    })
+                ]);
             expect(
                 freshBabelfont,
                 '.babelfont export: fresh window toJSONString() matches M'
             ).toEqual(mainBabelfont);
+            // FH-69 (CW-138): verify export_cached_font_as_babelfont_json
+            // preserves custom glyph & layer format_specific keys losslessly.
+            {
+                const exported = JSON.parse(workerExportJson);
+                const exportedA = (exported.glyphs ?? []).find(
+                    (g: any) => g.name === 'a'
+                );
+                const exportedAM1 = (exportedA?.layers ?? []).find(
+                    (l: any) => l.id === 'M1'
+                );
+                expect(
+                    exportedA?.format_specific?.[
+                        'com.counterpunch.cw138-glyph'
+                    ],
+                    'FH-69 (CW-138): export_cached_font_as_babelfont_json preserved glyph.format_specific losslessly'
+                ).toEqual({ tag: 'lossless-glyph' });
+                expect(
+                    exportedAM1?.format_specific?.[
+                        'com.counterpunch.cw138-layer'
+                    ],
+                    'FH-69 (CW-138): export_cached_font_as_babelfont_json preserved layer.format_specific losslessly'
+                ).toEqual({ tag: 'lossless-layer' });
+            }
             if (pyFreshPromise) {
                 record(
                     'Phase 5: fresh counterpunch-py open_cloud parity & compile/shape'

@@ -14,7 +14,10 @@ export function shouldIgnoreCrossWindowPageError(message: string): boolean {
 
 // ── Helpers ──────────────────────────────────────────────────────────
 
-export async function waitForBridgeReady(page: Page): Promise<void> {
+export async function waitForBridgeReady(
+    page: Page,
+    options?: { settleMs?: number }
+): Promise<void> {
     try {
         await page.waitForFunction(
             () =>
@@ -22,7 +25,7 @@ export async function waitForBridgeReady(page: Page): Promise<void> {
                 !!(window as any).currentFontModel &&
                 !!(window as any).fontManager?.currentFont,
             undefined,
-            { timeout: 20000 }
+            { timeout: 20000, polling: 25 }
         );
     } catch (error) {
         const diagnostics = await page.evaluate(() => ({
@@ -39,7 +42,10 @@ export async function waitForBridgeReady(page: Page): Promise<void> {
             )}`
         );
     }
-    await page.waitForTimeout(500);
+    const settleMs = options?.settleMs ?? 500;
+    if (settleMs > 0) {
+        await page.waitForTimeout(settleMs);
+    }
 }
 
 /** Set the editor text buffer and enter edit mode on the first glyph in it. */
@@ -50,7 +56,7 @@ export async function setupEditTextMode(
     await page.waitForFunction(
         () => !!(window as any).glyphCanvas?.textRunEditor,
         undefined,
-        { timeout: 30000 }
+        { timeout: 30000, polling: 25 }
     );
     await page.evaluate((nextTextBuffer) => {
         const gc = (window as any).glyphCanvas;
@@ -61,7 +67,7 @@ export async function setupEditTextMode(
     await page.waitForFunction(
         () => Number((window as any).fontManager?.editingFont?.length || 0) > 0,
         undefined,
-        { timeout: 180000 }
+        { timeout: 180000, polling: 25 }
     );
 
     // Wait for shaping to complete
@@ -77,7 +83,7 @@ export async function setupEditTextMode(
                 );
             },
             textBuffer,
-            { timeout: 20000 }
+            { timeout: 20000, polling: 25 }
         );
     } catch (error) {
         const diagnostics = await page.evaluate((targetBuf: string) => {
@@ -121,7 +127,7 @@ export async function setupEditTextMode(
 
 export async function waitForWindowSyncReady(page: Page): Promise<void> {
     await page.waitForFunction(() => !!(window as any).windowSync, undefined, {
-        timeout: 15000
+        timeout: 15000, polling: 25
     });
 }
 
@@ -334,7 +340,7 @@ export async function waitForEditingFontCompileEvent(
     await page.waitForFunction(
         (count) => ((window as any).__editingFontCompiledCount ?? 0) > count,
         previousCount,
-        { timeout: 20000 }
+        { timeout: 20000, polling: 25 }
     );
 }
 
@@ -348,7 +354,7 @@ export async function waitForOptionalEditingFontCompileEvent(
             (count) =>
                 ((window as any).__editingFontCompiledCount ?? 0) > count,
             previousCount,
-            { timeout }
+            { timeout, polling: 25 }
         );
         return true;
     } catch {
@@ -517,7 +523,7 @@ export async function waitForRawDrawingAnchors(
                 );
             },
             { glyphName, layerId: drawingId, expectedAnchors },
-            { timeout: 20000 }
+            { timeout: 20000, polling: 25 }
         );
     } catch (error) {
         const currentRawAnchors = await extractRawDrawingAnchors(
@@ -570,7 +576,7 @@ export async function waitForEditingCompile(
                 );
             },
             undefined,
-            { timeout: 5000 }
+            { timeout: 5000, polling: 25 }
         );
     } catch {
         // Some remote anchor flows coalesce compile work without ever reaching a
@@ -1156,7 +1162,7 @@ export async function setInterpolatedEditorState(
             return fm?.editingFont !== null;
         },
         undefined,
-        { timeout: 20000 }
+        { timeout: 20000, polling: 25 }
     );
 
     const interpolationResult = await page.evaluate(
@@ -1299,7 +1305,7 @@ export async function waitForNewAssociatedDrawingId(
             )?.id;
         },
         { glyphName, previousLayerIds: previousDrawingIds },
-        { timeout }
+        { timeout, polling: 25 }
     );
 
     return page.evaluate(
@@ -1342,7 +1348,7 @@ export async function waitForDrawingIdToDisappear(
             );
         },
         { glyphName, layerId: drawingId },
-        { timeout: 20000 }
+        { timeout: 20000, polling: 25 }
     );
 }
 
@@ -1381,7 +1387,7 @@ export async function dismissVisibleTippies(page: Page): Promise<void> {
                 );
             }),
         undefined,
-        { timeout: 5000 }
+        { timeout: 5000, polling: 25 }
     );
 }
 
@@ -1391,7 +1397,7 @@ export async function waitForVisibleDrawingRows(page: Page): Promise<void> {
             document.querySelectorAll('.editor-drawing-item[data-drawing-id]')
                 .length > 0,
         undefined,
-        { timeout: 10000 }
+        { timeout: 10000, polling: 25 }
     );
 }
 
@@ -1544,14 +1550,16 @@ export async function waitForWindowSyncPeers(
     mainPage: Page,
     linkedPage: Page
 ): Promise<void> {
-    await linkedPage.waitForFunction(
-        () => (window as any).windowSync?.peers?.size > 0,
-        undefined,
-        { timeout: 15000 }
-    );
-    await mainPage.waitForFunction(
-        () => (window as any).windowSync?.peers?.size > 0,
-        undefined,
-        { timeout: 15000 }
-    );
+    await Promise.all([
+        linkedPage.waitForFunction(
+            () => (window as any).windowSync?.peers?.size > 0,
+            undefined,
+            { timeout: 15000, polling: 25 }
+        ),
+        mainPage.waitForFunction(
+            () => (window as any).windowSync?.peers?.size > 0,
+            undefined,
+            { timeout: 15000, polling: 25 }
+        )
+    ]);
 }

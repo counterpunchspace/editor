@@ -28,7 +28,7 @@ const COMMITTED_DATA_FRESHNESS_MODE: EditingCompileContext['dataFreshnessMode'] 
     'authoritative-worker-yjs';
 
 /** Edit types that should NOT trigger font recompilation. */
-const NON_COMPILING_EDIT_TYPES = new Set<string>(['guide']);
+export const NON_COMPILING_EDIT_TYPES = new Set<string>(['guide']);
 
 let deferredTimerId: number | null = null;
 

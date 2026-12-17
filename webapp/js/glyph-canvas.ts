@@ -1697,7 +1697,9 @@ class GlyphCanvas {
     _lastCompiledAxesSignature: string | null = null;
     _lastCompiledSubsetKey: string | null = null;
     private _lastPropertyPanelSignature: string | null = null;
+    _suppressCursorMovedPropertyPanelUpdate = false;
     private handleQaCorpusReady = (): void => {
+        this._lastPropertyPanelSignature = null;
         this.updatePropertyPanel();
     };
     private handlePathFillOpacityChanged = (): void => {
@@ -1718,8 +1720,8 @@ class GlyphCanvas {
         this.scheduleSparseTextCompileIfNeeded();
         this.clearTextModeKerningDraft();
         if (this.outlineEditor.active || !this.propertyPanel) return;
-        this.updatePropertyPanel();
         if (typeof requestAnimationFrame !== 'function') {
+            this.updatePropertyPanel();
             this.render();
             return;
         }
@@ -1727,6 +1729,7 @@ class GlyphCanvas {
         this._fontModelSyncRafId = requestAnimationFrame(() => {
             this._fontModelSyncRafId = null;
             if (this.outlineEditor.active || !this.propertyPanel) return;
+            this.updatePropertyPanel();
             this.render();
         });
     };
@@ -3012,9 +3015,10 @@ class GlyphCanvas {
             'cursormoved',
             (reason?: string, options?: { skipRender?: boolean }) => {
                 if (
-                    !options?.skipRender ||
-                    (this._liveKerningPreview.kind === 'idle' &&
-                        !this.outlineEditor.draggingSomething)
+                    !this._suppressCursorMovedPropertyPanelUpdate &&
+                    (!options?.skipRender ||
+                        (this._liveKerningPreview.kind === 'idle' &&
+                            !this.outlineEditor.draggingSomething))
                 )
                     this.updatePropertyPanel();
                 if (
@@ -10109,7 +10113,12 @@ class GlyphCanvas {
         return control;
     }
     private _computeOutlinePropertyPanelSignature(): string | null {
-        if (!this.outlineEditor.active || this.outlineEditor.draggingSomething)
+        if (
+            !this.outlineEditor.active ||
+            this.outlineEditor.draggingSomething ||
+            this.outlineEditor.hasPendingKeyboardPreviewCommit?.() ||
+            this.outlineEditor.isLiveSidebearingInteractionActive?.()
+        )
             return null;
         const docHandle = getRustDocHandle(fontManager.currentFont?.babelfontData);
         if (docHandle === null) return null;
@@ -12849,7 +12858,16 @@ function setupFontLoadingListener() {
                         '[GlyphCanvas]',
                         '   ✅ Editing font loaded and text shaped'
                     );
-                    forceShapeWithAnchors(false);
+                    const prevSuppressCursorPanel =
+                        gc._suppressCursorMovedPropertyPanelUpdate;
+                    if (deferPropertiesUiUpdate)
+                        gc._suppressCursorMovedPropertyPanelUpdate = true;
+                    try {
+                        forceShapeWithAnchors(false);
+                    } finally {
+                        gc._suppressCursorMovedPropertyPanelUpdate =
+                            prevSuppressCursorPanel;
+                    }
                     timelineMark('canvas.editingFontCompiled.shapeTextForced');
                     if (
                         deferredCommittedSidebearingRender ||

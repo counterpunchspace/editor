@@ -2047,17 +2047,34 @@ function handleGetMemoryStatsMessage(ctx: WorkerMessageContext): void {
 
 const handleSyncSharedFontMessage = typedWorkerHandler(
     'syncSharedFont',
-    ({ changedGlyphs, metaChanged }) => {
+    ({
+        changedGlyphs,
+        metaChanged,
+        invalidateLayoutClosure,
+        clearOutlines
+    }) => {
         if (!isWasmInitialized()) {
             return { success: false, error: 'WASM not initialized' };
         }
         const glyphsArr = Array.isArray(changedGlyphs) ? changedGlyphs : [];
-        const raw = sync_shared_font_on_worker(
+        const raw = (
+            sync_shared_font_on_worker as unknown as (
+                changedGlyphsJson: string,
+                metaChanged: boolean,
+                invalidateLayoutClosure?: boolean,
+                clearOutlines?: boolean
+            ) => string
+        )(
             JSON.stringify(glyphsArr),
-            Boolean(metaChanged)
+            Boolean(metaChanged),
+            invalidateLayoutClosure !== false,
+            clearOutlines !== false
         );
         const parsed = JSON.parse(raw);
-        if (metaChanged || glyphsArr.length === 0) {
+        if (
+            invalidateLayoutClosure !== false &&
+            (metaChanged || glyphsArr.length === 0)
+        ) {
             resetWorkerClosureSentinels('bump');
         } else {
             workerCacheState.cachedBabelfontJsonFingerprint = null;

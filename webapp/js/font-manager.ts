@@ -6527,9 +6527,19 @@ class FontManager {
                     glyphRenames.length > 0 ||
                     !documentId ||
                     !documentId.startsWith('glyph:');
+                const isKerningOnlyMeta =
+                    metaChanged &&
+                    !invalidateLayoutClosure &&
+                    glyphRenames.length === 0 &&
+                    nonGlyphChangeHints.length > 0 &&
+                    nonGlyphChangeHints.every(
+                        (h) => h === 'kerning' || h === 'cache-neutral'
+                    );
                 const synced = await fontCompilation.syncSharedFont({
                     changedGlyphs,
                     metaChanged,
+                    invalidateLayoutClosure,
+                    clearOutlines: !isKerningOnlyMeta,
                     mergeIntoExisting: this.isLocalSparseFont?.() === true
                 });
                 if (synced) return !isSupersededSession();

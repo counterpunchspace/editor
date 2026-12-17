@@ -35,6 +35,9 @@ pub struct SharedUnifiedFont {
     pub glyph_universe: Arc<Vec<SmolStr>>,
     /// Monotonic revision counter.
     pub revision: u64,
+    /// CW-144: Monotonic header revision counter (propagated from `RustDoc::header_revision`)
+    /// so `SUBSET_HEADER_CACHE` never relies on raw `Arc::as_ptr` addresses (ABA-free).
+    pub header_revision: u64,
 }
 
 /// Collect `roots` and all transitively referenced component glyphs using `get_glyph`.
@@ -94,6 +97,7 @@ impl SharedUnifiedFont {
             glyph_index: Arc::new(glyph_index),
             glyph_universe: Arc::new(glyph_universe),
             revision: 1,
+            header_revision: 1,
         }
     }
 
@@ -670,6 +674,7 @@ impl FontLayer {
             glyph_index: Arc::new(glyph_index),
             glyph_universe: Arc::new(glyph_universe),
             revision,
+            header_revision: revision,
         }
     }
 
