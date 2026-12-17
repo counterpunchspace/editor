@@ -30,7 +30,7 @@ const LUT_STEPS: usize = 64;
 pub struct PenSkeletonNode {
     pub x: f64,
     pub y: f64,
-    pub nodetype: String,
+    pub nodetype: std::borrow::Cow<'static, str>,
     #[serde(default)]
     pub smooth: bool,
 }
@@ -73,7 +73,7 @@ pub struct PenEvalInput {
 pub struct PenOutputNode {
     pub x: f64,
     pub y: f64,
-    pub nodetype: String,
+    pub nodetype: std::borrow::Cow<'static, str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub smooth: Option<bool>,
 }
@@ -320,7 +320,15 @@ impl PenProfile {
             if p.segment_index >= luts.len() {
                 continue;
             }
-            let s = seg_starts[p.segment_index] + luts[p.segment_index].s_of_t(p.t);
+            let mut s = seg_starts[p.segment_index] + luts[p.segment_index].s_of_t(p.t);
+            // CW-168: On closed paths, normalize wrap-around arc-length positions onto [0, total_len)
+            // and snap points within 1e-4 of `total_len` onto `0.0`.
+            if closed && total_len > 1e-6 {
+                s = s.rem_euclid(total_len);
+                if (total_len - s).abs() < 1e-4 {
+                    s = 0.0;
+                }
+            }
             let angle_rad = p
                 .angle_deg
                 .clamp(-MAX_PEN_ANGLE_DEG, MAX_PEN_ANGLE_DEG)
@@ -346,6 +354,14 @@ impl PenProfile {
             }
             deduped.push(pt);
         }
+        // CW-168: Check wrap-around collision between the tail and head on closed paths.
+        if closed && total_len > 1e-6 && deduped.len() >= 2 {
+            let wrap_gap = (total_len - deduped.last().unwrap().s) + deduped[0].s;
+            if wrap_gap < 1e-4 {
+                let tail = deduped.pop().unwrap();
+                deduped[0] = tail;
+            }
+        }
 
         Self {
             points: deduped,
@@ -353,6 +369,27 @@ impl PenProfile {
             closed,
             default_half: (default_width.max(0.0)) * 0.5,
         }
+    }
+
+    fn single_point_sample(p: &SortedPenPoint) -> PenSample {
+        let cos_a = p.angle_rad.cos().max(0.1);
+        PenSample {
+            left_width: p.w_l_perp / cos_a,
+            right_width: p.w_r_perp / cos_a,
+            angle_rad: p.angle_rad,
+        }
+    }
+
+    fn bracket_interior(&self, s: f64) -> (&SortedPenPoint, &SortedPenPoint, f64) {
+        let idx = self
+            .points
+            .partition_point(|p| p.s <= s)
+            .saturating_sub(1)
+            .min(self.points.len() - 2);
+        let pa = &self.points[idx];
+        let pb = &self.points[idx + 1];
+        let span = (pb.s - pa.s).max(1e-6);
+        (pa, pb, ((s - pa.s) / span).clamp(0.0, 1.0))
     }
 
     fn eval_sample(&self, s_in: f64) -> PenSample {
@@ -364,13 +401,7 @@ impl PenProfile {
             };
         }
         if self.points.len() == 1 {
-            let p = &self.points[0];
-            let cos_a = p.angle_rad.cos().max(0.1);
-            return PenSample {
-                left_width: p.w_l_perp / cos_a,
-                right_width: p.w_r_perp / cos_a,
-                angle_rad: p.angle_rad,
-            };
+            return Self::single_point_sample(&self.points[0]);
         }
 
         let n = self.points.len();
@@ -389,45 +420,17 @@ impl PenProfile {
                 let dist = s - last.s;
                 (last, first, (dist / span.max(1e-6)).clamp(0.0, 1.0))
             } else {
-                let idx = self
-                    .points
-                    .partition_point(|p| p.s <= s)
-                    .saturating_sub(1)
-                    .min(n - 2);
-                let pa = &self.points[idx];
-                let pb = &self.points[idx + 1];
-                let span = (pb.s - pa.s).max(1e-6);
-                (pa, pb, ((s - pa.s) / span).clamp(0.0, 1.0))
+                self.bracket_interior(s)
             }
         } else {
             let s = s_in.clamp(0.0, self.total_len);
             if s <= self.points[0].s {
-                let p = &self.points[0];
-                let cos_a = p.angle_rad.cos().max(0.1);
-                return PenSample {
-                    left_width: p.w_l_perp / cos_a,
-                    right_width: p.w_r_perp / cos_a,
-                    angle_rad: p.angle_rad,
-                };
+                return Self::single_point_sample(&self.points[0]);
             }
             if s >= self.points[n - 1].s {
-                let p = &self.points[n - 1];
-                let cos_a = p.angle_rad.cos().max(0.1);
-                return PenSample {
-                    left_width: p.w_l_perp / cos_a,
-                    right_width: p.w_r_perp / cos_a,
-                    angle_rad: p.angle_rad,
-                };
+                return Self::single_point_sample(&self.points[n - 1]);
             }
-            let idx = self
-                .points
-                .partition_point(|p| p.s <= s)
-                .saturating_sub(1)
-                .min(n - 2);
-            let pa = &self.points[idx];
-            let pb = &self.points[idx + 1];
-            let span = (pb.s - pa.s).max(1e-6);
-            (pa, pb, ((s - pa.s) / span).clamp(0.0, 1.0))
+            self.bracket_interior(s)
         };
 
         let w_l_perp = a.w_l_perp + (b.w_l_perp - a.w_l_perp) * u;
@@ -717,13 +720,13 @@ fn out_segs_to_closed_contour(
             nodes.push(PenOutputNode {
                 x: c.p1.x,
                 y: c.p1.y,
-                nodetype: "OffCurve".to_string(),
+                nodetype: std::borrow::Cow::Borrowed("OffCurve"),
                 smooth: None,
             });
             nodes.push(PenOutputNode {
                 x: c.p2.x,
                 y: c.p2.y,
-                nodetype: "OffCurve".to_string(),
+                nodetype: std::borrow::Cow::Borrowed("OffCurve"),
                 smooth: None,
             });
         }
@@ -752,7 +755,7 @@ fn out_segs_to_closed_contour(
         nodes.push(PenOutputNode {
             x: c.p3.x,
             y: c.p3.y,
-            nodetype: nodetype.to_string(),
+            nodetype: std::borrow::Cow::Borrowed(nodetype),
             smooth: if is_smooth { Some(true) } else { None },
         });
     }
@@ -862,12 +865,12 @@ fn ray_intersect_cubic_distance(
 fn ray_intersect_chain_distance(
     origin: Point,
     dir: Vec2,
-    cubics: &[CubicBez],
+    segs: &[OutSeg],
     expected_d: f64,
 ) -> Option<f64> {
     let mut best: Option<(f64, f64)> = None; // (|d - expected_d|, d)
-    for c in cubics {
-        if let Some(d) = ray_intersect_cubic_distance(origin, dir, c, 0.5) {
+    for seg in segs {
+        if let Some(d) = ray_intersect_cubic_distance(origin, dir, &seg.cubic, 0.5) {
             let err = (d - expected_d).abs();
             if best.is_none_or(|(best_err, _)| err < best_err) {
                 best = Some((err, d));
@@ -1070,16 +1073,13 @@ pub fn evaluate_pen_path(input: &PenEvalInput) -> PenEvalOutput {
         let normal = Vec2::new(-tan.y, tan.x);
         let dir = rotate_vec(normal, prof.angle_rad);
 
-        let left_chain: Vec<CubicBez> = left_segs.iter().map(|s| s.cubic).collect();
-        let right_chain: Vec<CubicBez> = right_segs.iter().map(|s| s.cubic).collect();
-
         let left_width = preview_seg_slot
             .and_then(|(slot, u_guess)| {
                 left_segs
                     .get(slot)
                     .and_then(|s| ray_intersect_cubic_distance(origin, dir, &s.cubic, u_guess))
             })
-            .or_else(|| ray_intersect_chain_distance(origin, dir, &left_chain, prof.left_width))
+            .or_else(|| ray_intersect_chain_distance(origin, dir, &left_segs, prof.left_width))
             .unwrap_or(prof.left_width);
         let right_width = preview_seg_slot
             .and_then(|(slot, u_guess)| {
@@ -1087,7 +1087,7 @@ pub fn evaluate_pen_path(input: &PenEvalInput) -> PenEvalOutput {
                     .get(slot)
                     .and_then(|s| ray_intersect_cubic_distance(origin, -dir, &s.cubic, u_guess))
             })
-            .or_else(|| ray_intersect_chain_distance(origin, -dir, &right_chain, prof.right_width))
+            .or_else(|| ray_intersect_chain_distance(origin, -dir, &right_segs, prof.right_width))
             .unwrap_or(prof.right_width);
 
         evaluate_handle_at(
@@ -1247,7 +1247,7 @@ fn read_path_pen_data(path: &babelfont::Path) -> Option<StoredPathPenData> {
             .get(GLYPHS_ATTR_KEY)
             .and_then(|a| a.get(PEN_DATA_KEY))
     })?;
-    serde_json::from_value::<StoredPathPenData>(raw.clone()).ok()
+    StoredPathPenData::deserialize(raw).ok()
 }
 
 /// Returns `true` if a `babelfont::Path` carries Counterpunch pen-path metadata.
@@ -1294,7 +1294,7 @@ pub fn expand_pen_path(path: &babelfont::Path) -> Option<Vec<babelfont::Path>> {
         .map(|n| PenSkeletonNode {
             x: n.x,
             y: n.y,
-            nodetype: babelfont_nodetype_str(n.nodetype).to_string(),
+            nodetype: std::borrow::Cow::Borrowed(babelfont_nodetype_str(n.nodetype)),
             smooth: n.smooth,
         })
         .collect();
@@ -1338,7 +1338,7 @@ pub fn expand_pen_path_json_value(path_obj: &serde_json::Value) -> Option<Vec<Pe
     let raw = fs.get(PEN_DATA_KEY).or_else(|| {
         fs.get(GLYPHS_ATTR_KEY).and_then(|a| a.get(PEN_DATA_KEY))
     })?;
-    let stored = serde_json::from_value::<StoredPathPenData>(raw.clone()).ok()?;
+    let stored = StoredPathPenData::deserialize(raw).ok()?;
     let raw_nodes = path_obj.get("nodes").and_then(serde_json::Value::as_array)?;
     if raw_nodes.len() < 2 {
         return Some(Vec::new());
@@ -1355,11 +1355,14 @@ pub fn expand_pen_path_json_value(path_obj: &serde_json::Value) -> Option<Vec<Pe
         ) else {
             continue;
         };
-        let nodetype = n
-            .get("nodetype")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("Line")
-            .to_string();
+        let nodetype = match n.get("nodetype").and_then(serde_json::Value::as_str) {
+            Some("Move") => std::borrow::Cow::Borrowed("Move"),
+            Some("Line") | None => std::borrow::Cow::Borrowed("Line"),
+            Some("Curve") => std::borrow::Cow::Borrowed("Curve"),
+            Some("QCurve") => std::borrow::Cow::Borrowed("QCurve"),
+            Some("OffCurve") => std::borrow::Cow::Borrowed("OffCurve"),
+            Some(other) => std::borrow::Cow::Owned(other.to_string()),
+        };
         let smooth = n.get("smooth").and_then(serde_json::Value::as_bool).unwrap_or(false);
         nodes.push(PenSkeletonNode { x, y, nodetype, smooth });
     }
@@ -1476,7 +1479,7 @@ mod tests {
             assert_eq!(c.nodes.len(), 12);
             for nd in &c.nodes {
                 assert!(
-                    matches!(nd.nodetype.as_str(), "Move" | "Line" | "Curve" | "QCurve" | "OffCurve"),
+                    matches!(nd.nodetype.as_ref(), "Move" | "Line" | "Curve" | "QCurve" | "OffCurve"),
                     "invalid nodetype {}",
                     nd.nodetype
                 );
@@ -1935,5 +1938,58 @@ mod tests {
                 .fold(f64::INFINITY, f64::min);
             assert!(best_err < 0.02, "outer curvature ratio {} diverged from skeleton ratios {:?}", ratio, skel_ratios);
         }
+    }
+
+    #[test]
+    fn cw168_closed_pen_profile_dedups_seam_wrap_around() {
+        let segs = parse_skeleton_segments(&circle_skeleton(), true);
+        let luts: Vec<SegLut> = segs.iter().map(SegLut::new).collect();
+        let mut seg_starts = Vec::with_capacity(segs.len());
+        let mut total_len = 0.0;
+        for lut in &luts {
+            seg_starts.push(total_len);
+            total_len += lut.total_len;
+        }
+        // Place one point at s = 0 (seg 0, t = 0) and another at s = total_len (last seg, t = 1).
+        let raw = vec![
+            PenPointInput {
+                id: "p0".to_string(),
+                segment_index: 0,
+                t: 0.0,
+                left_width: 20.0,
+                right_width: 20.0,
+                angle_deg: 0.0,
+                last_pos: None,
+            },
+            PenPointInput {
+                id: "p_mid".to_string(),
+                segment_index: 2,
+                t: 0.5,
+                left_width: 50.0,
+                right_width: 50.0,
+                angle_deg: 0.0,
+                last_pos: None,
+            },
+            PenPointInput {
+                id: "p_end".to_string(),
+                segment_index: luts.len() - 1,
+                t: 1.0,
+                left_width: 40.0,
+                right_width: 40.0,
+                angle_deg: 0.0,
+                last_pos: None,
+            },
+        ];
+        let profile = PenProfile::new(&raw, &seg_starts, &luts, total_len, true, 85.0);
+        // p0 and p_end collide at the closed seam -> deduplicated to 2 points (keeping latest = 40.0).
+        assert_eq!(profile.points.len(), 2);
+        let at_seam = profile.eval_sample(0.0);
+        assert!((at_seam.left_width - 40.0).abs() < 1e-3, "got {}", at_seam.left_width);
+        let near_end = profile.eval_sample(total_len - 1e-6);
+        assert!(
+            (near_end.left_width - 40.0).abs() < 1e-2,
+            "seam wrap-around must be smooth, got {}",
+            near_end.left_width
+        );
     }
 }

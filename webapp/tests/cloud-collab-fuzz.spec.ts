@@ -24,6 +24,7 @@
 import fs from 'node:fs';
 import { test, expect } from './fixtures';
 import { type BrowserContext, type Page } from '@playwright/test';
+import { computePenThicknessAdjust } from '../js/pen-engine';
 import {
     focusView,
     waitForCanvasReady,
@@ -1746,6 +1747,39 @@ test.describe('cloud collaboration fuzz', () => {
             // after the last check, for the per-edit change check.
             let binaryDefaults: Record<string, string> | null = null;
             let binaryDigest: BinaryDigest | null = null;
+            // FS-18: Node-side LRU (cap 12) keyed by binaryHash so
+            // reusedBinaryFromSeedCache hits omit RawFacts['binary'] over CDP.
+            const BINARY_FACTS_LRU_MAX = 12;
+            const binaryFactsByHash = new Map<
+                string,
+                NonNullable<
+                    Awaited<ReturnType<typeof collectBinaryFacts>>['binary']
+                >
+            >();
+            const rememberOrReattachBinaryFacts = (
+                raw: Awaited<ReturnType<typeof collectBinaryFacts>>
+            ) => {
+                if (
+                    raw.binary === null &&
+                    typeof raw.cachedBinaryHash === 'string'
+                ) {
+                    const hit = binaryFactsByHash.get(raw.cachedBinaryHash);
+                    if (hit) {
+                        binaryFactsByHash.delete(raw.cachedBinaryHash);
+                        binaryFactsByHash.set(raw.cachedBinaryHash, hit);
+                        raw.binary = hit;
+                    }
+                } else if (raw.binary && typeof raw.binaryHash === 'string') {
+                    binaryFactsByHash.delete(raw.binaryHash);
+                    if (binaryFactsByHash.size >= BINARY_FACTS_LRU_MAX) {
+                        const oldest = binaryFactsByHash.keys().next().value;
+                        if (oldest !== undefined) {
+                            binaryFactsByHash.delete(oldest);
+                        }
+                    }
+                    binaryFactsByHash.set(raw.binaryHash, raw.binary);
+                }
+            };
             let lastCheckedMainEditingOutlines: Awaited<
                 ReturnType<typeof readCompiledOutlines>
             >['editing'] = null;
@@ -1812,11 +1846,15 @@ test.describe('cloud collaboration fuzz', () => {
                         precollected ??
                         (await withinTime(
                             collectBinaryFacts(window.page, {
-                                reuseFreshCompile: true
+                                reuseFreshCompile: true,
+                                knownBinaryHashes: Array.from(
+                                    binaryFactsByHash.keys()
+                                )
                             }),
                             60000,
                             `${window.name}: reading its compiled font`
                         ));
+                    rememberOrReattachBinaryFacts(raw);
                     if (raw.memory) {
                         recordWindowMemory(window.name, raw.memory);
                     }
@@ -1953,11 +1991,15 @@ test.describe('cloud collaboration fuzz', () => {
                                                 FUZZ_COMPARE_LOCATION,
                                             awaitCleanMs: 1200
                                         },
-                                        checkStateMachines: { expectLinked }
+                                        checkStateMachines: { expectLinked },
+                                        knownBinaryHashes: Array.from(
+                                            binaryFactsByHash.keys()
+                                        )
                                     }),
                                     180000,
                                     `${window.name}: compiling its font fresh & collecting binary facts`
                                 );
+                                rememberOrReattachBinaryFacts(rawBinary);
                                 compiled = rawBinary.compiledOutlines ?? {
                                     editing: null,
                                     fresh: null,
@@ -22291,6 +22333,84 @@ test.describe('cloud collaboration fuzz', () => {
                     rehydratedLiveDocCounts.lruSize,
                     'sparse eviction (SY-5): O2 _liveGlyphLruOrder <= MAX_LIVE_GLYPH_DOCS (64) after re-hydration settles'
                 ).toBeLessThanOrEqual(64);
+                // FH-82 (PM-160): adding new glyphs when O2 is already at
+                // MAX_LIVE_GLYPH_DOCS (64) must evict clean shards so liveDocs
+                // and _liveGlyphLruOrder stay <= 64 immediately after endTransaction().
+                {
+                    const pm160Counts = await o2Page.evaluate(async () => {
+                        const w = window as any;
+                        const bridge = w.patchSyncEngine;
+                        const font = w.currentFontModel;
+                        const catalogIds: string[] =
+                            typeof bridge?.listCatalogGlyphDocumentIds ===
+                            'function'
+                                ? bridge.listCatalogGlyphDocumentIds()
+                                : (font?.glyphs ?? [])
+                                      .map((g: any) =>
+                                          bridge?.glyphDocumentIdForName?.(
+                                              g.name
+                                          )
+                                      )
+                                      .filter(Boolean);
+                        for (const docId of catalogIds) {
+                            if ((bridge?._liveGlyphLruOrder?.size ?? 0) >= 64) {
+                                break;
+                            }
+                            if (!bridge?.hasResidentGlyphDocument?.(docId)) {
+                                bridge?.ensureGlyphDocumentLoaded?.(docId);
+                            }
+                        }
+                        const tempNames = ['fuzz_pm160_a', 'fuzz_pm160_b'];
+                        bridge.beginTransaction(
+                            'FH-82 PM-160 add temp glyphs at LRU cap',
+                            null,
+                            {
+                                compileChangeSource: 'glyph-add',
+                                compileEditType: null
+                            }
+                        );
+                        try {
+                            for (const name of tempNames) {
+                                if (!font.findGlyph(name)) {
+                                    font.addGlyph(name, { exported: true });
+                                }
+                            }
+                        } finally {
+                            bridge.endTransaction();
+                        }
+                        const liveDocs =
+                            bridge?.listLiveGlyphDocumentIds?.()?.length ?? -1;
+                        const lruSize = bridge?._liveGlyphLruOrder?.size ?? -1;
+                        bridge.beginTransaction(
+                            'FH-82 PM-160 delete temp glyphs',
+                            null,
+                            {
+                                compileChangeSource: 'glyph-delete',
+                                compileEditType: null
+                            }
+                        );
+                        try {
+                            const existing = tempNames.filter((n) =>
+                                Boolean(font.findGlyph(n))
+                            );
+                            if (existing.length > 0) {
+                                font.deleteGlyphs(existing);
+                            }
+                        } finally {
+                            bridge.endTransaction();
+                        }
+                        await bridge.waitForPendingCloudCommits?.();
+                        return { liveDocs, lruSize };
+                    });
+                    expect(
+                        pm160Counts.liveDocs,
+                        'FH-82 (PM-160): O2 liveDocs <= 64 immediately after adding 2 glyphs at LRU cap'
+                    ).toBeLessThanOrEqual(64);
+                    expect(
+                        pm160Counts.lruSize,
+                        'FH-82 (PM-160): O2 _liveGlyphLruOrder <= 64 immediately after adding 2 glyphs at LRU cap'
+                    ).toBeLessThanOrEqual(64);
+                }
                 if (typeof qWidthBeforeSparse === 'number') {
                     expect(
                         (snapshot.glyphs['q'] as any)?.M1?.width,
@@ -29823,10 +29943,12 @@ test.describe('cloud collaboration fuzz', () => {
                             const nD1 = nGlyph?.findDrawingByStationId?.('M1');
                             const nD2 = nGlyph?.findDrawingByStationId?.('M2');
                             if (nD1 && nD2) {
-                                // Keep the temporary Pen skeleton inside both M1 & M2's
-                                // existing x-bounds and with identical geometry/widths so
-                                // adaptive Pen subdivision produces compatible outlines
-                                // across stations (metrics keys =l / =n stay intact too).
+                                // FH-81 / FH-84: Keep the temporary 2-segment
+                                // smooth-join cubic Pen skeleton inside both M1
+                                // & M2's existing x-bounds (metrics keys =l / =n
+                                // stay intact), with genuinely divergent M1 vs M2
+                                // geometry, widths, and angles so variable-font
+                                // Pen fixed topology is exercised across stations.
                                 const readX = (drawing: any) => {
                                     const bb = drawing.getBoundingBox?.();
                                     const lo = Number.isFinite(bb?.minX)
@@ -29849,32 +29971,45 @@ test.describe('cloud collaboration fuzz', () => {
                                     sharedHi - sharedLo > 120
                                         ? Math.round(
                                               sharedLo +
-                                                  (sharedHi - sharedLo) * 0.3
+                                                  (sharedHi - sharedLo) * 0.25
                                           )
-                                        : 200;
-                                const x3 =
+                                        : 180;
+                                const x6 =
                                     sharedHi - sharedLo > 120
                                         ? Math.round(
                                               sharedLo +
-                                                  (sharedHi - sharedLo) * 0.7
+                                                  (sharedHi - sharedLo) * 0.75
                                           )
-                                        : 300;
-                                const x1 = Math.round(x0 + (x3 - x0) * 0.3);
-                                const x2 = Math.round(x0 + (x3 - x0) * 0.7);
+                                        : 320;
+                                const span = x6 - x0;
+                                const x1 = Math.round(x0 + span * 0.16);
+                                const x2 = Math.round(x0 + span * 0.34);
+                                const x3 = Math.round(x0 + span * 0.5);
+                                const x4 = Math.round(x0 + span * 0.66);
+                                const x5 = Math.round(x0 + span * 0.84);
                                 const addPenSkeleton = (
                                     drawing: any,
                                     defaultWidth: number,
-                                    midW: number
+                                    midW: number,
+                                    angleDeg: number,
+                                    ctrlY: number
                                 ) => {
                                     const penPath = drawing.addPath(false);
                                     penPath.appendNode(x0, 120, 'Move');
-                                    penPath.appendNode(x1, 320, 'OffCurve');
-                                    penPath.appendNode(x2, 320, 'OffCurve');
-                                    penPath.appendNode(x3, 120, 'Curve');
+                                    penPath.appendNode(x1, ctrlY, 'OffCurve');
+                                    penPath.appendNode(x2, ctrlY, 'OffCurve');
+                                    penPath.appendNode(
+                                        x3,
+                                        Math.round((120 + ctrlY) * 0.5),
+                                        'CurveSmooth'
+                                    );
+                                    penPath.appendNode(x4, ctrlY, 'OffCurve');
+                                    penPath.appendNode(x5, ctrlY, 'OffCurve');
+                                    penPath.appendNode(x6, 120, 'Curve');
                                     const penData = {
                                         version: 1,
                                         defaultWidth,
-                                        segmentCount: 1,
+                                        segmentCount: 2,
                                         penPoints: [
                                             {
                                                 id: 'fh81-p0',
@@ -29887,14 +30022,14 @@ test.describe('cloud collaboration fuzz', () => {
                                             {
                                                 id: 'fh81-p1',
                                                 segmentIndex: 0,
-                                                t: 0.5,
+                                                t: 1,
                                                 leftWidth: midW,
                                                 rightWidth: midW,
-                                                angleDeg: 20
+                                                angleDeg
                                             },
                                             {
                                                 id: 'fh81-p2',
-                                                segmentIndex: 0,
+                                                segmentIndex: 1,
                                                 t: 1,
                                                 leftWidth: defaultWidth / 2,
                                                 rightWidth: defaultWidth / 2,
@@ -29909,8 +30044,8 @@ test.describe('cloud collaboration fuzz', () => {
                                         }
                                     };
                                 };
-                                addPenSkeleton(nD1, 40, 28);
-                                addPenSkeleton(nD2, 40, 28);
+                                addPenSkeleton(nD1, 30, 20, 10, 300);
+                                addPenSkeleton(nD2, 56, 42, 30, 340);
                             }
                         } finally {
                             w.patchSyncEngine.endTransaction();
@@ -30052,8 +30187,13 @@ test.describe('cloud collaboration fuzz', () => {
                                 const hbFont = tr?.hbFont;
                                 const gid = tr?.editingFontNameToGid?.get('n');
                                 if (!hbFont || gid == null) return null;
+                                hbFont.setVariations({ wght: 400 });
+                                const at400 = hbFont.glyphToPath(gid) ?? '';
                                 hbFont.setVariations({ wght: 550 });
-                                return hbFont.glyphToPath(gid) ?? '';
+                                const at550 = hbFont.glyphToPath(gid) ?? '';
+                                hbFont.setVariations({ wght: 700 });
+                                const at700 = hbFont.glyphToPath(gid) ?? '';
+                                return { at400, at550, at700 };
                             })
                         ]);
                     expect(
@@ -30065,9 +30205,17 @@ test.describe('cloud collaboration fuzz', () => {
                         'FH-81: I received com.counterpunch.pen on n/M1'
                     ).toBe(true);
                     expect(
-                        nInterpOutline?.length ?? 0,
-                        'FH-81: unified fontc compiled Pen glyph n at wght=550'
+                        nInterpOutline?.at550?.length ?? 0,
+                        'FH-81 / FH-84: unified fontc compiled Pen glyph n at wght=550'
                     ).toBeGreaterThan(0);
+                    expect(
+                        nInterpOutline?.at550,
+                        'FH-84: variable-font Pen glyph n at wght=550 interpolates distinctly from wght=400'
+                    ).not.toBe(nInterpOutline?.at400);
+                    expect(
+                        nInterpOutline?.at550,
+                        'FH-84: variable-font Pen glyph n at wght=550 interpolates distinctly from wght=700'
+                    ).not.toBe(nInterpOutline?.at700);
                     const penEval = JSON.parse(
                         wasmNode.evaluate_pen_path_json(
                             JSON.stringify({
@@ -30115,6 +30263,197 @@ test.describe('cloud collaboration fuzz', () => {
                     expect(
                         penEval.handles?.length ?? 0,
                         'FH-81: evaluate_pen_path_json returned pen handles'
+                    ).toBeGreaterThan(0);
+                    // FH-85: Pen structural remap (stale segmentCount: 1 on a
+                    // 2-segment cubic path with lastPos) + non-uniform XY
+                    // thickness adjust via computePenThicknessAdjust.
+                    const twoSegNodes = [
+                        { x: 100, y: 120, nodetype: 'Move' },
+                        { x: 160, y: 300, nodetype: 'OffCurve' },
+                        { x: 240, y: 300, nodetype: 'OffCurve' },
+                        { x: 300, y: 220, nodetype: 'CurveSmooth' },
+                        { x: 360, y: 300, nodetype: 'OffCurve' },
+                        { x: 440, y: 300, nodetype: 'OffCurve' },
+                        { x: 500, y: 120, nodetype: 'Curve' }
+                    ];
+                    const remappedContours = JSON.parse(
+                        wasmNode.expand_stroked_paths_json(
+                            JSON.stringify([
+                                {
+                                    closed: false,
+                                    nodes: twoSegNodes,
+                                    format_specific: {
+                                        'com.counterpunch.pen': {
+                                            version: 1,
+                                            defaultWidth: 40,
+                                            segmentCount: 1,
+                                            penPoints: [
+                                                {
+                                                    id: 'fh85-remapped',
+                                                    segmentIndex: 0,
+                                                    t: 0.5,
+                                                    leftWidth: 38,
+                                                    rightWidth: 38,
+                                                    angleDeg: 15,
+                                                    lastPos: [300, 220]
+                                                }
+                                            ]
+                                        }
+                                    }
+                                }
+                            ]),
+                            false
+                        )
+                    ) as Array<{
+                        closed?: boolean;
+                        nodes?: Array<{ x: number; y: number }>;
+                    }>;
+                    const uniformContours = JSON.parse(
+                        wasmNode.expand_stroked_paths_json(
+                            JSON.stringify([
+                                {
+                                    closed: false,
+                                    nodes: twoSegNodes,
+                                    format_specific: {
+                                        'com.counterpunch.pen': {
+                                            version: 1,
+                                            defaultWidth: 40,
+                                            segmentCount: 2,
+                                            penPoints: []
+                                        }
+                                    }
+                                }
+                            ]),
+                            false
+                        )
+                    ) as Array<{
+                        closed?: boolean;
+                        nodes?: Array<{ x: number; y: number }>;
+                    }>;
+                    const summarizeNodes = (
+                        contours: Array<{
+                            closed?: boolean;
+                            nodes?: Array<{ x: number; y: number }>;
+                        }>
+                    ) => {
+                        let minX = Infinity;
+                        let maxX = -Infinity;
+                        let minY = Infinity;
+                        let maxY = -Infinity;
+                        let allFinite = true;
+                        let area2 = 0;
+                        for (const c of contours) {
+                            const ns = c.nodes ?? [];
+                            for (let i = 0; i < ns.length; i++) {
+                                const a = ns[i];
+                                const b = ns[(i + 1) % ns.length];
+                                if (
+                                    !Number.isFinite(a.x) ||
+                                    !Number.isFinite(a.y)
+                                ) {
+                                    allFinite = false;
+                                }
+                                if (a.x < minX) minX = a.x;
+                                if (a.x > maxX) maxX = a.x;
+                                if (a.y < minY) minY = a.y;
+                                if (a.y > maxY) maxY = a.y;
+                                area2 += a.x * b.y - b.x * a.y;
+                            }
+                        }
+                        return {
+                            allFinite,
+                            area: Math.abs(area2) * 0.5,
+                            bounds: [
+                                Math.round(minX),
+                                Math.round(minY),
+                                Math.round(maxX),
+                                Math.round(maxY)
+                            ]
+                        };
+                    };
+                    expect(
+                        remappedContours.filter((c) => c.closed).length,
+                        'FH-85: stale segmentCount structural remap produces >= 1 closed contour'
+                    ).toBeGreaterThanOrEqual(1);
+                    const remappedSummary = summarizeNodes(remappedContours);
+                    const uniformSummary = summarizeNodes(uniformContours);
+                    expect(
+                        remappedSummary.allFinite,
+                        'FH-85: remapped Pen contour coordinates are all finite'
+                    ).toBe(true);
+                    expect(
+                        Math.abs(remappedSummary.area - uniformSummary.area) >
+                            10 ||
+                            JSON.stringify(remappedSummary.bounds) !==
+                                JSON.stringify(uniformSummary.bounds),
+                        'FH-85: remapped wide penPoint produces distinct bounds/area vs uniform defaultWidth'
+                    ).toBe(true);
+                    const diagAdjusted = computePenThicknessAdjust(
+                        {
+                            id: 'fh85-diag',
+                            segmentIndex: 0,
+                            t: 0.5,
+                            cx: 200,
+                            cy: 200,
+                            lx: 200 + 20 * Math.SQRT1_2,
+                            ly: 200 + 20 * Math.SQRT1_2,
+                            rx: 200 - 20 * Math.SQRT1_2,
+                            ry: 200 - 20 * Math.SQRT1_2,
+                            leftWidth: 20,
+                            rightWidth: 20,
+                            angleDeg: 0,
+                            nx: Math.SQRT1_2,
+                            ny: Math.SQRT1_2,
+                            tx: Math.SQRT1_2,
+                            ty: -Math.SQRT1_2
+                        },
+                        40,
+                        0
+                    );
+                    expect(
+                        diagAdjusted.angleDeg,
+                        'FH-85: pure X drag (+40, 0) on 45° diagonal handle tilts angleDeg < -5'
+                    ).toBeLessThan(-5);
+                    const adjustedEval = JSON.parse(
+                        wasmNode.evaluate_pen_path_json(
+                            JSON.stringify({
+                                closed: false,
+                                defaultWidth: 40,
+                                nodes: [
+                                    { x: 90, y: 90, nodetype: 'Move' },
+                                    { x: 160, y: 340, nodetype: 'OffCurve' },
+                                    { x: 290, y: 340, nodetype: 'OffCurve' },
+                                    { x: 360, y: 90, nodetype: 'Curve' }
+                                ],
+                                penPoints: [
+                                    {
+                                        id: 'fh85-adj',
+                                        segmentIndex: 0,
+                                        t: 0.5,
+                                        leftWidth: diagAdjusted.leftWidth,
+                                        rightWidth: diagAdjusted.rightWidth,
+                                        angleDeg: diagAdjusted.angleDeg
+                                    }
+                                ]
+                            })
+                        )
+                    ) as {
+                        contours?: Array<{
+                            nodes?: Array<{ x: number; y: number }>;
+                        }>;
+                        handles?: unknown[];
+                    };
+                    expect(
+                        adjustedEval.contours?.length ?? 0,
+                        'FH-85: adjusted Pen path produces expanded contours'
+                    ).toBeGreaterThan(0);
+                    expect(
+                        adjustedEval.handles?.length ?? 0,
+                        'FH-85: adjusted Pen path produces handles'
+                    ).toBeGreaterThan(0);
+                    expect(
+                        summarizeNodes(adjustedEval.contours ?? []).area,
+                        'FH-85: adjusted Pen path has non-zero area'
                     ).toBeGreaterThan(0);
                 }
                 // O2 expands strokes on m/M1, waits for M to observe it, then undoes; M removes the temporary stroked paths.
@@ -31222,6 +31561,36 @@ test.describe('cloud collaboration fuzz', () => {
                         }
                         await recompileAndApply();
                         const afterReexport = shapeM();
+                        // FH-83 (CW-165): add a dangling component on m.cw144
+                        // while m.cw152_part.exported === false; compile must
+                        // succeed with 0 errors, unlatched, and shape m -> m.cw144.
+                        bridge.beginTransaction(
+                            'FH-83 add dangling component on m.cw144',
+                            'm.cw144',
+                            {
+                                compileChangeSource: 'outline',
+                                compileEditType: 'outline'
+                            }
+                        );
+                        try {
+                            const g = font.findGlyph('m.cw144');
+                            for (const stId of ['M1', 'M2']) {
+                                const d = g?.findDrawingByStationId?.(stId);
+                                d?.addComponent?.(
+                                    'm.cw165_missing',
+                                    [1, 0, 0, 1, 0, 0]
+                                );
+                            }
+                        } finally {
+                            bridge.endTransaction();
+                        }
+                        await recompileAndApply();
+                        const afterDanglingComp = shapeM();
+                        const compileErrorAfterDanglingComp =
+                            w.fontManager?.lastEditingCompileError ?? null;
+                        const isLatchedAfterDanglingComp =
+                            w.autoCompileManager?.getStatus?.()
+                                ?.isCurrentRequestFailureLatched === true;
                         // 3. Clean up m.cw144 & m.cw152_part and restore FUZZ_TEXT.
                         bridge.beginTransaction(
                             'FH-72/FH-78/FH-79 delete temp glyphs',
@@ -31246,7 +31615,10 @@ test.describe('cloud collaboration fuzz', () => {
                             outlineAfterPartMutate,
                             afterUnexport,
                             compileErrorAfterUnexport,
-                            afterReexport
+                            afterReexport,
+                            afterDanglingComp,
+                            compileErrorAfterDanglingComp,
+                            isLatchedAfterDanglingComp
                         };
                     }, FUZZ_TEXT);
                     expect(
@@ -31272,6 +31644,18 @@ test.describe('cloud collaboration fuzz', () => {
                     expect(
                         fh72Result.afterReexport,
                         'FH-79 (CW-153): restoring m.cw144.exported=true resumes shaping `m` to `m.cw144`'
+                    ).toBe('m.cw144');
+                    expect(
+                        fh72Result.compileErrorAfterDanglingComp,
+                        'FH-83 (CW-165): dangling component on m.cw144 compiles with 0 errors'
+                    ).toBeNull();
+                    expect(
+                        fh72Result.isLatchedAfterDanglingComp,
+                        'FH-83 (CW-165): dangling component on m.cw144 does not latch autoCompileManager failure'
+                    ).toBe(false);
+                    expect(
+                        fh72Result.afterDanglingComp,
+                        'FH-83 (CW-165): dangling component on m.cw144 still shapes `m` with ss01=1 to `m.cw144`'
                     ).toBe('m.cw144');
                 }
 

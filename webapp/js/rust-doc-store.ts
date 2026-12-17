@@ -105,7 +105,7 @@ const docCleanupRegistry: FinalizationRegistry<number> | null =
     typeof FinalizationRegistry !== 'undefined'
         ? new FinalizationRegistry<number>((handle) => {
               docLifetimeTokens.delete(handle);
-              docProxyCaches.delete(handle);
+              clearDocProxyCache(handle);
               glyphReadWindows.delete(handle);
               try {
                   getRustDocBackend().doc_close(handle);
@@ -267,14 +267,17 @@ export function copyRustDoc(handle: number): number {
     return copied;
 }
 
+function clearDocProxyCache(handle: number): void {
+    const cache = docProxyCaches.get(handle);
+    if (!cache) return;
+    for (const entry of cache.values())
+        proxyCleanupRegistry?.unregister(entry.token);
+    docProxyCaches.delete(handle);
+}
+
 export function closeRustDoc(handle: number): boolean {
     glyphReadWindows.delete(handle);
-    const cache = docProxyCaches.get(handle);
-    if (cache) {
-        for (const entry of cache.values())
-            proxyCleanupRegistry?.unregister(entry.token);
-        docProxyCaches.delete(handle);
-    }
+    clearDocProxyCache(handle);
     const token = docLifetimeTokens.get(handle)?.deref();
     if (token) docCleanupRegistry?.unregister(token);
     docLifetimeTokens.delete(handle);

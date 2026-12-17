@@ -1871,7 +1871,10 @@ export class OutlineEditor {
             this.isDragCommitInFlight ||
             this.draggingSomething ||
             this._hasOpenDragTransaction ||
-            this.draggingPenPoint
+            this.draggingPenPoint ||
+            this._penLiveCompileInFlight ||
+            this.activePenDrag ||
+            this.activePenThicknessDrag
         );
     }
     private async settleActiveDragBeforeAction(
@@ -10999,6 +11002,7 @@ export class OutlineEditor {
         this.selectedPoints = [];
         this.selectedSidebearingHandle = null;
         this.selectedPenPoint = null;
+        this.selectedPenPointIds.clear();
         this.draggingPenPoint = null;
         this.clearHoverState();
         this.altKeyPressed = false;
@@ -11006,8 +11010,8 @@ export class OutlineEditor {
         this.shiftKeyPressed = false;
         this.hoveredPenTarget = null;
         this.hoveredPenAddPreview = null;
-        this.activePenDrag = null;
-        this.activePenThicknessDrag = null;
+        const cancelledPen = this.cancelPenEditDragState();
+        if (cancelledPen.wasActive) fontManager.clearLiveDragPreview?.();
         this.resetInteractionState();
         this.isSlidingSmoothPointAlongCurve = false;
         this.isSnappedToCloseOpenPath = false;
@@ -14056,10 +14060,16 @@ export class OutlineEditor {
     }
     public async prepareForHistoryUndoRedo(): Promise<void> {
         if (this._activeDragCommitPromise) await this._activeDragCommitPromise;
+        if (this._penLiveCompilePromise) {
+            await this._penLiveCompilePromise.catch(() => undefined);
+        }
         if (
             this.draggingSomething ||
             this._hasOpenDragTransaction ||
-            this.draggingPenPoint
+            this.draggingPenPoint ||
+            this.activePenDrag ||
+            this.activePenThicknessDrag ||
+            this._penLiveCompileDidSave
         )
             this.cancelActivePointerDrag();
     }
@@ -14100,7 +14110,17 @@ export class OutlineEditor {
         this._dragTransactionGeneration =
             (this._dragTransactionGeneration ?? 0) + 1;
         this.draggingPenPoint = null;
+        const cancelledPen = this.cancelPenEditDragState();
+        const hadOpenTx = this._hasOpenDragTransaction;
         this.abortActiveDragTransaction();
+        if (cancelledPen.didSave && !hadOpenTx) {
+            const glyphNames = this.getActiveTransactionAbortGlyphNames([
+                ...(this._liveOutlineRefreshGlyphNames ?? [])
+            ]);
+            if (glyphNames.size > 0) {
+                window.patchSyncEngine?.restoreGlyphsFromYDoc?.(glyphNames);
+            }
+        }
         this.resetInteractionState();
         this.resetMarqueeSelection();
         this.resetDragGestureState();
@@ -14383,7 +14403,7 @@ export class OutlineEditor {
             return;
         }
         if (this.activePenDrag || this.activePenThicknessDrag) {
-            this.finishPenEditDrag();
+            await this.finishPenEditDrag();
             return;
         }
         if (this.draggingPenPoint) {
@@ -16420,9 +16440,18 @@ export class OutlineEditor {
             if (prev) {
                 await prev.catch(() => undefined);
             }
-            await this.saveDrawingData(changeSource, undefined, {
-                suppressCompile: true
-            });
+            if (this._penLiveCompilePromise) {
+                await this._penLiveCompilePromise.catch(() => undefined);
+            }
+            this._penCommitReconcileActive = true;
+            try {
+                await this.saveDrawingData(changeSource, undefined, {
+                    suppressCompile: true
+                });
+            } finally {
+                this._penCommitReconcileActive = false;
+            }
+            this._penLiveCompileDidSave = false;
             const parsed = this.parseGlyphStack();
             const rawActiveGlyphName =
                 parsed.length > 0
@@ -16449,23 +16478,32 @@ export class OutlineEditor {
             });
             const { changedDrawingTargets, workerReplayTargets } =
                 resolveDrawingSyncTargetsFromClosure(closure, sourceTarget, []);
-            this.withSyncTransaction(label, () => {
-                this._syncCurrentGlyphToYDoc(
-                    label,
-                    undefined,
-                    undefined,
-                    null,
-                    {
-                        changedDrawingTargets,
-                        workerReplayTargets
-                    },
-                    {
-                        editSource: 'outline-editor',
-                        changeSource,
-                        editType: 'outline'
-                    }
-                );
-            });
+            try {
+                this.withSyncTransaction(label, () => {
+                    this._syncCurrentGlyphToYDoc(
+                        label,
+                        undefined,
+                        undefined,
+                        null,
+                        {
+                            changedDrawingTargets,
+                            workerReplayTargets
+                        },
+                        {
+                            editSource: 'outline-editor',
+                            changeSource,
+                            editType: 'outline'
+                        }
+                    );
+                });
+            } catch (error) {
+                fontManager.clearLiveDragPreview?.();
+                recoverRefusedEdit(this, error, {
+                    rethrowInTransaction: true,
+                    hitDetect: true
+                });
+                return;
+            }
             this.glyphCanvas.updatePropertyPanel();
             this.glyphCanvas.render();
         })();
@@ -16477,6 +16515,41 @@ export class OutlineEditor {
                 this._activeDragCommitPromise = null;
             }
         }
+    }
+    private readResolvedPenContour(shape: unknown): {
+        pRec: NonNullable<ReturnType<OutlineEditor['getPenShapeRecord']>>;
+        penData: NonNullable<ReturnType<typeof readPathPenData>>;
+        closed: boolean;
+        activePoints: PenPointData[];
+    } | null {
+        const pRec = this.getPenShapeRecord(shape);
+        if (!pRec || pRec.nodes.length < 2) return null;
+        const penData = readPathPenData(pRec.format_specific);
+        if (!penData) return null;
+        const closed = Boolean(pRec.closed);
+        const activePoints = resolveEffectivePenPoints(
+            pRec.nodes,
+            closed,
+            penData
+        );
+        return { pRec, penData, closed, activePoints };
+    }
+    private writePenContourPoints(
+        pRec: NonNullable<ReturnType<OutlineEditor['getPenShapeRecord']>>,
+        penData: NonNullable<ReturnType<typeof readPathPenData>>,
+        closed: boolean,
+        penPoints: PenPointData[]
+    ): void {
+        pRec.format_specific = writePathPenDataToFormatSpecific(
+            pRec.format_specific,
+            {
+                version: 1,
+                defaultWidth: penData.defaultWidth,
+                segmentCount: extractSkeletonSegments(pRec.nodes, closed)
+                    .length,
+                penPoints
+            }
+        );
     }
     private updateHoveredPenEditTarget(): void {
         this.hoveredPenTarget = null;
@@ -16498,17 +16571,11 @@ export class OutlineEditor {
         // Pass 1: hit-test existing pen point outer handles & centers
         let bestHandleDist = handleHitRadius;
         for (let ci = 0; ci < currentDrawingData.shapes.length; ci++) {
-            const pRec = this.getPenShapeRecord(currentDrawingData.shapes[ci]);
-            if (!pRec || pRec.nodes.length < 2) continue;
-            const penData = readPathPenData(pRec.format_specific);
-            if (!penData) continue;
-
-            const closed = Boolean(pRec.closed);
-            const activePoints = resolveEffectivePenPoints(
-                pRec.nodes,
-                closed,
-                penData
+            const contour = this.readResolvedPenContour(
+                currentDrawingData.shapes[ci]
             );
+            if (!contour) continue;
+            const { pRec, penData, closed, activePoints } = contour;
             const evalRes = evaluatePenPath(
                 pRec.nodes,
                 closed,
@@ -16544,17 +16611,11 @@ export class OutlineEditor {
         // Pass 2: live preview for adding a new pen point on a skeleton segment / bare node
         let bestSegDist = segHitRadius;
         for (let ci = 0; ci < currentDrawingData.shapes.length; ci++) {
-            const pRec = this.getPenShapeRecord(currentDrawingData.shapes[ci]);
-            if (!pRec || pRec.nodes.length < 2) continue;
-            const penData = readPathPenData(pRec.format_specific);
-            if (!penData) continue;
-
-            const closed = Boolean(pRec.closed);
-            const activePoints = resolveEffectivePenPoints(
-                pRec.nodes,
-                closed,
-                penData
+            const contour = this.readResolvedPenContour(
+                currentDrawingData.shapes[ci]
             );
+            if (!contour) continue;
+            const { pRec, penData, closed, activePoints } = contour;
             const hit = findNearestSkeletonPoint(
                 pRec.nodes,
                 closed,
@@ -16667,17 +16728,11 @@ export class OutlineEditor {
         if (this.hoveredPenAddPreview) {
             if (!this.checkOutlineWriteAllowed('Add pen point')) return false;
             const add = this.hoveredPenAddPreview;
-            const pRec = this.getPenShapeRecord(
+            const contour = this.readResolvedPenContour(
                 currentDrawingData.shapes?.[add.contourIndex]
             );
-            const penData = pRec ? readPathPenData(pRec.format_specific) : null;
-            if (!pRec || !penData) return false;
-            const closed = Boolean(pRec.closed);
-            const activePoints = resolveEffectivePenPoints(
-                pRec.nodes,
-                closed,
-                penData
-            );
+            if (!contour) return false;
+            const { pRec, penData, closed, activePoints } = contour;
             const newId = generatePenId('pp');
             const newPoint: PenPointData = {
                 id: newId,
@@ -16688,16 +16743,10 @@ export class OutlineEditor {
                 angleDeg: add.preview.angleDeg,
                 lastPos: [add.preview.cx, add.preview.cy]
             };
-            const segCount = extractSkeletonSegments(pRec.nodes, closed).length;
-            pRec.format_specific = writePathPenDataToFormatSpecific(
-                pRec.format_specific,
-                {
-                    version: 1,
-                    defaultWidth: penData.defaultWidth,
-                    segmentCount: segCount,
-                    penPoints: [...activePoints, newPoint]
-                }
-            );
+            this.writePenContourPoints(pRec, penData, closed, [
+                ...activePoints,
+                newPoint
+            ]);
             this.selectedPoints = [];
             this.selectedPenPointIds = new Set([
                 `${add.contourIndex}:${newId}`
@@ -16718,24 +16767,22 @@ export class OutlineEditor {
             this.resolvePathSegmentClick() !== null;
         if (!isOverOtherObject && Array.isArray(currentDrawingData.shapes)) {
             const restrictToSelected = this.selectedPenPointIds.size > 0;
-            const entries: Array<{
+            const allEntries: Array<{
+                contourIndex: number;
+                pointId: string;
+                startHandle: PenEvaluatedHandle;
+            }> = [];
+            const selectedEntries: Array<{
                 contourIndex: number;
                 pointId: string;
                 startHandle: PenEvaluatedHandle;
             }> = [];
             for (let ci = 0; ci < currentDrawingData.shapes.length; ci++) {
-                const pRec = this.getPenShapeRecord(
+                const contour = this.readResolvedPenContour(
                     currentDrawingData.shapes[ci]
                 );
-                if (!pRec || pRec.nodes.length < 2) continue;
-                const penData = readPathPenData(pRec.format_specific);
-                if (!penData) continue;
-                const closed = Boolean(pRec.closed);
-                const activePoints = resolveEffectivePenPoints(
-                    pRec.nodes,
-                    closed,
-                    penData
-                );
+                if (!contour) continue;
+                const { pRec, penData, closed, activePoints } = contour;
                 const evalRes = evaluatePenPath(
                     pRec.nodes,
                     closed,
@@ -16743,20 +16790,28 @@ export class OutlineEditor {
                     penData.defaultWidth
                 );
                 for (const h of evalRes.handles) {
-                    if (
-                        restrictToSelected &&
-                        !this.selectedPenPointIds.has(`${ci}:${h.id}`)
-                    ) {
-                        continue;
-                    }
-                    entries.push({
+                    const entry = {
                         contourIndex: ci,
                         pointId: h.id,
                         startHandle: h
-                    });
+                    };
+                    allEntries.push(entry);
+                    if (
+                        restrictToSelected &&
+                        this.selectedPenPointIds.has(`${ci}:${h.id}`)
+                    ) {
+                        selectedEntries.push(entry);
+                    }
                 }
             }
+            let entries = restrictToSelected ? selectedEntries : allEntries;
+            if (restrictToSelected && entries.length === 0) {
+                this.selectedPenPointIds.clear();
+                entries = allEntries;
+            }
             if (entries.length > 0) {
+                if (!this.checkOutlineWriteAllowed('Adjust pen thickness'))
+                    return false;
                 const rect = this.canvas!.getBoundingClientRect();
                 this.glyphCanvas.mouseX = e.clientX - rect.left;
                 this.glyphCanvas.mouseY = e.clientY - rect.top;
@@ -16777,15 +16832,18 @@ export class OutlineEditor {
         return false;
     }
     private handlePenEditMouseMove(e: MouseEvent): void {
-        if (this.activePenThicknessDrag) {
-            const tDrag = this.activePenThicknessDrag;
-            const currentDrawingData = this.getCurrentDrawingDataFromStack();
-            if (!currentDrawingData?.shapes) return;
+        const tDrag = this.activePenThicknessDrag;
+        const drag = tDrag ? null : this.activePenDrag;
+        if (!tDrag && !drag) return;
+        const currentDrawingData = this.getCurrentDrawingDataFromStack();
+        if (!currentDrawingData?.shapes) return;
 
-            const rect = this.canvas!.getBoundingClientRect();
-            this.glyphCanvas.mouseX = e.clientX - rect.left;
-            this.glyphCanvas.mouseY = e.clientY - rect.top;
-            const { glyphX, glyphY } = this.transformMouseToComponentSpace();
+        const rect = this.canvas!.getBoundingClientRect();
+        this.glyphCanvas.mouseX = e.clientX - rect.left;
+        this.glyphCanvas.mouseY = e.clientY - rect.top;
+        const { glyphX, glyphY } = this.transformMouseToComponentSpace();
+
+        if (tDrag) {
             const deltaX = glyphX - tDrag.startGlyphX;
             const deltaY = glyphY - tDrag.startGlyphY;
             if (Math.abs(deltaX) > 1e-3 || Math.abs(deltaY) > 1e-3) {
@@ -16806,19 +16864,11 @@ export class OutlineEditor {
             }
 
             for (const [ci, list] of byContour.entries()) {
-                const pRec = this.getPenShapeRecord(
+                const contour = this.readResolvedPenContour(
                     currentDrawingData.shapes[ci]
                 );
-                const penData = pRec
-                    ? readPathPenData(pRec.format_specific)
-                    : null;
-                if (!pRec || !penData) continue;
-                const closed = Boolean(pRec.closed);
-                const activePoints = resolveEffectivePenPoints(
-                    pRec.nodes,
-                    closed,
-                    penData
-                );
+                if (!contour) continue;
+                const { pRec, penData, closed, activePoints } = contour;
                 const byId = new Map(activePoints.map((p) => [p.id, p]));
                 for (const item of list) {
                     const pp = byId.get(item.pointId);
@@ -16832,143 +16882,100 @@ export class OutlineEditor {
                     pp.rightWidth = adj.rightWidth;
                     pp.angleDeg = adj.angleDeg;
                 }
-                const segCount = extractSkeletonSegments(
-                    pRec.nodes,
-                    closed
-                ).length;
-                pRec.format_specific = writePathPenDataToFormatSpecific(
-                    pRec.format_specific,
+                this.writePenContourPoints(pRec, penData, closed, activePoints);
+            }
+        } else if (drag) {
+            const contour = this.readResolvedPenContour(
+                currentDrawingData.shapes[drag.contourIndex]
+            );
+            if (!contour) return;
+            const { pRec, penData, closed, activePoints } = contour;
+            const pp = activePoints.find((p) => p.id === drag.pointId);
+            if (!pp) return;
+
+            drag.moved = true;
+            const moveSkeletonNode = (dx: number, dy: number): void => {
+                if (drag.skeletonNodeIndex === null || !drag.startNodePos)
+                    return;
+                const nd = pRec.nodes[drag.skeletonNodeIndex];
+                if (nd) {
+                    nd.x = drag.startNodePos.x + dx;
+                    nd.y = drag.startNodePos.y + dy;
+                }
+                if (drag.startPrevOff) {
+                    const prev = pRec.nodes[drag.startPrevOff.index];
+                    if (prev) {
+                        prev.x = drag.startPrevOff.x + dx;
+                        prev.y = drag.startPrevOff.y + dy;
+                    }
+                }
+                if (drag.startNextOff) {
+                    const next = pRec.nodes[drag.startNextOff.index];
+                    if (next) {
+                        next.x = drag.startNextOff.x + dx;
+                        next.y = drag.startNextOff.y + dy;
+                    }
+                }
+            };
+
+            if (drag.part === 'left' || drag.part === 'right') {
+                const res = computeOuterHandleDrag(
+                    drag.startHandle,
+                    drag.part,
+                    glyphX,
+                    glyphY,
                     {
-                        version: 1,
-                        defaultWidth: penData.defaultWidth,
-                        segmentCount: segCount,
-                        penPoints: activePoints
+                        lockAngle: e.altKey,
+                        movesSkeletonCenter: drag.skeletonNodeIndex !== null
                     }
                 );
-            }
-
-            const now = performance.now();
-            if (now - this._lastPropertyPanelUpdateTime >= 100) {
-                this._lastPropertyPanelUpdateTime = now;
-                this.glyphCanvas.updatePropertyPanel();
-            }
-            this.schedulePenDragLiveCompile();
-            this.glyphCanvas.render();
-            return;
-        }
-        const drag = this.activePenDrag;
-        if (!drag) return;
-        const currentDrawingData = this.getCurrentDrawingDataFromStack();
-        if (!currentDrawingData) return;
-
-        const rect = this.canvas!.getBoundingClientRect();
-        this.glyphCanvas.mouseX = e.clientX - rect.left;
-        this.glyphCanvas.mouseY = e.clientY - rect.top;
-        const { glyphX, glyphY } = this.transformMouseToComponentSpace();
-
-        const pRec = this.getPenShapeRecord(
-            currentDrawingData.shapes?.[drag.contourIndex]
-        );
-        const penData = pRec ? readPathPenData(pRec.format_specific) : null;
-        if (!pRec || !penData) return;
-        const closed = Boolean(pRec.closed);
-        const activePoints = resolveEffectivePenPoints(
-            pRec.nodes,
-            closed,
-            penData
-        );
-        const pp = activePoints.find((p) => p.id === drag.pointId);
-        if (!pp) return;
-
-        drag.moved = true;
-        const moveSkeletonNode = (dx: number, dy: number): void => {
-            if (drag.skeletonNodeIndex === null || !drag.startNodePos) return;
-            const nd = pRec.nodes[drag.skeletonNodeIndex];
-            if (nd) {
-                nd.x = drag.startNodePos.x + dx;
-                nd.y = drag.startNodePos.y + dy;
-            }
-            if (drag.startPrevOff) {
-                const prev = pRec.nodes[drag.startPrevOff.index];
-                if (prev) {
-                    prev.x = drag.startPrevOff.x + dx;
-                    prev.y = drag.startPrevOff.y + dy;
+                pp.leftWidth = res.leftWidth;
+                pp.rightWidth = res.rightWidth;
+                pp.angleDeg = res.angleDeg;
+                if (drag.skeletonNodeIndex !== null) {
+                    moveSkeletonNode(res.centerDeltaX, res.centerDeltaY);
+                }
+                pp.lastPos = [
+                    drag.startHandle.cx + res.centerDeltaX,
+                    drag.startHandle.cy + res.centerDeltaY
+                ];
+            } else if (e.altKey) {
+                const res = computeCenterTripletShift(
+                    drag.startHandle,
+                    glyphX,
+                    glyphY
+                );
+                pp.leftWidth = res.leftWidth;
+                pp.rightWidth = res.rightWidth;
+                if (drag.skeletonNodeIndex !== null) {
+                    moveSkeletonNode(res.centerDeltaX, res.centerDeltaY);
+                }
+                pp.lastPos = [
+                    drag.startHandle.cx + res.centerDeltaX,
+                    drag.startHandle.cy + res.centerDeltaY
+                ];
+            } else {
+                const scale = Math.max(
+                    0.05,
+                    this.glyphCanvas.viewportManager?.scale || 1
+                );
+                const hit = findNearestSkeletonPoint(
+                    pRec.nodes,
+                    closed,
+                    glyphX,
+                    glyphY,
+                    10 / scale
+                );
+                if (hit) {
+                    pp.segmentIndex = hit.segmentIndex;
+                    pp.t = hit.t;
+                    pp.lastPos = [hit.x, hit.y];
                 }
             }
-            if (drag.startNextOff) {
-                const next = pRec.nodes[drag.startNextOff.index];
-                if (next) {
-                    next.x = drag.startNextOff.x + dx;
-                    next.y = drag.startNextOff.y + dy;
-                }
-            }
-        };
 
-        if (drag.part === 'left' || drag.part === 'right') {
-            const res = computeOuterHandleDrag(
-                drag.startHandle,
-                drag.part,
-                glyphX,
-                glyphY,
-                {
-                    lockAngle: e.altKey,
-                    movesSkeletonCenter: drag.skeletonNodeIndex !== null
-                }
-            );
-            pp.leftWidth = res.leftWidth;
-            pp.rightWidth = res.rightWidth;
-            pp.angleDeg = res.angleDeg;
-            if (drag.skeletonNodeIndex !== null) {
-                moveSkeletonNode(res.centerDeltaX, res.centerDeltaY);
-            }
-            pp.lastPos = [
-                drag.startHandle.cx + res.centerDeltaX,
-                drag.startHandle.cy + res.centerDeltaY
-            ];
-        } else if (e.altKey) {
-            const res = computeCenterTripletShift(
-                drag.startHandle,
-                glyphX,
-                glyphY
-            );
-            pp.leftWidth = res.leftWidth;
-            pp.rightWidth = res.rightWidth;
-            if (drag.skeletonNodeIndex !== null) {
-                moveSkeletonNode(res.centerDeltaX, res.centerDeltaY);
-            }
-            pp.lastPos = [
-                drag.startHandle.cx + res.centerDeltaX,
-                drag.startHandle.cy + res.centerDeltaY
-            ];
-        } else {
-            const scale = Math.max(
-                0.05,
-                this.glyphCanvas.viewportManager?.scale || 1
-            );
-            const hit = findNearestSkeletonPoint(
-                pRec.nodes,
-                closed,
-                glyphX,
-                glyphY,
-                10 / scale
-            );
-            if (hit) {
-                pp.segmentIndex = hit.segmentIndex;
-                pp.t = hit.t;
-                pp.lastPos = [hit.x, hit.y];
-            }
+            this.writePenContourPoints(pRec, penData, closed, activePoints);
         }
 
-        const segCount = extractSkeletonSegments(pRec.nodes, closed).length;
-        pRec.format_specific = writePathPenDataToFormatSpecific(
-            pRec.format_specific,
-            {
-                version: 1,
-                defaultWidth: penData.defaultWidth,
-                segmentCount: segCount,
-                penPoints: activePoints
-            }
-        );
         const now = performance.now();
         if (now - this._lastPropertyPanelUpdateTime >= 100) {
             this._lastPropertyPanelUpdateTime = now;
@@ -16980,6 +16987,25 @@ export class OutlineEditor {
     private _penLiveCompileTimer: number | null = null;
     private _penLiveCompileInFlight = false;
     private _penLiveCompileDirty = false;
+    private _penLiveCompilePromise: Promise<void> | null = null;
+    private _penLiveCompileDidSave = false;
+    private _penCommitReconcileActive = false;
+    private cancelPenEditDragState(): { wasActive: boolean; didSave: boolean } {
+        const wasActive = Boolean(
+            this.activePenDrag || this.activePenThicknessDrag
+        );
+        const didSave = this._penLiveCompileDidSave;
+        this.activePenDrag = null;
+        this.activePenThicknessDrag = null;
+        this._penLiveCompileDirty = false;
+        this._penLiveCompileDidSave = false;
+        if (this._penLiveCompileTimer !== null) {
+            window.clearTimeout(this._penLiveCompileTimer);
+            this._penLiveCompileTimer = null;
+        }
+        this.liveDragEditFunnel.clearQueued();
+        return { wasActive, didSave };
+    }
     private schedulePenDragLiveCompile(): void {
         this._penLiveCompileDirty = true;
         if (
@@ -17006,8 +17032,9 @@ export class OutlineEditor {
                     ? parsed[parsed.length - 1]?.glyphName
                     : this.glyphCanvas.getCurrentGlyphName();
             const activeGlyphName = this.getAuthoringGlyphName(rawGlyphName);
-            void this.saveDrawingData('mouse-drag-outline')
+            const run = this.saveDrawingData('mouse-drag-outline')
                 .then(() => {
+                    this._penLiveCompileDidSave = true;
                     if (
                         (this.activePenDrag || this.activePenThicknessDrag) &&
                         activeGlyphName
@@ -17026,6 +17053,9 @@ export class OutlineEditor {
                 })
                 .finally(() => {
                     this._penLiveCompileInFlight = false;
+                    if (this._penLiveCompilePromise === run) {
+                        this._penLiveCompilePromise = null;
+                    }
                     if (
                         (this.activePenDrag || this.activePenThicknessDrag) &&
                         this._penLiveCompileDirty
@@ -17033,28 +17063,27 @@ export class OutlineEditor {
                         this.schedulePenDragLiveCompile();
                     }
                 });
+            this._penLiveCompilePromise = run;
         }, delay);
     }
-    private finishPenEditDrag(): void {
+    private async finishPenEditDrag(): Promise<void> {
         const drag = this.activePenDrag;
         const tDrag = this.activePenThicknessDrag;
-        this.activePenDrag = null;
-        this.activePenThicknessDrag = null;
-        this._penLiveCompileDirty = false;
-        if (this._penLiveCompileTimer !== null) {
-            window.clearTimeout(this._penLiveCompileTimer);
-            this._penLiveCompileTimer = null;
-        }
-        this.liveDragEditFunnel.clearQueued();
+        this.cancelPenEditDragState();
         this.glyphCanvas.updateCursorStyle();
-        if (drag?.moved) {
-            void this.commitPenMutation('Edit pen handle', 'pen-drag');
-        } else if (tDrag?.moved) {
-            void this.commitPenMutation(
-                'Adjust pen thickness',
-                'pen-thickness-drag'
-            );
+        if (drag?.moved || tDrag?.moved) {
+            try {
+                await this.commitPenMutation(
+                    drag?.moved ? 'Edit pen handle' : 'Adjust pen thickness',
+                    drag?.moved ? 'pen-drag' : 'pen-thickness-drag'
+                );
+            } finally {
+                fontManager.clearLiveDragPreview?.();
+                this.flushPendingRemoteRefreshAfterDrag();
+            }
         } else {
+            fontManager.clearLiveDragPreview?.();
+            this.flushPendingRemoteRefreshAfterDrag();
             this.glyphCanvas.updatePropertyPanel();
             this.glyphCanvas.render();
         }
@@ -17072,32 +17101,16 @@ export class OutlineEditor {
         if (!this.checkOutlineWriteAllowed('Delete pen point')) return;
         let removed = false;
         for (let ci = 0; ci < currentDrawingData.shapes.length; ci++) {
-            const pRec = this.getPenShapeRecord(currentDrawingData.shapes[ci]);
-            const penData = pRec ? readPathPenData(pRec.format_specific) : null;
-            if (!pRec || !penData) continue;
-            const closed = Boolean(pRec.closed);
-            const activePoints = resolveEffectivePenPoints(
-                pRec.nodes,
-                closed,
-                penData
+            const contour = this.readResolvedPenContour(
+                currentDrawingData.shapes[ci]
             );
+            if (!contour) continue;
+            const { pRec, penData, closed, activePoints } = contour;
             const filtered = activePoints.filter(
                 (pp) => !this.selectedPenPointIds.has(`${ci}:${pp.id}`)
             );
             if (filtered.length !== activePoints.length) {
-                const segCount = extractSkeletonSegments(
-                    pRec.nodes,
-                    closed
-                ).length;
-                pRec.format_specific = writePathPenDataToFormatSpecific(
-                    pRec.format_specific,
-                    {
-                        version: 1,
-                        defaultWidth: penData.defaultWidth,
-                        segmentCount: segCount,
-                        penPoints: filtered
-                    }
-                );
+                this.writePenContourPoints(pRec, penData, closed, filtered);
                 removed = true;
             }
         }
@@ -22166,7 +22179,14 @@ export class OutlineEditor {
         currentDrawingData: Babelfont.Layer,
         activeStoredDrawing: { width?: number; toJSON?: () => unknown }
     ): void {
-        if (!this.pendingRemoteRefreshAfterDrag || !this._dragType) return;
+        const effectiveDragType =
+            this._dragType ??
+            (this.activePenDrag ||
+            this.activePenThicknessDrag ||
+            this._penCommitReconcileActive
+                ? 'point'
+                : null);
+        if (!this.pendingRemoteRefreshAfterDrag || !effectiveDragType) return;
         const storedJson =
             typeof activeStoredDrawing.toJSON === 'function'
                 ? (activeStoredDrawing.toJSON() as Babelfont.Layer)
@@ -22177,17 +22197,18 @@ export class OutlineEditor {
                 : typeof activeStoredDrawing.width === 'number'
                   ? activeStoredDrawing.width
                   : null;
-        if (this._dragType !== 'sidebearing' && storedWidth !== null)
+        if (effectiveDragType !== 'sidebearing' && storedWidth !== null)
             currentDrawingData.width = storedWidth;
         if (
             storedJson &&
-            (((this._dragType === 'point' || this._dragType === 'component') &&
+            (((effectiveDragType === 'point' ||
+                effectiveDragType === 'component') &&
                 (this.selectedAnchors?.length ?? 0) === 0) ||
-                this._dragType === 'slide-point' ||
-                (this._dragType === 'sidebearing' &&
+                effectiveDragType === 'slide-point' ||
+                (effectiveDragType === 'sidebearing' &&
                     this.selectedSidebearingHandle?.side !== 'left') ||
-                this._dragType === 'guide' ||
-                (this._dragType === 'transform' &&
+                effectiveDragType === 'guide' ||
+                (effectiveDragType === 'transform' &&
                     (this.selectedAnchors?.length ?? 0) === 0))
         ) {
             currentDrawingData.anchors = Array.isArray(storedJson.anchors)
@@ -22196,14 +22217,14 @@ export class OutlineEditor {
         }
         if (
             storedJson &&
-            ((this._dragType === 'anchor' &&
+            ((effectiveDragType === 'anchor' &&
                 (this.selectedPoints?.length ?? 0) === 0 &&
                 (this.selectedComponents?.length ?? 0) === 0) ||
-                this._dragType === 'transient-anchor' ||
-                (this._dragType === 'sidebearing' &&
+                effectiveDragType === 'transient-anchor' ||
+                (effectiveDragType === 'sidebearing' &&
                     this.selectedSidebearingHandle?.side === 'right') ||
-                this._dragType === 'guide' ||
-                (this._dragType === 'transform' &&
+                effectiveDragType === 'guide' ||
+                (effectiveDragType === 'transform' &&
                     (this.selectedPoints?.length ?? 0) === 0 &&
                     (this.selectedComponents?.length ?? 0) === 0))
         ) {
@@ -22211,7 +22232,7 @@ export class OutlineEditor {
                 ? JSON.parse(JSON.stringify(storedJson.shapes))
                 : [];
         }
-        if (storedJson && this._dragType !== 'guide') {
+        if (storedJson && effectiveDragType !== 'guide') {
             currentDrawingData.guides = Array.isArray(storedJson.guides)
                 ? JSON.parse(JSON.stringify(storedJson.guides))
                 : [];

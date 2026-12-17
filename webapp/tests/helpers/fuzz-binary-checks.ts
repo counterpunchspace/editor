@@ -19,6 +19,9 @@ let cachedNodeWasmStrokeExpander:
     | null
     | undefined;
 
+const NODE_STROKE_EXPAND_LRU_MAX = 256;
+const nodeStrokeExpandCache = new Map<string, ModelPath[] | null>();
+
 function expandStrokedModelPathNode(path: ModelPath): ModelPath[] | null {
     const fs = path.format_specific as
         | Record<string, Record<string, unknown> | undefined>
@@ -41,28 +44,41 @@ function expandStrokedModelPathNode(path: ModelPath): ModelPath[] | null {
         }
     }
     if (!cachedNodeWasmStrokeExpander) return null;
+    const payloadJson = JSON.stringify([
+        {
+            nodes: (path.nodes ?? []).map((n) => ({
+                x: Number(n.x),
+                y: Number(n.y),
+                nodetype: String(n.nodetype ?? 'Line'),
+                ...(n.format_specific
+                    ? { format_specific: n.format_specific }
+                    : {})
+            })),
+            closed: Boolean(path.closed),
+            format_specific: path.format_specific
+        }
+    ]);
+    if (nodeStrokeExpandCache.has(payloadJson)) {
+        const hit = nodeStrokeExpandCache.get(payloadJson) ?? null;
+        nodeStrokeExpandCache.delete(payloadJson);
+        nodeStrokeExpandCache.set(payloadJson, hit);
+        return hit;
+    }
     try {
-        const raw = cachedNodeWasmStrokeExpander(
-            JSON.stringify([
-                {
-                    nodes: (path.nodes ?? []).map((n) => ({
-                        x: Number(n.x),
-                        y: Number(n.y),
-                        nodetype: String(n.nodetype ?? 'Line'),
-                        ...(n.format_specific
-                            ? { format_specific: n.format_specific }
-                            : {})
-                    })),
-                    closed: Boolean(path.closed),
-                    format_specific: path.format_specific
-                }
-            ]),
-            false
-        );
+        const raw = cachedNodeWasmStrokeExpander(payloadJson, false);
         const parsed = JSON.parse(raw);
-        return Array.isArray(parsed) && parsed.length > 0
-            ? (parsed as ModelPath[])
-            : null;
+        const result =
+            Array.isArray(parsed) && parsed.length > 0
+                ? (parsed as ModelPath[])
+                : null;
+        if (nodeStrokeExpandCache.size >= NODE_STROKE_EXPAND_LRU_MAX) {
+            const oldestKey = nodeStrokeExpandCache.keys().next().value;
+            if (oldestKey !== undefined) {
+                nodeStrokeExpandCache.delete(oldestKey);
+            }
+        }
+        nodeStrokeExpandCache.set(payloadJson, result);
+        return result;
     } catch {
         return null;
     }
@@ -126,6 +142,11 @@ export type RawFacts = {
     error?: string;
     /** SHA-256 (or FNV fallback) hex hash of the compiled TTF bytes. */
     binaryHash?: string;
+    /**
+     * When `knownBinaryHashes` matched `binaryHash` on a seed-cache hit (FS-18),
+     * `binary` is omitted (`null`) over CDP and Node reattaches it from its LRU.
+     */
+    cachedBinaryHash?: string;
     /** Lightweight per-window JS heap & WASM linear memory telemetry (MB). */
     memory?: { heapMb: number; wasmMb: number };
     model: {
@@ -514,6 +535,12 @@ export type CollectBinaryFactsOptions = {
         expectedJson: string;
         timeoutMs: number;
     };
+    /**
+     * Binary hashes whose `RawFacts['binary']` payload Node already holds in
+     * its LRU (FS-18); when a `reusedBinaryFromSeedCache` hit matches one,
+     * the page omits `binary` over CDP and returns `{ binary: null, cachedBinaryHash }`.
+     */
+    knownBinaryHashes?: string[];
 };
 
 /**
@@ -575,7 +602,8 @@ export async function collectBinaryFacts(
             readTiles,
             checkStateMachines,
             onlyStateMachines,
-            awaitEditingOutlinesMatch
+            awaitEditingOutlinesMatch,
+            knownBinaryHashes
         }) => {
             const w = window as any;
             const readWindowMemoryNow = (): {
@@ -1794,9 +1822,40 @@ export async function collectBinaryFacts(
                 }
                 return `fnv32:${inputBytes.length}:${(hash >>> 0).toString(16).padStart(8, '0')}`;
             };
-            const hashDocumentSet = async (
+            // FG-6 / FS-19: synchronous 64-bit dual-FNV-1a hashing for
+            // internal per-page SFNT LRU cache keys and `seedHash`
+            // (eliminating serial SubtleCrypto crypto-thread round-trips;
+            // `binaryHash` still uses SHA-256 via `hashBytes`).
+            const fnvSlice = (slice: Uint8Array | null): string => {
+                if (!slice || slice.byteLength === 0) {
+                    return '0:0';
+                }
+                let h1 = 2166136261;
+                let h2 = 0x811c9dc5 ^ slice.byteLength;
+                for (let i = 0; i < slice.byteLength; i += 1) {
+                    const b = slice[i];
+                    h1 ^= b;
+                    h1 = Math.imul(h1, 16777619);
+                    h2 ^= b + (i & 0xff);
+                    h2 = Math.imul(h2, 16777619);
+                }
+                return `${slice.byteLength}:${(h1 >>> 0).toString(16)}:${(h2 >>> 0).toString(16)}`;
+            };
+            const fnvString = (text: string): string => {
+                let h1 = 2166136261;
+                let h2 = 0x811c9dc5 ^ text.length;
+                for (let i = 0; i < text.length; i += 1) {
+                    const c = text.charCodeAt(i);
+                    h1 ^= c;
+                    h1 = Math.imul(h1, 16777619);
+                    h2 ^= c + (i & 0xff);
+                    h2 = Math.imul(h2, 16777619);
+                }
+                return `${text.length}:${(h1 >>> 0).toString(16)}:${(h2 >>> 0).toString(16)}`;
+            };
+            const hashDocumentSet = (
                 docs: Array<{ documentId: string; bytes: Uint8Array }> | null
-            ): Promise<string | null> => {
+            ): string | null => {
                 if (!Array.isArray(docs) || docs.length === 0) {
                     return null;
                 }
@@ -1812,19 +1871,16 @@ export async function collectBinaryFacts(
                           ? 1
                           : 0
                 );
-                const shardHashes = await Promise.all(
-                    sorted.map(async (doc) => {
-                        let digest = shardCache.get(doc.bytes);
-                        if (digest === undefined) {
-                            digest = await hashBytes(doc.bytes);
-                            shardCache.set(doc.bytes, digest);
-                        }
-                        return `${doc.documentId}\0${doc.bytes.byteLength}:${digest}\n`;
-                    })
-                );
-                return hashBytes(
-                    new TextEncoder().encode(shardHashes.join(''))
-                );
+                let combined = '';
+                for (const doc of sorted) {
+                    let digest = shardCache.get(doc.bytes);
+                    if (digest === undefined) {
+                        digest = fnvSlice(doc.bytes);
+                        shardCache.set(doc.bytes, digest);
+                    }
+                    combined += `${doc.documentId}\0${doc.bytes.byteLength}:${digest}\n`;
+                }
+                return `fnv64:${fnvString(combined)}`;
             };
             const readOverviewTiles = async (): Promise<
                 | {
@@ -2704,7 +2760,7 @@ export async function collectBinaryFacts(
                     w.fontManager?.buildWorkerSeedDocumentSet?.({
                         copyBytes: false
                     }) ?? null;
-                const seedHash = await hashDocumentSet(documents);
+                const seedHash = hashDocumentSet(documents);
                 return {
                     ...empty,
                     compiledOutlines: {
@@ -3051,11 +3107,9 @@ export async function collectBinaryFacts(
                             w.fontManager.buildWorkerSeedDocumentSet({
                                 copyBytes: false
                             });
-                        const seedHashPromise = hashDocumentSet(documents);
-                        const [seedHash, tiles] = await Promise.all([
-                            seedHashPromise,
-                            tilesPromise ?? startTilesPromise()
-                        ]);
+                        const seedHash = hashDocumentSet(documents);
+                        const tiles = await (tilesPromise ??
+                            startTilesPromise());
                         if (!editingOutlines) {
                             w.__fuzzLastShapedEditingFont = null;
                             return {
@@ -3129,7 +3183,7 @@ export async function collectBinaryFacts(
                     const documents = w.fontManager.buildWorkerSeedDocumentSet({
                         copyBytes: false
                     });
-                    const seedHash = await hashDocumentSet(documents);
+                    const seedHash = hashDocumentSet(documents);
                     const freshOutlinesKey = JSON.stringify([
                         readOutlines.text,
                         readOutlines.location
@@ -3277,7 +3331,7 @@ export async function collectBinaryFacts(
                             w.fontManager.buildWorkerSeedDocumentSet({
                                 copyBytes: false
                             });
-                        seedHash = await hashDocumentSet(documents);
+                        seedHash = hashDocumentSet(documents);
                         const seedHit = lookupFreshBySeedHash(seedHash);
                         if (seedHit?.bytes instanceof Uint8Array) {
                             bytes = seedHit.bytes;
@@ -4127,10 +4181,19 @@ export async function collectBinaryFacts(
                     await binaryHashPromise;
                 }
                 const tiles = await tilesPromise;
+                const nodeKnowsBinary =
+                    typeof binaryHash === 'string' &&
+                    Array.isArray(knownBinaryHashes) &&
+                    knownBinaryHashes.includes(binaryHash);
                 return {
                     binaryHash,
                     model,
-                    binary: reusedBinaryFromSeedCache,
+                    binary: nodeKnowsBinary
+                        ? null
+                        : reusedBinaryFromSeedCache,
+                    ...(nodeKnowsBinary
+                        ? { cachedBinaryHash: binaryHash }
+                        : {}),
                     ...(compiledOutlines ? { compiledOutlines } : {}),
                     ...(composites ? { composites } : {}),
                     ...(tiles ? { tiles } : {}),
@@ -4200,37 +4263,6 @@ export async function collectBinaryFacts(
                 }
                 return map;
             })();
-            // FG-6: synchronous 64-bit dual-FNV-1a hashing for internal
-            // per-page SFNT LRU cache keys (eliminating 7 serial SubtleCrypto
-            // crypto-thread round-trips per step; `binaryHash` and `seedHash`
-            // still use SHA-256 via `hashBytes`).
-            const fnvSlice = (slice: Uint8Array | null): string => {
-                if (!slice || slice.byteLength === 0) {
-                    return '0:0';
-                }
-                let h1 = 2166136261;
-                let h2 = 0x811c9dc5 ^ slice.byteLength;
-                for (let i = 0; i < slice.byteLength; i += 1) {
-                    const b = slice[i];
-                    h1 ^= b;
-                    h1 = Math.imul(h1, 16777619);
-                    h2 ^= b + (i & 0xff);
-                    h2 = Math.imul(h2, 16777619);
-                }
-                return `${slice.byteLength}:${(h1 >>> 0).toString(16)}:${(h2 >>> 0).toString(16)}`;
-            };
-            const fnvString = (text: string): string => {
-                let h1 = 2166136261;
-                let h2 = 0x811c9dc5 ^ text.length;
-                for (let i = 0; i < text.length; i += 1) {
-                    const c = text.charCodeAt(i);
-                    h1 ^= c;
-                    h1 = Math.imul(h1, 16777619);
-                    h2 ^= c + (i & 0xff);
-                    h2 = Math.imul(h2, 16777619);
-                }
-                return `${text.length}:${(h1 >>> 0).toString(16)}:${(h2 >>> 0).toString(16)}`;
-            };
             const tableSliceHashByTag = new Map<string, string>();
             const getTableSliceHash = (tag: string): string | null => {
                 if (!sfntTableSlices) {
@@ -5670,7 +5702,8 @@ export async function collectBinaryFacts(
             checkStateMachines: options?.checkStateMachines ?? null,
             onlyStateMachines: options?.onlyStateMachines ?? null,
             awaitEditingOutlinesMatch:
-                options?.awaitEditingOutlinesMatch ?? null
+                options?.awaitEditingOutlinesMatch ?? null,
+            knownBinaryHashes: options?.knownBinaryHashes ?? null
         }
     ) as Promise<RawFacts>;
 }
@@ -5923,8 +5956,17 @@ export function modelContours(paths: ModelPath[]): ContourSummary[] {
     return result;
 }
 
+const SVG_CONTOURS_LRU_MAX = 4096;
+const svgContoursCache = new Map<string, ContourSummary[]>();
+
 /** Contours of an SVG path from HarfBuzz (M, L, Q, C, Z). */
 export function svgContours(path: string): ContourSummary[] {
+    const cached = svgContoursCache.get(path);
+    if (cached !== undefined) {
+        svgContoursCache.delete(path);
+        svgContoursCache.set(path, cached);
+        return cached.slice();
+    }
     const result: ContourSummary[] = [];
     const tokens = path.match(/[MLQCZ]|-?\d*\.?\d+(?:e-?\d+)?/gi) ?? [];
     let index = 0;
@@ -5967,7 +6009,14 @@ export function svgContours(path: string): ContourSummary[] {
         }
     }
     if (segments.length) close();
-    return result;
+    if (svgContoursCache.size >= SVG_CONTOURS_LRU_MAX) {
+        const oldestKey = svgContoursCache.keys().next().value;
+        if (oldestKey !== undefined) {
+            svgContoursCache.delete(oldestKey);
+        }
+    }
+    svgContoursCache.set(path, result);
+    return result.slice();
 }
 
 const BOUNDS_TOLERANCE = 2;

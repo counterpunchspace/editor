@@ -1538,70 +1538,81 @@ pub fn expand_stroked_path_with_options(
     path: &Path,
     remove_overlaps: bool,
 ) -> Result<Option<Vec<Path>>, BabelfontError> {
-    if let Some(pen_contours) = crate::pen::expand_pen_path(path) {
-        return Ok(Some(pen_contours));
-    }
-    // In Glyphs 4, `path.attr.strokeWidth > 0` (`Kontur`) is the master switch
-    // and base stroke; `penPoints` are local overrides on top of it.
-    let Some(settings) = stroke_settings(path) else {
-        return Ok(None);
-    };
-    let has_pen_pts = path_has_pen_points(path);
-
-    if path.nodes.is_empty() {
-        return Ok(Some(Vec::new()));
-    }
-
-    // Single-node or zero-length path -> dot / ellipse.
-    let is_point = path.nodes.len() == 1
-        || (path.nodes.len() == 2
-            && (path.nodes[0].x - path.nodes[1].x).hypot(path.nodes[0].y - path.nodes[1].y) < 1e-4);
-    if is_point {
-        let center = Point::new(path.nodes[0].x, path.nodes[0].y);
-        let bp = ellipse_bezpath(center, settings.width * 0.5, settings.height * 0.5);
-        return Ok(Some(vec![Path::from(bp)]));
-    }
-
-    let mut skeleton = path.to_kurbo()?;
-
-    let contours = if has_pen_pts {
-        // Variable-width / calligraphic Glyphs 4 penPoints path:
-        stroke_with_pen_points(path, &skeleton, settings)
+    let contours = if let Some(pen_contours) = crate::pen::expand_pen_path(path) {
+        if !remove_overlaps {
+            return Ok(Some(pen_contours));
+        }
+        // CW-169: When `remove_overlaps` is requested for a pen path, convert contours
+        // to kurbo and fall through to the shared `linesweeper` union pass below.
+        let mut bezs = Vec::with_capacity(pen_contours.len());
+        for p in &pen_contours {
+            bezs.push(p.to_kurbo()?);
+        }
+        bezs
     } else {
-        // Apply anisotropic scaling if strokeHeight != strokeWidth.
-        let aniso = (settings.height - settings.width).abs() > 1e-4;
-        let y_scale = settings.width / settings.height;
-        if aniso {
-            skeleton.apply_affine(Affine::scale_non_uniform(1.0, y_scale));
+        // In Glyphs 4, `path.attr.strokeWidth > 0` (`Kontur`) is the master switch
+        // and base stroke; `penPoints` are local overrides on top of it.
+        let Some(settings) = stroke_settings(path) else {
+            return Ok(None);
+        };
+        let has_pen_pts = path_has_pen_points(path);
+
+        if path.nodes.is_empty() {
+            return Ok(Some(Vec::new()));
         }
 
-        // Handle Glyphs inscribed round cap (cap == 2): pulls endpoint back by r - 2.
-        if !path.closed {
-            let r = settings.width * 0.5;
-            let trim_s = if settings.cap_start == GlyphsCap::RoundInscribed {
-                (r - 2.0).max(0.0)
-            } else {
-                0.0
-            };
-            let trim_e = if settings.cap_end == GlyphsCap::RoundInscribed {
-                (r - 2.0).max(0.0)
-            } else {
-                0.0
-            };
-            if trim_s > 0.0 || trim_e > 0.0 {
-                skeleton = trim_open_endpoints(&skeleton, trim_s, trim_e);
+        // Single-node or zero-length path -> dot / ellipse.
+        let is_point = path.nodes.len() == 1
+            || (path.nodes.len() == 2
+                && (path.nodes[0].x - path.nodes[1].x).hypot(path.nodes[0].y - path.nodes[1].y)
+                    < 1e-4);
+        if is_point {
+            let center = Point::new(path.nodes[0].x, path.nodes[0].y);
+            let bp = ellipse_bezpath(center, settings.width * 0.5, settings.height * 0.5);
+            return Ok(Some(vec![Path::from(bp)]));
+        }
+
+        let mut skeleton = path.to_kurbo()?;
+
+        if has_pen_pts {
+            // Variable-width / calligraphic Glyphs 4 penPoints path:
+            stroke_with_pen_points(path, &skeleton, settings)
+        } else {
+            // Apply anisotropic scaling if strokeHeight != strokeWidth.
+            let aniso = (settings.height - settings.width).abs() > 1e-4;
+            let y_scale = settings.width / settings.height;
+            if aniso {
+                skeleton.apply_affine(Affine::scale_non_uniform(1.0, y_scale));
             }
-        }
 
-        let mut contours = stroke_deterministic(&skeleton, settings, path.closed);
-
-        if aniso {
-            let inv = Affine::scale_non_uniform(1.0, 1.0 / y_scale);
-            for c in &mut contours {
-                c.apply_affine(inv);
+            // Handle Glyphs inscribed round cap (cap == 2): pulls endpoint back by r - 2.
+            if !path.closed {
+                let r = settings.width * 0.5;
+                let trim_s = if settings.cap_start == GlyphsCap::RoundInscribed {
+                    (r - 2.0).max(0.0)
+                } else {
+                    0.0
+                };
+                let trim_e = if settings.cap_end == GlyphsCap::RoundInscribed {
+                    (r - 2.0).max(0.0)
+                } else {
+                    0.0
+                };
+                if trim_s > 0.0 || trim_e > 0.0 {
+                    skeleton = trim_open_endpoints(&skeleton, trim_s, trim_e);
+                }
             }
+
+            let mut contours = stroke_deterministic(&skeleton, settings, path.closed);
+
+            if aniso {
+                let inv = Affine::scale_non_uniform(1.0, 1.0 / y_scale);
+                for c in &mut contours {
+                    c.apply_affine(inv);
+                }
+            }
+            contours
         }
-        contours
     };
 
     if !remove_overlaps {
@@ -2353,5 +2364,36 @@ mod tests {
         assert!(bbox.x0.is_finite() && bbox.x1.is_finite() && bbox.y0.is_finite() && bbox.y1.is_finite());
         // Corner join at (200, 0) must stay near [180..220, -25..25], not jump back to (0, 0).
         assert!(bbox.x1 > 210.0 && bbox.y1 > 195.0, "unexpected bbox: {bbox:?}");
+    }
+
+    #[test]
+    fn cw169_expand_pen_path_with_remove_overlaps_unions_self_intersection() {
+        // Self-crossing figure-8 open pen path: with `remove_overlaps = true`,
+        // `linesweeper` runs and produces clean closed non-empty contours.
+        let mut p = Path {
+            nodes: vec![
+                Node { x: 0.0, y: 0.0, nodetype: NodeType::Move, smooth: false, id: None, format_specific: Default::default() },
+                Node { x: 200.0, y: 200.0, nodetype: NodeType::Line, smooth: false, id: None, format_specific: Default::default() },
+                Node { x: 200.0, y: 0.0, nodetype: NodeType::Line, smooth: false, id: None, format_specific: Default::default() },
+                Node { x: 0.0, y: 200.0, nodetype: NodeType::Line, smooth: false, id: None, format_specific: Default::default() },
+            ],
+            closed: false,
+            ..Default::default()
+        };
+        p.format_specific.insert(
+            "com.counterpunch.pen".to_string(),
+            json!({ "defaultWidth": 40.0 }),
+        );
+        let raw = expand_stroked_path_with_options(&p, false).unwrap().unwrap();
+        let unioned = expand_stroked_path_with_options(&p, true).unwrap().unwrap();
+        assert!(!raw.is_empty());
+        assert!(!unioned.is_empty());
+        assert!(unioned.iter().all(|c| c.closed && !c.nodes.is_empty()));
+        // Self-crossing loop creates an inner hole contour after linesweeper union
+        // (whereas raw expansion returns a single self-intersecting contour).
+        assert!(
+            unioned.len() > raw.len() || unioned[0].nodes.len() != raw[0].nodes.len(),
+            "CW-169: remove_overlaps=true must run linesweeper union on pen contours"
+        );
     }
 }

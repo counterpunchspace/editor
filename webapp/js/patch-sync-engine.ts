@@ -4595,7 +4595,8 @@ export class PatchSyncEngine {
             this._teardownGlyphShard(glyphId);
             return true;
         }
-        const bytes = this._encodeDocCached(doc);
+        const bytes =
+            this._encodedDocCache.get(doc) ?? Y.encodeStateAsUpdate(doc);
         if (doc.hasNoPendingState()) this._verifiedDormantStates.add(bytes);
         const checkpoint =
             this._documentCheckpoints.get(doc) ?? entry.checkpointSha256;
@@ -11199,6 +11200,20 @@ export class PatchSyncEngine {
         this._resetOutermostTransactionState();
         if (closing.restoreModelOnAbort)
             this._restoreFontJsonFromCommittedYDoc(closing);
+    }
+    /** Re-project committed Y.Doc state for `glyphNames` back into the live model (CT-85). */
+    restoreGlyphsFromYDoc(glyphNames: Iterable<string>): void {
+        if (!this._docView() || this.yDoc.getMap('font').size === 0) return;
+        this._isSyncing = true;
+        try {
+            for (const glyphName of glyphNames) {
+                if (typeof glyphName === 'string' && glyphName.length > 0) {
+                    this._patchGlyphFromYDoc(glyphName);
+                }
+            }
+        } finally {
+            this._isSyncing = false;
+        }
     }
     private _restoreFontJsonFromCommittedYDoc(
         closing: PatchSyncTransactionPayload

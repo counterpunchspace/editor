@@ -1197,17 +1197,6 @@ impl RustDoc {
         self.bump_topology_revision();
     }
 
-    /// CW-74: Complete a glyph slot replacement prepared by `prepare_glyph_slot_replace`.
-    pub fn finish_glyph_slot_replace(
-        &mut self,
-        i: usize,
-        prev_rev: u64,
-        old_name: Option<SmolStr>,
-        value: Value,
-    ) -> bool {
-        self.finish_glyph_slot_replace_inner(i, prev_rev, old_name, GlyphSlot::from_value(value))
-    }
-
     /// CW-87: Complete a glyph slot replacement with pre-extracted `FormatSpecific`.
     pub fn finish_glyph_slot_replace_with_fs(
         &mut self,
@@ -1222,16 +1211,6 @@ impl RustDoc {
     ) -> bool {
         let slot =
             GlyphSlot::from_value_with_fs(value, glyph_fs, layer_fs, has_glyph_fs, layer_has_fs);
-        self.finish_glyph_slot_replace_inner(i, prev_rev, old_name, slot)
-    }
-
-    fn finish_glyph_slot_replace_inner(
-        &mut self,
-        i: usize,
-        prev_rev: u64,
-        old_name: Option<SmolStr>,
-        slot: GlyphSlot,
-    ) -> bool {
         if i >= self.glyphs.len() {
             return false;
         }
@@ -1324,36 +1303,6 @@ impl RustDoc {
             }
         }
         Some((prev_rev, layer_idx, has_non_compile))
-    }
-
-    /// CW-87: Release `cached_shared`'s `Arc` ref and swap `layers[layer_idx]` to a tiny
-    /// default `babelfont::Layer` BEFORE reading the drawing from `yrs::Doc`, so the old
-    /// layer's `format_specific` and geometry are freed before allocating the new one.
-    pub fn prepare_glyph_layer_replace(
-        &mut self,
-        glyph_idx: usize,
-        drawing_id: &str,
-    ) -> Option<(u64, usize)> {
-        let layer_idx = match self.glyphs.get(glyph_idx)? {
-            GlyphSlot::Typed(t) => t
-                .glyph
-                .layers
-                .iter()
-                .position(|l| l.id.as_deref() == Some(drawing_id))?,
-            GlyphSlot::Raw(_) => return None,
-        };
-        let prev_rev = self.revision;
-        self.detach_cached_shared_glyph(prev_rev, glyph_idx, true);
-        if let GlyphSlot::Typed(t) = &mut self.glyphs[glyph_idx] {
-            // CW-149: Avoid `Arc::make_mut` cloning 600+ `format_specific` keys when
-            // `SHARED_ACTIVE_FONT` still holds a ref to the old `Arc<Glyph>`.
-            if let Some(g_mut) = Arc::get_mut(&mut t.glyph) {
-                g_mut.layers[layer_idx] = babelfont::Layer::default();
-            } else {
-                t.glyph = Arc::new(clone_glyph_replacing_layer_with_default(&t.glyph, layer_idx));
-            }
-        }
-        Some((prev_rev, layer_idx))
     }
 
     /// CW-148 / CW-154: Attach Phase-2 `format_specific` maps directly onto `glyphs[glyph_idx]`
@@ -6741,7 +6690,7 @@ mod tests {
             "old glyph Arc should be released before allocating replacement"
         );
 
-        assert!(doc.finish_glyph_slot_replace(
+        assert!(doc.finish_glyph_slot_replace_with_fs(
             0,
             prev_rev,
             old_name,
@@ -6754,7 +6703,11 @@ mod tests {
                     "master": {"type": "DefaultForMaster", "master": "M1"},
                     "shapes": []
                 }]
-            })
+            }),
+            None,
+            Vec::new(),
+            false,
+            vec![false],
         ));
         // cached_shared must still be warm at doc.revision!
         assert_eq!(doc.cached_shared.as_ref().map(|(r, _)| *r), Some(doc.revision));
@@ -6936,7 +6889,9 @@ mod tests {
             Some(yrs::types::Value::YMap(m)) => m,
             _ => panic!("expected M1 drawing map"),
         };
-        let (prev_rev, l_idx) = doc.prepare_glyph_layer_replace(0, "M1").unwrap();
+        let (prev_rev, l_idx, _) = doc
+            .prepare_glyph_layer_replace_preserving_compile_keys(0, "M1")
+            .unwrap();
         let mut t3 = Vec::new();
         let (d_val, d_fs_map, d_has_fs) =
             crate::ydoc_read::from_ydrawing_map_without_fs(&txn, &drawing_map, Some("A"), &mut t3)

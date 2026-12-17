@@ -787,6 +787,54 @@ export interface OuterHandleDragResult {
     angleDeg: number;
 }
 
+function rotateUnitNormal(
+    nx: number,
+    ny: number,
+    angleDeg: number
+): [number, number] {
+    const rad = (angleDeg * Math.PI) / 180;
+    const c = Math.cos(rad);
+    const s = Math.sin(rad);
+    return [nx * c - ny * s, nx * s + ny * c];
+}
+
+function clampedPenAngleDeg(
+    nx: number,
+    ny: number,
+    ux: number,
+    uy: number
+): number {
+    const angleDeg =
+        (Math.atan2(nx * uy - ny * ux, nx * ux + ny * uy) * 180) / Math.PI;
+    return Math.max(-MAX_PEN_ANGLE_DEG, Math.min(MAX_PEN_ANGLE_DEG, angleDeg));
+}
+
+function buildCenteredOuterDragResult(
+    startHandle: PenEvaluatedHandle,
+    side: 'left' | 'right',
+    pinnedX: number,
+    pinnedY: number,
+    dirX: number,
+    dirY: number,
+    span: number,
+    centerFrac: number,
+    angleDeg: number
+): OuterHandleDragResult {
+    const newCenterX = pinnedX + dirX * (span * centerFrac);
+    const newCenterY = pinnedY + dirY * (span * centerFrac);
+    const newLeft =
+        side === 'left' ? span * (1 - centerFrac) : span * centerFrac;
+    const newRight =
+        side === 'left' ? span * centerFrac : span * (1 - centerFrac);
+    return {
+        centerDeltaX: newCenterX - startHandle.cx,
+        centerDeltaY: newCenterY - startHandle.cy,
+        leftWidth: Math.max(0, newLeft),
+        rightWidth: Math.max(0, newRight),
+        angleDeg
+    };
+}
+
 export function computeOuterHandleDrag(
     startHandle: PenEvaluatedHandle,
     side: 'left' | 'right',
@@ -806,14 +854,14 @@ export function computeOuterHandleDrag(
             ? startHandle.rightWidth / totalStart
             : startHandle.leftWidth / totalStart;
 
-    const rad0 = (startHandle.angleDeg * Math.PI) / 180;
-    const cos0 = Math.cos(rad0);
-    const sin0 = Math.sin(rad0);
-    const u0x = startHandle.nx * cos0 - startHandle.ny * sin0;
-    const u0y = startHandle.nx * sin0 + startHandle.ny * cos0;
+    const [u0x, u0y] = rotateUnitNormal(
+        startHandle.nx,
+        startHandle.ny,
+        startHandle.angleDeg
+    );
+    const sign = side === 'left' ? 1 : -1;
 
     if (options.lockAngle) {
-        const sign = side === 'left' ? 1 : -1;
         const dirX = u0x * sign;
         const dirY = u0y * sign;
         const span = Math.max(
@@ -822,19 +870,17 @@ export function computeOuterHandleDrag(
         );
 
         if (options.movesSkeletonCenter) {
-            const newCenterX = pinnedX + dirX * (span * centerFrac);
-            const newCenterY = pinnedY + dirY * (span * centerFrac);
-            const newLeft =
-                side === 'left' ? span * (1 - centerFrac) : span * centerFrac;
-            const newRight =
-                side === 'left' ? span * centerFrac : span * (1 - centerFrac);
-            return {
-                centerDeltaX: newCenterX - startHandle.cx,
-                centerDeltaY: newCenterY - startHandle.cy,
-                leftWidth: Math.max(0, newLeft),
-                rightWidth: Math.max(0, newRight),
-                angleDeg: startHandle.angleDeg
-            };
+            return buildCenteredOuterDragResult(
+                startHandle,
+                side,
+                pinnedX,
+                pinnedY,
+                dirX,
+                dirY,
+                span,
+                centerFrac,
+                startHandle.angleDeg
+            );
         }
         const draggedWidth = Math.max(
             0,
@@ -864,40 +910,30 @@ export function computeOuterHandleDrag(
         };
     }
 
-    const sign = side === 'left' ? 1 : -1;
-    const ux = (vx / span) * sign;
-    const uy = (vy / span) * sign;
-
-    const dot = startHandle.nx * ux + startHandle.ny * uy;
-    const cross = startHandle.nx * uy - startHandle.ny * ux;
-    let angleDeg = (Math.atan2(cross, dot) * 180) / Math.PI;
-    angleDeg = Math.max(
-        -MAX_PEN_ANGLE_DEG,
-        Math.min(MAX_PEN_ANGLE_DEG, angleDeg)
+    const angleDeg = clampedPenAngleDeg(
+        startHandle.nx,
+        startHandle.ny,
+        (vx / span) * sign,
+        (vy / span) * sign
+    );
+    const [clampedUx, clampedUy] = rotateUnitNormal(
+        startHandle.nx,
+        startHandle.ny,
+        angleDeg
     );
 
-    const rad = (angleDeg * Math.PI) / 180;
-    const c = Math.cos(rad);
-    const s = Math.sin(rad);
-    const clampedUx = startHandle.nx * c - startHandle.ny * s;
-    const clampedUy = startHandle.nx * s + startHandle.ny * c;
-
     if (options.movesSkeletonCenter) {
-        const dirX = clampedUx * sign;
-        const dirY = clampedUy * sign;
-        const newCenterX = pinnedX + dirX * (span * centerFrac);
-        const newCenterY = pinnedY + dirY * (span * centerFrac);
-        const newLeft =
-            side === 'left' ? span * (1 - centerFrac) : span * centerFrac;
-        const newRight =
-            side === 'left' ? span * centerFrac : span * (1 - centerFrac);
-        return {
-            centerDeltaX: newCenterX - startHandle.cx,
-            centerDeltaY: newCenterY - startHandle.cy,
-            leftWidth: Math.max(0, newLeft),
-            rightWidth: Math.max(0, newRight),
+        return buildCenteredOuterDragResult(
+            startHandle,
+            side,
+            pinnedX,
+            pinnedY,
+            clampedUx * sign,
+            clampedUy * sign,
+            span,
+            centerFrac,
             angleDeg
-        };
+        );
     }
 
     const cxVecX = pointerX - startHandle.cx;
@@ -905,14 +941,11 @@ export function computeOuterHandleDrag(
     const draggedDist = Math.max(0, Math.hypot(cxVecX, cxVecY));
     const uxFree = draggedDist > 1e-4 ? (cxVecX / draggedDist) * sign : u0x;
     const uyFree = draggedDist > 1e-4 ? (cxVecY / draggedDist) * sign : u0y;
-    const dotFree = startHandle.nx * uxFree + startHandle.ny * uyFree;
-    const crossFree = startHandle.nx * uyFree - startHandle.ny * uxFree;
-    const angleFree = Math.max(
-        -MAX_PEN_ANGLE_DEG,
-        Math.min(
-            MAX_PEN_ANGLE_DEG,
-            (Math.atan2(crossFree, dotFree) * 180) / Math.PI
-        )
+    const angleFree = clampedPenAngleDeg(
+        startHandle.nx,
+        startHandle.ny,
+        uxFree,
+        uyFree
     );
     return {
         centerDeltaX: 0,
@@ -933,11 +966,11 @@ export function computeCenterTripletShift(
     leftWidth: number;
     rightWidth: number;
 } {
-    const rad = (startHandle.angleDeg * Math.PI) / 180;
-    const c = Math.cos(rad);
-    const s = Math.sin(rad);
-    const ux = startHandle.nx * c - startHandle.ny * s;
-    const uy = startHandle.nx * s + startHandle.ny * c;
+    const [ux, uy] = rotateUnitNormal(
+        startHandle.nx,
+        startHandle.ny,
+        startHandle.angleDeg
+    );
 
     const proj =
         (pointerX - startHandle.cx) * ux + (pointerY - startHandle.cy) * uy;
@@ -974,11 +1007,11 @@ export function computePenThicknessAdjust(
     deltaX: number,
     deltaY: number
 ): PenThicknessAdjustResult {
-    const rad0 = (startHandle.angleDeg * Math.PI) / 180;
-    const c0 = Math.cos(rad0);
-    const s0 = Math.sin(rad0);
-    const dx0 = startHandle.nx * c0 - startHandle.ny * s0;
-    const dy0 = startHandle.nx * s0 + startHandle.ny * c0;
+    const [dx0, dy0] = rotateUnitNormal(
+        startHandle.nx,
+        startHandle.ny,
+        startHandle.angleDeg
+    );
 
     const total0 = Math.max(0, startHandle.leftWidth + startHandle.rightWidth);
     const fracL = total0 > 1e-4 ? startHandle.leftWidth / total0 : 0.5;
@@ -992,13 +1025,7 @@ export function computePenThicknessAdjust(
 
     const ux = newTotal > 1e-6 ? vx / newTotal : dx0;
     const uy = newTotal > 1e-6 ? vy / newTotal : dy0;
-    const dot = startHandle.nx * ux + startHandle.ny * uy;
-    const cross = startHandle.nx * uy - startHandle.ny * ux;
-    const rawAngleDeg = (Math.atan2(cross, dot) * 180) / Math.PI;
-    const angleDeg = Math.max(
-        -MAX_PEN_ANGLE_DEG,
-        Math.min(MAX_PEN_ANGLE_DEG, rawAngleDeg)
-    );
+    const angleDeg = clampedPenAngleDeg(startHandle.nx, startHandle.ny, ux, uy);
 
     return {
         leftWidth: newTotal * fracL,
