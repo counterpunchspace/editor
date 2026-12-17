@@ -31091,12 +31091,9 @@ test.describe('cloud collaboration fuzz', () => {
                             }
                         );
                         try {
-                            const part = font.addGlyph('m.cw152_part', {
-                                exported: false
-                            });
-                            const g = font.addGlyph('m.cw144', {
-                                exported: true
-                            });
+                            const part = font.addGlyph('m.cw152_part', 'Base');
+                            if (part) part.exported = false;
+                            const g = font.addGlyph('m.cw144', 'Base');
                             for (const stId of ['M1', 'M2']) {
                                 const pd = part?.findDrawingByStationId?.(stId);
                                 if (pd) {
@@ -31124,6 +31121,7 @@ test.describe('cloud collaboration fuzz', () => {
                             bridge.endTransaction();
                         }
                         await bridge.waitForPendingCloudCommits?.();
+                        w.fontManager?.clearEditingCompileContext?.();
                         await w.fontManager?.recompileEditingFont?.();
                         const afterAdd = shapeM();
                         const readGlyphOutline = (name: string): string => {
