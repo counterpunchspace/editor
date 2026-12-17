@@ -29294,6 +29294,9 @@ test.describe('cloud collaboration fuzz', () => {
                     const glyph = w.currentFontModel?.findGlyph?.(gName);
                     const d1 = glyph?.findDrawingByStationId?.('M1');
                     if (!d1) return null;
+                    const strokeIdx = (d1.paths ?? []).findIndex(
+                        (p: any) => p.stroke?.width != null
+                    );
                     w.patchSyncEngine.beginTransaction('Expand strokes', gName, {
                         compileChangeSource: 'outline',
                         compileEditType: 'outline'
@@ -29305,7 +29308,11 @@ test.describe('cloud collaboration fuzz', () => {
                     }
                     await w.patchSyncEngine.waitForPendingCloudCommits?.();
                     const expandedPaths = d1.paths ?? [];
-                    const startNodes = expandedPaths
+                    const expandedStrokePaths =
+                        strokeIdx >= 0
+                            ? expandedPaths.slice(strokeIdx)
+                            : expandedPaths;
+                    const startNodes = expandedStrokePaths
                         .flatMap((p: any) => p.nodes ?? [])
                         .filter(
                             (n: any) =>
