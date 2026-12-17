@@ -30199,6 +30199,29 @@ test.describe('cloud collaboration fuzz', () => {
                     const w = window as any;
                     const font = w.currentFontModel;
                     const bridge = w.patchSyncEngine;
+                    // FH-58b: Random steps may have set m/n/p/q exported=false, which drops
+                    // them from compiled GSUB; ensure all four are exported before FH-58.
+                    const unexportedRangeGlyphs = ['m', 'n', 'p', 'q'].filter(
+                        (name) => font?.findGlyph?.(name)?.exported === false
+                    );
+                    if (unexportedRangeGlyphs.length) {
+                        bridge.beginTransaction(
+                            'Ensure FH-58 range glyphs exported',
+                            null,
+                            {
+                                compileChangeSource: 'glyph-property',
+                                compileEditType: 'glyph-property'
+                            }
+                        );
+                        try {
+                            for (const name of unexportedRangeGlyphs) {
+                                const g = font.findGlyph(name);
+                                if (g) g.exported = true;
+                            }
+                        } finally {
+                            bridge.endTransaction();
+                        }
+                    }
                     bridge.beginTransaction(
                         'Rename class fuzz to fuzzRenamed',
                         {
