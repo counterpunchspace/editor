@@ -31115,9 +31115,9 @@ test.describe('cloud collaboration fuzz', () => {
                                     p.appendNode(460, 0, 'Line');
                                     p.appendNode(460, 500, 'Line');
                                     p.appendNode(60, 500, 'Line');
-                                    d.addComponent('m.cw152_part', {
-                                        translation: [10, 10]
-                                    });
+                                    d.addComponent('m.cw152_part', [
+                                        1, 0, 0, 1, 10, 10
+                                    ]);
                                 }
                             }
                         } finally {
