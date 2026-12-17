@@ -107,10 +107,10 @@ Every proposed change MUST pass one of three strict gates:
 
 ### Verification, Concurrency & Speed Rules
 
-- **Keep Counterpunch Dev Servers OFF** during fuzzing to preserve RAM and CPU.
-- **2-Wide Concurrency Threshold:** Before launching full seeds, check `memory_pressure` and live swapout activity (`ΔSwapouts` from `vm_stat`, NOT sticky total `vm.swapusage` which stays elevated on macOS from historical cold pages):
-  - If **`memory_pressure` free `≥ 40%`** AND **no sustained swap thrashing** (zero or negligible `ΔSwapouts` over the last check): run **2-wide** using CORS-allowed fuzz ports in `9100..9109` (e.g. `--port 9100` and `--port 9101`), waiting until slot 1’s local `:8787`/`:8788` stack is listening before starting slot 2 so both slots share the stack cleanly without colliding.
-  - Drop to **solo** (`1` seed at a time) only if `memory_pressure` free `< 40%` OR active swap thrashing (`ΔSwapouts` climbing rapidly).
+- **Isolated refinement dev stack:** Keep `/Users/yanone/Code/Counterpunch/dev-servers-refinement.mjs` running on `:8797` (collab) / `:8798` (website) and pass `CLOUD_COLLAB_WEBSITE_URL=https://localhost:8798 CLOUD_COLLAB_ROOM_URL=http://localhost:8797 CLOUD_COLLAB_EXTERNAL_STACK=1` to `fuzz:replay` so refinement runs never collide with `main`’s dev servers (`8000` / `8788` / `8787`).
+- **2-Wide Concurrency Threshold (auto):** Before launching full seeds, check `memory_pressure` and live swapout activity (`ΔSwapouts` from `vm_stat`, NOT sticky total `vm.swapusage` which stays elevated on macOS from historical cold pages):
+  - If **`memory_pressure` free `≥ 40%`** AND **no sustained swap thrashing**: run **2-wide** on `--port 9102` and `--port 9103` (both sharing the isolated `:8797`/`:8798` stack).
+  - Drop to **solo** (`1` seed at a time on `--port 9102`) only if `memory_pressure` free `< 40%` OR active swap thrashing (`ΔSwapouts` climbing rapidly).
 - **Fast Rust Dev Builds & Verification Hygiene:**
   - **Use `[profile.dev-fast]` + `sccache` for all local dev/refinement Rust rebuilds** (`~/.cargo/config.toml` sets `rustc-wrapper = "/opt/homebrew/bin/sccache"` to cache compiled dependency artifacts across `debug`, `dev-fast`, `release`, and `wasm32`; `[profile.dev-fast]` keeps dependencies at `opt-level = 2` for fast fuzzing while compiling workspace crates incrementally with `opt-level = 1`, `lto = false`, `codegen-units = 16`; release builds stay on `[profile.release]` + `wasm-opt -Os`):
     - Browser/Node WASM: `./build-fontc-wasm.sh --dev` (add `--with-node` only when Jest needs Node WASM).
@@ -124,42 +124,51 @@ Every proposed change MUST pass one of three strict gates:
   - **Frozen-build clean-streak cycles (zero edits):** **skip both `--build-only` and `--steps 1` smoke**; go straight into `--no-build` 2-wide `4 × 375`.
 - **Never re-run already-green seeds in the same cycle:** Keep parallel slots filled from remaining unrun/failed seeds; once a seed passes in Cycle `N`, never re-run it in Cycle `N`.
 - **Fold rapid audit-caught regressions before burning `4 × 375`:** If a fresh post-commit audit immediately surfaces a `P0`/`P1` on the new commit (or smoke fails fast), fix it before running the full `4 × 375` sweep so we verify one clean build instead of wasting 35–40 minutes on a known-buggy commit.
-- **Watch `s/step` and total cycle time:** Track both on every seed and cycle so speed regressions are caught immediately.
+- **Watch metrics on Smoke (`X000`) & Cycle end (Metric-Driven Feedback Loop):**
+  - Right after Smoke `X000` passes, compare its `commit/undo/redo` timings and WASM phase numbers against the prior cycle’s smoke before committing ~60 minutes to `4 × 375`; if a clear regression appears, investigate and fix it first.
+  - At the end of every cycle, compute medians across all 4 × 375 seeds (`s/step`, `commit/undo/redo`, `endHeap`/`peakHeap`/`ΔHeap`, `WASM`/`ΔWASM`) and explicitly feed any regression or dominant bottleneck directly into the next cycle’s auditor prompts.
 
 ---
 
-### Status Updates, Scoreboard & 10-Lane Charting
+### Status Updates, Scoreboard & 12-Lane Charting
 
-- **10-minute status updates (when requested):** Keep a recurring `*/10 * * * *` `schedule` cron (`IsDaemon: false`) active during long runs and cancel it (`manage_task kill`) once stopped or when `Clean Streak: 5 / 5` is reached. Report a concise 3–5 line update with live step progress (`X / 375`), `memory_pressure` free %, `ΔSwapouts`, `sccache` hit %, audit/worker state, and `Clean Streak: X / 5`.
+- **Strict Bug vs Optimization Classification:**
+  - **`Bugs (P0 / P1 / P2)`** counts **genuine correctness bugs ONLY** (`P0`: data loss, crash/panic, permanent sync halt, or corrupting undo; `P1`: real user-visible bug or race condition; `P2`: minor correctness edge case). Never inflate `P0 / P1 / P2` with optimizations or cleanups.
+  - **`Perf / Mem / Cleanup` (`perf / mem / clean`)** tracks speedups (`perf`), JS/WASM memory & leak reductions (`mem`), and Gate B dead-code/dedup work (`clean`) in its own untangled lanes.
+  - **Exact domain invariants:** `bct + bpm + bcw === p0 + p1 + p2` (Bugs by domain) and `oct + opm + ocw === perf + mem + clean` (Optimizations by domain).
+- **10-minute status updates (when requested):** Keep a recurring `*/10 * * * *` `schedule` cron (`IsDaemon: false`) active during long runs and cancel it (`manage_task kill`) once stopped. Report a concise 3–5 line update with live step progress (`X / 375`), active phase/workers, any failures, and next step.
 - **On every failure or fix:** Briefly state what failed, the root cause, the fix, and whether it was a **real app bug** (`CT`/`PM`/`CW`) or a **harness/oracle issue** (`FH`).
 - **After EVERY completed cycle (mandatory):**
   1. Print the **Refinement Cycle Scoreboard** listing **at least the last 10 individual cycles in full**, plus the earlier-cycles summary row, cumulative row, total wall-clock cycle duration, and **`Clean Streak: X / 5`**:
-     `| Round | P0 / P1 / P2 Bugs Fixed | App Bugs Caught (Fuzz) | Oracle/Harness Fixes | Prod App LOC Δ | Eff. s/step | Commit/Undo/Redo ms | Memory (Heap/WASM/Δ MB) | Verification |`
+     `| Round | Bugs (P0/P1/P2) | Opt (Perf/Mem/Clean) | App Bugs Caught (Fuzz) | Oracle/Harness Fixes | Prod App LOC Δ | Eff. s/step | Commit/Undo/Redo ms | Memory (Heap/WASM/Δ MB) | Verification |`
   2. Measure **`Prod App LOC Δ`** on production source files **only** (`webapp/js/`, `counterpunch-core/src/`, `babelfont-fontc-build/src/`, `counterpunch-py/python/`, `counterpunch-py/src/` — excluding `tests/` and generated `wasm-dist/`).
   3. Update `cycle-history-chart.html` and the user-facing sidebar artifact `cycle-history.md` (chart embed only — no lower table in the sidebar asset), and embed `cycle-history-chart.html` inline via `<agent-embed src="file:///.../cycle-history-chart.html"></agent-embed>`.
-  4. **Chart format (10 lanes):**
-     - Lane 1: **`P0 / P1 / P2`** (triple-color stacked bars, `√` scale default with `√ / Lin` toggle)
-     - Lane 2: **`CT / PM / CW`** (triple-color stacked single-line bar lane separating Collab/`yrs`/`counterpunch-py` `CT`, App/UI/Perf `PM`, Compile/Rust-Core/WASM `CW`, `√` scale default)
-     - Lane 3: **`Fuzz P0/P1/P2`** (triple-color stacked bar lane directly above `Fuzz-caught` showing **fuzz-caught real app bug severity** `fp0 / fp1 / fp2` — excluding harness issues — using the same `P0 / P1 / P2` palette, `√` scale default)
-     - Lane 4: **`Fuzz-caught (CT / PM / CW)`** (triple-color stacked bar lane showing **real app bugs caught by fuzzing minus harness issues**, separated by `CT`/`PM`/`CW`, `√` scale default)
-     - Lane 5: **`Oracle / Harness`** (separate lane so harness/test fixes never inflate the fuzz-caught app-bug count, `√` scale default)
-     - Lane 6: **`Prod LOC Δ`** (green negative / orange positive, sqrt-scaled diverging bars, production source files only)
-     - Lane 7: **`Eff. s/step`** (apples-to-apples effective throughput `total fuzz wall time ÷ total steps`, line)
-     - Lane 8: **`Cycle Time`** (minutes, line)
-     - Lane 9: **`Commit/Undo/Redo`** (triple-series ms line lane: end-to-end “pixels on screen” `commitMs`, `undoMs`, `redoMs` from `[fuzz-app-timings]`, with `commitSync`/`undoSync`/`redoSync` reported alongside in logs and Scoreboard)
-     - Lane 10: **`Memory (MB)`** (quad-series MB line lane: `heapMb` end/peak JS heap MB, `wasmMb` WASM linear memory MB, `memGrowthMb` baseline→end JS heap growth `ΔHeap` MB, and `wasmGrowthMb` baseline→end Rust/WASM linear memory growth `ΔWASM` MB from `[fuzz-app-memory]`)
+  4. **Chart format (12 untangled lanes + bottom `Cycle` axis):**
+     - Lane 1: **`Bugs P0/P1/P2`** (triple-color stacked bars — genuine correctness bugs ONLY, `√` scale default with `√ / Lin` toggle)
+     - Lane 2: **`Bugs CT/PM/CW`** (triple-color stacked bars for Bugs by domain `bct / bpm / bcw`, where `bct + bpm + bcw === p0 + p1 + p2`)
+     - Lane 3: **`Perf/Mem/Clean`** (triple-color stacked bars for `perf / mem / clean` optimizations, memory trims, and Gate B cleanup)
+     - Lane 4: **`Opt CT/PM/CW`** (triple-color stacked bars for Optimizations by domain `oct / opm / ocw`, where `oct + opm + ocw === perf + mem + clean`)
+     - Lane 5: **`Fuzz P0/P1/P2`** (triple-color stacked bars showing **fuzz-caught real app bug severity** `fp0 / fp1 / fp2` — excluding harness issues)
+     - Lane 6: **`Fuzz-caught`** (triple-color stacked bars showing **real app bugs caught by fuzzing minus harness issues**, separated by `fct / fpm / fcw`)
+     - Lane 7: **`Oracle / Harness`** (separate lane so harness/test fixes never inflate the fuzz-caught app-bug count)
+     - Lane 8: **`Prod LOC Δ`** (green negative / orange positive, sqrt-scaled diverging bars, production source files only)
+     - Lane 9: **`Eff. s/step`** (apples-to-apples effective throughput `total fuzz wall time ÷ total steps`, line)
+     - Lane 10: **`Cycle Time`** (minutes, line)
+     - Lane 11: **`Commit/Undo/Redo`** (triple-series ms line lane: end-to-end “pixels on screen” `commitMs`, `undoMs`, `redoMs` from `[fuzz-app-timings]`)
+     - Lane 12: **`Memory (MB)`** (quad-series MB line lane: `heapMb` end JS heap MB, `wasmMb` WASM linear memory MB, `memGrowthMb` `ΔHeap` MB, and `wasmGrowthMb` `ΔWASM` MB from `[fuzz-app-memory]`)
+     - **Bottom `Cycle` axis row:** Renders `C1`..`Cn` (or `1`..`n` when narrow) directly under every column, highlighted on hover.
      - **Empty-slot markers:** Render a subtle small baseline dot (`r: 1.5`, `var(--muted-foreground)`, `opacity: 0.45`) on every zero-value slot in the bar lanes so empty cycles are clearly countable.
-     - **Data schema:** `{ c, p0, p1, p2, ct, pm, cw, fuzz, fp0, fp1, fp2, fct, fpm, fcw, oracle, loc, s, m, commitMs, undoMs, redoMs, heapMb, wasmMb, memGrowthMb, wasmGrowthMb }`.
-     - **Exact chart styling & layout rules (match Hardening 2):**
-       - **Theme-native shell:** Load `https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js`, use `<body class="bg-transparent text-[var(--foreground)] antialiased p-0 m-0">` (never hardcode dark-only card backgrounds), and use `--foreground`, `--muted-foreground`, and `--card-border` for all text/rules. Re-render on both `window.resize` and `window.themechange`.
-       - **Top live readout bar (`#readout`):** Fixed-height two-row header above the SVG (`border-b border-[var(--card-border)] text-xs font-mono tabular-nums`): Row 1 holds `#readout-title` on the left and the `√ / Lin` toggle on the right (`h-5`); Row 2 (`min-h-[2.75em] flex flex-wrap content-start gap-x-2.5 gap-y-0.5 text-[var(--muted-foreground)]`) renders each metric as a `whitespace-nowrap` chip so every value stays fully visible (never truncated) while reserving a stable two-line height so hovering a column never reflows or flickers the chart. Never use floating tooltips that obscure the bars.
-       - **Single aligned small-multiples SVG:** `height: 616px`, `min-width: 540px`, `leftPad = 118`, `rightPad = 78`, `topPad = 6`, `gap = 3`, lane heights `64 / 58 / 54 / 54 / 50 / 56 / 50 / 52 / 60 / 60`, `12px` typography throughout (`font-weight: 500` left lane titles, `font-weight: 600` right-side latest value, muted max scale at top-right).
-       - **Bar lanes (1–4 & 6):** `barW = Math.max(4, Math.min(14, colW * 0.68))`, `rx: 1`, inline `7×7` (`rx: 1.5`) mini-legends at top-left of lanes 1–4; Lane 6 (`Prod LOC Δ`) uses sqrt-scaled diverging bars around `zeroY = innerY0 + innerH * 0.42`.
-       - **Line lanes (5, 7, 8, 9, 10):** Filled area (`opacity: 0.14`) on 5/7/8, `stroke-width: 2.2` rounded polyline, `r: 2.6` data dots (`speed` adaptive floor `Math.min(2.0, Math.floor((minS - 0.1) * 10) / 10)`); Lane 9 renders three series (`Cmt`, `Undo`, `Redo`) with inline legend; Lane 10 renders four series (`Heap`, `WASM`, `ΔH`, `ΔW`) with inline legend.
-       - **Synchronized hover crosshair:** Full-height translucent band (`fill: var(--foreground)`, `opacity: 0.08`) + vertical hairline (`stroke-width: 1.2`, `opacity: 0.55`) across all 10 lanes, updating `#readout` on `mouseenter` and restoring cumulative totals on `mouseleave`.
+     - **Data schema:** `{ c, p0, p1, p2, bct, bpm, bcw, perf, mem, clean, oct, opm, ocw, fuzz, fp0, fp1, fp2, fct, fpm, fcw, oracle, loc, s, m, commitMs, undoMs, redoMs, heapMb, wasmMb, memGrowthMb, wasmGrowthMb }`.
+     - **Exact chart styling & layout rules:**
+       - **Theme-native shell:** Load `https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js`, use `<body class="bg-transparent text-[var(--foreground)] antialiased p-0 m-0">`, and use `--foreground`, `--muted-foreground`, and `--card-border` for all text/rules. Re-render on both `window.resize` and `window.themechange`.
+       - **Top live readout bar (`#readout`):** Fixed-height two-row header above the SVG (`border-b border-[var(--card-border)] text-xs font-mono tabular-nums`): Row 1 holds `#readout-title` on the left and the `√ / Lin` toggle on the right (`h-5`); Row 2 (`min-h-[2.75em] flex flex-wrap content-start gap-x-2.5 gap-y-0.5 text-[var(--muted-foreground)]`) renders each metric as a `whitespace-nowrap` chip so hovering never reflows or flickers the chart.
+       - **Single aligned small-multiples SVG:** `height: 842px`, `min-width: 560px`, `leftPad = 128`, `rightPad = 78`, `topPad = 8`, `gap = 4`, lane heights `72 / 66 / 62 / 62 / 60 / 60 / 58 / 64 / 60 / 60 / 70 / 70` + bottom `Cycle` axis row, `12px` typography throughout.
+       - **Bar lanes (1–6 & 8):** `barW = Math.max(4, Math.min(14, colW * 0.68))`, `rx: 1`, inline `7×7` (`rx: 1.5`) mini-legends at top-left; Lane 8 (`Prod LOC Δ`) uses sqrt-scaled diverging bars around `zeroY = innerY0 + innerH * 0.42`.
+       - **Line lanes (7, 9, 10, 11, 12):** Filled area (`opacity: 0.14`) on 7/9/10, `stroke-width: 2.2` rounded polyline, `r: 2.6` data dots; Lane 11 renders `Cmt / Undo / Redo`; Lane 12 renders `Heap / WASM / ΔH / ΔW`.
+       - **Synchronized hover crosshair:** Full-height translucent band (`fill: var(--foreground)`, `opacity: 0.08`) + vertical hairline (`stroke-width: 1.2`, `opacity: 0.55`) across all 12 lanes, updating `#readout` and highlighting the hovered `Cycle` label.
        - **Light / Dark palette (`document.documentElement.classList.contains('light')`):**
-         - Light: `p0 #dc2626`, `p1 #1e293b`, `p2 #94a3b8`, `ct #4f46e5`, `pm #d97706`, `cw #0d9488`, `fuzz #1d4ed8`, `oracle #15803d`, `locNeg #15803d`, `locPos #c2410c`, `speed #0369a1`, `time #9d174d`, `commit #059669`, `undo #d97706`, `redo #7c3aed`, `heap #0284c7`, `wasm #7c3aed`, `memGrowth #e11d48`, `wasmGrowth #ea580c`.
-         - Dark: `p0 #ef4444`, `p1 #e2e8f0`, `p2 #64748b`, `ct #818cf8`, `pm #fbbf24`, `cw #2dd4bf`, `fuzz #60a5fa`, `oracle #4ade80`, `locNeg #4ade80`, `locPos #fb923c`, `speed #38bdf8`, `time #f472b6`, `commit #34d399`, `undo #fbbf24`, `redo #a78bfa`, `heap #38bdf8`, `wasm #c084fc`, `memGrowth #fb7185`, `wasmGrowth #fb923c`.
+         - Light: `p0 #dc2626`, `p1 #1e293b`, `p2 #94a3b8`, `ct #4f46e5`, `pm #d97706`, `cw #0d9488`, `perf #0284c7`, `mem #7c3aed`, `clean #15803d`, `fuzz #1d4ed8`, `oracle #15803d`, `locNeg #15803d`, `locPos #c2410c`, `speed #0369a1`, `time #9d174d`, `commit #059669`, `undo #d97706`, `redo #7c3aed`, `heap #0284c7`, `wasm #7c3aed`, `memGrowth #e11d48`, `wasmGrowth #ea580c`.
+         - Dark: `p0 #ef4444`, `p1 #e2e8f0`, `p2 #64748b`, `ct #818cf8`, `pm #fbbf24`, `cw #2dd4bf`, `perf #38bdf8`, `mem #c084fc`, `clean #4ade80`, `fuzz #60a5fa`, `oracle #4ade80`, `locNeg #4ade80`, `locPos #fb923c`, `speed #38bdf8`, `time #f472b6`, `commit #34d399`, `undo #fbbf24`, `redo #a78bfa`, `heap #38bdf8`, `wasm #c084fc`, `memGrowth #fb7185`, `wasmGrowth #fb923c`.
 
 ---
 
