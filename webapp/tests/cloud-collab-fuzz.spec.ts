@@ -29831,18 +29831,28 @@ test.describe('cloud collaboration fuzz', () => {
                                     // Keep the temporary Pen skeleton inside n's existing
                                     // x-bounds so n's LSB/RSB metrics keys (=l / =n) stay intact.
                                     const bb = drawing.getBoundingBox?.();
-                                    const x0 = bb
-                                        ? Math.round(
-                                              bb.xMin +
-                                                  (bb.xMax - bb.xMin) * 0.3
-                                          )
-                                        : 200;
-                                    const x3 = bb
-                                        ? Math.round(
-                                              bb.xMin +
-                                                  (bb.xMax - bb.xMin) * 0.7
-                                          )
-                                        : 340;
+                                    const minX = Number.isFinite(bb?.minX)
+                                        ? bb.minX
+                                        : Number.isFinite(bb?.xMin)
+                                          ? bb.xMin
+                                          : null;
+                                    const maxX = Number.isFinite(bb?.maxX)
+                                        ? bb.maxX
+                                        : Number.isFinite(bb?.xMax)
+                                          ? bb.xMax
+                                          : null;
+                                    const x0 =
+                                        minX !== null && maxX !== null
+                                            ? Math.round(
+                                                  minX + (maxX - minX) * 0.3
+                                              )
+                                            : 200;
+                                    const x3 =
+                                        minX !== null && maxX !== null
+                                            ? Math.round(
+                                                  minX + (maxX - minX) * 0.7
+                                              )
+                                            : 340;
                                     const x1 = Math.round(x0 + (x3 - x0) * 0.3);
                                     const x2 = Math.round(x0 + (x3 - x0) * 0.7);
                                     const penPath = drawing.addPath(false);
