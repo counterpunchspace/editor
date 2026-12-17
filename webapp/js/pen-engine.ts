@@ -377,7 +377,8 @@ export function evaluatePenPath(
         nodes: nodes.map((n) => ({
             x: n.x,
             y: n.y,
-            nodetype: normalizeNodeTypeForRust(n.nodetype)
+            nodetype: normalizeNodeTypeForRust(n.nodetype),
+            smooth: Boolean(n.smooth)
         })),
         closed: Boolean(closed),
         defaultWidth,
@@ -945,5 +946,59 @@ export function computeCenterTripletShift(
         centerDeltaY: uy * shift,
         leftWidth: Math.max(0, startHandle.leftWidth - shift),
         rightWidth: Math.max(0, startHandle.rightWidth + shift)
+    };
+}
+
+export interface PenThicknessAdjustResult {
+    leftWidth: number;
+    rightWidth: number;
+    angleDeg: number;
+}
+
+/**
+ * Adjust a pen point's total width and angle around its center point in response
+ * to a 2D canvas drag `(deltaX, deltaY)` in glyph units:
+ * - Positive `deltaX` (dragging right) increases the X component of the pen vector;
+ *   negative `deltaX` (dragging left) decreases it.
+ * - Positive `deltaY` (dragging up) increases the Y component of the pen vector;
+ *   negative `deltaY` (dragging down) decreases it.
+ * - Preserves asymmetric left/right split ratios around the center point and clamps
+ *   total per-axis width to >= 1 unit and angle to `[-MAX_PEN_ANGLE_DEG, MAX_PEN_ANGLE_DEG]`.
+ */
+export function computePenThicknessAdjust(
+    startHandle: PenEvaluatedHandle,
+    deltaX: number,
+    deltaY: number
+): PenThicknessAdjustResult {
+    const rad0 = (startHandle.angleDeg * Math.PI) / 180;
+    const c0 = Math.cos(rad0);
+    const s0 = Math.sin(rad0);
+    const dx0 = startHandle.nx * c0 - startHandle.ny * s0;
+    const dy0 = startHandle.nx * s0 + startHandle.ny * c0;
+
+    const total0 = Math.max(0, startHandle.leftWidth + startHandle.rightWidth);
+    const fracL = total0 > 1e-4 ? startHandle.leftWidth / total0 : 0.5;
+    const fracR = 1 - fracL;
+
+    const wx = Math.max(1, total0 + deltaX);
+    const wy = Math.max(1, total0 + deltaY);
+    const vx = dx0 * wx;
+    const vy = dy0 * wy;
+    const newTotal = Math.hypot(vx, vy);
+
+    const ux = newTotal > 1e-6 ? vx / newTotal : dx0;
+    const uy = newTotal > 1e-6 ? vy / newTotal : dy0;
+    const dot = startHandle.nx * ux + startHandle.ny * uy;
+    const cross = startHandle.nx * uy - startHandle.ny * ux;
+    const rawAngleDeg = (Math.atan2(cross, dot) * 180) / Math.PI;
+    const angleDeg = Math.max(
+        -MAX_PEN_ANGLE_DEG,
+        Math.min(MAX_PEN_ANGLE_DEG, rawAngleDeg)
+    );
+
+    return {
+        leftWidth: newTotal * fracL,
+        rightWidth: newTotal * fracR,
+        angleDeg
     };
 }

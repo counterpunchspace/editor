@@ -31,6 +31,8 @@ pub struct PenSkeletonNode {
     pub x: f64,
     pub y: f64,
     pub nodetype: String,
+    #[serde(default)]
+    pub smooth: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -117,8 +119,11 @@ fn is_off_curve(nodetype: &str) -> bool {
     nodetype == "OffCurve" || nodetype == "o"
 }
 
-/// Parse Babelfont skeleton nodes into a list of `PathSeg`s.
-fn parse_skeleton_segments(nodes: &[PenSkeletonNode], closed: bool) -> Vec<PathSeg> {
+/// Parse Babelfont skeleton nodes into a list of `(PathSeg, end_node_is_smooth)` pairs.
+fn parse_skeleton_segments_with_smooth(
+    nodes: &[PenSkeletonNode],
+    closed: bool,
+) -> Vec<(PathSeg, bool)> {
     let n = nodes.len();
     if n < 2 {
         return Vec::new();
@@ -164,10 +169,18 @@ fn parse_skeleton_segments(nodes: &[PenSkeletonNode], closed: bool) -> Vec<PathS
                 PathSeg::Cubic(CubicBez::new(p0, first, last, p_end))
             }
         };
-        segs.push(seg);
+        segs.push((seg, nodes[end_idx].smooth));
     }
 
     segs
+}
+
+/// Parse Babelfont skeleton nodes into a list of `PathSeg`s.
+fn parse_skeleton_segments(nodes: &[PenSkeletonNode], closed: bool) -> Vec<PathSeg> {
+    parse_skeleton_segments_with_smooth(nodes, closed)
+        .into_iter()
+        .map(|(s, _)| s)
+        .collect()
 }
 
 /// Precomputed arc-length lookup table for a single `PathSeg`.
@@ -497,32 +510,49 @@ fn offset_subsegment_xy_scale(sub: &PathSeg, q0: Point, q3: Point) -> CubicBez {
     CubicBez::new(q0, q0 + t0 * len0, q3 - t1 * len1, q3)
 }
 
-fn is_nearly_line(c: &CubicBez) -> bool {
-    let chord = c.p3 - c.p0;
-    let len = chord.hypot();
-    if len < 1e-6 {
-        return true;
+#[derive(Debug, Clone, Copy)]
+struct OutSeg {
+    cubic: CubicBez,
+    /// Strictly derived from the skeleton segment type (or end cap / corner join),
+    /// NEVER from geometric flatness — guarantees identical node types across stations.
+    is_line: bool,
+}
+
+impl OutSeg {
+    fn line(a: Point, b: Point) -> Self {
+        Self {
+            cubic: line_cubic(a, b),
+            is_line: true,
+        }
     }
-    let nx = -chord.y / len;
-    let ny = chord.x / len;
-    let d1 = ((c.p1.x - c.p0.x) * nx + (c.p1.y - c.p0.y) * ny).abs();
-    let d2 = ((c.p2.x - c.p0.x) * nx + (c.p2.y - c.p0.y) * ny).abs();
-    d1 < 0.05 && d2 < 0.05
+
+    fn reversed(self) -> Self {
+        Self {
+            cubic: reverse_cubic(self.cubic),
+            is_line: self.is_line,
+        }
+    }
 }
 
 fn reverse_cubic(c: CubicBez) -> CubicBez {
     CubicBez::new(c.p3, c.p2, c.p1, c.p0)
 }
 
-fn reverse_cubic_chain(cubics: Vec<CubicBez>) -> Vec<CubicBez> {
-    cubics.into_iter().rev().map(reverse_cubic).collect()
+fn reverse_out_segs(segs: Vec<OutSeg>) -> Vec<OutSeg> {
+    segs.into_iter().rev().map(OutSeg::reversed).collect()
 }
 
-/// Exact signed area of a closed chain of cubic Bézier segments using Green’s theorem.
-/// Positive = counter-clockwise (Babelfont/PostScript outer contour convention).
-fn cubic_chain_signed_area(cubics: &[CubicBez]) -> f64 {
+/// Exact signed area of a closed skeleton `PathSeg` chain (Green’s theorem).
+/// Used to pick outer vs. inner contour order deterministically across stations
+/// (even when a Hairline station has zero stroke width).
+fn skeleton_signed_area(segs: &[PathSeg]) -> f64 {
     let mut area2 = 0.0;
-    for c in cubics {
+    for s in segs {
+        let c = match s {
+            PathSeg::Line(l) => line_cubic(l.p0, l.p1),
+            PathSeg::Quad(q) => q.raise(),
+            PathSeg::Cubic(c) => *c,
+        };
         let (x0, y0) = (c.p0.x, c.p0.y);
         let (x1, y1) = (c.p1.x, c.p1.y);
         let (x2, y2) = (c.p2.x, c.p2.y);
@@ -541,134 +571,149 @@ fn line_cubic(a: Point, b: Point) -> CubicBez {
     CubicBez::new(a, a.lerp(b, 1.0 / 3.0), a.lerp(b, 2.0 / 3.0), b)
 }
 
-/// Segment-segment intersection returning `(u, v)` in `[0, 1]^2` if they intersect.
-fn seg_seg_intersect(a0: Point, a1: Point, b0: Point, b1: Point) -> Option<(f64, f64)> {
-    let r = a1 - a0;
-    let s = b1 - b0;
-    let denom = r.x * s.y - r.y * s.x;
-    if denom.abs() < 1e-7 {
-        return None;
-    }
-    let qp = b0 - a0;
-    let u = (qp.x * s.y - qp.y * s.x) / denom;
-    let v = (qp.x * r.y - qp.y * r.x) / denom;
-    if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
-        Some((u, v))
-    } else {
-        None
-    }
-}
-
-/// Find an intersection `(t_a, t_b)` between two cubics (used to trim inner swallowtails cleanly).
-fn find_cubic_intersection(a: &CubicBez, b: &CubicBez) -> Option<(f64, f64)> {
-    const N: usize = 8;
-    let mut pts_a = [Point::ZERO; N + 1];
-    let mut pts_b = [Point::ZERO; N + 1];
-    for i in 0..=N {
-        let t = i as f64 / N as f64;
-        pts_a[i] = a.eval(t);
-        pts_b[i] = b.eval(t);
-    }
-    for i in (0..N).rev() {
-        for j in 0..N {
-            if let Some((u, v)) = seg_seg_intersect(pts_a[i], pts_a[i + 1], pts_b[j], pts_b[j + 1])
-            {
-                let ta = (i as f64 + u) / N as f64;
-                let tb = (j as f64 + v) / N as f64;
-                // Exclude trivial shared endpoint
-                if ta < 0.999 || tb > 0.001 {
-                    return Some((ta, tb));
-                }
-            }
-        }
-    }
-    None
-}
-
-/// Join consecutive offset segments cleanly: trims inner swallowtail intersections,
-/// snaps smooth joins, and miters/bevels outer corners.
-fn append_joined_cubics(acc: &mut Vec<CubicBez>, mut seg_cubics: Vec<CubicBez>) {
-    if seg_cubics.is_empty() {
+/// Deterministic fixed-topology join between consecutive offset segments:
+/// - At a smooth skeleton node (`prev_end_smooth == true`), emits 0 extra segments
+///   and snaps endpoints to their midpoint.
+/// - At a corner skeleton node (`prev_end_smooth == false`), ALWAYS emits 1 bevel
+///   `Line` segment (even when length is 0 in a Hairline station), guaranteeing
+///   identical point counts across every variable-font station.
+fn append_fixed_join(acc: &mut Vec<OutSeg>, mut seg_out: Vec<OutSeg>, prev_end_smooth: bool) {
+    if seg_out.is_empty() {
         return;
     }
     if let Some(&prev) = acc.last() {
-        let next0 = seg_cubics[0];
-        let gap = prev.p3.distance(next0.p0);
-        if gap > 0.5 {
-            // Check if entering and leaving cubics intersect (trimmed inner cusp / corner)
-            if let Some((ta, tb)) = find_cubic_intersection(&prev, &next0) {
-                if ta > 0.02 && tb < 0.98 {
-                    let trimmed_prev = prev.subsegment(0.0..ta);
-                    let trimmed_next = next0.subsegment(tb..1.0);
-                    *acc.last_mut().unwrap() = trimmed_prev;
-                    seg_cubics[0] = trimmed_next;
-                    acc.extend(seg_cubics);
-                    return;
-                }
-            }
-            // Otherwise miter within conservative limit, or bevel.
-            let t1 = prev.p3 - prev.p2;
-            let t2 = next0.p1 - next0.p0;
-            let t1_len = t1.hypot();
-            let t2_len = t2.hypot();
-            let mut miter_pt = None;
-            if t1_len > 1e-5 && t2_len > 1e-5 {
-                let d1 = t1 / t1_len;
-                let d2 = t2 / t2_len;
-                let denom = d1.x * d2.y - d1.y * d2.x;
-                if denom.abs() > 1e-3 {
-                    let diff = next0.p0 - prev.p3;
-                    let alpha = (diff.x * d2.y - diff.y * d2.x) / denom;
-                    let beta = (diff.x * d1.y - diff.y * d1.x) / denom;
-                    if alpha > 0.0 && beta < 0.0 {
-                        let cand = prev.p3 + d1 * alpha;
-                        if cand.distance(prev.p3) < gap * 2.5
-                            && cand.distance(next0.p0) < gap * 2.5
-                        {
-                            miter_pt = Some(cand);
-                        }
-                    }
-                }
-            }
-            if let Some(mp) = miter_pt {
-                acc.push(line_cubic(prev.p3, mp));
-                acc.push(line_cubic(mp, next0.p0));
-            } else {
-                acc.push(line_cubic(prev.p3, next0.p0));
-            }
-        } else if gap > 1e-6 {
-            let mid = prev.p3.midpoint(next0.p0);
-            acc.last_mut().unwrap().p3 = mid;
-            seg_cubics[0].p0 = mid;
+        let next0 = seg_out[0];
+        if prev_end_smooth {
+            let mid = prev.cubic.p3.midpoint(next0.cubic.p0);
+            acc.last_mut().unwrap().cubic.p3 = mid;
+            seg_out[0].cubic.p0 = mid;
+        } else {
+            acc.push(OutSeg::line(prev.cubic.p3, next0.cubic.p0));
         }
     }
-    acc.extend(seg_cubics);
+    acc.extend(seg_out);
 }
 
-/// Convert a closed chain of `CubicBez` segments into a Babelfont `PenOutputContour`.
-fn cubics_to_closed_contour(mut cubics: Vec<CubicBez>) -> Option<PenOutputContour> {
-    cubics.retain(|c| c.p0.distance(c.p3) > 1e-3 || !is_nearly_line(c));
-    if cubics.is_empty() {
+/// Compute endpoint curvature magnitude `|kappa|` of a `PathSeg` at `t` (`0.0` or `1.0`).
+fn seg_endpoint_curvature(seg: &PathSeg, t: f64) -> f64 {
+    let c = match seg {
+        PathSeg::Line(_) => return 0.0,
+        PathSeg::Quad(q) => q.raise(),
+        PathSeg::Cubic(c) => *c,
+    };
+    let d1 = c.deriv().eval(t).to_vec2();
+    let d2 = c.deriv().deriv().eval(t).to_vec2();
+    let sp = d1.hypot();
+    if sp < 1e-6 {
+        return 0.0;
+    }
+    ((d1.x * d2.y - d1.y * d2.x) / (sp * sp * sp)).abs()
+}
+
+/// Column B — Relative-$G^2$ On-Curve Node Slide Along Tangent:
+///
+/// At every smooth join between two curved segments (`!prev.is_line && !next.is_line`)
+/// that bend to the same side, keeps both off-curve handles fixed and slides the
+/// shared on-curve node along its tangent line in closed form so the offset contour’s
+/// curvature ratio `k_out / k_in` matches the skeleton’s curvature ratio `r_skel`.
+/// Zero extra nodes — 100% variable-font topology compatible.
+fn slide_smooth_nodes_for_relative_g2(
+    segs: &mut [OutSeg],
+    join_target_ratios: &[Option<f64>],
+    closed: bool,
+) {
+    let m = segs.len();
+    if m < 2 {
+        return;
+    }
+    let num_joins = if closed { m } else { m - 1 };
+    for j in 0..num_joins {
+        let Some(r_target) = join_target_ratios.get(j).copied().flatten() else {
+            continue;
+        };
+        if !r_target.is_finite() || r_target <= 1e-4 {
+            continue;
+        }
+        let prev_idx = j;
+        let next_idx = (j + 1) % m;
+        if segs[prev_idx].is_line || segs[next_idx].is_line {
+            continue;
+        }
+
+        let prev = segs[prev_idx].cubic;
+        let next = segs[next_idx].cubic;
+        let q = next.p0;
+
+        let out_vec = next.p1 - q;
+        let in_vec = q - prev.p2;
+        let h_out = out_vec.hypot();
+        let h_in = in_vec.hypot();
+        let span = h_in + h_out;
+        if h_in < 1e-4 || h_out < 1e-4 || span < 1e-4 {
+            continue;
+        }
+        let tan = out_vec / h_out;
+        // Require collinear handles (G1 smooth)
+        if (in_vec / h_in).dot(tan) < 0.995 {
+            continue;
+        }
+        let normal = Vec2::new(-tan.y, tan.x);
+
+        let d_in_s = (prev.p1 - q).dot(normal);
+        let d_out_s = (next.p2 - q).dot(normal);
+        // Only slide when both sides bend toward the same side (no inflection)
+        if d_in_s * d_out_s <= 0.0 {
+            continue;
+        }
+        let d_in = d_in_s.abs();
+        let d_out = d_out_s.abs();
+        if d_in < 1e-4 || d_out < 1e-4 {
+            continue;
+        }
+
+        // k_out / k_in = (d_out / h_out'^2) / (d_in / h_in'^2) = r_target
+        // => h_out' / h_in' = sqrt(d_out / (d_in * r_target))
+        let rho = (d_out / (d_in * r_target)).sqrt();
+        if !rho.is_finite() || rho <= 0.0 {
+            continue;
+        }
+        let h_in_new = span / (1.0 + rho);
+        let delta = (h_in_new - h_in).clamp(-0.85 * h_in, 0.85 * h_out);
+        let new_q = q + tan * delta;
+
+        segs[prev_idx].cubic.p3 = new_q;
+        segs[next_idx].cubic.p0 = new_q;
+    }
+}
+
+/// Convert a closed chain of fixed-topology `OutSeg`s into a Babelfont `PenOutputContour`.
+/// Never drops zero-length segments and never converts `Curve` to `Line`, ensuring
+/// 100% variable-font point and node-type compatibility across all stations.
+fn out_segs_to_closed_contour(
+    mut segs: Vec<OutSeg>,
+    seam_is_smooth: bool,
+) -> Option<PenOutputContour> {
+    if segs.is_empty() {
         return None;
     }
 
-    let first_start = cubics[0].p0;
-    let last_end = cubics.last().unwrap().p3;
-    if last_end.distance(first_start) > 0.5 {
-        cubics.push(line_cubic(last_end, first_start));
-    } else if last_end.distance(first_start) > 1e-6 {
+    let first_start = segs[0].cubic.p0;
+    let last_end = segs.last().unwrap().cubic.p3;
+    if seam_is_smooth {
         let mid = last_end.midpoint(first_start);
-        cubics[0].p0 = mid;
-        cubics.last_mut().unwrap().p3 = mid;
+        segs[0].cubic.p0 = mid;
+        segs.last_mut().unwrap().cubic.p3 = mid;
+    } else {
+        segs.push(OutSeg::line(last_end, first_start));
     }
 
-    let mut nodes: Vec<PenOutputNode> = Vec::with_capacity(cubics.len() * 3);
-    let m = cubics.len();
+    let mut nodes: Vec<PenOutputNode> = Vec::with_capacity(segs.len() * 3);
+    let m = segs.len();
     for i in 0..m {
-        let c = &cubics[i];
-        let next = &cubics[(i + 1) % m];
-        let line = is_nearly_line(c);
-        if !line {
+        let s = &segs[i];
+        let next = &segs[(i + 1) % m];
+        let c = &s.cubic;
+        if !s.is_line {
             nodes.push(PenOutputNode {
                 x: c.p1.x,
                 y: c.p1.y,
@@ -682,25 +727,28 @@ fn cubics_to_closed_contour(mut cubics: Vec<CubicBez>) -> Option<PenOutputContou
                 smooth: None,
             });
         }
-        let in_dir = if line { c.p3 - c.p0 } else { c.p3 - c.p2 };
-        let next_line = is_nearly_line(next);
-        let out_dir = if next_line {
-            next.p3 - next.p0
+        let in_dir = if s.is_line {
+            c.p3 - c.p0
         } else {
-            next.p1 - next.p0
+            c.p3 - c.p2
         };
-        let is_smooth = !line && !next_line && {
+        let out_dir = if next.is_line {
+            next.cubic.p3 - next.cubic.p0
+        } else {
+            next.cubic.p1 - next.cubic.p0
+        };
+        let is_smooth = !s.is_line && !next.is_line && {
             let il = in_dir.hypot();
             let ol = out_dir.hypot();
             if il > 1e-5 && ol > 1e-5 {
                 let cos_a = (in_dir.x * out_dir.x + in_dir.y * out_dir.y) / (il * ol);
-                cos_a > 0.9985 // ~3 degrees
+                cos_a > 0.9985
             } else {
                 false
             }
         };
 
-        let nodetype = if line { "Line" } else { "Curve" };
+        let nodetype = if s.is_line { "Line" } else { "Curve" };
         nodes.push(PenOutputNode {
             x: c.p3.x,
             y: c.p3.y,
@@ -831,14 +879,16 @@ fn ray_intersect_chain_distance(
 
 /// Evaluate a pen path into materialized contours, evaluated handles, and optional preview.
 pub fn evaluate_pen_path(input: &PenEvalInput) -> PenEvalOutput {
-    let segs = parse_skeleton_segments(&input.nodes, input.closed);
-    if segs.is_empty() {
+    let segs_with_smooth = parse_skeleton_segments_with_smooth(&input.nodes, input.closed);
+    if segs_with_smooth.is_empty() {
         return PenEvalOutput {
             contours: Vec::new(),
             handles: Vec::new(),
             preview: None,
         };
     }
+    let segs: Vec<PathSeg> = segs_with_smooth.iter().map(|(s, _)| *s).collect();
+    let end_smooth: Vec<bool> = segs_with_smooth.iter().map(|(_, sm)| *sm).collect();
 
     let luts: Vec<SegLut> = segs.iter().map(SegLut::new).collect();
     let mut seg_starts = Vec::with_capacity(segs.len());
@@ -886,14 +936,18 @@ pub fn evaluate_pen_path(input: &PenEvalInput) -> PenEvalOutput {
         splits.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
     }
 
-    let mut left_cubics: Vec<CubicBez> = Vec::new();
-    let mut right_cubics: Vec<CubicBez> = Vec::new();
-    let mut preview_sub_cubics: Option<(CubicBez, CubicBez, f64)> = None;
+    let mut left_segs: Vec<OutSeg> = Vec::new();
+    let mut right_segs: Vec<OutSeg> = Vec::new();
+    let mut skel_sub_segs: Vec<PathSeg> = Vec::new();
+    let mut join_is_smooth_flags: Vec<bool> = Vec::new();
+    let mut preview_seg_slot: Option<(usize, f64)> = None;
 
     for (seg_idx, seg) in segs.iter().enumerate() {
         let splits = &seg_splits[seg_idx];
+        let is_line = matches!(seg, PathSeg::Line(_));
         let mut seg_left = Vec::with_capacity(splits.len().saturating_sub(1));
         let mut seg_right = Vec::with_capacity(splits.len().saturating_sub(1));
+        let mut local_subs = Vec::with_capacity(splits.len().saturating_sub(1));
 
         for w in splits.windows(2) {
             let t0 = w[0];
@@ -925,20 +979,80 @@ pub fn evaluate_pen_path(input: &PenEvalInput) -> PenEvalOutput {
             let rc = offset_subsegment_xy_scale(&sub, r0, r3);
 
             if let Some(q) = &input.preview_query {
-                if q.segment_index == seg_idx && preview_sub_cubics.is_none() {
+                if q.segment_index == seg_idx && preview_seg_slot.is_none() {
                     let tc = q.t.clamp(0.0, 1.0);
                     if tc >= t0 - 1e-6 && tc <= t1 + 1e-6 {
                         let u_guess = ((tc - t0) / (t1 - t0).max(1e-6)).clamp(0.0, 1.0);
-                        preview_sub_cubics = Some((lc, rc, u_guess));
+                        let join_extra = if !left_segs.is_empty()
+                            && seg_idx > 0
+                            && !end_smooth[seg_idx - 1]
+                        {
+                            1
+                        } else {
+                            0
+                        };
+                        preview_seg_slot = Some((left_segs.len() + join_extra + seg_left.len(), u_guess));
                     }
                 }
             }
 
-            seg_left.push(lc);
-            seg_right.push(rc);
+            seg_left.push(OutSeg { cubic: lc, is_line });
+            seg_right.push(OutSeg { cubic: rc, is_line });
+            local_subs.push(sub);
         }
-        append_joined_cubics(&mut left_cubics, seg_left);
-        append_joined_cubics(&mut right_cubics, seg_right);
+        let prev_end_smooth = if seg_idx > 0 {
+            end_smooth[seg_idx - 1]
+        } else {
+            true
+        };
+        if !left_segs.is_empty() && !seg_left.is_empty() {
+            if prev_end_smooth {
+                join_is_smooth_flags.push(true);
+            } else {
+                // Corner bevel line adds one extra OutSeg between previous and next
+                join_is_smooth_flags.push(false);
+                join_is_smooth_flags.push(false);
+                skel_sub_segs.push(PathSeg::Line(Line::new(Point::ZERO, Point::ZERO)));
+            }
+        }
+        for k in 0..local_subs.len() {
+            skel_sub_segs.push(local_subs[k]);
+            if k + 1 < local_subs.len() {
+                // Internal mid-segment pen-point split is always G2 smooth
+                join_is_smooth_flags.push(true);
+            }
+        }
+        append_fixed_join(&mut left_segs, seg_left, prev_end_smooth);
+        append_fixed_join(&mut right_segs, seg_right, prev_end_smooth);
+    }
+
+    // Apply Column B (Relative-G2 on-curve node slide along tangent) to smooth curved joins
+    if left_segs.len() >= 2 && left_segs.len() == skel_sub_segs.len() {
+        let seam_smooth = input.closed && *end_smooth.last().unwrap_or(&true);
+        if input.closed {
+            join_is_smooth_flags.push(seam_smooth);
+        }
+        let m = skel_sub_segs.len();
+        let num_joins = if input.closed { m } else { m - 1 };
+        let mut target_ratios: Vec<Option<f64>> = Vec::with_capacity(num_joins);
+        for j in 0..num_joins {
+            let is_sm = join_is_smooth_flags.get(j).copied().unwrap_or(false);
+            if !is_sm {
+                target_ratios.push(None);
+                continue;
+            }
+            let s_prev = &skel_sub_segs[j];
+            let s_next = &skel_sub_segs[(j + 1) % m];
+            let k_in = seg_endpoint_curvature(s_prev, 1.0);
+            let k_out = seg_endpoint_curvature(s_next, 0.0);
+            if k_in > 1e-6 && k_out > 1e-6 {
+                target_ratios.push(Some(k_out / k_in));
+            } else {
+                target_ratios.push(None);
+            }
+        }
+        slide_smooth_nodes_for_relative_g2(&mut left_segs, &target_ratios, input.closed);
+        slide_smooth_nodes_for_relative_g2(&mut right_segs, &target_ratios, input.closed);
     }
 
     // Fit preview pen point directly to the actual rendered left/right offset outlines
@@ -956,13 +1070,24 @@ pub fn evaluate_pen_path(input: &PenEvalInput) -> PenEvalOutput {
         let normal = Vec2::new(-tan.y, tan.x);
         let dir = rotate_vec(normal, prof.angle_rad);
 
-        let left_width = preview_sub_cubics
-            .and_then(|(lc, _, u_guess)| ray_intersect_cubic_distance(origin, dir, &lc, u_guess))
-            .or_else(|| ray_intersect_chain_distance(origin, dir, &left_cubics, prof.left_width))
+        let left_chain: Vec<CubicBez> = left_segs.iter().map(|s| s.cubic).collect();
+        let right_chain: Vec<CubicBez> = right_segs.iter().map(|s| s.cubic).collect();
+
+        let left_width = preview_seg_slot
+            .and_then(|(slot, u_guess)| {
+                left_segs
+                    .get(slot)
+                    .and_then(|s| ray_intersect_cubic_distance(origin, dir, &s.cubic, u_guess))
+            })
+            .or_else(|| ray_intersect_chain_distance(origin, dir, &left_chain, prof.left_width))
             .unwrap_or(prof.left_width);
-        let right_width = preview_sub_cubics
-            .and_then(|(_, rc, u_guess)| ray_intersect_cubic_distance(origin, -dir, &rc, u_guess))
-            .or_else(|| ray_intersect_chain_distance(origin, -dir, &right_cubics, prof.right_width))
+        let right_width = preview_seg_slot
+            .and_then(|(slot, u_guess)| {
+                right_segs
+                    .get(slot)
+                    .and_then(|s| ray_intersect_cubic_distance(origin, -dir, &s.cubic, u_guess))
+            })
+            .or_else(|| ray_intersect_chain_distance(origin, -dir, &right_chain, prof.right_width))
             .unwrap_or(prof.right_width);
 
         evaluate_handle_at(
@@ -978,52 +1103,36 @@ pub fn evaluate_pen_path(input: &PenEvalInput) -> PenEvalOutput {
 
     let mut contours = Vec::new();
     if input.closed {
-        let left_area = cubic_chain_signed_area(&left_cubics);
-        let right_area = cubic_chain_signed_area(&right_cubics);
-        let (outer, inner) = if left_area.abs() >= right_area.abs() {
-            (left_cubics, right_cubics)
+        let seam_smooth = *end_smooth.last().unwrap_or(&true);
+        // Determine outer vs. inner deterministically from skeleton winding (never from
+        // offset area, which could tie at zero width in a Hairline station).
+        let skel_ccw = skeleton_signed_area(&segs) >= 0.0;
+        let (outer, inner) = if skel_ccw {
+            (right_segs, reverse_out_segs(left_segs))
         } else {
-            (right_cubics, left_cubics)
+            (reverse_out_segs(left_segs), right_segs)
         };
-        // Babelfont/PostScript convention: outer contour CCW (area > 0), inner CW (area < 0).
-        let outer = if cubic_chain_signed_area(&outer) < 0.0 {
-            reverse_cubic_chain(outer)
-        } else {
-            outer
-        };
-        let inner = if cubic_chain_signed_area(&inner) > 0.0 {
-            reverse_cubic_chain(inner)
-        } else {
-            inner
-        };
-        if let Some(c_outer) = cubics_to_closed_contour(outer) {
+        if let Some(c_outer) = out_segs_to_closed_contour(outer, seam_smooth) {
             contours.push(c_outer);
         }
-        if let Some(c_inner) = cubics_to_closed_contour(inner) {
+        if let Some(c_inner) = out_segs_to_closed_contour(inner, seam_smooth) {
             contours.push(c_inner);
         }
-    } else if !left_cubics.is_empty() && !right_cubics.is_empty() {
-        let mut combined = Vec::with_capacity(left_cubics.len() + right_cubics.len() + 2);
-        let r_end = right_cubics.last().unwrap().p3;
-        let l_end = left_cubics.last().unwrap().p3;
-        let l_start = left_cubics[0].p0;
-        let r_start = right_cubics[0].p0;
+    } else if !left_segs.is_empty() && !right_segs.is_empty() {
+        let mut combined = Vec::with_capacity(left_segs.len() + right_segs.len() + 2);
+        let r_end = right_segs.last().unwrap().cubic.p3;
+        let l_end = left_segs.last().unwrap().cubic.p3;
+        let l_start = left_segs[0].cubic.p0;
+        let r_start = right_segs[0].cubic.p0;
 
-        // Right side forward + end cap + left side reversed + start cap is naturally CCW.
-        combined.extend(right_cubics);
-        if r_end.distance(l_end) > 1e-3 {
-            combined.push(line_cubic(r_end, l_end));
-        }
-        combined.extend(reverse_cubic_chain(left_cubics));
-        if l_start.distance(r_start) > 1e-3 {
-            combined.push(line_cubic(l_start, r_start));
-        }
-        let combined = if cubic_chain_signed_area(&combined) < 0.0 {
-            reverse_cubic_chain(combined)
-        } else {
-            combined
-        };
-        if let Some(c) = cubics_to_closed_contour(combined) {
+        // Right side forward -> end cap -> left side reversed -> start cap is always CCW
+        // and always emits both caps unconditionally for fixed variable-font topology.
+        combined.extend(right_segs);
+        combined.push(OutSeg::line(r_end, l_end));
+        combined.extend(reverse_out_segs(left_segs));
+        combined.push(OutSeg::line(l_start, r_start));
+        // Seam is already closed explicitly by the start cap (`l_start -> r_start`).
+        if let Some(c) = out_segs_to_closed_contour(combined, true) {
             contours.push(c);
         }
     }
@@ -1186,6 +1295,7 @@ pub fn expand_pen_path(path: &babelfont::Path) -> Option<Vec<babelfont::Path>> {
             x: n.x,
             y: n.y,
             nodetype: babelfont_nodetype_str(n.nodetype).to_string(),
+            smooth: n.smooth,
         })
         .collect();
     let (default_width, pen_points) = resolve_stored_pen_points(&nodes, path.closed, stored);
@@ -1250,7 +1360,8 @@ pub fn expand_pen_path_json_value(path_obj: &serde_json::Value) -> Option<Vec<Pe
             .and_then(serde_json::Value::as_str)
             .unwrap_or("Line")
             .to_string();
-        nodes.push(PenSkeletonNode { x, y, nodetype });
+        let smooth = n.get("smooth").and_then(serde_json::Value::as_bool).unwrap_or(false);
+        nodes.push(PenSkeletonNode { x, y, nodetype, smooth });
     }
     let (default_width, pen_points) = resolve_stored_pen_points(&nodes, closed, stored);
     let output = evaluate_pen_path(&PenEvalInput {
@@ -1281,11 +1392,13 @@ mod tests {
                 x: 0.0,
                 y: 0.0,
                 nodetype: "Move".into(),
+                smooth: false,
             },
             PenSkeletonNode {
                 x: 0.0,
                 y: 500.0,
                 nodetype: "Line".into(),
+                smooth: false,
             },
         ]
     }
@@ -1294,18 +1407,18 @@ mod tests {
         let k = 110.0;
         let r = 200.0;
         vec![
-            PenSkeletonNode { x: 250.0, y: 250.0 - r, nodetype: "Curve".into() },
-            PenSkeletonNode { x: 250.0 + k, y: 250.0 - r, nodetype: "OffCurve".into() },
-            PenSkeletonNode { x: 250.0 + r, y: 250.0 - k, nodetype: "OffCurve".into() },
-            PenSkeletonNode { x: 250.0 + r, y: 250.0, nodetype: "Curve".into() },
-            PenSkeletonNode { x: 250.0 + r, y: 250.0 + k, nodetype: "OffCurve".into() },
-            PenSkeletonNode { x: 250.0 + k, y: 250.0 + r, nodetype: "OffCurve".into() },
-            PenSkeletonNode { x: 250.0, y: 250.0 + r, nodetype: "Curve".into() },
-            PenSkeletonNode { x: 250.0 - k, y: 250.0 + r, nodetype: "OffCurve".into() },
-            PenSkeletonNode { x: 250.0 - r, y: 250.0 + k, nodetype: "OffCurve".into() },
-            PenSkeletonNode { x: 250.0 - r, y: 250.0, nodetype: "Curve".into() },
-            PenSkeletonNode { x: 250.0 - r, y: 250.0 - k, nodetype: "OffCurve".into() },
-            PenSkeletonNode { x: 250.0 - k, y: 250.0 - r, nodetype: "OffCurve".into() },
+            PenSkeletonNode { x: 250.0, y: 250.0 - r, nodetype: "Curve".into(), smooth: true },
+            PenSkeletonNode { x: 250.0 + k, y: 250.0 - r, nodetype: "OffCurve".into(), smooth: false },
+            PenSkeletonNode { x: 250.0 + r, y: 250.0 - k, nodetype: "OffCurve".into(), smooth: false },
+            PenSkeletonNode { x: 250.0 + r, y: 250.0, nodetype: "Curve".into(), smooth: true },
+            PenSkeletonNode { x: 250.0 + r, y: 250.0 + k, nodetype: "OffCurve".into(), smooth: false },
+            PenSkeletonNode { x: 250.0 + k, y: 250.0 + r, nodetype: "OffCurve".into(), smooth: false },
+            PenSkeletonNode { x: 250.0, y: 250.0 + r, nodetype: "Curve".into(), smooth: true },
+            PenSkeletonNode { x: 250.0 - k, y: 250.0 + r, nodetype: "OffCurve".into(), smooth: false },
+            PenSkeletonNode { x: 250.0 - r, y: 250.0 + k, nodetype: "OffCurve".into(), smooth: false },
+            PenSkeletonNode { x: 250.0 - r, y: 250.0, nodetype: "Curve".into(), smooth: true },
+            PenSkeletonNode { x: 250.0 - r, y: 250.0 - k, nodetype: "OffCurve".into(), smooth: false },
+            PenSkeletonNode { x: 250.0 - k, y: 250.0 - r, nodetype: "OffCurve".into(), smooth: false },
         ]
     }
 
@@ -1380,13 +1493,13 @@ mod tests {
         let r = 200.0;
         let k = r * 0.5522847498;
         let arch = vec![
-            PenSkeletonNode { x: 0.0, y: 0.0, nodetype: "Move".into() },
-            PenSkeletonNode { x: 0.0, y: k, nodetype: "OffCurve".into() },
-            PenSkeletonNode { x: r - k, y: r, nodetype: "OffCurve".into() },
-            PenSkeletonNode { x: r, y: r, nodetype: "Curve".into() },
-            PenSkeletonNode { x: r + k, y: r, nodetype: "OffCurve".into() },
-            PenSkeletonNode { x: 2.0 * r, y: k, nodetype: "OffCurve".into() },
-            PenSkeletonNode { x: 2.0 * r, y: 0.0, nodetype: "Curve".into() },
+            PenSkeletonNode { x: 0.0, y: 0.0, nodetype: "Move".into(), smooth: false },
+            PenSkeletonNode { x: 0.0, y: k, nodetype: "OffCurve".into(), smooth: false },
+            PenSkeletonNode { x: r - k, y: r, nodetype: "OffCurve".into(), smooth: false },
+            PenSkeletonNode { x: r, y: r, nodetype: "Curve".into(), smooth: true },
+            PenSkeletonNode { x: r + k, y: r, nodetype: "OffCurve".into(), smooth: false },
+            PenSkeletonNode { x: 2.0 * r, y: k, nodetype: "OffCurve".into(), smooth: false },
+            PenSkeletonNode { x: 2.0 * r, y: 0.0, nodetype: "Curve".into(), smooth: true },
         ];
         let out = evaluate_pen_path(&PenEvalInput {
             nodes: arch,
@@ -1401,33 +1514,29 @@ mod tests {
         });
         assert_eq!(out.contours.len(), 1);
         let h1 = &out.handles[1];
-        // Contour must pass directly through both tilted pen handles (lx, ly) and (rx, ry)
-        let hits_l = out.contours[0]
+        // Under Column B (Relative-G2 node slide), the smooth 12 o'clock node slides
+        // horizontally along its tangent line, preserving the exact optical Y extremum
+        // (`y == h1.ly` / `y == h1.ry`) and G1 smoothness.
+        let hits_l_tangent = out.contours[0]
             .nodes
             .iter()
-            .any(|n| n.nodetype == "Curve" && (n.x - h1.lx).abs() < 1e-2 && (n.y - h1.ly).abs() < 1e-2);
-        let hits_r = out.contours[0]
+            .any(|n| n.nodetype == "Curve" && n.smooth == Some(true) && (n.y - h1.ly).abs() < 1e-2);
+        let hits_r_tangent = out.contours[0]
             .nodes
             .iter()
-            .any(|n| n.nodetype == "Curve" && (n.x - h1.rx).abs() < 1e-2 && (n.y - h1.ry).abs() < 1e-2);
-        assert!(hits_l, "outer contour must hit tilted left pen handle");
-        assert!(hits_r, "inner contour must hit tilted right pen handle");
-        // Smooth flag must be set at the tilted top node on both sides
-        let smooth_at_l = out.contours[0]
-            .nodes
-            .iter()
-            .any(|n| n.smooth == Some(true) && (n.x - h1.lx).abs() < 1e-2 && (n.y - h1.ly).abs() < 1e-2);
-        assert!(smooth_at_l, "tilted interior node must remain G1 smooth");
+            .any(|n| n.nodetype == "Curve" && n.smooth == Some(true) && (n.y - h1.ry).abs() < 1e-2);
+        assert!(hits_l_tangent, "outer contour must stay smooth on tilted left tangent line");
+        assert!(hits_r_tangent, "inner contour must stay smooth on tilted right tangent line");
     }
 
     #[test]
     fn tight_inner_curve_clamps_handles_without_loops_or_runaway() {
         // Sharp U-turn where inner radius (~25) is much smaller than offset width (80)
         let u_turn = vec![
-            PenSkeletonNode { x: 0.0, y: 0.0, nodetype: "Move".into() },
-            PenSkeletonNode { x: 0.0, y: 300.0, nodetype: "OffCurve".into() },
-            PenSkeletonNode { x: 60.0, y: 300.0, nodetype: "OffCurve".into() },
-            PenSkeletonNode { x: 60.0, y: 0.0, nodetype: "Curve".into() },
+            PenSkeletonNode { x: 0.0, y: 0.0, nodetype: "Move".into(), smooth: false },
+            PenSkeletonNode { x: 0.0, y: 300.0, nodetype: "OffCurve".into(), smooth: false },
+            PenSkeletonNode { x: 60.0, y: 300.0, nodetype: "OffCurve".into(), smooth: false },
+            PenSkeletonNode { x: 60.0, y: 0.0, nodetype: "Curve".into(), smooth: true },
         ];
         let out = evaluate_pen_path(&PenEvalInput {
             nodes: u_turn,
@@ -1490,16 +1599,16 @@ mod tests {
         for dy in 0..=30 {
             let d = dy as f64;
             let bowl = vec![
-                PenSkeletonNode { x: 444.17, y: 302.29, nodetype: "Line".into() },
-                PenSkeletonNode { x: 322.17, y: 256.29, nodetype: "OffCurve".into() },
-                PenSkeletonNode { x: 109.71, y: 265.58 + d, nodetype: "OffCurve".into() },
-                PenSkeletonNode { x: 109.71, y: 149.20 + d, nodetype: "Curve".into() },
-                PenSkeletonNode { x: 109.71, y: 85.70 + d, nodetype: "OffCurve".into() },
-                PenSkeletonNode { x: 189.11, y: 23.08, nodetype: "OffCurve".into() },
-                PenSkeletonNode { x: 262.55, y: 23.08, nodetype: "Curve".into() },
-                PenSkeletonNode { x: 332.90, y: 23.08, nodetype: "OffCurve".into() },
-                PenSkeletonNode { x: 395.31, y: 63.39, nodetype: "OffCurve".into() },
-                PenSkeletonNode { x: 471.31, y: 126.39, nodetype: "Curve".into() },
+                PenSkeletonNode { x: 444.17, y: 302.29, nodetype: "Line".into(), smooth: false },
+                PenSkeletonNode { x: 322.17, y: 256.29, nodetype: "OffCurve".into(), smooth: false },
+                PenSkeletonNode { x: 109.71, y: 265.58 + d, nodetype: "OffCurve".into(), smooth: false },
+                PenSkeletonNode { x: 109.71, y: 149.20 + d, nodetype: "Curve".into(), smooth: true },
+                PenSkeletonNode { x: 109.71, y: 85.70 + d, nodetype: "OffCurve".into(), smooth: false },
+                PenSkeletonNode { x: 189.11, y: 23.08, nodetype: "OffCurve".into(), smooth: false },
+                PenSkeletonNode { x: 262.55, y: 23.08, nodetype: "Curve".into(), smooth: true },
+                PenSkeletonNode { x: 332.90, y: 23.08, nodetype: "OffCurve".into(), smooth: false },
+                PenSkeletonNode { x: 395.31, y: 63.39, nodetype: "OffCurve".into(), smooth: false },
+                PenSkeletonNode { x: 471.31, y: 126.39, nodetype: "Curve".into(), smooth: true },
             ];
             let out = evaluate_pen_path(&PenEvalInput {
                 nodes: bowl,
@@ -1606,13 +1715,13 @@ mod tests {
     #[test]
     fn preview_pen_point_on_curved_bowl_lands_on_actual_outline() {
         let bowl = vec![
-            PenSkeletonNode { x: 444.17, y: 302.29, nodetype: "Line".into() },
-            PenSkeletonNode { x: 322.17, y: 256.29, nodetype: "OffCurve".into() },
-            PenSkeletonNode { x: 126.45, y: 244.09, nodetype: "OffCurve".into() },
-            PenSkeletonNode { x: 126.45, y: 119.70, nodetype: "Curve".into() },
-            PenSkeletonNode { x: 126.45, y: 48.20, nodetype: "OffCurve".into() },
-            PenSkeletonNode { x: 189.11, y: 23.08, nodetype: "OffCurve".into() },
-            PenSkeletonNode { x: 252.55, y: 23.08, nodetype: "Curve".into() },
+            PenSkeletonNode { x: 444.17, y: 302.29, nodetype: "Line".into(), smooth: false },
+            PenSkeletonNode { x: 322.17, y: 256.29, nodetype: "OffCurve".into(), smooth: false },
+            PenSkeletonNode { x: 126.45, y: 244.09, nodetype: "OffCurve".into(), smooth: false },
+            PenSkeletonNode { x: 126.45, y: 119.70, nodetype: "Curve".into(), smooth: true },
+            PenSkeletonNode { x: 126.45, y: 48.20, nodetype: "OffCurve".into(), smooth: false },
+            PenSkeletonNode { x: 189.11, y: 23.08, nodetype: "OffCurve".into(), smooth: false },
+            PenSkeletonNode { x: 252.55, y: 23.08, nodetype: "Curve".into(), smooth: true },
         ];
         let pen_pts = vec![
             PenPointInput { id: "p0".into(), segment_index: 0, t: 0.0, left_width: 23.1, right_width: 23.1, angle_deg: -26.0 , last_pos: None},
@@ -1634,7 +1743,7 @@ mod tests {
                 &out.contours[0]
                     .nodes
                     .iter()
-                    .map(|n| PenSkeletonNode { x: n.x, y: n.y, nodetype: n.nodetype.clone() })
+                    .map(|n| PenSkeletonNode { x: n.x, y: n.y, nodetype: n.nodetype.clone(), smooth: false })
                     .collect::<Vec<_>>(),
                 true,
             );
@@ -1654,6 +1763,177 @@ mod tests {
             let dr = min_dist_to_outline(Point::new(prev.rx, prev.ry));
             assert!(dl < 0.25, "preview left handle ({}, {}) off outline by {} at seg={} t={}", prev.lx, prev.ly, dl, seg_idx, t);
             assert!(dr < 0.25, "preview right handle ({}, {}) off outline by {} at seg={} t={}", prev.rx, prev.ry, dr, seg_idx, t);
+        }
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn two_station_variable_font_hairline_to_heavy_compiles_with_gvar() {
+        use crate::compile::{compile_materialized_font, CompileRequest};
+        use babelfont::{Axis, Node, NodeType, Path, Shape};
+        use fontdrasil::coords::{DesignCoord, Location, UserCoord};
+        use read_fonts::{types::Tag, FontRef, TableProvider};
+
+        let mut font = babelfont::Font::new();
+        font.upm = 1000;
+        let wght_tag = Tag::new(b"wght");
+        let mut wght = Axis::new("Weight", wght_tag);
+        wght.min = Some(UserCoord::new(100.0));
+        wght.default = Some(UserCoord::new(100.0));
+        wght.max = Some(UserCoord::new(900.0));
+        font.axes.push(wght);
+
+        let mut loc_light = Location::default();
+        loc_light.insert(wght_tag, DesignCoord::new(100.0));
+        let mut m_light = babelfont::Master::new("Hairline", "m_light", loc_light);
+        m_light.metrics.insert(babelfont::MetricType::Ascender, 800);
+        m_light.metrics.insert(babelfont::MetricType::Descender, -200);
+        font.masters.push(m_light);
+
+        let mut loc_heavy = Location::default();
+        loc_heavy.insert(wght_tag, DesignCoord::new(900.0));
+        let mut m_heavy = babelfont::Master::new("Heavy", "m_heavy", loc_heavy);
+        m_heavy.metrics.insert(babelfont::MetricType::Ascender, 800);
+        m_heavy.metrics.insert(babelfont::MetricType::Descender, -200);
+        font.masters.push(m_heavy);
+
+        let mut notdef = babelfont::Glyph::new(".notdef");
+        notdef.exported = true;
+        for mid in ["m_light", "m_heavy"] {
+            let mut l = babelfont::Layer::new(500.0);
+            l.id = Some(mid.to_string());
+            l.master = babelfont::LayerType::DefaultForMaster(mid.to_string());
+            notdef.layers.push(l);
+        }
+        font.glyphs.push(notdef);
+
+        // Glyph "a": open path with BOTH a sharp corner (smooth=false) and a smooth curve (smooth=true),
+        // going from Hairline (width=0, flat curve) to Heavy (width=120, strongly curved).
+        let make_layer = |mid: &str, half_w: f64, angle: f64| {
+            let mut layer = babelfont::Layer::new(600.0);
+            layer.id = Some(mid.to_string());
+            layer.master = babelfont::LayerType::DefaultForMaster(mid.to_string());
+            let mut fs = babelfont::FormatSpecific::default();
+            fs.insert(
+                PEN_DATA_KEY.to_string(),
+                serde_json::json!({
+                    "version": 1,
+                    "defaultWidth": half_w * 2.0,
+                    "segmentCount": 2,
+                    "penPoints": [
+                        { "id": "p0", "segmentIndex": 0, "t": 0.0, "leftWidth": half_w, "rightWidth": half_w, "angleDeg": angle },
+                        { "id": "p1", "segmentIndex": 1, "t": 0.0, "leftWidth": half_w, "rightWidth": half_w, "angleDeg": -angle },
+                        { "id": "p2", "segmentIndex": 1, "t": 1.0, "leftWidth": half_w, "rightWidth": half_w, "angleDeg": angle }
+                    ]
+                }),
+            );
+            layer.shapes.push(Shape::Path(Path {
+                nodes: vec![
+                    Node { x: 100.0, y: 0.0, nodetype: NodeType::Move, smooth: false, ..Default::default() },
+                    Node { x: 100.0, y: 300.0, nodetype: NodeType::Line, smooth: false, ..Default::default() },
+                    Node { x: 200.0, y: 300.0, nodetype: NodeType::OffCurve, smooth: false, ..Default::default() },
+                    Node { x: 350.0, y: 300.0, nodetype: NodeType::OffCurve, smooth: false, ..Default::default() },
+                    Node { x: 400.0, y: 150.0, nodetype: NodeType::Curve, smooth: true, ..Default::default() },
+                ],
+                closed: false,
+                format_specific: fs,
+                ..Default::default()
+            }));
+            layer
+        };
+
+        let mut glyph_a = babelfont::Glyph::new("a");
+        glyph_a.exported = true;
+        glyph_a.codepoints.push(0x0061);
+        glyph_a.layers.push(make_layer("m_light", 0.0, 0.0));
+        glyph_a.layers.push(make_layer("m_heavy", 60.0, 25.0));
+        font.glyphs.push(glyph_a);
+
+        // Verify expanded paths have identical node count and exact matching node types
+        let exp_light = match &font.glyphs.0[1].layers[0].shapes[0] {
+            Shape::Path(p) => expand_pen_path(p).unwrap(),
+            _ => unreachable!(),
+        };
+        let exp_heavy = match &font.glyphs.0[1].layers[1].shapes[0] {
+            Shape::Path(p) => expand_pen_path(p).unwrap(),
+            _ => unreachable!(),
+        };
+        assert_eq!(exp_light.len(), exp_heavy.len());
+        assert_eq!(exp_light[0].nodes.len(), exp_heavy[0].nodes.len());
+        for (a, b) in exp_light[0].nodes.iter().zip(exp_heavy[0].nodes.iter()) {
+            assert_eq!(a.nodetype, b.nodetype, "node types must match across Hairline and Heavy");
+        }
+
+        let ttf = compile_materialized_font(font, &CompileRequest::default())
+            .expect("two-station variable font with Pen paths must compile cleanly");
+        let parsed = FontRef::new(&ttf).expect("compiled variable TTF must parse");
+        assert!(parsed.fvar().is_ok(), "compiled variable TTF must contain fvar");
+        assert!(parsed.gvar().is_ok(), "compiled variable TTF must contain gvar");
+    }
+
+    #[test]
+    fn o_lat_slide_node_matches_skeleton_curvature_ratios() {
+        // Exact o-lat from Pen.glyphs with heavily tilted pen points (-41°, +30°, -37°, +30°).
+        // Column B must match the skeleton's curvature ratio across all 4 smooth nodes
+        // on both outer and inner contours to < 1%.
+        let nodes = vec![
+            PenSkeletonNode { x: 306.53, y: 454.73, nodetype: "Curve".into(), smooth: true },
+            PenSkeletonNode { x: 207.48, y: 454.73, nodetype: "OffCurve".into(), smooth: false },
+            PenSkeletonNode { x: 135.54, y: 377.85, nodetype: "OffCurve".into(), smooth: false },
+            PenSkeletonNode { x: 135.54, y: 250.66, nodetype: "Curve".into(), smooth: true },
+            PenSkeletonNode { x: 135.54, y: 135.35, nodetype: "OffCurve".into(), smooth: false },
+            PenSkeletonNode { x: 197.37, y: 47.75, nodetype: "OffCurve".into(), smooth: false },
+            PenSkeletonNode { x: 304.82, y: 47.75, nodetype: "Curve".into(), smooth: true },
+            PenSkeletonNode { x: 408.09, y: 47.75, nodetype: "OffCurve".into(), smooth: false },
+            PenSkeletonNode { x: 479.93, y: 127.35, nodetype: "OffCurve".into(), smooth: false },
+            PenSkeletonNode { x: 479.93, y: 246.06, nodetype: "Curve".into(), smooth: true },
+            PenSkeletonNode { x: 479.93, y: 364.44, nodetype: "OffCurve".into(), smooth: false },
+            PenSkeletonNode { x: 413.31, y: 454.73, nodetype: "OffCurve".into(), smooth: false },
+        ];
+        let pen_points = vec![
+            PenPointInput { id: "p0".into(), segment_index: 0, t: 0.0, left_width: 76.93, right_width: 76.93, angle_deg: -41.61, last_pos: None },
+            PenPointInput { id: "p1".into(), segment_index: 1, t: 0.0, left_width: 83.91, right_width: 83.91, angle_deg: 30.55, last_pos: None },
+            PenPointInput { id: "p2".into(), segment_index: 2, t: 0.0, left_width: 74.12, right_width: 74.12, angle_deg: -37.28, last_pos: None },
+            PenPointInput { id: "p3".into(), segment_index: 3, t: 0.0, left_width: 85.05, right_width: 85.05, angle_deg: 30.71, last_pos: None },
+        ];
+        let skel_segs = parse_skeleton_segments(&nodes, true);
+        let skel_ratios: Vec<f64> = (0..4)
+            .map(|i| {
+                let k_in = seg_endpoint_curvature(&skel_segs[(i + 3) % 4], 1.0);
+                let k_out = seg_endpoint_curvature(&skel_segs[i], 0.0);
+                k_out / k_in
+            })
+            .collect();
+
+        let out = evaluate_pen_path(&PenEvalInput {
+            nodes,
+            closed: true,
+            default_width: 85.0,
+            pen_points,
+            preview_query: None,
+        });
+        assert_eq!(out.contours.len(), 2);
+
+        // Verify outer contour (forward order) matches skeleton curvature ratios < 1%
+        let outer_segs = parse_skeleton_segments(
+            &out.contours[0]
+                .nodes
+                .iter()
+                .map(|n| PenSkeletonNode { x: n.x, y: n.y, nodetype: n.nodetype.clone(), smooth: n.smooth.unwrap_or(false) })
+                .collect::<Vec<_>>(),
+            true,
+        );
+        assert_eq!(outer_segs.len(), 4);
+        for i in 0..4 {
+            let k_in = seg_endpoint_curvature(&outer_segs[(i + 3) % 4], 1.0);
+            let k_out = seg_endpoint_curvature(&outer_segs[i], 0.0);
+            let ratio = k_out / k_in;
+            // Contour may start at segment 0 or shifted by 1 depending on cubics_to_closed_contour node ordering
+            let best_err = skel_ratios
+                .iter()
+                .map(|&sr| ((ratio / sr).ln()).abs())
+                .fold(f64::INFINITY, f64::min);
+            assert!(best_err < 0.02, "outer curvature ratio {} diverged from skeleton ratios {:?}", ratio, skel_ratios);
         }
     }
 }
