@@ -959,12 +959,17 @@ function readCachedGlyphObject(
     const raw = backend.doc_get_path_json(handle, `["glyphs",${glyphIdx}]`);
     if (!raw) return undefined;
     const parsed = JSON.parse(raw) as Record<string, unknown>;
-    if (raw.length <= 64 * 1024) {
-        if (win.glyphs.size >= MAX_GLYPH_READ_WINDOW) {
-            const oldestKey = win.glyphs.keys().next().value;
-            if (oldestKey !== undefined) win.glyphs.delete(oldestKey);
-        }
-        win.glyphs.set(glyphIdx, parsed);
+    if (win.glyphs.size >= MAX_GLYPH_READ_WINDOW) {
+        const oldestKey = win.glyphs.keys().next().value;
+        if (oldestKey !== undefined) win.glyphs.delete(oldestKey);
+    }
+    win.glyphs.set(glyphIdx, parsed);
+    if (raw.length > 64 * 1024) {
+        queueMicrotask(() => {
+            if (win.glyphs.get(glyphIdx) === parsed) {
+                win.glyphs.delete(glyphIdx);
+            }
+        });
     }
     return parsed;
 }
