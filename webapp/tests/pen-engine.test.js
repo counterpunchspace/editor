@@ -9,6 +9,7 @@ const {
     findNearestSkeletonPoint,
     computeOuterHandleDrag,
     computeCenterTripletShift,
+    computePenThicknessAdjust,
     remapPenPointsToSkeleton
 } = require('../js/pen-engine');
 
@@ -194,5 +195,83 @@ describe('pen-engine (compile-filter architecture)', () => {
         expect(hit.segmentIndex).toBe(0);
         expect(hit.t).toBe(1);
         expect(hit.snappedNodeIndex).toBe(1);
+    });
+
+    test('computePenThicknessAdjust adjusts X/Y width and angle around center', () => {
+        // Vertical stem: horizontal pen normal (-1, 0), total width 80 (40+40)
+        const vStem = {
+            id: 'v',
+            segmentIndex: 0,
+            t: 0.5,
+            cx: 100,
+            cy: 200,
+            lx: 60,
+            ly: 200,
+            rx: 140,
+            ry: 200,
+            leftWidth: 40,
+            rightWidth: 40,
+            angleDeg: 0,
+            nx: -1,
+            ny: 0,
+            tx: 0,
+            ty: 1
+        };
+        const vRight = computePenThicknessAdjust(vStem, 20, 50);
+        expect(vRight.leftWidth + vRight.rightWidth).toBeCloseTo(100, 4);
+        expect(vRight.leftWidth).toBeCloseTo(50, 4);
+        expect(vRight.angleDeg).toBeCloseTo(0, 4);
+
+        const vLeft = computePenThicknessAdjust(vStem, -30, 0);
+        expect(vLeft.leftWidth + vLeft.rightWidth).toBeCloseTo(50, 4);
+
+        // Horizontal bar: vertical pen normal (0, 1), asymmetric 30+50 = 80
+        const hBar = {
+            ...vStem,
+            id: 'h',
+            nx: 0,
+            ny: 1,
+            tx: 1,
+            ty: 0,
+            leftWidth: 30,
+            rightWidth: 50
+        };
+        const hUp = computePenThicknessAdjust(hBar, 50, 20);
+        expect(hUp.leftWidth + hUp.rightWidth).toBeCloseTo(100, 4);
+        expect(hUp.leftWidth).toBeCloseTo(37.5, 4);
+        expect(hUp.rightWidth).toBeCloseTo(62.5, 4);
+        expect(hUp.angleDeg).toBeCloseTo(0, 4);
+
+        // 45° diagonal handle: normal (0.7071, 0.7071), total width 100
+        const invSqrt2 = Math.SQRT1_2;
+        const diag = {
+            ...vStem,
+            id: 'd',
+            nx: invSqrt2,
+            ny: invSqrt2,
+            tx: invSqrt2,
+            ty: -invSqrt2,
+            leftWidth: 50,
+            rightWidth: 50
+        };
+        // Equal X and Y drag preserves angle and adds exact delta
+        const diagUniform = computePenThicknessAdjust(diag, 20, 20);
+        expect(diagUniform.leftWidth + diagUniform.rightWidth).toBeCloseTo(
+            120,
+            4
+        );
+        expect(diagUniform.angleDeg).toBeCloseTo(0, 4);
+
+        // Pure X drag widens X component and rotates toward horizontal
+        const diagX = computePenThicknessAdjust(diag, 40, 0);
+        expect(diagX.leftWidth + diagX.rightWidth).toBeCloseTo(
+            Math.hypot(140 * invSqrt2, 100 * invSqrt2),
+            4
+        );
+        expect(diagX.angleDeg).toBeLessThan(-5);
+
+        // Pure Y drag thickens Y component and rotates toward vertical
+        const diagY = computePenThicknessAdjust(diag, 0, 40);
+        expect(diagY.angleDeg).toBeGreaterThan(5);
     });
 });
