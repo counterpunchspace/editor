@@ -232,8 +232,7 @@ describe('Mega-Round 39 audit fixes', () => {
             classifications: new Map([['a', 'match']]),
             glyphCount: undefined,
             hasError: false,
-            cachedDataVersion: undefined,
-            cachedContextVersion: undefined
+            cachedDataVersion: undefined
         };
 
         const origPlugins = manager.plugins;

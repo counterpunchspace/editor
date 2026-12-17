@@ -1196,17 +1196,21 @@ impl RustDoc {
         Some((prev_rev, layer_idx))
     }
 
-    /// CW-148: Attach Phase-2 `format_specific` maps directly onto `glyphs[glyph_idx]`
-    /// after Phase-1 `glyph_val` JSON has been parsed and dropped.
+    /// CW-148 / CW-154: Attach Phase-2 `format_specific` maps directly onto `glyphs[glyph_idx]`
+    /// after Phase-1 `glyph_val` JSON has been parsed and dropped. Detaches `cached_shared`'s
+    /// slot BEFORE `Arc::make_mut` so `strong_count == 1` avoids cloning the glyph when unshared.
     pub fn attach_glyph_format_specific(
         &mut self,
         glyph_idx: usize,
         glyph_fs: Option<babelfont::FormatSpecific>,
         layer_fs: Vec<Option<babelfont::FormatSpecific>>,
     ) {
-        let Some(slot) = self.glyphs.get_mut(glyph_idx) else {
+        if glyph_idx >= self.glyphs.len() {
             return;
-        };
+        }
+        let rev = self.revision;
+        self.detach_cached_shared_glyph(rev, glyph_idx, true);
+        let slot = &mut self.glyphs[glyph_idx];
         match slot {
             GlyphSlot::Typed(t) => {
                 let g_mut = Arc::make_mut(&mut t.glyph);
@@ -1238,20 +1242,7 @@ impl RustDoc {
                 }
             }
         }
-        // Keep `cached_shared` pointing at the updated `Arc<Glyph>` if warm at `self.revision`.
-        if let Some((crev, ref mut cached)) = self.cached_shared {
-            if crev == self.revision {
-                if let Some(g_arc) = self.glyphs[glyph_idx].to_babelfont_glyph_arc() {
-                    if let Some(shared_mut) = Arc::get_mut(cached) {
-                        if let Some(&s_idx) = shared_mut.glyph_index.get(g_arc.name.as_str()) {
-                            shared_mut.glyphs[s_idx] = g_arc;
-                        }
-                    } else {
-                        self.cached_shared = None;
-                    }
-                }
-            }
-        }
+        self.update_cached_shared_glyph(rev, glyph_idx);
     }
 
     /// CW-87: Complete a single-layer replacement prepared by `prepare_glyph_layer_replace`.
@@ -6514,8 +6505,10 @@ mod tests {
         let mut t1 = Vec::new();
         let full_val = crate::ydoc_read::from_yglyph_map(&txn, &gmap, &mut t1).unwrap();
         let mut t2 = Vec::new();
-        let (split_val, g_fs, l_fs, has_g_fs, l_has_fs) =
-            crate::ydoc_read::from_yglyph_map_split_fs(&txn, &gmap, &mut t2).unwrap();
+        let (split_val, layer_ids, has_g_fs, l_has_fs) =
+            crate::ydoc_read::from_yglyph_map_without_fs(&txn, &gmap, &mut t2).unwrap();
+        let (g_fs, l_fs) =
+            crate::ydoc_read::read_yglyph_format_specific(&txn, &gmap, &layer_ids);
 
         let slot_full = GlyphSlot::from_value(full_val);
         let slot_split = GlyphSlot::from_value_with_fs(split_val, g_fs, l_fs, has_g_fs, l_has_fs);
@@ -6539,9 +6532,11 @@ mod tests {
         };
         let (prev_rev, l_idx) = doc.prepare_glyph_layer_replace(0, "M1").unwrap();
         let mut t3 = Vec::new();
-        let (d_val, d_fs, d_has_fs) =
-            crate::ydoc_read::from_ydrawing_map_split_fs(&txn, &drawing_map, Some("A"), &mut t3)
+        let (d_val, d_fs_map, d_has_fs) =
+            crate::ydoc_read::from_ydrawing_map_without_fs(&txn, &drawing_map, Some("A"), &mut t3)
                 .unwrap();
+        let d_fs = d_fs_map
+            .map(|m| crate::ydoc_read::from_ymap_to_format_specific(&txn, &m));
         assert!(doc.finish_glyph_layer_replace(0, l_idx, prev_rev, d_val, d_fs, d_has_fs));
         assert_eq!(doc.compute_drawing_fingerprint("A", "M1").unwrap(), fp_before);
         assert_eq!(doc.glyphs[0].to_value(), slot_full.to_value());

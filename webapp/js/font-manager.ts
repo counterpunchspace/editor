@@ -6416,10 +6416,13 @@ class FontManager {
     ): Promise<boolean> {
         const isSupersededSession = this.createSessionFence();
         const canRunSynchronously =
-            this._workerYjsSendInFlight === 0 &&
+            this._nonPipelineableWorkerCacheUpdates === 0 &&
+            this._workerPreviewSendInFlight === 0 &&
             this._workerMirrorState.kind === 'synced' &&
             fontCompilation?.isSharedMemoryUnifiedMode?.() === true &&
-            fontCompilation?.isWorkerDocReadySynchronously?.() === true;
+            (fontCompilation?.isWorkerDocReadySynchronously?.() === true ||
+                fontCompilation?.canPipelineBehindPostedSyncSharedFont?.() ===
+                    true);
         const runSend = async (): Promise<boolean> => {
             if (isSupersededSession() || !fontCompilation) return false;
             // Bridge initialization starts the authoritative worker seed
@@ -6527,19 +6530,23 @@ class FontManager {
                     glyphRenames.length > 0 ||
                     !documentId ||
                     !documentId.startsWith('glyph:');
-                const isKerningOnlyMeta =
+                const isOutlinePreservingMeta =
                     metaChanged &&
-                    !invalidateLayoutClosure &&
                     glyphRenames.length === 0 &&
                     nonGlyphChangeHints.length > 0 &&
                     nonGlyphChangeHints.every(
-                        (h) => h === 'kerning' || h === 'cache-neutral'
+                        (h) =>
+                            h === 'kerning' ||
+                            h === 'kerning-value' ||
+                            h === 'kerning-groups' ||
+                            h === 'feature-code' ||
+                            h === 'cache-neutral'
                     );
                 const synced = await fontCompilation.syncSharedFont({
                     changedGlyphs,
                     metaChanged,
                     invalidateLayoutClosure,
-                    clearOutlines: !isKerningOnlyMeta,
+                    clearOutlines: !isOutlinePreservingMeta,
                     mergeIntoExisting: this.isLocalSparseFont?.() === true
                 });
                 if (synced) return !isSupersededSession();
@@ -6674,7 +6681,12 @@ class FontManager {
                 this._workerYjsSendInFlight - 1
             );
         });
-        this.workerYjsSendQueue = queuedSend.catch(() => undefined);
+        this.workerYjsSendQueue = canRunSynchronously
+            ? Promise.all([
+                  this.workerYjsSendQueue.catch(() => undefined),
+                  queuedSend.catch(() => undefined)
+              ]).then(() => undefined)
+            : queuedSend.catch(() => undefined);
         return queuedSend;
     }
     /**

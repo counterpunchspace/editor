@@ -247,28 +247,3 @@ describe('M32 .3 & .4: single-pass normalization preserves immutability and Y.Do
         expect(roundTripped.layers[0].shapes[0].nodes[0].x).toBe(10);
     });
 });
-
-describe('M32 .5: PatchSyncEngine._transactionDidChange', () => {
-    test('returns false for empty transactions and true for writes/deletions', () => {
-        const doc = new Y.Doc({ gc: false });
-        const map = doc.getMap('m');
-        const results = [];
-        doc.on('afterTransaction', (tx) => {
-            results.push(PatchSyncEngine._transactionDidChange(tx));
-        });
-
-        // Empty transaction -> false
-        doc.transact(() => {});
-        // Write -> true
-        doc.transact(() => {
-            map.set('k', 1);
-        });
-        // Delete -> true
-        doc.transact(() => {
-            map.delete('k');
-        });
-        doc.destroy();
-
-        expect(results).toEqual([false, true, true]);
-    });
-});

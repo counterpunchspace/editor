@@ -200,7 +200,7 @@ export async function openInviteeOnAsset(
     await inviteePage.waitForFunction(
         () => !!(window as any).currentFontModel?.findGlyph?.('a'),
         undefined,
-        { timeout: 180000 }
+        { timeout: 180000, polling: 25 }
     );
     await alignEditorCanvas(inviteePage, 'a', { wght: 200 });
     await waitForCloudLiveIdle(inviteePage, 60000);

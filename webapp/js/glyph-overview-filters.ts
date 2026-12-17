@@ -144,7 +144,6 @@ interface GlyphFilterPlugin {
     sourceNamespace?: string;
     hasCandidateFunction?: boolean;
     cachedDataVersion?: number;
-    cachedContextVersion?: number;
     cachedOpenGeneration?: number;
 }
 
@@ -311,8 +310,6 @@ export class GlyphOverviewFilterManager {
     private openRecountFallbackTimer: number | null = null;
     private filterWorkChain: Promise<void> = Promise.resolve();
     private inFlightCountRequests: number = 0;
-    private sharedPluginContext: Record<string, any> = {};
-    private sharedPluginContextVersion: number = 1;
     private userFilterScanGeneration: number = 0;
     private pendingUserFilterChangeRecords: unknown[] = [];
     private pendingUserFilterChangePaths: Set<string> = new Set();
@@ -1047,7 +1044,6 @@ export class GlyphOverviewFilterManager {
         plugin.classifications.clear();
         plugin.lastResults = undefined;
         plugin.cachedDataVersion = undefined;
-        plugin.cachedContextVersion = undefined;
         plugin.cachedOpenGeneration = undefined;
         // Keep sourceLoaded so font-open rebuilds reuse already-exec'd Python.
         // Drop the displayed count so the sidebar shows "—" while a reload
@@ -1493,7 +1489,6 @@ export class GlyphOverviewFilterManager {
             filter.sourceNamespace = prior.sourceNamespace;
             filter.hasCandidateFunction = prior.hasCandidateFunction;
             filter.cachedDataVersion = prior.cachedDataVersion;
-            filter.cachedContextVersion = prior.cachedContextVersion;
             filter.cachedOpenGeneration = prior.cachedOpenGeneration;
             filter.glyphCount = prior.glyphCount;
             filter.hasError = prior.hasError;
@@ -2588,7 +2583,6 @@ export class GlyphOverviewFilterManager {
     private stampFilterCache(plugin: GlyphFilterPlugin): void {
         plugin.cachedOpenGeneration = this.openGeneration;
         plugin.cachedDataVersion = this.getCurrentDataVersion() ?? undefined;
-        plugin.cachedContextVersion = this.sharedPluginContextVersion;
     }
     private getCurrentDataVersion(): number | null {
         const version = window.fontManager?.currentFont?.changeVersion;
@@ -3648,7 +3642,6 @@ export class GlyphOverviewFilterManager {
                 plugin.groups = {};
                 plugin.cachedDataVersion =
                     dataVersion === null ? undefined : dataVersion;
-                plugin.cachedContextVersion = this.sharedPluginContextVersion;
                 this.updatePluginCount(plugin);
                 return;
             }
@@ -3664,7 +3657,6 @@ export class GlyphOverviewFilterManager {
             plugin.groups = augmentedGroups;
             plugin.cachedDataVersion =
                 dataVersion === null ? undefined : dataVersion;
-            plugin.cachedContextVersion = this.sharedPluginContextVersion;
             this.updatePluginCount(plugin);
         } catch (error) {
             console.error(

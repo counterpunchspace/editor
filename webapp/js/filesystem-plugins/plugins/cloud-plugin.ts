@@ -37,7 +37,6 @@ import {
     type CloudShardIoOptions
 } from '../../cloud-adapter';
 import {
-    buildGlyphRevisionTokenMap,
     CLOUD_SUBSCRIPTION_LAPSED_CODE,
     CloudRoomTokenError,
     createMicrotaskRevisionLookup,

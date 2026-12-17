@@ -101,7 +101,6 @@ export function configurePythonAceEditor(
     let fileButton: HTMLButtonElement | null = null;
     let reloadButton: HTMLButtonElement | null = null;
     let isScriptViewFocused = false;
-    let tippyInstance: TippyInstance | null = null;
 
     // File state
     let currentFilePath: string | null = null; // Full path to the file
@@ -746,7 +745,7 @@ export function configurePythonAceEditor(
     function initFileMenu() {
         if (!fileButton) return;
 
-        tippyInstance = createBackdropTippyMenu(fileButton, {
+        createBackdropTippyMenu(fileButton, {
             backdropClass: 'script-file-menu-backdrop',
             activeClass: 'menu-active',
             content: getFileMenuHtml(),

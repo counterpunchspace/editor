@@ -1,9 +1,13 @@
-jest.mock('../js/glyph-tile-renderer-fast', () => ({
-    fastGlyphTileRenderer: {
-        renderToCanvas: jest.fn(),
-        updateThemeColors: jest.fn()
-    }
-}));
+jest.mock('../js/glyph-tile-renderer-fast', () => {
+    const actual = jest.requireActual('../js/glyph-tile-renderer-fast');
+    return {
+        ...actual,
+        fastGlyphTileRenderer: {
+            renderToCanvas: jest.fn(),
+            updateThemeColors: jest.fn()
+        }
+    };
+});
 
 jest.mock('../js/glyph-overview-filters', () => ({}));
 

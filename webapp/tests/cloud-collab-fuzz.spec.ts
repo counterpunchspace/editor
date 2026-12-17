@@ -683,9 +683,12 @@ test.describe('cloud collaboration fuzz', () => {
 
             const openEditor = async (page: Page) => {
                 await focusView(page, 'ControlOrMeta+Shift+E', 'view-editor');
-                await alignEditorCanvas(page, 'a', {
-                    wght: FUZZ_STATIONS[0].wght
-                });
+                await alignEditorCanvas(
+                    page,
+                    'a',
+                    { wght: FUZZ_STATIONS[0].wght },
+                    { settleMs: 0 }
+                );
                 // The editing font holds the glyphs of the window’s text:
                 // every window shows all fuzz glyphs.
                 await openFuzzGlyph(page, 'a', FUZZ_STATIONS[0].id);
@@ -697,7 +700,7 @@ test.describe('cloud collaboration fuzz', () => {
                 const errors = await collectPageErrors(linked);
                 await waitForCanvasReady(linked);
                 await waitForFontLoaded(linked);
-                await waitForFullStateSync(linked);
+                await waitForFullStateSync(linked, { settleMs: 0 });
                 await waitForBridgeReady(linked, { settleMs: 0 });
                 await waitForWindowSyncReady(linked);
                 await installEditingFontCompileTracker(linked);
@@ -2184,7 +2187,7 @@ test.describe('cloud collaboration fuzz', () => {
                                         },
                                         {
                                             timeout: 60000,
-                                            intervals: [25, 50, 100, 250, 500],
+                                            intervals: [25, 50, 100, 200],
                                             message: `${label}: compiled outlines in ${window.name} are stale`
                                         }
                                     )
@@ -4257,7 +4260,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 },
                                 {
                                     timeout: 30000,
-                                    intervals: [20, 40, 80, 150, 250],
+                                    intervals: [25, 50, 100, 200],
                                     message: `${fuzzWindow.name}: live sockets connected`
                                 }
                             )
@@ -6056,7 +6059,7 @@ test.describe('cloud collaboration fuzz', () => {
                                         }),
                                     {
                                         timeout: 60000,
-                                        intervals: [50, 100, 250],
+                                        intervals: [25, 50, 100, 200],
                                         message: `mid-loop WS drop at step ${step}: O2 font-core reconnected and settled`
                                     }
                                 )
@@ -10349,7 +10352,7 @@ test.describe('cloud collaboration fuzz', () => {
                             },
                             {
                                 timeout: 15000,
-                                intervals: [50, 100, 200],
+                                intervals: [25, 50, 100, 200],
                                 message:
                                     'FG-1 (Cycle 95): L1 trace logged history-entry-taken-back for target item'
                             }
@@ -10625,7 +10628,7 @@ test.describe('cloud collaboration fuzz', () => {
                         await expect
                             .poll(() => readSyncRev(wHigh.win.page), {
                                 timeout: 30000,
-                                intervals: [50, 100, 200],
+                                intervals: [25, 50, 100, 200],
                                 message:
                                     'Phase 2e-gc-gap (FG-1): wHigh received u_mid before writing u_high'
                             })
@@ -10657,7 +10660,7 @@ test.describe('cloud collaboration fuzz', () => {
                         await expect
                             .poll(() => readSyncRev(wMid.win.page), {
                                 timeout: 30000,
-                                intervals: [50, 100, 200],
+                                intervals: [25, 50, 100, 200],
                                 message:
                                     'Phase 2e-gc-gap (FG-1): wMid received u_high (GC-ing u_mid)'
                             })
@@ -14308,7 +14311,7 @@ test.describe('cloud collaboration fuzz', () => {
                         await expect
                             .poll(() => iMidPartGetCount, {
                                 timeout: 15000,
-                                intervals: [50, 100, 200],
+                                intervals: [25, 50, 100, 200],
                                 message:
                                     'multipart split (FG-2): I issued overlapping GET /live while part 2/N was held'
                             })
@@ -14344,7 +14347,7 @@ test.describe('cloud collaboration fuzz', () => {
                         await expect
                             .poll(() => iForceBodyRetry503Left, {
                                 timeout: 30000,
-                                intervals: [50, 100, 200],
+                                intervals: [25, 50, 100, 200],
                                 message:
                                     'multipart split (FG-1): I forceBody retry GET /live hit injected transient 503'
                             })
@@ -15264,7 +15267,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 }),
                             {
                                 timeout: 60000,
-                                intervals: [25, 50, 100, 250],
+                                intervals: [25, 50, 100, 200],
                                 message:
                                     'multi-page WS sync (FG-2): O2 received Page 1 (hasMore: true) and held follow-up sync-request'
                             }
@@ -15421,7 +15424,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 ),
                             {
                                 timeout: 60000,
-                                intervals: [50, 100, 250],
+                                intervals: [25, 50, 100, 200],
                                 message: `multi-page WS sync (FG-2): all 5 windows observe V_live (${liveMarkerValue})`
                             }
                         )
@@ -16158,7 +16161,7 @@ test.describe('cloud collaboration fuzz', () => {
                             }),
                         {
                             timeout: 120000,
-                            intervals: [100, 250, 500],
+                            intervals: [25, 50, 100, 200],
                             message:
                                 'peer-tab WAL (FH-16): O2 finished reconnect ready-barrier after unblock'
                         }
@@ -18819,7 +18822,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 }, behDocId),
                             {
                                 timeout: 30000,
-                                intervals: [50, 100, 250],
+                                intervals: [25, 50, 100, 200],
                                 message:
                                     'FG-2 (Cycle 99): beh-ar is resident on O2 and NOT in O2 liveDocumentIds()'
                             }
@@ -19466,7 +19469,7 @@ test.describe('cloud collaboration fuzz', () => {
                                     }, evictedMarkInfo.glyphId!),
                                 {
                                     timeout: 15000,
-                                    intervals: [50, 100, 250],
+                                    intervals: [25, 50, 100, 200],
                                     message:
                                         'sparse eviction (FG-1): O2 revision feed observed M edit on evicted dieresiscomb'
                                 }
@@ -19675,7 +19678,7 @@ test.describe('cloud collaboration fuzz', () => {
                                                 ws.readyState !== WebSocket.OPEN
                                             );
                                         }),
-                                    { timeout: 10000, intervals: [50, 100, 200] }
+                                    { timeout: 10000, intervals: [25, 50, 100, 200] }
                                 )
                                 .toBe(true);
                             const ct32Marker = `ct32-${Date.now()}`;
@@ -19723,7 +19726,7 @@ test.describe('cloud collaboration fuzz', () => {
                                         ),
                                     {
                                         timeout: 30000,
-                                        intervals: [50, 100, 250],
+                                        intervals: [25, 50, 100, 200],
                                         message:
                                             'FH-34A (CT-32): O2 caught up resident q/M2 edit after sparse reconnect'
                                     }
@@ -19873,7 +19876,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 ),
                             {
                                 timeout: 15000,
-                                intervals: [50, 100, 250],
+                                intervals: [25, 50, 100, 200],
                                 message:
                                     'sparse tombstone/rename (FG-1): O2 catalog observed live fuzz.sparse_tomb (glyphId2) and fuzz.sparse_ren2'
                             }
@@ -20130,7 +20133,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 ),
                             {
                                 timeout: 15000,
-                                intervals: [50, 100, 250],
+                                intervals: [25, 50, 100, 200],
                                 message:
                                     'sparse resident-tombstone (FG-2): O2 catalog observed live glyphId3 and tombstoned glyphId2'
                             }
@@ -20148,6 +20151,11 @@ test.describe('cloud collaboration fuzz', () => {
                             await fm?.ensureSparseHydrationForCompile?.('', [
                                 tombName
                             ]);
+                            // FH-75: confirm remote tombstoned glyph shard was auto-torn-down
+                            // before any explicit unloadCleanGlyphDocuments call.
+                            const heldBeforeExplicitUnload = Boolean(
+                                bridge?._hasHeldGlyphDoc?.(tombId2)
+                            );
                             // Explicitly unload tombstoned glyphId2 while live
                             // glyphId3 is resident so Rust `unload_ydoc_documents`
                             // runs against the stale prev_name (guarding 147a73be).
@@ -20189,6 +20197,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 (o) => o?.name === tombName
                             );
                             return {
+                                heldBeforeExplicitUnload,
                                 oldTombResident:
                                     bridge?.hasResidentGlyphDocument?.(
                                         `glyph:${tombId2}`
@@ -20212,6 +20221,10 @@ test.describe('cloud collaboration fuzz', () => {
                             wght: FUZZ_STATIONS[0].wght
                         }
                     );
+                    expect(
+                        residentTombChecked.heldBeforeExplicitUnload,
+                        'FH-75: remote tombstoned glyph shard was auto-torn-down before explicit unloadCleanGlyphDocuments'
+                    ).toBe(false);
                     expect(
                         residentTombChecked.oldTombResident,
                         'sparse resident-tombstone (FG-2): tombstoned glyphId2 unloaded from O2'
@@ -20259,7 +20272,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 }),
                             {
                                 timeout: 10000,
-                                intervals: [50, 100, 200],
+                                intervals: [25, 50, 100, 200],
                                 message:
                                     'sparse eviction (FG-5): O2 resident-closure hydration settled before write-blocker check'
                             }
@@ -21569,7 +21582,7 @@ test.describe('cloud collaboration fuzz', () => {
                         await expect
                             .poll(() => o2SparsePost503Left, {
                                 timeout: 15000,
-                                intervals: [50, 100, 200],
+                                intervals: [25, 50, 100, 200],
                                 message:
                                     'sparse eviction (FG-2): O2 dieresiscomb POST /live hit injected 503'
                             })
@@ -21861,7 +21874,7 @@ test.describe('cloud collaboration fuzz', () => {
                                         ),
                                     {
                                         timeout: 30000,
-                                        intervals: [50, 100, 200],
+                                        intervals: [25, 50, 100, 200],
                                         message:
                                             'sparse eviction (FG-2 / CT-271): alef-ar +1 width synced to all peers before undo'
                                     }
@@ -21970,7 +21983,7 @@ test.describe('cloud collaboration fuzz', () => {
                                     ),
                                 {
                                     timeout: 30000,
-                                    intervals: [50, 100, 200],
+                                    intervals: [25, 50, 100, 200],
                                     message:
                                         'FG-2 (CT-274): O2 catalog observed scratch glyph'
                                 }
@@ -22135,7 +22148,7 @@ test.describe('cloud collaboration fuzz', () => {
                                         ),
                                     {
                                         timeout: 30000,
-                                        intervals: [50, 100, 200],
+                                        intervals: [25, 50, 100, 200],
                                         message:
                                             'FG-2 (CT-274): O2 observed remote deletion while catch-up is in flight'
                                     }
@@ -22171,7 +22184,7 @@ test.describe('cloud collaboration fuzz', () => {
                                         }, delCuDocId),
                                     {
                                         timeout: 15000,
-                                        intervals: [50, 100, 200],
+                                        intervals: [25, 50, 100, 200],
                                         message:
                                             'FG-2 (CT-274): O2 deleted-unloaded catch-up settled cleanly without retry loop'
                                     }
@@ -22311,7 +22324,7 @@ test.describe('cloud collaboration fuzz', () => {
                             }),
                         {
                             timeout: 10000,
-                            intervals: [50, 100, 200],
+                            intervals: [25, 50, 100, 200],
                             message:
                                 'linked sparse eviction (FG-2): I resident-closure and overview-hydration idle before eviction'
                         }
@@ -22415,7 +22428,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 ),
                             {
                                 timeout: 15000,
-                                intervals: [50, 100, 200],
+                                intervals: [25, 50, 100, 200],
                                 message:
                                     'linked sparse eviction (FG-2): sparse-residency relay evicted beh-ar on linked window L2'
                             }
@@ -22477,7 +22490,7 @@ test.describe('cloud collaboration fuzz', () => {
                             },
                             {
                                 timeout: 30000,
-                                intervals: [50, 100, 200],
+                                intervals: [25, 50, 100, 200],
                                 message:
                                     'linked sparse eviction (FG-2): beh-ar re-hydrated with M +5 width on both I and L2'
                             }
@@ -22520,7 +22533,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 ),
                             {
                                 timeout: 30000,
-                                intervals: [50, 100, 200],
+                                intervals: [25, 50, 100, 200],
                                 message:
                                     'linked sparse eviction (FG-2): L2 +3 edit on re-hydrated beh-ar propagated to M'
                             }
@@ -22549,7 +22562,7 @@ test.describe('cloud collaboration fuzz', () => {
                                     ),
                                 {
                                     timeout: 30000,
-                                    intervals: [50, 100, 200],
+                                    intervals: [25, 50, 100, 200],
                                     message:
                                         'linked sparse eviction (FG-2): L2 undo reverted beh-ar width to +5 on M'
                                 }
@@ -22606,7 +22619,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 ),
                             {
                                 timeout: 30000,
-                                intervals: [50, 100, 200],
+                                intervals: [25, 50, 100, 200],
                                 message: `linked held-until-loaded (FG-1): I catalog observed ${heldDeltaGlyph}`
                             }
                         )
@@ -22669,7 +22682,7 @@ test.describe('cloud collaboration fuzz', () => {
                             },
                             {
                                 timeout: 30000,
-                                intervals: [50, 100, 200],
+                                intervals: [25, 50, 100, 200],
                                 message: `linked held-until-loaded (FG-1): I hydrated ${heldDeltaGlyph} and L2 hydration idle before asymmetric L2 unload`
                             }
                         )
@@ -22990,7 +23003,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 },
                                 {
                                     timeout: 30000,
-                                    intervals: [50, 100, 200],
+                                    intervals: [25, 50, 100, 200],
                                     message: `linked held-until-loaded (FG-1): L2 held delta(s), auto-hydrated ${heldDeltaGlyph}, drained _heldUntilLoaded, and converged to +7 width`
                                 }
                             )
@@ -23021,7 +23034,7 @@ test.describe('cloud collaboration fuzz', () => {
                                     ),
                                 {
                                     timeout: 30000,
-                                    intervals: [50, 100, 200],
+                                    intervals: [25, 50, 100, 200],
                                     message: `linked held-until-loaded (FG-1): I +7 edit on ${heldDeltaGlyph} propagated to M`
                                 }
                             )
@@ -23102,7 +23115,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 ),
                             {
                                 timeout: 30000,
-                                intervals: [50, 100, 200],
+                                intervals: [25, 50, 100, 200],
                                 message: `linked read-only unloaded replay (FG-1): I catalog observed ${roGlyph}`
                             }
                         )
@@ -23149,7 +23162,7 @@ test.describe('cloud collaboration fuzz', () => {
                             },
                             {
                                 timeout: 30000,
-                                intervals: [50, 100, 200],
+                                intervals: [25, 50, 100, 200],
                                 message: `linked read-only unloaded replay (FG-1): I hydrated ${roGlyph} and L2 catalog observed it`
                             }
                         )
@@ -23213,7 +23226,7 @@ test.describe('cloud collaboration fuzz', () => {
                             },
                             {
                                 timeout: 30000,
-                                intervals: [50, 100, 200],
+                                intervals: [25, 50, 100, 200],
                                 message: `linked read-only unloaded replay (FG-1): I and L2 both hydrated ${roGlyph} and idle`
                             }
                         )
@@ -23426,7 +23439,7 @@ test.describe('cloud collaboration fuzz', () => {
                                     }, roDocId as string),
                                 {
                                     timeout: 30000,
-                                    intervals: [50, 100, 200],
+                                    intervals: [25, 50, 100, 200],
                                     message: `linked read-only unloaded replay (FG-1): I queued refused linked packet for ${roGlyph} and relayed it once to cloud`
                                 }
                             )
@@ -23575,7 +23588,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 },
                                 {
                                     timeout: 30000,
-                                    intervals: [50, 100, 200],
+                                    intervals: [25, 50, 100, 200],
                                     message: `linked read-only unloaded replay (FG-1): lifting read-only on I prepended to _heldUntilLoaded, auto-hydrated ${roGlyph}, drained cleanly without double-relay, and converged to +9 width`
                                 }
                             )
@@ -23608,7 +23621,7 @@ test.describe('cloud collaboration fuzz', () => {
                                     ),
                                 {
                                     timeout: 30000,
-                                    intervals: [50, 100, 200],
+                                    intervals: [25, 50, 100, 200],
                                     message: `linked read-only unloaded replay (FG-1): L2 +9 edit on ${roGlyph} propagated to M`
                                 }
                             )
@@ -23779,7 +23792,7 @@ test.describe('cloud collaboration fuzz', () => {
                                     ),
                                 {
                                     timeout: 30000,
-                                    intervals: [50, 100, 200],
+                                    intervals: [25, 50, 100, 200],
                                     message: `sparse cyclic rename (FH-204): I catalog observed ${sparseSwapA} and ${sparseSwapB}`
                                 }
                             )
@@ -23884,7 +23897,7 @@ test.describe('cloud collaboration fuzz', () => {
                                     ),
                                 {
                                     timeout: 20000,
-                                    intervals: [50, 100, 200],
+                                    intervals: [25, 50, 100, 200],
                                     message: `sparse cyclic rename (FH-204): before swap, I has ${sparseSwapA} resident (410) and ${sparseSwapB} dormant`
                                 }
                             )
@@ -23975,7 +23988,7 @@ test.describe('cloud collaboration fuzz', () => {
                                     ),
                                 {
                                     timeout: 30000,
-                                    intervals: [50, 100, 200],
+                                    intervals: [25, 50, 100, 200],
                                     message: `sparse cyclic rename (FH-204): I resolved swapped names (${sparseSwapA} -> docB dormant or hydrated, ${sparseSwapB} -> docA resident width 410)`
                                 }
                             )
@@ -24059,7 +24072,7 @@ test.describe('cloud collaboration fuzz', () => {
                                     ),
                                 {
                                     timeout: 30000,
-                                    intervals: [50, 100, 200],
+                                    intervals: [25, 50, 100, 200],
                                     message: `sparse cyclic rename (FH-204): I hydrated dormant shard under new name (${sparseSwapA}=520, ${sparseSwapB}=410)`
                                 }
                             )
@@ -25160,7 +25173,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 ),
                             {
                                 timeout: 15000,
-                                intervals: [50, 100, 250],
+                                intervals: [25, 50, 100, 200],
                                 message:
                                     'sign-out recovery (FG-5): O2 entered signed-out on 401 room-token'
                             }
@@ -25471,14 +25484,66 @@ test.describe('cloud collaboration fuzz', () => {
                         )
                         .catch(() => {});
                 }
+                // FH-71 (CT-77): verify resumeAfterSignIn() from a viewer socket
+                // closes and reconnects coreAdapter with 'role-upgraded'
+                // (`_connectGenerationCounter` increments).
+                const ct77ViewerToken = await o2Page.evaluate(async () => {
+                    const session = (window as any).cloudPlugin?._liveSession;
+                    return session?._token ?? null;
+                });
+                const ct77Check = await o2Page.evaluate(async () => {
+                    const session = (window as any).cloudPlugin?._liveSession;
+                    const coreAdapter = session?.coreAdapter;
+                    if (!session || !coreAdapter) return null;
+                    const deadline = Date.now() + 10000;
+                    while (Date.now() < deadline) {
+                        const rs = coreAdapter._ws?.readyState;
+                        if (
+                            (rs === WebSocket.OPEN ||
+                                rs === WebSocket.CONNECTING) &&
+                            session._currentTokenRole?.() === 'viewer'
+                        ) {
+                            break;
+                        }
+                        await new Promise((r) => setTimeout(r, 25));
+                    }
+                    const roleBefore = session._currentTokenRole?.() ?? null;
+                    const genBefore =
+                        coreAdapter._connectGenerationCounter ?? 0;
+                    if (session._credentialRefreshState) {
+                        session._credentialRefreshState.fetchedAt = 0;
+                    }
+                    await session.resumeAfterSignIn?.();
+                    return {
+                        roleBefore,
+                        genBefore,
+                        genAfter: coreAdapter._connectGenerationCounter ?? 0
+                    };
+                });
+                if (ct77Check) {
+                    expect(
+                        ct77Check.roleBefore,
+                        'FH-71 (CT-77): O2 held viewer token before resumeAfterSignIn reconnect'
+                    ).toBe('viewer');
+                    expect(
+                        ct77Check.genAfter,
+                        'FH-71 (CT-77): resumeAfterSignIn() from viewer role bumped coreAdapter._connectGenerationCounter'
+                    ).toBeGreaterThan(ct77Check.genBefore);
+                }
                 // FH-57: Test in-place viewer → editor promotion without sign-out
                 // (CT-63: initial viewer lifecycle `{ kind: 'active', writeAccess: 'writable' }`
                 // with viewer token → `_fetchFreshCredentials()` with editor JWT clears read-only).
-                const inPlacePromotion = await o2Page.evaluate(async () => {
+                const inPlacePromotion = await o2Page.evaluate(async (vTok) => {
                     const w = window as any;
                     const plugin = w.cloudPlugin;
                     const session = plugin?._liveSession;
                     if (!session) return null;
+                    if (vTok) {
+                        session._token = vTok;
+                        if (session._credentialRefreshState) {
+                            session._credentialRefreshState.fetchedAt = 0;
+                        }
+                    }
                     session._transitionSessionLifecycle?.({
                         kind: 'active',
                         writeAccess: 'writable'
@@ -25500,7 +25565,7 @@ test.describe('cloud collaboration fuzz', () => {
                         outboundKind:
                             coreAdapter?.outboundQueueState?.kind ?? null
                     };
-                });
+                }, ct77ViewerToken);
                 if (inPlacePromotion) {
                     expect(
                         inPlacePromotion.readOnlyBefore,
@@ -26054,7 +26119,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 }),
                             {
                                 timeout: 15000,
-                                intervals: [50, 100, 250],
+                                intervals: [25, 50, 100, 200],
                                 message:
                                     'role demotion (FG-4/FH-211): O2 entered read-only mid-drag with read-only-kept outbound queue and persisted WAL'
                             }
@@ -27031,7 +27096,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 }),
                             {
                                 timeout: 30000,
-                                intervals: [50, 100, 250],
+                                intervals: [25, 50, 100, 200],
                                 message:
                                     'mid-session Room token expired (FG-4): O2 font-core reconnected with fresh token'
                             }
@@ -27319,7 +27384,9 @@ test.describe('cloud collaboration fuzz', () => {
                         await inviteeLinkedPage.reload();
                         await waitForCanvasReady(inviteeLinkedPage);
                         await waitForFontLoaded(inviteeLinkedPage);
-                        await waitForFullStateSync(inviteeLinkedPage);
+                        await waitForFullStateSync(inviteeLinkedPage, {
+                            settleMs: 0
+                        });
                     } finally {
                         clearInterval(strayTimer);
                         await inviteePage
@@ -30347,6 +30414,118 @@ test.describe('cloud collaboration fuzz', () => {
                     'FH-65: after undoing ss01 range-class rename, `m` with ss01=1 resolves back to `m`'
                 ).toBe('m');
 
+                // FH-72 (CW-144): GSUB closure graph invalidates when a newly added
+                // glyph satisfies a previously dangling `sub m by m.cw144;` rule.
+                {
+                    const fh72Result = await mainPage.evaluate(async (origText) => {
+                        const w = window as any;
+                        const font = w.currentFontModel;
+                        const bridge = w.patchSyncEngine;
+                        const tre = w.glyphCanvas?.textRunEditor;
+                        const shapeM = () => {
+                            const hb = tre?.hb;
+                            const hbFont = tre?.hbFont;
+                            if (!hb || !hbFont) return null;
+                            const buf = hb.createBuffer();
+                            try {
+                                buf.addText('m');
+                                buf.guessSegmentProperties();
+                                hb.shape(hbFont, buf, 'ss01=1');
+                                const shaped = buf.json(hbFont);
+                                const gid = shaped?.[0]?.g;
+                                return typeof gid === 'number'
+                                    ? (hbFont.glyphName?.(gid) ?? null)
+                                    : null;
+                            } finally {
+                                buf.destroy();
+                            }
+                        };
+                        // 1. Add dangling `sub m by m.cw144;` to ss01 before m.cw144 exists.
+                        bridge.beginTransaction(
+                            'FH-72 dangling ss01 rule',
+                            {
+                                type: 'feature',
+                                key: 'feature:ss01:1',
+                                label: 'ss01'
+                            },
+                            {
+                                compileChangeSource: 'feature-code',
+                                compileEditType: 'feature'
+                            }
+                        );
+                        try {
+                            const features = JSON.parse(
+                                JSON.stringify(font.features)
+                            );
+                            const target = (features.features ?? []).find(
+                                (e: any) => e?.[0] === 'ss01'
+                            );
+                            if (target?.[1]) {
+                                target[1].code =
+                                    'sub adieresis by adieresis.ss01;\nsub m by m.cw144;';
+                            }
+                            font.features = features;
+                        } finally {
+                            bridge.endTransaction();
+                        }
+                        await bridge.waitForPendingCloudCommits?.();
+                        tre?.setText?.('m');
+                        await w.fontManager?.recompileEditingFont?.();
+                        const beforeAdd = shapeM();
+                        // 2. Add glyph m.cw144 with simple contours on M1/M2.
+                        bridge.beginTransaction(
+                            'FH-72 add m.cw144',
+                            null,
+                            {
+                                compileChangeSource: 'glyph-add',
+                                compileEditType: null
+                            }
+                        );
+                        try {
+                            const g = font.addGlyph('m.cw144', {
+                                exported: true
+                            });
+                            for (const stId of ['M1', 'M2']) {
+                                const d = g?.findDrawingByStationId?.(stId);
+                                if (d) {
+                                    d.width = 520;
+                                    const p = d.addPath(true);
+                                    p.appendNode(60, 0, 'Line');
+                                    p.appendNode(460, 0, 'Line');
+                                    p.appendNode(460, 500, 'Line');
+                                    p.appendNode(60, 500, 'Line');
+                                }
+                            }
+                        } finally {
+                            bridge.endTransaction();
+                        }
+                        await bridge.waitForPendingCloudCommits?.();
+                        await w.fontManager?.recompileEditingFont?.();
+                        const afterAdd = shapeM();
+                        // 3. Undo adding m.cw144 and restore FUZZ_TEXT.
+                        await w.runBridgeUndoRedo(
+                            'undo',
+                            undefined,
+                            undefined,
+                            null,
+                            null,
+                            null
+                        );
+                        await bridge.waitForPendingCloudCommits?.();
+                        tre?.setText?.(origText);
+                        await w.fontManager?.recompileEditingFont?.();
+                        return { beforeAdd, afterAdd };
+                    }, FUZZ_TEXT);
+                    expect(
+                        fh72Result.beforeAdd,
+                        'FH-72 (CW-144): dangling `sub m by m.cw144;` shapes `m` to `m` before target glyph exists'
+                    ).toBe('m');
+                    expect(
+                        fh72Result.afterAdd,
+                        'FH-72 (CW-144): adding `m.cw144` invalidates GSUB closure graph and shapes `m` with ss01=1 to `m.cw144`'
+                    ).toBe('m.cw144');
+                }
+
                 // Author-only undo on feature:ss01:1: M edits ss01, O2 edits
                 // ss01, M's undo must be refused while O2's undo succeeds.
                 const mFeatureMark = 9101;
@@ -31600,7 +31779,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 },
                                 {
                                     timeout: 20000,
-                                    intervals: [50, 100, 250],
+                                    intervals: [25, 50, 100, 200],
                                     message:
                                         'multi-target live preview (FG-1): L1 previewed both a/M1 (+77) and a/M2 (+55) and recompiled editingFont with PREVIEW_OVERLAY'
                                 }
@@ -31656,7 +31835,7 @@ test.describe('cloud collaboration fuzz', () => {
                                     }),
                                 {
                                     timeout: 30000,
-                                    intervals: [50, 100, 250],
+                                    intervals: [25, 50, 100, 200],
                                     message:
                                         'multi-target live preview (FG-1): O2 a/M1 (+11) commit partially settled only a/M1 on L1 and kept a/M2 previewing'
                                 }
@@ -31698,7 +31877,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 }),
                             {
                                 timeout: 20000,
-                                intervals: [50, 100, 250],
+                                intervals: [25, 50, 100, 200],
                                 message:
                                     'multi-target live preview (FG-1): endLivePreview returned L1 to idle, reverted a/M2, and preserved O2 a/M1 (+11) commit'
                             }
@@ -31892,7 +32071,7 @@ test.describe('cloud collaboration fuzz', () => {
                             },
                             {
                                 timeout: 20000,
-                                intervals: [50, 100, 250],
+                                intervals: [25, 50, 100, 200],
                                 message:
                                     'linked live preview window-closing (FG-1): I entered preview, shifted a/M1 node 0 y by +77, and recompiled editingFont with PREVIEW_OVERLAY'
                             }
@@ -31938,7 +32117,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 }),
                             {
                                 timeout: 20000,
-                                intervals: [50, 100, 250],
+                                intervals: [25, 50, 100, 200],
                                 message:
                                     'linked live preview window-closing (FG-1): I reverted preview receiver to idle and restored a/M1 node 0 y'
                             }
@@ -32299,7 +32478,7 @@ test.describe('cloud collaboration fuzz', () => {
                             ),
                         {
                             timeout: 30000,
-                            intervals: [50, 100, 250],
+                            intervals: [25, 50, 100, 200],
                             message:
                                 'remote cascade preview (FG-2): O2 has live WS for a and NO live WS for adieresis'
                         }
@@ -32533,7 +32712,7 @@ test.describe('cloud collaboration fuzz', () => {
                             },
                             {
                                 timeout: 20000,
-                                intervals: [50, 100, 250],
+                                intervals: [25, 50, 100, 200],
                                 message:
                                     'remote cascade preview (FG-2): O2 held adieresis HTTP catch-up, staged RemoteCascadePreview for adieresis/M1, updated model & editingFont (+13), and left Y.Doc unchanged'
                             }
@@ -32581,7 +32760,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 }),
                             {
                                 timeout: 30000,
-                                intervals: [50, 100, 250],
+                                intervals: [25, 50, 100, 200],
                                 message:
                                     'remote cascade preview (FG-2): O2 cleared pendingTargets and converged Y.Doc adieresis/M1 width (+13) after HTTP catch-up release'
                             }
@@ -34386,7 +34565,7 @@ test.describe('cloud collaboration fuzz', () => {
                             },
                             {
                                 timeout: 10000,
-                                intervals: [50, 100, 200],
+                                intervals: [25, 50, 100, 200],
                                 message: `pointer drag Escape abort (FH-204): real mouse hover hit a node on ${dragGlyph}/M1`
                             }
                         )
@@ -39252,6 +39431,8 @@ test.describe('cloud collaboration fuzz', () => {
                                 bridge.publishAdoptedRoomLayout?.bind(bridge);
                             let layoutOutboxWasActive = false;
                             let deferredCoreCount = 0;
+                            let deferredEntryPaths: string[] = [];
+                            let deferredEntriesAfter = -1;
                             let wrappedFired = false;
                             if (origPublish) {
                                 bridge.publishAdoptedRoomLayout = (
@@ -39267,8 +39448,20 @@ test.describe('cloud collaboration fuzz', () => {
                                             bridge
                                                 ._deferredCoreAfterLayoutOutbox
                                                 ?.length ?? 0;
+                                        deferredEntryPaths = (
+                                            bridge
+                                                ._deferredCoreEntriesAfterLayout ??
+                                            []
+                                        ).map((e: any) => String(e?.path ?? ''));
                                     }
-                                    return origPublish(...args);
+                                    const res = origPublish(...args);
+                                    if (deferredEntriesAfter < 0) {
+                                        deferredEntriesAfter =
+                                            bridge
+                                                ._deferredCoreEntriesAfterLayout
+                                                ?.length ?? 0;
+                                    }
+                                    return res;
                                 };
                             }
                             try {
@@ -39287,7 +39480,9 @@ test.describe('cloud collaboration fuzz', () => {
                             return {
                                 wrappedFired,
                                 layoutOutboxWasActive,
-                                deferredCoreCount
+                                deferredCoreCount,
+                                deferredEntryPaths,
+                                deferredEntriesAfter
                             };
                         }, assetId);
                         expect(
@@ -39302,6 +39497,18 @@ test.describe('cloud collaboration fuzz', () => {
                             ct75Check.deferredCoreCount,
                             'FH-68 (CT-75): concurrent font-core note queued in _deferredCoreAfterLayoutOutbox'
                         ).toBeGreaterThan(0);
+                        expect(
+                            ct75Check.deferredEntryPaths,
+                            'FH-74 (CT-78): _deferredCoreEntriesAfterLayout recorded `note` path'
+                        ).toContain('note');
+                        expect(
+                            ct75Check.deferredEntryPaths,
+                            'FH-74 (CT-78): _deferredCoreEntriesAfterLayout contains no empty path'
+                        ).not.toContain('');
+                        expect(
+                            ct75Check.deferredEntriesAfter,
+                            'FH-74 (CT-78): _deferredCoreEntriesAfterLayout drained to 0 after publishAdoptedRoomLayout'
+                        ).toBe(0);
 
                         // 3. Poll M, L1, I, L2 until all 4 adopt the rebased layout
                         //    and both M and read-only I hold retired kerning:0..2
@@ -39369,7 +39576,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 },
                                 {
                                     timeout: 60000,
-                                    intervals: [50, 100, 250, 500],
+                                    intervals: [25, 50, 100, 200],
                                     message:
                                         'room layout rebase (FG-1 / FH-37): M, L1, I, L2 adopted kerningBase=3, kerningBuckets=6 and M + read-only I enabled retired forwarding on kerning:0..2'
                                 }
@@ -39448,7 +39655,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 }, pairBKey),
                             {
                                 timeout: 30000,
-                                intervals: [50, 100, 250],
+                                intervals: [25, 50, 100, 200],
                                 message: `room layout rebase (FG-1): I's ${pairB}=${vNewer} landed in M's kerning:3..8 shards`
                             }
                         )
@@ -40013,7 +40220,7 @@ test.describe('cloud collaboration fuzz', () => {
                             },
                             {
                                 timeout: 60000,
-                                intervals: [50, 100, 250, 500],
+                                intervals: [25, 50, 100, 200],
                                 message:
                                     'catalog room layout rebase (FG-1): M, L1, I, L2 adopted catalogBase=3, catalogBuckets=6, hold catalog:3..8, and M enabled retired forwarding on catalog:0..2'
                             }
@@ -41214,6 +41421,82 @@ test.describe('cloud collaboration fuzz', () => {
                     ],
                     'FH-69 (CW-138): export_cached_font_as_babelfont_json preserved layer.format_specific losslessly'
                 ).toEqual({ tag: 'lossless-layer' });
+            }
+            // FH-73 (CW-145): verify same-length in-place TTF hmtx mutation is
+            // reflected by a fresh HarfBuzz blob/face/font (no stale length-keyed cache).
+            {
+                const fh73 = await mainPage.evaluate(() => {
+                    const w = window as any;
+                    const tre = w.glyphCanvas?.textRunEditor;
+                    const hb = tre?.hb;
+                    const origBytes: Uint8Array | null =
+                        w.fontManager?.editingFont ?? null;
+                    if (!hb || !origBytes || origBytes.length < 12) return null;
+                    const shapeA = (bytes: Uint8Array) => {
+                        const blob = hb.createBlob(bytes);
+                        const face = hb.createFace(blob, 0);
+                        const font = hb.createFont(face);
+                        const buf = hb.createBuffer();
+                        try {
+                            buf.addText('a');
+                            buf.guessSegmentProperties();
+                            hb.shape(font, buf);
+                            const out = buf.json(font);
+                            return {
+                                gid: Number(out?.[0]?.g ?? -1),
+                                ax: Number(out?.[0]?.ax ?? NaN)
+                            };
+                        } finally {
+                            buf.destroy();
+                            font.destroy();
+                            face.destroy();
+                            blob.destroy();
+                        }
+                    };
+                    const orig = shapeA(origBytes);
+                    if (orig.gid < 0 || !Number.isFinite(orig.ax)) return null;
+                    const mutated = new Uint8Array(origBytes);
+                    const dv = new DataView(
+                        mutated.buffer,
+                        mutated.byteOffset,
+                        mutated.byteLength
+                    );
+                    const numTables = dv.getUint16(4, false);
+                    let hmtxOff = -1;
+                    let hheaOff = -1;
+                    for (let i = 0; i < numTables; i++) {
+                        const rec = 12 + i * 16;
+                        const tag = String.fromCharCode(
+                            mutated[rec],
+                            mutated[rec + 1],
+                            mutated[rec + 2],
+                            mutated[rec + 3]
+                        );
+                        if (tag === 'hmtx') hmtxOff = dv.getUint32(rec + 8, false);
+                        if (tag === 'hhea') hheaOff = dv.getUint32(rec + 8, false);
+                    }
+                    if (hmtxOff < 0 || hheaOff < 0) return null;
+                    const numHMetrics = dv.getUint16(hheaOff + 34, false);
+                    const metricIdx = Math.min(orig.gid, numHMetrics - 1);
+                    const advOff = hmtxOff + metricIdx * 4;
+                    const curAdv = dv.getUint16(advOff, false);
+                    dv.setUint16(advOff, curAdv + 17, false);
+                    const after = shapeA(mutated);
+                    return {
+                        sameLen: mutated.length === origBytes.length,
+                        origAx: orig.ax,
+                        mutatedAx: after.ax
+                    };
+                });
+                expect(
+                    fh73,
+                    'FH-73 (CW-145): hmtx in-place mutation test resolved'
+                ).not.toBeNull();
+                expect(fh73!.sameLen).toBe(true);
+                expect(
+                    fh73!.mutatedAx,
+                    'FH-73 (CW-145): same-length hmtx +17 mutation reflected in HarfBuzz shaping'
+                ).toBe(fh73!.origAx + 17);
             }
             if (pyFreshPromise) {
                 record(

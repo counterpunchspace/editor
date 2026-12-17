@@ -12618,7 +12618,8 @@ function setupFontLoadingListener() {
                             } else
                                 gc.outlineEditor.clearPendingLiveOutlineAdvanceSync();
                             gc.requestRepaintAfterCompile({
-                                immediate: isLivePreview
+                                immediate:
+                                    isLivePreview || !gc.shouldDeferCanvasPaint()
                             });
                             if (isLivePreview)
                                 gc.outlineEditor.markLiveOutlinePreviewPresented();
@@ -12638,7 +12639,8 @@ function setupFontLoadingListener() {
                         if (deferredIdleViewLock)
                             gc.consumeIdleViewLockAfterReshape();
                         gc.requestRepaintAfterCompile({
-                            immediate: isLivePreview
+                            immediate:
+                                isLivePreview || !gc.shouldDeferCanvasPaint()
                         });
                         if (isLivePreview)
                             gc.outlineEditor.markLiveAnchorPreviewPresented();
@@ -12725,7 +12727,9 @@ function setupFontLoadingListener() {
                         gc.renderer?.clearDecomposedPlaceholderCache?.();
                     timelineSpanEnd(setFontSpanId);
                         forceShapeWithAnchors(true);
-                        gc.requestRepaintAfterCompile();
+                        gc.requestRepaintAfterCompile({
+                            immediate: !gc.shouldDeferCanvasPaint()
+                        });
                         gc.renderSuppressed = false;
                         if (gc.featuresManager) {
                             gc.featuresManager.editingFontBytes =

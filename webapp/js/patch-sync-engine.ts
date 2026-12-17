@@ -5481,17 +5481,6 @@ export class PatchSyncEngine {
         this._stateLoadedDocumentIds.delete(documentId);
         this._documentsLoadedPendingNotice.delete(documentId);
     }
-    private static _transactionDidChange(transaction: Y.Transaction): boolean {
-        if (
-            transaction.changed.size > 0 ||
-            transaction.deleteSet.clients.size > 0
-        )
-            return true;
-        for (const [client, clock] of transaction.afterState) {
-            if (clock > (transaction.beforeState.get(client) ?? 0)) return true;
-        }
-        return false;
-    }
     private _removeEmptiedGlyphFromFontJson(
         glyphId: string,
         glyphNameBefore: string | null
@@ -13442,6 +13431,51 @@ export class PatchSyncEngine {
                 if (createdLayoutDocId)
                     this._rollbackCreatedLayoutDoc(createdLayoutDocId);
             };
+            // PM-148: Mirror applyDocumentCatchUp (CW-106) — release heavy
+            // `format_specific` payloads in RustDocStore before large (>= 256 KiB)
+            // remote updates on resident glyphs so old and new payloads don't coexist.
+            let clearedFormatSpecific = false;
+            let remoteGlyphNameBefore: string | null = null;
+            if (
+                resolvedDocumentId.startsWith('glyph:') &&
+                !createdGlyphRollback
+            ) {
+                let totalPartBytes = 0;
+                for (const part of parts) totalPartBytes += part.byteLength;
+                if (totalPartBytes >= 256 * 1024) {
+                    const glyphIdBefore = resolvedDocumentId.slice(
+                        'glyph:'.length
+                    );
+                    remoteGlyphNameBefore =
+                        this._glyphNameById.get(glyphIdBefore) ??
+                        (typeof targetDoc.getMap('glyph').get('name') ===
+                        'string'
+                            ? (targetDoc.getMap('glyph').get('name') as string)
+                            : null);
+                    if (remoteGlyphNameBefore) {
+                        const fontRec = this._docView() as Record<
+                            string,
+                            unknown
+                        > | null;
+                        const glyphsArr = Array.isArray(fontRec?.glyphs)
+                            ? (fontRec.glyphs as Unsafe[])
+                            : null;
+                        if (glyphsArr) {
+                            const gIdx = this._findFontJsonGlyphIndexByName(
+                                glyphsArr,
+                                remoteGlyphNameBefore
+                            );
+                            if (gIdx >= 0) {
+                                clearedFormatSpecific =
+                                    clearRustGlyphFormatSpecific(
+                                        glyphsArr,
+                                        gIdx
+                                    );
+                            }
+                        }
+                    }
+                }
+            }
             try {
                 didChange = applyUpdatesWithIntegrity(
                     targetDoc,
@@ -13457,6 +13491,13 @@ export class PatchSyncEngine {
                     if (!isComplete) throw postApplyCompleteCheckError;
                 }
             } catch (error) {
+                if (clearedFormatSpecific && remoteGlyphNameBefore) {
+                    try {
+                        this._patchGlyphFromYDoc(remoteGlyphNameBefore);
+                    } catch {
+                        // best-effort restore on failed remote apply
+                    }
+                }
                 rollbackCreatedDocs();
                 throw error;
             }
@@ -15741,12 +15782,29 @@ export class PatchSyncEngine {
     }
     private _capCollaborationLog(): void {
         const MAX_COLLABORATION_LOG_ITEMS = 200;
+        const MAX_COLLABORATION_LOG_BYTES = 512 * 1024;
         if (this._collaborationLog.length > MAX_COLLABORATION_LOG_ITEMS) {
             this._collaborationLog.splice(
                 0,
                 this._collaborationLog.length - MAX_COLLABORATION_LOG_ITEMS
             );
         }
+        if (this._collaborationLog.length <= 1) return;
+        let retainedBytes = 0;
+        let cutoff = 0;
+        for (let i = this._collaborationLog.length - 1; i >= 0; i -= 1) {
+            retainedBytes += estimateValueApproxBytes(
+                this._collaborationLog[i]
+            );
+            if (
+                retainedBytes > MAX_COLLABORATION_LOG_BYTES &&
+                i < this._collaborationLog.length - 1
+            ) {
+                cutoff = i + 1;
+                break;
+            }
+        }
+        if (cutoff > 0) this._collaborationLog.splice(0, cutoff);
     }
     importCollaborationMessages(messages: CollaborationLogItem[]): void {
         this._collaborationLog = [...messages];

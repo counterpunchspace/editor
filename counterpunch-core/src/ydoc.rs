@@ -5462,7 +5462,7 @@ pub fn from_ydrawing_map_streamable<'a, T: ReadTxn>(
         _ => None,
     };
     if let Some(fs_map) = fs_ymap {
-        let (val, _, _) =
+        let (val, _) =
             from_ydrawing_map_inner(txn, drawing_map, glyph_name, traces, FsMode::SkipYMap)?;
         let mut out = json_obj_to_streamable(val);
         out.insert(
@@ -5595,7 +5595,6 @@ pub fn from_ymap_streamable<'a, T: ReadTxn>(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FsMode {
     InlineJson,
-    SplitFormatSpecific,
     SkipYMap,
 }
 
@@ -5612,7 +5611,7 @@ pub fn from_ydrawing_map_without_fs<T: ReadTxn>(
         Some(Value::YMap(m)) if m.len(txn) > 0 => Some(m),
         _ => None,
     };
-    let (val, _, has_fs) =
+    let (val, has_fs) =
         from_ydrawing_map_inner(txn, drawing_map, glyph_name, traces, FsMode::SkipYMap)?;
     Ok((val, fs_ymap, has_fs))
 }
@@ -5624,28 +5623,9 @@ pub fn from_ydrawing_map<T: ReadTxn>(
     glyph_name: Option<&str>,
     traces: &mut Vec<SkippedPairTrace>,
 ) -> Result<JsonValue, YDocReadError> {
-    let (val, _, _) =
+    let (val, _) =
         from_ydrawing_map_inner(txn, drawing_map, glyph_name, traces, FsMode::InlineJson)?;
     Ok(val)
-}
-
-/// CW-87: Convert a drawing `Y.Map` into flat Babelfont drawing JSON with
-/// `format_specific` extracted directly into `babelfont::FormatSpecific`
-/// (avoiding intermediate `serde_json::Map` allocation for large blobs).
-/// Returns `(drawing_json_without_fs, split_fs, has_explicit_fs_key)`.
-pub fn from_ydrawing_map_split_fs<T: ReadTxn>(
-    txn: &T,
-    drawing_map: &yrs::MapRef,
-    glyph_name: Option<&str>,
-    traces: &mut Vec<SkippedPairTrace>,
-) -> Result<(JsonValue, Option<babelfont::FormatSpecific>, bool), YDocReadError> {
-    from_ydrawing_map_inner(
-        txn,
-        drawing_map,
-        glyph_name,
-        traces,
-        FsMode::SplitFormatSpecific,
-    )
 }
 
 fn from_ydrawing_map_inner<T: ReadTxn>(
@@ -5654,9 +5634,8 @@ fn from_ydrawing_map_inner<T: ReadTxn>(
     glyph_name: Option<&str>,
     traces: &mut Vec<SkippedPairTrace>,
     fs_mode: FsMode,
-) -> Result<(JsonValue, Option<babelfont::FormatSpecific>, bool), YDocReadError> {
+) -> Result<(JsonValue, bool), YDocReadError> {
     let mut obj = JsonMap::new();
-    let mut extracted_fs: Option<babelfont::FormatSpecific> = None;
     let mut has_fs_key = false;
     for (k, v) in drawing_map.iter(txn) {
         if matches!(v, Value::Any(Any::Undefined)) {
@@ -5682,21 +5661,7 @@ fn from_ydrawing_map_inner<T: ReadTxn>(
                 if fs_map.len(txn) == 0 {
                     continue;
                 }
-                match fs_mode {
-                    FsMode::SplitFormatSpecific => {
-                        extracted_fs = Some(from_ymap_to_format_specific(txn, fs_map));
-                        has_fs_key = true;
-                        continue;
-                    }
-                    FsMode::SkipYMap => {
-                        has_fs_key = true;
-                        continue;
-                    }
-                    FsMode::InlineJson => {}
-                }
-            } else if fs_mode == FsMode::SplitFormatSpecific {
-                if let Value::Any(Any::Map(ref any_map)) = v {
-                    extracted_fs = Some(any_map_to_format_specific(any_map));
+                if fs_mode == FsMode::SkipYMap {
                     has_fs_key = true;
                     continue;
                 }
@@ -5841,7 +5806,7 @@ fn from_ydrawing_map_inner<T: ReadTxn>(
         );
     }
 
-    Ok((JsonValue::Object(obj), extracted_fs, has_fs_key))
+    Ok((JsonValue::Object(obj), has_fs_key))
 }
 
 /// Convert a glyph `Y.Map` back into flat Babelfont glyph JSON.
@@ -5850,30 +5815,9 @@ pub fn from_yglyph_map<T: ReadTxn>(
     glyph_map: &yrs::MapRef,
     traces: &mut Vec<SkippedPairTrace>,
 ) -> Result<JsonValue, YDocReadError> {
-    let (val, _, _, _, _, _) =
+    let (val, _, _, _) =
         from_yglyph_map_inner(txn, glyph_map, traces, FsMode::InlineJson)?;
     Ok(val)
-}
-
-/// CW-87: Convert a glyph `Y.Map` into flat Babelfont glyph JSON with glyph-level
-/// and per-layer `format_specific` extracted directly into `babelfont::FormatSpecific`.
-pub fn from_yglyph_map_split_fs<T: ReadTxn>(
-    txn: &T,
-    glyph_map: &yrs::MapRef,
-    traces: &mut Vec<SkippedPairTrace>,
-) -> Result<
-    (
-        JsonValue,
-        Option<babelfont::FormatSpecific>,
-        Vec<Option<babelfont::FormatSpecific>>,
-        bool,
-        Vec<bool>,
-    ),
-    YDocReadError,
-> {
-    let (val, g_fs, l_fs, has_g, has_l, _) =
-        from_yglyph_map_inner(txn, glyph_map, traces, FsMode::SplitFormatSpecific)?;
-    Ok((val, g_fs, l_fs, has_g, has_l))
 }
 
 /// CW-148: Phase 1 of two-phase glyph hydration — decode non-`format_specific` fields
@@ -5883,7 +5827,7 @@ pub fn from_yglyph_map_without_fs<T: ReadTxn>(
     glyph_map: &yrs::MapRef,
     traces: &mut Vec<SkippedPairTrace>,
 ) -> Result<(JsonValue, Vec<String>, bool, Vec<bool>), YDocReadError> {
-    let (val, _, _, has_g, has_l, layer_ids) =
+    let (val, has_g, has_l, layer_ids) =
         from_yglyph_map_inner(txn, glyph_map, traces, FsMode::SkipYMap)?;
     Ok((val, layer_ids, has_g, has_l))
 }
@@ -5927,21 +5871,9 @@ fn from_yglyph_map_inner<T: ReadTxn>(
     glyph_map: &yrs::MapRef,
     traces: &mut Vec<SkippedPairTrace>,
     fs_mode: FsMode,
-) -> Result<
-    (
-        JsonValue,
-        Option<babelfont::FormatSpecific>,
-        Vec<Option<babelfont::FormatSpecific>>,
-        bool,
-        Vec<bool>,
-        Vec<String>,
-    ),
-    YDocReadError,
-> {
+) -> Result<(JsonValue, bool, Vec<bool>, Vec<String>), YDocReadError> {
     let mut obj = JsonMap::new();
-    let mut glyph_fs: Option<babelfont::FormatSpecific> = None;
     let mut has_glyph_fs = false;
-    let mut layer_fs_list: Vec<Option<babelfont::FormatSpecific>> = Vec::new();
     let mut layer_has_fs_list: Vec<bool> = Vec::new();
     let mut layer_ids: Vec<String> = Vec::new();
     let glyph_name = match glyph_map.get(txn, "name") {
@@ -5961,29 +5893,10 @@ fn from_yglyph_map_inner<T: ReadTxn>(
                 continue;
             }
         }
-        if k == DRAWING_FORMAT_SPECIFIC_KEY {
-            match fs_mode {
-                FsMode::SplitFormatSpecific => match v {
-                    Value::YMap(ref fs_map) => {
-                        glyph_fs = Some(from_ymap_to_format_specific(txn, fs_map));
-                        has_glyph_fs = true;
-                        continue;
-                    }
-                    Value::Any(Any::Map(ref any_map)) => {
-                        glyph_fs = Some(any_map_to_format_specific(any_map));
-                        has_glyph_fs = true;
-                        continue;
-                    }
-                    _ => {}
-                },
-                FsMode::SkipYMap => match v {
-                    Value::YMap(_) | Value::Any(Any::Map(_)) => {
-                        has_glyph_fs = true;
-                        continue;
-                    }
-                    _ => {}
-                },
-                FsMode::InlineJson => {}
+        if k == DRAWING_FORMAT_SPECIFIC_KEY && fs_mode == FsMode::SkipYMap {
+            if matches!(v, Value::YMap(_) | Value::Any(Any::Map(_))) {
+                has_glyph_fs = true;
+                continue;
             }
         }
         obj.insert(k.to_string(), from_yval(txn, v, Some(k), traces)?);
@@ -5998,7 +5911,7 @@ fn from_yglyph_map_inner<T: ReadTxn>(
                     "Drawing “{drawing_id}” is not a map in the document."
                 )));
             };
-            let (drawing_json, l_fs, l_has_fs) = from_ydrawing_map_inner(
+            let (drawing_json, l_has_fs) = from_ydrawing_map_inner(
                 txn,
                 &drawing_map,
                 glyph_name.as_deref(),
@@ -6019,20 +5932,15 @@ fn from_yglyph_map_inner<T: ReadTxn>(
                 )));
             }
             drawings.push(drawing_json);
-            if !matches!(fs_mode, FsMode::InlineJson) {
+            if fs_mode == FsMode::SkipYMap {
                 layer_ids.push(drawing_id);
                 layer_has_fs_list.push(l_has_fs);
-            }
-            if matches!(fs_mode, FsMode::SplitFormatSpecific) {
-                layer_fs_list.push(l_fs);
             }
         }
         obj.insert("layers".to_string(), JsonValue::Array(drawings));
     }
     Ok((
         JsonValue::Object(obj),
-        glyph_fs,
-        layer_fs_list,
         has_glyph_fs,
         layer_has_fs_list,
         layer_ids,

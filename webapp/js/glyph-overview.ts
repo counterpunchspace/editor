@@ -259,7 +259,13 @@ class GlyphOverview extends GlyphOverviewView {
     // A cloud commit fetches or publishes one glyph shard at a time, and
     // each one fires fontModelSync. Every refresh walks all tiles, so
     // refresh once per frame instead of once per shard.
-    private onFontModelSyncBound = (): void => {
+    private onFontModelSyncBound = (event?: Event): void => {
+        if (
+            (event as CustomEvent<{ kerningOnly?: boolean }> | undefined)
+                ?.detail?.kerningOnly === true
+        ) {
+            return;
+        }
         if (this.isOverviewHidden()) {
             this.pendingHiddenFontModelSync = true;
             return;

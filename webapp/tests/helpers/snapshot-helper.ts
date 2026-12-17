@@ -952,47 +952,25 @@ export async function waitForOpenSessionReady(
     filenameTimeoutMs = 15000
 ) {
     return timedStep('helper:waitForOpenSessionReady', async () => {
-        if (expectedFilename) {
-            await timedStep(
-                'helper:waitForOpenSessionReady:filename',
-                async () => {
-                    await page.waitForFunction(
-                        (filename) => {
-                            const editorFile =
-                                window.stateManager?.getStateSnapshot?.()?.state
-                                    ?.editor_file || '';
-                            return editorFile.includes(filename);
-                        },
-                        expectedFilename,
-                        { timeout: filenameTimeoutMs }
-                    );
+        await page.waitForFunction(
+            (filename: string | undefined) => {
+                if (filename) {
+                    const editorFile =
+                        window.stateManager?.getStateSnapshot?.()?.state
+                            ?.editor_file || '';
+                    if (!editorFile.includes(filename)) return false;
                 }
-            );
-        }
-
-        await timedStep(
-            'helper:waitForOpenSessionReady:startupReleased',
-            async () => {
-                await page.waitForFunction(
-                    () => {
-                        const startupReleasedMarkCount =
-                            performance.getEntriesByName(
-                                'cp:font.lifecycle.startupReleased'
-                            ).length;
-
-                        const startupBlocked =
-                            window.autoCompileManager?.getStatus?.()
-                                ?.isStartupBlocked;
-
-                        return (
-                            startupReleasedMarkCount > 0 &&
-                            startupBlocked === false
-                        );
-                    },
-                    undefined,
-                    { timeout: 20000 }
+                const startupReleasedMarkCount = performance.getEntriesByName(
+                    'cp:font.lifecycle.startupReleased'
+                ).length;
+                const startupBlocked =
+                    window.autoCompileManager?.getStatus?.()?.isStartupBlocked;
+                return (
+                    startupReleasedMarkCount > 0 && startupBlocked === false
                 );
-            }
+            },
+            expectedFilename,
+            { timeout: Math.max(filenameTimeoutMs, 20000), polling: 25 }
         );
     });
 }

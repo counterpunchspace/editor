@@ -2699,6 +2699,7 @@ pub fn yrs_glyph_doc_to_rust_doc(
                 return Err(err);
             }
         };
+    let needs_phase2 = has_glyph_fs || layer_has_fs.iter().any(|&b| b);
     let ok = with_doc_mut_result(
         doc_handle,
         || false,
@@ -2718,16 +2719,41 @@ pub fn yrs_glyph_doc_to_rust_doc(
     if !ok {
         return Ok(false);
     }
-    if has_glyph_fs || !layer_ids.is_empty() {
+    if needs_phase2 {
+        // CW-154: In unified mode, swap the lightweight Phase-1 `Arc<Glyph>` (empty
+        // `format_specific`) into `SHARED_ACTIVE_FONT` BEFORE reading Phase-2
+        // `format_specific` so the old 1.2–2.4 MB `Arc` drops to strong_count == 0 first.
+        let unified = SHARED_MEMORY_UNIFIED_MODE.load(Ordering::Relaxed);
+        if unified {
+            let phase1_arc_rev = DOC_STORE.with(|cell| {
+                let borrow = cell.borrow();
+                let doc = borrow.get(doc_handle)?;
+                let g_arc = doc.glyphs.get(glyph_idx)?.to_babelfont_glyph_arc()?;
+                Some((g_arc, doc.revision))
+            });
+            if let Some((g_arc, rev)) = phase1_arc_rev {
+                merge_glyph_arcs_into_shared_active_font(&[g_arc], false, rev);
+            }
+        }
         let (glyph_fs, layer_fs) = with_yrs_glyph_map(yrs_handle, |txn, glyph_map| {
             Ok(counterpunch_core::ydoc_read::read_yglyph_format_specific(
                 txn, glyph_map, &layer_ids,
             ))
         })?;
-        let _ = with_doc_mut_result(doc_handle, || (), |doc| {
+        let final_arc_rev = with_doc_mut_result(doc_handle, || None, |doc| {
             doc.attach_glyph_format_specific(glyph_idx, glyph_fs, layer_fs);
-            Ok(())
-        });
+            Ok(if unified {
+                doc.glyphs
+                    .get(glyph_idx)
+                    .and_then(|s| s.to_babelfont_glyph_arc())
+                    .map(|a| (a, doc.revision))
+            } else {
+                None
+            })
+        })?;
+        if let Some((g_arc, rev)) = final_arc_rev {
+            merge_glyph_arcs_into_shared_active_font(&[g_arc], false, rev);
+        }
     }
     Ok(true)
 }
@@ -2789,13 +2815,28 @@ fn yrs_drawing_to_rust_doc_str(
     };
     // Step 2: Free the old layer's `format_specific` & geometry BEFORE reading the
     // new `format_specific` (which is infallible).
-    let Some((prev_rev, layer_idx)) = DOC_STORE.with(|cell| {
-        cell.borrow_mut()
-            .get_mut(doc_handle)
-            .and_then(|doc| doc.prepare_glyph_layer_replace(glyph_idx, drawing_id))
+    let unified = SHARED_MEMORY_UNIFIED_MODE.load(Ordering::Relaxed);
+    let Some((prev_rev, layer_idx, stripped_arc_rev)) = DOC_STORE.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let doc = borrow.get_mut(doc_handle)?;
+        let (prev_rev, layer_idx) = doc.prepare_glyph_layer_replace(glyph_idx, drawing_id)?;
+        let stripped = if unified && fs_ymap.is_some() {
+            doc.glyphs
+                .get(glyph_idx)
+                .and_then(|s| s.to_babelfont_glyph_arc())
+                .map(|a| (a, doc.revision))
+        } else {
+            None
+        };
+        Some((prev_rev, layer_idx, stripped))
     }) else {
         return Ok(false);
     };
+    // CW-154: In unified mode, swap the stripped `Arc<Glyph>` into `SHARED_ACTIVE_FONT`
+    // BEFORE reading `fs_ymap` so the old layer's `format_specific` drops first.
+    if let Some((g_arc, rev)) = stripped_arc_rev {
+        merge_glyph_arcs_into_shared_active_font(&[g_arc], false, rev);
+    }
     let layer_fs = if let Some(fs_map) = fs_ymap {
         YRS_DOC_ARENA.with(|arena| -> Result<_, String> {
             let borrow = arena.borrow();
@@ -2810,20 +2851,33 @@ fn yrs_drawing_to_rust_doc_str(
     } else {
         None
     };
-    Ok(DOC_STORE.with(|cell| {
-        cell.borrow_mut()
-            .get_mut(doc_handle)
-            .is_some_and(|doc| {
-                doc.finish_glyph_layer_replace(
-                    glyph_idx,
-                    layer_idx,
-                    prev_rev,
-                    layer_val,
-                    layer_fs,
-                    has_layer_fs,
-                )
-            })
-    }))
+    let (ok, final_arc_rev) = DOC_STORE.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(doc) = borrow.get_mut(doc_handle) else {
+            return (false, None);
+        };
+        let ok = doc.finish_glyph_layer_replace(
+            glyph_idx,
+            layer_idx,
+            prev_rev,
+            layer_val,
+            layer_fs,
+            has_layer_fs,
+        );
+        let final_arc = if ok && unified && has_layer_fs {
+            doc.glyphs
+                .get(glyph_idx)
+                .and_then(|s| s.to_babelfont_glyph_arc())
+                .map(|a| (a, doc.revision))
+        } else {
+            None
+        };
+        (ok, final_arc)
+    });
+    if let Some((g_arc, rev)) = final_arc_rev {
+        merge_glyph_arcs_into_shared_active_font(&[g_arc], false, rev);
+    }
+    Ok(ok)
 }
 
 #[wasm_bindgen]

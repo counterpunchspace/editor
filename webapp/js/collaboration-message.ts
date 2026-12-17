@@ -599,14 +599,15 @@ export function collaborationEnvelopeToLogItem<TDerived = never>(
         ...(message.metadata.allGlyphsChanged === true
             ? { allGlyphsChanged: true as const }
             : {}),
-        changes: options.cloneChanges
-            ? message.changes.map((change) => ({
-                  ...change,
-                  workerReplayTargets: change.workerReplayTargets
-                      ? [...change.workerReplayTargets]
-                      : undefined
-              }))
-            : message.changes,
+        changes: message.changes.map(
+            ({ replayOldValue: _old, replayNewValue: _new, ...change }) => ({
+                ...change,
+                workerReplayTargets:
+                    options.cloneChanges && change.workerReplayTargets
+                        ? [...change.workerReplayTargets]
+                        : change.workerReplayTargets
+            })
+        ),
         derivedForwardChanges: options.derivedForwardChanges ?? []
     };
 }

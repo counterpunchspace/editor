@@ -51,7 +51,8 @@ export async function waitForBridgeReady(
 /** Set the editor text buffer and enter edit mode on the first glyph in it. */
 export async function setupEditTextMode(
     page: Page,
-    textBuffer: string = 'ä'
+    textBuffer: string = 'ä',
+    options?: { settleMs?: number }
 ): Promise<void> {
     await page.waitForFunction(
         () => !!(window as any).glyphCanvas?.textRunEditor,
@@ -122,7 +123,10 @@ export async function setupEditTextMode(
 
     // Zoom to fit
     await page.keyboard.press('ControlOrMeta+0');
-    await page.waitForTimeout(300);
+    const settleMs = options?.settleMs ?? 300;
+    if (settleMs > 0) {
+        await page.waitForTimeout(settleMs);
+    }
 }
 
 export async function waitForWindowSyncReady(page: Page): Promise<void> {
@@ -363,7 +367,10 @@ export async function waitForOptionalEditingFontCompileEvent(
 }
 
 /** Wait for the linked window to receive full state from the main window. */
-export async function waitForFullStateSync(page: Page): Promise<void> {
+export async function waitForFullStateSync(
+    page: Page,
+    options?: { settleMs?: number }
+): Promise<void> {
     try {
         await waitForPredicate(
             page,
@@ -414,7 +421,10 @@ export async function waitForFullStateSync(page: Page): Promise<void> {
             }`
         );
     }
-    await page.waitForTimeout(500);
+    const settleMs = options?.settleMs ?? 500;
+    if (settleMs > 0) {
+        await page.waitForTimeout(settleMs);
+    }
 }
 
 export async function getLastFontModelSyncTime(page: Page): Promise<number> {
@@ -1415,14 +1425,26 @@ export async function refreshEditorDrawingPanel(page: Page): Promise<void> {
 export async function alignEditorCanvas(
     page: Page,
     glyphName: string,
-    location: Record<string, number>
+    location: Record<string, number>,
+    options?: { settleMs?: number }
 ): Promise<void> {
-    await setupEditTextMode(page, glyphName);
-    await waitForEditingCompile(page);
+    const settleMs = options?.settleMs;
+    await setupEditTextMode(
+        page,
+        glyphName,
+        settleMs !== undefined ? { settleMs } : undefined
+    );
+    await waitForEditingCompile(
+        page,
+        settleMs !== undefined ? { settleMs } : undefined
+    );
     for (const [axisTag, axisValue] of Object.entries(location)) {
         await setAxisSliderValue(page, axisTag, axisValue);
     }
-    await waitForEditingCompile(page);
+    await waitForEditingCompile(
+        page,
+        settleMs !== undefined ? { settleMs } : undefined
+    );
     await page.evaluate(async (nextGlyphName) => {
         const glyphCanvas = (window as any).glyphCanvas;
         const textRunEditor = glyphCanvas?.textRunEditor;

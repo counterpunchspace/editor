@@ -2323,8 +2323,16 @@ export class WindowSync {
                 ? [...this._heldUntilLoaded.take(documentId), packet]
                 : [packet];
         }
+        const isDeltaCatchUp =
+            (
+                packet.collaborationMessage?.metadata as
+                    | Record<string, unknown>
+                    | undefined
+            )?.deltaCatchUp === true;
         if (
-            packet.collaborationMessage?.source === 'window-sync.catch-up' ||
+            (!isDeltaCatchUp &&
+                packet.collaborationMessage?.source ===
+                    'window-sync.catch-up') ||
             (!this._heldUntilLoaded.has(documentId) &&
                 isCompleteDocumentStateV1(
                     toUint8Array(packet.update),
@@ -2459,9 +2467,17 @@ export class WindowSync {
                                 packetDocumentId
                             ) !== true
                         ) {
-                            this._requestHydrationForHeldGlyph(
-                                packetDocumentId
-                            );
+                            if (
+                                packetDocumentId.startsWith('glyph:') &&
+                                this._bridge.isDeletedGlyphDocument?.(
+                                    packetDocumentId
+                                ) !== true
+                            ) {
+                                this._enqueueMissingGlyphIds(
+                                    [packetDocumentId.slice('glyph:'.length)],
+                                    { immediate: true }
+                                );
+                            }
                         } else {
                             this._bridge.applyDocumentCatchUp(
                                 packetDocumentId,

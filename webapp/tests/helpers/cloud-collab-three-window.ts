@@ -287,7 +287,7 @@ export async function waitForRoomTokenStatus(
                     last = await postRoomToken(page, assetId);
                     return last.status;
                 },
-                { timeout: timeoutMs, intervals: [100, 250, 500] }
+                { timeout: timeoutMs, intervals: [25, 50, 100, 200] }
             )
             .toBe(status);
     }
@@ -393,7 +393,7 @@ export async function waitForLiveAccess(
                 },
                 {
                     timeout: timeoutMs,
-                    intervals: [100, 150, 250],
+                    intervals: [25, 50, 100, 200],
                     message:
                         'live access snapshot predicate did not become true'
                 }
@@ -1367,7 +1367,7 @@ export async function waitForSettledCollabWork(
     await expect
         .poll(() => unsettledCollabWork(pages), {
             timeout: timeoutMs,
-            intervals: [50, 100, 250, 500],
+            intervals: [25, 50, 100, 200],
             message: `${label}: earlier catch-ups and cascades settle`
         })
         .toEqual([]);

@@ -3500,6 +3500,30 @@ function initializeBridge(detail: FontModelReadyDetail): void {
         // synced the touched drawings into the live fontModel in place.
         if (options?.drawingScoped === true && fm.currentFont.fontModel) return;
         const prevModel = fm.currentFont.fontModel;
+        // PM-151: Kerning-only syncs already patched babelfontData in place;
+        // skip rebuilding Font.fromData and tag fontModelSync as kerningOnly.
+        if (prevModel && options?.syncedEntries?.length) {
+            const flatEntries = flattenCommittedSemanticEntries(
+                options.syncedEntries
+            );
+            if (
+                flatEntries.length > 0 &&
+                flatEntries.every((entry) => {
+                    const p = entry.path ?? '';
+                    return (
+                        isStationKerningPath(p) ||
+                        pathTouchesRtlKerningFormatSpecific(p)
+                    );
+                })
+            ) {
+                window.dispatchEvent(
+                    new CustomEvent('fontModelSync', {
+                        detail: { kerningOnly: true }
+                    })
+                );
+                return;
+            }
+        }
         // Rebuild Font model from the patched babelfontData
         const nextModel = Font.fromData(fm.currentFont.babelfontData);
         if (
