@@ -5035,6 +5035,25 @@ test.describe('cloud collaboration fuzz', () => {
                     );
                     return;
                 }
+                const changedGlyphRooms = changedRoomNames.filter((room) =>
+                    room.startsWith('glyph/')
+                );
+                const deletedGlyphRooms = new Set<string>();
+                if (changedGlyphRooms.length > 0) {
+                    const missingNames = await mainPage.evaluate(
+                        (names: string[]) => {
+                            const fm = (window as any).currentFontModel;
+                            if (!fm?.findGlyph) return [] as string[];
+                            return names.filter((name) => !fm.findGlyph(name));
+                        },
+                        changedGlyphRooms.map((room) =>
+                            room.slice('glyph/'.length)
+                        )
+                    );
+                    for (const name of missingNames) {
+                        deletedGlyphRooms.add(`glyph/${name}`);
+                    }
+                }
                 try {
                     expectMinimalRoomTraffic({
                         label,
@@ -5045,7 +5064,8 @@ test.describe('cloud collaboration fuzz', () => {
                             live: measured.live[uploader]
                         },
                         downloaders,
-                        quiet: ['L1', 'L2']
+                        quiet: ['L1', 'L2'],
+                        deletedGlyphRooms
                     });
                 } catch (error) {
                     console.log(

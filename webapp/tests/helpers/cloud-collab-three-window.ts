@@ -1517,8 +1517,10 @@ export function expectMinimalRoomTraffic(options: {
     quiet: string[];
     /** Glyphs every main window holds live (three-window spec). */
     liveGlyphs?: string[];
+    /** Glyph rooms deleted/tombstoned in this step (0 GETs allowed when torn down on catalog:*). */
+    deletedGlyphRooms?: Set<string>;
 }): void {
-    const { label, traffic, rooms, quiet } = options;
+    const { label, traffic, rooms, quiet, deletedGlyphRooms } = options;
     const shared = options.liveGlyphs ?? [];
     const uploader =
         typeof options.uploader === 'string'
@@ -1581,14 +1583,25 @@ export function expectMinimalRoomTraffic(options: {
         // An already-resident glyph catches up with 1 `GET <room>/live`; an
         // unloaded/new glyph (e.g. `glyph-add` or sparse eviction) fetches the
         // folded state with 1 `GET <room>/state`. Never both, and strictly 1
-        // GET per non-live changed glyph.
+        // GET per non-live changed glyph — except a glyph deleted/tombstoned in
+        // this step, where PM-153 tears down the shard on `catalog:*` and skips
+        // the wasted HTTP fetch (0 GETs).
         const expectedRequests = count(
-            down.overHttp.map((room) =>
-                actualRequests[`GET ${room}/state`] === 1 &&
-                actualRequests[`GET ${room}/live`] === undefined
-                    ? `GET ${room}/state`
-                    : `GET ${room}/live`
-            )
+            down.overHttp
+                .filter(
+                    (room) =>
+                        !(
+                            deletedGlyphRooms?.has(room) &&
+                            actualRequests[`GET ${room}/live`] === undefined &&
+                            actualRequests[`GET ${room}/state`] === undefined
+                        )
+                )
+                .map((room) =>
+                    actualRequests[`GET ${room}/state`] === 1 &&
+                    actualRequests[`GET ${room}/live`] === undefined
+                        ? `GET ${room}/state`
+                        : `GET ${room}/live`
+                )
         );
         expect(
             {
