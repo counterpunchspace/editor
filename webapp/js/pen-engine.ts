@@ -1,0 +1,949 @@
+/**
+ * Pen path engine (compile-filter architecture).
+ *
+ * The skeleton `Path` lives directly in `drawing.shapes` as a normal editable path.
+ * Pen metadata (`defaultWidth`, `penPoints`) lives on that path's `format_specific`
+ * (mirrored into plist-safe `com.schriftgestalt.Glyphs.attr` for `.glyphs` round-trip).
+ *
+ * Expanded contours are computed on demand via the cached Rust/WASM evaluator
+ * (`counterpunch-core/src/pen.rs`) for canvas fill, bbox/sidebearings, and `fontc`
+ * compilation.
+ */
+
+import { getRustDocBackend } from './rust-doc-store';
+
+export const PEN_DATA_KEY = 'com.counterpunch.pen';
+export const GLYPHS_ATTR_KEY = 'com.schriftgestalt.Glyphs.attr';
+export const MAX_PEN_ANGLE_DEG = 75;
+
+export interface PenNode {
+    x: number;
+    y: number;
+    nodetype: string;
+    smooth?: boolean;
+    format_specific?: Record<string, unknown>;
+}
+
+export interface PenPointData {
+    id: string;
+    segmentIndex: number;
+    t: number;
+    leftWidth: number;
+    rightWidth: number;
+    angleDeg: number;
+    /** Last evaluated canvas position, used to remap after structural skeleton edits. */
+    lastPos?: [number, number];
+}
+
+export interface PathPenData {
+    version: 1;
+    defaultWidth: number;
+    /** Segment count when `penPoints` were last authored (detects structural edits). */
+    segmentCount?: number;
+    penPoints: PenPointData[];
+}
+
+export interface PenEvaluatedHandle {
+    id: string;
+    segmentIndex: number;
+    t: number;
+    cx: number;
+    cy: number;
+    lx: number;
+    ly: number;
+    rx: number;
+    ry: number;
+    leftWidth: number;
+    rightWidth: number;
+    angleDeg: number;
+    nx: number;
+    ny: number;
+    tx: number;
+    ty: number;
+}
+
+export interface PenEvaluatedContour {
+    nodes: PenNode[];
+    closed: boolean;
+}
+
+export interface PenEvalResult {
+    contours: PenEvaluatedContour[];
+    handles: PenEvaluatedHandle[];
+    preview?: PenEvaluatedHandle;
+}
+
+type PenWasmBackend = {
+    evaluate_pen_path_json?: (inputJson: string) => string;
+};
+
+const PEN_EVAL_CACHE_MAX = 512;
+const penEvalCache = new Map<string, PenEvalResult>();
+
+export function clearPenEvalCache(): void {
+    penEvalCache.clear();
+}
+
+function lruGet<V>(cache: Map<string, V>, key: string): V | undefined {
+    const val = cache.get(key);
+    if (val !== undefined) {
+        cache.delete(key);
+        cache.set(key, val);
+    }
+    return val;
+}
+
+function lruSet<V>(cache: Map<string, V>, key: string, val: V): void {
+    if (cache.has(key)) {
+        cache.delete(key);
+    } else if (cache.size >= PEN_EVAL_CACHE_MAX) {
+        const oldest = cache.keys().next().value;
+        if (oldest !== undefined) cache.delete(oldest);
+    }
+    cache.set(key, val);
+}
+
+function getPenWasm(): PenWasmBackend | null {
+    try {
+        return getRustDocBackend() as unknown as PenWasmBackend;
+    } catch {
+        return null;
+    }
+}
+
+let idCounter = 0;
+export function generatePenId(prefix: string = 'pp'): string {
+    idCounter += 1;
+    return `${prefix}_${Date.now().toString(36)}_${idCounter.toString(36)}`;
+}
+
+export function isOffCurveNodeType(nodetype: string | undefined): boolean {
+    return nodetype === 'OffCurve' || nodetype === 'o';
+}
+
+export function normalizeNodeTypeForRust(nodetype: string | undefined): string {
+    switch (nodetype) {
+        case 'o':
+        case 'OffCurve':
+            return 'OffCurve';
+        case 'm':
+        case 'Move':
+            return 'Move';
+        case 'ms':
+        case 'MoveSmooth':
+            return 'MoveSmooth';
+        case 'l':
+        case 'Line':
+            return 'Line';
+        case 'ls':
+        case 'LineSmooth':
+            return 'LineSmooth';
+        case 'c':
+        case 'Curve':
+            return 'Curve';
+        case 'cs':
+        case 'CurveSmooth':
+            return 'CurveSmooth';
+        case 'q':
+        case 'QCurve':
+            return 'QCurve';
+        case 'qs':
+        case 'QCurveSmooth':
+            return 'QCurveSmooth';
+        default:
+            return nodetype || 'Line';
+    }
+}
+
+// ============================================================================
+// Path-level format_specific persistence (Babelfont + Glyphs attr plist-safe)
+// ============================================================================
+
+export function toPlistSafePathPenData(
+    penData: PathPenData
+): Record<string, unknown> {
+    return {
+        version: 1,
+        defaultWidth: penData.defaultWidth,
+        ...(typeof penData.segmentCount === 'number'
+            ? { segmentCount: penData.segmentCount }
+            : {}),
+        penPoints: penData.penPoints.map((pp) => ({
+            id: pp.id,
+            segmentIndex: pp.segmentIndex,
+            t: pp.t,
+            leftWidth: pp.leftWidth,
+            rightWidth: pp.rightWidth,
+            angleDeg: pp.angleDeg,
+            ...(pp.lastPos ? { lastPos: [pp.lastPos[0], pp.lastPos[1]] } : {})
+        }))
+    };
+}
+
+export function readPathPenData(
+    formatSpecific: Record<string, unknown> | null | undefined
+): PathPenData | null {
+    if (!formatSpecific || typeof formatSpecific !== 'object') return null;
+    const glyphsAttr = formatSpecific[GLYPHS_ATTR_KEY];
+    const raw =
+        formatSpecific[PEN_DATA_KEY] ??
+        (glyphsAttr &&
+        typeof glyphsAttr === 'object' &&
+        !Array.isArray(glyphsAttr)
+            ? (glyphsAttr as Record<string, unknown>)[PEN_DATA_KEY]
+            : null);
+    if (!raw || typeof raw !== 'object') return null;
+    const rec = raw as Partial<PathPenData>;
+    if (!Array.isArray(rec.penPoints)) return null;
+    return {
+        version: 1,
+        defaultWidth:
+            typeof rec.defaultWidth === 'number' && rec.defaultWidth > 0
+                ? rec.defaultWidth
+                : 85,
+        ...(typeof rec.segmentCount === 'number'
+            ? { segmentCount: rec.segmentCount }
+            : {}),
+        penPoints: rec.penPoints.map((pp) => ({
+            id: String(pp.id),
+            segmentIndex: Number(pp.segmentIndex) || 0,
+            t: Number(pp.t) || 0,
+            leftWidth: Math.max(0, Number(pp.leftWidth) || 0),
+            rightWidth: Math.max(0, Number(pp.rightWidth) || 0),
+            angleDeg: Number(pp.angleDeg) || 0,
+            ...(Array.isArray(pp.lastPos) && pp.lastPos.length === 2
+                ? {
+                      lastPos: [
+                          Number(pp.lastPos[0]) || 0,
+                          Number(pp.lastPos[1]) || 0
+                      ] as [number, number]
+                  }
+                : {})
+        }))
+    };
+}
+
+export function pathHasPenFlag(
+    formatSpecific: Record<string, unknown> | null | undefined
+): boolean {
+    return readPathPenData(formatSpecific) !== null;
+}
+
+export function writePathPenDataToFormatSpecific(
+    formatSpecific: Record<string, unknown> | null | undefined,
+    penData: PathPenData | null
+): Record<string, unknown> {
+    const nextFs: Record<string, unknown> = { ...(formatSpecific || {}) };
+    const prevAttr =
+        nextFs[GLYPHS_ATTR_KEY] &&
+        typeof nextFs[GLYPHS_ATTR_KEY] === 'object' &&
+        !Array.isArray(nextFs[GLYPHS_ATTR_KEY])
+            ? { ...(nextFs[GLYPHS_ATTR_KEY] as Record<string, unknown>) }
+            : {};
+
+    if (penData) {
+        const safe = toPlistSafePathPenData(penData);
+        nextFs[PEN_DATA_KEY] = safe;
+        prevAttr[PEN_DATA_KEY] = safe;
+        nextFs[GLYPHS_ATTR_KEY] = prevAttr;
+    } else {
+        delete nextFs[PEN_DATA_KEY];
+        delete prevAttr[PEN_DATA_KEY];
+        if (Object.keys(prevAttr).length > 0) {
+            nextFs[GLYPHS_ATTR_KEY] = prevAttr;
+        } else {
+            delete nextFs[GLYPHS_ATTR_KEY];
+        }
+    }
+    return nextFs;
+}
+
+// ============================================================================
+// wght-based default thickness inference
+// ============================================================================
+
+export function inferDefaultPenWidth(
+    fontModel:
+        | {
+              upm?: number;
+              axes?: Array<{ id?: string; tag?: string; default?: number }>;
+              stations?: Array<{
+                  id?: string;
+                  location?: Record<string, number>;
+              }>;
+          }
+        | null
+        | undefined,
+    drawingModel?: {
+        master?:
+            | { DefaultForMaster?: string; AssociatedWithMaster?: string }
+            | string;
+        location?: Record<string, number>;
+    } | null
+): number {
+    const upm =
+        typeof fontModel?.upm === 'number' && fontModel.upm > 0
+            ? fontModel.upm
+            : 1000;
+    const scale = upm / 1000;
+
+    let wghtValue: number | null = null;
+    const wghtAxis = fontModel?.axes?.find(
+        (a) => (a.tag || '').toLowerCase() === 'wght'
+    );
+    const wghtKeys = new Set<string>(['wght']);
+    if (wghtAxis?.id) wghtKeys.add(wghtAxis.id);
+
+    const readWghtFromLoc = (
+        loc: Record<string, number> | undefined
+    ): number | null => {
+        if (!loc) return null;
+        for (const k of wghtKeys) {
+            const v = loc[k];
+            if (typeof v === 'number' && Number.isFinite(v)) return v;
+        }
+        return null;
+    };
+
+    wghtValue = readWghtFromLoc(drawingModel?.location);
+    if (wghtValue === null && drawingModel?.master && fontModel?.stations) {
+        const masterId =
+            typeof drawingModel.master === 'string'
+                ? drawingModel.master
+                : drawingModel.master.DefaultForMaster ||
+                  drawingModel.master.AssociatedWithMaster;
+        if (masterId) {
+            const st = fontModel.stations.find((s) => s.id === masterId);
+            wghtValue = readWghtFromLoc(st?.location);
+        }
+    }
+    if (wghtValue === null && typeof wghtAxis?.default === 'number') {
+        wghtValue = wghtAxis.default;
+    }
+
+    if (wghtValue === null) {
+        return Math.max(8, Math.round(85 * scale));
+    }
+
+    const stops: Array<[number, number]> = [
+        [100, 25],
+        [400, 85],
+        [700, 155],
+        [900, 210]
+    ];
+    let stem1000 = 85;
+    if (wghtValue <= stops[0][0]) {
+        stem1000 = Math.max(12, stops[0][1] * (wghtValue / stops[0][0]));
+    } else if (wghtValue >= stops[stops.length - 1][0]) {
+        const last = stops[stops.length - 1];
+        const prev = stops[stops.length - 2];
+        const slope = (last[1] - prev[1]) / (last[0] - prev[0]);
+        stem1000 = Math.min(320, last[1] + (wghtValue - last[0]) * slope);
+    } else {
+        for (let i = 0; i < stops.length - 1; i++) {
+            const [w0, s0] = stops[i];
+            const [w1, s1] = stops[i + 1];
+            if (wghtValue >= w0 && wghtValue <= w1) {
+                const u = (wghtValue - w0) / (w1 - w0);
+                stem1000 = s0 + (s1 - s0) * u;
+                break;
+            }
+        }
+    }
+
+    return Math.max(8, Math.round(stem1000 * scale));
+}
+
+// ============================================================================
+// Rust/WASM evaluation & expansion (cached via LRU)
+// ============================================================================
+
+export function evaluatePenPath(
+    nodes: readonly PenNode[],
+    closed: boolean,
+    penPoints: readonly PenPointData[],
+    defaultWidth: number,
+    previewQuery?: { segmentIndex: number; t: number } | null
+): PenEvalResult {
+    if (!nodes || nodes.length < 2) {
+        return { contours: [], handles: [] };
+    }
+    const wasm = getPenWasm();
+    if (!wasm?.evaluate_pen_path_json) {
+        return { contours: [], handles: [] };
+    }
+
+    const payload = {
+        nodes: nodes.map((n) => ({
+            x: n.x,
+            y: n.y,
+            nodetype: normalizeNodeTypeForRust(n.nodetype)
+        })),
+        closed: Boolean(closed),
+        defaultWidth,
+        penPoints: penPoints.map((p) => ({
+            id: p.id,
+            segmentIndex: p.segmentIndex,
+            t: p.t,
+            leftWidth: p.leftWidth,
+            rightWidth: p.rightWidth,
+            angleDeg: p.angleDeg
+        })),
+        ...(previewQuery
+            ? {
+                  previewQuery: {
+                      segmentIndex: previewQuery.segmentIndex,
+                      t: previewQuery.t
+                  }
+              }
+            : {})
+    };
+
+    const json = JSON.stringify(payload);
+    const cached = lruGet(penEvalCache, json);
+    if (cached) return cached;
+
+    try {
+        const result = JSON.parse(
+            wasm.evaluate_pen_path_json(json)
+        ) as PenEvalResult;
+        lruSet(penEvalCache, json, result);
+        return result;
+    } catch (err) {
+        console.warn('[PenEngine] Failed to evaluate pen path:', err);
+        return { contours: [], handles: [] };
+    }
+}
+
+/**
+ * Expand a pen path into closed filled contours (mirror of `expandStrokedPathContours`).
+ * Returns `null` if the path does not have pen data enabled.
+ */
+export function expandPenPathContours(
+    nodes: readonly PenNode[],
+    closed: boolean,
+    formatSpecific: Record<string, unknown> | null | undefined
+): PenEvaluatedContour[] | null {
+    const penData = readPathPenData(formatSpecific);
+    if (!penData) return null;
+    const activePoints = resolveEffectivePenPoints(nodes, closed, penData);
+    return evaluatePenPath(nodes, closed, activePoints, penData.defaultWidth)
+        .contours;
+}
+
+/**
+ * Resolve pen points for a skeleton, automatically remapping via `lastPos` if a
+ * structural outline edit (insert/delete/cut) changed the segment count.
+ */
+export function resolveEffectivePenPoints(
+    nodes: readonly PenNode[],
+    closed: boolean,
+    penData: PathPenData
+): PenPointData[] {
+    const segCount = extractSkeletonSegments(nodes, closed).length;
+    if (
+        typeof penData.segmentCount === 'number' &&
+        penData.segmentCount !== segCount &&
+        segCount > 0
+    ) {
+        return remapPenPointsToSkeleton(penData.penPoints, nodes, closed);
+    }
+    return penData.penPoints;
+}
+
+// ============================================================================
+// Skeleton geometry & Shift+Cmd triplet drag math
+// ============================================================================
+
+export interface SkeletonSegment {
+    segmentIndex: number;
+    startNodeIndex: number;
+    endNodeIndex: number;
+    type: 'line' | 'quad' | 'cubic';
+    pts: Array<{ x: number; y: number }>;
+}
+
+export function extractSkeletonSegments(
+    nodes: readonly PenNode[],
+    closed: boolean
+): SkeletonSegment[] {
+    const n = nodes.length;
+    if (n < 2) return [];
+    const onIndices: number[] = [];
+    for (let i = 0; i < n; i++) {
+        if (!isOffCurveNodeType(nodes[i].nodetype)) onIndices.push(i);
+    }
+    if (onIndices.length < 2) return [];
+
+    const segCount = closed ? onIndices.length : onIndices.length - 1;
+    const out: SkeletonSegment[] = [];
+    for (let k = 0; k < segCount; k++) {
+        const sIdx = onIndices[k];
+        const eIdx = onIndices[(k + 1) % onIndices.length];
+        const offs: Array<{ x: number; y: number }> = [];
+        let cur = (sIdx + 1) % n;
+        while (cur !== eIdx) {
+            if (isOffCurveNodeType(nodes[cur].nodetype)) {
+                offs.push({ x: nodes[cur].x, y: nodes[cur].y });
+            }
+            cur = (cur + 1) % n;
+        }
+        const p0 = { x: nodes[sIdx].x, y: nodes[sIdx].y };
+        const pEnd = { x: nodes[eIdx].x, y: nodes[eIdx].y };
+        if (offs.length === 0) {
+            out.push({
+                segmentIndex: k,
+                startNodeIndex: sIdx,
+                endNodeIndex: eIdx,
+                type: 'line',
+                pts: [p0, pEnd]
+            });
+        } else if (offs.length === 1) {
+            out.push({
+                segmentIndex: k,
+                startNodeIndex: sIdx,
+                endNodeIndex: eIdx,
+                type: 'quad',
+                pts: [p0, offs[0], pEnd]
+            });
+        } else {
+            out.push({
+                segmentIndex: k,
+                startNodeIndex: sIdx,
+                endNodeIndex: eIdx,
+                type: 'cubic',
+                pts: [p0, offs[0], offs[offs.length - 1], pEnd]
+            });
+        }
+    }
+    return out;
+}
+
+export function evalSkeletonSegment(
+    seg: SkeletonSegment,
+    t: number
+): { x: number; y: number } {
+    const tc = Math.max(0, Math.min(1, t));
+    const u = 1 - tc;
+    if (seg.type === 'line') {
+        return {
+            x: seg.pts[0].x * u + seg.pts[1].x * tc,
+            y: seg.pts[0].y * u + seg.pts[1].y * tc
+        };
+    }
+    if (seg.type === 'quad') {
+        const [p0, p1, p2] = seg.pts;
+        return {
+            x: u * u * p0.x + 2 * u * tc * p1.x + tc * tc * p2.x,
+            y: u * u * p0.y + 2 * u * tc * p1.y + tc * tc * p2.y
+        };
+    }
+    const [p0, p1, p2, p3] = seg.pts;
+    return {
+        x:
+            u * u * u * p0.x +
+            3 * u * u * tc * p1.x +
+            3 * u * tc * tc * p2.x +
+            tc * tc * tc * p3.x,
+        y:
+            u * u * u * p0.y +
+            3 * u * u * tc * p1.y +
+            3 * u * tc * tc * p2.y +
+            tc * tc * tc * p3.y
+    };
+}
+
+export interface NearestSkeletonHit {
+    segmentIndex: number;
+    t: number;
+    x: number;
+    y: number;
+    dist: number;
+    snappedNodeIndex: number | null;
+}
+
+export function findNearestSkeletonPoint(
+    nodes: readonly PenNode[],
+    closed: boolean,
+    x: number,
+    y: number,
+    nodeSnapRadius: number = 0
+): NearestSkeletonHit | null {
+    const segs = extractSkeletonSegments(nodes, closed);
+    if (segs.length === 0) return null;
+
+    if (nodeSnapRadius > 0) {
+        let bestNodeDist = nodeSnapRadius;
+        let bestNodeHit: NearestSkeletonHit | null = null;
+        for (const seg of segs) {
+            const pStart = seg.pts[0];
+            const dStart = Math.hypot(x - pStart.x, y - pStart.y);
+            if (dStart < bestNodeDist) {
+                bestNodeDist = dStart;
+                bestNodeHit = {
+                    segmentIndex: seg.segmentIndex,
+                    t: 0,
+                    x: pStart.x,
+                    y: pStart.y,
+                    dist: dStart,
+                    snappedNodeIndex: seg.startNodeIndex
+                };
+            }
+            if (!closed && seg.segmentIndex === segs.length - 1) {
+                const pEnd = seg.pts[seg.pts.length - 1];
+                const dEnd = Math.hypot(x - pEnd.x, y - pEnd.y);
+                if (dEnd < bestNodeDist) {
+                    bestNodeDist = dEnd;
+                    bestNodeHit = {
+                        segmentIndex: seg.segmentIndex,
+                        t: 1,
+                        x: pEnd.x,
+                        y: pEnd.y,
+                        dist: dEnd,
+                        snappedNodeIndex: seg.endNodeIndex
+                    };
+                }
+            }
+        }
+        if (bestNodeHit) return bestNodeHit;
+    }
+
+    let best: NearestSkeletonHit | null = null;
+    const SAMPLES = 24;
+
+    for (const seg of segs) {
+        let bestT = 0;
+        let bestDistSq = Infinity;
+        if (seg.type === 'line') {
+            const [p0, p1] = seg.pts;
+            const dx = p1.x - p0.x;
+            const dy = p1.y - p0.y;
+            const lenSq = dx * dx + dy * dy;
+            bestT =
+                lenSq > 1e-9
+                    ? Math.max(
+                          0,
+                          Math.min(
+                              1,
+                              ((x - p0.x) * dx + (y - p0.y) * dy) / lenSq
+                          )
+                      )
+                    : 0;
+            const pt = evalSkeletonSegment(seg, bestT);
+            bestDistSq = (pt.x - x) ** 2 + (pt.y - y) ** 2;
+        } else {
+            for (let i = 0; i <= SAMPLES; i++) {
+                const t = i / SAMPLES;
+                const pt = evalSkeletonSegment(seg, t);
+                const dSq = (pt.x - x) ** 2 + (pt.y - y) ** 2;
+                if (dSq < bestDistSq) {
+                    bestDistSq = dSq;
+                    bestT = t;
+                }
+            }
+            let lo = Math.max(0, bestT - 1 / SAMPLES);
+            let hi = Math.min(1, bestT + 1 / SAMPLES);
+            for (let iter = 0; iter < 10; iter++) {
+                const t1 = lo + (hi - lo) / 3;
+                const t2 = hi - (hi - lo) / 3;
+                const p1 = evalSkeletonSegment(seg, t1);
+                const p2 = evalSkeletonSegment(seg, t2);
+                const d1 = (p1.x - x) ** 2 + (p1.y - y) ** 2;
+                const d2 = (p2.x - x) ** 2 + (p2.y - y) ** 2;
+                if (d1 < d2) {
+                    hi = t2;
+                    if (d1 < bestDistSq) {
+                        bestDistSq = d1;
+                        bestT = t1;
+                    }
+                } else {
+                    lo = t1;
+                    if (d2 < bestDistSq) {
+                        bestDistSq = d2;
+                        bestT = t2;
+                    }
+                }
+            }
+        }
+
+        const dist = Math.sqrt(bestDistSq);
+        if (!best || dist < best.dist) {
+            const pt = evalSkeletonSegment(seg, bestT);
+            best = {
+                segmentIndex: seg.segmentIndex,
+                t: bestT,
+                x: pt.x,
+                y: pt.y,
+                dist,
+                snappedNodeIndex: null
+            };
+        }
+    }
+
+    return best;
+}
+
+export function seedPenPointsForSkeleton(
+    nodes: readonly PenNode[],
+    closed: boolean,
+    defaultWidth: number
+): PenPointData[] {
+    const segs = extractSkeletonSegments(nodes, closed);
+    if (segs.length === 0) return [];
+    const half = Math.max(1, defaultWidth * 0.5);
+    const points: PenPointData[] = [];
+    for (const seg of segs) {
+        const p0 = seg.pts[0];
+        points.push({
+            id: generatePenId('pp'),
+            segmentIndex: seg.segmentIndex,
+            t: 0,
+            leftWidth: half,
+            rightWidth: half,
+            angleDeg: 0,
+            lastPos: [p0.x, p0.y]
+        });
+    }
+    if (!closed) {
+        const lastSeg = segs[segs.length - 1];
+        const pEnd = lastSeg.pts[lastSeg.pts.length - 1];
+        points.push({
+            id: generatePenId('pp'),
+            segmentIndex: lastSeg.segmentIndex,
+            t: 1,
+            leftWidth: half,
+            rightWidth: half,
+            angleDeg: 0,
+            lastPos: [pEnd.x, pEnd.y]
+        });
+    }
+    return points;
+}
+
+export function getSkeletonNodeIndexForPenPoint(
+    nodes: readonly PenNode[],
+    closed: boolean,
+    segmentIndex: number,
+    t: number
+): number | null {
+    const segs = extractSkeletonSegments(nodes, closed);
+    const seg = segs[segmentIndex];
+    if (!seg) return null;
+    if (t <= 1e-3) return seg.startNodeIndex;
+    if (t >= 1 - 1e-3) return seg.endNodeIndex;
+    return null;
+}
+
+export function remapPenPointsToSkeleton(
+    penPoints: readonly PenPointData[],
+    nodes: readonly PenNode[],
+    closed: boolean
+): PenPointData[] {
+    const segs = extractSkeletonSegments(nodes, closed);
+    if (segs.length === 0) return [];
+    return penPoints.map((p) => {
+        if (p.lastPos) {
+            const hit = findNearestSkeletonPoint(
+                nodes,
+                closed,
+                p.lastPos[0],
+                p.lastPos[1],
+                2.0
+            );
+            if (hit) {
+                return {
+                    ...p,
+                    segmentIndex: hit.segmentIndex,
+                    t: hit.t,
+                    lastPos: [hit.x, hit.y]
+                };
+            }
+        }
+        const clampedSeg = Math.max(
+            0,
+            Math.min(segs.length - 1, p.segmentIndex)
+        );
+        const clampedT = Math.max(0, Math.min(1, p.t));
+        const pt = evalSkeletonSegment(segs[clampedSeg], clampedT);
+        return {
+            ...p,
+            segmentIndex: clampedSeg,
+            t: clampedT,
+            lastPos: [pt.x, pt.y]
+        };
+    });
+}
+
+export interface OuterHandleDragResult {
+    centerDeltaX: number;
+    centerDeltaY: number;
+    leftWidth: number;
+    rightWidth: number;
+    angleDeg: number;
+}
+
+export function computeOuterHandleDrag(
+    startHandle: PenEvaluatedHandle,
+    side: 'left' | 'right',
+    pointerX: number,
+    pointerY: number,
+    options: { lockAngle: boolean; movesSkeletonCenter: boolean }
+): OuterHandleDragResult {
+    const pinnedX = side === 'left' ? startHandle.rx : startHandle.lx;
+    const pinnedY = side === 'left' ? startHandle.ry : startHandle.ly;
+
+    const totalStart = Math.max(
+        1e-4,
+        startHandle.leftWidth + startHandle.rightWidth
+    );
+    const centerFrac =
+        side === 'left'
+            ? startHandle.rightWidth / totalStart
+            : startHandle.leftWidth / totalStart;
+
+    const rad0 = (startHandle.angleDeg * Math.PI) / 180;
+    const cos0 = Math.cos(rad0);
+    const sin0 = Math.sin(rad0);
+    const u0x = startHandle.nx * cos0 - startHandle.ny * sin0;
+    const u0y = startHandle.nx * sin0 + startHandle.ny * cos0;
+
+    if (options.lockAngle) {
+        const sign = side === 'left' ? 1 : -1;
+        const dirX = u0x * sign;
+        const dirY = u0y * sign;
+        const span = Math.max(
+            0,
+            (pointerX - pinnedX) * dirX + (pointerY - pinnedY) * dirY
+        );
+
+        if (options.movesSkeletonCenter) {
+            const newCenterX = pinnedX + dirX * (span * centerFrac);
+            const newCenterY = pinnedY + dirY * (span * centerFrac);
+            const newLeft =
+                side === 'left' ? span * (1 - centerFrac) : span * centerFrac;
+            const newRight =
+                side === 'left' ? span * centerFrac : span * (1 - centerFrac);
+            return {
+                centerDeltaX: newCenterX - startHandle.cx,
+                centerDeltaY: newCenterY - startHandle.cy,
+                leftWidth: Math.max(0, newLeft),
+                rightWidth: Math.max(0, newRight),
+                angleDeg: startHandle.angleDeg
+            };
+        }
+        const draggedWidth = Math.max(
+            0,
+            (pointerX - startHandle.cx) * dirX +
+                (pointerY - startHandle.cy) * dirY
+        );
+        return {
+            centerDeltaX: 0,
+            centerDeltaY: 0,
+            leftWidth: side === 'left' ? draggedWidth : startHandle.leftWidth,
+            rightWidth:
+                side === 'right' ? draggedWidth : startHandle.rightWidth,
+            angleDeg: startHandle.angleDeg
+        };
+    }
+
+    const vx = pointerX - pinnedX;
+    const vy = pointerY - pinnedY;
+    const span = Math.hypot(vx, vy);
+    if (span < 1e-4) {
+        return {
+            centerDeltaX: 0,
+            centerDeltaY: 0,
+            leftWidth: 0,
+            rightWidth: 0,
+            angleDeg: startHandle.angleDeg
+        };
+    }
+
+    const sign = side === 'left' ? 1 : -1;
+    const ux = (vx / span) * sign;
+    const uy = (vy / span) * sign;
+
+    const dot = startHandle.nx * ux + startHandle.ny * uy;
+    const cross = startHandle.nx * uy - startHandle.ny * ux;
+    let angleDeg = (Math.atan2(cross, dot) * 180) / Math.PI;
+    angleDeg = Math.max(
+        -MAX_PEN_ANGLE_DEG,
+        Math.min(MAX_PEN_ANGLE_DEG, angleDeg)
+    );
+
+    const rad = (angleDeg * Math.PI) / 180;
+    const c = Math.cos(rad);
+    const s = Math.sin(rad);
+    const clampedUx = startHandle.nx * c - startHandle.ny * s;
+    const clampedUy = startHandle.nx * s + startHandle.ny * c;
+
+    if (options.movesSkeletonCenter) {
+        const dirX = clampedUx * sign;
+        const dirY = clampedUy * sign;
+        const newCenterX = pinnedX + dirX * (span * centerFrac);
+        const newCenterY = pinnedY + dirY * (span * centerFrac);
+        const newLeft =
+            side === 'left' ? span * (1 - centerFrac) : span * centerFrac;
+        const newRight =
+            side === 'left' ? span * centerFrac : span * (1 - centerFrac);
+        return {
+            centerDeltaX: newCenterX - startHandle.cx,
+            centerDeltaY: newCenterY - startHandle.cy,
+            leftWidth: Math.max(0, newLeft),
+            rightWidth: Math.max(0, newRight),
+            angleDeg
+        };
+    }
+
+    const cxVecX = pointerX - startHandle.cx;
+    const cxVecY = pointerY - startHandle.cy;
+    const draggedDist = Math.max(0, Math.hypot(cxVecX, cxVecY));
+    const uxFree = draggedDist > 1e-4 ? (cxVecX / draggedDist) * sign : u0x;
+    const uyFree = draggedDist > 1e-4 ? (cxVecY / draggedDist) * sign : u0y;
+    const dotFree = startHandle.nx * uxFree + startHandle.ny * uyFree;
+    const crossFree = startHandle.nx * uyFree - startHandle.ny * uxFree;
+    const angleFree = Math.max(
+        -MAX_PEN_ANGLE_DEG,
+        Math.min(
+            MAX_PEN_ANGLE_DEG,
+            (Math.atan2(crossFree, dotFree) * 180) / Math.PI
+        )
+    );
+    return {
+        centerDeltaX: 0,
+        centerDeltaY: 0,
+        leftWidth: side === 'left' ? draggedDist : startHandle.leftWidth,
+        rightWidth: side === 'right' ? draggedDist : startHandle.rightWidth,
+        angleDeg: angleFree
+    };
+}
+
+export function computeCenterTripletShift(
+    startHandle: PenEvaluatedHandle,
+    pointerX: number,
+    pointerY: number
+): {
+    centerDeltaX: number;
+    centerDeltaY: number;
+    leftWidth: number;
+    rightWidth: number;
+} {
+    const rad = (startHandle.angleDeg * Math.PI) / 180;
+    const c = Math.cos(rad);
+    const s = Math.sin(rad);
+    const ux = startHandle.nx * c - startHandle.ny * s;
+    const uy = startHandle.nx * s + startHandle.ny * c;
+
+    const proj =
+        (pointerX - startHandle.cx) * ux + (pointerY - startHandle.cy) * uy;
+    const shift = Math.max(
+        -startHandle.rightWidth,
+        Math.min(startHandle.leftWidth, proj)
+    );
+    return {
+        centerDeltaX: ux * shift,
+        centerDeltaY: uy * shift,
+        leftWidth: Math.max(0, startHandle.leftWidth - shift),
+        rightWidth: Math.max(0, startHandle.rightWidth + shift)
+    };
+}

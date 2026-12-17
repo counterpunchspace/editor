@@ -60,6 +60,26 @@ import {
     reportRefusedEdit
 } from './edit-refusal-notice';
 import { CascadePreviewGate } from './cascade-preview-gate';
+import {
+    type PathPenData,
+    type PenEvaluatedHandle,
+    type PenNode,
+    type PenPointData,
+    computeCenterTripletShift,
+    computeOuterHandleDrag,
+    evaluatePenPath,
+    extractSkeletonSegments,
+    findNearestSkeletonPoint,
+    generatePenId,
+    getSkeletonNodeIndexForPenPoint,
+    inferDefaultPenWidth,
+    isOffCurveNodeType,
+    pathHasPenFlag,
+    readPathPenData,
+    resolveEffectivePenPoints,
+    seedPenPointsForSkeleton,
+    writePathPenDataToFormatSpecific
+} from '../pen-engine';
 import type {
     GlyphModelRebuildEvent,
     GlyphModelRebuildSource
@@ -1699,6 +1719,30 @@ export class OutlineEditor {
     private _shiftDragOriginY: number | null = null;
     altKeyPressed: boolean = false;
     cmdKeyPressed: boolean = false;
+    shiftKeyPressed: boolean = false;
+    selectedPenPointIds: Set<string> = new Set();
+    hoveredPenTarget: {
+        contourIndex: number;
+        pointId: string;
+        part: 'center' | 'left' | 'right';
+        handle: PenEvaluatedHandle;
+    } | null = null;
+    hoveredPenAddPreview: {
+        contourIndex: number;
+        preview: PenEvaluatedHandle;
+        snappedNodeIndex: number | null;
+    } | null = null;
+    activePenDrag: {
+        contourIndex: number;
+        pointId: string;
+        part: 'center' | 'left' | 'right';
+        startHandle: PenEvaluatedHandle;
+        skeletonNodeIndex: number | null;
+        startNodePos: { x: number; y: number } | null;
+        startPrevOff: { index: number; x: number; y: number } | null;
+        startNextOff: { index: number; x: number; y: number } | null;
+        moved: boolean;
+    } | null = null;
     activeEditTool: StickyEditTool = 'select';
     canvas: HTMLCanvasElement | null = null;
     glyphStack: string = '';
@@ -10903,6 +10947,8 @@ export class OutlineEditor {
         this.hoveredSidebearingHandle = null;
         this.hoveredGuideHandle = null;
         this.hoveredPenPointHandle = null;
+        this.hoveredPenTarget = null;
+        this.hoveredPenAddPreview = null;
         if (includeIndices) {
             this.hoveredAnchorIndex = null;
             this.hoveredComponentIndex = null;
@@ -10946,6 +10992,10 @@ export class OutlineEditor {
         this.clearHoverState();
         this.altKeyPressed = false;
         this.cmdKeyPressed = false;
+        this.shiftKeyPressed = false;
+        this.hoveredPenTarget = null;
+        this.hoveredPenAddPreview = null;
+        this.activePenDrag = null;
         this.resetInteractionState();
         this.isSlidingSmoothPointAlongCurve = false;
         this.isSnappedToCloseOpenPath = false;
@@ -11207,6 +11257,7 @@ export class OutlineEditor {
         this.selectedComponents = [];
         this.selectedSidebearingHandle = null;
         this.selectedGuideHandle = null;
+        this.selectedPenPointIds.clear();
         this.hoveredPointIndex = null;
         this.clearHoverState(true);
         this.flushTransientAnchorKeyboardCommit();
@@ -11526,6 +11577,12 @@ export class OutlineEditor {
             this.isPreviewMode
         )
             return;
+        if (this.handlePenEditMouseDown(e)) {
+            return;
+        }
+        if (this.selectedPenPointIds.size > 0) {
+            this.selectedPenPointIds.clear();
+        }
         if (this.handleAltCurveConversionGesture(e)) {
             this.syncEditToolAvailability();
             return;
@@ -13009,8 +13066,16 @@ export class OutlineEditor {
                     : Infinity;
                 const snapCross = originPos && crossOriginDist <= snapDist;
                 const candidate: SnapCandidate = isX
-                    ? { x: value, y: snapCross ? originPos.y : naturalY, source }
-                    : { x: snapCross ? originPos.x : naturalX, y: value, source };
+                    ? {
+                          x: value,
+                          y: snapCross ? originPos.y : naturalY,
+                          source
+                      }
+                    : {
+                          x: snapCross ? originPos.x : naturalX,
+                          y: value,
+                          source
+                      };
                 if (isX) {
                     bestDistX = dist;
                     bestSnapX = value;
@@ -13032,7 +13097,11 @@ export class OutlineEditor {
                 }
             }
         };
-        evaluateAxisSnapValues(snapCandidateCache.metricsYValues, 'y', 'metric');
+        evaluateAxisSnapValues(
+            snapCandidateCache.metricsYValues,
+            'y',
+            'metric'
+        );
         evaluateAxisSnapValues(
             snapCandidateCache.edgeXValues || [],
             'x',
@@ -13413,6 +13482,10 @@ export class OutlineEditor {
         }
         if (this.isResizingSelection) {
             this.handleSelectionResizeDrag(e);
+            return;
+        }
+        if (this.activePenDrag) {
+            this.handlePenEditMouseMove(e);
             return;
         }
         if (this.draggingPenPoint) {
@@ -14297,6 +14370,10 @@ export class OutlineEditor {
             await this._activeDragCommitPromise;
             return;
         }
+        if (this.activePenDrag) {
+            this.finishPenEditDrag();
+            return;
+        }
         if (this.draggingPenPoint) {
             this.finishPenPointDrag();
             return;
@@ -14848,7 +14925,11 @@ export class OutlineEditor {
                                 ? station?.guides?.[handle.index]
                                 : drawingModel?.guides?.[handle.index]
                             : undefined;
-                        notifyGuidePositionCommitted(guide, handle, station?.id);
+                        notifyGuidePositionCommitted(
+                            guide,
+                            handle,
+                            station?.id
+                        );
                     } else if (dragType === 'slide-point') {
                         const currentGlyphModel = this.getCurrentGlyphModel();
                         this.dispatchStandaloneGlyphChanged(
@@ -14923,6 +15004,23 @@ export class OutlineEditor {
             // the other source, and it has to refresh the cut badge immediately.
             this.setAltKeyPressed(e.altKey);
         }
+        if (e && this.shiftKeyPressed !== e.shiftKey) {
+            this.shiftKeyPressed = e.shiftKey;
+        }
+        if (this.isPenEditModifier(e || undefined)) {
+            this.updateHoveredPenEditTarget();
+            if (this.hoveredPenTarget || this.hoveredPenAddPreview) {
+                const keepTarget = this.hoveredPenTarget;
+                const keepPreview = this.hoveredPenAddPreview;
+                this.clearHoverState(true);
+                this.hoveredPenTarget = keepTarget;
+                this.hoveredPenAddPreview = keepPreview;
+                return;
+            }
+        } else {
+            this.hoveredPenTarget = null;
+            this.hoveredPenAddPreview = null;
+        }
         this.updateHoveredGuideHandle();
         this.updateHoveredResizeHandle();
         if (this.hoveredResizeHandle) {
@@ -14949,6 +15047,16 @@ export class OutlineEditor {
         if (!this.active) return null;
         if (this.hoveredResizeHandle) {
             this.canvas!.style.cursor = this.hoveredResizeHandle.cursor;
+            return null;
+        }
+        if (this.activePenDrag || this.hoveredPenTarget) {
+            this.canvas!.style.cursor = this.activePenDrag
+                ? 'grabbing'
+                : 'grab';
+            return null;
+        }
+        if (this.hoveredPenAddPreview) {
+            this.canvas!.style.cursor = 'crosshair';
             return null;
         }
         if (this.hoveredPenPointHandle || this.draggingPenPoint) {
@@ -16141,6 +16249,572 @@ export class OutlineEditor {
         }
         this.syncModifierFocusAndHover(pressed, true, false);
         this.notifyEditToolsChanged();
+    }
+    setShiftKeyPressed(pressed: boolean): void {
+        if (this.shiftKeyPressed === pressed) return;
+        this.shiftKeyPressed = pressed;
+        if (this.active && !this.isPreviewMode) {
+            if (this.isPenEditModifier()) {
+                this.updateHoveredPenEditTarget();
+            } else {
+                this.hoveredPenTarget = null;
+                this.hoveredPenAddPreview = null;
+            }
+            this.glyphCanvas.updateCursorStyle();
+            this.glyphCanvas.render();
+        }
+    }
+    isPenEditModifier(e?: {
+        shiftKey: boolean;
+        metaKey: boolean;
+        ctrlKey: boolean;
+    }): boolean {
+        if (!this.active || this.isPreviewMode) return false;
+        if (e) return Boolean(e.shiftKey && isPointerCommandModifier(e));
+        return this.shiftKeyPressed && this.cmdKeyPressed;
+    }
+    private getPenShapeRecord(shape: any): {
+        nodes: PenNode[];
+        closed: boolean;
+        format_specific?: Record<string, unknown>;
+    } | null {
+        if (!shape || typeof shape !== 'object') return null;
+        if ('reference' in shape || 'Component' in shape) return null;
+        const p =
+            shape.Path && typeof shape.Path === 'object' ? shape.Path : shape;
+        if (!Array.isArray(p.nodes)) return null;
+        return p;
+    }
+    getSelectedPenPathStatus(selectedPathIndexes: number[]): {
+        anyPen: boolean;
+        allPen: boolean;
+    } {
+        const currentDrawingData = this.getCurrentDrawingDataFromStack();
+        const shapes = currentDrawingData?.shapes;
+        if (!Array.isArray(shapes) || selectedPathIndexes.length === 0) {
+            return { anyPen: false, allPen: false };
+        }
+        let penCount = 0;
+        for (const idx of selectedPathIndexes) {
+            const pRec = this.getPenShapeRecord(shapes[idx]);
+            if (pRec && pathHasPenFlag(pRec.format_specific)) penCount += 1;
+        }
+        return {
+            anyPen: penCount > 0,
+            allPen: penCount === selectedPathIndexes.length
+        };
+    }
+    hasAnySelectedPenPath(): boolean {
+        const contourIndexes = Array.from(
+            new Set(this.selectedPoints.map((p) => p.contourIndex))
+        );
+        return this.getSelectedPenPathStatus(contourIndexes).anyPen;
+    }
+    async setSelectedPathsPen(enabled: boolean): Promise<void> {
+        const currentDrawingData = this.getCurrentDrawingDataFromStack();
+        if (
+            !currentDrawingData ||
+            currentDrawingData.isInterpolated ||
+            !Array.isArray(currentDrawingData.shapes)
+        ) {
+            return;
+        }
+        const selectedContourIndexes = Array.from(
+            new Set(this.selectedPoints.map((p) => p.contourIndex))
+        ).sort((a, b) => a - b);
+        if (selectedContourIndexes.length === 0) return;
+
+        const defaultWidth = inferDefaultPenWidth(
+            fontManager.currentFont?.fontModel as any,
+            this.getCurrentDrawingModel() as any
+        );
+
+        let changed = false;
+        for (const ci of selectedContourIndexes) {
+            const pRec = this.getPenShapeRecord(currentDrawingData.shapes[ci]);
+            if (!pRec || pRec.nodes.length < 2) continue;
+
+            const hasPen = pathHasPenFlag(pRec.format_specific);
+            if (enabled) {
+                if (hasPen) continue;
+                // Mutually exclusive with existing Glyphs stroke
+                if (pRec.format_specific) {
+                    const gAttrs = pRec.format_specific[
+                        'com.schriftgestalt.Glyphs.attr'
+                    ] as Record<string, unknown> | undefined;
+                    if (gAttrs && typeof gAttrs === 'object') {
+                        delete gAttrs.strokeWidth;
+                        delete gAttrs.strokeHeight;
+                        delete gAttrs.strokePos;
+                    }
+                    delete pRec.format_specific.strokeWidth;
+                    delete pRec.format_specific.strokeHeight;
+                    delete pRec.format_specific.strokePos;
+                }
+                const closed = Boolean(pRec.closed);
+                const penPoints = seedPenPointsForSkeleton(
+                    pRec.nodes,
+                    closed,
+                    defaultWidth
+                );
+                const segCount = extractSkeletonSegments(
+                    pRec.nodes,
+                    closed
+                ).length;
+                const penData: PathPenData = {
+                    version: 1,
+                    defaultWidth,
+                    segmentCount: segCount,
+                    penPoints
+                };
+                pRec.format_specific = writePathPenDataToFormatSpecific(
+                    pRec.format_specific,
+                    penData
+                );
+                changed = true;
+            } else {
+                if (!hasPen) continue;
+                pRec.format_specific = writePathPenDataToFormatSpecific(
+                    pRec.format_specific,
+                    null
+                );
+                for (const key of Array.from(this.selectedPenPointIds)) {
+                    if (key.startsWith(`${ci}:`)) {
+                        this.selectedPenPointIds.delete(key);
+                    }
+                }
+                changed = true;
+            }
+        }
+
+        if (!changed) return;
+        await this.commitPenMutation(
+            enabled ? 'Enable pen path' : 'Disable pen path',
+            'pen-toggle'
+        );
+    }
+    private async commitPenMutation(
+        label: string,
+        changeSource: string
+    ): Promise<void> {
+        await this.saveDrawingData(changeSource);
+        this.withSyncTransaction(label, () => {
+            this._syncCurrentGlyphToYDoc(
+                label,
+                undefined,
+                undefined,
+                null,
+                undefined,
+                {
+                    editSource: 'outline-editor',
+                    changeSource,
+                    editType: 'outline'
+                }
+            );
+        });
+        this.glyphCanvas.updatePropertyPanel();
+        this.glyphCanvas.render();
+    }
+    private updateHoveredPenEditTarget(): void {
+        this.hoveredPenTarget = null;
+        this.hoveredPenAddPreview = null;
+        const currentDrawingData = this.getCurrentDrawingDataFromStack();
+        if (!currentDrawingData?.shapes || currentDrawingData.isInterpolated) {
+            return;
+        }
+
+        const { glyphX, glyphY } = this.transformMouseToComponentSpace();
+        const scale = Math.max(
+            0.05,
+            this.glyphCanvas.viewportManager?.scale || 1
+        );
+        const handleHitRadius = 11 / scale;
+        const segHitRadius = 14 / scale;
+        const nodeSnapRadius = 10 / scale;
+
+        // Pass 1: hit-test existing pen point outer handles & centers
+        let bestHandleDist = handleHitRadius;
+        for (let ci = 0; ci < currentDrawingData.shapes.length; ci++) {
+            const pRec = this.getPenShapeRecord(currentDrawingData.shapes[ci]);
+            if (!pRec || pRec.nodes.length < 2) continue;
+            const penData = readPathPenData(pRec.format_specific);
+            if (!penData) continue;
+
+            const closed = Boolean(pRec.closed);
+            const activePoints = resolveEffectivePenPoints(
+                pRec.nodes,
+                closed,
+                penData
+            );
+            const evalRes = evaluatePenPath(
+                pRec.nodes,
+                closed,
+                activePoints,
+                penData.defaultWidth
+            );
+            for (const h of evalRes.handles) {
+                const candidates: Array<{
+                    part: 'left' | 'right' | 'center';
+                    x: number;
+                    y: number;
+                }> = [
+                    { part: 'left', x: h.lx, y: h.ly },
+                    { part: 'right', x: h.rx, y: h.ry },
+                    { part: 'center', x: h.cx, y: h.cy }
+                ];
+                for (const c of candidates) {
+                    const d = Math.hypot(glyphX - c.x, glyphY - c.y);
+                    if (d < bestHandleDist) {
+                        bestHandleDist = d;
+                        this.hoveredPenTarget = {
+                            contourIndex: ci,
+                            pointId: h.id,
+                            part: c.part,
+                            handle: h
+                        };
+                    }
+                }
+            }
+        }
+        if (this.hoveredPenTarget) return;
+
+        // Pass 2: live preview for adding a new pen point on a skeleton segment / bare node
+        let bestSegDist = segHitRadius;
+        for (let ci = 0; ci < currentDrawingData.shapes.length; ci++) {
+            const pRec = this.getPenShapeRecord(currentDrawingData.shapes[ci]);
+            if (!pRec || pRec.nodes.length < 2) continue;
+            const penData = readPathPenData(pRec.format_specific);
+            if (!penData) continue;
+
+            const closed = Boolean(pRec.closed);
+            const activePoints = resolveEffectivePenPoints(
+                pRec.nodes,
+                closed,
+                penData
+            );
+            const hit = findNearestSkeletonPoint(
+                pRec.nodes,
+                closed,
+                glyphX,
+                glyphY,
+                nodeSnapRadius
+            );
+            if (!hit || hit.dist >= bestSegDist) continue;
+            const evalRes = evaluatePenPath(
+                pRec.nodes,
+                closed,
+                activePoints,
+                penData.defaultWidth,
+                { segmentIndex: hit.segmentIndex, t: hit.t }
+            );
+            if (evalRes.preview) {
+                bestSegDist = hit.dist;
+                this.hoveredPenAddPreview = {
+                    contourIndex: ci,
+                    preview: evalRes.preview,
+                    snappedNodeIndex: hit.snappedNodeIndex
+                };
+            }
+        }
+    }
+    private handlePenEditMouseDown(e: MouseEvent): boolean {
+        if (!this.isPenEditModifier(e)) return false;
+        const currentDrawingData = this.getCurrentDrawingDataFromStack();
+        if (!currentDrawingData || currentDrawingData.isInterpolated) {
+            return false;
+        }
+        this.updateHoveredPenEditTarget();
+
+        if (this.hoveredPenTarget) {
+            const t = this.hoveredPenTarget;
+            const key = `${t.contourIndex}:${t.pointId}`;
+            this.selectedPoints = [];
+            this.selectedPenPointIds = new Set([key]);
+
+            const pRec = this.getPenShapeRecord(
+                currentDrawingData.shapes?.[t.contourIndex]
+            );
+            const skeletonNodeIndex = pRec
+                ? getSkeletonNodeIndexForPenPoint(
+                      pRec.nodes,
+                      Boolean(pRec.closed),
+                      t.handle.segmentIndex,
+                      t.handle.t
+                  )
+                : null;
+
+            let startNodePos: { x: number; y: number } | null = null;
+            let startPrevOff: { index: number; x: number; y: number } | null =
+                null;
+            let startNextOff: { index: number; x: number; y: number } | null =
+                null;
+            if (pRec && skeletonNodeIndex !== null) {
+                const nodes = pRec.nodes;
+                const n = nodes.length;
+                const nd = nodes[skeletonNodeIndex];
+                startNodePos = { x: nd.x, y: nd.y };
+                const prevIdx = pRec.closed
+                    ? (skeletonNodeIndex - 1 + n) % n
+                    : skeletonNodeIndex - 1;
+                if (
+                    prevIdx >= 0 &&
+                    prevIdx < n &&
+                    isOffCurveNodeType(nodes[prevIdx].nodetype)
+                ) {
+                    startPrevOff = {
+                        index: prevIdx,
+                        x: nodes[prevIdx].x,
+                        y: nodes[prevIdx].y
+                    };
+                }
+                const nextIdx = pRec.closed
+                    ? (skeletonNodeIndex + 1) % n
+                    : skeletonNodeIndex + 1;
+                if (
+                    nextIdx >= 0 &&
+                    nextIdx < n &&
+                    isOffCurveNodeType(nodes[nextIdx].nodetype)
+                ) {
+                    startNextOff = {
+                        index: nextIdx,
+                        x: nodes[nextIdx].x,
+                        y: nodes[nextIdx].y
+                    };
+                }
+            }
+
+            this.activePenDrag = {
+                contourIndex: t.contourIndex,
+                pointId: t.pointId,
+                part: t.part,
+                startHandle: t.handle,
+                skeletonNodeIndex,
+                startNodePos,
+                startPrevOff,
+                startNextOff,
+                moved: false
+            };
+            this.glyphCanvas.updateCursorStyle();
+            this.glyphCanvas.updatePropertyPanel();
+            this.glyphCanvas.render();
+            return true;
+        }
+
+        if (this.hoveredPenAddPreview) {
+            const add = this.hoveredPenAddPreview;
+            const pRec = this.getPenShapeRecord(
+                currentDrawingData.shapes?.[add.contourIndex]
+            );
+            const penData = pRec ? readPathPenData(pRec.format_specific) : null;
+            if (!pRec || !penData) return false;
+            const closed = Boolean(pRec.closed);
+            const activePoints = resolveEffectivePenPoints(
+                pRec.nodes,
+                closed,
+                penData
+            );
+            const newId = generatePenId('pp');
+            const newPoint: PenPointData = {
+                id: newId,
+                segmentIndex: add.preview.segmentIndex,
+                t: add.preview.t,
+                leftWidth: add.preview.leftWidth,
+                rightWidth: add.preview.rightWidth,
+                angleDeg: add.preview.angleDeg,
+                lastPos: [add.preview.cx, add.preview.cy]
+            };
+            const segCount = extractSkeletonSegments(pRec.nodes, closed).length;
+            pRec.format_specific = writePathPenDataToFormatSpecific(
+                pRec.format_specific,
+                {
+                    version: 1,
+                    defaultWidth: penData.defaultWidth,
+                    segmentCount: segCount,
+                    penPoints: [...activePoints, newPoint]
+                }
+            );
+            this.selectedPoints = [];
+            this.selectedPenPointIds = new Set([
+                `${add.contourIndex}:${newId}`
+            ]);
+            this.hoveredPenAddPreview = null;
+            void this.commitPenMutation('Add pen point', 'pen-add-point');
+            return true;
+        }
+
+        return false;
+    }
+    private handlePenEditMouseMove(e: MouseEvent): void {
+        const drag = this.activePenDrag;
+        if (!drag) return;
+        const currentDrawingData = this.getCurrentDrawingDataFromStack();
+        if (!currentDrawingData) return;
+
+        const rect = this.canvas!.getBoundingClientRect();
+        this.glyphCanvas.mouseX = e.clientX - rect.left;
+        this.glyphCanvas.mouseY = e.clientY - rect.top;
+        const { glyphX, glyphY } = this.transformMouseToComponentSpace();
+
+        const pRec = this.getPenShapeRecord(
+            currentDrawingData.shapes?.[drag.contourIndex]
+        );
+        const penData = pRec ? readPathPenData(pRec.format_specific) : null;
+        if (!pRec || !penData) return;
+        const closed = Boolean(pRec.closed);
+        const activePoints = resolveEffectivePenPoints(
+            pRec.nodes,
+            closed,
+            penData
+        );
+        const pp = activePoints.find((p) => p.id === drag.pointId);
+        if (!pp) return;
+
+        drag.moved = true;
+        const moveSkeletonNode = (dx: number, dy: number): void => {
+            if (drag.skeletonNodeIndex === null || !drag.startNodePos) return;
+            const nd = pRec.nodes[drag.skeletonNodeIndex];
+            if (nd) {
+                nd.x = drag.startNodePos.x + dx;
+                nd.y = drag.startNodePos.y + dy;
+            }
+            if (drag.startPrevOff) {
+                const prev = pRec.nodes[drag.startPrevOff.index];
+                if (prev) {
+                    prev.x = drag.startPrevOff.x + dx;
+                    prev.y = drag.startPrevOff.y + dy;
+                }
+            }
+            if (drag.startNextOff) {
+                const next = pRec.nodes[drag.startNextOff.index];
+                if (next) {
+                    next.x = drag.startNextOff.x + dx;
+                    next.y = drag.startNextOff.y + dy;
+                }
+            }
+        };
+
+        if (drag.part === 'left' || drag.part === 'right') {
+            const res = computeOuterHandleDrag(
+                drag.startHandle,
+                drag.part,
+                glyphX,
+                glyphY,
+                {
+                    lockAngle: e.altKey,
+                    movesSkeletonCenter: drag.skeletonNodeIndex !== null
+                }
+            );
+            pp.leftWidth = res.leftWidth;
+            pp.rightWidth = res.rightWidth;
+            pp.angleDeg = res.angleDeg;
+            if (drag.skeletonNodeIndex !== null) {
+                moveSkeletonNode(res.centerDeltaX, res.centerDeltaY);
+            }
+            pp.lastPos = [
+                drag.startHandle.cx + res.centerDeltaX,
+                drag.startHandle.cy + res.centerDeltaY
+            ];
+        } else if (e.altKey) {
+            const res = computeCenterTripletShift(
+                drag.startHandle,
+                glyphX,
+                glyphY
+            );
+            pp.leftWidth = res.leftWidth;
+            pp.rightWidth = res.rightWidth;
+            if (drag.skeletonNodeIndex !== null) {
+                moveSkeletonNode(res.centerDeltaX, res.centerDeltaY);
+            }
+            pp.lastPos = [
+                drag.startHandle.cx + res.centerDeltaX,
+                drag.startHandle.cy + res.centerDeltaY
+            ];
+        } else {
+            const scale = Math.max(
+                0.05,
+                this.glyphCanvas.viewportManager?.scale || 1
+            );
+            const hit = findNearestSkeletonPoint(
+                pRec.nodes,
+                closed,
+                glyphX,
+                glyphY,
+                10 / scale
+            );
+            if (hit) {
+                pp.segmentIndex = hit.segmentIndex;
+                pp.t = hit.t;
+                pp.lastPos = [hit.x, hit.y];
+            }
+        }
+
+        const segCount = extractSkeletonSegments(pRec.nodes, closed).length;
+        pRec.format_specific = writePathPenDataToFormatSpecific(
+            pRec.format_specific,
+            {
+                version: 1,
+                defaultWidth: penData.defaultWidth,
+                segmentCount: segCount,
+                penPoints: activePoints
+            }
+        );
+        this.glyphCanvas.render();
+    }
+    private finishPenEditDrag(): void {
+        const drag = this.activePenDrag;
+        this.activePenDrag = null;
+        this.glyphCanvas.updateCursorStyle();
+        if (drag?.moved) {
+            void this.commitPenMutation('Edit pen handle', 'pen-drag');
+        } else {
+            this.glyphCanvas.updatePropertyPanel();
+            this.glyphCanvas.render();
+        }
+    }
+    async deleteSelectedPenPoints(): Promise<void> {
+        if (this.selectedPenPointIds.size === 0) return;
+        const currentDrawingData = this.getCurrentDrawingDataFromStack();
+        if (
+            !currentDrawingData ||
+            currentDrawingData.isInterpolated ||
+            !Array.isArray(currentDrawingData.shapes)
+        ) {
+            return;
+        }
+        let removed = false;
+        for (let ci = 0; ci < currentDrawingData.shapes.length; ci++) {
+            const pRec = this.getPenShapeRecord(currentDrawingData.shapes[ci]);
+            const penData = pRec ? readPathPenData(pRec.format_specific) : null;
+            if (!pRec || !penData) continue;
+            const closed = Boolean(pRec.closed);
+            const activePoints = resolveEffectivePenPoints(
+                pRec.nodes,
+                closed,
+                penData
+            );
+            const filtered = activePoints.filter(
+                (pp) => !this.selectedPenPointIds.has(`${ci}:${pp.id}`)
+            );
+            if (filtered.length !== activePoints.length) {
+                const segCount = extractSkeletonSegments(
+                    pRec.nodes,
+                    closed
+                ).length;
+                pRec.format_specific = writePathPenDataToFormatSpecific(
+                    pRec.format_specific,
+                    {
+                        version: 1,
+                        defaultWidth: penData.defaultWidth,
+                        segmentCount: segCount,
+                        penPoints: filtered
+                    }
+                );
+                removed = true;
+            }
+        }
+        this.selectedPenPointIds.clear();
+        if (!removed) return;
+        await this.commitPenMutation('Delete pen point', 'pen-delete-point');
     }
     private async commitHoveredAddPointPreview(): Promise<Point | null> {
         const preview = this.hoveredAddPointPreview;
@@ -19984,6 +20658,11 @@ export class OutlineEditor {
         }
         // Handle Delete/Backspace for structural selection deletion.
         if (e.key === 'Delete' || e.key === 'Backspace') {
+            if (this.selectedPenPointIds.size > 0) {
+                e.preventDefault();
+                await this.deleteSelectedPenPoints();
+                return;
+            }
             if (this.selectedPenPoint) {
                 e.preventDefault();
                 this.setSelectedNodesPenPoint(null);

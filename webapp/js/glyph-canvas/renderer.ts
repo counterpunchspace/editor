@@ -16,6 +16,13 @@ import {
     evaluatePathPenPointHandles,
     expandStrokedPathContours
 } from '../path-stroke';
+import {
+    type PenEvaluatedHandle,
+    evaluatePenPath,
+    expandPenPathContours,
+    readPathPenData,
+    resolveEffectivePenPoints
+} from '../pen-engine';
 import { Logger } from '../logger';
 import { isViewFocused } from '../undo-redo-context';
 import { getPathFillOpacity } from '../path-fill-opacity-pref';
@@ -1963,11 +1970,10 @@ export class GlyphCanvasRenderer {
             const nodes = getNodesFromOutlineShape(shape);
             if (!nodes || nodes.length === 0) continue;
             const closed = getClosedFromOutlineShape(shape);
-            const stroked = expandStrokedPathContours(
-                nodes,
-                closed,
-                getOutlineShapeFormatSpecific(shape)
-            );
+            const fs = getOutlineShapeFormatSpecific(shape);
+            const stroked =
+                expandPenPathContours(nodes as any, closed, fs) ??
+                expandStrokedPathContours(nodes, closed, fs);
             if (stroked !== null) {
                 for (const expanded of stroked) {
                     if (!expanded.nodes.length) continue;
@@ -2789,11 +2795,10 @@ export class GlyphCanvasRenderer {
             const nodes = getNodesFromOutlineShape(shape);
             if (!nodes || nodes.length === 0) continue;
             const closed = getClosedFromOutlineShape(shape);
-            const expanded = expandStrokedPathContours(
-                nodes,
-                closed,
-                getOutlineShapeFormatSpecific(shape)
-            );
+            const fs = getOutlineShapeFormatSpecific(shape);
+            const expanded =
+                expandPenPathContours(nodes as any, closed, fs) ??
+                expandStrokedPathContours(nodes, closed, fs);
             if (!expanded || expanded.length === 0) continue;
             for (const contour of expanded) {
                 if (!contour.nodes.length) continue;
@@ -2812,6 +2817,171 @@ export class GlyphCanvasRenderer {
             this.ctx.stroke();
         }
         this.ctx.restore();
+    }
+    private drawPenTripletChrome(
+        h: PenEvaluatedHandle,
+        options: {
+            accent: string;
+            mutedStroke: string;
+            diamondFill: string;
+            invScale: number;
+            isSelected: boolean;
+            hotPart: 'center' | 'left' | 'right' | null;
+            isPreview?: boolean;
+        }
+    ): void {
+        const {
+            accent,
+            mutedStroke,
+            diamondFill,
+            invScale,
+            isSelected,
+            hotPart,
+            isPreview
+        } = options;
+        const isActive = isSelected || hotPart !== null || Boolean(isPreview);
+        const diamondRadius = 4.25 * invScale;
+        const centerRadius = 3.75 * invScale;
+
+        this.ctx.save();
+        if (isPreview) this.ctx.globalAlpha = 0.72;
+
+        // Triplet bar spanning left <-> right outer pen handles
+        this.ctx.save();
+        this.ctx.beginPath();
+        this.ctx.moveTo(h.lx, h.ly);
+        this.ctx.lineTo(h.rx, h.ry);
+        this.ctx.strokeStyle = isActive ? accent : mutedStroke;
+        this.ctx.lineWidth = (isActive ? 1.35 : 1) * invScale;
+        this.ctx.setLineDash([3 * invScale, 2 * invScale]);
+        this.ctx.stroke();
+        this.ctx.restore();
+
+        // Center point ring/dot on skeleton
+        const centerHot = hotPart === 'center' || isSelected;
+        this.ctx.beginPath();
+        this.ctx.arc(
+            h.cx,
+            h.cy,
+            centerHot ? centerRadius * 1.25 : centerRadius,
+            0,
+            Math.PI * 2
+        );
+        if (centerHot || isPreview) {
+            this.ctx.fillStyle = accent;
+            this.ctx.fill();
+        } else {
+            this.ctx.fillStyle = diamondFill;
+            this.ctx.fill();
+        }
+        this.ctx.strokeStyle = isActive ? accent : mutedStroke;
+        this.ctx.lineWidth = 1.25 * invScale;
+        this.ctx.stroke();
+
+        // Outer diamond pen handles at left & right edges
+        for (const side of ['left', 'right'] as const) {
+            const px = side === 'left' ? h.lx : h.rx;
+            const py = side === 'left' ? h.ly : h.ry;
+            const sideHot = hotPart === side;
+            const r = sideHot ? diamondRadius * 1.3 : diamondRadius;
+            this.ctx.beginPath();
+            this.ctx.moveTo(px, py - r);
+            this.ctx.lineTo(px + r, py);
+            this.ctx.lineTo(px, py + r);
+            this.ctx.lineTo(px - r, py);
+            this.ctx.closePath();
+            this.ctx.fillStyle =
+                sideHot || isSelected || isPreview ? accent : diamondFill;
+            this.ctx.fill();
+            this.ctx.strokeStyle = isActive ? accent : mutedStroke;
+            this.ctx.lineWidth = 1.25 * invScale;
+            this.ctx.stroke();
+        }
+
+        this.ctx.restore();
+    }
+    private drawPenPathHandles(
+        drawingData: {
+            shapes?: unknown[];
+        },
+        isDarkTheme: boolean,
+        invScale: number
+    ): void {
+        const shapes = drawingData?.shapes;
+        if (!Array.isArray(shapes) || shapes.length === 0) return;
+
+        const editor = this.glyphCanvas.outlineEditor;
+        const accent = this.getActiveThemePalette().kerningAccentFirst;
+        const mutedStroke = isDarkTheme
+            ? 'rgba(255, 255, 255, 0.5)'
+            : 'rgba(0, 0, 0, 0.45)';
+        const diamondFill = isDarkTheme ? '#1e1e1e' : '#ffffff';
+
+        const hovered = editor.hoveredPenTarget;
+        const dragging = editor.activePenDrag;
+
+        for (let ci = 0; ci < shapes.length; ci++) {
+            const shape = shapes[ci];
+            if (!shape || typeof shape !== 'object') continue;
+            if ('reference' in shape || 'Component' in shape) continue;
+            const nodes = getNodesFromOutlineShape(shape);
+            if (!nodes || nodes.length < 2) continue;
+            const closed = getClosedFromOutlineShape(shape);
+            const fs = getOutlineShapeFormatSpecific(shape);
+            const penData = readPathPenData(fs);
+            if (!penData) continue;
+
+            const activePoints = resolveEffectivePenPoints(
+                nodes as any,
+                closed,
+                penData
+            );
+            const evalRes = evaluatePenPath(
+                nodes as any,
+                closed,
+                activePoints,
+                penData.defaultWidth
+            );
+            for (const h of evalRes.handles) {
+                const key = `${ci}:${h.id}`;
+                const isSelected = editor.selectedPenPointIds.has(key);
+                let hotPart: 'center' | 'left' | 'right' | null = null;
+                if (
+                    dragging &&
+                    dragging.contourIndex === ci &&
+                    dragging.pointId === h.id
+                ) {
+                    hotPart = dragging.part;
+                } else if (
+                    hovered &&
+                    hovered.contourIndex === ci &&
+                    hovered.pointId === h.id
+                ) {
+                    hotPart = hovered.part;
+                }
+                this.drawPenTripletChrome(h, {
+                    accent,
+                    mutedStroke,
+                    diamondFill,
+                    invScale,
+                    isSelected,
+                    hotPart
+                });
+            }
+        }
+
+        // Live Shift+Cmd hover preview for adding a new pen point
+        if (editor.hoveredPenAddPreview) {
+            this.drawPenTripletChrome(editor.hoveredPenAddPreview.preview, {
+                accent,
+                mutedStroke,
+                diamondFill,
+                invScale,
+                isSelected: false,
+                hotPart: null,
+                isPreview: true
+            });
+        }
     }
     private drawStrokedPathPenPointHandles(
         drawingData: { shapes?: unknown[] },
@@ -3357,6 +3527,11 @@ export class GlyphCanvasRenderer {
         if (!this.glyphCanvas.outlineEditor.isPreviewMode) {
             this.drawStrokedPathPenPointHandles(
                 currentDrawingData,
+                isDarkTheme,
+                invScale
+            );
+            this.drawPenPathHandles(
+                currentDrawingData as any,
                 isDarkTheme,
                 invScale
             );
@@ -6248,11 +6423,19 @@ export class GlyphCanvasRenderer {
                 ) {
                     const compClosed = Boolean(componentShape.closed);
                     const compSub = outlineShapeIsSubtraction(componentShape);
-                    const expanded = expandStrokedPathContours(
-                        componentShape.nodes,
-                        compClosed,
-                        getOutlineShapeFormatSpecific(componentShape)
-                    );
+                    const compFs =
+                        getOutlineShapeFormatSpecific(componentShape);
+                    const expanded =
+                        expandPenPathContours(
+                            componentShape.nodes as any,
+                            compClosed,
+                            compFs
+                        ) ??
+                        expandStrokedPathContours(
+                            componentShape.nodes,
+                            compClosed,
+                            compFs
+                        );
                     if (expanded !== null) {
                         for (const contour of expanded) {
                             if (!contour.nodes.length) continue;

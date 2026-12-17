@@ -1794,7 +1794,10 @@ class GlyphCanvas {
         );
         // Set up event listeners
         this.setupEventListeners();
-        window.addEventListener(QA_CORPUS_READY_EVENT, this.handleQaCorpusReady);
+        window.addEventListener(
+            QA_CORPUS_READY_EVENT,
+            this.handleQaCorpusReady
+        );
         window.addEventListener(
             PATH_FILL_OPACITY_CHANGED_EVENT,
             this.handlePathFillOpacityChanged
@@ -2158,6 +2161,9 @@ class GlyphCanvas {
             }
             this.onKeyDown(e);
             this.noteModifierPointerOrKeyEvent(e);
+            if (e.key === 'Shift') {
+                this.outlineEditor.setShiftKeyPressed(true);
+            }
             if (e.key === 'Alt') {
                 // Duplicate non-repeat Alt while already down = missed keyup /
                 // synthetic re-entry after Cmd+Tab. Do not keep drawing aids on.
@@ -2220,6 +2226,9 @@ class GlyphCanvas {
                     console.log('  -> Calling textRunEditor.handleKeyUp');
                     this.textRunEditor!.handleKeyUp(e);
                 }
+            }
+            if (e.key === 'Shift') {
+                this.outlineEditor.setShiftKeyPressed(false);
             }
             if (e.key === 'Alt') {
                 this.altKeyRequiresFreshPress = false;
@@ -2700,6 +2709,7 @@ class GlyphCanvas {
         this.stopModifierFocusWatch();
         this.outlineEditor.setCommandKeyPressed(false);
         this.outlineEditor.setAltKeyPressed(false);
+        this.outlineEditor.setShiftKeyPressed(false);
         this.armModifierKeyFocusSuppression();
         if (wasMeasuring) {
             this.measurementKeyPressed = false;
@@ -9360,6 +9370,42 @@ class GlyphCanvas {
     private strokeLockWH: boolean | null = null;
     private strokeLockCaps: boolean | null = null;
 
+    private createPathPenPropertyCell(
+        selectedPathIndexes: number[]
+    ): HTMLDivElement {
+        const cell = createCanvasEl(
+            'div',
+            'glyph-property-control glyph-path-pen-cell'
+        );
+        const label = createCanvasEl(
+            'span',
+            'glyph-property-control-label',
+            'Pen'
+        );
+        cell.appendChild(label);
+
+        const status =
+            this.outlineEditor.getSelectedPenPathStatus(selectedPathIndexes);
+
+        const row = createCanvasEl('div', 'glyph-path-stroke-row');
+        const checkbox = document.createElement('input');
+        checkbox.type = 'checkbox';
+        checkbox.className = 'glyph-property-checkbox';
+        checkbox.dataset.propertyField = 'path-pen-enabled';
+        checkbox.checked = status.allPen;
+        checkbox.indeterminate = status.anyPen && !status.allPen;
+        checkbox.title = status.anyPen
+            ? 'Revert selected pen paths to plain skeleton paths'
+            : 'Convert selected paths to pen paths';
+        checkbox.addEventListener('change', () => {
+            void this.outlineEditor.setSelectedPathsPen(checkbox.checked);
+            this.canvas?.focus();
+        });
+        row.appendChild(checkbox);
+        cell.appendChild(row);
+        return cell;
+    }
+
     private createPathStrokePropertyCell(
         paths: Array<{
             stroke: { enabled: boolean };
@@ -9403,9 +9449,19 @@ class GlyphCanvas {
             : 'Apply stroke to selected paths';
         checkbox.addEventListener('change', () => {
             if (checkbox.checked) {
-                this.outlineEditor.setSelectedPathsStroke({
-                    strokeWidth: this.lastUsedStrokeWidth
-                });
+                if (this.outlineEditor.hasAnySelectedPenPath()) {
+                    void this.outlineEditor
+                        .setSelectedPathsPen(false)
+                        .then(() => {
+                            this.outlineEditor.setSelectedPathsStroke({
+                                strokeWidth: this.lastUsedStrokeWidth
+                            });
+                        });
+                } else {
+                    this.outlineEditor.setSelectedPathsStroke({
+                        strokeWidth: this.lastUsedStrokeWidth
+                    });
+                }
             } else {
                 this.outlineEditor.setSelectedPathsStroke(null);
             }
@@ -10111,7 +10167,9 @@ class GlyphCanvas {
     private _computeOutlinePropertyPanelSignature(): string | null {
         if (!this.outlineEditor.active || this.outlineEditor.draggingSomething)
             return null;
-        const docHandle = getRustDocHandle(fontManager.currentFont?.babelfontData);
+        const docHandle = getRustDocHandle(
+            fontManager.currentFont?.babelfontData
+        );
         if (docHandle === null) return null;
         let docRevision: number;
         try {
@@ -10419,6 +10477,9 @@ class GlyphCanvas {
                 const selectedPathModels = selectedPathIndexes
                     .map((index) => currentDrawing.shapes?.[index]?.asPath?.())
                     .filter((p): p is NonNullable<typeof p> => Boolean(p));
+                content.appendChild(
+                    this.createPathPenPropertyCell(selectedPathIndexes)
+                );
                 content.appendChild(
                     this.createPathStrokePropertyCell(
                         selectedPathModels,
@@ -12714,7 +12775,7 @@ function setupFontLoadingListener() {
                         swapCompiledFontBytes(fontBytesArray);
                         gc.outlineEditor.clearPendingLiveOutlineAdvanceSync();
                         gc.renderer?.clearDecomposedPlaceholderCache?.();
-                    timelineSpanEnd(setFontSpanId);
+                        timelineSpanEnd(setFontSpanId);
                         forceShapeWithAnchors(true);
                         gc.requestRepaintAfterCompile();
                         gc.renderSuppressed = false;
@@ -12828,19 +12889,20 @@ function setupFontLoadingListener() {
                         await window.glyphCanvas.setFont(
                             arrayBufferFromOwnedBytes(fontBytesArray),
                             {
-                            skipInitialShape: true,
-                            skipInitialShapeRender: true,
-                            skipAxesUIUpdate,
-                            // The deferred sidebearing path owns the one final
-                            // anchored render after recomposition, and post-load
-                            // full compiles defer properties UI until post-paint
-                            // rAF so shaping and painting land first.
-                            skipPropertiesUIUpdate:
-                                isDragActive ||
-                                deferredCommittedSidebearingRender ||
-                                deferredIdleViewLock ||
-                                deferPropertiesUiUpdate
-                        });
+                                skipInitialShape: true,
+                                skipInitialShapeRender: true,
+                                skipAxesUIUpdate,
+                                // The deferred sidebearing path owns the one final
+                                // anchored render after recomposition, and post-load
+                                // full compiles defer properties UI until post-paint
+                                // rAF so shaping and painting land first.
+                                skipPropertiesUIUpdate:
+                                    isDragActive ||
+                                    deferredCommittedSidebearingRender ||
+                                    deferredIdleViewLock ||
+                                    deferPropertiesUiUpdate
+                            }
+                        );
                     }
                     gc.renderer?.clearDecomposedPlaceholderCache?.();
                     timelineSpanEnd(setFontSpanId);

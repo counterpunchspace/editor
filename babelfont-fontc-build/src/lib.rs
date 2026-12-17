@@ -11567,6 +11567,12 @@ pub fn evaluate_pen_point_handles_json(path_json: &str) -> Result<String, JsValu
 }
 
 #[wasm_bindgen]
+pub fn evaluate_pen_path_json(input_json: &str) -> Result<String, JsValue> {
+    counterpunch_core::pen::evaluate_pen_path_json(input_json)
+        .map_err(|e| JsValue::from_str(&e))
+}
+
+#[wasm_bindgen]
 pub fn get_glyphs_outlines(
     glyph_names_json: &str,
     location_json: &str,

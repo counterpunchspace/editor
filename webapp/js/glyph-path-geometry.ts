@@ -1,4 +1,5 @@
 import type { Babelfont } from './babelfont';
+import { expandPenPathContours } from './pen-engine';
 import { Bezier } from 'bezier-js';
 import { getRustDocBackend } from './rust-doc-store';
 
@@ -625,6 +626,7 @@ export function buildGlyphPathFromNodes(
 export function calculateGlyphPathBounds(pathData: {
     nodes?: Unsafe[];
     closed?: boolean;
+    format_specific?: Record<string, unknown>;
 }): GlyphBounds | null {
     if (!pathData?.nodes) {
         return null;
@@ -633,6 +635,39 @@ export function calculateGlyphPathBounds(pathData: {
     const nodes = pathData.nodes as Babelfont.Node[];
     if (!Array.isArray(nodes) || nodes.length === 0) {
         return null;
+    }
+
+    const penExpanded = expandPenPathContours(
+        nodes as any,
+        Boolean(pathData.closed),
+        pathData.format_specific
+    );
+    if (penExpanded && penExpanded.length > 0) {
+        let minX = Infinity;
+        let minY = Infinity;
+        let maxX = -Infinity;
+        let maxY = -Infinity;
+        for (const contour of penExpanded) {
+            const cb = calculateGlyphPathBounds({
+                nodes: contour.nodes,
+                closed: contour.closed
+            });
+            if (!cb) continue;
+            if (cb.minX < minX) minX = cb.minX;
+            if (cb.minY < minY) minY = cb.minY;
+            if (cb.maxX > maxX) maxX = cb.maxX;
+            if (cb.maxY > maxY) maxY = cb.maxY;
+        }
+        if (Number.isFinite(minX)) {
+            return {
+                minX,
+                minY,
+                maxX,
+                maxY,
+                width: maxX - minX,
+                height: maxY - minY
+            };
+        }
     }
 
     const onCurveIndices = nodes
@@ -817,9 +852,7 @@ function componentDataOf(shape: Unsafe): Unsafe | null {
     return null;
 }
 
-function pathDataOf(
-    shape: Unsafe
-): {
+function pathDataOf(shape: Unsafe): {
     nodes: Unsafe[];
     closed: boolean;
     format_specific?: Record<string, unknown>;
@@ -1008,8 +1041,12 @@ export function cloneNodeData<T extends Babelfont.Node>(
     };
     const fs = (merged as { format_specific?: unknown }).format_specific;
     if (fs && typeof fs === 'object' && !Array.isArray(fs)) {
-        (merged as { format_specific?: Record<string, unknown> }).format_specific =
-            JSON.parse(JSON.stringify(fs)) as Record<string, unknown>;
+        (
+            merged as { format_specific?: Record<string, unknown> }
+        ).format_specific = JSON.parse(JSON.stringify(fs)) as Record<
+            string,
+            unknown
+        >;
     }
     return merged;
 }

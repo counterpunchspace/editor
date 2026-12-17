@@ -23,6 +23,7 @@ import {
     transformPointWithAffine
 } from './glyph-path-geometry';
 import { expandStrokedPathContours } from './path-stroke';
+import { expandPenPathContours } from './pen-engine';
 import { placeholderContoursForReference } from './skills/placeholder-outlines';
 
 export type PunchFillContour = {
@@ -141,7 +142,9 @@ export function collectPunchFillContours(
         const subtract =
             pathHasSubtractionFlag(data?.format_specific) ||
             pathHasSubtractionFlag(shape?.format_specific);
-        const stroked = expandStrokedPathContours(nodes, closed, fs);
+        const stroked =
+            expandPenPathContours(nodes as any, closed, fs) ??
+            expandStrokedPathContours(nodes, closed, fs);
         if (stroked !== null) {
             for (const expanded of stroked) {
                 if (!expanded.nodes.length) continue;
