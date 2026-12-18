@@ -7891,7 +7891,8 @@ test.describe('cloud collaboration fuzz', () => {
                                                     bridge?.listLiveCatalogGlyphNames?.() ??
                                                     [];
                                                 const order: string[] =
-                                                    font?.glyphOrder ?? [];
+                                                    bridge?.getFontJsonSnapshot?.()
+                                                        ?.glyphOrder ?? [];
                                                 const g = font?.findGlyph?.(to);
                                                 const d =
                                                     g?.findDrawingById?.('M1');
@@ -7984,7 +7985,8 @@ test.describe('cloud collaboration fuzz', () => {
                                                     bridge?.listLiveCatalogGlyphNames?.() ??
                                                     [];
                                                 const order: string[] =
-                                                    font?.glyphOrder ?? [];
+                                                    bridge?.getFontJsonSnapshot?.()
+                                                        ?.glyphOrder ?? [];
                                                 const g =
                                                     font?.findGlyph?.(from);
                                                 const d =
