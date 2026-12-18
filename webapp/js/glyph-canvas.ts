@@ -8283,7 +8283,6 @@ class GlyphCanvas {
         secondKey: string,
         isRTL: boolean
     ): Promise<boolean> {
-        if (!window.fontManager?.isLocalSparseFont?.()) return false;
         const blockers =
             window.patchSyncEngine?.listSparseKerningWriteBlockers?.(
                 stationId,
@@ -8292,7 +8291,19 @@ class GlyphCanvas {
                 isRTL
             ) ?? [];
         if (blockers.length === 0) return false;
-        await window.fontManager.ensureLocalGlyphsHydrated(blockers);
+        if (
+            typeof window.fontManager?.ensureSparseHydration === 'function' &&
+            !window.fontManager?.isLocalSparseFont?.()
+        ) {
+            await window.fontManager.ensureSparseHydration({
+                glyphNames: blockers,
+                purpose: 'ui'
+            });
+        } else if (
+            typeof window.fontManager?.ensureLocalGlyphsHydrated === 'function'
+        ) {
+            await window.fontManager.ensureLocalGlyphsHydrated(blockers);
+        }
         return true;
     }
     private async nudgeTextModeKerningValue(delta: number): Promise<void> {

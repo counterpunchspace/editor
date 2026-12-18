@@ -709,7 +709,6 @@ export class KerningEditorDialog {
     ): Promise<Station[] | null> {
         const expectedFont = window.fontManager?.currentFont;
         const expectedBridge = window.patchSyncEngine;
-        if (!window.fontManager?.isLocalSparseFont?.()) return stations;
         const blockerSet = new Set<string>();
         for (const station of stations) {
             const blockers =
@@ -723,9 +722,20 @@ export class KerningEditorDialog {
         }
         if (blockerSet.size === 0) return stations;
         const stationIds = stations.map((s) => s.id);
-        await window.fontManager.ensureLocalGlyphsHydrated(
-            Array.from(blockerSet)
-        );
+        const blockers = Array.from(blockerSet);
+        if (
+            typeof window.fontManager?.ensureSparseHydration === 'function' &&
+            !window.fontManager?.isLocalSparseFont?.()
+        ) {
+            await window.fontManager.ensureSparseHydration({
+                glyphNames: blockers,
+                purpose: 'ui'
+            });
+        } else if (
+            typeof window.fontManager?.ensureLocalGlyphsHydrated === 'function'
+        ) {
+            await window.fontManager.ensureLocalGlyphsHydrated(blockers);
+        }
         if (
             window.fontManager?.currentFont !== expectedFont ||
             window.patchSyncEngine !== expectedBridge
