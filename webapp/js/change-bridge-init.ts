@@ -2073,7 +2073,8 @@ function syncImmediateUndoOutlineDrawingFromModel(
         ?.findDrawingById(drawingId);
     if (
         drawing?.is_background === true ||
-        drawingId.startsWith('background-')
+        drawingId.startsWith('background-') ||
+        drawing?.isAutomaticAlignedDrawing?.() === true
     )
         return false;
     outlineEditor?.cancelPendingDrawingSwitchAnimation?.();
@@ -3055,8 +3056,7 @@ export async function handleCommittedChangeRefresh(
             !requiresBackgroundDrawingRefresh &&
             !committedEntriesTouchAxes(entries) &&
             !entriesTouchMasterLocationOrTopology(entries) &&
-            (!isRemote ||
-                selectedDrawing?.isAutomaticAlignedDrawing?.() !== true);
+            selectedDrawing?.isAutomaticAlignedDrawing?.() !== true;
         let refreshOptions: Parameters<
             typeof refreshCanvasFromCommittedModelSync
         >[2];
