@@ -5834,16 +5834,22 @@ export class OutlineEditor {
         };
         this._metricsKeyEditedSide = null;
         this._metricsKeyInteractionSide = null;
-        // Preserve the compile-facing overlay across the logical Yjs
-        // commit. It is replaced by the next preview generation and
-        // never mutates either Yjs document. Still clear any unconsumed
-        // staged linked-window preview buffer and end the linked-window
-        // live-preview sender so peers receive `live-preview-end` and both
-        // state machines return to `idle` (PM-388).
-        fontManager?.clearStagedLinkedPreview?.();
-        window.windowSync?.endLivePreview?.(
-            options?.discardPending ? { discardPending: true } : undefined
-        );
+        // Preserve the compile-facing overlay across a normal logical Yjs
+        // commit so the committed packet owns the catch-up compile. When
+        // discarding without a commit, clear the worker overlay and schedule
+        // an authoritative recompile so this window does not stay on the
+        // reverted preview while linked windows revert via live-preview-end.
+        if (options?.discardPending) {
+            fontManager?.clearLiveDragPreview?.({
+                notifyPeers: false,
+                recompile: true,
+                changeSource: 'keyboard-preview-revert'
+            });
+            window.windowSync?.endLivePreview?.({ discardPending: true });
+        } else {
+            fontManager?.clearStagedLinkedPreview?.();
+            window.windowSync?.endLivePreview?.();
+        }
         this._pendingSidebearingBboxCenterAnchorScreen = null;
         this._pendingSidebearingBackgroundDeltaX = 0;
         this.activeSidebearingDragLayout = null;
@@ -11006,9 +11012,10 @@ export class OutlineEditor {
         this._dragTransactionGeneration =
             (this._dragTransactionGeneration ?? 0) + 1;
         const hadOpenTx = this._hasOpenDragTransaction;
+        const hadCompilingDrag = this._hasMoved && this._dragType !== 'guide';
         if (hadOpenTx) {
             this.abortActiveDragTransaction();
-            fontManager.clearLiveDragPreview?.();
+            fontManager.clearLiveDragPreview?.({ recompile: hadCompilingDrag });
             this._dragType = null;
             this._hasMoved = false;
             this._preDragDesc = null;
@@ -11034,7 +11041,8 @@ export class OutlineEditor {
         this.hoveredPenTarget = null;
         this.hoveredPenAddPreview = null;
         const cancelledPen = this.cancelPenEditDragState();
-        if (cancelledPen.wasActive) fontManager.clearLiveDragPreview?.();
+        if (cancelledPen.wasActive)
+            fontManager.clearLiveDragPreview?.({ recompile: true });
         if (cancelledPen.didSave && !hadOpenTx) {
             const glyphNames = this.getActiveTransactionAbortGlyphNames([
                 ...(this._liveOutlineRefreshGlyphNames ?? [])
@@ -14152,6 +14160,9 @@ export class OutlineEditor {
                 window.patchSyncEngine?.restoreGlyphsFromYDoc?.(glyphNames);
             }
         }
+        const hadCompilingLivePreview =
+            (this._hasMoved && this._dragType !== 'guide') ||
+            cancelledPen.wasActive;
         this.resetInteractionState();
         this.resetMarqueeSelection();
         this.resetDragGestureState();
@@ -14163,7 +14174,9 @@ export class OutlineEditor {
         this.resetDragTeardownFlags();
         this.hoveredResizeHandle = null;
         this._resetDragInteractionState(true);
-        fontManager.clearLiveDragPreview?.();
+        fontManager.clearLiveDragPreview?.({
+            recompile: hadCompilingLivePreview
+        });
         this.syncCurrentExactDrawingDataFromModel();
         this.flushPendingRemoteRefreshAfterDrag();
         this.glyphCanvas?.updatePropertyPanel?.();
@@ -14528,6 +14541,7 @@ export class OutlineEditor {
         const dragDrawingId =
             this.getCurrentDrawingId() ?? this.selectedDrawingId;
         let dragTransactionEnded = false;
+        let dragTransactionReturnedNull = false;
         const endDragTransaction = () => {
             if (
                 dragTransactionEnded ||
@@ -14536,7 +14550,8 @@ export class OutlineEditor {
             )
                 return;
             this._hasOpenDragTransaction = false;
-            window.patchSyncEngine?.endTransaction();
+            dragTransactionReturnedNull =
+                window.patchSyncEngine?.endTransaction() === null;
             dragTransactionEnded = true;
         };
         const abortDragTransaction = () => {
@@ -14647,7 +14662,7 @@ export class OutlineEditor {
                     this.syncCurrentExactDrawingDataFromModel();
                 }
                 this.liveDragEditFunnel?.clearQueued?.();
-                fontManager.clearLiveDragPreview?.();
+                fontManager.clearLiveDragPreview?.({ recompile: !completed });
                 this._pointDragDeltaX = 0;
                 this._componentDragDeltaX = 0;
                 this._pendingSidebearingBackgroundDeltaX = 0;
@@ -14670,6 +14685,8 @@ export class OutlineEditor {
             let commitPromise: Promise<void> | null = null;
             commitPromise = (async () => {
                 let abortedInCatch = false;
+                let syncedToYDoc = false;
+                const hadMovedAtMouseUp = this._hasMoved;
                 try {
                     await this.drainLiveDragRefreshBeforeCommit();
                     if ((this._dragTransactionGeneration ?? 0) !== dragGen)
@@ -14826,6 +14843,7 @@ export class OutlineEditor {
                                 reuseTransaction: true,
                                 compileChangeSource: 'mouse-drag-outline'
                             });
+                            syncedToYDoc = true;
                         } else if (!(
                             dragType === 'guide' &&
                             draggedGuideScope === 'station'
@@ -14976,6 +14994,7 @@ export class OutlineEditor {
                                     dragChangeSource
                                 )
                             );
+                            syncedToYDoc = true;
                         }
                     }
                     endDragTransaction();
@@ -15016,7 +15035,20 @@ export class OutlineEditor {
                     ) {
                         // Always clear the worker overlay after Yjs so drag-2 cannot
                         // inherit a prior physical generation (sidebearing + anchor).
-                        fontManager.clearLiveDragPreview();
+                        // When a compiling drag ends without committing to Yjs (no-op
+                        // return, aborted/refused edit, or empty transaction), recompile
+                        // from authoritative worker Yjs so this window does not stay on
+                        // the stale live-preview font while linked windows revert.
+                        const committedToYDoc =
+                            syncedToYDoc &&
+                            !abortedInCatch &&
+                            !dragTransactionReturnedNull;
+                        fontManager.clearLiveDragPreview({
+                            recompile:
+                                hadMovedAtMouseUp &&
+                                dragType !== 'guide' &&
+                                !committedToYDoc
+                        });
                         this._pointDragDeltaX = 0;
                         this._componentDragDeltaX = 0;
                         this._pendingSidebearingBackgroundDeltaX = 0;
@@ -16522,7 +16554,7 @@ export class OutlineEditor {
                     );
                 });
             } catch (error) {
-                fontManager.clearLiveDragPreview?.();
+                fontManager.clearLiveDragPreview?.({ recompile: true });
                 recoverRefusedEdit(this, error, {
                     rethrowInTransaction: true,
                     hitDetect: true

@@ -8083,7 +8083,11 @@ class FontManager {
     clearStagedLinkedPreview(): void {
         this._stagedLinkedPreview = null;
     }
-    clearLiveDragPreview(options?: { notifyPeers?: boolean }): void {
+    clearLiveDragPreview(options?: {
+        notifyPeers?: boolean;
+        recompile?: boolean;
+        changeSource?: string;
+    }): void {
         this._stagedLinkedPreview = null;
         this._fusedPreviewOverlay = null;
         this.clearStagedNonFusedPreviewOverlay();
@@ -8092,6 +8096,16 @@ class FontManager {
         void this.enqueueClearPreviewOverlay(
             '[FontManager] Failed to clear worker preview drawing overlay:'
         );
+        if (options?.recompile === true && this.currentFont) {
+            this.currentFont.requestRecompileWithoutDataChange?.({
+                compileContext: {
+                    changeSource: options.changeSource ?? 'live-preview-revert',
+                    editType: null,
+                    dataFreshnessMode: 'authoritative-worker-yjs'
+                }
+            });
+            window.autoCompileManager?.checkAndSchedule?.();
+        }
     }
     /**
      * Drop a collaborator cascade's preview overlay. Only an update the
