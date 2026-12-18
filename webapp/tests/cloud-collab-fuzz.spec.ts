@@ -37700,9 +37700,6 @@ test.describe('cloud collaboration fuzz', () => {
                                 return p;
                             };
                             const oe = w.glyphCanvas?.outlineEditor;
-                            if (oe?.active) {
-                                oe.selectedPoints = new Set(['0:0']);
-                            }
                             return {
                                 outline: shapeA(bytes),
                                 compileVersion: Number(
@@ -37715,71 +37712,102 @@ test.describe('cloud collaboration fuzz', () => {
                         FUZZ_COMPARE_LOCATION
                     );
                     if (fh101Baseline.oeActive && fh101Baseline.outline) {
-                        await mainPage.keyboard.press('Shift+ArrowRight');
-                        await expect
-                            .poll(
-                                () =>
-                                    mainPage.evaluate((loc) => {
-                                        const w = window as any;
-                                        const oe = w.glyphCanvas?.outlineEditor;
-                                        const hb =
-                                            w.glyphCanvas?.textRunEditor?.hb;
-                                        const b: Uint8Array | null =
-                                            w.fontManager?.editingFont ?? null;
-                                        let outline = '';
-                                        if (hb && b) {
-                                            const blob = hb.createBlob(
-                                                new Uint8Array(b)
+                        const fh101Preview = await mainPage.evaluate(
+                            async (loc) => {
+                                const w = window as any;
+                                const oe = w.glyphCanvas?.outlineEditor;
+                                const shapeA = (b: Uint8Array | null) => {
+                                    const hb = w.glyphCanvas?.textRunEditor?.hb;
+                                    if (!hb || !b) return '';
+                                    const blob = hb.createBlob(new Uint8Array(b));
+                                    const face = hb.createFace(blob, 0);
+                                    const hf = hb.createFont(face);
+                                    hf.setVariations(loc);
+                                    const buf = hb.createBuffer();
+                                    buf.addText('a');
+                                    buf.guessSegmentProperties();
+                                    hb.shape(hf, buf);
+                                    const gid = buf.json()[0]?.g;
+                                    const p =
+                                        typeof gid === 'number'
+                                            ? hf.glyphToPath(gid)
+                                            : '';
+                                    buf.destroy();
+                                    hf.destroy();
+                                    face.destroy();
+                                    blob.destroy();
+                                    return p;
+                                };
+                                oe.selectedPoints = [
+                                    { contourIndex: 0, nodeIndex: 0 }
+                                ];
+                                oe.selectedAnchors = [];
+                                oe.selectedComponents = [];
+                                oe.selectedGuideHandle = null;
+                                oe.selectedSidebearingHandle = null;
+                                const compiledPromise = new Promise<void>(
+                                    (resolve) => {
+                                        const onCompiled = () => {
+                                            w.removeEventListener(
+                                                'editingFontCompiled',
+                                                onCompiled
                                             );
-                                            const face = hb.createFace(blob, 0);
-                                            const hf = hb.createFont(face);
-                                            hf.setVariations(loc);
-                                            const buf = hb.createBuffer();
-                                            buf.addText('a');
-                                            buf.guessSegmentProperties();
-                                            hb.shape(hf, buf);
-                                            const gid = buf.json()[0]?.g;
-                                            outline =
-                                                typeof gid === 'number'
-                                                    ? hf.glyphToPath(gid)
-                                                    : '';
-                                            buf.destroy();
-                                            hf.destroy();
-                                            face.destroy();
-                                            blob.destroy();
-                                        }
-                                        return {
-                                            commitKind:
-                                                oe?.keyboardPreviewCommitState
-                                                    ?.kind ?? null,
-                                            outline
+                                            resolve();
                                         };
-                                    }, FUZZ_COMPARE_LOCATION),
-                                {
-                                    timeout: 10000,
-                                    intervals: [15, 30, 60],
-                                    message:
-                                        'FH-101: Shift+ArrowRight produced pending keyboard preview and changed M editingFont outline'
-                                }
-                            )
-                            .toEqual({
-                                commitKind: 'pending',
-                                outline: expect.not.stringMatching(
-                                    new RegExp(
-                                        `^${fh101Baseline.outline.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`
-                                    )
-                                )
-                            });
-                        const verBeforeDiscard = await mainPage.evaluate(() => {
-                            const w = window as any;
-                            const ver = Number(
-                                w.fontManager?.currentFont
-                                    ?.compileRequestVersion ?? 0
-                            );
-                            w.glyphCanvas?.outlineEditor?.clearState?.();
-                            w.patchSyncEngine?.restoreGlyphsFromYDoc?.(['a']);
-                            return ver;
-                        });
+                                        w.addEventListener(
+                                            'editingFontCompiled',
+                                            onCompiled
+                                        );
+                                        setTimeout(() => {
+                                            w.removeEventListener(
+                                                'editingFontCompiled',
+                                                onCompiled
+                                            );
+                                            resolve();
+                                        }, 2000);
+                                    }
+                                );
+                                w.glyphCanvas.canvas.dispatchEvent(
+                                    new KeyboardEvent('keydown', {
+                                        key: 'ArrowRight',
+                                        code: 'ArrowRight',
+                                        shiftKey: true,
+                                        bubbles: true,
+                                        cancelable: true
+                                    })
+                                );
+                                await compiledPromise;
+                                const commitKind =
+                                    oe?.keyboardPreviewCommitState?.kind ??
+                                    null;
+                                const previewOutline = shapeA(
+                                    w.fontManager?.editingFont ?? null
+                                );
+                                const verBeforeDiscard = Number(
+                                    w.fontManager?.currentFont
+                                        ?.compileRequestVersion ?? 0
+                                );
+                                oe?.clearState?.();
+                                w.patchSyncEngine?.restoreGlyphsFromYDoc?.([
+                                    'a'
+                                ]);
+                                return {
+                                    commitKind,
+                                    previewOutline,
+                                    verBeforeDiscard
+                                };
+                            },
+                            FUZZ_COMPARE_LOCATION
+                        );
+                        expect(
+                            fh101Preview.commitKind,
+                            'FH-101: Shift+ArrowRight produced pending keyboard preview'
+                        ).toBe('pending');
+                        expect(
+                            fh101Preview.previewOutline,
+                            'FH-101: Shift+ArrowRight live preview changed M editingFont outline'
+                        ).not.toBe(fh101Baseline.outline);
+                        const verBeforeDiscard = fh101Preview.verBeforeDiscard;
                         await expect
                             .poll(
                                 async () => {
