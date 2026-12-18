@@ -3818,6 +3818,49 @@ describe('FontManager boundary-crossing budget', () => {
         ).toBe(false);
     });
 
+    test('clearLiveDragPreview schedules an authoritative full recompile only when recompile is requested', async () => {
+        const currentFont = fontManager.currentFont;
+        const originalRequestRecompile =
+            currentFont.requestRecompileWithoutDataChange;
+        const requestRecompileSpy = jest.fn();
+        currentFont.requestRecompileWithoutDataChange = requestRecompileSpy;
+        const checkAndSchedule = jest.fn();
+        const originalAutoCompileManager = window.autoCompileManager;
+        const endLivePreview = jest.fn();
+        const originalWindowSync = window.windowSync;
+        window.autoCompileManager = { checkAndSchedule };
+        window.windowSync = { endLivePreview };
+        try {
+            fontManager.clearLiveDragPreview();
+            await fontManager.workerPreviewSendQueue;
+            expect(endLivePreview).toHaveBeenCalledTimes(1);
+            expect(requestRecompileSpy).not.toHaveBeenCalled();
+            expect(checkAndSchedule).not.toHaveBeenCalled();
+
+            fontManager.clearLiveDragPreview({ recompile: true });
+            await fontManager.workerPreviewSendQueue;
+            expect(endLivePreview).toHaveBeenCalledTimes(2);
+            expect(requestRecompileSpy).toHaveBeenCalledTimes(1);
+            expect(requestRecompileSpy).toHaveBeenCalledWith({
+                compileContext: {
+                    changeSource: 'live-preview-revert',
+                    editType: null,
+                    dataFreshnessMode: 'authoritative-worker-yjs'
+                }
+            });
+            expect(checkAndSchedule).toHaveBeenCalledTimes(1);
+        } finally {
+            if (originalRequestRecompile === undefined) {
+                delete currentFont.requestRecompileWithoutDataChange;
+            } else {
+                currentFont.requestRecompileWithoutDataChange =
+                    originalRequestRecompile;
+            }
+            window.autoCompileManager = originalAutoCompileManager;
+            window.windowSync = originalWindowSync;
+        }
+    });
+
     test('forwardWorkerYjsUpdate exposes a pending cache update before the worker send runs', async () => {
         // Isolate from prior quarantine / bridge-reseed leftovers.
         delete window.patchSyncEngine;

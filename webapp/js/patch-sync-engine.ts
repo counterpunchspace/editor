@@ -1404,7 +1404,9 @@ export function historyEntryChangesInterpolationStructure(
             const newRec = isPlainRecord(newValue) ? newValue : null;
             return (
                 oldRec?.reference !== newRec?.reference ||
-                shapeFormatSpecificTopologySignature(oldRec?.format_specific) !==
+                shapeFormatSpecificTopologySignature(
+                    oldRec?.format_specific
+                ) !==
                     shapeFormatSpecificTopologySignature(
                         newRec?.format_specific
                     )
@@ -1545,8 +1547,7 @@ export function estimateValueApproxBytes(
         for (let i = 0; i < maxSamples; i += 1) {
             if (sampledCount > 0 && budget.nodes <= 0) break;
             sampledBytes +=
-                16 +
-                estimateValueApproxBytes(value[i], depth + 1, budget);
+                16 + estimateValueApproxBytes(value[i], depth + 1, budget);
             sampledCount += 1;
         }
         return 64 + Math.round((sampledBytes / sampledCount) * len);
@@ -2121,7 +2122,10 @@ export class PatchSyncEngine {
             map.delete(oldest);
         }
     }
-    private _rememberRemovedGlyphName(glyphId: string, glyphName: string): void {
+    private _rememberRemovedGlyphName(
+        glyphId: string,
+        glyphName: string
+    ): void {
         this._setBoundedMapEntry(
             this._removedGlyphNameById,
             glyphId,
@@ -7545,7 +7549,7 @@ export class PatchSyncEngine {
         options?: { ignorePeers?: boolean }
     ): string[] {
         const keep = new Set([...keepIds].filter(Boolean));
-        if (!options?.ignorePeers && this._hasConnectedLinkedPeers())
+        if (!options?.ignorePeers && this._mustRetainShardsForLinkedPeers())
             return [];
         const rawLiveName =
             (
@@ -7772,15 +7776,6 @@ export class PatchSyncEngine {
     private _rebuildGlyphNameIndexFromDocs(
         preferLiveYDocCatalog = false
     ): void {
-        const previousDormantNames = new Map<string, string>();
-        for (const [glyphId, shard] of this._glyphShards) {
-            if (shard.kind !== 'dormant') continue;
-            const existing = this._glyphNameById.get(glyphId);
-            if (existing) previousDormantNames.set(glyphId, existing);
-        }
-        const previousGlyphIdByName = new Map(this._glyphIdByName);
-        this._glyphIdByName.clear();
-        this._glyphNameById.clear();
         // A deleted glyph's document can stay resident a while, still named.
         // It must not take the name back: a glyph added again under that
         // name would then write into the deleted glyph's room, which never
@@ -7805,12 +7800,46 @@ export class PatchSyncEngine {
         const catalog = preferLiveYDocCatalog
             ? (readLiveCatalog() ?? fontJsonCatalog)
             : (fontJsonCatalog ?? readLiveCatalog());
+        const previousDormantNames = new Map<string, string>();
+        for (const [glyphId, shard] of this._glyphShards) {
+            if (shard.kind !== 'dormant') continue;
+            const catalogEntry = catalog?.[glyphId];
+            const catalogName =
+                catalogEntry &&
+                catalogEntry.deleted !== true &&
+                typeof catalogEntry.name === 'string' &&
+                catalogEntry.name
+                    ? catalogEntry.name
+                    : undefined;
+            // Linked-window batched snapshots (`applySnapshotBytes`) can park
+            // shards past `MAX_LIVE_GLYPH_DOCS` before `_glyphNameById` is
+            // populated; read `shard.storedName` (and live catalog fallback) so
+            // those dormant shards stay indexed.
+            const existing =
+                shard.storedName ||
+                this._glyphNameById.get(glyphId) ||
+                catalogName;
+            if (existing) previousDormantNames.set(glyphId, existing);
+        }
+        const previousGlyphIdByName = new Map(this._glyphIdByName);
+        this._glyphIdByName.clear();
+        this._glyphNameById.clear();
         for (const [glyphId, name] of previousDormantNames) {
             if (
                 isCatalogTombstone(catalog, glyphId) ||
                 this._pendingDestroyedGlyphIds.has(glyphId)
             )
                 continue;
+            const holder = this._glyphIdByName.get(name);
+            if (holder && holder !== glyphId) {
+                if (catalog?.[glyphId]?.name !== name) continue;
+                if (
+                    catalog?.[holder]?.name === name &&
+                    previousGlyphIdByName.get(name) === holder
+                )
+                    continue;
+                this._forgetGlyphNameForId(holder);
+            }
             this._glyphIdByName.set(name, glyphId);
             this._glyphNameById.set(glyphId, name);
         }
@@ -13798,7 +13827,10 @@ export class PatchSyncEngine {
             const patchedWholeGlyphs = effectiveRemoteEntries.length
                 ? this._syncRemoteJsonFromYDoc(effectiveRemoteEntries)
                 : null;
-            if (clearedFormatSpecific && resolvedDocumentId.startsWith('glyph:')) {
+            if (
+                clearedFormatSpecific &&
+                resolvedDocumentId.startsWith('glyph:')
+            ) {
                 const glyphId = resolvedDocumentId.slice('glyph:'.length);
                 const postApplyGlyphName =
                     this._glyphNameById.get(glyphId) ?? remoteGlyphNameBefore;
@@ -14762,6 +14794,13 @@ export class PatchSyncEngine {
             liveCatalog,
             dropGlyphIds
         );
+        if (
+            CORE_GLYPH_CATALOG_KEY in fontRecord ||
+            Array.isArray(fontRecord.glyphOrder) ||
+            this.hasSparseWorkingSet()
+        ) {
+            fontRecord.glyphOrder = [...orderedGlyphNames];
+        }
         const reconstructed: Array<{
             glyphName: string;
             glyphId?: string;
@@ -19356,7 +19395,10 @@ export class PatchSyncEngine {
         for (let index = newest - 1; index >= 0; index--) {
             const entry = this._changeLog[index];
             if (entry.windowId !== takeBack.windowId) continue;
-            if (!matches(entry) || (!acceptedIds && entry.historyItemId !== runId))
+            if (
+                !matches(entry) ||
+                (!acceptedIds && entry.historyItemId !== runId)
+            )
                 break;
             indices.push(index);
         }

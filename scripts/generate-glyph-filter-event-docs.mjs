@@ -44,7 +44,7 @@ function renderMarkdown(eventTypes, registry) {
         "",
         "## Simple Filter Contract",
         "",
-        "A filter requires literal `EVENT_TYPES` and `classify_glyph(glyph)`. It may define a cheap `is_candidate(glyph)` gate. The host owns glyph creation, deletion, renaming, cache replacement, and group cleanup.",
+        "A filter requires literal `EVENT_TYPES` and `classify_glyph(glyph)`. The host owns glyph creation, deletion, renaming, cache replacement, and group cleanup.",
         "",
         "```python",
         'EVENT_TYPES = ["glyph.anchors.changed"]',

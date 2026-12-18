@@ -12,6 +12,7 @@ let dirtyCheckTimeout: ReturnType<typeof setTimeout> | null = null;
 
 type LocalSparseFontManager = {
     isLocalSparseFont?: () => boolean;
+    usesLocalSparseHydration?: () => boolean;
     ensureLocalGlyphsHydrated?: (names: string[]) => Promise<void>;
     hydrateAllLocalGlyphs?: () => Promise<void>;
 };
@@ -34,7 +35,10 @@ function getLinkedSparseLocalFontManagers(): LocalSparseFontManager[] {
             const peerManager = (
                 win as Window & { fontManager?: LocalSparseFontManager }
             ).fontManager;
-            if (peerManager?.isLocalSparseFont?.()) {
+            if (
+                peerManager?.usesLocalSparseHydration?.() ??
+                peerManager?.isLocalSparseFont?.()
+            ) {
                 managers.push(peerManager);
             }
         } catch {
@@ -142,7 +146,10 @@ export async function ensureLocalGlyphsHydratedForPython(
     const manager = getLocalSparseFontManager();
     const plan = planLocalSparseHydrationForPython(code);
 
-    if (manager?.isLocalSparseFont?.()) {
+    if (
+        manager?.usesLocalSparseHydration?.() ??
+        manager?.isLocalSparseFont?.()
+    ) {
         if (plan.mode === 'named' && plan.names.length > 0) {
             await manager.ensureLocalGlyphsHydrated?.(plan.names);
         } else if (plan.mode === 'all') {
@@ -214,6 +221,7 @@ function createScopedOrFullFontSnapshot(): {
     const fontData = currentFont.babelfontData as
         Record<string, unknown> | undefined;
     const isSparseLocal = Boolean(
+        getLocalSparseFontManager()?.usesLocalSparseHydration?.() ??
         getLocalSparseFontManager()?.isLocalSparseFont?.()
     );
     if (
@@ -254,7 +262,9 @@ function beforePythonExecution(code?: string, options?: { sync?: boolean }) {
         getLinkedSparseLocalFontManagers().length > 0;
     if (
         !options?.sync &&
-        (manager?.isLocalSparseFont?.() || needsPeerHydration)
+        ((manager?.usesLocalSparseHydration?.() ??
+            manager?.isLocalSparseFont?.()) ||
+            needsPeerHydration)
     ) {
         return ensureLocalGlyphsHydratedForPython(code).then(() => {
             const historyContext = openPythonEditContext(code);

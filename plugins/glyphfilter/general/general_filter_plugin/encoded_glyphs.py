@@ -88,9 +88,6 @@ class EncodedGlyphsFilter:
     def visible(self):
         return True
 
-    def is_candidate(self, glyph):
-        return bool(glyph.codepoints)
-
     def classify_glyph(self, glyph):
         """Classify one glyph by its assigned Unicode blocks."""
         codepoints = glyph.codepoints

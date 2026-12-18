@@ -541,6 +541,11 @@ export class GlyphOverviewView {
     protected glyphOrderIds: string[] = [];
     protected glyphDataById: Map<string, OverviewGlyphRecord> = new Map();
     protected catalogCodepointsByName: Map<string, number[]> | null = null;
+    private linkedOverviewHydrationPending = new Set<string>();
+    private linkedOverviewHydrationInFlight = new Set<string>();
+    private linkedOverviewHydrationFailedAt = new Map<string, number>();
+    private linkedOverviewHydrationTimer: ReturnType<typeof setTimeout> | null =
+        null;
     protected totalGlyphDatasetCount = 0;
     protected gridRowsForNavigation: Array<Array<string | null>> = [];
     protected gridColumnCount = 0;
@@ -2268,6 +2273,7 @@ export class GlyphOverviewView {
         if (!this.container) return Promise.resolve();
         glyphs = this.normalizeGlyphRecords(glyphs);
         this.catalogCodepointsByName = null;
+        this.resetLinkedOverviewHydration();
         this.lastOverviewFontKey = this.overviewFontIdentityKey();
         this.totalGlyphDatasetCount = glyphs.length;
         this.glyphOrderIds = glyphs.map((glyph) => glyph.id);
@@ -2523,6 +2529,7 @@ export class GlyphOverviewView {
             if (this.isTileOutlineFresh(tile)) return;
             if (!this.isGlyphHydrated(tile.glyphName)) {
                 this.applyUnhydratedTileAppearance(tile);
+                this.enqueueLinkedOverviewHydration(tile.glyphName);
                 return;
             }
             this.pendingGlyphIds.add(glyphId);
@@ -2852,13 +2859,15 @@ export class GlyphOverviewView {
                             const tile = this.tiles.get(glyphId);
                             if (tile) this.touchTileViewed(tile);
                             // Only add if not already rendered for the current generation
-                            if (
-                                tile &&
-                                !this.isTileOutlineFresh(tile) &&
-                                this.isGlyphHydrated(tile.glyphName)
-                            ) {
-                                this.pendingGlyphIds.add(glyphId);
-                                addedCount++;
+                            if (tile && !this.isTileOutlineFresh(tile)) {
+                                if (this.isGlyphHydrated(tile.glyphName)) {
+                                    this.pendingGlyphIds.add(glyphId);
+                                    addedCount++;
+                                } else {
+                                    this.enqueueLinkedOverviewHydration(
+                                        tile.glyphName
+                                    );
+                                }
                             }
                         }
                     }
@@ -2910,6 +2919,7 @@ export class GlyphOverviewView {
             if (tile && !this.isTileOutlineFresh?.(tile)) {
                 if (!this.isGlyphHydrated(tile.glyphName)) {
                     this.applyUnhydratedTileAppearance(tile);
+                    this.enqueueLinkedOverviewHydration(tile.glyphName);
                     continue;
                 }
                 glyphNames.push(tile.glyphName);
@@ -3326,8 +3336,93 @@ export class GlyphOverviewView {
      * but are not in the sparse working set. Show a faint outline, not a
      * full working tile and not the unhydrated cloud.
      */
+    protected shouldAutoHydrateOverviewTiles(): boolean {
+        return window.fontManager?.isLinkedLocalSparseFont?.() === true;
+    }
+    protected resetLinkedOverviewHydration(): void {
+        if (this.linkedOverviewHydrationTimer !== null) {
+            clearTimeout(this.linkedOverviewHydrationTimer);
+            this.linkedOverviewHydrationTimer = null;
+        }
+        this.linkedOverviewHydrationPending.clear();
+        this.linkedOverviewHydrationInFlight.clear();
+        this.linkedOverviewHydrationFailedAt.clear();
+    }
+    protected enqueueLinkedOverviewHydration(glyphName: string): void {
+        if (!glyphName || !this.shouldAutoHydrateOverviewTiles()) return;
+        if (
+            this.linkedOverviewHydrationInFlight.has(glyphName) ||
+            this.linkedOverviewHydrationPending.has(glyphName)
+        )
+            return;
+        const failedAt = this.linkedOverviewHydrationFailedAt.get(glyphName);
+        if (failedAt !== undefined && Date.now() - failedAt < 5000) return;
+        this.linkedOverviewHydrationPending.add(glyphName);
+        if (this.linkedOverviewHydrationTimer !== null) return;
+        this.linkedOverviewHydrationTimer = setTimeout(() => {
+            this.linkedOverviewHydrationTimer = null;
+            void this.flushLinkedOverviewHydration();
+        }, 16);
+    }
+    private async flushLinkedOverviewHydration(): Promise<void> {
+        if (!this.shouldAutoHydrateOverviewTiles()) {
+            this.resetLinkedOverviewHydration();
+            return;
+        }
+        const batch: string[] = [];
+        for (const name of [...this.linkedOverviewHydrationPending]) {
+            this.linkedOverviewHydrationPending.delete(name);
+            if (
+                this.isGlyphHydrated(name) ||
+                this.linkedOverviewHydrationInFlight.has(name)
+            )
+                continue;
+            batch.push(name);
+            if (batch.length >= 128) break;
+        }
+        if (!batch.length) return;
+        const fontKey = this.overviewFontIdentityKey();
+        for (const name of batch)
+            this.linkedOverviewHydrationInFlight.add(name);
+        try {
+            await window.fontManager?.ensureSparseHydration?.({
+                glyphNames: batch,
+                purpose: 'compile'
+            });
+        } catch (error) {
+            console.warn(
+                '[GlyphOverview] Linked overview glyph hydration failed:',
+                error
+            );
+        } finally {
+            const now = Date.now();
+            for (const name of batch) {
+                this.linkedOverviewHydrationInFlight.delete(name);
+                if (this.isGlyphHydrated(name)) {
+                    this.linkedOverviewHydrationFailedAt.delete(name);
+                } else {
+                    this.linkedOverviewHydrationFailedAt.set(name, now);
+                }
+            }
+        }
+        if (fontKey !== this.overviewFontIdentityKey()) return;
+        this.reconcileTileHydration();
+        if (
+            this.linkedOverviewHydrationPending.size > 0 &&
+            this.linkedOverviewHydrationTimer === null
+        ) {
+            this.linkedOverviewHydrationTimer = setTimeout(() => {
+                this.linkedOverviewHydrationTimer = null;
+                void this.flushLinkedOverviewHydration();
+            }, 16);
+        }
+    }
     protected isSparseHiddenSupportGlyph(glyphName: string): boolean {
-        if (window.fontManager?.isLocalSparseFont?.()) return false;
+        if (
+            window.fontManager?.usesLocalSparseHydration?.() ??
+            window.fontManager?.isLocalSparseFont?.()
+        )
+            return false;
         const bridge = window.patchSyncEngine;
         if (!bridge?.hasSparseWorkingSet?.()) return false;
         if (!this.isGlyphHydrated(glyphName)) return false;
@@ -3686,6 +3781,7 @@ export class GlyphOverviewView {
             this.tileBuildResolve();
             this.tileBuildResolve = null;
         }
+        this.resetLinkedOverviewHydration();
         if (this.intersectionObserver) {
             this.intersectionObserver.disconnect();
             this.intersectionObserver = null;

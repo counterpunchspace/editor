@@ -34,9 +34,6 @@ class AutoQaIssuesFilter(BaseGlyphFilterPlugin):
     def visible(self):
         return True
 
-    def is_candidate(self, glyph):
-        return glyph.hasQaIssues
-
     def classify_glyph(self, glyph):
         """Classify one glyph that Auto QA reports anything for."""
-        return True
+        return bool(glyph.hasQaIssues)

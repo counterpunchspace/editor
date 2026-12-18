@@ -64,15 +64,19 @@ import {
     type PathPenData,
     type PenEvaluatedHandle,
     type PenNode,
+    type PenNudgeSegmentSnapshot,
     type PenPointData,
+    MAX_PEN_ANGLE_DEG,
     PEN_TENSION_BASE_SCREEN_PX,
     clampPenTension,
     computeCenterTripletShift,
+    computeInterpolatedNudgeHandles,
     computeOuterHandleDrag,
     computePenThicknessAdjust,
+    estimateLocalInnerFoldLimit,
     evaluatePenPath,
     extractSkeletonSegments,
-    findNearestSkeletonPoint,
+    findNearestSkeletonNode,
     generatePenId,
     getPenTensionKnobPositions,
     getSkeletonNodeIndexForPenPoint,
@@ -82,6 +86,7 @@ import {
     readPathPenData,
     resolveEffectivePenPoints,
     seedPenPointsForSkeleton,
+    snapPenTension,
     writePathPenDataToFormatSpecific
 } from '../pen-engine';
 import type {
@@ -1745,9 +1750,9 @@ export class OutlineEditor {
         part: 'center' | 'left' | 'right' | 'tensionIn' | 'tensionOut';
         startHandle: PenEvaluatedHandle;
         skeletonNodeIndex: number | null;
-        startNodePos: { x: number; y: number } | null;
-        startPrevOff: { index: number; x: number; y: number } | null;
-        startNextOff: { index: number; x: number; y: number } | null;
+        startNodePos: { x: number; y: number; smooth?: boolean } | null;
+        startPrevSeg: PenNudgeSegmentSnapshot | null;
+        startNextSeg: PenNudgeSegmentSnapshot | null;
         moved: boolean;
     } | null = null;
     activePenThicknessDrag: {
@@ -1757,8 +1762,22 @@ export class OutlineEditor {
             contourIndex: number;
             pointId: string;
             startHandle: PenEvaluatedHandle;
+            isTerminal: boolean;
         }>;
         moved: boolean;
+    } | null = null;
+    activePenHud: {
+        text: string;
+        accent: string;
+        mouseX: number;
+        mouseY: number;
+    } | null = null;
+    activePenFenceState: {
+        contourIndex: number;
+        pointId: string;
+        hitAngleFence: boolean;
+        hitInnerFoldFence: boolean;
+        snappedCenter: boolean;
     } | null = null;
     activeEditTool: StickyEditTool = 'select';
     canvas: HTMLCanvasElement | null = null;
@@ -5825,16 +5844,22 @@ export class OutlineEditor {
         };
         this._metricsKeyEditedSide = null;
         this._metricsKeyInteractionSide = null;
-        // Preserve the compile-facing overlay across the logical Yjs
-        // commit. It is replaced by the next preview generation and
-        // never mutates either Yjs document. Still clear any unconsumed
-        // staged linked-window preview buffer and end the linked-window
-        // live-preview sender so peers receive `live-preview-end` and both
-        // state machines return to `idle` (PM-388).
-        fontManager?.clearStagedLinkedPreview?.();
-        window.windowSync?.endLivePreview?.(
-            options?.discardPending ? { discardPending: true } : undefined
-        );
+        // Preserve the compile-facing overlay across a normal logical Yjs
+        // commit so the committed packet owns the catch-up compile. When
+        // discarding without a commit, clear the worker overlay and schedule
+        // an authoritative recompile so this window does not stay on the
+        // reverted preview while linked windows revert via live-preview-end.
+        if (options?.discardPending) {
+            fontManager?.clearLiveDragPreview?.({
+                notifyPeers: false,
+                recompile: true,
+                changeSource: 'keyboard-preview-revert'
+            });
+            window.windowSync?.endLivePreview?.({ discardPending: true });
+        } else {
+            fontManager?.clearStagedLinkedPreview?.();
+            window.windowSync?.endLivePreview?.();
+        }
         this._pendingSidebearingBboxCenterAnchorScreen = null;
         this._pendingSidebearingBackgroundDeltaX = 0;
         this.activeSidebearingDragLayout = null;
@@ -11005,9 +11030,10 @@ export class OutlineEditor {
         this._dragTransactionGeneration =
             (this._dragTransactionGeneration ?? 0) + 1;
         const hadOpenTx = this._hasOpenDragTransaction;
+        const hadCompilingDrag = this._hasMoved && this._dragType !== 'guide';
         if (hadOpenTx) {
             this.abortActiveDragTransaction();
-            fontManager.clearLiveDragPreview?.();
+            fontManager.clearLiveDragPreview?.({ recompile: hadCompilingDrag });
             this._dragType = null;
             this._hasMoved = false;
             this._preDragDesc = null;
@@ -11034,7 +11060,8 @@ export class OutlineEditor {
         this.hoveredPenTarget = null;
         this.hoveredPenAddPreview = null;
         const cancelledPen = this.cancelPenEditDragState();
-        if (cancelledPen.wasActive) fontManager.clearLiveDragPreview?.();
+        if (cancelledPen.wasActive)
+            fontManager.clearLiveDragPreview?.({ recompile: true });
         if (cancelledPen.didSave && !hadOpenTx) {
             const glyphNames = this.getActiveTransactionAbortGlyphNames([
                 ...(this._liveOutlineRefreshGlyphNames ?? [])
@@ -14146,6 +14173,9 @@ export class OutlineEditor {
                 window.patchSyncEngine?.restoreGlyphsFromYDoc?.(glyphNames);
             }
         }
+        const hadCompilingLivePreview =
+            (this._hasMoved && this._dragType !== 'guide') ||
+            cancelledPen.wasActive;
         this.resetInteractionState();
         this.resetMarqueeSelection();
         this.resetDragGestureState();
@@ -14157,7 +14187,9 @@ export class OutlineEditor {
         this.resetDragTeardownFlags();
         this.hoveredResizeHandle = null;
         this._resetDragInteractionState(true);
-        fontManager.clearLiveDragPreview?.();
+        fontManager.clearLiveDragPreview?.({
+            recompile: hadCompilingLivePreview
+        });
         this.syncCurrentExactDrawingDataFromModel();
         this.flushPendingRemoteRefreshAfterDrag();
         this.glyphCanvas?.updatePropertyPanel?.();
@@ -14522,6 +14554,7 @@ export class OutlineEditor {
         const dragDrawingId =
             this.getCurrentDrawingId() ?? this.selectedDrawingId;
         let dragTransactionEnded = false;
+        let dragTransactionReturnedNull = false;
         const endDragTransaction = () => {
             if (
                 dragTransactionEnded ||
@@ -14530,7 +14563,8 @@ export class OutlineEditor {
             )
                 return;
             this._hasOpenDragTransaction = false;
-            window.patchSyncEngine?.endTransaction();
+            dragTransactionReturnedNull =
+                window.patchSyncEngine?.endTransaction() === null;
             dragTransactionEnded = true;
         };
         const abortDragTransaction = () => {
@@ -14641,7 +14675,7 @@ export class OutlineEditor {
                     this.syncCurrentExactDrawingDataFromModel();
                 }
                 this.liveDragEditFunnel?.clearQueued?.();
-                fontManager.clearLiveDragPreview?.();
+                fontManager.clearLiveDragPreview?.({ recompile: !completed });
                 this._pointDragDeltaX = 0;
                 this._componentDragDeltaX = 0;
                 this._pendingSidebearingBackgroundDeltaX = 0;
@@ -14664,6 +14698,8 @@ export class OutlineEditor {
             let commitPromise: Promise<void> | null = null;
             commitPromise = (async () => {
                 let abortedInCatch = false;
+                let syncedToYDoc = false;
+                const hadMovedAtMouseUp = this._hasMoved;
                 try {
                     await this.drainLiveDragRefreshBeforeCommit();
                     if ((this._dragTransactionGeneration ?? 0) !== dragGen)
@@ -14820,6 +14856,7 @@ export class OutlineEditor {
                                 reuseTransaction: true,
                                 compileChangeSource: 'mouse-drag-outline'
                             });
+                            syncedToYDoc = true;
                         } else if (!(
                             dragType === 'guide' &&
                             draggedGuideScope === 'station'
@@ -14970,6 +15007,7 @@ export class OutlineEditor {
                                     dragChangeSource
                                 )
                             );
+                            syncedToYDoc = true;
                         }
                     }
                     endDragTransaction();
@@ -15010,7 +15048,20 @@ export class OutlineEditor {
                     ) {
                         // Always clear the worker overlay after Yjs so drag-2 cannot
                         // inherit a prior physical generation (sidebearing + anchor).
-                        fontManager.clearLiveDragPreview();
+                        // When a compiling drag ends without committing to Yjs (no-op
+                        // return, aborted/refused edit, or empty transaction), recompile
+                        // from authoritative worker Yjs so this window does not stay on
+                        // the stale live-preview font while linked windows revert.
+                        const committedToYDoc =
+                            syncedToYDoc &&
+                            !abortedInCatch &&
+                            !dragTransactionReturnedNull;
+                        fontManager.clearLiveDragPreview({
+                            recompile:
+                                hadMovedAtMouseUp &&
+                                dragType !== 'guide' &&
+                                !committedToYDoc
+                        });
                         this._pointDragDeltaX = 0;
                         this._componentDragDeltaX = 0;
                         this._pendingSidebearingBackgroundDeltaX = 0;
@@ -16589,7 +16640,7 @@ export class OutlineEditor {
                     );
                 });
             } catch (error) {
-                fontManager.clearLiveDragPreview?.();
+                fontManager.clearLiveDragPreview?.({ recompile: true });
                 recoverRefusedEdit(this, error, {
                     rethrowInTransaction: true,
                     hitDetect: true
@@ -16727,22 +16778,33 @@ export class OutlineEditor {
         }
         if (this.hoveredPenTarget) return;
 
-        // Pass 2: live preview for adding a new pen point on a skeleton segment / bare node
-        let bestSegDist = segHitRadius;
+        // Pass 2: live preview for restoring a pen point on a bare skeleton node
+        let bestNodeDist = nodeSnapRadius;
         for (let ci = 0; ci < currentDrawingData.shapes.length; ci++) {
             const contour = this.readResolvedPenContour(
                 currentDrawingData.shapes[ci]
             );
             if (!contour) continue;
             const { pRec, penData, closed, activePoints } = contour;
-            const hit = findNearestSkeletonPoint(
+            const hit = findNearestSkeletonNode(
                 pRec.nodes,
                 closed,
                 glyphX,
                 glyphY,
-                nodeSnapRadius
+                bestNodeDist
             );
-            if (!hit || hit.dist >= bestSegDist) continue;
+            if (!hit) continue;
+            // Skip nodes that already carry an explicit pen point
+            const alreadyHasPoint = activePoints.some(
+                (pt) =>
+                    getSkeletonNodeIndexForPenPoint(
+                        pRec.nodes,
+                        closed,
+                        pt.segmentIndex,
+                        pt.t
+                    ) === hit.snappedNodeIndex
+            );
+            if (alreadyHasPoint) continue;
             const evalRes = evaluatePenPath(
                 pRec.nodes,
                 closed,
@@ -16751,7 +16813,7 @@ export class OutlineEditor {
                 { segmentIndex: hit.segmentIndex, t: hit.t }
             );
             if (evalRes.preview) {
-                bestSegDist = hit.dist;
+                bestNodeDist = hit.dist;
                 this.hoveredPenAddPreview = {
                     contourIndex: ci,
                     preview: evalRes.preview,
@@ -16775,6 +16837,18 @@ export class OutlineEditor {
             this.selectedPoints = [];
             this.selectedPenPointIds = new Set([key]);
 
+            // Double-clicking a tension knob resets that tension cleanly to 1.00
+            if (
+                e.detail >= 2 &&
+                (t.part === 'tensionIn' || t.part === 'tensionOut')
+            ) {
+                void this.setSelectedPenPointTension(
+                    t.part === 'tensionIn' ? 'in' : 'out',
+                    1.0
+                );
+                return true;
+            }
+
             const pRec = this.getPenShapeRecord(
                 currentDrawingData.shapes?.[t.contourIndex]
             );
@@ -16787,44 +16861,74 @@ export class OutlineEditor {
                   )
                 : null;
 
-            let startNodePos: { x: number; y: number } | null = null;
-            let startPrevOff: { index: number; x: number; y: number } | null =
-                null;
-            let startNextOff: { index: number; x: number; y: number } | null =
-                null;
+            let startNodePos: {
+                x: number;
+                y: number;
+                smooth?: boolean;
+            } | null = null;
+            let startPrevSeg: PenNudgeSegmentSnapshot | null = null;
+            let startNextSeg: PenNudgeSegmentSnapshot | null = null;
             if (pRec && skeletonNodeIndex !== null) {
                 const nodes = pRec.nodes;
                 const n = nodes.length;
+                const closedPath = Boolean(pRec.closed);
                 const nd = nodes[skeletonNodeIndex];
-                startNodePos = { x: nd.x, y: nd.y };
-                const prevIdx = pRec.closed
-                    ? (skeletonNodeIndex - 1 + n) % n
-                    : skeletonNodeIndex - 1;
-                if (
-                    prevIdx >= 0 &&
-                    prevIdx < n &&
-                    isOffCurveNodeType(nodes[prevIdx].nodetype)
-                ) {
-                    startPrevOff = {
-                        index: prevIdx,
-                        x: nodes[prevIdx].x,
-                        y: nodes[prevIdx].y
+                startNodePos = { x: nd.x, y: nd.y, smooth: Boolean(nd.smooth) };
+
+                const stepIdx = (
+                    base: number,
+                    offset: number
+                ): number | null => {
+                    const idx = base + offset;
+                    if (closedPath) return ((idx % n) + n) % n;
+                    return idx >= 0 && idx < n ? idx : null;
+                };
+
+                const captureAdjSeg = (
+                    dir: -1 | 1
+                ): PenNudgeSegmentSnapshot | null => {
+                    const i1 = stepIdx(skeletonNodeIndex, dir);
+                    if (
+                        i1 === null ||
+                        !isOffCurveNodeType(nodes[i1].nodetype)
+                    ) {
+                        return null;
+                    }
+                    const i2 = stepIdx(skeletonNodeIndex, dir * 2);
+                    if (i2 === null) return null;
+                    let farIndex: number | null = null;
+                    let anchorIdx: number | null = null;
+                    if (isOffCurveNodeType(nodes[i2].nodetype)) {
+                        farIndex = i2;
+                        anchorIdx = stepIdx(skeletonNodeIndex, dir * 3);
+                    } else {
+                        anchorIdx = i2;
+                    }
+                    if (
+                        anchorIdx === null ||
+                        anchorIdx === skeletonNodeIndex ||
+                        isOffCurveNodeType(nodes[anchorIdx].nodetype)
+                    ) {
+                        return null;
+                    }
+                    const anc = nodes[anchorIdx];
+                    const near = nodes[i1];
+                    const far = farIndex !== null ? nodes[farIndex] : null;
+                    return {
+                        anchor: {
+                            x: anc.x,
+                            y: anc.y,
+                            smooth: Boolean(anc.smooth)
+                        },
+                        nearIndex: i1,
+                        nearStart: { x: near.x, y: near.y },
+                        farIndex,
+                        farStart: far ? { x: far.x, y: far.y } : null
                     };
-                }
-                const nextIdx = pRec.closed
-                    ? (skeletonNodeIndex + 1) % n
-                    : skeletonNodeIndex + 1;
-                if (
-                    nextIdx >= 0 &&
-                    nextIdx < n &&
-                    isOffCurveNodeType(nodes[nextIdx].nodetype)
-                ) {
-                    startNextOff = {
-                        index: nextIdx,
-                        x: nodes[nextIdx].x,
-                        y: nodes[nextIdx].y
-                    };
-                }
+                };
+
+                startPrevSeg = captureAdjSeg(-1);
+                startNextSeg = captureAdjSeg(1);
             }
 
             this.activePenDrag = {
@@ -16834,8 +16938,8 @@ export class OutlineEditor {
                 startHandle: t.handle,
                 skeletonNodeIndex,
                 startNodePos,
-                startPrevOff,
-                startNextOff,
+                startPrevSeg,
+                startNextSeg,
                 moved: false
             };
             this.glyphCanvas.updateCursorStyle();
@@ -16891,11 +16995,13 @@ export class OutlineEditor {
                 contourIndex: number;
                 pointId: string;
                 startHandle: PenEvaluatedHandle;
+                isTerminal: boolean;
             }> = [];
             const selectedEntries: Array<{
                 contourIndex: number;
                 pointId: string;
                 startHandle: PenEvaluatedHandle;
+                isTerminal: boolean;
             }> = [];
             for (let ci = 0; ci < currentDrawingData.shapes.length; ci++) {
                 const contour = this.readResolvedPenContour(
@@ -16909,11 +17015,21 @@ export class OutlineEditor {
                     activePoints,
                     penData.defaultWidth
                 );
+                const segCount = extractSkeletonSegments(
+                    pRec.nodes,
+                    closed
+                ).length;
                 for (const h of evalRes.handles) {
+                    const isTerminal =
+                        !closed &&
+                        ((h.segmentIndex === 0 && h.t <= 1e-4) ||
+                            (h.segmentIndex + 1 >= segCount &&
+                                h.t >= 1.0 - 1e-4));
                     const entry = {
                         contourIndex: ci,
                         pointId: h.id,
-                        startHandle: h
+                        startHandle: h,
+                        isTerminal
                     };
                     allEntries.push(entry);
                     if (
@@ -16972,7 +17088,11 @@ export class OutlineEditor {
 
             const byContour = new Map<
                 number,
-                Array<{ pointId: string; startHandle: PenEvaluatedHandle }>
+                Array<{
+                    pointId: string;
+                    startHandle: PenEvaluatedHandle;
+                    isTerminal: boolean;
+                }>
             >();
             for (const entry of tDrag.entries) {
                 let list = byContour.get(entry.contourIndex);
@@ -16996,7 +17116,8 @@ export class OutlineEditor {
                     const adj = computePenThicknessAdjust(
                         item.startHandle,
                         deltaX,
-                        deltaY
+                        deltaY,
+                        { lockAngle: item.isTerminal }
                     );
                     pp.leftWidth = adj.leftWidth;
                     pp.rightWidth = adj.rightWidth;
@@ -17004,6 +17125,15 @@ export class OutlineEditor {
                 }
                 this.writePenContourPoints(pRec, penData, closed, activePoints);
             }
+            const sx = Math.round(deltaX);
+            const sy = Math.round(deltaY);
+            this.activePenHud = {
+                text: `ΔX ${sx >= 0 ? '+' : ''}${sx} · ΔY ${sy >= 0 ? '+' : ''}${sy}`,
+                accent: '#34d399',
+                mouseX: this.glyphCanvas.mouseX,
+                mouseY: this.glyphCanvas.mouseY
+            };
+            this.activePenFenceState = null;
         } else if (drag) {
             const contour = this.readResolvedPenContour(
                 currentDrawingData.shapes[drag.contourIndex]
@@ -17022,20 +17152,31 @@ export class OutlineEditor {
                     nd.x = drag.startNodePos.x + dx;
                     nd.y = drag.startNodePos.y + dy;
                 }
-                if (drag.startPrevOff) {
-                    const prev = pRec.nodes[drag.startPrevOff.index];
-                    if (prev) {
-                        prev.x = drag.startPrevOff.x + dx;
-                        prev.y = drag.startPrevOff.y + dy;
+                const applySegNudge = (
+                    seg: PenNudgeSegmentSnapshot | null
+                ): void => {
+                    if (!seg || !drag.startNodePos) return;
+                    const nudged = computeInterpolatedNudgeHandles(
+                        seg,
+                        drag.startNodePos,
+                        dx,
+                        dy
+                    );
+                    const near = pRec.nodes[seg.nearIndex];
+                    if (near) {
+                        near.x = nudged.near.x;
+                        near.y = nudged.near.y;
                     }
-                }
-                if (drag.startNextOff) {
-                    const next = pRec.nodes[drag.startNextOff.index];
-                    if (next) {
-                        next.x = drag.startNextOff.x + dx;
-                        next.y = drag.startNextOff.y + dy;
+                    if (seg.farIndex !== null && nudged.far) {
+                        const far = pRec.nodes[seg.farIndex];
+                        if (far) {
+                            far.x = nudged.far.x;
+                            far.y = nudged.far.y;
+                        }
                     }
-                }
+                };
+                applySegNudge(drag.startPrevSeg);
+                applySegNudge(drag.startNextSeg);
             };
 
             if (drag.part === 'tensionIn' || drag.part === 'tensionOut') {
@@ -17050,8 +17191,8 @@ export class OutlineEditor {
                 const proj =
                     dx * (drag.startHandle.tx * sign) +
                     dy * (drag.startHandle.ty * sign);
-                const nextTension = clampPenTension(
-                    Math.round((proj / Math.max(1e-3, baseDist)) * 100) / 100
+                const { value: nextTension, snappedToDefault } = snapPenTension(
+                    proj / Math.max(1e-3, baseDist)
                 );
                 if (drag.part === 'tensionIn') {
                     pp.tensionIn = nextTension;
@@ -17060,6 +17201,15 @@ export class OutlineEditor {
                     pp.tensionOut = nextTension;
                     if (e.altKey) pp.tensionIn = nextTension;
                 }
+                const label = drag.part === 'tensionIn' ? 'In' : 'Out';
+                this.activePenHud = {
+                    text: `${label} ${nextTension.toFixed(2)}${snappedToDefault ? ' ●' : ''}`,
+                    accent: '#a78bfa',
+                    mouseX: this.glyphCanvas.mouseX,
+                    mouseY: this.glyphCanvas.mouseY
+                };
+                this.activePenFenceState = null;
+                this.glyphCanvas.updatePropertyPanel();
             } else if (drag.part === 'left' || drag.part === 'right') {
                 const res = computeOuterHandleDrag(
                     drag.startHandle,
@@ -17071,8 +17221,32 @@ export class OutlineEditor {
                         movesSkeletonCenter: drag.skeletonNodeIndex !== null
                     }
                 );
-                pp.leftWidth = res.leftWidth;
-                pp.rightWidth = res.rightWidth;
+                let leftW = res.leftWidth;
+                let rightW = res.rightWidth;
+                let hitInnerFoldFence = false;
+                if (!e.altKey) {
+                    const fold = estimateLocalInnerFoldLimit(
+                        pRec.nodes,
+                        closed,
+                        pp.segmentIndex,
+                        pp.t
+                    );
+                    if (fold) {
+                        const maxInner = Math.max(12, fold.radius * 0.96);
+                        if (fold.side === 'left' && leftW > maxInner) {
+                            leftW = maxInner;
+                            hitInnerFoldFence = true;
+                        } else if (fold.side === 'right' && rightW > maxInner) {
+                            rightW = maxInner;
+                            hitInnerFoldFence = true;
+                        }
+                    }
+                }
+                const hitAngleFence =
+                    !e.altKey &&
+                    Math.abs(res.angleDeg) >= MAX_PEN_ANGLE_DEG - 0.25;
+                pp.leftWidth = leftW;
+                pp.rightWidth = rightW;
                 pp.angleDeg = res.angleDeg;
                 if (drag.skeletonNodeIndex !== null) {
                     moveSkeletonNode(res.centerDeltaX, res.centerDeltaY);
@@ -17081,7 +17255,23 @@ export class OutlineEditor {
                     drag.startHandle.cx + res.centerDeltaX,
                     drag.startHandle.cy + res.centerDeltaY
                 ];
-            } else if (e.altKey) {
+                const totalW = Math.round(leftW + rightW);
+                const ang = Math.round(res.angleDeg);
+                const fenced = hitAngleFence || hitInnerFoldFence;
+                this.activePenHud = {
+                    text: `W ${totalW} · ∠ ${ang}°`,
+                    accent: fenced ? '#f59e0b' : '#38bdf8',
+                    mouseX: this.glyphCanvas.mouseX,
+                    mouseY: this.glyphCanvas.mouseY
+                };
+                this.activePenFenceState = {
+                    contourIndex: drag.contourIndex,
+                    pointId: drag.pointId,
+                    hitAngleFence,
+                    hitInnerFoldFence,
+                    snappedCenter: false
+                };
+            } else {
                 const res = computeCenterTripletShift(
                     drag.startHandle,
                     glyphX,
@@ -17096,23 +17286,19 @@ export class OutlineEditor {
                     drag.startHandle.cx + res.centerDeltaX,
                     drag.startHandle.cy + res.centerDeltaY
                 ];
-            } else {
-                const scale = Math.max(
-                    0.05,
-                    this.glyphCanvas.viewportManager?.scale || 1
-                );
-                const hit = findNearestSkeletonPoint(
-                    pRec.nodes,
-                    closed,
-                    glyphX,
-                    glyphY,
-                    10 / scale
-                );
-                if (hit) {
-                    pp.segmentIndex = hit.segmentIndex;
-                    pp.t = hit.t;
-                    pp.lastPos = [hit.x, hit.y];
-                }
+                this.activePenHud = {
+                    text: `L ${Math.round(res.leftWidth)} · R ${Math.round(res.rightWidth)}${res.snappedCenter ? ' ●' : ''}`,
+                    accent: res.snappedCenter ? '#34d399' : '#38bdf8',
+                    mouseX: this.glyphCanvas.mouseX,
+                    mouseY: this.glyphCanvas.mouseY
+                };
+                this.activePenFenceState = {
+                    contourIndex: drag.contourIndex,
+                    pointId: drag.pointId,
+                    hitAngleFence: false,
+                    hitInnerFoldFence: false,
+                    snappedCenter: res.snappedCenter
+                };
             }
 
             this.writePenContourPoints(pRec, penData, closed, activePoints);
@@ -17141,6 +17327,8 @@ export class OutlineEditor {
         const didSave = this._penLiveCompileDidSave;
         this.activePenDrag = null;
         this.activePenThicknessDrag = null;
+        this.activePenHud = null;
+        this.activePenFenceState = null;
         this._penLiveCompileDirty = false;
         this._penLiveCompileDidSave = false;
         if (this._penLiveCompileTimer !== null) {

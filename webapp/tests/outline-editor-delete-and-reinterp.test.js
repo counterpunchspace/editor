@@ -887,6 +887,150 @@ describe('OutlineEditor mid-drag Escape / clearState / exitComponentEditing tran
         }
     });
 
+    test('cancelActivePointerDrag() requests a main-window recompile only when reverting a moved compiling drag', () => {
+        const { editor } = createDragHarness();
+        startPointDrag(editor);
+        editor._dragType = 'anchor';
+        editor._hasMoved = true;
+        clearLiveDragPreviewSpy.mockClear();
+
+        editor.cancelActivePointerDrag();
+        expect(clearLiveDragPreviewSpy).toHaveBeenCalledTimes(1);
+        expect(clearLiveDragPreviewSpy).toHaveBeenCalledWith({
+            recompile: true
+        });
+
+        // Unmoved drag did not compile a live preview.
+        startPointDrag(editor);
+        editor._dragType = 'anchor';
+        editor._hasMoved = false;
+        clearLiveDragPreviewSpy.mockClear();
+
+        editor.cancelActivePointerDrag();
+        expect(clearLiveDragPreviewSpy).toHaveBeenCalledTimes(1);
+        expect(clearLiveDragPreviewSpy).toHaveBeenCalledWith({
+            recompile: false
+        });
+
+        // Guide drags never compile live previews.
+        startPointDrag(editor);
+        editor._dragType = 'guide';
+        editor._hasMoved = true;
+        clearLiveDragPreviewSpy.mockClear();
+
+        editor.cancelActivePointerDrag();
+        expect(clearLiveDragPreviewSpy).toHaveBeenCalledTimes(1);
+        expect(clearLiveDragPreviewSpy).toHaveBeenCalledWith({
+            recompile: false
+        });
+    });
+
+    test('onMouseUp() requests a main-window recompile when a moved anchor drag reverts without committing to Yjs', async () => {
+        // Case 1: no-op drag (dragged out and back to start) skips Yjs commit.
+        const noOpHarness = createDragHarness();
+        const noOpEditor = noOpHarness.editor;
+        startPointDrag(noOpEditor);
+        noOpEditor.isDraggingPoint = false;
+        noOpEditor.isDraggingAnchor = true;
+        noOpEditor._dragType = 'anchor';
+        noOpEditor._hasMoved = true;
+        noOpEditor._preDragDesc = "anchor 'top': (281, 500)";
+        noOpEditor._buildAnchorDesc = jest.fn(() => '(281, 500)');
+        noOpEditor.saveDrawingData = jest.fn().mockResolvedValue(undefined);
+        noOpEditor.drainLiveDragRefreshBeforeCommit = jest
+            .fn()
+            .mockResolvedValue(undefined);
+        clearLiveDragPreviewSpy.mockClear();
+
+        await noOpEditor.onMouseUp({ button: 0 });
+        expect(clearLiveDragPreviewSpy).toHaveBeenCalledTimes(1);
+        expect(clearLiveDragPreviewSpy).toHaveBeenCalledWith({
+            recompile: true
+        });
+
+        // Case 2: empty transaction (endTransaction returns null) still recompiles.
+        const emptyTxHarness = createDragHarness();
+        const emptyTxEditor = emptyTxHarness.editor;
+        emptyTxHarness.bridge.endTransaction = jest.fn(() => null);
+        startPointDrag(emptyTxEditor);
+        emptyTxEditor.isDraggingPoint = false;
+        emptyTxEditor.isDraggingAnchor = true;
+        emptyTxEditor._dragType = 'anchor';
+        emptyTxEditor._hasMoved = true;
+        emptyTxEditor._preDragDesc = "anchor 'top': (281, 500)";
+        emptyTxEditor._buildAnchorDesc = jest.fn(() => '(320, 540)');
+        emptyTxEditor.saveDrawingData = jest.fn().mockResolvedValue(undefined);
+        emptyTxEditor.drainLiveDragRefreshBeforeCommit = jest
+            .fn()
+            .mockResolvedValue(undefined);
+        emptyTxEditor._syncCurrentGlyphToYDoc = jest.fn();
+        clearLiveDragPreviewSpy.mockClear();
+
+        await emptyTxEditor.onMouseUp({ button: 0 });
+        expect(clearLiveDragPreviewSpy).toHaveBeenCalledTimes(1);
+        expect(clearLiveDragPreviewSpy).toHaveBeenCalledWith({
+            recompile: true
+        });
+
+        // Case 3: normal committed anchor drag lets the committed funnel own the compile.
+        const committedHarness = createDragHarness();
+        const committedEditor = committedHarness.editor;
+        committedHarness.bridge.endTransaction = jest.fn(() => ({
+            committed: true
+        }));
+        startPointDrag(committedEditor);
+        committedEditor.isDraggingPoint = false;
+        committedEditor.isDraggingAnchor = true;
+        committedEditor._dragType = 'anchor';
+        committedEditor._hasMoved = true;
+        committedEditor._preDragDesc = "anchor 'top': (281, 500)";
+        committedEditor._buildAnchorDesc = jest.fn(() => '(320, 540)');
+        committedEditor.saveDrawingData = jest
+            .fn()
+            .mockResolvedValue(undefined);
+        committedEditor.drainLiveDragRefreshBeforeCommit = jest
+            .fn()
+            .mockResolvedValue(undefined);
+        committedEditor._syncCurrentGlyphToYDoc = jest.fn();
+        clearLiveDragPreviewSpy.mockClear();
+
+        await committedEditor.onMouseUp({ button: 0 });
+        expect(clearLiveDragPreviewSpy).toHaveBeenCalledTimes(1);
+        expect(clearLiveDragPreviewSpy).toHaveBeenCalledWith({
+            recompile: false
+        });
+    });
+
+    test('finishKeyboardPreviewCommit({ discardPending: true }) clears Main preview overlay and requests an authoritative recompile', () => {
+        const { editor } = createDragHarness();
+        const endLivePreview = jest.fn();
+        const originalWindowSync = window.windowSync;
+        window.windowSync = { endLivePreview };
+        clearLiveDragPreviewSpy.mockClear();
+        try {
+            editor._keyboardPreviewCommitState = {
+                kind: 'pending',
+                guard: null,
+                sidebearingActive: false,
+                refreshAfterCommit: false,
+                commit: {}
+            };
+            editor.finishKeyboardPreviewCommit({ discardPending: true });
+
+            expect(clearLiveDragPreviewSpy).toHaveBeenCalledTimes(1);
+            expect(clearLiveDragPreviewSpy).toHaveBeenCalledWith({
+                notifyPeers: false,
+                recompile: true,
+                changeSource: 'keyboard-preview-revert'
+            });
+            expect(endLivePreview).toHaveBeenCalledWith({
+                discardPending: true
+            });
+        } finally {
+            window.windowSync = originalWindowSync;
+        }
+    });
+
     test('onSingleClick() awaits in-flight onMouseUp drag commit so Drag 1 commits cleanly instead of being aborted', async () => {
         const { editor, bridge } = createDragHarness();
         let resolveDrain;

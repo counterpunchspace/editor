@@ -1884,25 +1884,41 @@ export class WindowSync {
                     await new Promise((resolve) => setTimeout(resolve, delay));
                     if (this._destroyed) return;
                 }
-                const toRelay = [...new Set([...requested, ...names])];
-                // Only relay font-core when main actually resolved/hydrated at
-                // least one requested glyph; relaying font-core for deleted or
-                // absent glyphs triggers redundant full model rebuilds on
-                // linked windows.
-                let hasResolvedGlyph = names.length > 0;
-                if (requested.length && !hasResolvedGlyph) {
-                    let fallbackIdByName: Map<string, string> | null = null;
-                    hasResolvedGlyph = toRelay.some((name) => {
-                        const bridgeDocId =
-                            this._bridge.glyphDocumentIdForName?.(name);
-                        if (bridgeDocId?.startsWith('glyph:')) return true;
-                        fallbackIdByName ??= this._buildGlyphIdByNameMap();
-                        return fallbackIdByName.has(name);
-                    });
+                const isLocalSparseMain =
+                    window.fontManager?.isLocalSparseFont?.() === true;
+                if (isLocalSparseMain) {
+                    // LocalSparseHydrator already broadcast newly hydrated
+                    // shards (`names`) via `broadcastDocumentCatchUpBatch`, and
+                    // `font-core` already holds the complete local catalog.
+                    // Only relay requested glyphs that were already resident on
+                    // main (so the linked window receives them too).
+                    const alreadyBroadcast = new Set(names);
+                    const residentToRelay = requested.filter(
+                        (name) => !alreadyBroadcast.has(name)
+                    );
+                    if (residentToRelay.length)
+                        this._relayResidentGlyphs(residentToRelay);
+                } else {
+                    const toRelay = [...new Set([...requested, ...names])];
+                    // Only relay font-core when main actually resolved/hydrated at
+                    // least one requested glyph; relaying font-core for deleted or
+                    // absent glyphs triggers redundant full model rebuilds on
+                    // linked windows.
+                    let hasResolvedGlyph = names.length > 0;
+                    if (requested.length && !hasResolvedGlyph) {
+                        let fallbackIdByName: Map<string, string> | null = null;
+                        hasResolvedGlyph = toRelay.some((name) => {
+                            const bridgeDocId =
+                                this._bridge.glyphDocumentIdForName?.(name);
+                            if (bridgeDocId?.startsWith('glyph:')) return true;
+                            fallbackIdByName ??= this._buildGlyphIdByNameMap();
+                            return fallbackIdByName.has(name);
+                        });
+                    }
+                    if (requested.length && hasResolvedGlyph)
+                        this._relayFontCoreCatalog();
+                    this._relayResidentGlyphs(toRelay);
                 }
-                if (requested.length && hasResolvedGlyph)
-                    this._relayFontCoreCatalog();
-                this._relayResidentGlyphs(toRelay);
                 this._send({
                     type: 'hydration-result',
                     requestId: msg.requestId,
@@ -2332,8 +2348,7 @@ export class WindowSync {
         const isDeltaCatchUp =
             (
                 packet.collaborationMessage?.metadata as
-                    | Record<string, unknown>
-                    | undefined
+                    Record<string, unknown> | undefined
             )?.deltaCatchUp === true;
         if (
             (!isDeltaCatchUp &&
@@ -2483,8 +2498,7 @@ export class WindowSync {
                         const isDeltaCatchUp =
                             (
                                 packet.collaborationMessage?.metadata as
-                                    | Record<string, unknown>
-                                    | undefined
+                                    Record<string, unknown> | undefined
                             )?.deltaCatchUp === true;
                         if (
                             isDeltaCatchUp &&

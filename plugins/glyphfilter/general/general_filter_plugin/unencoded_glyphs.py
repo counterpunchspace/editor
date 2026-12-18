@@ -32,9 +32,6 @@ class UnencodedGlyphsFilter:
     def visible(self):
         return True
 
-    def is_candidate(self, glyph):
-        return not glyph.codepoints
-
     def classify_glyph(self, glyph):
         """Classify one glyph without a Unicode codepoint."""
-        return True
+        return not glyph.codepoints

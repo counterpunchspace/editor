@@ -126,7 +126,10 @@ async function computePreflights(): Promise<Preflights> {
     if (!font) {
         return result;
     }
-    if (window.fontManager?.isLocalSparseFont?.()) {
+    if (
+        window.fontManager?.usesLocalSparseHydration?.() ??
+        window.fontManager?.isLocalSparseFont?.()
+    ) {
         await window.fontManager.hydrateAllLocalGlyphs?.();
         if (window.currentFontModel !== font) {
             return result;
@@ -164,7 +167,10 @@ async function runConvertToCounterpunch(
     }
     const summary: ConvertSummary = {};
     try {
-        if (window.fontManager?.isLocalSparseFont?.()) {
+        if (
+            window.fontManager?.usesLocalSparseHydration?.() ??
+            window.fontManager?.isLocalSparseFont?.()
+        ) {
             await window.fontManager.hydrateAllLocalGlyphs?.();
         }
         if (selected.has('features')) {

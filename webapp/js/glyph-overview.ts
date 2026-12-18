@@ -1197,7 +1197,10 @@ class GlyphOverview extends GlyphOverviewView {
             return;
         }
         try {
-            if (window.fontManager?.isLocalSparseFont?.()) {
+            if (
+                window.fontManager?.usesLocalSparseHydration?.() ??
+                window.fontManager?.isLocalSparseFont?.()
+            ) {
                 await window.fontManager.ensureSparseHydration?.({
                     glyphNames: seedNames,
                     purpose: 'ui'
@@ -1303,7 +1306,8 @@ class GlyphOverview extends GlyphOverviewView {
                 window.fontManager?.currentFont?.sourcePlugin?.getId?.() ===
                 'cloud';
             const isLocalSparse =
-                window.fontManager?.isLocalSparseFont?.() === true;
+                (window.fontManager?.usesLocalSparseHydration?.() ??
+                    window.fontManager?.isLocalSparseFont?.()) === true;
             const canHydrate =
                 selectedNames.some((name) => this.needsSparseDownload(name)) &&
                 (isCloud || isLocalSparse);
@@ -1444,7 +1448,8 @@ class GlyphOverview extends GlyphOverviewView {
                 </div>`;
         };
         const isLocalSparse =
-            window.fontManager?.isLocalSparseFont?.() === true;
+            (window.fontManager?.usesLocalSparseHydration?.() ??
+                window.fontManager?.isLocalSparseFont?.()) === true;
         return `
             <div class="plugin-menu">
                 ${
@@ -2807,7 +2812,10 @@ class GlyphOverview extends GlyphOverviewView {
         }
         const trimmed = rawValue.trim();
         if (trimmed && !isPlainNumericInputValue(trimmed)) {
-            if (window.fontManager?.isLocalSparseFont?.()) {
+            if (
+                window.fontManager?.usesLocalSparseHydration?.() ??
+                window.fontManager?.isLocalSparseFont?.()
+            ) {
                 const missing =
                     window.patchSyncEngine?.listNonResidentMetricsKeyReferences?.(
                         trimmed

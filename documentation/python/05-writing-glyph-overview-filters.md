@@ -22,26 +22,6 @@ GROUP_ORDER = ["Error", "Warning", "Note"]
 
 `GROUP_ORDER` only sets the order. Each group still gets its name and color from what `classify_glyph(glyph)` returns.
 
-Use `is_candidate(glyph)` only for a cheap early rejection. The app calls it before `classify_glyph(glyph)`.
-
-```python
-EVENT_TYPES = ["glyph.anchors.changed"]
-
-def is_candidate(glyph):
-    return glyph.name.endswith(".sc")
-
-def classify_glyph(glyph):
-    if glyph.anchors:
-        return False
-    return {
-        "groups": [
-            {"name": "Unanchored small caps", "color": "orange"}
-        ]
-    }
-```
-
-`is_candidate()` does not need to predict the final answer. It only decides whether `classify_glyph()` is worth calling. A candidate may still return `None`. For a filter that finds glyphs without anchors, do not use a gate: both anchor-bearing and anchorless glyphs must be classified.
-
 `EVENT_TYPES` lists only glyph-content changes that can change this filter's answer. The app reclassifies the affected glyph after a matching committed edit. Do not subscribe to `glyph.created`, `glyph.deleted`, `glyph.renamed`, or `font.stations.changed`. The app always manages those. A filter that only looks at glyph names has no such events and uses `EVENT_TYPES = []`; it still updates when glyphs are added, renamed or removed. It also emits `glyph.compatibility.changed` only when a glyph's compatibility actually changes, so compatibility filters should subscribe to that targeted event.
 
 Supported event types:
@@ -62,7 +42,7 @@ Supported event types:
 - `glyph.metrics-key.changed` — A glyph- or drawing-level metrics key (LSB/RSB formula) changed.
 - `glyph.compatibility.changed` — `Glyph.isCompatible` toggled.
 
-The app scans all glyphs when a filter first loads, reloads, or is explicitly refreshed. After that, it updates only changed glyphs. Filters run read-only; they must not edit the font. Keep both functions small. Expensive whole-font searches, I/O, and asynchronous work do not belong here.
+The app scans all glyphs when a filter first loads, reloads, or is explicitly refreshed. After that, it updates only changed glyphs. Filters run read-only; they must not edit the font. Keep `classify_glyph()` small. Expensive whole-font searches, I/O, and asynchronous work do not belong here.
 
 When creating or editing a filter with Assistant, turn Assistant editing on, then let it draft into the Script Editor. After every buffer edit it should validate the document. The assistant does not run or save the filter file.
 

@@ -1,15 +1,19 @@
 const {
     PEN_DATA_KEY,
     GLYPHS_ATTR_KEY,
+    MAX_PEN_ANGLE_DEG,
+    snapPenTension,
+    estimateLocalInnerFoldLimit,
     toPlistSafePathPenData,
     readPathPenData,
     writePathPenDataToFormatSpecific,
     inferDefaultPenWidth,
     seedPenPointsForSkeleton,
-    findNearestSkeletonPoint,
+    findNearestSkeletonNode,
     computeOuterHandleDrag,
     computeCenterTripletShift,
     computePenThicknessAdjust,
+    computeInterpolatedNudgeHandles,
     remapPenPointsToSkeleton
 } = require('../js/pen-engine');
 
@@ -169,11 +173,11 @@ describe('pen-engine (compile-filter architecture)', () => {
             {
                 id: 'p0',
                 segmentIndex: 0,
-                t: 0.75,
+                t: 1,
                 leftWidth: 30,
                 rightWidth: 30,
                 angleDeg: 10,
-                lastPos: [0, 375]
+                lastPos: [0, 500]
             }
         ];
         const splitNodes = [
@@ -183,18 +187,56 @@ describe('pen-engine (compile-filter architecture)', () => {
         ];
         const remapped = remapPenPointsToSkeleton(oldPts, splitNodes, false);
         expect(remapped[0].segmentIndex).toBe(1);
-        expect(remapped[0].t).toBeCloseTo(0.5, 3);
+        expect(remapped[0].t).toBe(1);
     });
 
-    test('findNearestSkeletonPoint snaps softly to bare skeleton nodes', () => {
+    test('findNearestSkeletonNode matches only skeleton nodes and readPathPenData drops mid-segment points', () => {
         const nodes = [
             { x: 0, y: 0, nodetype: 'Move' },
             { x: 0, y: 500, nodetype: 'Line' }
         ];
-        const hit = findNearestSkeletonPoint(nodes, false, 3, 497, 10);
+        const hit = findNearestSkeletonNode(nodes, false, 3, 497, 10);
         expect(hit.segmentIndex).toBe(0);
         expect(hit.t).toBe(1);
         expect(hit.snappedNodeIndex).toBe(1);
+
+        // Mid-segment cursor beyond node radius returns null (no free pen points)
+        expect(findNearestSkeletonNode(nodes, false, 0, 250, 10)).toBeNull();
+
+        // readPathPenData strips stray mid-segment points from legacy files
+        const parsed = readPathPenData({
+            [PEN_DATA_KEY]: {
+                version: 1,
+                defaultWidth: 80,
+                penPoints: [
+                    {
+                        id: 'n0',
+                        segmentIndex: 0,
+                        t: 0,
+                        leftWidth: 40,
+                        rightWidth: 40,
+                        angleDeg: 0
+                    },
+                    {
+                        id: 'free',
+                        segmentIndex: 0,
+                        t: 0.4,
+                        leftWidth: 50,
+                        rightWidth: 50,
+                        angleDeg: 10
+                    },
+                    {
+                        id: 'n1',
+                        segmentIndex: 0,
+                        t: 1,
+                        leftWidth: 40,
+                        rightWidth: 40,
+                        angleDeg: 0
+                    }
+                ]
+            }
+        });
+        expect(parsed.penPoints.map((p) => p.id)).toEqual(['n0', 'n1']);
     });
 
     test('computePenThicknessAdjust adjusts X/Y width and angle around center', () => {
@@ -273,5 +315,106 @@ describe('pen-engine (compile-filter architecture)', () => {
         // Pure Y drag thickens Y component and rotates toward vertical
         const diagY = computePenThicknessAdjust(diag, 0, 40);
         expect(diagY.angleDeg).toBeGreaterThan(5);
+
+        // Terminal lockAngle preserves angleDeg while still adjusting thickness
+        const diagLocked = computePenThicknessAdjust(diag, 40, 0, {
+            lockAngle: true
+        });
+        expect(diagLocked.leftWidth + diagLocked.rightWidth).toBeCloseTo(
+            Math.hypot(140 * invSqrt2, 100 * invSqrt2),
+            4
+        );
+        expect(diagLocked.angleDeg).toBe(diag.angleDeg);
+    });
+
+    test('fences and detents: 60° angle cap, tension 1.00 snap, 50/50 center detent, and inner fold radius', () => {
+        expect(MAX_PEN_ANGLE_DEG).toBe(60);
+
+        expect(snapPenTension(1.02)).toEqual({
+            value: 1.0,
+            snappedToDefault: true
+        });
+        expect(snapPenTension(1.35)).toEqual({
+            value: 1.35,
+            snappedToDefault: false
+        });
+        expect(snapPenTension(9.0)).toEqual({
+            value: 2.5,
+            snappedToDefault: false
+        });
+
+        const handle = {
+            id: 'c',
+            segmentIndex: 0,
+            t: 0,
+            cx: 100,
+            cy: 100,
+            lx: 50,
+            ly: 100,
+            rx: 150,
+            ry: 100,
+            leftWidth: 50,
+            rightWidth: 50,
+            angleDeg: 0,
+            tensionIn: 1,
+            tensionOut: 1,
+            nx: -1,
+            ny: 0,
+            tx: 0,
+            ty: 1
+        };
+        const nearCenter = computeCenterTripletShift(handle, 101.5, 100);
+        expect(nearCenter.snappedCenter).toBe(true);
+        expect(nearCenter.leftWidth).toBeCloseTo(50, 4);
+        expect(nearCenter.rightWidth).toBeCloseTo(50, 4);
+
+        const offCenter = computeCenterTripletShift(handle, 120, 100);
+        expect(offCenter.snappedCenter).toBe(false);
+        expect(offCenter.leftWidth).toBeCloseTo(70, 4);
+        expect(offCenter.rightWidth).toBeCloseTo(30, 4);
+
+        // Quarter circle of radius ~100 curving left (CCW)
+        const k = 55.228;
+        const arc = [
+            { x: 100, y: 0, nodetype: 'Line' },
+            { x: 100, y: k, nodetype: 'OffCurve' },
+            { x: k, y: 100, nodetype: 'OffCurve' },
+            { x: 0, y: 100, nodetype: 'Curve' }
+        ];
+        const fold = estimateLocalInnerFoldLimit(arc, false, 0, 0.5);
+        expect(fold).not.toBeNull();
+        expect(fold.side).toBe('left');
+        expect(fold.radius).toBeGreaterThan(95);
+        expect(fold.radius).toBeLessThan(105);
+    });
+
+    test('computeInterpolatedNudgeHandles scales adjacent handles proportionally while preserving axis and G1', () => {
+        const seg = {
+            anchor: { x: 100, y: 0, smooth: true },
+            nearIndex: 2,
+            nearStart: { x: 145, y: 100 },
+            farIndex: 1,
+            farStart: { x: 100, y: 55 }
+        };
+        const movingStart = { x: 200, y: 100, smooth: true };
+
+        // Vertical move +20 scales vertical far handle 55 -> 66 and keeps near handle strictly horizontal
+        const vMove = computeInterpolatedNudgeHandles(seg, movingStart, 0, 20);
+        expect(vMove.near.x).toBeCloseTo(145, 4);
+        expect(vMove.near.y).toBeCloseTo(120, 4);
+        expect(vMove.far.x).toBeCloseTo(100, 4);
+        expect(vMove.far.y).toBeCloseTo(66, 4);
+
+        // Horizontal move +20 scales horizontal near handle 55 -> 66 (x = 220 - 66 = 154) and keeps far vertical
+        const hMove = computeInterpolatedNudgeHandles(seg, movingStart, 20, 0);
+        expect(hMove.near.x).toBeCloseTo(154, 4);
+        expect(hMove.near.y).toBeCloseTo(100, 4);
+        expect(hMove.far.x).toBeCloseTo(100, 4);
+        expect(hMove.far.y).toBeCloseTo(55, 4);
+
+        // Zero displacement returns exact original coordinates
+        const zero = computeInterpolatedNudgeHandles(seg, movingStart, 0, 0);
+        expect(zero.near).toEqual({ x: 145, y: 100 });
+        expect(zero.far).toEqual({ x: 100, y: 55 });
     });
 });

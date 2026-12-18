@@ -168,6 +168,7 @@ type BinaryFontWorkerState = {
 type BinaryFontManagerState = {
     workerCacheUpdatePromise?: Promise<void> | null;
     isLocalSparseFont?: () => boolean;
+    usesLocalSparseHydration?: () => boolean;
     hydrateAllLocalGlyphs?: () => Promise<void>;
     buildWorkerSeedYjsState?: () => Uint8Array | null;
     buildWorkerSeedDocumentSet?: () => Array<{
@@ -839,7 +840,10 @@ async function prepareBinaryFontAnalysisWorker(
     };
     if (await awaitStableAndCheckReady()) return;
 
-    if (fontManager.isLocalSparseFont?.()) {
+    if (
+        fontManager.usesLocalSparseHydration?.() ??
+        fontManager.isLocalSparseFont?.()
+    ) {
         const fontBeforeHydration = fontManager.currentFont;
         await fontManager.hydrateAllLocalGlyphs?.();
         if (

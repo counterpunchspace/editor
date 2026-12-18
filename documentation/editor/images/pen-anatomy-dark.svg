@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 365" width="860" height="365" role="img" aria-label="Anatomy of a Counterpunch pen path showing skeleton nodes, outer diamond pen handles, tension rails, and sparse node inheritance">
+<rect x="12" y="12" width="430" height="340" rx="12" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+<text x="32" y="42" fill="#e6edf3" font-size="15" font-weight="700" font-family="Inter, 'Helvetica Neue', Arial, system-ui, sans-serif">Anatomy of a pen path</text>
+<text x="32" y="61" fill="#9198a1" font-size="11.5" font-family="Inter, 'Helvetica Neue', Arial, system-ui, sans-serif">Pen points sit on skeleton nodes and set width, tilt, and tension.</text>
+<path d="M 96 260 C 116 112 192 88 270 88 C 354 88 398 144 398 280 L 338 280 C 338 180 312 148 260 148 C 204 148 148 166 134 270 Z" fill="rgba(230, 237, 243, 0.12)" stroke="#e6edf3" stroke-width="1.8" stroke-linejoin="round"/>
+<path d="M 115 265 C 132 140 198 118 265 118 C 332 118 368 162 368 280" fill="none" stroke="#4493f8" stroke-width="2" stroke-linecap="round"/>
+<line x1="198" y1="118" x2="332" y2="118" stroke="#6e7681" stroke-width="1.2"/>
+<circle cx="198" cy="118" r="3.2" fill="#0d1117" stroke="#6e7681" stroke-width="1.4"/>
+<circle cx="332" cy="118" r="3.2" fill="#0d1117" stroke="#6e7681" stroke-width="1.4"/>
+<line x1="210" y1="118" x2="320" y2="118" stroke="#a78bfa" stroke-width="2.4" stroke-linecap="round" opacity="0.55"/>
+<line x1="233" y1="113" x2="233" y2="123" stroke="#a78bfa" stroke-width="1.5"/>
+<line x1="297" y1="113" x2="297" y2="123" stroke="#a78bfa" stroke-width="1.5"/>
+<circle cx="222" cy="118" r="4.8" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="297" cy="118" r="4.8" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5"/>
+<line x1="96" y1="260" x2="134" y2="270" stroke="#4493f8" stroke-width="1.6" stroke-dasharray="4 3"/>
+<line x1="270" y1="88" x2="260" y2="148" stroke="#4493f8" stroke-width="1.6" stroke-dasharray="4 3"/>
+<line x1="338" y1="280" x2="398" y2="280" stroke="#4493f8" stroke-width="1.6" stroke-dasharray="4 3"/>
+<polygon points="96.0,254.5 101.5,260.0 96.0,265.5 90.5,260.0" fill="#0d1117" stroke="#4493f8" stroke-width="1.8"/>
+<polygon points="134.0,264.5 139.5,270.0 134.0,275.5 128.5,270.0" fill="#0d1117" stroke="#4493f8" stroke-width="1.8"/>
+<polygon points="270.0,81.8 276.2,88.0 270.0,94.2 263.8,88.0" fill="#4493f8" stroke="#0d1117" stroke-width="1.6"/>
+<polygon points="260.0,141.8 266.2,148.0 260.0,154.2 253.8,148.0" fill="#4493f8" stroke="#0d1117" stroke-width="1.6"/>
+<polygon points="338.0,274.5 343.5,280.0 338.0,285.5 332.5,280.0" fill="#0d1117" stroke="#4493f8" stroke-width="1.8"/>
+<polygon points="398.0,274.5 403.5,280.0 398.0,285.5 392.5,280.0" fill="#0d1117" stroke="#4493f8" stroke-width="1.8"/>
+<rect x="110.5" y="260.5" width="9" height="9" fill="#0d1117" stroke="#4493f8" stroke-width="2"/>
+<circle cx="265" cy="118" r="5.5" fill="#0d1117" stroke="#4493f8" stroke-width="2.2"/>
+<circle cx="265" cy="118" r="2.2" fill="#4493f8"/>
+<rect x="363.5" y="275.5" width="9" height="9" fill="#0d1117" stroke="#4493f8" stroke-width="2"/>
+<line x1="277" y1="86" x2="314" y2="76" stroke="#6e7681" stroke-width="1"/>
+<text x="319" y="80" fill="#4493f8" font-size="11.5" font-weight="600" font-family="Inter, 'Helvetica Neue', Arial, system-ui, sans-serif">Pen handle</text>
+<line x1="224" y1="125" x2="246" y2="196" stroke="#6e7681" stroke-width="1"/>
+<text x="248" y="211" fill="#a78bfa" font-size="11.5" font-weight="600" text-anchor="middle" font-family="Inter, 'Helvetica Neue', Arial, system-ui, sans-serif">Tension knob</text>
+<text x="248" y="226" fill="#9198a1" font-size="10.5" text-anchor="middle" font-family="Inter, 'Helvetica Neue', Arial, system-ui, sans-serif">(on rail with 1.00 notch)</text>
+<line x1="115" y1="275" x2="115" y2="305" stroke="#6e7681" stroke-width="1"/>
+<text x="115" y="319" fill="#e6edf3" font-size="11.5" font-weight="600" text-anchor="middle" font-family="Inter, 'Helvetica Neue', Arial, system-ui, sans-serif">Skeleton node</text>
+<text x="115" y="333" fill="#9198a1" font-size="10.5" text-anchor="middle" font-family="Inter, 'Helvetica Neue', Arial, system-ui, sans-serif">(editable as usual)</text>
+<line x1="398" y1="286" x2="386" y2="305" stroke="#6e7681" stroke-width="1"/>
+<text x="368" y="319" fill="#e6edf3" font-size="11.5" font-weight="600" text-anchor="middle" font-family="Inter, 'Helvetica Neue', Arial, system-ui, sans-serif">Compiled outline</text>
+<text x="368" y="333" fill="#9198a1" font-size="10.5" text-anchor="middle" font-family="Inter, 'Helvetica Neue', Arial, system-ui, sans-serif">(live preview &amp; export)</text>
+<rect x="456" y="12" width="392" height="340" rx="12" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+<text x="476" y="42" fill="#e6edf3" font-size="15" font-weight="700" font-family="Inter, 'Helvetica Neue', Arial, system-ui, sans-serif">Optional on interior nodes</text>
+<text x="476" y="61" fill="#9198a1" font-size="12" font-family="Inter, 'Helvetica Neue', Arial, system-ui, sans-serif">Delete an interior pen point to inherit smoothly from neighbors.</text>
+<g transform="translate(422, 0)">
+<path d="M 96 260 C 116 112 192 88 270 88 C 354 88 398 144 398 280 L 338 280 C 338 180 312 148 260 148 C 204 148 148 166 134 270 Z" fill="rgba(230, 237, 243, 0.12)" stroke="#e6edf3" stroke-width="1.8" stroke-linejoin="round"/>
+<path d="M 115 265 C 132 140 198 118 265 118 C 332 118 368 162 368 280" fill="none" stroke="#4493f8" stroke-width="2" stroke-linecap="round"/>
+<line x1="96" y1="260" x2="134" y2="270" stroke="#4493f8" stroke-width="1.6" stroke-dasharray="4 3"/>
+<line x1="338" y1="280" x2="398" y2="280" stroke="#4493f8" stroke-width="1.6" stroke-dasharray="4 3"/>
+<polygon points="96.0,254.5 101.5,260.0 96.0,265.5 90.5,260.0" fill="#0d1117" stroke="#4493f8" stroke-width="1.8"/>
+<polygon points="134.0,264.5 139.5,270.0 134.0,275.5 128.5,270.0" fill="#0d1117" stroke="#4493f8" stroke-width="1.8"/>
+<polygon points="338.0,274.5 343.5,280.0 338.0,285.5 332.5,280.0" fill="#0d1117" stroke="#4493f8" stroke-width="1.8"/>
+<polygon points="398.0,274.5 403.5,280.0 398.0,285.5 392.5,280.0" fill="#0d1117" stroke="#4493f8" stroke-width="1.8"/>
+<line x1="270" y1="88" x2="260" y2="148" stroke="#6e7681" stroke-width="1.3" stroke-dasharray="2 4" opacity="0.7"/>
+<circle cx="265" cy="118" r="5.5" fill="#0d1117" stroke="#6e7681" stroke-width="2"/>
+<rect x="110.5" y="260.5" width="9" height="9" fill="#0d1117" stroke="#4493f8" stroke-width="2"/>
+<rect x="363.5" y="275.5" width="9" height="9" fill="#0d1117" stroke="#4493f8" stroke-width="2"/>
+<line x1="265" y1="126" x2="225" y2="195" stroke="#6e7681" stroke-width="1"/>
+<text x="225" y="210" fill="#e6edf3" font-size="11.5" font-weight="600" text-anchor="middle" font-family="Inter, 'Helvetica Neue', Arial, system-ui, sans-serif">Bare skeleton node</text>
+<text x="225" y="225" fill="#9198a1" font-size="10.5" text-anchor="middle" font-family="Inter, 'Helvetica Neue', Arial, system-ui, sans-serif">Inherits width &amp; angle</text>
+<text x="225" y="240" fill="#9198a1" font-size="10.5" text-anchor="middle" font-family="Inter, 'Helvetica Neue', Arial, system-ui, sans-serif">Shift+Cmd+Click to restore</text>
+</g>
+<text x="476" y="325" fill="#3fb950" font-size="11.5" font-weight="600" font-family="Inter, 'Helvetica Neue', Arial, system-ui, sans-serif">✓ Always variable-font compatible</text>
+<text x="476" y="340" fill="#9198a1" font-size="10.8" font-family="Inter, 'Helvetica Neue', Arial, system-ui, sans-serif">Outline node count depends only on the skeleton.</text>
+</svg>

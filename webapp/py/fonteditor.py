@@ -593,15 +593,14 @@ def _cp_get_host_object():
     return js.window if hasattr(js, 'window') and type(js.window) is not pyodide.ffi.JsNull else js.self
 
 
-def _cp_classify_filter_glyphs(glyphs, classify_fn, candidate_fn=None):
+def _cp_classify_filter_glyphs(glyphs, classify_fn):
     if not callable(classify_fn): raise ValueError('Missing classify_glyph(glyph).')
     results = {}
     for glyph in glyphs:
         wrapped = _as_model_proxy(glyph)
         name = getattr(wrapped, 'name', None)
         if not name: continue
-        name = str(name)
-        results[name] = False if (candidate_fn is not None and candidate_fn(wrapped) is False) else classify_fn(wrapped)
+        results[str(name)] = classify_fn(wrapped)
     return results
 
 

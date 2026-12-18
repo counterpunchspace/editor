@@ -3156,7 +3156,8 @@ class GlyphCanvas {
                     if (
                         targetGlyphName &&
                         targetGlyphName !== 'undefined' &&
-                        window.fontManager?.isLocalSparseFont?.() &&
+                        (window.fontManager?.usesLocalSparseHydration?.() ??
+                            window.fontManager?.isLocalSparseFont?.()) &&
                         (!window.currentFontModel?.findGlyph?.(
                             targetGlyphName
                         ) ||
@@ -7058,7 +7059,10 @@ class GlyphCanvas {
         if (flushPromise) await flushPromise;
         const trimmedValue = value.trim();
         if (trimmedValue && !isPlainNumericInputValue(trimmedValue)) {
-            if (window.fontManager?.isLocalSparseFont?.()) {
+            if (
+                window.fontManager?.usesLocalSparseHydration?.() ??
+                window.fontManager?.isLocalSparseFont?.()
+            ) {
                 const missing =
                     window.patchSyncEngine?.listNonResidentMetricsKeyReferences?.(
                         trimmedValue
@@ -8291,15 +8295,20 @@ class GlyphCanvas {
                 isRTL
             ) ?? [];
         if (blockers.length === 0) return false;
+        const usesLocalSparse =
+            window.fontManager?.usesLocalSparseHydration?.() ??
+            window.fontManager?.isLocalSparseFont?.() ??
+            false;
         if (
             typeof window.fontManager?.ensureSparseHydration === 'function' &&
-            !window.fontManager?.isLocalSparseFont?.()
+            !usesLocalSparse
         ) {
             await window.fontManager.ensureSparseHydration({
                 glyphNames: blockers,
                 purpose: 'ui'
             });
         } else if (
+            usesLocalSparse &&
             typeof window.fontManager?.ensureLocalGlyphsHydrated === 'function'
         ) {
             await window.fontManager.ensureLocalGlyphsHydrated(blockers);
@@ -8309,7 +8318,8 @@ class GlyphCanvas {
     private async nudgeTextModeKerningValue(delta: number): Promise<void> {
         let context = this.getCurrentTextModeKerningContext();
         if (
-            window.fontManager?.isLocalSparseFont?.() &&
+            (window.fontManager?.usesLocalSparseHydration?.() ??
+                window.fontManager?.isLocalSparseFont?.()) &&
             context.firstGlyphName &&
             context.secondGlyphName &&
             (!window.currentFontModel?.findGlyph?.(context.firstGlyphName) ||
@@ -8652,14 +8662,16 @@ class GlyphCanvas {
             }
             return;
         }
-        const blockers = window.fontManager?.isLocalSparseFont?.()
-            ? (window.patchSyncEngine?.listSparseKerningWriteBlockers?.(
-                  session.station.id || '',
-                  session.firstKey,
-                  session.secondKey,
-                  session.isRTL
-              ) ?? [])
-            : [];
+        const blockers =
+            (window.fontManager?.usesLocalSparseHydration?.() ??
+            window.fontManager?.isLocalSparseFont?.())
+                ? (window.patchSyncEngine?.listSparseKerningWriteBlockers?.(
+                      session.station.id || '',
+                      session.firstKey,
+                      session.secondKey,
+                      session.isRTL
+                  ) ?? [])
+                : [];
         if (
             blockers.length > 0 &&
             window.fontManager?.ensureLocalGlyphsHydrated

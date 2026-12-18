@@ -452,7 +452,14 @@ const otField = (
     placeholder: string,
     helperText: string,
     extra?: Pick<CustomOTFieldConfig, 'exactLength' | 'bits'>
-): CustomOTFieldConfig => ({ key, label, kind, placeholder, helperText, ...extra });
+): CustomOTFieldConfig => ({
+    key,
+    label,
+    kind,
+    placeholder,
+    helperText,
+    ...extra
+});
 
 // Name IDs and fallbacks follow babelfont's fontir bridge
 // (convertors/fontir/static_metadata.rs) and fontir's NameBuilder.
@@ -681,12 +688,36 @@ const CUSTOM_OT_GROUPS: CustomOTGroupConfig[] = [
             'Leave all six empty to have the compiler compute them from the encoded characters. If you set any Unicode range, all four are used and empty ones count as 0; the same applies to the two code page ranges.',
         fields: (
             [
-                ['os2_unicode_range1', 'Unicode Range 1', 'ulUnicodeRange1, bits 0–31.'],
-                ['os2_unicode_range2', 'Unicode Range 2', 'ulUnicodeRange2, bits 32–63.'],
-                ['os2_unicode_range3', 'Unicode Range 3', 'ulUnicodeRange3, bits 64–95.'],
-                ['os2_unicode_range4', 'Unicode Range 4', 'ulUnicodeRange4, bits 96–127.'],
-                ['os2_code_page_range1', 'Code Page Range 1', 'ulCodePageRange1, bits 0–31.'],
-                ['os2_code_page_range2', 'Code Page Range 2', 'ulCodePageRange2, bits 32–63.']
+                [
+                    'os2_unicode_range1',
+                    'Unicode Range 1',
+                    'ulUnicodeRange1, bits 0–31.'
+                ],
+                [
+                    'os2_unicode_range2',
+                    'Unicode Range 2',
+                    'ulUnicodeRange2, bits 32–63.'
+                ],
+                [
+                    'os2_unicode_range3',
+                    'Unicode Range 3',
+                    'ulUnicodeRange3, bits 64–95.'
+                ],
+                [
+                    'os2_unicode_range4',
+                    'Unicode Range 4',
+                    'ulUnicodeRange4, bits 96–127.'
+                ],
+                [
+                    'os2_code_page_range1',
+                    'Code Page Range 1',
+                    'ulCodePageRange1, bits 0–31.'
+                ],
+                [
+                    'os2_code_page_range2',
+                    'Code Page Range 2',
+                    'ulCodePageRange2, bits 32–63.'
+                ]
             ] as const
         ).map(([key, label, helper]) =>
             otField(key, label, 'integer', 'Computed', helper)
@@ -698,12 +729,42 @@ const CUSTOM_OT_GROUPS: CustomOTGroupConfig[] = [
             'The compiler writes TrueType outlines only, with no CFF table, so these values have no effect on the compiled font. They stay in the source and in UFO files.',
         fields: (
             [
-                ['cff_blue_values', 'BlueValues', '-15, 0, 500, 515, 700, 715', 'Alignment zones as bottom and top pairs, separated by commas.'],
-                ['cff_other_blues', 'OtherBlues', '-250, -235', 'More zones below the baseline, in pairs.'],
-                ['cff_family_blues', 'FamilyBlues', '0, 15, 500, 515', 'Zones shared by the family, in pairs.'],
-                ['cff_family_other_blues', 'FamilyOtherBlues', '-250, -235', 'Zones below the baseline shared by the family, in pairs.'],
-                ['cff_stem_snap_h', 'StemSnapH', '80, 120', 'Common horizontal stem thicknesses.'],
-                ['cff_stem_snap_v', 'StemSnapV', '80, 120', 'Common vertical stem thicknesses.']
+                [
+                    'cff_blue_values',
+                    'BlueValues',
+                    '-15, 0, 500, 515, 700, 715',
+                    'Alignment zones as bottom and top pairs, separated by commas.'
+                ],
+                [
+                    'cff_other_blues',
+                    'OtherBlues',
+                    '-250, -235',
+                    'More zones below the baseline, in pairs.'
+                ],
+                [
+                    'cff_family_blues',
+                    'FamilyBlues',
+                    '0, 15, 500, 515',
+                    'Zones shared by the family, in pairs.'
+                ],
+                [
+                    'cff_family_other_blues',
+                    'FamilyOtherBlues',
+                    '-250, -235',
+                    'Zones below the baseline shared by the family, in pairs.'
+                ],
+                [
+                    'cff_stem_snap_h',
+                    'StemSnapH',
+                    '80, 120',
+                    'Common horizontal stem thicknesses.'
+                ],
+                [
+                    'cff_stem_snap_v',
+                    'StemSnapV',
+                    '80, 120',
+                    'Common vertical stem thicknesses.'
+                ]
             ] as const
         ).map(([key, label, placeholder, helper]) =>
             otField(key, label, 'number-list', placeholder, helper)
@@ -6677,7 +6738,11 @@ class FontInfoManager {
         }
     }
     private hydrateLocalSparseFontIfNeeded(): Promise<boolean> | null {
-        if (!window.fontManager?.isLocalSparseFont?.()) return null;
+        if (!(
+            window.fontManager?.usesLocalSparseHydration?.() ??
+            window.fontManager?.isLocalSparseFont?.()
+        ))
+            return null;
         const fontBefore = window.currentFontModel;
         return Promise.resolve(
             window.fontManager.hydrateAllLocalGlyphs?.()

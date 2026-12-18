@@ -1168,17 +1168,17 @@ document.addEventListener('DOMContentLoaded', () => {
         };
 
         try {
-            if (
-                isLinkedPeerSnapshotSearch(window.location.search) &&
-                pluginId &&
-                fontPath
-            ) {
-                const plugin = pluginRegistry.get(pluginId);
+            if (isLinkedPeerSnapshotSearch(window.location.search)) {
+                const plugin = pluginId
+                    ? (pluginRegistry.get(pluginId) ?? null)
+                    : (pluginRegistry.get('disk') ??
+                      pluginRegistry.get('memory') ??
+                      null);
                 window.dispatchEvent(
                     new CustomEvent('linkedWindowPeerOpen', {
                         detail: {
-                            path: fontPath,
-                            sourcePlugin: plugin ?? null
+                            path: fontPath || 'untitled.babelfont',
+                            sourcePlugin: plugin
                         }
                     })
                 );
