@@ -31569,7 +31569,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 const mTension =
                                     p?.format_specific?.['com.counterpunch.pen']
                                         ?.penPoints?.[1]?.tensionIn ?? null;
-                                oe?.deactivate?.();
+                                gc?.exitGlyphEditMode?.();
                                 return {
                                     mTension,
                                     exitSelectedSize:
