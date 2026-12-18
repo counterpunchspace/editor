@@ -20735,10 +20735,17 @@ test.describe('cloud collaboration fuzz', () => {
                             if (aDocId) {
                                 bridge?.ensureGlyphDocumentLoaded?.(aDocId);
                             }
+                            const fm = w.fontManager;
+                            const origGetActiveEditorGlyphName =
+                                fm?.getActiveEditorGlyphName;
                             const origGetCurrentGlyphName =
                                 gc?.getCurrentGlyphName;
                             let aKindAfterEvict: string | null = null;
                             let capturedSubsetDocIds: string[] = [];
+                            if (fm) {
+                                fm.getActiveEditorGlyphName = () =>
+                                    'a.feaVar.0';
+                            }
                             if (gc) {
                                 gc.getCurrentGlyphName = () => 'a.feaVar.0';
                             }
@@ -20761,6 +20768,10 @@ test.describe('cloud collaboration fuzz', () => {
                                     });
                                 }
                             } finally {
+                                if (fm) {
+                                    fm.getActiveEditorGlyphName =
+                                        origGetActiveEditorGlyphName;
+                                }
                                 if (gc) {
                                     gc.getCurrentGlyphName =
                                         origGetCurrentGlyphName;
