@@ -33460,7 +33460,13 @@ test.describe('cloud collaboration fuzz', () => {
                 expect(
                     (pySnap4c as any)?.snapshot?.crossAxisMappings,
                     'FH-107 (CT-110): pyPeer observes cross_axis_mappings'
-                ).toEqual([{ input: { wght: 400 }, output: { wght: 400 } }]);
+                ).toEqual([
+                    {
+                        description: null,
+                        input: { wght: 400 },
+                        output: { wght: 400 }
+                    }
+                ]);
             }
 
             // FG-1 (CC-1): concurrent os2_panose writes from M and offline O2
