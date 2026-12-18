@@ -7018,6 +7018,7 @@ class GlyphCanvas {
         return (
             this.outlineEditor.selectedPoints.length > 0 ||
             this.outlineEditor.selectedPenPoint !== null ||
+            this.outlineEditor.selectedPenPointIds.size > 0 ||
             this.outlineEditor.selectedAnchors.length > 0 ||
             this.outlineEditor.selectedGuideHandle !== null
         );
@@ -9410,6 +9411,112 @@ class GlyphCanvas {
             this.canvas?.focus();
         });
         row.appendChild(checkbox);
+
+        const tensionState =
+            this.outlineEditor.getSelectedPenPointTensionState();
+        if (tensionState.count > 0) {
+            const makeTensionField = (
+                labelText: string,
+                field: string,
+                value: number | null,
+                enabled: boolean,
+                title: string,
+                side: 'in' | 'out'
+            ): HTMLDivElement => {
+                const wrap = createCanvasEl('div', 'glyph-path-stroke-num');
+                const lbl = createCanvasEl(
+                    'span',
+                    'glyph-path-stroke-num-label',
+                    labelText
+                );
+                lbl.title = title;
+                const input = document.createElement('input');
+                input.type = 'text';
+                input.inputMode = 'decimal';
+                input.className = 'glyph-property-input';
+                input.dataset.propertyField = field;
+                input.title = title;
+                input.style.width = '42px';
+                input.disabled = !enabled;
+                input.value = enabled && value !== null ? value.toFixed(2) : '';
+                input.placeholder = enabled ? '—' : '';
+
+                const commitValue = (raw: string): void => {
+                    const parsed = Number.parseFloat(raw);
+                    if (!Number.isFinite(parsed)) {
+                        input.value =
+                            enabled && value !== null ? value.toFixed(2) : '';
+                        return;
+                    }
+                    void this.outlineEditor.setSelectedPenPointTension(
+                        side,
+                        parsed
+                    );
+                };
+
+                input.addEventListener('keydown', (e: KeyboardEvent) => {
+                    if (e.key === 'Enter') {
+                        e.preventDefault();
+                        commitValue(input.value);
+                        this.canvas?.focus();
+                    } else if (e.key === 'Escape') {
+                        e.preventDefault();
+                        input.value =
+                            enabled && value !== null ? value.toFixed(2) : '';
+                        this.canvas?.focus();
+                    } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+                        e.preventDefault();
+                        const step = e.shiftKey ? 0.2 : 0.05;
+                        const cur = Number.parseFloat(input.value);
+                        const base = Number.isFinite(cur)
+                            ? cur
+                            : (value ?? 1.0);
+                        const next =
+                            Math.round(
+                                (base + (e.key === 'ArrowUp' ? step : -step)) *
+                                    100
+                            ) / 100;
+                        const clamped = Math.max(0.2, Math.min(2.5, next));
+                        input.value = clamped.toFixed(2);
+                        void this.outlineEditor.setSelectedPenPointTension(
+                            side,
+                            clamped
+                        );
+                    }
+                });
+                input.addEventListener('change', () => {
+                    commitValue(input.value);
+                });
+
+                wrap.appendChild(lbl);
+                wrap.appendChild(input);
+                return wrap;
+            };
+
+            const sep = createCanvasEl('span', 'glyph-path-stroke-sep');
+            row.appendChild(sep);
+            row.appendChild(
+                makeTensionField(
+                    'In',
+                    'pen-tension-in',
+                    tensionState.tensionIn,
+                    tensionState.hasIn,
+                    'Incoming curve tension (0.20–2.50, default 1.00)',
+                    'in'
+                )
+            );
+            row.appendChild(
+                makeTensionField(
+                    'Out',
+                    'pen-tension-out',
+                    tensionState.tensionOut,
+                    tensionState.hasOut,
+                    'Outgoing curve tension (0.20–2.50, default 1.00)',
+                    'out'
+                )
+            );
+        }
+
         cell.appendChild(row);
         return cell;
     }
@@ -10037,8 +10144,7 @@ class GlyphCanvas {
                     label: 'H',
                     field: 'pen-point-height',
                     value: curH,
-                    placeholder:
-                        curW !== null ? String(Math.round(curW)) : '—',
+                    placeholder: curW !== null ? String(Math.round(curW)) : '—',
                     title: 'Pen point height (empty inherits width)',
                     min: 1,
                     max: null,
@@ -10425,6 +10531,19 @@ class GlyphCanvas {
                 selectedPathIndexSet.add(
                     this.outlineEditor.selectedPenPoint.contourIndex
                 );
+            }
+            if (
+                currentDrawing &&
+                this.outlineEditor.selectedPenPointIds.size > 0
+            ) {
+                for (const key of this.outlineEditor.selectedPenPointIds) {
+                    const sep = key.indexOf(':');
+                    if (sep <= 0) continue;
+                    const ci = Number(key.slice(0, sep));
+                    if (currentDrawing.shapes?.[ci]?.isPath?.()) {
+                        selectedPathIndexSet.add(ci);
+                    }
+                }
             }
             const selectedPathIndexes = [...selectedPathIndexSet];
             if (
@@ -12695,7 +12814,8 @@ function setupFontLoadingListener() {
                                 gc.outlineEditor.clearPendingLiveOutlineAdvanceSync();
                             gc.requestRepaintAfterCompile({
                                 immediate:
-                                    isLivePreview || !gc.shouldDeferCanvasPaint()
+                                    isLivePreview ||
+                                    !gc.shouldDeferCanvasPaint()
                             });
                             if (isLivePreview)
                                 gc.outlineEditor.markLiveOutlinePreviewPresented();

@@ -20,6 +20,8 @@ import {
     type PenEvaluatedHandle,
     evaluatePenPath,
     expandPenPathContours,
+    extractSkeletonSegments,
+    getPenTensionKnobPositions,
     readPathPenData,
     resolveEffectivePenPoints
 } from '../pen-engine';
@@ -2826,8 +2828,13 @@ export class GlyphCanvasRenderer {
             diamondFill: string;
             invScale: number;
             isSelected: boolean;
-            hotPart: 'center' | 'left' | 'right' | null;
+            hotPart:
+                'center' | 'left' | 'right' | 'tensionIn' | 'tensionOut' | null;
             isPreview?: boolean;
+            closed?: boolean;
+            segmentCount?: number;
+            isDarkTheme?: boolean;
+            showTensionKnobs?: boolean;
         }
     ): void {
         const {
@@ -2837,7 +2844,11 @@ export class GlyphCanvasRenderer {
             invScale,
             isSelected,
             hotPart,
-            isPreview
+            isPreview,
+            closed = false,
+            segmentCount = 0,
+            isDarkTheme = false,
+            showTensionKnobs = false
         } = options;
         const isActive = isSelected || hotPart !== null || Boolean(isPreview);
         const diamondRadius = 4.25 * invScale;
@@ -2898,6 +2909,53 @@ export class GlyphCanvasRenderer {
             this.ctx.stroke();
         }
 
+        // Incoming / outgoing tension knobs along the skeleton tangent
+        const hasModifiedTension =
+            Math.abs((h.tensionIn ?? 1) - 1) > 0.01 ||
+            Math.abs((h.tensionOut ?? 1) - 1) > 0.01;
+        if (
+            !isPreview &&
+            segmentCount > 0 &&
+            (showTensionKnobs ||
+                isSelected ||
+                hotPart === 'tensionIn' ||
+                hotPart === 'tensionOut' ||
+                hasModifiedTension)
+        ) {
+            const { inKnob, outKnob } = getPenTensionKnobPositions(
+                h,
+                closed,
+                segmentCount,
+                invScale
+            );
+            const tensionColor = isDarkTheme ? '#a78bfa' : '#7c3aed';
+            const knobR = 3.1 * invScale;
+            for (const [part, knob] of [
+                ['tensionIn', inKnob],
+                ['tensionOut', outKnob]
+            ] as const) {
+                if (!knob) continue;
+                const isHot = hotPart === part;
+                const r = isHot ? knobR * 1.3 : knobR;
+                this.ctx.beginPath();
+                this.ctx.moveTo(h.cx, h.cy);
+                this.ctx.lineTo(knob.x, knob.y);
+                this.ctx.strokeStyle = tensionColor;
+                this.ctx.globalAlpha = isHot || isSelected ? 0.85 : 0.45;
+                this.ctx.lineWidth = (isHot ? 1.3 : 0.95) * invScale;
+                this.ctx.stroke();
+
+                this.ctx.beginPath();
+                this.ctx.arc(knob.x, knob.y, r, 0, Math.PI * 2);
+                this.ctx.globalAlpha = isHot || isSelected ? 1 : 0.7;
+                this.ctx.fillStyle = isHot ? tensionColor : diamondFill;
+                this.ctx.fill();
+                this.ctx.strokeStyle = tensionColor;
+                this.ctx.lineWidth = 1.25 * invScale;
+                this.ctx.stroke();
+            }
+        }
+
         this.ctx.restore();
     }
     private drawPenPathHandles(
@@ -2942,10 +3000,34 @@ export class GlyphCanvasRenderer {
                 activePoints,
                 penData.defaultWidth
             );
+            this.drawPenDevCurvatureCombs(
+                nodes as any,
+                closed,
+                evalRes.contours,
+                isDarkTheme,
+                invScale
+            );
+            this.drawPenExpandedOutlineHandles(
+                evalRes.contours,
+                isDarkTheme,
+                invScale
+            );
+            const segCount = extractSkeletonSegments(
+                nodes as any,
+                closed
+            ).length;
+            const penModifierHeld =
+                editor.shiftKeyPressed && editor.cmdKeyPressed;
             for (const h of evalRes.handles) {
                 const key = `${ci}:${h.id}`;
                 const isSelected = editor.selectedPenPointIds.has(key);
-                let hotPart: 'center' | 'left' | 'right' | null = null;
+                let hotPart:
+                    | 'center'
+                    | 'left'
+                    | 'right'
+                    | 'tensionIn'
+                    | 'tensionOut'
+                    | null = null;
                 if (
                     dragging &&
                     dragging.contourIndex === ci &&
@@ -2965,7 +3047,11 @@ export class GlyphCanvasRenderer {
                     diamondFill,
                     invScale,
                     isSelected,
-                    hotPart
+                    hotPart,
+                    closed,
+                    segmentCount: segCount,
+                    isDarkTheme,
+                    showTensionKnobs: penModifierHeld
                 });
             }
         }
@@ -2982,6 +3068,297 @@ export class GlyphCanvasRenderer {
                 isPreview: true
             });
         }
+    }
+    private drawPenDevCurvatureCombs(
+        skeletonNodes: Array<{
+            x: number;
+            y: number;
+            nodetype: string;
+            smooth?: boolean;
+        }>,
+        skeletonClosed: boolean,
+        contours: Array<{
+            nodes: Array<{
+                x: number;
+                y: number;
+                nodetype: string;
+                smooth?: boolean;
+            }>;
+            closed: boolean;
+        }>,
+        isDarkTheme: boolean,
+        invScale: number
+    ): void {
+        const ctx = this.glyphCanvas.ctx;
+        if (!ctx) return;
+
+        type Pt = { x: number; y: number };
+        type Cubic = { p0: Pt; p1: Pt; p2: Pt; p3: Pt };
+
+        const extractCubics = (
+            pts: Array<{ x: number; y: number; nodetype: string }>,
+            closed: boolean
+        ): Array<Cubic | null> => {
+            const n = pts.length;
+            if (n < 2) return [];
+            const onIndices: number[] = [];
+            for (let i = 0; i < n; i++) {
+                if (pts[i].nodetype !== 'OffCurve') onIndices.push(i);
+            }
+            if (onIndices.length < 2) return [];
+            const segCount = closed ? onIndices.length : onIndices.length - 1;
+            const out: Array<Cubic | null> = [];
+            for (let s = 0; s < segCount; s++) {
+                const startIdx = onIndices[s];
+                const endIdx = onIndices[(s + 1) % onIndices.length];
+                const off: Pt[] = [];
+                let cur = (startIdx + 1) % n;
+                while (cur !== endIdx) {
+                    if (pts[cur].nodetype === 'OffCurve') {
+                        off.push({ x: pts[cur].x, y: pts[cur].y });
+                    }
+                    cur = (cur + 1) % n;
+                }
+                const p0 = { x: pts[startIdx].x, y: pts[startIdx].y };
+                const p3 = { x: pts[endIdx].x, y: pts[endIdx].y };
+                if (off.length === 2) {
+                    out.push({ p0, p1: off[0], p2: off[1], p3 });
+                } else if (off.length === 1) {
+                    const q = off[0];
+                    out.push({
+                        p0,
+                        p1: {
+                            x: p0.x + (2 / 3) * (q.x - p0.x),
+                            y: p0.y + (2 / 3) * (q.y - p0.y)
+                        },
+                        p2: {
+                            x: p3.x + (2 / 3) * (q.x - p3.x),
+                            y: p3.y + (2 / 3) * (q.y - p3.y)
+                        },
+                        p3
+                    });
+                } else {
+                    out.push(null); // Straight line segment
+                }
+            }
+            return out;
+        };
+
+        const drawComb = (
+            cubics: Cubic[],
+            kScale: number,
+            maxLen: number,
+            signDir: number,
+            toothColor: string,
+            spineColor: string
+        ) => {
+            if (cubics.length === 0) return;
+            const STEPS = 20;
+            ctx.strokeStyle = toothColor;
+            ctx.lineWidth = 0.6 * invScale;
+            ctx.beginPath();
+            const spines: Pt[][] = [];
+
+            for (const c of cubics) {
+                const tips: Pt[] = [];
+                for (let i = 0; i <= STEPS; i++) {
+                    const t = i / STEPS;
+                    const mt = 1 - t;
+                    const b0 = mt * mt * mt;
+                    const b1 = 3 * mt * mt * t;
+                    const b2 = 3 * mt * t * t;
+                    const b3 = t * t * t;
+                    const px =
+                        b0 * c.p0.x + b1 * c.p1.x + b2 * c.p2.x + b3 * c.p3.x;
+                    const py =
+                        b0 * c.p0.y + b1 * c.p1.y + b2 * c.p2.y + b3 * c.p3.y;
+
+                    const d0x = c.p1.x - c.p0.x;
+                    const d0y = c.p1.y - c.p0.y;
+                    const d1x = c.p2.x - c.p1.x;
+                    const d1y = c.p2.y - c.p1.y;
+                    const d2x = c.p3.x - c.p2.x;
+                    const d2y = c.p3.y - c.p2.y;
+                    const vx =
+                        3 * (mt * mt * d0x + 2 * mt * t * d1x + t * t * d2x);
+                    const vy =
+                        3 * (mt * mt * d0y + 2 * mt * t * d1y + t * t * d2y);
+                    const ax = 6 * (mt * (d1x - d0x) + t * (d2x - d1x));
+                    const ay = 6 * (mt * (d1y - d0y) + t * (d2y - d1y));
+
+                    const sp = Math.hypot(vx, vy);
+                    let tx = px;
+                    let ty = py;
+                    if (sp > 1e-5) {
+                        const nx = -vy / sp;
+                        const ny = vx / sp;
+                        const k = (vx * ay - vy * ax) / (sp * sp * sp);
+                        const len = Math.max(
+                            -maxLen,
+                            Math.min(maxLen, k * kScale * signDir)
+                        );
+                        tx = px + nx * len;
+                        ty = py + ny * len;
+                    }
+                    tips.push({ x: tx, y: ty });
+                    if (i % 2 === 0) {
+                        ctx.moveTo(px, py);
+                        ctx.lineTo(tx, ty);
+                    }
+                }
+                spines.push(tips);
+            }
+            ctx.stroke();
+
+            ctx.strokeStyle = spineColor;
+            ctx.lineWidth = 1.0 * invScale;
+            ctx.beginPath();
+            for (const tips of spines) {
+                for (let i = 0; i < tips.length; i++) {
+                    if (i === 0) ctx.moveTo(tips[i].x, tips[i].y);
+                    else ctx.lineTo(tips[i].x, tips[i].y);
+                }
+            }
+            ctx.stroke();
+        };
+
+        const blueTooth = isDarkTheme
+            ? 'rgba(96, 165, 250, 0.35)'
+            : 'rgba(37, 99, 235, 0.35)';
+        const blueSpine = isDarkTheme
+            ? 'rgba(96, 165, 250, 0.8)'
+            : 'rgba(37, 99, 235, 0.75)';
+        const roseTooth = isDarkTheme
+            ? 'rgba(251, 113, 133, 0.35)'
+            : 'rgba(225, 29, 72, 0.35)';
+        const roseSpine = isDarkTheme
+            ? 'rgba(251, 113, 133, 0.8)'
+            : 'rgba(225, 29, 72, 0.75)';
+        const skelTooth = isDarkTheme
+            ? 'rgba(45, 212, 191, 0.35)'
+            : 'rgba(13, 148, 136, 0.32)';
+        const skelSpine = isDarkTheme
+            ? 'rgba(45, 212, 191, 0.75)'
+            : 'rgba(13, 148, 136, 0.7)';
+
+        ctx.save();
+
+        // 1. Skeleton path curvature comb (small, convex/outer side)
+        const skelCubics = extractCubics(skeletonNodes, skeletonClosed).filter(
+            (c): c is Cubic => c !== null
+        );
+        drawComb(skelCubics, 1200, 30, -1, skelTooth, skelSpine);
+
+        // 2. Expanded pen outline curvature combs
+        if (contours.length === 2) {
+            // Closed pen path: contours[0] = outer (blue), contours[1] = inner (rose)
+            const outerC = extractCubics(
+                contours[0].nodes,
+                contours[0].closed
+            ).filter((c): c is Cubic => c !== null);
+            const innerC = extractCubics(
+                contours[1].nodes,
+                contours[1].closed
+            ).filter((c): c is Cubic => c !== null);
+            drawComb(outerC, 1500, 36, -1, blueTooth, blueSpine);
+            drawComb(innerC, 1200, 36, -1, roseTooth, roseSpine);
+        } else if (contours.length === 1) {
+            // Open pen path: right side (rose) -> end cap (Line) -> left side (blue) -> start cap (Line)
+            const allSegs = extractCubics(
+                contours[0].nodes,
+                contours[0].closed
+            );
+            const rightCubics: Cubic[] = [];
+            const leftCubics: Cubic[] = [];
+            // Split around the two cap Lines (in closed Babelfont ordering, start cap is last
+            // and end cap separates right_segs from reversed left_segs).
+            const lineIndices: number[] = [];
+            allSegs.forEach((s, idx) => {
+                if (s === null) lineIndices.push(idx);
+            });
+            if (lineIndices.length >= 2) {
+                // Segments between the last cap and first cap (wrapping) vs between first and second cap
+                const capA = lineIndices[0];
+                const capB = lineIndices[lineIndices.length - 1];
+                for (let i = 0; i < allSegs.length; i++) {
+                    const seg = allSegs[i];
+                    if (!seg) continue;
+                    if (i > capA && i < capB) leftCubics.push(seg);
+                    else rightCubics.push(seg);
+                }
+                drawComb(leftCubics, 1500, 36, -1, blueTooth, blueSpine);
+                drawComb(rightCubics, 1200, 36, -1, roseTooth, roseSpine);
+            } else {
+                const valid = allSegs.filter((c): c is Cubic => c !== null);
+                drawComb(valid, 1400, 36, -1, blueTooth, blueSpine);
+            }
+        }
+
+        ctx.restore();
+    }
+    private drawPenExpandedOutlineHandles(
+        contours: Array<{
+            nodes: Array<{
+                x: number;
+                y: number;
+                nodetype: string;
+                smooth?: boolean;
+            }>;
+            closed: boolean;
+        }>,
+        isDarkTheme: boolean,
+        invScale: number
+    ): void {
+        const ctx = this.glyphCanvas.ctx;
+        if (!ctx || !contours || contours.length === 0) return;
+
+        const lineColor = isDarkTheme
+            ? 'rgba(251, 146, 60, 0.5)'
+            : 'rgba(234, 88, 12, 0.45)';
+        const dotColor = isDarkTheme
+            ? 'rgba(251, 146, 60, 0.85)'
+            : 'rgba(234, 88, 12, 0.8)';
+
+        const offR = 1.5 * invScale;
+        const onR = 1.8 * invScale;
+
+        ctx.save();
+        ctx.lineWidth = 0.65 * invScale;
+
+        for (const contour of contours) {
+            const pts = contour.nodes;
+            const n = pts.length;
+            if (n < 2) continue;
+
+            ctx.strokeStyle = lineColor;
+            ctx.beginPath();
+            for (let i = 0; i < n; i++) {
+                const nd = pts[i];
+                if (nd.nodetype !== 'OffCurve') continue;
+                const prev = pts[(i - 1 + n) % n];
+                const next = pts[(i + 1) % n];
+                if (prev && prev.nodetype !== 'OffCurve') {
+                    ctx.moveTo(prev.x, prev.y);
+                    ctx.lineTo(nd.x, nd.y);
+                }
+                if (next && next.nodetype !== 'OffCurve') {
+                    ctx.moveTo(next.x, next.y);
+                    ctx.lineTo(nd.x, nd.y);
+                }
+            }
+            ctx.stroke();
+
+            ctx.fillStyle = dotColor;
+            for (let i = 0; i < n; i++) {
+                const nd = pts[i];
+                const r = nd.nodetype === 'OffCurve' ? offR : onR;
+                ctx.beginPath();
+                ctx.arc(nd.x, nd.y, r, 0, Math.PI * 2);
+                ctx.fill();
+            }
+        }
+
+        ctx.restore();
     }
     private drawStrokedPathPenPointHandles(
         drawingData: { shapes?: unknown[] },
