@@ -2583,10 +2583,10 @@ pub fn yjs_merge_updates(updates: &js_sys::Array) -> Result<Vec<u8>, JsValue> {
             .unwrap_or_else(|v| js_sys::Uint8Array::new(&v))
             .to_vec());
     }
-    // CW-221 / CW-221b: Fold updates sequentially with `Update::merge(&mut self, other)`
-    // so each decoded `Update` drops immediately after folding instead of holding all N
-    // decoded `Update` trees in RAM simultaneously, while keeping incremental delta
-    // merges and delete sets 100% lossless.
+    // CW-221 / CW-221c: Fold updates pairwise with `Update::merge_updates([acc, next])`
+    // (NOT `Update::merge`, which is broken in yrs 0.18.8) so at most 2 decoded
+    // `Update` trees are in RAM at once instead of all N, while staying 100% lossless
+    // for all incremental delta merges and delete sets.
     let mut merged: Option<Update> = None;
     for i in 0..len {
         let val = updates.get(i);
@@ -2597,10 +2597,10 @@ pub fn yjs_merge_updates(updates: &js_sys::Array) -> Result<Vec<u8>, JsValue> {
         if !buf.is_empty() {
             let decoded_update = Update::decode_v1(&buf).map_err(err_to_js)?;
             drop(buf);
-            match &mut merged {
-                Some(acc) => acc.merge(decoded_update),
-                None => merged = Some(decoded_update),
-            }
+            merged = Some(match merged.take() {
+                Some(acc) => Update::merge_updates([acc, decoded_update]),
+                None => decoded_update,
+            });
         }
     }
     Ok(counterpunch_core::yjs_utils::encode_update_v1_presized(
