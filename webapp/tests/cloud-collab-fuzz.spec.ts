@@ -7880,7 +7880,11 @@ test.describe('cloud collaboration fuzz', () => {
                         .poll(
                             async () => {
                                 const checks = await Promise.all(
-                                    [mainPage, windows[2].page].map((page) =>
+                                    [
+                                        mainPage,
+                                        windows[2].page,
+                                        windows[4].page
+                                    ].map((page) =>
                                         page.evaluate(
                                             ({ from, to }) => {
                                                 const w = window as any;
@@ -7955,6 +7959,14 @@ test.describe('cloud collaboration fuzz', () => {
                                 hasToOrder: true,
                                 gKeys: 36,
                                 lKeys: 36
+                            },
+                            {
+                                hasFrom: false,
+                                hasToModel: true,
+                                hasToCatalog: true,
+                                hasToOrder: true,
+                                gKeys: 36,
+                                lKeys: 36
                             }
                         ]);
                     const l1UndoOk = await linkedPage.evaluate(async () => {
@@ -7974,7 +7986,11 @@ test.describe('cloud collaboration fuzz', () => {
                         .poll(
                             async () => {
                                 const checks = await Promise.all(
-                                    [mainPage, windows[2].page].map((page) =>
+                                    [
+                                        mainPage,
+                                        windows[2].page,
+                                        windows[4].page
+                                    ].map((page) =>
                                         page.evaluate(
                                             ({ from, to }) => {
                                                 const w = window as any;
@@ -8035,6 +8051,14 @@ test.describe('cloud collaboration fuzz', () => {
                             }
                         )
                         .toEqual([
+                            {
+                                hasTo: false,
+                                hasFromModel: true,
+                                hasFromCatalog: true,
+                                hasFromOrder: true,
+                                gKeys: 36,
+                                lKeys: 36
+                            },
                             {
                                 hasTo: false,
                                 hasFromModel: true,

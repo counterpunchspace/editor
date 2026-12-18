@@ -20653,9 +20653,12 @@ export class PatchSyncEngine {
                     `[PatchSyncEngine] Refusing the snapshot of glyph ${glyphName}: it has no category`
                 );
             }
-            // A glyph this snapshot creates gets its drawings map now, in the
-            // same transaction as its name, so its first packet is whole.
-            if (glyphMap.size === 0) createGlyphDrawingsMap(glyphMap);
+            // A glyph this snapshot creates — or resurrects after a concurrent
+            // delete + remote metadata write (e.g. rename) left scalar keys
+            // without a drawings map — gets its drawings map now, in the same
+            // transaction as its fields, so its first packet is whole.
+            if (glyphMap.size === 0 || glyphMap.get('layers') === undefined)
+                createGlyphDrawingsMap(glyphMap);
             const layersAlreadyNormalized =
                 Object.prototype.hasOwnProperty.call(glyphRecord, 'layers');
             for (const [gk, gv] of Object.entries(glyphJson)) {
