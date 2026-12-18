@@ -850,7 +850,10 @@ class GlyphOverview extends GlyphOverviewView {
             if (forceImmediateRefresh) {
                 immediateGlyphNames.add(glyphName);
                 this.pendingChangedGlyphs.delete(glyphName);
-                if (this.pendingChangedGlyphs.size === 0) {
+                if (
+                    this.pendingChangedGlyphs.size === 0 &&
+                    this.pendingComponentDependentExpansionGlyphs.size === 0
+                ) {
                     this.cancelChangedGlyphRefresh();
                 }
             } else {
