@@ -2554,7 +2554,7 @@ pub fn yjs_empty_doc_state() -> Vec<u8> {
 #[wasm_bindgen]
 pub fn yjs_merge_updates(updates: &js_sys::Array) -> Result<Vec<u8>, JsValue> {
     use yrs::updates::decoder::Decode;
-    use yrs::{ReadTxn, Update};
+    use yrs::Update;
     let len = updates.length();
     // CW-148 / CW-192: Fast-path when there is only 1 non-empty input buffer —
     // use zero-copy `dyn_into::<Uint8Array>()` and return directly without decode/re-encode.
@@ -2583,40 +2583,11 @@ pub fn yjs_merge_updates(updates: &js_sys::Array) -> Result<Vec<u8>, JsValue> {
             .unwrap_or_else(|v| js_sys::Uint8Array::new(&v))
             .to_vec());
     }
-    // CW-221: Stream updates sequentially into a scratch `yrs::Doc` (`skip_gc: true`)
-    // so each decoded `Update` drops immediately after `apply_update` instead of
-    // holding all decoded `Update` trees in RAM simultaneously. If any update had
-    // missing prefix clocks (leaving `pending` / `pending_ds` non-empty), fall back
-    // to `Update::merge_updates` so incremental delta merges stay lossless.
-    let scratch = yrs::Doc::with_options(yrs::Options {
-        skip_gc: true,
-        ..Default::default()
-    });
-    let has_pending = {
-        let mut txn = scratch.transact_mut();
-        for i in 0..len {
-            let val = updates.get(i);
-            let buf = val
-                .dyn_into::<js_sys::Uint8Array>()
-                .unwrap_or_else(|v| js_sys::Uint8Array::new(&v))
-                .to_vec();
-            if !buf.is_empty() {
-                let decoded_update = Update::decode_v1(&buf).map_err(err_to_js)?;
-                drop(buf);
-                txn.apply_update(decoded_update);
-            }
-        }
-        txn.store().pending_update().is_some() || txn.store().pending_ds().is_some()
-    };
-    if !has_pending {
-        let txn = scratch.transact();
-        return Ok(counterpunch_core::yjs_utils::encode_state_as_update_v1_presized(
-            &txn,
-            &yrs::StateVector::default(),
-        ));
-    }
-    drop(scratch);
-    let mut decoded: Vec<Update> = Vec::with_capacity(len as usize);
+    // CW-221 / CW-221b: Fold updates sequentially with `Update::merge(&mut self, other)`
+    // so each decoded `Update` drops immediately after folding instead of holding all N
+    // decoded `Update` trees in RAM simultaneously, while keeping incremental delta
+    // merges and delete sets 100% lossless.
+    let mut merged: Option<Update> = None;
     for i in 0..len {
         let val = updates.get(i);
         let buf = val
@@ -2624,11 +2595,17 @@ pub fn yjs_merge_updates(updates: &js_sys::Array) -> Result<Vec<u8>, JsValue> {
             .unwrap_or_else(|v| js_sys::Uint8Array::new(&v))
             .to_vec();
         if !buf.is_empty() {
-            decoded.push(Update::decode_v1(&buf).map_err(err_to_js)?);
+            let decoded_update = Update::decode_v1(&buf).map_err(err_to_js)?;
+            drop(buf);
+            match &mut merged {
+                Some(acc) => acc.merge(decoded_update),
+                None => merged = Some(decoded_update),
+            }
         }
     }
-    let merged = Update::merge_updates(decoded);
-    Ok(counterpunch_core::yjs_utils::encode_update_v1_presized(&merged))
+    Ok(counterpunch_core::yjs_utils::encode_update_v1_presized(
+        &merged.unwrap_or_default(),
+    ))
 }
 
 #[wasm_bindgen]
