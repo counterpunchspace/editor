@@ -3136,7 +3136,8 @@ class GlyphCanvas {
                     if (
                         targetGlyphName &&
                         targetGlyphName !== 'undefined' &&
-                        window.fontManager?.isLocalSparseFont?.() &&
+                        (window.fontManager?.usesLocalSparseHydration?.() ??
+                            window.fontManager?.isLocalSparseFont?.()) &&
                         (!window.currentFontModel?.findGlyph?.(
                             targetGlyphName
                         ) ||
@@ -7038,7 +7039,10 @@ class GlyphCanvas {
         if (flushPromise) await flushPromise;
         const trimmedValue = value.trim();
         if (trimmedValue && !isPlainNumericInputValue(trimmedValue)) {
-            if (window.fontManager?.isLocalSparseFont?.()) {
+            if (
+                window.fontManager?.usesLocalSparseHydration?.() ??
+                window.fontManager?.isLocalSparseFont?.()
+            ) {
                 const missing =
                     window.patchSyncEngine?.listNonResidentMetricsKeyReferences?.(
                         trimmedValue
@@ -8261,7 +8265,11 @@ class GlyphCanvas {
         secondKey: string,
         isRTL: boolean
     ): Promise<boolean> {
-        if (!window.fontManager?.isLocalSparseFont?.()) return false;
+        if (!(
+            window.fontManager?.usesLocalSparseHydration?.() ??
+            window.fontManager?.isLocalSparseFont?.()
+        ))
+            return false;
         const blockers =
             window.patchSyncEngine?.listSparseKerningWriteBlockers?.(
                 stationId,
@@ -8276,7 +8284,8 @@ class GlyphCanvas {
     private async nudgeTextModeKerningValue(delta: number): Promise<void> {
         let context = this.getCurrentTextModeKerningContext();
         if (
-            window.fontManager?.isLocalSparseFont?.() &&
+            (window.fontManager?.usesLocalSparseHydration?.() ??
+                window.fontManager?.isLocalSparseFont?.()) &&
             context.firstGlyphName &&
             context.secondGlyphName &&
             (!window.currentFontModel?.findGlyph?.(context.firstGlyphName) ||
@@ -8619,14 +8628,16 @@ class GlyphCanvas {
             }
             return;
         }
-        const blockers = window.fontManager?.isLocalSparseFont?.()
-            ? (window.patchSyncEngine?.listSparseKerningWriteBlockers?.(
-                  session.station.id || '',
-                  session.firstKey,
-                  session.secondKey,
-                  session.isRTL
-              ) ?? [])
-            : [];
+        const blockers =
+            (window.fontManager?.usesLocalSparseHydration?.() ??
+            window.fontManager?.isLocalSparseFont?.())
+                ? (window.patchSyncEngine?.listSparseKerningWriteBlockers?.(
+                      session.station.id || '',
+                      session.firstKey,
+                      session.secondKey,
+                      session.isRTL
+                  ) ?? [])
+                : [];
         if (
             blockers.length > 0 &&
             window.fontManager?.ensureLocalGlyphsHydrated

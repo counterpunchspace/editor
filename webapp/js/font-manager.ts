@@ -4115,6 +4115,25 @@ class FontManager {
         return !!this.localSparseHydrator?.isActive();
     }
     /**
+     * True on a linked window viewing a local sparse font whose full glyph
+     * source lives in the main window's `LocalSparseHydrator`.
+     */
+    isLinkedLocalSparseFont(): boolean {
+        return (
+            window.windowRole?.isLinkedWindow?.() === true &&
+            !this.currentFont?.isCloudBacked?.() &&
+            window.patchSyncEngine?.hasSparseWorkingSet?.() === true &&
+            this.isHydrationSparse()
+        );
+    }
+    /**
+     * True whenever local sparse hydration applies — either on the main window
+     * (`localSparseHydrator`) or on a linked window (relayed via `windowSync`).
+     */
+    usesLocalSparseHydration(): boolean {
+        return this.isLocalSparseFont() || this.isLinkedLocalSparseFont();
+    }
+    /**
      * During interactive keystroke typing, keep the typing subset sticky across
      * consecutive keystrokes (capped at MAX_STICKY_TYPING_GLYPHS) and pre-warm
      * core Arabic joining letters + harakat on the first Arabic keystroke so
@@ -4251,17 +4270,43 @@ class FontManager {
         return null;
     }
     async ensureLocalGlyphsHydrated(names: string[]): Promise<void> {
-        if (!this.localSparseHydrator?.isActive() || !names.length) return;
-        await this.localSparseHydrator.ensureHydrated({
-            glyphNames: names,
-            purpose: 'ui'
-        });
-        this._sparseHydrationSetVersion += 1;
+        if (!names.length) return;
+        if (this.localSparseHydrator?.isActive()) {
+            await this.localSparseHydrator.ensureHydrated({
+                glyphNames: names,
+                purpose: 'ui'
+            });
+            this._sparseHydrationSetVersion += 1;
+            return;
+        }
+        if (this.isLinkedLocalSparseFont()) {
+            await this.ensureSparseHydration({
+                glyphNames: names,
+                purpose: 'ui'
+            });
+        }
     }
     async hydrateAllLocalGlyphs(): Promise<void> {
-        if (!this.localSparseHydrator?.isActive()) return;
-        await this.localSparseHydrator.hydrateAll();
-        this._sparseHydrationSetVersion += 1;
+        if (this.localSparseHydrator?.isActive()) {
+            await this.localSparseHydrator.hydrateAll();
+            this._sparseHydrationSetVersion += 1;
+            return;
+        }
+        if (!this.isLinkedLocalSparseFont()) return;
+        const fontModel =
+            this.currentFont?.fontModel ?? window.currentFontModel;
+        const catalogNames =
+            window.patchSyncEngine?.listLiveCatalogGlyphNames?.() ?? [];
+        const missing = catalogNames.filter(
+            (name) => name && !fontModel?.findGlyph?.(name)
+        );
+        const batchSize = 256;
+        for (let offset = 0; offset < missing.length; offset += batchSize) {
+            await this.ensureSparseHydration({
+                glyphNames: missing.slice(offset, offset + batchSize),
+                purpose: 'ui'
+            });
+        }
     }
     async ensureSparseHydration(input: {
         text?: string;
@@ -4292,6 +4337,15 @@ class FontManager {
             this._sparseHydrationSetVersion += 1;
             return hydrated;
         }
+        if (
+            window.windowRole?.isLinkedWindow?.() === true &&
+            typeof window.windowSync?.requestHydration === 'function' &&
+            this.isHydrationSparse()
+        ) {
+            const hydrated = await window.windowSync.requestHydration(input);
+            this._sparseHydrationSetVersion += 1;
+            return hydrated;
+        }
         return [];
     }
     ensureSparseHydrationForCompile(
@@ -4310,6 +4364,9 @@ class FontManager {
     ): void | Promise<void> {
         if (!this.isHydrationSparse()) return;
         const isLocal = this.localSparseHydrator?.isActive() === true;
+        const isLinkedSparse =
+            window.windowRole?.isLinkedWindow?.() === true &&
+            typeof window.windowSync?.requestHydration === 'function';
         const plugin = window.cloudPlugin as
             | {
                   activeAssetId?: string | null;
@@ -4322,6 +4379,7 @@ class FontManager {
             | undefined;
         if (
             !isLocal &&
+            !isLinkedSparse &&
             (typeof plugin?.ensureSparseHydration !== 'function' ||
                 !plugin.activeAssetId)
         )
@@ -5200,8 +5258,8 @@ class FontManager {
                                       'live-drag-worker-preview'
                           });
                 const compileFilters: PreparedCompileFiltersResult =
-                    typeof (compileFiltersWork as PromiseLike<unknown>)?.then ===
-                    'function'
+                    typeof (compileFiltersWork as PromiseLike<unknown>)
+                        ?.then === 'function'
                         ? await compileFiltersWork
                         : (compileFiltersWork as PreparedCompileFiltersResult);
                 if (isSupersededSession()) return this.editingFont;
@@ -5756,8 +5814,7 @@ class FontManager {
         const textBuffer = this.resolveEditingTextForCompile(
             this.currentText || ''
         );
-        const sparseHydrationWork =
-            this._ensureSparseHydrationForCompileFast();
+        const sparseHydrationWork = this._ensureSparseHydrationForCompileFast();
         if (sparseHydrationWork) await sparseHydrationWork;
         if (isSupersededSession())
             return Boolean(this.currentFont?.needsRecompile);
@@ -6980,7 +7037,9 @@ class FontManager {
                 catalogBucketOfDocument(options.documentId) !== null) ||
             (changedGlyphs.length === 0 &&
                 !!options?.nonGlyphChangeHints?.length &&
-                options.nonGlyphChangeHints.every((h) => h === 'cache-neutral'));
+                options.nonGlyphChangeHints.every(
+                    (h) => h === 'cache-neutral'
+                ));
         if (
             isCacheNeutralDoc &&
             fontCompilation?.isSharedMemoryUnifiedMode?.() === true &&

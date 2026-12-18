@@ -1051,10 +1051,14 @@ export class GlyphOverviewFilterManager {
         const manager = window.fontManager as
             | {
                   isLocalSparseFont?: () => boolean;
+                  usesLocalSparseHydration?: () => boolean;
                   hydrateAllLocalGlyphs?: () => Promise<void>;
               }
             | undefined;
-        if (manager?.isLocalSparseFont?.())
+        if (
+            manager?.usesLocalSparseHydration?.() ??
+            manager?.isLocalSparseFont?.()
+        )
             await manager.hydrateAllLocalGlyphs?.();
     }
     private async ensurePyodideLoaded(): Promise<void> {

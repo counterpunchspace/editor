@@ -281,7 +281,10 @@ class FeatureGeneratorEngine {
         if (!font || !options.batches.length) {
             return;
         }
-        if (window.fontManager?.isLocalSparseFont?.()) {
+        if (
+            window.fontManager?.usesLocalSparseHydration?.() ??
+            window.fontManager?.isLocalSparseFont?.()
+        ) {
             await window.fontManager.hydrateAllLocalGlyphs?.();
             if (window.currentFontModel !== font) {
                 return;

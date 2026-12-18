@@ -92,7 +92,10 @@ export function buildTakeoverPreviewHtml(preview: TakeoverPreview): string {
 /** Features panel: confirm replacing automatic blocks before switching on. */
 export async function confirmAutomaticFeaturesTakeover(): Promise<boolean> {
     const fontBefore = window.currentFontModel;
-    if (window.fontManager?.isLocalSparseFont?.()) {
+    if (
+        window.fontManager?.usesLocalSparseHydration?.() ??
+        window.fontManager?.isLocalSparseFont?.()
+    ) {
         await window.fontManager.hydrateAllLocalGlyphs?.();
     }
     await featureGeneratorEngine.ensureReady();
