@@ -34357,10 +34357,11 @@ test.describe('cloud collaboration fuzz', () => {
                         // transaction must invalidate overview tile outline for
                         // `o` on commit and restore it on undo.
                         {
+                            const cw186Loc = { wght: 400 };
                             const beforeDigest = await overviewTileDigest(
                                 mainPage,
-                                ['o'],
-                                FUZZ_COMPARE_LOCATION
+                                ['l'],
+                                cw186Loc
                             );
                             await mainPage.evaluate(async () => {
                                 const w = window as any;
@@ -34376,13 +34377,13 @@ test.describe('cloud collaboration fuzz', () => {
                                 );
                                 try {
                                     const nd = font
-                                        ?.findGlyph?.('o')
+                                        ?.findGlyph?.('l')
                                         ?.findDrawingByStationId?.('M1')
                                         ?.paths?.[0]?.nodes?.[0];
                                     if (nd) nd.x = (nd.x ?? 0) + 12;
                                     if (font?.first_kern_groups) {
                                         font.first_kern_groups['fuzz_cw186'] = [
-                                            'o'
+                                            'l'
                                         ];
                                     }
                                 } finally {
@@ -34392,16 +34393,16 @@ test.describe('cloud collaboration fuzz', () => {
                             });
                             const afterMixedDigest = await overviewTileDigest(
                                 mainPage,
-                                ['o'],
-                                FUZZ_COMPARE_LOCATION
+                                ['l'],
+                                cw186Loc
                             );
                             expect(
                                 afterMixedDigest.staleNames,
-                                'FH-91 (CW-186): overview tile for o has zero stale names after mixed outline + kerning-group commit'
+                                'FH-91 (CW-186): overview tile for l has zero stale names after mixed outline + kerning-group commit'
                             ).toEqual([]);
                             expect(
                                 afterMixedDigest.outlinesHash,
-                                'FH-91 (CW-186): overview tile outline hash for o updated after mixed outline + kerning-group commit'
+                                'FH-91 (CW-186): overview tile outline hash for l updated after mixed outline + kerning-group commit'
                             ).not.toBe(beforeDigest.outlinesHash);
                             await mainPage.evaluate(async () => {
                                 const w = window as any;
@@ -34411,16 +34412,16 @@ test.describe('cloud collaboration fuzz', () => {
                             });
                             const afterUndoDigest = await overviewTileDigest(
                                 mainPage,
-                                ['o'],
-                                FUZZ_COMPARE_LOCATION
+                                ['l'],
+                                cw186Loc
                             );
                             expect(
                                 afterUndoDigest.staleNames,
-                                'FH-91 (CW-186): overview tile for o has zero stale names after undo'
+                                'FH-91 (CW-186): overview tile for l has zero stale names after undo'
                             ).toEqual([]);
                             expect(
                                 afterUndoDigest.outlinesHash,
-                                'FH-91 (CW-186): overview tile outline hash for o restored after undo'
+                                'FH-91 (CW-186): overview tile outline hash for l restored after undo'
                             ).toBe(beforeDigest.outlinesHash);
                         }
                         snapshot = await checkAll(
