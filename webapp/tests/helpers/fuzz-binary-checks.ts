@@ -190,6 +190,8 @@ export type RawFacts = {
     omittedModelGlyphKeys?: Array<{ index: number; cacheKey: string }>;
     /** Lightweight per-window JS heap & WASM linear memory telemetry (MB). */
     memory?: { heapMb: number; wasmMb: number };
+    /** FS-33: Cloud plugin pending sync count for the active asset. */
+    pendingSyncCount?: number;
     model: {
         axes: Array<{
             tag: string;
@@ -544,6 +546,12 @@ export type CollectBinaryFactsOptions = {
      * `waitForEditingCompile`) before reading `composites` and `editingFont`.
      */
     awaitCompileReady?: boolean;
+    /**
+     * FS-32: On peers whose `editingFont` still equals the previously shaped
+     * buffer while `needsRecompile` is set (or not compile-ready), wait up to
+     * 500ms on `editingFontCompiled` concurrently with M's fresh compile.
+     */
+    awaitEditingFontChangeFromPrev?: boolean;
     /** Only compute and return `tiles` (`staleNames` + `outlinesHash`). */
     onlyTiles?: boolean;
     /**
@@ -651,6 +659,7 @@ export async function collectBinaryFacts(
             onlyTiles,
             skipReadIfNotCompileReady,
             awaitCompileReady,
+            awaitEditingFontChangeFromPrev,
             readTiles,
             checkStateMachines,
             onlyStateMachines,
@@ -1799,11 +1808,33 @@ export async function collectBinaryFacts(
             }
             const hb = w.glyphCanvas?.textRunEditor?.hb;
             const font = w.currentFontModel;
+            const readPendingSyncCountNow = (): number => {
+                const plugin = w.cloudPlugin;
+                const assetId = plugin?.activeAssetId;
+                return assetId
+                    ? (plugin.getAssetPendingSyncCount?.(assetId) ?? 0)
+                    : 0;
+            };
             const isCompileReady = (): boolean => {
                 const fm = w.fontManager;
                 const autoCompileStatus =
                     w.autoCompileManager?.getStatus?.() || null;
                 if (!fm?.currentFont) return false;
+                const deferredFull =
+                    typeof w.getDeferredFullCompileState === 'function'
+                        ? w.getDeferredFullCompileState()
+                        : typeof w.compiledEditFunnel
+                                ?.getDeferredFullCompileState === 'function'
+                          ? w.compiledEditFunnel.getDeferredFullCompileState()
+                          : null;
+                if (
+                    w.isDeferredFullCompileArmed?.() === true ||
+                    w.compiledEditFunnel?.isDeferredFullCompileArmed?.() ===
+                        true ||
+                    deferredFull?.kind === 'armed'
+                ) {
+                    return false;
+                }
                 if (!fm.currentFont.needsRecompile) {
                     return true;
                 }
@@ -1815,37 +1846,91 @@ export async function collectBinaryFacts(
                 );
             };
             const awaitCompileReadyIfNeeded = async (): Promise<void> => {
-                if (!awaitCompileReady || isCompileReady()) {
+                if (!awaitCompileReady) {
                     return;
                 }
-                await new Promise<void>((resolve) => {
-                    let settled = false;
-                    const finish = () => {
-                        if (settled) return;
-                        settled = true;
-                        window.removeEventListener(
+                const committedRefresh =
+                    w.getCommittedChangeRefreshPromise?.() ?? null;
+                if (committedRefresh) {
+                    await Promise.race([
+                        committedRefresh.catch(() => undefined),
+                        new Promise<void>((resolve) => setTimeout(resolve, 2500))
+                    ]);
+                }
+                if (!isCompileReady()) {
+                    await new Promise<void>((resolve) => {
+                        let settled = false;
+                        const finish = () => {
+                            if (settled) return;
+                            settled = true;
+                            window.removeEventListener(
+                                'editingFontCompiled',
+                                onCompiled
+                            );
+                            clearInterval(pollTimer);
+                            clearTimeout(timeoutTimer);
+                            resolve();
+                        };
+                        const onCompiled = () => {
+                            if (isCompileReady()) {
+                                finish();
+                            }
+                        };
+                        window.addEventListener(
                             'editingFontCompiled',
                             onCompiled
                         );
-                        clearInterval(pollTimer);
-                        clearTimeout(timeoutTimer);
-                        resolve();
-                    };
-                    const onCompiled = () => {
-                        if (isCompileReady()) {
-                            finish();
-                        }
-                    };
-                    window.addEventListener('editingFontCompiled', onCompiled);
-                    const pollTimer = setInterval(() => {
-                        if (isCompileReady()) {
-                            finish();
-                        }
-                    }, 25);
-                    // Match waitForEditingCompile's bounded 5s timeout + fallback
-                    // so coalesced remote anchor flows never hang.
-                    const timeoutTimer = setTimeout(finish, 5000);
-                });
+                        const pollTimer = setInterval(() => {
+                            if (isCompileReady()) {
+                                finish();
+                            }
+                        }, 25);
+                        // Match waitForEditingCompile's bounded 5s timeout + fallback
+                        // so coalesced remote anchor flows never hang.
+                        const timeoutTimer = setTimeout(finish, 5000);
+                    });
+                }
+                // FS-32: On peers whose `editingFont` still equals the previous
+                // check's buffer while `needsRecompile` is set, wait up to
+                // 500ms on `editingFontCompiled` concurrently with M's fresh
+                // compile so we catch the in-flight peer compile in one IPC.
+                if (
+                    awaitEditingFontChangeFromPrev &&
+                    w.__fuzzLastShapedEditingFont &&
+                    w.fontManager?.editingFont ===
+                        w.__fuzzLastShapedEditingFont &&
+                    w.fontManager?.currentFont?.needsRecompile
+                ) {
+                    const prevBytes = w.__fuzzLastShapedEditingFont;
+                    await new Promise<void>((resolve) => {
+                        let settled = false;
+                        const finish = () => {
+                            if (settled) return;
+                            settled = true;
+                            window.removeEventListener(
+                                'editingFontCompiled',
+                                onCompiled
+                            );
+                            clearInterval(pollTimer);
+                            clearTimeout(timeoutTimer);
+                            resolve();
+                        };
+                        const isChanged = () =>
+                            w.fontManager?.editingFont !== prevBytes &&
+                            isCompileReady();
+                        const onCompiled = () => {
+                            if (isChanged()) finish();
+                        };
+                        window.addEventListener(
+                            'editingFontCompiled',
+                            onCompiled
+                        );
+                        const pollTimer = setInterval(() => {
+                            if (isChanged()) finish();
+                        }, 25);
+                        const timeoutTimer = setTimeout(finish, 500);
+                    });
+                }
             };
             const hashBytes = async (
                 inputBytes: Uint8Array
@@ -3130,6 +3215,7 @@ export async function collectBinaryFacts(
                         }
                         return {
                             ...empty,
+                            pendingSyncCount: readPendingSyncCountNow(),
                             compiledOutlines: {
                                 editing: editingOutlines,
                                 fresh: null,
@@ -3186,6 +3272,7 @@ export async function collectBinaryFacts(
                         }
                         return {
                             ...empty,
+                            pendingSyncCount: readPendingSyncCountNow(),
                             compiledOutlines: {
                                 editing: editingOutlines,
                                 fresh: null,
@@ -4522,6 +4609,7 @@ export async function collectBinaryFacts(
                 const { wireModel, omittedModelGlyphKeys } = buildWireModel();
                 return {
                     binaryHash,
+                    pendingSyncCount: readPendingSyncCountNow(),
                     model: wireModel,
                     ...(omittedModelGlyphKeys ? { omittedModelGlyphKeys } : {}),
                     binary: nodeKnowsBinary
@@ -6153,6 +6241,7 @@ export async function collectBinaryFacts(
                 return {
                     binaryHash,
                     sectionHashes,
+                    pendingSyncCount: readPendingSyncCountNow(),
                     ...(hasCachedSections ? { cachedSectionHashes } : {}),
                     ...(outlinesDelta ? { outlinesDelta } : {}),
                     ...(omittedModelGlyphKeys ? { omittedModelGlyphKeys } : {}),
@@ -6228,6 +6317,8 @@ export async function collectBinaryFacts(
             skipReadIfNotCompileReady:
                 options?.skipReadIfNotCompileReady === true,
             awaitCompileReady: options?.awaitCompileReady === true,
+            awaitEditingFontChangeFromPrev:
+                options?.awaitEditingFontChangeFromPrev === true,
             readTiles: options?.readTiles ?? null,
             checkStateMachines: options?.checkStateMachines ?? null,
             onlyStateMachines: options?.onlyStateMachines ?? null,

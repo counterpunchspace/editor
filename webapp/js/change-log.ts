@@ -1083,6 +1083,69 @@ function makeEmptyHistoryState(): HistoryState {
  * Value history replay writes for `direction`. When either replay payload is
  * present both are authoritative; `oldValue`/`newValue` may be display labels.
  */
+export const COMPACT_REPLAY_JSON_THRESHOLD_BYTES = 16 * 1024;
+
+export type CompactReplayJsonValue = {
+    readonly __cpCompactJson: string;
+};
+
+export function isCompactReplayJsonValue(
+    value: unknown
+): value is CompactReplayJsonValue {
+    return (
+        value !== null &&
+        typeof value === 'object' &&
+        !Array.isArray(value) &&
+        typeof (value as { __cpCompactJson?: unknown }).__cpCompactJson ===
+            'string' &&
+        Object.keys(value as Record<string, unknown>).length === 1
+    );
+}
+
+/**
+ * Compact large JSON-serializable replay snapshots (> 16 KiB) into a single
+ * flat JSON string sentinel to slash V8 object-graph heap retention in
+ * `_changeLog`. Lazily unpacked by `unpackReplayValue` / `historyReplayValue`.
+ */
+export function compactReplayValueIfLarge(
+    value: unknown,
+    approxBytes?: number
+): unknown {
+    if (
+        value === null ||
+        value === undefined ||
+        typeof value !== 'object' ||
+        value instanceof Uint8Array ||
+        value instanceof ArrayBuffer ||
+        isCompactReplayJsonValue(value)
+    ) {
+        return value;
+    }
+    if (
+        approxBytes !== undefined &&
+        approxBytes <= COMPACT_REPLAY_JSON_THRESHOLD_BYTES
+    ) {
+        return value;
+    }
+    try {
+        const json = JSON.stringify(value);
+        if (
+            typeof json === 'string' &&
+            json.length > COMPACT_REPLAY_JSON_THRESHOLD_BYTES
+        ) {
+            return { __cpCompactJson: json };
+        }
+    } catch {
+        // Non-JSON-serializable values remain untouched.
+    }
+    return value;
+}
+
+export function unpackReplayValue(value: unknown): unknown {
+    if (!isCompactReplayJsonValue(value)) return value;
+    return JSON.parse(value.__cpCompactJson);
+}
+
 export function historyReplayValue(
     entry: ChangeLogEntry,
     direction: 'undo' | 'redo'
@@ -1090,10 +1153,15 @@ export function historyReplayValue(
     const hasReplayPayload =
         entry.replayOldValue !== undefined ||
         entry.replayNewValue !== undefined;
-    if (direction === 'undo') {
-        return hasReplayPayload ? entry.replayOldValue : entry.oldValue;
-    }
-    return hasReplayPayload ? entry.replayNewValue : entry.newValue;
+    const raw =
+        direction === 'undo'
+            ? hasReplayPayload
+                ? entry.replayOldValue
+                : entry.oldValue
+            : hasReplayPayload
+              ? entry.replayNewValue
+              : entry.newValue;
+    return unpackReplayValue(raw);
 }
 
 /** Glyph roots (`glyphs.A`) and drawing roots (`glyphs.A:layers.L`). */

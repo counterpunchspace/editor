@@ -6,6 +6,7 @@
 import { Logger } from './logger';
 import { mountModalOverlay } from './ui/confirm-dialog';
 import { isTourLinkLaunch } from './tour-link';
+import { isAutomatedSession } from './type-guards';
 
 const console = new Logger('WelcomeScreen');
 
@@ -21,12 +22,6 @@ const LOADING_OVERLAY_FADE_FALLBACK_MS = 1200;
 
 let overlayHideNotified = false;
 let welcomeShownThisLoad = false;
-
-function isAutomatedSession(): boolean {
-    // Only `?test=true`. Do not use navigator.webdriver / window.isTest():
-    // the local Chrome session used with DevTools is often webdriver-flagged.
-    return !!window.isTestMode?.();
-}
 
 export function hasDismissedCurrentWelcome(): boolean {
     try {

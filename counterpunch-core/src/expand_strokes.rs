@@ -756,10 +756,10 @@ fn stroke_deterministic(skeleton: &BezPath, settings: StrokeSettings, closed: bo
     );
     bp.close_path();
 
-    // Ensure CCW outer winding (positive area in y-up PostScript coordinates)
-    if bp.area() < 0.0 {
-        bp = bp.reverse_subpaths();
-    }
+    // CW-219: Unconditionally reverse to emit deterministic CCW outer winding
+    // across all variable stations (independent of signed area sign flips on
+    // tight self-intersecting loops).
+    bp = bp.reverse_subpaths();
     vec![bp]
 }
 
@@ -1523,9 +1523,9 @@ fn stroke_with_pen_points(
     );
     bp.close_path();
 
-    if bp.area() < 0.0 {
-        bp = bp.reverse_subpaths();
-    }
+    // CW-219: Unconditionally reverse to emit deterministic CCW outer winding
+    // across all variable stations.
+    bp = bp.reverse_subpaths();
     vec![bp]
 }
 
@@ -2621,5 +2621,40 @@ mod tests {
         for (a, b) in out_pp[0].nodes.iter().zip(out_plain[0].nodes.iter()) {
             assert!((a.x - b.x).abs() < 1e-4 && (a.y - b.y).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn cw219_open_stroke_winding_is_deterministic_ccw() {
+        let mut path = Path {
+            nodes: vec![
+                Node {
+                    x: 0.0,
+                    y: 0.0,
+                    nodetype: NodeType::Move,
+                    ..Default::default()
+                },
+                Node {
+                    x: 200.0,
+                    y: 0.0,
+                    nodetype: NodeType::Line,
+                    ..Default::default()
+                },
+            ],
+            closed: false,
+            ..Default::default()
+        };
+        path.format_specific.insert(
+            "com.schriftgestalt.Glyphs.attr".to_string(),
+            json!({ "strokeWidth": 40 }),
+        );
+        let out = expand_stroked_path_with_options(&path, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(out.len(), 1);
+        let area = out[0].to_kurbo().unwrap().area();
+        assert!(
+            area > 0.0,
+            "CW-219: open stroke must emit CCW outer winding (positive area), got {area}"
+        );
     }
 }

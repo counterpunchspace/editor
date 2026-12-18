@@ -200,19 +200,6 @@ fn store_subset_header_cache(
     ));
 }
 
-/// CW-155 / CW-162: Keep only compile/filter-relevant `format_specific` keys when cloning glyphs,
-/// layers, or font headers into transient compile/subset/filter caches.
-/// CW-162: Strip known large editor-only font-level `format_specific` keys while
-/// preserving all compile/filter-relevant font metadata (`com.schriftgestalt.Glyphs.*`,
-/// custom parameters, kerningRTL, etc.).
-fn is_non_compile_font_format_specific_key(key: &str) -> bool {
-    key == "com.counterpunch.tabs"
-        || key == "com.schriftgestalt.Glyphs.displayStrings"
-        || key == "com.schriftgestalt.Glyphs.userData"
-        || key.starts_with("fuzz.")
-        || key.starts_with("norad.")
-}
-
 fn clone_font_format_specific_for_compile(
     fs: &babelfont::FormatSpecific,
 ) -> babelfont::FormatSpecific {
@@ -221,7 +208,7 @@ fn clone_font_format_specific_for_compile(
     }
     let mut out = babelfont::FormatSpecific::default();
     for (k, v) in fs.iter() {
-        if !is_non_compile_font_format_specific_key(k.as_str()) {
+        if !counterpunch_core::compile::is_non_compile_font_format_specific_key(k.as_str()) {
             out.insert(k.clone(), v.clone());
         }
     }
@@ -231,16 +218,7 @@ fn clone_font_format_specific_for_compile(
 fn clone_format_specific_for_compile(
     fs: &babelfont::FormatSpecific,
 ) -> babelfont::FormatSpecific {
-    if babelfont::FormatSpecific::is_empty(fs) {
-        return babelfont::FormatSpecific::default();
-    }
-    let mut out = babelfont::FormatSpecific::default();
-    for (k, v) in fs.iter() {
-        if counterpunch_core::compile::is_compile_relevant_glyph_or_layer_fs_key(k.as_str()) {
-            out.insert(k.clone(), v.clone());
-        }
-    }
-    out
+    counterpunch_core::compile::clone_compile_relevant_format_specific(fs)
 }
 
 fn clone_layer_for_compile(layer: &babelfont::Layer, keep_all_paths: bool) -> babelfont::Layer {
@@ -257,46 +235,28 @@ fn clone_layer_for_compile(layer: &babelfont::Layer, keep_all_paths: bool) -> ba
             .cloned()
             .collect()
     };
-    babelfont::Layer {
-        width: layer.width,
-        name: layer.name.clone(),
-        id: layer.id.clone(),
-        master: layer.master.clone(),
-        // CW-162: Guides are editor-only and never read by fontc or compile filters.
-        guides: Vec::new(),
+    // CW-162 / CW-223: Guides are editor-only and never read by fontc or compile filters.
+    counterpunch_core::compile::clone_layer_with(
+        layer,
+        Vec::new(),
         shapes,
-        anchors: layer.anchors.clone(),
-        color: layer.color,
-        layer_index: layer.layer_index,
-        is_background: layer.is_background,
-        background_layer_id: layer.background_layer_id.clone(),
-        location: layer.location.clone(),
-        smart_component_location: layer.smart_component_location.clone(),
-        active: layer.active,
-        vertical_advance: layer.vertical_advance,
-        vertical_origin: layer.vertical_origin,
-        format_specific: clone_format_specific_for_compile(&layer.format_specific),
-    }
+        clone_format_specific_for_compile(&layer.format_specific),
+    )
 }
 
 fn clone_glyph_for_compile(glyph: &babelfont::Glyph, keep_all_paths: bool) -> babelfont::Glyph {
-    babelfont::Glyph {
-        name: glyph.name.clone(),
-        production_name: glyph.production_name.clone(),
-        category: glyph.category.clone(),
-        codepoints: glyph.codepoints.clone(),
-        // CW-162: Background layers are editor-only and never compiled into TTFs.
-        layers: glyph
-            .layers
-            .iter()
-            .filter(|layer| !layer.is_background)
-            .map(|layer| clone_layer_for_compile(layer, keep_all_paths))
-            .collect(),
-        exported: glyph.exported,
-        direction: glyph.direction,
-        component_axes: glyph.component_axes.clone(),
-        format_specific: clone_format_specific_for_compile(&glyph.format_specific),
-    }
+    // CW-162 / CW-223: Background layers are editor-only and never compiled into TTFs.
+    let layers = glyph
+        .layers
+        .iter()
+        .filter(|layer| !layer.is_background)
+        .map(|layer| clone_layer_for_compile(layer, keep_all_paths))
+        .collect();
+    counterpunch_core::compile::clone_glyph_with(
+        glyph,
+        layers,
+        clone_format_specific_for_compile(&glyph.format_specific),
+    )
 }
 
 /// Precomputed GSUB layout closure graph, rebuilt once per FEA revision.
@@ -3485,7 +3445,30 @@ fn prepare_non_retained_components_before_retain(
         }
     }
 
-    // CW-177 / CW-188 / CW-207: Bake automatic sidebearing offsets on BOTH
+    // CW-218: When `non_retained_has_bool` is true, also compute the downward
+    // transitive component closure `bool_deps` starting from `bool_glyphs` so
+    // `Fip001Boolean` never flattens un-baked `=+/-=` auto-LSB on retained
+    // component dependencies (existing `"=0"` layer `metricLeft` neutralization
+    // prevents double-baking).
+    let mut bool_deps: HashSet<SmolStr> = HashSet::new();
+    if non_retained_has_bool && !bool_glyphs.is_empty() {
+        let mut queue: Vec<SmolStr> = bool_glyphs.iter().cloned().collect();
+        while let Some(name) = queue.pop() {
+            if let Some(glyph) = font.glyphs.get(name.as_str()) {
+                for layer in glyph.layers.iter().filter(|l| !l.is_background) {
+                    for shape in &layer.shapes {
+                        if let babelfont::Shape::Component(c) = shape {
+                            if bool_deps.insert(c.reference.clone()) {
+                                queue.push(c.reference.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // CW-177 / CW-188 / CW-207 / CW-218: Bake automatic sidebearing offsets on BOTH
     // non-retained glyphs (which `RetainGlyphs` decomposes into retained
     // composites) AND retained layers whose components are about to be
     // decomposed by `Fip001Boolean` or `RetainGlyphs`, neutralizing their layer
@@ -3511,7 +3494,8 @@ fn prepare_non_retained_components_before_retain(
                     continue;
                 }
                 let will_decompose_component = !is_retained
-                    || (non_retained_has_bool && bool_glyphs.contains(&glyph.name))
+                    || (non_retained_has_bool
+                        && (bool_glyphs.contains(&glyph.name) || bool_deps.contains(&glyph.name)))
                     || layer.shapes.iter().any(|shape| {
                         matches!(
                             shape,
@@ -4741,6 +4725,7 @@ fn apply_glyphs_metadata_filters(
     GlyphsBracketLayers::new(vec![])
         .apply(font)
         .map_err(|e| JsValue::from_str(&format!("GlyphsBracketLayers failed: {:?}", e)))?;
+    counterpunch_core::compile::suffix_bracket_layer_production_names(font);
     Ok(())
 }
 
@@ -6187,7 +6172,13 @@ fn glyph_eligible_for_fast_patch(
             .layers
             .iter()
             .any(|layer| layer.is_feature_variation())
-        && !var_suffix_bases.is_some_and(|bases| bases.contains(glyph.name.as_str()))
+        && !var_suffix_bases.is_some_and(|bases| {
+            bases.contains(glyph.name.as_str())
+                || glyph
+                    .production_name
+                    .as_deref()
+                    .is_some_and(|prod| bases.contains(prod))
+        })
 }
 
 fn compile_and_splice_mini_font(
@@ -13353,8 +13344,8 @@ fn snapshot_closure_overlay_layers(
     (overlay_layers, overlay_is_compile_filter)
 }
 
-/// CW-185: Load a filtered subset base font (respecting unified-mode ownership)
-/// and apply `kerning_overlay_entries` onto it.
+/// CW-185 / CW-225: Load an owned filtered subset base font and apply
+/// `kerning_overlay_entries` onto it.
 fn load_filtered_base_font_with_kerning_overlay(
     prepared_subset_key: &str,
     current_filter_epoch: u64,
@@ -13362,27 +13353,14 @@ fn load_filtered_base_font_with_kerning_overlay(
     compilation_options: &CompilationOptions,
     closure_subset: &[String],
     kerning_overlay_entries: &[PreviewKerningOverlayEntry],
-    unified: bool,
 ) -> Result<babelfont::Font, JsValue> {
-    let mut kerning_font = if unified {
-        let (owned, _) = take_or_build_filtered_base_font_owned(
-            prepared_subset_key,
-            current_filter_epoch,
-            current_base_epoch,
-            compilation_options,
-            closure_subset,
-        )?;
-        owned
-    } else {
-        let (arc, _) = get_or_populate_filtered_base_font(
-            prepared_subset_key,
-            current_filter_epoch,
-            current_base_epoch,
-            compilation_options,
-            closure_subset,
-        )?;
-        (*arc).clone()
-    };
+    let (mut kerning_font, _) = take_or_build_filtered_base_font_owned(
+        prepared_subset_key,
+        current_filter_epoch,
+        current_base_epoch,
+        compilation_options,
+        closure_subset,
+    )?;
     apply_kerning_overlay_entries_to_filtered_subset_font(
         &mut kerning_font,
         kerning_overlay_entries,
@@ -13576,7 +13554,6 @@ fn compile_preview_cached_font_from_last_layout_closure_arc(
                             &compilation_options,
                             &closure_subset,
                             &kerning_overlay_entries,
-                            true,
                         )?
                     } else {
                         let mut kerning_font = owned;
@@ -13618,7 +13595,6 @@ fn compile_preview_cached_font_from_last_layout_closure_arc(
                     &compilation_options,
                     &closure_subset,
                     &kerning_overlay_entries,
-                    unified,
                 )?
             }
         } else {
@@ -36090,6 +36066,130 @@ mod tests {
         assert_eq!(
             x_min, 25,
             "CW-207: subsetted compile_cached_font_inner must bake automatic metric_left (+25) once, not twice (got x_min={x_min})"
+        );
+    }
+
+    #[test]
+    fn cw217_glyph_eligible_for_fast_patch_checks_production_name_against_var_bases() {
+        let mut g = babelfont::Glyph::new("dollar");
+        g.exported = true;
+        g.production_name = Some("uni0024".into());
+        let mut bases = HashSet::new();
+        bases.insert("uni0024");
+        assert!(
+            !glyph_eligible_for_fast_patch(&g, Some(&bases)),
+            "CW-217: glyph whose production_name matches a .VAR. base must bail out of fast_ttf_patch"
+        );
+    }
+
+    #[test]
+    fn cw218_prepare_non_retained_bakes_downward_bool_dep_auto_lsb() {
+        let mut font = babelfont::Font::new();
+        font.upm = 1000;
+        let mut m = babelfont::Master::new("Regular", "M1", Default::default());
+        m.metrics.insert(babelfont::MetricType::Ascender, 800);
+        m.metrics.insert(babelfont::MetricType::Descender, -200);
+        font.masters.push(m);
+
+        // Base path glyph `base` x=[0, 100], y=[0, 200] (retained).
+        let mut g_base = babelfont::Glyph::new("base");
+        g_base.exported = true;
+        let mut l_base = babelfont::Layer::new(200.0);
+        l_base.id = Some("M1".to_string());
+        l_base.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        l_base.shapes.push(babelfont::Shape::Path(babelfont::Path {
+            nodes: vec![
+                babelfont::Node { x: 0.0, y: 0.0, nodetype: babelfont::NodeType::Line, ..Default::default() },
+                babelfont::Node { x: 100.0, y: 0.0, nodetype: babelfont::NodeType::Line, ..Default::default() },
+                babelfont::Node { x: 100.0, y: 200.0, nodetype: babelfont::NodeType::Line, ..Default::default() },
+                babelfont::Node { x: 0.0, y: 200.0, nodetype: babelfont::NodeType::Line, ..Default::default() },
+            ],
+            closed: true,
+            ..Default::default()
+        }));
+        g_base.layers.push(l_base);
+        font.glyphs.push(g_base);
+
+        // Retained automatic composite `B` referencing `base` with `metric_left = "=+40"`.
+        let mut g_b = babelfont::Glyph::new("B");
+        g_b.exported = true;
+        g_b.format_specific
+            .insert(GLYPHS_GLYPH_METRIC_LEFT_KEY.to_string(), serde_json::json!("=+40"));
+        let mut l_b = babelfont::Layer::new(240.0);
+        l_b.id = Some("M1".to_string());
+        l_b.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        let mut comp_fs = babelfont::FormatSpecific::default();
+        comp_fs.insert(GLYPHS_COMPONENT_ALIGNMENT_KEY.to_string(), serde_json::json!(1));
+        l_b.shapes.push(babelfont::Shape::Component(babelfont::Component {
+            reference: SmolStr::new("base"),
+            format_specific: comp_fs,
+            ..Default::default()
+        }));
+        g_b.layers.push(l_b);
+        font.glyphs.push(g_b);
+
+        // Non-retained subtraction cutter `_cut` x=[20, 40], y=[50, 150].
+        let mut g_cut = babelfont::Glyph::new("_cut");
+        g_cut.exported = false;
+        let mut l_cut = babelfont::Layer::new(200.0);
+        l_cut.id = Some("M1".to_string());
+        l_cut.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        let mut cut_path = babelfont::Path {
+            nodes: vec![
+                babelfont::Node { x: 20.0, y: 50.0, nodetype: babelfont::NodeType::Line, ..Default::default() },
+                babelfont::Node { x: 40.0, y: 50.0, nodetype: babelfont::NodeType::Line, ..Default::default() },
+                babelfont::Node { x: 40.0, y: 150.0, nodetype: babelfont::NodeType::Line, ..Default::default() },
+                babelfont::Node { x: 20.0, y: 150.0, nodetype: babelfont::NodeType::Line, ..Default::default() },
+            ],
+            closed: true,
+            ..Default::default()
+        };
+        cut_path
+            .format_specific
+            .insert("fip001-boolean".to_string(), serde_json::json!("subtraction"));
+        l_cut.shapes.push(babelfont::Shape::Path(cut_path));
+        g_cut.layers.push(l_cut);
+        font.glyphs.push(g_cut);
+
+        // Retained glyph `A` referencing retained `B` + non-retained `_cut`.
+        let mut g_a = babelfont::Glyph::new("A");
+        g_a.exported = true;
+        let mut l_a = babelfont::Layer::new(240.0);
+        l_a.id = Some("M1".to_string());
+        l_a.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        l_a.shapes.push(babelfont::Shape::Component(babelfont::Component {
+            reference: SmolStr::new("B"),
+            ..Default::default()
+        }));
+        l_a.shapes.push(babelfont::Shape::Component(babelfont::Component {
+            reference: SmolStr::new("_cut"),
+            ..Default::default()
+        }));
+        g_a.layers.push(l_a);
+        font.glyphs.push(g_a);
+
+        prepare_non_retained_components_before_retain(
+            &mut font,
+            &["A".to_string(), "B".to_string(), "base".to_string()],
+            false,
+            true,
+        )
+        .expect("CW-218 prepare must succeed");
+
+        let a_layer = &font.glyphs.get("A").unwrap().layers[0];
+        let min_x = a_layer
+            .shapes
+            .iter()
+            .filter_map(|s| match s {
+                babelfont::Shape::Path(p) => Some(p),
+                _ => None,
+            })
+            .flat_map(|p| p.nodes.iter())
+            .map(|n| n.x)
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            (min_x - 40.0).abs() < 1e-3,
+            "CW-218: retained component dep `B` auto-LSB (+40) must bake before Fip001Boolean flattens `A`, got min_x={min_x}"
         );
     }
 }

@@ -7,6 +7,7 @@ import {
     getActivePropertyPanelInputState,
     restoreActivePropertyPanelInput
 } from './ui/property-panel-input';
+import { createEl as createCanvasEl } from './ui/dom';
 import { reportRefusedEdit } from './glyph-canvas/edit-refusal-notice';
 import {
     getHighestVisibleVerticalMetricValue,
@@ -532,19 +533,9 @@ type ViewportSnapshot = {
     contentAnchorScreenFractionY?: number;
 };
 
-function createCanvasEl<K extends keyof HTMLElementTagNameMap>(
-    tag: K,
-    className?: string,
-    text?: string
-): HTMLElementTagNameMap[K] {
-    const el = document.createElement(tag);
-    if (className) el.className = className;
-    if (text !== undefined) el.textContent = text;
-    return el;
-}
-
 class GlyphCanvas {
     static COLLAPSED_EDITOR_VIEWPORT_FREEZE_WIDTH = 96;
+    private listenerAbortController = new AbortController();
     container: HTMLElement;
     primarySlot: HTMLElement | null = null;
     canvasHost: HTMLElement | null = null;
@@ -2249,19 +2240,33 @@ class GlyphCanvas {
         // Reset command-drawing modifiers whenever the browser window deactivates
         // or reactivates. Cmd+Tab does not deliver a Tab key event to the page, and
         // window blur/visibility alone are unreliable on macOS — sync from hasFocus().
+        const { signal } = this.listenerAbortController;
         const syncBrowserWindowActiveState = () => {
             this.syncBrowserWindowActiveState();
         };
-        window.addEventListener('blur', syncBrowserWindowActiveState);
-        window.addEventListener('focus', syncBrowserWindowActiveState);
+        window.addEventListener('blur', syncBrowserWindowActiveState, {
+            signal
+        });
+        window.addEventListener('focus', syncBrowserWindowActiveState, {
+            signal
+        });
         document.addEventListener(
             'visibilitychange',
-            syncBrowserWindowActiveState
+            syncBrowserWindowActiveState,
+            { signal }
         );
-        window.addEventListener('pagehide', syncBrowserWindowActiveState);
-        window.addEventListener('pageshow', syncBrowserWindowActiveState);
-        document.addEventListener('freeze', syncBrowserWindowActiveState);
-        document.addEventListener('resume', syncBrowserWindowActiveState);
+        window.addEventListener('pagehide', syncBrowserWindowActiveState, {
+            signal
+        });
+        window.addEventListener('pageshow', syncBrowserWindowActiveState, {
+            signal
+        });
+        document.addEventListener('freeze', syncBrowserWindowActiveState, {
+            signal
+        });
+        document.addEventListener('resume', syncBrowserWindowActiveState, {
+            signal
+        });
         this.browserWindowActive = this.isBrowserWindowActive();
         // Also reset when canvas loses focus
         this.canvas!.addEventListener('blur', () => {
@@ -2291,7 +2296,7 @@ class GlyphCanvas {
                         return;
                     handler(e);
                 },
-                true
+                { capture: true, signal }
             );
         };
         // Outline shortcuts stay available while another editor control has focus.
@@ -2397,7 +2402,7 @@ class GlyphCanvas {
                     this.render();
                 }
             },
-            true
+            { capture: true, signal }
         );
         document.addEventListener(
             'keyup',
@@ -2416,36 +2421,40 @@ class GlyphCanvas {
                 this.updateCursorStyle();
                 this.render();
             },
-            true
+            { capture: true, signal }
         );
         // Global Escape key handler (works even when sliders have focus)
         // Only active when editor view is focused
         // Note: Settings panel escape is handled in theme-switcher.js with capture phase
-        document.addEventListener('keydown', (e) => {
-            // Block all input during stack preview animation
-            if (this.stackPreviewAnimator.isInputBlocked()) {
-                e.preventDefault();
-                e.stopPropagation();
-                return;
-            }
-            if (e.key === 'Escape' && !e.metaKey && !e.ctrlKey) {
-                // Check if stack preview is active first
-                if (
-                    this.stackPreviewAnimator.isActive &&
-                    !this.stackPreviewAnimator.isAnimating
-                ) {
+        document.addEventListener(
+            'keydown',
+            (e) => {
+                // Block all input during stack preview animation
+                if (this.stackPreviewAnimator.isInputBlocked()) {
                     e.preventDefault();
                     e.stopPropagation();
-                    this.stackPreviewAnimator.reverseAnimation();
                     return;
                 }
-                if (!this.outlineEditor.active) {
-                    this.handleTextModeEscapeKey(e);
-                    return;
+                if (e.key === 'Escape' && !e.metaKey && !e.ctrlKey) {
+                    // Check if stack preview is active first
+                    if (
+                        this.stackPreviewAnimator.isActive &&
+                        !this.stackPreviewAnimator.isAnimating
+                    ) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        this.stackPreviewAnimator.reverseAnimation();
+                        return;
+                    }
+                    if (!this.outlineEditor.active) {
+                        this.handleTextModeEscapeKey(e);
+                        return;
+                    }
+                    this.outlineEditor.onEscapeKey(e);
                 }
-                this.outlineEditor.onEscapeKey(e);
-            }
-        });
+            },
+            { signal }
+        );
         // Intercept browser Find while the canvas owns keyboard focus.
         document.addEventListener(
             'keydown',
@@ -2472,57 +2481,64 @@ class GlyphCanvas {
                     onClose: () => this.focusCanvasNextTick()
                 });
             },
-            true
+            { capture: true, signal }
         );
         // Cmd+Alt+S handler with capture phase to activate stack preview
-        document.addEventListener('keydown', (e) => {
-            // Use code instead of key because Alt+S produces '‚' on macOS
-            if ((e.metaKey || e.ctrlKey) && e.altKey && e.code === 'KeyS') {
-                console.log('[GlyphCanvas] Cmd+Alt+S detected', {
-                    key: e.key,
-                    code: e.code,
-                    metaKey: e.metaKey,
-                    ctrlKey: e.ctrlKey,
-                    altKey: e.altKey,
-                    outlineEditorActive: this.outlineEditor.active,
-                    stackPreviewActive: this.stackPreviewAnimator.isActive,
-                    stackPreviewAnimating: this.stackPreviewAnimator.isAnimating
-                });
-                // Check if editing view is active and in editing mode
-                const isEditorFocused = isViewFocused('view-editor');
-                console.log('[GlyphCanvas] Editor focus check:', {
-                    isEditorFocused,
-                    outlineEditorActive: this.outlineEditor.active
-                });
-                if (isEditorFocused && this.outlineEditor.active) {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    if (
-                        !this.stackPreviewAnimator.isActive &&
-                        !this.stackPreviewAnimator.isAnimating
-                    ) {
-                        console.log(
-                            '[GlyphCanvas] Starting stack preview mode'
-                        );
-                        this.stackPreviewAnimator.startAnimation();
-                    } else if (
-                        this.stackPreviewAnimator.isActive &&
-                        !this.stackPreviewAnimator.isAnimating
-                    ) {
-                        console.log('[GlyphCanvas] Closing stack preview mode');
-                        this.stackPreviewAnimator.reverseAnimation();
+        document.addEventListener(
+            'keydown',
+            (e) => {
+                // Use code instead of key because Alt+S produces '‚' on macOS
+                if ((e.metaKey || e.ctrlKey) && e.altKey && e.code === 'KeyS') {
+                    console.log('[GlyphCanvas] Cmd+Alt+S detected', {
+                        key: e.key,
+                        code: e.code,
+                        metaKey: e.metaKey,
+                        ctrlKey: e.ctrlKey,
+                        altKey: e.altKey,
+                        outlineEditorActive: this.outlineEditor.active,
+                        stackPreviewActive: this.stackPreviewAnimator.isActive,
+                        stackPreviewAnimating:
+                            this.stackPreviewAnimator.isAnimating
+                    });
+                    // Check if editing view is active and in editing mode
+                    const isEditorFocused = isViewFocused('view-editor');
+                    console.log('[GlyphCanvas] Editor focus check:', {
+                        isEditorFocused,
+                        outlineEditorActive: this.outlineEditor.active
+                    });
+                    if (isEditorFocused && this.outlineEditor.active) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        if (
+                            !this.stackPreviewAnimator.isActive &&
+                            !this.stackPreviewAnimator.isAnimating
+                        ) {
+                            console.log(
+                                '[GlyphCanvas] Starting stack preview mode'
+                            );
+                            this.stackPreviewAnimator.startAnimation();
+                        } else if (
+                            this.stackPreviewAnimator.isActive &&
+                            !this.stackPreviewAnimator.isAnimating
+                        ) {
+                            console.log(
+                                '[GlyphCanvas] Closing stack preview mode'
+                            );
+                            this.stackPreviewAnimator.reverseAnimation();
+                        } else {
+                            console.log(
+                                '[GlyphCanvas] Stack preview already active or animating'
+                            );
+                        }
                     } else {
                         console.log(
-                            '[GlyphCanvas] Stack preview already active or animating'
+                            '[GlyphCanvas] Not starting stack preview - editor not focused or not active'
                         );
                     }
-                } else {
-                    console.log(
-                        '[GlyphCanvas] Not starting stack preview - editor not focused or not active'
-                    );
                 }
-            }
-        });
+            },
+            { signal }
+        );
         document.addEventListener(
             'keydown',
             (e) => {
@@ -2541,21 +2557,25 @@ class GlyphCanvas {
                     summaryLinkButton?.click();
                 }
             },
-            true
+            { capture: true, signal }
         );
-        document.addEventListener('keydown', (e) => {
-            if ((e.metaKey || e.ctrlKey) && e.altKey && e.code === 'KeyG') {
-                if (!isViewFocused('view-editor')) return;
-                e.preventDefault();
-                e.stopPropagation();
-                this.outlineEditor.toggleGuidelinesVisible();
-            }
-        });
+        document.addEventListener(
+            'keydown',
+            (e) => {
+                if ((e.metaKey || e.ctrlKey) && e.altKey && e.code === 'KeyG') {
+                    if (!isViewFocused('view-editor')) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    this.outlineEditor.toggleGuidelinesVisible();
+                }
+            },
+            { signal }
+        );
         // Focus/blur for cursor blinking
         this.canvas!.addEventListener('focus', () => this.onFocus());
         this.canvas!.addEventListener('blur', () => this.onBlur());
         // Window resize
-        window.addEventListener('resize', () => this.onResize());
+        window.addEventListener('resize', () => this.onResize(), { signal });
         // Viewport resize (window and splitters) plus overlay chrome (property
         // panel). The panel does not change the host box, so observe it too.
         this.resizeObserver = new ResizeObserver(() => this.onResize());
@@ -11953,6 +11973,16 @@ class GlyphCanvas {
         requestAnimationFrame(tryRepaint);
     }
     destroy(): void {
+        this.listenerAbortController.abort();
+        if (this._fontModelSyncRafId !== null) {
+            cancelAnimationFrame(this._fontModelSyncRafId);
+            this._fontModelSyncRafId = null;
+        }
+        document.removeEventListener(
+            'mousemove',
+            this.boundTextSelectionMouseMove
+        );
+        document.removeEventListener('mouseup', this.boundTextSelectionMouseUp);
         this.featureChangeAnimator?.cancel();
         window.removeEventListener(
             'drawingFingerprintChanged',
@@ -12651,15 +12681,75 @@ function scheduleDeferredFeaturesUiUpdate(): void {
     });
 }
 
-function scheduleDeferredPropertiesUiUpdate(): void {
-    if (pendingDeferredPropertiesUiRaf) return;
+let pendingDeferredPropertiesUiDrawingContentOnly = false;
+
+function isGlyphLocalCompileDetail(
+    detail:
+        | { editType?: string | null; changeSource?: string | null }
+        | null
+        | undefined
+): boolean {
+    const editType = detail?.editType ?? '';
+    const changeSource = detail?.changeSource ?? '';
+    return (
+        editType === 'outline' ||
+        editType === 'anchor' ||
+        editType === 'sidebearing' ||
+        editType === 'kerning-value' ||
+        changeSource.startsWith('mouse-drag-') ||
+        changeSource.startsWith('keyboard-')
+    );
+}
+
+function isDrawingContentOnlyCompileDetail(
+    detail:
+        | { editType?: string | null; changeSource?: string | null }
+        | null
+        | undefined
+): boolean {
+    const editType = detail?.editType ?? '';
+    const changeSource = detail?.changeSource ?? '';
+    if (
+        editType === 'kerning-value' ||
+        changeSource === 'keyboard-kerning-value'
+    )
+        return false;
+    return (
+        editType === 'anchor' ||
+        editType === 'sidebearing' ||
+        changeSource.startsWith('mouse-drag-') ||
+        changeSource.startsWith('keyboard-')
+    );
+}
+
+function scheduleDeferredPropertiesUiUpdate(
+    options?: { isDrawingContentOnly?: boolean }
+): void {
+    const isDrawingContentOnly = options?.isDrawingContentOnly === true;
+    if (pendingDeferredPropertiesUiRaf) {
+        if (!isDrawingContentOnly)
+            pendingDeferredPropertiesUiDrawingContentOnly = false;
+        return;
+    }
     pendingDeferredPropertiesUiRaf = true;
+    pendingDeferredPropertiesUiDrawingContentOnly = isDrawingContentOnly;
     requestAnimationFrame(() => {
         setTimeout(() => {
+            const lightweight = pendingDeferredPropertiesUiDrawingContentOnly;
             pendingDeferredPropertiesUiRaf = false;
+            pendingDeferredPropertiesUiDrawingContentOnly = false;
             const currentGc = window.glyphCanvas;
             if (!currentGc) return;
             const oe = currentGc.outlineEditor;
+            if (
+                lightweight &&
+                oe?.active &&
+                oe.selectedDrawingId &&
+                oe.drawingData
+            ) {
+                currentGc.updatePropertyPanel();
+                return;
+            }
             const skipAutoSelectMatchingDrawing = Boolean(
                 oe?.active &&
                 oe.selectedDrawingId &&
@@ -12688,6 +12778,7 @@ function setupFontLoadingListener() {
     console.log('🔧 Setting up font loading listeners...');
     pendingDeferredFeaturesUiRaf = false;
     pendingDeferredPropertiesUiRaf = false;
+    pendingDeferredPropertiesUiDrawingContentOnly = false;
     // Remove any existing listeners to prevent duplicates
     if (editingFontCompiledHandler) {
         window.removeEventListener(
@@ -13006,22 +13097,35 @@ function setupFontLoadingListener() {
                         gc.initialFontLoaded &&
                         !deferredCommittedSidebearingRender &&
                         !deferredIdleViewLock;
-                    const axesList =
-                        fontManager.currentFont?.fontModel?.axes ?? [];
-                    const currentAxesSignature = JSON.stringify(
-                        axesList.map((ax: any) => [
-                            ax?.tag ?? ax?.id ?? '',
-                            ax?.min,
-                            ax?.default,
-                            ax?.max,
-                            ax?.hidden === true
-                        ])
-                    );
-                    const skipAxesUIUpdate =
+                    const glyphLocalCompile = isGlyphLocalCompileDetail(detail);
+                    const drawingContentOnlyCompile =
+                        isDrawingContentOnlyCompileDetail(detail);
+                    let skipAxesUIUpdate: boolean;
+                    if (
+                        glyphLocalCompile &&
                         gc.initialFontLoaded &&
-                        gc._lastCompiledAxesSignature !== null &&
-                        gc._lastCompiledAxesSignature === currentAxesSignature;
-                    gc._lastCompiledAxesSignature = currentAxesSignature;
+                        gc._lastCompiledAxesSignature !== null
+                    ) {
+                        skipAxesUIUpdate = true;
+                    } else {
+                        const axesList =
+                            fontManager.currentFont?.fontModel?.axes ?? [];
+                        const currentAxesSignature = JSON.stringify(
+                            axesList.map((ax: any) => [
+                                ax?.tag ?? ax?.id ?? '',
+                                ax?.min,
+                                ax?.default,
+                                ax?.max,
+                                ax?.hidden === true
+                            ])
+                        );
+                        skipAxesUIUpdate =
+                            gc.initialFontLoaded &&
+                            gc._lastCompiledAxesSignature !== null &&
+                            gc._lastCompiledAxesSignature ===
+                                currentAxesSignature;
+                        gc._lastCompiledAxesSignature = currentAxesSignature;
+                    }
                     const rawSubsetKey =
                         typeof detail?.subsetKey === 'string'
                             ? detail.subsetKey
@@ -13104,7 +13208,9 @@ function setupFontLoadingListener() {
                                 skipAutoSelectMatchingDrawing: true
                             });
                         } else {
-                            scheduleDeferredPropertiesUiUpdate();
+                            scheduleDeferredPropertiesUiUpdate({
+                                isDrawingContentOnly: drawingContentOnlyCompile
+                            });
                         }
                         timelineMark(
                             'canvas.editingFontCompiled.committedSidebearingRenderCompleted'
@@ -13123,7 +13229,9 @@ function setupFontLoadingListener() {
                     )
                         scheduleDeferredFeaturesUiUpdate();
                     if (deferPropertiesUiUpdate)
-                        scheduleDeferredPropertiesUiUpdate();
+                        scheduleDeferredPropertiesUiUpdate({
+                            isDrawingContentOnly: drawingContentOnlyCompile
+                        });
                 } else {
                     console.warn(
                         '[GlyphCanvas]',

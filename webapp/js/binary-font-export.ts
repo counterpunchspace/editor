@@ -8,6 +8,7 @@ import { del, get, set } from 'idb-keyval';
 import { fontDestinationPluginManager } from './font-destination-plugin-manager';
 import { postBinaryFontExportMessage } from './binary-font-export-message';
 import { prepareCompileFilters } from './compile-filter-host';
+import { getErrorMessage } from './type-guards';
 import { Logger } from './logger';
 import { toTransferableArrayBuffer } from './transferable-bytes';
 import { showProceedDialog } from './ui/confirm-dialog';
@@ -345,10 +346,6 @@ async function compileFullFont(): Promise<{
     } finally {
         fullFontCompilation.releaseIsolatedWorker?.();
     }
-}
-
-function getErrorMessage(error: unknown): string {
-    return error instanceof Error ? error.message : String(error);
 }
 
 function getDirtyIndicator(): HTMLElement | null {

@@ -2,6 +2,7 @@ import tippy, { type Instance } from 'tippy.js';
 import type { QaLabel } from './auto-qa-matcher';
 import { isCorpusQaLabel } from './auto-qa-matcher';
 import { getTheme } from '../tippy-utils';
+import { createEl } from '../ui/dom';
 
 let autoQaTippy: Instance | null = null;
 
@@ -19,22 +20,19 @@ export function renderAutoQaWidget(labels: QaLabel[]): HTMLElement | null {
         return null;
     }
 
-    const widget = document.createElement('div');
-    widget.className = 'glyph-property-control glyph-auto-qa-widget';
+    const widget = createEl('div', 'glyph-property-control glyph-auto-qa-widget');
     widget.dataset.propertyField = 'auto-qa';
 
-    const label = document.createElement('span');
-    label.className = 'glyph-property-control-label';
-    label.textContent = 'QA';
+    const label = createEl('span', 'glyph-property-control-label', 'QA');
     label.title = 'Auto QA';
     widget.appendChild(label);
 
-    const icon = document.createElement('span');
-    icon.className = 'material-symbols-outlined glyph-auto-qa-icon';
-    icon.textContent = 'warning';
-    icon.setAttribute('role', 'img');
-    icon.setAttribute('aria-label', 'Auto QA warnings');
-    widget.appendChild(icon);
+    widget.appendChild(
+        createEl('span', 'material-symbols-outlined glyph-auto-qa-icon', 'warning', {
+            role: 'img',
+            'aria-label': 'Auto QA warnings'
+        })
+    );
 
     autoQaTippy = tippy(widget, {
         content: buildAutoQaPopup(labels),
@@ -56,17 +54,12 @@ export function destroyAutoQaTippy(): void {
 }
 
 export function buildAutoQaPopup(labels: QaLabel[]): HTMLElement {
-    const root = document.createElement('div');
-    root.className = 'info-popup-content glyph-auto-qa-popup';
-
-    const list = document.createElement('ul');
-    list.className = 'glyph-auto-qa-item-list';
+    const root = createEl('div', 'info-popup-content glyph-auto-qa-popup');
+    const list = createEl('ul', 'glyph-auto-qa-item-list');
     for (const item of labels) {
-        const row = document.createElement('li');
-        row.className = 'glyph-auto-qa-item';
+        const row = createEl('li', 'glyph-auto-qa-item', buildQaLabelParagraph(item));
         row.dataset.kind = item.kind;
         row.dataset.missing = item.missing;
-        row.appendChild(buildQaLabelParagraph(item));
         list.appendChild(row);
     }
     root.appendChild(list);
@@ -74,19 +67,14 @@ export function buildAutoQaPopup(labels: QaLabel[]): HTMLElement {
     if (!labels.some(isCorpusQaLabel)) {
         return root;
     }
-    const explainer = document.createElement('div');
-    explainer.className = 'glyph-auto-qa-explainer';
-    const explainerText = document.createElement('p');
-    explainerText.textContent = AUTO_QA_EXPLAINER;
-    explainer.appendChild(explainerText);
-    root.appendChild(explainer);
+    root.appendChild(
+        createEl(
+            'div',
+            'glyph-auto-qa-explainer',
+            createEl('p', undefined, AUTO_QA_EXPLAINER)
+        )
+    );
     return root;
-}
-
-function createTextElement(tag: 'pre' | 'strong', text: string): HTMLElement {
-    const element = document.createElement(tag);
-    element.textContent = text;
-    return element;
 }
 
 function buildQaLabelParagraph(label: QaLabel): HTMLParagraphElement {
@@ -101,15 +89,16 @@ function buildQaLabelParagraph(label: QaLabel): HTMLParagraphElement {
                 'run clockwise, for TrueType and PostScript curves alike. ' +
                 'Export reverses them for TrueType fonts, so they come out right. ' +
                 'To fix a contour, right-click it and choose ',
-            createTextElement('strong', 'Reverse path direction'),
+            createEl('strong', undefined, 'Reverse path direction'),
             '.'
         );
         return paragraph;
     }
-    const name = createTextElement('pre', label.displayName || label.missing);
+    const name = createEl('pre', undefined, label.displayName || label.missing);
     if (label.kind === 'wrong_component_order') {
-        const base = createTextElement(
+        const base = createEl(
             'pre',
+            undefined,
             label.relatedDisplayName || 'the base'
         );
         paragraph.append(

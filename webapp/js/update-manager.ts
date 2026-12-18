@@ -21,6 +21,7 @@ import {
     workerVersion
 } from './app-update';
 import { showUpdateInfo } from './update-info';
+import { getErrorMessage as errorMessage } from './type-guards';
 
 const console = new Logger('UpdateManager');
 
@@ -209,10 +210,6 @@ function setPendingUpdate(pending: PendingUpdate): void {
     document.dispatchEvent(
         new CustomEvent('counterpunch:update-available', { detail: pending })
     );
-}
-
-function errorMessage(error: unknown): string {
-    return error instanceof Error ? error.message : String(error);
 }
 
 function el<T extends HTMLElement = HTMLElement>(id: string): T | null {

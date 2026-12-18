@@ -1154,6 +1154,7 @@ test.describe('cloud collaboration fuzz', () => {
             let lastConvergedPolls = 0;
             let lastCheckAllCleanAndNoPoll = false;
             let lastConvergedTrafficSig: string | null = null;
+            let lastConvergedPendingByWindow: Record<string, number> = {};
             let lastConvergedMainHash: string | undefined;
             let lastConvergedMainSnapshot: FuzzSnapshot | null = null;
             let lastConvergedMainRoomMeta: {
@@ -2187,6 +2188,7 @@ test.describe('cloud collaboration fuzz', () => {
                                         skipFreshCompile: true,
                                         checkComposites: true,
                                         awaitCompileReady: true,
+                                        awaitEditingFontChangeFromPrev: true,
                                         skipReadIfNotCompileReady: true,
                                         readTiles: {
                                             glyphNames: FUZZ_GLYPHS,
@@ -2452,6 +2454,13 @@ test.describe('cloud collaboration fuzz', () => {
                                 );
                                 binMs = performance.now() - tBin;
                                 tileDigest = undefined;
+                            }
+                            const fusedPendingSync = isReference
+                                ? rawBinary?.pendingSyncCount
+                                : compiled?.pendingSyncCount;
+                            if (typeof fusedPendingSync === 'number') {
+                                lastConvergedPendingByWindow[window.name] =
+                                    fusedPendingSync;
                             }
                             return {
                                 compiled,
@@ -4773,6 +4782,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 quietMs: 150,
                                 eventDriven: true,
                                 session: cachedMainRoomSession,
+                                initialRooms: baseline.rooms,
                                 scopedDocIds:
                                     allPrepUrlsMapped && touchedDocIds.size > 0
                                         ? [...touchedDocIds]
@@ -4805,8 +4815,11 @@ test.describe('cloud collaboration fuzz', () => {
                             quietMs: 150,
                             eventDriven: true,
                             session: cachedMainRoomSession,
-                            ...(fallbackScoped
-                                ? { scopedDocIds: fallbackScoped }
+                            ...(baseline && fallbackScoped
+                                ? {
+                                      initialRooms: baseline.rooms,
+                                      scopedDocIds: fallbackScoped
+                                  }
                                 : {})
                         }
                     ));
@@ -4838,6 +4851,12 @@ test.describe('cloud collaboration fuzz', () => {
                         promise: Promise<unknown>;
                         scoped: boolean;
                         trafficSig: string;
+                        sinceCounts: Array<{
+                            frames: number;
+                            requests: number;
+                            sockets: number;
+                        }>;
+                        scopedShardIds?: string[];
                     } | null;
                 }
             ) => {
@@ -4862,6 +4881,16 @@ test.describe('cloud collaboration fuzz', () => {
                 );
                 const readSenderPending = async (): Promise<number> => {
                     if (!uploaderWindow) {
+                        return 0;
+                    }
+                    // FS-33: Reuse pendingSyncCount fused into checkAll when
+                    // zero room traffic arrived since convergence and pending
+                    // was already 0.
+                    if (
+                        roomTrafficQuietSignature(roomTraffic) ===
+                            lastConvergedTrafficSig &&
+                        lastConvergedPendingByWindow[uploader] === 0
+                    ) {
                         return 0;
                     }
                     return uploaderWindow.page.evaluate(() => {
@@ -4898,10 +4927,24 @@ test.describe('cloud collaboration fuzz', () => {
                 let pyVerifyPromise: Promise<unknown> | null = null;
                 let pyVerifyScoped = false;
                 let pyVerifyTrafficSig = preSleepTrafficSig;
+                let pyVerifySinceCounts: Array<{
+                    frames: number;
+                    requests: number;
+                    sockets: number;
+                }> = roomTraffic.map((traffic) => ({
+                    frames: traffic.frames.length,
+                    requests: traffic.requests.length,
+                    sockets: traffic.sockets.length
+                }));
+                let pyVerifyScopedShardIds: string[] | undefined;
                 if (options?.prestartedPyVerify) {
                     pyVerifyPromise = options.prestartedPyVerify.promise;
                     pyVerifyScoped = options.prestartedPyVerify.scoped;
                     pyVerifyTrafficSig = options.prestartedPyVerify.trafficSig;
+                    pyVerifySinceCounts =
+                        options.prestartedPyVerify.sinceCounts;
+                    pyVerifyScopedShardIds =
+                        options.prestartedPyVerify.scopedShardIds;
                 } else if (pyPeer && options?.pySnapshot) {
                     const preSleepStepSinceCounts = measured.mark.map(
                         ([frames, requests, sockets]) => ({
@@ -4933,6 +4976,7 @@ test.describe('cloud collaboration fuzz', () => {
                           )
                         : undefined;
                     pyVerifyScoped = scopedPyShardIds !== undefined;
+                    pyVerifyScopedShardIds = scopedPyShardIds;
                     pyVerifyPromise = pyPeer.pullAndVerify(
                         options.pySnapshot,
                         label,
@@ -5142,17 +5186,122 @@ test.describe('cloud collaboration fuzz', () => {
                     ]);
                     polledRooms = initialPolled;
                 }
+                const afterRooms =
+                    scopedDocs === roomDocsAfter
+                        ? polledRooms
+                        : { ...measured.rooms, ...polledRooms };
+                const roomDelta = diffRoomCounters(measured.rooms, afterRooms);
                 const trafficChangedSincePyVerify =
                     roomTrafficQuietSignature(roomTraffic) !==
                     pyVerifyTrafficSig;
                 if (pyVerifyPromise && pyPeer && options?.pySnapshot) {
                     if (trafficChangedSincePyVerify) {
-                        // Traffic arrived after pyVerify started (for example
-                        // an async catalog:* commit landing after glyph:* +
-                        // font-core converged): re-verify with a full pull now
-                        // that the room is quiet.
-                        await pyPeer.pullAndVerify(options.pySnapshot, label);
-                        pyPeerNeedsFullPull = false;
+                        // FS-34: Only re-pull when post-converge traffic had
+                        // an outbound write, an out-of-scope shard had
+                        // `updatesApplied > 0`, or the initial verify failed.
+                        // Re-pull only newly written non-catalog shards when
+                        // possible, keeping full pulls on fullSweep / catalog /
+                        // errors.
+                        const hasOutboundSincePyVerify = roomTraffic.some(
+                            (traffic, index) => {
+                                const start = pyVerifySinceCounts[index];
+                                for (
+                                    let i = start?.requests ?? 0;
+                                    i < traffic.requests.length;
+                                    i += 1
+                                ) {
+                                    const req = traffic.requests[i];
+                                    const method = String(
+                                        req?.method ?? ''
+                                    ).toUpperCase();
+                                    const isRoomTokenPost =
+                                        method === 'POST' &&
+                                        typeof req?.url === 'string' &&
+                                        req.url.includes('/room-token');
+                                    if (
+                                        method &&
+                                        method !== 'GET' &&
+                                        method !== 'HEAD' &&
+                                        !isRoomTokenPost
+                                    ) {
+                                        return true;
+                                    }
+                                }
+                                for (
+                                    let i = start?.frames ?? 0;
+                                    i < traffic.frames.length;
+                                    i += 1
+                                ) {
+                                    const frame = traffic.frames[i];
+                                    if (
+                                        frame?.direction === 'sent' &&
+                                        frame.binary
+                                    ) {
+                                        return true;
+                                    }
+                                }
+                                return false;
+                            }
+                        );
+                        const coveredShardSet = pyVerifyScopedShardIds
+                            ? new Set(pyVerifyScopedShardIds)
+                            : null;
+                        const outOfScopeUpdatedShards = Object.entries(
+                            roomDelta
+                        )
+                            .filter(
+                                ([id, delta]) =>
+                                    delta.updatesApplied > 0 &&
+                                    id !== 'font-deps' &&
+                                    (!coveredShardSet ||
+                                        !coveredShardSet.has(id))
+                            )
+                            .map(([id]) => id);
+                        if (
+                            pyVerifyError === null &&
+                            !hasOutboundSincePyVerify &&
+                            (!pyVerifyScoped ||
+                                outOfScopeUpdatedShards.length === 0)
+                        ) {
+                            if (!pyVerifyScoped) {
+                                pyPeerNeedsFullPull = false;
+                            }
+                        } else {
+                            const postPyTouched = extractTouchedRoomDocs(
+                                pyVerifySinceCounts,
+                                new Set(roomDocsAfter)
+                            );
+                            const writtenShardIds = Array.from(
+                                new Set([
+                                    ...postPyTouched.touchedDocIds,
+                                    ...outOfScopeUpdatedShards
+                                ])
+                            ).filter((id) => id !== 'font-deps');
+                            const canScopedRepull =
+                                pyVerifyError === null &&
+                                !pyPeerNeedsFullPull &&
+                                !options?.fullSweep &&
+                                postPyTouched.allUrlsMapped &&
+                                writtenShardIds.length > 0 &&
+                                !writtenShardIds.some(
+                                    (id) =>
+                                        id.startsWith('catalog:') ||
+                                        !(id in measured.rooms)
+                                );
+                            if (canScopedRepull) {
+                                await pyPeer.pullAndVerify(
+                                    options.pySnapshot,
+                                    label,
+                                    { shardIds: writtenShardIds }
+                                );
+                            } else {
+                                await pyPeer.pullAndVerify(
+                                    options.pySnapshot,
+                                    label
+                                );
+                                pyPeerNeedsFullPull = false;
+                            }
+                        }
                     } else if (pyVerifyError !== null) {
                         // Zero room traffic arrived since pyVerify started:
                         // rethrow the divergence verbatim.
@@ -5161,16 +5310,11 @@ test.describe('cloud collaboration fuzz', () => {
                         pyPeerNeedsFullPull = false;
                     }
                 }
-                const afterRooms =
-                    scopedDocs === roomDocsAfter
-                        ? polledRooms
-                        : { ...measured.rooms, ...polledRooms };
                 if (activeProfile) {
                     activeProfile.expectTrafficFetchMs = Math.round(
                         performance.now() - tFetch
                     );
                 }
-                const roomDelta = diffRoomCounters(measured.rooms, afterRooms);
                 const rooms = Object.fromEntries(
                     Object.entries(roomDelta).map(([id, delta]) => [
                         named(id),
@@ -5594,6 +5738,12 @@ test.describe('cloud collaboration fuzz', () => {
                     promise: Promise<unknown>;
                     scoped: boolean;
                     trafficSig: string;
+                    sinceCounts: Array<{
+                        frames: number;
+                        requests: number;
+                        sockets: number;
+                    }>;
+                    scopedShardIds?: string[];
                 } | null = null;
                 snapshot = await checkAll(stepLabel, {
                     expectChange: !isUndoOrRedo,
@@ -5651,10 +5801,19 @@ test.describe('cloud collaboration fuzz', () => {
                         // Attach a no-op rejection handler so an early throw
                         // inside checkAll never triggers UnhandledPromiseRejection.
                         promise.catch(() => {});
+                        const convergedSinceCounts = roomTraffic.map(
+                            (traffic) => ({
+                                frames: traffic.frames.length,
+                                requests: traffic.requests.length,
+                                sockets: traffic.sockets.length
+                            })
+                        );
                         prestartedPyVerify = {
                             promise,
                             scoped: scopedShardIds !== undefined,
-                            trafficSig: convergedTrafficSig
+                            trafficSig: convergedTrafficSig,
+                            sinceCounts: convergedSinceCounts,
+                            scopedShardIds
                         };
                     }
                 });
@@ -20537,6 +20696,245 @@ test.describe('cloud collaboration fuzz', () => {
                         residentTombChecked.workerTombShapes,
                         'sparse resident-tombstone (FG-2): O2 worker FONT_CACHE preserved glyphId3 contour after glyphId2 unload'
                     ).toBeGreaterThan(0);
+                    // FH-99 (CT-99 + CT-100): Verify on M (with live linked
+                    // peer L1) that `_parkGlyphDoc` retains a tombstoned shard
+                    // as `dormant` (vs standalone O2 teardown in FH-97), and
+                    // that a Variation `*.feaVar.N` keeps its base glyph shard
+                    // `live` through `_evictIdleLiveGlyphDocs(0)` and
+                    // `liveGlyphDocumentIdsFromSubset`.
+                    const fh99Result = await mainPage.evaluate(
+                        async ({ tombId2 }) => {
+                            const w = window as any;
+                            const bridge = w.patchSyncEngine;
+                            const gc = w.glyphCanvas;
+                            const cp = w.cloudPlugin;
+                            const mustRetain =
+                                bridge?._mustRetainShardsForLinkedPeers?.() ===
+                                true;
+                            const tombShardBefore =
+                                bridge?._glyphShards?.get?.(tombId2)?.kind ??
+                                null;
+                            if (tombShardBefore === 'live') {
+                                bridge?._parkGlyphDoc?.(tombId2);
+                            }
+                            const tombShardAfterPark =
+                                bridge?._glyphShards?.get?.(tombId2)?.kind ??
+                                null;
+                            const aDocId =
+                                bridge?.glyphDocumentIdForName?.('a') ?? null;
+                            const aGlyphId = aDocId?.startsWith('glyph:')
+                                ? aDocId.slice('glyph:'.length)
+                                : null;
+                            if (aDocId) {
+                                bridge?.ensureGlyphDocumentLoaded?.(aDocId);
+                            }
+                            const origGetCurrentGlyphName =
+                                gc?.getCurrentGlyphName;
+                            let aKindAfterEvict: string | null = null;
+                            let capturedSubsetDocIds: string[] = [];
+                            if (gc) {
+                                gc.getCurrentGlyphName = () => 'a.feaVar.0';
+                            }
+                            try {
+                                bridge?._evictIdleLiveGlyphDocs?.(0);
+                                aKindAfterEvict = aGlyphId
+                                    ? (bridge?._glyphShards?.get?.(aGlyphId)
+                                          ?.kind ?? null)
+                                    : null;
+                                if (
+                                    typeof cp?._syncLiveEditorDocuments ===
+                                        'function' &&
+                                    bridge
+                                ) {
+                                    await cp._syncLiveEditorDocuments(bridge, {
+                                        syncLiveDocumentIds(ids: string[]) {
+                                            capturedSubsetDocIds = ids;
+                                            return Promise.resolve();
+                                        }
+                                    });
+                                }
+                            } finally {
+                                if (gc) {
+                                    gc.getCurrentGlyphName =
+                                        origGetCurrentGlyphName;
+                                }
+                            }
+                            return {
+                                mustRetain,
+                                tombShardAfterPark,
+                                aDocId,
+                                aKindAfterEvict,
+                                subsetIncludesA:
+                                    !!aDocId &&
+                                    capturedSubsetDocIds.includes(aDocId)
+                            };
+                        },
+                        { tombId2: sparseTombMutated.tombGlyphId2! }
+                    );
+                    expect(
+                        fh99Result.mustRetain,
+                        'FH-99 (CT-99): M reports linked peers active'
+                    ).toBe(true);
+                    expect(
+                        fh99Result.tombShardAfterPark,
+                        'FH-99 (CT-99): M retains tombstoned shard as dormant while linked peer L1 is connected'
+                    ).toBe('dormant');
+                    expect(
+                        fh99Result.aKindAfterEvict,
+                        'FH-99 (CT-100): Variation a.feaVar.0 keeps base glyph `a` shard live through _evictIdleLiveGlyphDocs(0)'
+                    ).toBe('live');
+                    expect(
+                        fh99Result.subsetIncludesA,
+                        'FH-99 (CT-100): liveGlyphDocumentIdsFromSubset maps a.feaVar.0 to base glyph `a` document id'
+                    ).toBe(true);
+                    // FH-100 (PM-195): On sparse O2, open kerningEditorDialog,
+                    // commit a kerning pair involving an evicted glyph (not
+                    // idieresis/idotless so FG-5 stays intact), assert O2
+                    // hydrates the blocker and converges to M, then delete the
+                    // test pair and close the dialog.
+                    const fh100Commit = await o2Page.evaluate(async () => {
+                        const w = window as any;
+                        const bridge = w.patchSyncEngine;
+                        const dlg = w.kerningEditorDialog;
+                        const font = w.currentFontModel;
+                        if (!bridge || !dlg || !font) {
+                            return { skipped: true as const };
+                        }
+                        const catalogNames: string[] = Array.isArray(
+                            font.glyphOrder
+                        )
+                            ? font.glyphOrder
+                            : [];
+                        const evictedName =
+                            catalogNames.find((name) => {
+                                if (
+                                    !name ||
+                                    name === 'a' ||
+                                    name === 'idieresis' ||
+                                    name === 'idotless' ||
+                                    name.startsWith('fuzz.')
+                                ) {
+                                    return false;
+                                }
+                                const docId =
+                                    bridge.glyphDocumentIdForName?.(name);
+                                return (
+                                    !!docId &&
+                                    bridge.hasResidentGlyphDocument?.(docId) !==
+                                        true
+                                );
+                            }) ?? null;
+                        if (!evictedName) {
+                            return { skipped: true as const };
+                        }
+                        const evictedDocId =
+                            bridge.glyphDocumentIdForName(evictedName);
+                        const hadBlockerBefore =
+                            (bridge.listSparseKerningWriteBlockers?.([
+                                'a',
+                                evictedName
+                            ])?.length ?? 0) > 0 ||
+                            bridge.hasResidentGlyphDocument?.(evictedDocId) !==
+                                true;
+                        dlg.open();
+                        const input = document.createElement('input');
+                        input.dataset.stationIndex = '0';
+                        input.dataset.first = 'a';
+                        input.dataset.second = evictedName;
+                        input.value = '-17';
+                        await dlg.commitCellValue(input, -17);
+                        await bridge.waitForPendingCloudCommits?.();
+                        const residentAfter =
+                            bridge.hasResidentGlyphDocument?.(evictedDocId) ===
+                            true;
+                        return {
+                            skipped: false as const,
+                            evictedName,
+                            hadBlockerBefore,
+                            residentAfter
+                        };
+                    });
+                    expect(
+                        fh100Commit.skipped,
+                        'FH-100 (PM-195): found an evicted glyph on sparse O2 for kerning dialog test'
+                    ).toBe(false);
+                    if (!fh100Commit.skipped) {
+                        expect(
+                            fh100Commit.hadBlockerBefore,
+                            'FH-100 (PM-195): target glyph was evicted on O2 before kerningEditorDialog commit'
+                        ).toBe(true);
+                        expect(
+                            fh100Commit.residentAfter,
+                            'FH-100 (PM-195): kerningEditorDialog hydrated sparse blocker before committing'
+                        ).toBe(true);
+                        await expect
+                            .poll(
+                                () =>
+                                    mainPage.evaluate(
+                                        (secondName) => {
+                                            const st = (
+                                                window as any
+                                            ).currentFontModel?.stations?.[0];
+                                            const k = st?.kerning;
+                                            if (!k) return null;
+                                            return (
+                                                k[`a\0${secondName}`] ??
+                                                k[`("a","${secondName}")`] ??
+                                                k.a?.[secondName] ??
+                                                null
+                                            );
+                                        },
+                                        fh100Commit.evictedName
+                                    ),
+                                {
+                                    timeout: 15000,
+                                    intervals: [25, 50, 100, 200],
+                                    message: `FH-100 (PM-195): M converged kerning pair (a, ${fh100Commit.evictedName}) = -17 from sparse O2`
+                                }
+                            )
+                            .toBe(-17);
+                        await o2Page.evaluate(async (secondName) => {
+                            const w = window as any;
+                            const dlg = w.kerningEditorDialog;
+                            const bridge = w.patchSyncEngine;
+                            if (dlg) {
+                                const input = document.createElement('input');
+                                input.dataset.stationIndex = '0';
+                                input.dataset.first = 'a';
+                                input.dataset.second = secondName;
+                                input.value = '';
+                                await dlg.commitCellValue(input, null);
+                                dlg.close();
+                            }
+                            await bridge?.waitForPendingCloudCommits?.();
+                        }, fh100Commit.evictedName);
+                        await expect
+                            .poll(
+                                () =>
+                                    mainPage.evaluate(
+                                        (secondName) => {
+                                            const st = (
+                                                window as any
+                                            ).currentFontModel?.stations?.[0];
+                                            const k = st?.kerning;
+                                            if (!k) return null;
+                                            return (
+                                                k[`a\0${secondName}`] ??
+                                                k[`("a","${secondName}")`] ??
+                                                k.a?.[secondName] ??
+                                                null
+                                            );
+                                        },
+                                        fh100Commit.evictedName
+                                    ),
+                                {
+                                    timeout: 15000,
+                                    intervals: [25, 50, 100, 200],
+                                    message: `FH-100 (PM-195): M converged deletion of test kerning pair (a, ${fh100Commit.evictedName})`
+                                }
+                            )
+                            .toBeNull();
+                    }
                     // Exercise on-demand sparse hydration & sparse-rename
                     // FG-5 (part 1): while `idieresis` is evicted, hydrate base
                     // `idotless` (`purpose: 'compile'`, forward-only) and verify
@@ -33264,6 +33662,37 @@ test.describe('cloud collaboration fuzz', () => {
                         const minXSelfBoolNoLsb = parseSvgMinX(
                             readGlyphOutline('m.cw144')
                         );
+                        // FH-98 (CW-207): setting metricLeft: '==+25' on
+                        // retained auto-aligned composite m.cw144 (referencing
+                        // non-retained m.cw152_part with no metricLeft) must
+                        // bake LSB once (+25, not +50).
+                        bridge.beginTransaction(
+                            'FH-98 CW-207 metricLeft on retained auto-aligned composite m.cw144',
+                            'm.cw144',
+                            {
+                                compileChangeSource: 'outline',
+                                compileEditType: null
+                            }
+                        );
+                        try {
+                            const comp = font.findGlyph('m.cw144');
+                            for (const stId of ['M1', 'M2']) {
+                                const d = comp?.findDrawingByStationId?.(stId);
+                                if (d) {
+                                    d.format_specific = {
+                                        ...(d.format_specific ?? {}),
+                                        'com.schriftgestalt.Glyphs.metricLeft':
+                                            '==+25'
+                                    };
+                                }
+                            }
+                        } finally {
+                            bridge.endTransaction();
+                        }
+                        await recompileAndApply();
+                        const minXRetainedLsb = parseSvgMinX(
+                            readGlyphOutline('m.cw144')
+                        );
                         // 4. Clean up m.cw144 & m.cw152_part and restore FUZZ_TEXT.
                         bridge.beginTransaction(
                             'FH-72/FH-78/FH-79 delete temp glyphs',
@@ -33300,7 +33729,8 @@ test.describe('cloud collaboration fuzz', () => {
                             minXAfterAutoLsb,
                             outlineAfterWarmPartMutate,
                             minXSelfBoolWithLsb,
-                            minXSelfBoolNoLsb
+                            minXSelfBoolNoLsb,
+                            minXRetainedLsb
                         };
                     }, FUZZ_TEXT);
                     expect(
@@ -33385,6 +33815,13 @@ test.describe('cloud collaboration fuzz', () => {
                         ),
                         'FH-92 (CW-188): direct subtraction cutter on retained composite m.cw144 preserves +30 metricLeft shift'
                     ).toBe(30);
+                    expect(
+                        Math.round(
+                            fh72Result.minXRetainedLsb -
+                                fh72Result.minXSelfBoolNoLsb
+                        ),
+                        'FH-98 (CW-207): metricLeft ==+25 on retained auto-aligned composite m.cw144 bakes LSB once (+25, not +50)'
+                    ).toBe(25);
                 }
 
                 // Author-only undo on feature:ss01:1: M edits ss01, O2 edits

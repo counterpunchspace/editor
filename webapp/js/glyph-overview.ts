@@ -318,6 +318,7 @@ class GlyphOverview extends GlyphOverviewView {
     }
     private readonly maxHighlightScrollSyncAttempts = 8;
     private pendingChangedGlyphs = new Set<string>();
+    private pendingComponentDependentExpansionGlyphs = new Set<string>();
     private changedGlyphRefreshTimer: number | null = null;
     private changedGlyphRefreshForceImmediate = false;
 
@@ -327,6 +328,7 @@ class GlyphOverview extends GlyphOverviewView {
             this.changedGlyphRefreshTimer = null;
         }
         this.pendingChangedGlyphs.clear();
+        this.pendingComponentDependentExpansionGlyphs.clear();
         this.changedGlyphRefreshForceImmediate = false;
     }
 
@@ -416,7 +418,10 @@ class GlyphOverview extends GlyphOverviewView {
                         this.onFontModelSyncBound();
                     }
                     this.flushPendingHiddenFullOutlineRender();
-                    if (this.pendingChangedGlyphs.size > 0) {
+                    if (
+                        this.pendingChangedGlyphs.size > 0 ||
+                        this.pendingComponentDependentExpansionGlyphs.size > 0
+                    ) {
                         this.schedulePendingChangedGlyphRefresh(true);
                     }
                 });
@@ -785,7 +790,9 @@ class GlyphOverview extends GlyphOverviewView {
     private async onGlyphChanged(event: Event): Promise<void> {
         const detail = (event as CustomEvent).detail;
         const forceImmediateRefresh = detail?.forceImmediateRefresh === true;
-        const glyphNames = Array.isArray(detail?.glyphNames)
+        const expandComponentDependentsOnFlush =
+            detail?.expandComponentDependentsOnFlush === true;
+        const rawGlyphNames: string[] = Array.isArray(detail?.glyphNames)
             ? detail.glyphNames.filter(
                   (glyphName: unknown): glyphName is string =>
                       typeof glyphName === 'string' && glyphName.length > 0
@@ -793,8 +800,29 @@ class GlyphOverview extends GlyphOverviewView {
             : typeof detail?.glyphName === 'string' && detail.glyphName.length
               ? [detail.glyphName]
               : [];
-        if (!glyphNames.length) {
+        if (!rawGlyphNames.length) {
             return;
+        }
+        let glyphNames = rawGlyphNames;
+        if (expandComponentDependentsOnFlush) {
+            if (forceImmediateRefresh || !this.isOverviewHidden()) {
+                const fontModel =
+                    window.fontManager?.currentFont?.fontModel ??
+                    window.currentFontModel;
+                if (fontModel?.collectComponentDependentGlyphs) {
+                    const expanded = new Set(rawGlyphNames);
+                    for (const dep of fontModel.collectComponentDependentGlyphs(
+                        expanded
+                    )) {
+                        expanded.add(dep);
+                    }
+                    glyphNames = Array.from(expanded);
+                }
+            } else {
+                for (const name of rawGlyphNames) {
+                    this.pendingComponentDependentExpansionGlyphs.add(name);
+                }
+            }
         }
 
         // Every overview widget shares outline data; drop the stale copies
@@ -911,7 +939,10 @@ class GlyphOverview extends GlyphOverviewView {
     }
 
     private schedulePendingChangedGlyphRefresh(forceImmediate = false): void {
-        if (this.pendingChangedGlyphs.size === 0) {
+        if (
+            this.pendingChangedGlyphs.size === 0 &&
+            this.pendingComponentDependentExpansionGlyphs.size === 0
+        ) {
             return;
         }
         // PM-158: Keep invalidated glyph names queued while the overview is
@@ -954,12 +985,40 @@ class GlyphOverview extends GlyphOverviewView {
     }
 
     private async flushPendingChangedGlyphRefreshes(): Promise<void> {
-        if (this.pendingChangedGlyphs.size === 0) {
+        if (
+            this.pendingChangedGlyphs.size === 0 &&
+            this.pendingComponentDependentExpansionGlyphs.size === 0
+        ) {
             return;
         }
-        const glyphNames = Array.from(this.pendingChangedGlyphs);
+        const pendingSet = new Set(this.pendingChangedGlyphs);
+        if (this.pendingComponentDependentExpansionGlyphs.size > 0) {
+            const fontModel =
+                window.fontManager?.currentFont?.fontModel ??
+                window.currentFontModel;
+            if (fontModel?.collectComponentDependentGlyphs) {
+                const addedDeps: string[] = [];
+                for (const dep of fontModel.collectComponentDependentGlyphs(
+                    this.pendingComponentDependentExpansionGlyphs
+                )) {
+                    if (!pendingSet.has(dep)) {
+                        addedDeps.push(dep);
+                        if (this.getTileByGlyphName(dep)) {
+                            pendingSet.add(dep);
+                        }
+                    }
+                }
+                if (addedDeps.length > 0) {
+                    invalidateSharedGlyphOutlines(addedDeps);
+                    this.bumpGlyphRefreshGeneration(addedDeps);
+                }
+            }
+        }
+        const glyphNames = Array.from(pendingSet);
         this.cancelChangedGlyphRefresh();
-        await this.refreshChangedGlyphTiles(glyphNames);
+        if (glyphNames.length > 0) {
+            await this.refreshChangedGlyphTiles(glyphNames);
+        }
     }
 
     /**

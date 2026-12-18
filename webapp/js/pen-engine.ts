@@ -11,6 +11,7 @@
  */
 
 import { getRustDocBackend } from './rust-doc-store';
+import { lruGet, lruSet } from './type-guards';
 
 export const PEN_DATA_KEY = 'com.counterpunch.pen';
 export const GLYPHS_ATTR_KEY = 'com.schriftgestalt.Glyphs.attr';
@@ -143,25 +144,6 @@ if (
     typeof window.addEventListener === 'function'
 ) {
     window.addEventListener('fontLoaded', clearPenEvalCache);
-}
-
-function lruGet<V>(cache: Map<string, V>, key: string): V | undefined {
-    const val = cache.get(key);
-    if (val !== undefined) {
-        cache.delete(key);
-        cache.set(key, val);
-    }
-    return val;
-}
-
-function lruSet<V>(cache: Map<string, V>, key: string, val: V): void {
-    if (cache.has(key)) {
-        cache.delete(key);
-    } else if (cache.size >= PEN_EVAL_CACHE_MAX) {
-        const oldest = cache.keys().next().value;
-        if (oldest !== undefined) cache.delete(oldest);
-    }
-    cache.set(key, val);
 }
 
 function getPenWasm(): PenWasmBackend | null {
@@ -493,7 +475,7 @@ export function evaluatePenPath(
         const result = JSON.parse(
             wasm.evaluate_pen_path_json(json)
         ) as PenEvalResult;
-        lruSet(penEvalCache, json, result);
+        lruSet(penEvalCache, json, result, PEN_EVAL_CACHE_MAX);
         return result;
     } catch (err) {
         console.warn('[PenEngine] Failed to evaluate pen path:', err);

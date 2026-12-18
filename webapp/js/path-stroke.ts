@@ -2,6 +2,7 @@ import type { Babelfont } from './babelfont';
 import { generateStableId } from './change-bridge-ydoc';
 import { glyphsAttrFromFormatSpecific } from './punch-fill-contours';
 import { getRustDocBackend } from './rust-doc-store';
+import { lruGet, lruSet } from './type-guards';
 
 const STROKE_CACHE_MAX_ENTRIES = 128;
 const strokeExpansionCache = new Map<string, ExpandedStrokeContour[] | null>();
@@ -10,24 +11,6 @@ const penPointHandlesCache = new Map<string, PenPointHandleGeometry[]>();
 export function clearPathStrokeCaches(): void {
     strokeExpansionCache.clear();
     penPointHandlesCache.clear();
-}
-
-function lruGet<V>(cache: Map<string, V>, key: string): V | undefined {
-    const hit = cache.get(key);
-    if (hit !== undefined) {
-        cache.delete(key);
-        cache.set(key, hit);
-    }
-    return hit;
-}
-
-function lruSet<V>(cache: Map<string, V>, key: string, value: V): void {
-    if (cache.has(key)) cache.delete(key);
-    else if (cache.size >= STROKE_CACHE_MAX_ENTRIES) {
-        const oldest = cache.keys().next().value;
-        if (oldest !== undefined) cache.delete(oldest);
-    }
-    cache.set(key, value);
 }
 
 export type GlyphsCapCode = 0 | 1 | 2 | 3;
@@ -371,7 +354,7 @@ export function evaluatePathPenPointHandles(
             progIn: h.progIn,
             progOut: h.progOut
         }));
-        lruSet(penPointHandlesCache, json, result);
+        lruSet(penPointHandlesCache, json, result, STROKE_CACHE_MAX_ENTRIES);
         return result;
     } catch {
         return [];
@@ -425,7 +408,7 @@ export function expandStrokedPathContours(
                   closed: true as const
               }))
             : null;
-        lruSet(strokeExpansionCache, cacheKey, result);
+        lruSet(strokeExpansionCache, cacheKey, result, STROKE_CACHE_MAX_ENTRIES);
         return result;
     } catch {
         return null;

@@ -7488,8 +7488,8 @@ class FontManager {
         drawingId: string,
         drawingData: Babelfont.Layer,
         changeSource: string = 'unknown',
-        options?: { suppressCompile?: boolean }
-    ) {
+        options?: { suppressCompile?: boolean; skipDirtyIndicator?: boolean }
+    ): Promise<Babelfont.Layer | null> {
         const drawingDataCopy = this.serializeDrawingForStorage(
             glyphName,
             drawingId,
@@ -7500,7 +7500,7 @@ class FontManager {
                 '[FontManager]',
                 `Failed to serialize drawing ${drawingId} in glyph ${glyphName}`
             );
-            return;
+            return null;
         }
         const isInteractiveEdit =
             changeSource.startsWith('mouse-drag') ||
@@ -7511,14 +7511,14 @@ class FontManager {
                 `[FontManager]`,
                 `Glyph ${glyphName} not found - cannot save drawing data`
             );
-            return;
+            return null;
         }
         if (!glyph.layers) {
             console.error(
                 `[FontManager]`,
                 `Glyph ${glyphName} has no drawings - cannot save drawing data`
             );
-            return;
+            return null;
         }
         const rustDocHandle = getRustDocHandle(this.currentFont?.babelfontData);
         const modelDocHandle = getRustDocHandle(
@@ -7536,7 +7536,7 @@ class FontManager {
                     '[FontManager]',
                     `Failed to commit stored drawing ${drawingId} in glyph ${glyphName}`
                 );
-                return;
+                return null;
             }
             // PM-27: Single RustDoc WASM write instead of ~30-40 Proxy field
             // crossings across stored + model writeback.
@@ -7556,7 +7556,7 @@ class FontManager {
                     '[FontManager]',
                     `Failed to commit stored drawing ${drawingId} in glyph ${glyphName}`
                 );
-                return;
+                return null;
             }
             this.syncSerializedDrawingIntoObjectModel(
                 glyphName,
@@ -7570,7 +7570,7 @@ class FontManager {
         window.patchSyncEngine?.setFontJson?.(this.currentFont!.babelfontData);
         if (isInteractiveEdit) this.pendingBabelfontJsonSyncAfterDrag = true;
         else {
-            if (!this.syncBabelfontJsonFromCurrentModel()) return;
+            if (!this.syncBabelfontJsonFromCurrentModel()) return null;
             this.pendingBabelfontJsonSyncAfterDrag = false;
         }
         const suppressCompile = Boolean(options?.suppressCompile);
@@ -7583,7 +7583,10 @@ class FontManager {
             this.setEditingCompileContext(changeSource, null);
             this.currentFont!.markDirty(changeSource);
         }
-        await this.updateDirtyIndicator();
+        if (!options?.skipDirtyIndicator) {
+            await this.updateDirtyIndicator();
+        }
+        return drawingDataCopy;
     }
     /**
      * Re-seed the Rust worker document from the authoritative bridge state.

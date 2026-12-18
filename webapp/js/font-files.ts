@@ -8,6 +8,7 @@ import {
 } from './font-windows/font-formats';
 export { isPartiallyLoadedFont, PARTIAL_FONT_SAVE_AS_MESSAGE };
 import { campaignQuery } from './campaign-tags';
+import { getErrorMessage } from './type-guards';
 import { type NativeAdapter } from './file-system-adapter';
 import {
     documentKeyFromUrl,
@@ -108,10 +109,6 @@ function armDefaultStartupRegularLocation(): void {
     if (window.stateManager) {
         window.stateManager.editor_variation_location = { wght: 400 };
     }
-}
-
-function getErrorMessage(error: unknown): string {
-    return error instanceof Error ? error.message : String(error);
 }
 
 type OpenFontOptions = {

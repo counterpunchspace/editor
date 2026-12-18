@@ -1,4 +1,5 @@
 import { isCollabTraceOn, recordCollabTrace } from './collab-trace';
+import { getErrorMessage as errorMessage } from './type-guards';
 import { parseFeatureVariationGlyphName } from './babelfont-model';
 import { BrokenDocumentError, ClockGapError } from './yjs-update-integrity';
 import { assertEncodableDocumentState } from './cloud-document-encode-gate';
@@ -499,10 +500,6 @@ export function cloudReconnectDelayMs(attempt: number, idle = false): number {
               );
     const jitter = 0.8 + Math.random() * 0.4;
     return Math.round(exponential * jitter);
-}
-
-function errorMessage(error: unknown): string {
-    return error instanceof Error ? error.message : String(error);
 }
 
 function lapsedSubscriptionMessage(

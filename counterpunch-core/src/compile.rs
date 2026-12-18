@@ -367,6 +367,7 @@ pub fn compile_materialized_font(
     GlyphsBracketLayers::new(vec![])
         .apply(&mut font)
         .map_err(|e| CoreError::Compile(format!("GlyphsBracketLayers failed: {e:?}")))?;
+    suffix_bracket_layer_production_names(&mut font);
 
     let mut opts = CompilationOptions::default();
     opts.skip_features = request.skip_features;
@@ -472,6 +473,36 @@ pub fn bake_automatic_sidebearing_offsets_in_font(
     }
 }
 
+/// CW-217: `GlyphsBracketLayers` clones `production_name` verbatim from the base
+/// glyph onto synthesized `<base>.VAR.<n>` alternate glyphs. Suffix each
+/// alternate's `production_name` with `.VAR.<n>` so `fontir` / `post` never
+/// collide on duplicate production names.
+pub fn suffix_bracket_layer_production_names(font: &mut babelfont::Font) {
+    for glyph in font.glyphs.iter_mut() {
+        let Some((_, var_suffix)) = glyph.name.as_str().split_once(".VAR.") else {
+            continue;
+        };
+        if let Some(prod) = glyph.production_name.as_deref() {
+            if !prod.contains(".VAR.") {
+                glyph.production_name = Some(smol_str::SmolStr::from(format!(
+                    "{prod}.VAR.{var_suffix}"
+                )));
+            }
+        }
+    }
+}
+
+/// CW-162 / CW-220: Strip known large editor-only font-level `format_specific` keys while
+/// preserving all compile/filter-relevant font metadata (`com.schriftgestalt.Glyphs.*`,
+/// custom parameters, kerningRTL, etc.).
+pub fn is_non_compile_font_format_specific_key(key: &str) -> bool {
+    key == "com.counterpunch.tabs"
+        || key == "com.schriftgestalt.Glyphs.displayStrings"
+        || key == "com.schriftgestalt.Glyphs.userData"
+        || key.starts_with("fuzz.")
+        || key.starts_with("norad.")
+}
+
 /// CW-183: Canonical predicate for glyph/layer `format_specific` keys that affect
 /// compilation or filtering and must be retained in compile/subset caches and
 /// pre-hydration memory-release publishes into `SHARED_ACTIVE_FONT`.
@@ -485,6 +516,69 @@ pub fn is_compile_relevant_glyph_or_layer_fs_key(key: &str) -> bool {
             && key != "com.schriftgestalt.Glyphs.userData"
             && key != "com.schriftgestalt.Glyphs.layer.userData"
             && key != "com.schriftgestalt.Glyphs.displayStrings")
+}
+
+/// CW-223: Clone only compile/filter-relevant glyph or layer `format_specific` keys.
+pub fn clone_compile_relevant_format_specific(
+    fs: &babelfont::FormatSpecific,
+) -> babelfont::FormatSpecific {
+    if babelfont::FormatSpecific::is_empty(fs) {
+        return babelfont::FormatSpecific::default();
+    }
+    let mut out = babelfont::FormatSpecific::default();
+    for (k, v) in fs.iter() {
+        if is_compile_relevant_glyph_or_layer_fs_key(k.as_str()) {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    out
+}
+
+/// CW-223: Clone a `babelfont::Layer` with caller-supplied `guides`, `shapes`, and `format_specific`.
+pub fn clone_layer_with(
+    layer: &babelfont::Layer,
+    guides: Vec<babelfont::Guide>,
+    shapes: Vec<babelfont::Shape>,
+    format_specific: babelfont::FormatSpecific,
+) -> babelfont::Layer {
+    babelfont::Layer {
+        width: layer.width,
+        name: layer.name.clone(),
+        id: layer.id.clone(),
+        master: layer.master.clone(),
+        guides,
+        shapes,
+        anchors: layer.anchors.clone(),
+        color: layer.color,
+        layer_index: layer.layer_index,
+        is_background: layer.is_background,
+        background_layer_id: layer.background_layer_id.clone(),
+        location: layer.location.clone(),
+        smart_component_location: layer.smart_component_location.clone(),
+        active: layer.active,
+        vertical_advance: layer.vertical_advance,
+        vertical_origin: layer.vertical_origin,
+        format_specific,
+    }
+}
+
+/// CW-223: Clone a `babelfont::Glyph` with caller-supplied `layers` and `format_specific`.
+pub fn clone_glyph_with(
+    glyph: &babelfont::Glyph,
+    layers: Vec<babelfont::Layer>,
+    format_specific: babelfont::FormatSpecific,
+) -> babelfont::Glyph {
+    babelfont::Glyph {
+        name: glyph.name.clone(),
+        production_name: glyph.production_name.clone(),
+        category: glyph.category.clone(),
+        codepoints: glyph.codepoints.clone(),
+        layers,
+        exported: glyph.exported,
+        direction: glyph.direction,
+        component_axes: glyph.component_axes.clone(),
+        format_specific,
+    }
 }
 
 pub fn shape_has_fip001_boolean(shape: &babelfont::Shape) -> bool {
@@ -511,6 +605,39 @@ pub fn font_has_fip001_boolean(font: &babelfont::Font) -> bool {
 mod tests {
     use super::*;
     use crate::handles::FontOpenOptions;
+
+    #[test]
+    fn cw217_suffix_bracket_layer_production_names_preserves_var_suffix() {
+        let mut font = babelfont::Font::new();
+        let mut base = babelfont::Glyph::new("dollar");
+        base.production_name = Some("uni0024".into());
+        font.glyphs.push(base);
+
+        let mut alt = babelfont::Glyph::new("dollar.VAR.1");
+        alt.production_name = Some("uni0024".into());
+        font.glyphs.push(alt);
+
+        let mut already = babelfont::Glyph::new("cent.VAR.2");
+        already.production_name = Some("uni00A2.VAR.2".into());
+        font.glyphs.push(already);
+
+        let mut no_prod = babelfont::Glyph::new("euro.VAR.1");
+        no_prod.production_name = None;
+        font.glyphs.push(no_prod);
+
+        suffix_bracket_layer_production_names(&mut font);
+
+        assert_eq!(font.glyphs.get("dollar").unwrap().production_name.as_deref(), Some("uni0024"));
+        assert_eq!(
+            font.glyphs.get("dollar.VAR.1").unwrap().production_name.as_deref(),
+            Some("uni0024.VAR.1")
+        );
+        assert_eq!(
+            font.glyphs.get("cent.VAR.2").unwrap().production_name.as_deref(),
+            Some("uni00A2.VAR.2")
+        );
+        assert_eq!(font.glyphs.get("euro.VAR.1").unwrap().production_name, None);
+    }
 
     #[test]
     fn subset_compile_with_features_referencing_excluded_glyph_succeeds() {

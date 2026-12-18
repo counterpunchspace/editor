@@ -103,31 +103,8 @@ import {
 // Import FEA mode for Ace Editor (registers the mode automatically)
 import './mode-fea';
 import { escapeHtml as escapeFeatureHtml } from './ui/escape-html';
+import { createButton, createEl } from './ui/dom';
 const console = new Logger('FontInfo');
-
-function createEl<K extends keyof HTMLElementTagNameMap>(
-    tag: K,
-    className?: string,
-    text?: string
-): HTMLElementTagNameMap[K] {
-    const el = document.createElement(tag);
-    if (className) el.className = className;
-    if (text !== undefined) el.textContent = text;
-    return el;
-}
-
-function createButton(
-    className: string,
-    text: string,
-    onClick: () => void,
-    ariaLabel?: string
-): HTMLButtonElement {
-    const btn = createEl('button', className, text);
-    btn.type = 'button';
-    if (ariaLabel) btn.setAttribute('aria-label', ariaLabel);
-    btn.addEventListener('click', onClick);
-    return btn;
-}
 
 function createLabeledTable(
     className: string,
@@ -3279,6 +3256,12 @@ class FontInfoManager {
         this.prefixListItems.clear();
         this.classListItems.clear();
         this.featureListItems.clear();
+        this.selectedStationIndex = 0;
+        this.selectedInstanceIndex = 0;
+        this.selectedAxisIndex = 0;
+        this.selectedStationIndices = new Set([0]);
+        this.selectedInstanceIndices = new Set([0]);
+        this.selectedAxisIndices = new Set([0]);
         if (
             this.currentTab === 'general' ||
             this.currentTab === 'names' ||
@@ -3289,6 +3272,11 @@ class FontInfoManager {
             this.currentTab === 'compile_filters'
         )
             this.scheduleVisibleTabRefresh(this.currentTab, { force: true });
+        if ((this.currentTab as string) === 'skills') {
+            this.loadPluginSettingsList();
+            if (this.pluginSettingsOpenId)
+                this.showPluginSettings(this.pluginSettingsOpenId);
+        }
         // Load features data if we're on the features tab
         if (this.currentTab === 'features') {
             console.log('[FontInfo] Loading features lists (onFontLoaded)');

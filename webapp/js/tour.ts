@@ -8,6 +8,7 @@ import { hideAll as hideAllTippies } from 'tippy.js';
 import { Logger } from './logger';
 import { bindModalEscape, type ModalEscapeBinding } from './ui/modal-escape';
 import { showUnsavedChangesDialog } from './ui/confirm-dialog';
+import { isAutomatedSession } from './type-guards';
 import {
     getTourSlideByIndex,
     TOUR_FUSTAT_PATH,
@@ -111,10 +112,6 @@ function getHost(): TourHost {
         watchdogTimer: 0,
         unbindWatchdog: null
     }));
-}
-
-function isAutomatedSession(): boolean {
-    return !!window.isTestMode?.();
 }
 
 function readTourFlag(key: string): boolean {

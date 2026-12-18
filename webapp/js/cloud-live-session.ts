@@ -1339,7 +1339,7 @@ export class CloudLiveSession {
         const staleToken = this._token;
         this._credentialRefreshState.fetchedAt = 0;
         this._resetHttpOutboxRetryPhases({});
-        const finishResume = (): void => {
+        const finishResume = (credentialsRefreshed: boolean): void => {
             if (
                 this._sessionLifecycle.kind === 'disconnected' ||
                 this._sessionLifecycle.kind === 'access-revoked' ||
@@ -1349,7 +1349,8 @@ export class CloudLiveSession {
             )
                 return;
             const nextWriteAccess: 'writable' | 'read-only' =
-                this._currentTokenRole() === 'viewer'
+                this._currentTokenRole() === 'viewer' ||
+                (!credentialsRefreshed && this._isWriteAccessLost())
                     ? 'read-only'
                     : 'writable';
             if (wasSignedOut) {
@@ -1405,7 +1406,7 @@ export class CloudLiveSession {
                 void this._runSessionReadyBarrier().catch(() => undefined);
         };
         if (!needsRefresh) {
-            finishResume();
+            finishResume(false);
             return Promise.resolve();
         }
         let resumingState: Extract<
@@ -1468,7 +1469,10 @@ export class CloudLiveSession {
                 }
                 return;
             }
-            finishResume();
+            if (!wasSignedOut && !refreshed && this._isReadOnly()) {
+                return;
+            }
+            finishResume(refreshed);
         })();
         if (wasSignedOut) {
             resumingState = {

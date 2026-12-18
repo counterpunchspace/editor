@@ -1,5 +1,5 @@
 import type { FileSystemAdapter, FileInfo } from './file-system-adapter';
-import { isRecord } from './type-guards';
+import { getErrorMessage, isRecord } from './type-guards';
 import { settingsFolder, SETTINGS_FOLDER_PATHS } from './settings-folder';
 import { postBinaryFontExportMessage } from './binary-font-export-message';
 import { Logger } from './logger';
@@ -157,10 +157,6 @@ function getWheelDistributionName(wheelPath: string): string | null {
         .slice(0, separator)
         .replace(/[-_.]+/g, '-')
         .toLowerCase();
-}
-
-function getErrorMessage(error: unknown): string {
-    return error instanceof Error ? error.message : String(error);
 }
 
 function parseDestinationMetadata(

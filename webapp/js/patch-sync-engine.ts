@@ -65,8 +65,10 @@ import {
     deriveDrawingIdFromPath,
     deriveDrawingIdsFromPaths,
     deriveObjectInfoFromPath,
+    compactReplayValueIfLarge,
     getDrawingTouchKey,
     historyReplayValue,
+    isCompactReplayJsonValue,
     isSnapshotRootPath,
     getPathSegments,
     invalidateHistoryStateCache,
@@ -1590,6 +1592,22 @@ export function estimateValueApproxBytes(
     return 96 + Math.round((sampledBytes / sampledCount) * keyCount);
 }
 
+function estimateChangeLogSnapshotBytes(value: unknown): number {
+    if (isCompactReplayJsonValue(value)) {
+        return value.__cpCompactJson.length * 2 + 128;
+    }
+    const raw = estimateValueApproxBytes(value);
+    if (
+        value !== null &&
+        typeof value === 'object' &&
+        !(value instanceof Uint8Array) &&
+        !(value instanceof ArrayBuffer)
+    ) {
+        return Math.round(raw * 2.5);
+    }
+    return raw;
+}
+
 function getChangeLogEntryApproxBytes(
     entry: ChangeLogEntry,
     isSubEntry: boolean = false
@@ -1602,19 +1620,19 @@ function getChangeLogEntryApproxBytes(
         (entry.transactionLabel?.length ?? 0) * 2 +
         (entry.glyphRenames?.length ?? 0) * 128 +
         (entry.workerReplayTargets?.length ?? 0) * 96;
-    total += estimateValueApproxBytes(entry.oldValue);
-    total += estimateValueApproxBytes(entry.newValue);
+    total += estimateChangeLogSnapshotBytes(entry.oldValue);
+    total += estimateChangeLogSnapshotBytes(entry.newValue);
     if (
         entry.replayOldValue !== undefined &&
         entry.replayOldValue !== entry.oldValue
     ) {
-        total += estimateValueApproxBytes(entry.replayOldValue);
+        total += estimateChangeLogSnapshotBytes(entry.replayOldValue);
     }
     if (
         entry.replayNewValue !== undefined &&
         entry.replayNewValue !== entry.newValue
     ) {
-        total += estimateValueApproxBytes(entry.replayNewValue);
+        total += estimateChangeLogSnapshotBytes(entry.replayNewValue);
     }
     if (entry.semanticChangeLogEntries?.length) {
         for (const sub of entry.semanticChangeLogEntries) {
@@ -1623,6 +1641,49 @@ function getChangeLogEntryApproxBytes(
     }
     changeLogEntryApproxBytesCache.set(entry, total);
     return total;
+}
+
+function compactChangeLogEntryForStorage(
+    entry: ChangeLogEntry
+): ChangeLogEntry {
+    const origReplayOld = entry.replayOldValue;
+    const origReplayNew = entry.replayNewValue;
+    const compactOld =
+        origReplayOld !== undefined
+            ? compactReplayValueIfLarge(
+                  origReplayOld,
+                  estimateValueApproxBytes(origReplayOld)
+              )
+            : origReplayOld;
+    const compactNew =
+        origReplayNew !== undefined
+            ? compactReplayValueIfLarge(
+                  origReplayNew,
+                  estimateValueApproxBytes(origReplayNew)
+              )
+            : origReplayNew;
+    if (compactOld === origReplayOld && compactNew === origReplayNew) {
+        return entry;
+    }
+    return {
+        ...entry,
+        ...(compactOld !== origReplayOld
+            ? {
+                  replayOldValue: compactOld,
+                  ...(entry.oldValue === origReplayOld
+                      ? { oldValue: compactOld }
+                      : {})
+              }
+            : {}),
+        ...(compactNew !== origReplayNew
+            ? {
+                  replayNewValue: compactNew,
+                  ...(entry.newValue === origReplayNew
+                      ? { newValue: compactNew }
+                      : {})
+              }
+            : {})
+    };
 }
 
 const MAX_COLLAB_LOG_PREVIEW_STRING_LENGTH = 160;
@@ -1642,6 +1703,9 @@ function summarizeCollaborationLogValue(value: unknown): unknown {
     }
     if (Array.isArray(value)) {
         return `[Array(${value.length})]`;
+    }
+    if (isCompactReplayJsonValue(value)) {
+        return `[Compact JSON (${value.__cpCompactJson.length} chars)]`;
     }
     if (typeof value === 'object') {
         const keys = Object.keys(value as Record<string, unknown>);
@@ -4575,7 +4639,7 @@ export class PatchSyncEngine {
         // while linked peers are connected, matching CT-82).
         const mappedName = this._glyphNameById.get(glyphId);
         if (
-            !this._hasConnectedLinkedPeers() &&
+            !this._mustRetainShardsForLinkedPeers() &&
             this._isTombstonedGlyphDocument(documentId) &&
             !this._glyphHasRetainedLocalState(glyphId, mappedName)
         ) {
@@ -4734,7 +4798,7 @@ export class PatchSyncEngine {
     }
     /** Tear down dormant tombstoned glyph shards that no longer have local state or catch-up (PM-190). */
     private _sweepTombstonedDormantShards(): void {
-        if (this._hasConnectedLinkedPeers()) return;
+        if (this._mustRetainShardsForLinkedPeers()) return;
         const unloadedDocIds: string[] = [];
         for (const [glyphId, shard] of [...this._glyphShards.entries()]) {
             if (shard.kind !== 'dormant') continue;
@@ -7476,6 +7540,15 @@ export class PatchSyncEngine {
         ).windowSync?.peers;
         return Boolean(peers && Number(peers.size) > 0);
     }
+    private _mustRetainShardsForLinkedPeers(): boolean {
+        if (
+            typeof window !== 'undefined' &&
+            window.windowRole?.isLinkedWindow?.() === true
+        ) {
+            return false;
+        }
+        return this._hasConnectedLinkedPeers();
+    }
     private _unloadCleanGlyphDocuments(
         keepIds: Iterable<string>,
         options?: { ignorePeers?: boolean }
@@ -7483,7 +7556,7 @@ export class PatchSyncEngine {
         const keep = new Set([...keepIds].filter(Boolean));
         if (!options?.ignorePeers && this._hasConnectedLinkedPeers())
             return [];
-        const liveName =
+        const rawLiveName =
             (
                 window as Window & {
                     glyphCanvas?: {
@@ -7498,6 +7571,10 @@ export class PatchSyncEngine {
                 }
             ).glyphCanvas?.getCurrentGlyphName?.() ||
             null;
+        const liveName = rawLiveName
+            ? (parseFeatureVariationGlyphName(rawLiveName)?.baseName ??
+              rawLiveName)
+            : null;
         if (liveName) {
             const liveId = this._glyphIdByName.get(liveName);
             if (liveId) keep.add(liveId);
@@ -7804,18 +7881,70 @@ export class PatchSyncEngine {
                   })?.glyphCatalog
                 : undefined;
         }
+        const unblockFreedNames = (namesToUnblock: Set<string>): string[] => {
+            const unblockedNames: string[] = [];
+            for (const freedName of namesToUnblock) {
+                if (this._glyphIdByName.has(freedName)) continue;
+                for (const [candidateId, shard] of this._glyphShards) {
+                    if (
+                        candidateId === glyphId ||
+                        shard.kind !== 'live' ||
+                        isCatalogTombstone(catalog, candidateId) ||
+                        this._pendingDestroyedGlyphIds.has(candidateId)
+                    )
+                        continue;
+                    const candidateMap = shard.doc.getMap('glyph');
+                    if (candidateMap.size === 0) continue;
+                    if (candidateMap.get('name') === freedName) {
+                        const candidatePrev =
+                            this._blockedShardPreviousName.get(candidateId);
+                        this._blockedShardPreviousName.delete(candidateId);
+                        this._glyphIdByName.set(freedName, candidateId);
+                        this._glyphNameById.set(candidateId, freedName);
+                        if (
+                            candidatePrev &&
+                            candidatePrev !== freedName &&
+                            candidatePrev !== candidateId
+                        )
+                            this._setBoundedMapEntry(
+                                this._recentShardRenames,
+                                candidatePrev,
+                                freedName,
+                                PatchSyncEngine.MAX_RETIRED_OR_RENAMED_GLYPHS
+                            );
+                        unblockedNames.push(freedName);
+                        break;
+                    }
+                }
+            }
+            return unblockedNames;
+        };
+        const releaseAllOwnedNames = (): string[] => {
+            const freed = new Set<string>();
+            const prev = this._glyphNameById.get(glyphId);
+            if (prev && this._glyphIdByName.get(prev) === glyphId) {
+                this._glyphIdByName.delete(prev);
+                freed.add(prev);
+            }
+            for (const [mappedName, mappedId] of [...this._glyphIdByName]) {
+                if (mappedId === glyphId) {
+                    this._glyphIdByName.delete(mappedName);
+                    freed.add(mappedName);
+                }
+            }
+            this._forgetGlyphNameForId(glyphId);
+            return unblockFreedNames(freed);
+        };
         if (
             (!options?.ignoreCatalogTombstone &&
                 isCatalogTombstone(catalog, glyphId)) ||
             this._pendingDestroyedGlyphIds.has(glyphId)
         ) {
-            this._forgetGlyphNameForId(glyphId);
-            return [];
+            return releaseAllOwnedNames();
         }
         const glyphMap = doc.getMap('glyph');
         if (glyphMap.size === 0) {
-            this._forgetGlyphNameForId(glyphId);
-            return [];
+            return releaseAllOwnedNames();
         }
         const nameValue = glyphMap.get('name');
         const docName =
@@ -7901,42 +8030,7 @@ export class PatchSyncEngine {
         // of a cyclic rename `A <-> B` arriving after the first half was
         // temporarily blocked), immediately re-index any live resident shard
         // whose `docName` matches a newly freed name so it can be materialized.
-        const unblockedNames: string[] = [];
-        for (const freedName of freedNames) {
-            if (this._glyphIdByName.has(freedName)) continue;
-            for (const [candidateId, shard] of this._glyphShards) {
-                if (
-                    candidateId === glyphId ||
-                    shard.kind !== 'live' ||
-                    isCatalogTombstone(catalog, candidateId) ||
-                    this._pendingDestroyedGlyphIds.has(candidateId)
-                )
-                    continue;
-                const candidateMap = shard.doc.getMap('glyph');
-                if (candidateMap.size === 0) continue;
-                if (candidateMap.get('name') === freedName) {
-                    const candidatePrev =
-                        this._blockedShardPreviousName.get(candidateId);
-                    this._blockedShardPreviousName.delete(candidateId);
-                    this._glyphIdByName.set(freedName, candidateId);
-                    this._glyphNameById.set(candidateId, freedName);
-                    if (
-                        candidatePrev &&
-                        candidatePrev !== freedName &&
-                        candidatePrev !== candidateId
-                    )
-                        this._setBoundedMapEntry(
-                            this._recentShardRenames,
-                            candidatePrev,
-                            freedName,
-                            PatchSyncEngine.MAX_RETIRED_OR_RENAMED_GLYPHS
-                        );
-                    unblockedNames.push(freedName);
-                    break;
-                }
-            }
-        }
-        return unblockedNames;
+        return unblockFreedNames(freedNames);
     }
     /**
      * A name the index gave a glyph the catalog has since deleted is free: a
@@ -8357,7 +8451,7 @@ export class PatchSyncEngine {
                 if (!this._hasHeldGlyphDoc(glyphId)) {
                     this._forgetGlyphNameForId(glyphId);
                 } else if (
-                    !this._hasConnectedLinkedPeers() &&
+                    !this._mustRetainShardsForLinkedPeers() &&
                     this._isTombstonedGlyphDocument(docId) &&
                     !this._glyphHasRetainedLocalState(glyphId, mapped) &&
                     !this.hasGlyphCatchUp(docId) &&
@@ -9638,6 +9732,7 @@ export class PatchSyncEngine {
             envelope: CollaborationMessageEnvelope;
             stagedId: string | null;
             dependsOn?: string[];
+            packetCount: number;
             written: Promise<unknown>;
         }
     >();
@@ -9786,6 +9881,7 @@ export class PatchSyncEngine {
             envelope,
             stagedId,
             ...(stagedDependsOn ? { dependsOn: stagedDependsOn } : {}),
+            packetCount: (previous?.packetCount ?? 0) + 1,
             written
         });
         this._heldStageChains.set(packet.documentId, written);
@@ -9802,7 +9898,12 @@ export class PatchSyncEngine {
     private _takeStagedHeldGroup(
         groupKey: string,
         finalEnvelope: CollaborationMessageEnvelope | null
-    ): { written: Promise<unknown>; release: () => void } {
+    ): {
+        written: Promise<unknown>;
+        release: () => void;
+        update?: Uint8Array;
+        packetCount?: number;
+    } {
         const staged = this._stagedHeld.get(groupKey);
         this._stagedHeld.delete(groupKey);
         if (!staged) return { written: Promise.resolve(), release: () => {} };
@@ -9811,6 +9912,8 @@ export class PatchSyncEngine {
             : null;
         return {
             written: staged.written,
+            update: staged.update,
+            packetCount: staged.packetCount,
             release: () => {
                 if (staged.stagedId && staged.stagedId !== finalId) {
                     void Promise.resolve(
@@ -9856,10 +9959,6 @@ export class PatchSyncEngine {
         const dependsOn: string[] = [];
         for (const [groupKey, group] of ordered) {
             const documentId = group[0].documentId;
-            const update =
-                group.length === 1
-                    ? group[0].update
-                    : Y.mergeUpdates(group.map((packet) => packet.update));
             const envelopes = group
                 .map((packet) => packet.envelope)
                 .filter(
@@ -9875,6 +9974,12 @@ export class PatchSyncEngine {
                       )
                     : (envelopes[0] ?? null);
             const staged = this._takeStagedHeldGroup(groupKey, envelope);
+            const update =
+                group.length === 1
+                    ? group[0].update
+                    : staged.update && staged.packetCount === group.length
+                      ? staged.update
+                      : Y.mergeUpdates(group.map((packet) => packet.update));
             const isGlyphDocument = documentId.startsWith('glyph:');
             const explicitDependsOn = group.flatMap(
                 (packet) => packet.dependsOn ?? []
@@ -13699,14 +13804,16 @@ export class PatchSyncEngine {
                     );
                 }
             }
-            if (effectiveRemoteEntries.length)
-                this._syncRemoteJsonFromYDoc(effectiveRemoteEntries);
+            const patchedWholeGlyphs = effectiveRemoteEntries.length
+                ? this._syncRemoteJsonFromYDoc(effectiveRemoteEntries)
+                : null;
             if (clearedFormatSpecific && resolvedDocumentId.startsWith('glyph:')) {
                 const glyphId = resolvedDocumentId.slice('glyph:'.length);
                 const postApplyGlyphName =
                     this._glyphNameById.get(glyphId) ?? remoteGlyphNameBefore;
                 if (
                     postApplyGlyphName &&
+                    !patchedWholeGlyphs?.has(postApplyGlyphName) &&
                     !this._isTombstonedGlyphDocument(resolvedDocumentId)
                 ) {
                     this._patchGlyphFromYDoc(postApplyGlyphName);
@@ -13806,7 +13913,7 @@ export class PatchSyncEngine {
             }
             if (
                 resolvedDocumentId.startsWith('glyph:') &&
-                !this._hasConnectedLinkedPeers()
+                !this._mustRetainShardsForLinkedPeers()
             ) {
                 const glyphId = resolvedDocumentId.slice('glyph:'.length);
                 const mappedName = this._glyphNameById.get(glyphId);
@@ -13828,7 +13935,7 @@ export class PatchSyncEngine {
                 }
             } else if (
                 resolvedDocumentId.startsWith('catalog:') &&
-                !this._hasConnectedLinkedPeers()
+                !this._mustRetainShardsForLinkedPeers()
             ) {
                 // PM-153: When catalog:0 marks a resident glyph shard deleted
                 // (including delete+recreate under the same name, where glyphOrder
@@ -14144,8 +14251,10 @@ export class PatchSyncEngine {
      * Patch live babelfont JSON for a remote Yjs update using only the
      * touched branches identified by change-log metadata.
      */
-    private _syncRemoteJsonFromYDoc(remoteEntries?: ChangeLogEntry[]): void {
-        if (!this._docView()) return;
+    private _syncRemoteJsonFromYDoc(
+        remoteEntries?: ChangeLogEntry[]
+    ): Set<string> {
+        if (!this._docView()) return new Set();
         const entries = remoteEntries ?? [];
         const drawingTargets = new Map<
             string,
@@ -14274,6 +14383,9 @@ export class PatchSyncEngine {
         }
         for (const glyphName of fallbackGlyphNames)
             this._patchGlyphFromYDoc(glyphName);
+        const patchedWholeGlyphs = new Set<string>(glyphNames);
+        for (const glyphName of fallbackGlyphNames)
+            patchedWholeGlyphs.add(glyphName);
         for (const key of topLevelKeys) {
             if (
                 key === 'masters' &&
@@ -14290,6 +14402,7 @@ export class PatchSyncEngine {
                 this._collectDrawingFingerprintSnapshot(fingerprintTargets)
             );
         }
+        return patchedWholeGlyphs;
     }
     /**
      * Rehydrate every top-level font key and glyph snapshot from the current
@@ -21269,7 +21382,7 @@ export class PatchSyncEngine {
         const MAX_CHANGE_LOG_BYTES =
             typeof window !== 'undefined' &&
             window.windowRole?.isLinkedWindow?.() === true
-                ? 768 * 1024
+                ? 256 * 1024
                 : Math.round(1.5 * 1024 * 1024);
         if (
             this._changeLog.length <= MAX_CHANGE_LOG_ITEMS &&
@@ -21378,7 +21491,9 @@ export class PatchSyncEngine {
         }
     }
     private _appendChangeLogEntry(entry: ChangeLogEntry): void {
-        const normalized = normalizeChangeLogEntry(entry);
+        const normalized = compactChangeLogEntryForStorage(
+            normalizeChangeLogEntry(entry)
+        );
         this._recordStationIdForHistoryEntry(normalized);
         this._changeLog.push(normalized);
         this._changeLogApproxBytes += getChangeLogEntryApproxBytes(normalized);
@@ -21387,7 +21502,9 @@ export class PatchSyncEngine {
     private _appendChangeLogEntries(entries: ChangeLogEntry[]): void {
         if (!entries.length) return;
         const normalizedEntries = entries.map((entry) => {
-            const normalized = normalizeChangeLogEntry(entry);
+            const normalized = compactChangeLogEntryForStorage(
+                normalizeChangeLogEntry(entry)
+            );
             this._recordStationIdForHistoryEntry(normalized);
             this._changeLogApproxBytes +=
                 getChangeLogEntryApproxBytes(normalized);

@@ -475,6 +475,34 @@ fn read_item_parent_header(
     Ok(parent_matches && sub_matches)
 }
 
+/// CW-224: Shared lib0 Yjs v1 struct-table decoder loop used by
+/// `inspect_update_v1` and `extract_root_map_string_values_v1`.
+/// Returns the `DecoderV1` positioned right at the start of the `DeleteSet`.
+fn walk_update_v1_structs<'a>(
+    update: &'a [u8],
+    context: &str,
+    mut on_client: impl FnMut(ClientID),
+    mut on_struct: impl FnMut(ClientID, &mut u32, u8, &mut DecoderV1<'a>) -> Result<(), String>,
+) -> Result<DecoderV1<'a>, String> {
+    let mut decoder = DecoderV1::new(Cursor::new(update));
+    let client_count: u32 = decoder.read_var().map_err(|e| format!("{context}: {e:?}"))?;
+    for _ in 0..client_count {
+        let count: u32 = decoder.read_var().map_err(|e| format!("{context}: {e:?}"))?;
+        let client: ClientID = decoder
+            .read_client()
+            .map_err(|e| format!("{context}: {e:?}"))?;
+        let mut clock: u32 = decoder.read_var().map_err(|e| format!("{context}: {e:?}"))?;
+        on_client(client);
+        for _ in 0..count {
+            let info = decoder
+                .read_info()
+                .map_err(|e| format!("{context}: {e:?}"))?;
+            on_struct(client, &mut clock, info, &mut decoder)?;
+        }
+    }
+    Ok(decoder)
+}
+
 /// Inspect a Yjs v1 binary update without constructing a `Doc`.
 pub fn inspect_update_v1(update: &[u8]) -> Result<UpdateInspection, String> {
     if update.is_empty() {
@@ -487,10 +515,6 @@ pub fn inspect_update_v1(update: &[u8]) -> Result<UpdateInspection, String> {
             delete_ranges: Vec::new(),
         });
     }
-    let mut decoder = DecoderV1::new(Cursor::new(update));
-    let client_count: u32 = decoder
-        .read_var()
-        .map_err(|e| format!("inspect_update_v1: {e:?}"))?;
 
     let mut struct_count: u32 = 0;
     let mut min_clocks: HashMap<u64, u32> = HashMap::new();
@@ -498,30 +522,20 @@ pub fn inspect_update_v1(update: &[u8]) -> Result<UpdateInspection, String> {
     let mut clients_set: BTreeSet<u64> = BTreeSet::new();
     let mut parent_subs_set: BTreeSet<String> = BTreeSet::new();
 
-    for _ in 0..client_count {
-        let count: u32 = decoder
-            .read_var()
-            .map_err(|e| format!("inspect_update_v1: {e:?}"))?;
-        let client: ClientID = decoder
-            .read_client()
-            .map_err(|e| format!("inspect_update_v1: {e:?}"))?;
-        let mut clock: u32 = decoder
-            .read_var()
-            .map_err(|e| format!("inspect_update_v1: {e:?}"))?;
-
-        clients_set.insert(client);
-
-        for _ in 0..count {
-            let info = decoder
-                .read_info()
-                .map_err(|e| format!("inspect_update_v1: {e:?}"))?;
+    let mut decoder = walk_update_v1_structs(
+        update,
+        "inspect_update_v1",
+        |client| {
+            clients_set.insert(client);
+        },
+        |client, clock, info, decoder| {
             struct_count = struct_count.saturating_add(1);
             match info {
                 BLOCK_SKIP_REF_NUMBER => {
                     let len = decoder
                         .read_len()
                         .map_err(|e| format!("inspect_update_v1: {e:?}"))?;
-                    clock = clock
+                    *clock = clock
                         .checked_add(len)
                         .ok_or_else(|| "inspect_update_v1: clock overflow".to_string())?;
                 }
@@ -531,11 +545,11 @@ pub fn inspect_update_v1(update: &[u8]) -> Result<UpdateInspection, String> {
                             .read_len()
                             .map_err(|e| format!("inspect_update_v1: {e:?}"))?
                     } else {
-                        let _ = read_item_parent_header(&mut decoder, info, None, None, |sub| {
+                        let _ = read_item_parent_header(decoder, info, None, None, |sub| {
                             parent_subs_set.insert(sub.to_string());
                         })
                         .map_err(|e| format!("inspect_update_v1: {e:?}"))?;
-                        skip_item_content_and_len(&mut decoder, info)
+                        skip_item_content_and_len(decoder, info)
                             .map_err(|e| format!("inspect_update_v1: {e:?}"))?
                     };
                     let end = clock
@@ -543,17 +557,18 @@ pub fn inspect_update_v1(update: &[u8]) -> Result<UpdateInspection, String> {
                         .ok_or_else(|| "inspect_update_v1: clock overflow".to_string())?;
                     min_clocks
                         .entry(client)
-                        .and_modify(|m| *m = (*m).min(clock))
-                        .or_insert(clock);
+                        .and_modify(|m| *m = (*m).min(*clock))
+                        .or_insert(*clock);
                     max_clocks
                         .entry(client)
                         .and_modify(|m| *m = (*m).max(end))
                         .or_insert(end);
-                    clock = end;
+                    *clock = end;
                 }
             }
-        }
-    }
+            Ok(())
+        },
+    )?;
 
     let delete_set =
         DeleteSet::decode(&mut decoder).map_err(|e| format!("inspect_update_v1 ds: {e:?}"))?;
@@ -874,25 +889,12 @@ pub fn extract_root_map_string_values_v1(
     if update.is_empty() {
         return Ok(Vec::new());
     }
-    let mut decoder = DecoderV1::new(Cursor::new(update));
-    let client_count: u32 = decoder
-        .read_var()
-        .map_err(|e| format!("extract_root_map_string_values_v1: {e:?}"))?;
     let mut out = Vec::new();
-    for _ in 0..client_count {
-        let count: u32 = decoder
-            .read_var()
-            .map_err(|e| format!("extract_root_map_string_values_v1: {e:?}"))?;
-        let _client: ClientID = decoder
-            .read_client()
-            .map_err(|e| format!("extract_root_map_string_values_v1: {e:?}"))?;
-        let _clock: u32 = decoder
-            .read_var()
-            .map_err(|e| format!("extract_root_map_string_values_v1: {e:?}"))?;
-        for _ in 0..count {
-            let info = decoder
-                .read_info()
-                .map_err(|e| format!("extract_root_map_string_values_v1: {e:?}"))?;
+    let _ = walk_update_v1_structs(
+        update,
+        "extract_root_map_string_values_v1",
+        |_| {},
+        |_client, _clock, info, decoder| {
             match info {
                 BLOCK_GC_REF_NUMBER | BLOCK_SKIP_REF_NUMBER => {
                     let _ = decoder
@@ -901,7 +903,7 @@ pub fn extract_root_map_string_values_v1(
                 }
                 _ => {
                     let matches_target = read_item_parent_header(
-                        &mut decoder,
+                        decoder,
                         info,
                         Some(map_name),
                         Some(key_name),
@@ -914,9 +916,9 @@ pub fn extract_root_map_string_values_v1(
                             .read_len()
                             .map_err(|e| format!("extract_root_map_string_values_v1: {e:?}"))?;
                         for _ in 0..len {
-                            let val = decoder
-                                .read_any()
-                                .map_err(|e| format!("extract_root_map_string_values_v1: {e:?}"))?;
+                            let val = decoder.read_any().map_err(|e| {
+                                format!("extract_root_map_string_values_v1: {e:?}")
+                            })?;
                             if let yrs::Any::String(s) = val {
                                 if !s.is_empty() {
                                     out.push(s.to_string());
@@ -924,13 +926,14 @@ pub fn extract_root_map_string_values_v1(
                             }
                         }
                     } else {
-                        let _ = skip_item_content_and_len(&mut decoder, info)
+                        let _ = skip_item_content_and_len(decoder, info)
                             .map_err(|e| format!("extract_root_map_string_values_v1: {e:?}"))?;
                     }
                 }
             }
-        }
-    }
+            Ok(())
+        },
+    )?;
     Ok(out)
 }
 
@@ -2534,7 +2537,16 @@ pub fn apply_prepared_update_in_txn(
     prepared
         .check_against(&local, document_id)
         .map_err(PreparedApplyError::PreApply)?;
-    txn.apply_update(prepared.decoded);
+    // CW-221: Release validation metadata before `txn.apply_update` allocates
+    // integrated blocks in the `yrs::Doc` store.
+    let PreparedUpdate {
+        decoded,
+        client_segments,
+        references,
+        delete_set,
+    } = prepared;
+    drop((client_segments, references, delete_set));
+    txn.apply_update(decoded);
     if let Err(error) = assert_no_pending_state(txn, document_id) {
         return Err(PreparedApplyError::PostApplyBroken(error));
     }

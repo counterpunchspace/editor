@@ -1375,6 +1375,8 @@ export type PendingTransientKeyboardCommit = TransientAnchor & {
     glyphName: string;
     drawingId: string;
     stationId: string;
+    expectedFont?: unknown;
+    expectedBridge?: unknown;
 };
 
 export type TransientKeyboardCommitState =
@@ -1560,6 +1562,7 @@ export class OutlineEditor {
         kind: 'idle',
         generation: 0
     };
+    private _transientKeyboardCommitPromise: Promise<void> | null = null;
     _hasMoved: boolean = false;
     private setInteractionFlag(
         kind: Exclude<OutlineInteractionKind, 'idle'>,
@@ -4907,7 +4910,9 @@ export class OutlineEditor {
             }
         }
         if (persistDrawingData)
-            return this.saveDrawingData(changeSource, fallbackDrawingId);
+            return this.saveDrawingData(changeSource, fallbackDrawingId).then(
+                () => undefined
+            );
         if (metricsUpdate) {
             this.queueLiveVisibleOutlineDependentRefresh(
                 changeSource,
@@ -6120,11 +6125,16 @@ export class OutlineEditor {
                 waited = true;
                 await this.keyboardPreviewEditFunnel.flushPendingCommit();
             }
+            if (this.hasPendingTransientAnchorKeyboardCommit()) {
+                waited = true;
+                await this.flushTransientAnchorKeyboardCommitAsync();
+            }
             if (
                 !waited ||
                 (!this._activeDragCommitPromise &&
                     !this._keyboardPreviewInFlightPromise() &&
-                    !this.hasPendingKeyboardPreviewCommit())
+                    !this.hasPendingKeyboardPreviewCommit() &&
+                    !this.hasPendingTransientAnchorKeyboardCommit())
             )
                 return;
         }
@@ -6325,18 +6335,20 @@ export class OutlineEditor {
             onAfterSync?: () => void;
         }
     ): void {
-        if (options?.reconcilePendingRemote) {
-            this._reconcilePendingRemoteDrawingFieldsBeforeDragSave(
-                currentDrawingData,
-                drawingModel
-            );
-        }
+        const reconciledStoredJson = options?.reconcilePendingRemote
+            ? this._reconcilePendingRemoteDrawingFieldsBeforeDragSave(
+                  currentDrawingData,
+                  drawingModel
+              )
+            : null;
         const storedJson =
             options?.storedJson !== undefined
                 ? options.storedJson
-                : typeof drawingModel.toJSON === 'function'
-                  ? (drawingModel.toJSON() as Babelfont.Layer)
-                  : null;
+                : reconciledStoredJson !== null
+                  ? reconciledStoredJson
+                  : typeof drawingModel.toJSON === 'function'
+                    ? (drawingModel.toJSON() as Babelfont.Layer)
+                    : null;
         const authoritativeOptionalFields =
             options?.authoritativeOptionalDrawingFields;
         const shouldSyncAnchors =
@@ -11001,6 +11013,7 @@ export class OutlineEditor {
             this._preDragDesc = null;
         }
         this.keyboardPreviewEditFunnel?.cancelPendingCommit?.();
+        this.cancelTransientAnchorKeyboardCommit();
         if (
             this._keyboardPreviewCommitState &&
             this._keyboardPreviewCommitState.kind !== 'idle'
@@ -15731,7 +15744,9 @@ export class OutlineEditor {
             defaultX: selected.defaultX,
             glyphName: glyph.name,
             drawingId: drawing.id,
-            stationId
+            stationId,
+            expectedFont: fontManager.currentFont,
+            expectedBridge: window.patchSyncEngine
         };
         const state = this.getTransientKeyboardCommitState();
         if (state.kind === 'scheduled') window.clearTimeout(state.timer);
@@ -15746,17 +15761,31 @@ export class OutlineEditor {
             pending
         };
     }
-    private flushTransientAnchorKeyboardCommit(): void {
+    hasPendingTransientAnchorKeyboardCommit(): boolean {
+        return (
+            this.getTransientKeyboardCommitState().kind !== 'idle' ||
+            this._transientKeyboardCommitPromise !== null
+        );
+    }
+    async flushTransientAnchorKeyboardCommitAsync(): Promise<void> {
         const state = this.getTransientKeyboardCommitState();
-        if (state.kind !== 'scheduled') return;
-        window.clearTimeout(state.timer);
-        const generation = state.generation + 1;
-        this._transientKeyboardCommitState = {
-            kind: 'committing',
-            generation,
-            pending: state.pending
-        };
-        void this.commitPendingTransientAnchor(generation);
+        if (state.kind === 'scheduled') {
+            window.clearTimeout(state.timer);
+            const generation = state.generation + 1;
+            this._transientKeyboardCommitState = {
+                kind: 'committing',
+                generation,
+                pending: state.pending
+            };
+            await this.commitPendingTransientAnchor(generation);
+            return;
+        }
+        if (this._transientKeyboardCommitPromise) {
+            await this._transientKeyboardCommitPromise;
+        }
+    }
+    private flushTransientAnchorKeyboardCommit(): void {
+        void this.flushTransientAnchorKeyboardCommitAsync();
     }
     private cancelTransientAnchorKeyboardCommit(): void {
         const state = this.getTransientKeyboardCommitState();
@@ -15772,31 +15801,53 @@ export class OutlineEditor {
         const state = this.getTransientKeyboardCommitState();
         if (state.kind === 'idle' || state.generation !== generation) return;
         const pending = state.pending;
+        if (
+            (pending.expectedFont !== undefined &&
+                fontManager.currentFont !== pending.expectedFont) ||
+            (pending.expectedBridge !== undefined &&
+                window.patchSyncEngine !== pending.expectedBridge)
+        ) {
+            this._transientKeyboardCommitState = { kind: 'idle', generation };
+            return;
+        }
         this._transientKeyboardCommitState = {
             kind: 'committing',
             generation,
             pending
         };
-        try {
-            await commitTransientAnchor(pending);
-        } catch (error) {
-            console.warn('Failed to commit transient anchor:', error);
-            if (
-                this.getTransientKeyboardCommitState().generation === generation
-            ) {
-                this._transientKeyboardCommitState = {
-                    kind: 'idle',
+        const commitPromise = (async () => {
+            try {
+                await commitTransientAnchor(pending);
+            } catch (error) {
+                console.warn('Failed to commit transient anchor:', error);
+                if (
+                    this.getTransientKeyboardCommitState().generation ===
                     generation
-                };
+                ) {
+                    this._transientKeyboardCommitState = {
+                        kind: 'idle',
+                        generation
+                    };
+                }
+                reportRefusedEdit(error);
+                this.reloadTransientAnchors();
+                return;
             }
-            reportRefusedEdit(error);
+            if (
+                this.getTransientKeyboardCommitState().generation !== generation
+            )
+                return;
+            this._transientKeyboardCommitState = { kind: 'idle', generation };
             this.reloadTransientAnchors();
-            return;
+        })();
+        this._transientKeyboardCommitPromise = commitPromise;
+        try {
+            await commitPromise;
+        } finally {
+            if (this._transientKeyboardCommitPromise === commitPromise) {
+                this._transientKeyboardCommitPromise = null;
+            }
         }
-        if (this.getTransientKeyboardCommitState().generation !== generation)
-            return;
-        this._transientKeyboardCommitState = { kind: 'idle', generation };
-        this.reloadTransientAnchors();
     }
     private rememberTransientAnchor(anchor: TransientAnchor): void {
         const stored = this._transientAnchors.find(
@@ -16448,7 +16499,9 @@ export class OutlineEditor {
     ): Promise<void> {
         const cancelGen = this._penDragCancelGeneration;
         const startedFont = fontManager.currentFont;
+        const startedBridge = window.patchSyncEngine;
         const startedGlyph = this.currentGlyphName;
+        const startedAuthoringGlyph = this.getAuthoringGlyphName(startedGlyph);
         const startedDrawingId =
             this.getCurrentDrawingId() ?? this.selectedDrawingId;
         const isCommitContextStale = (): boolean =>
@@ -16468,14 +16521,31 @@ export class OutlineEditor {
             }
             if (isCommitContextStale()) return;
             this._penCommitReconcileActive = true;
+            let preSerializedDirectDrawing: Babelfont.Layer | null = null;
             try {
-                await this.saveDrawingData(changeSource, undefined, {
-                    suppressCompile: true
-                });
+                preSerializedDirectDrawing = await this.saveDrawingData(
+                    changeSource,
+                    undefined,
+                    {
+                        suppressCompile: true,
+                        skipDirtyIndicator: true
+                    }
+                );
             } finally {
                 this._penCommitReconcileActive = false;
             }
-            if (isCommitContextStale()) return;
+            if (isCommitContextStale()) {
+                if (
+                    fontManager.currentFont === startedFont &&
+                    window.patchSyncEngine === startedBridge &&
+                    startedAuthoringGlyph
+                ) {
+                    startedBridge?.restoreGlyphsFromYDoc?.([
+                        startedAuthoringGlyph
+                    ]);
+                }
+                return;
+            }
             this._penLiveCompileDidSave = false;
             const parsed = this.parseGlyphStack();
             const rawActiveGlyphName =
@@ -16512,7 +16582,8 @@ export class OutlineEditor {
                         null,
                         {
                             changedDrawingTargets,
-                            workerReplayTargets
+                            workerReplayTargets,
+                            preSerializedDirectDrawing
                         },
                         this.getCommittedCompileMetadata(changeSource)
                     );
@@ -22031,6 +22102,7 @@ export class OutlineEditor {
                 'anchors' | 'guides' | 'format_specific'
             >;
             fallbackDrawingId?: string | null;
+            preSerializedDirectDrawing?: Babelfont.Layer | null;
         },
         compileMetadata?: {
             editSource: string;
@@ -22109,7 +22181,18 @@ export class OutlineEditor {
                         target.glyphName === editedGlyphName &&
                         target.layerId === activeDrawingId
                 );
-                if (
+                const canReusePreSerializedDirect =
+                    Boolean(drawingSyncTargets?.preSerializedDirectDrawing) &&
+                    hasDirectEditedDrawingTarget &&
+                    !drawingSyncTargets?.sourceDrawingIsRecomposed &&
+                    authoritativeOptionalDrawingFields.length === 0;
+                if (canReusePreSerializedDirect) {
+                    if (changedDrawingTargets.length <= 1) {
+                        fontModel.invalidateLayoutCachesForGlyphs?.(
+                            new Set([editedGlyphName])
+                        );
+                    }
+                } else if (
                     hasDirectEditedDrawingTarget &&
                     !drawingSyncTargets?.sourceDrawingIsRecomposed &&
                     currentDrawingData &&
@@ -22171,6 +22254,20 @@ export class OutlineEditor {
                     const isDirectEditedDrawing =
                         target.glyphName === editedGlyphName &&
                         target.layerId === activeDrawingId;
+                    if (
+                        isDirectEditedDrawing &&
+                        canReusePreSerializedDirect &&
+                        drawingSyncTargets?.preSerializedDirectDrawing
+                    ) {
+                        drawingSnapshots.push({
+                            glyphName: target.glyphName,
+                            layerId: target.layerId,
+                            drawingJson:
+                                drawingSyncTargets.preSerializedDirectDrawing,
+                            authoritativeOptionalDrawingFields
+                        });
+                        continue;
+                    }
                     const targetCurrentDrawingData = isDirectEditedDrawing
                         ? currentDrawingData
                         : null;
@@ -22453,7 +22550,7 @@ export class OutlineEditor {
     private _reconcilePendingRemoteDrawingFieldsBeforeDragSave(
         currentDrawingData: Babelfont.Layer,
         activeStoredDrawing: { width?: number; toJSON?: () => unknown }
-    ): void {
+    ): Babelfont.Layer | null {
         const effectiveDragType =
             this._dragType ??
             (this.activePenDrag ||
@@ -22461,7 +22558,8 @@ export class OutlineEditor {
             this._penCommitReconcileActive
                 ? 'point'
                 : null);
-        if (!this.pendingRemoteRefreshAfterDrag || !effectiveDragType) return;
+        if (!this.pendingRemoteRefreshAfterDrag || !effectiveDragType)
+            return null;
         const storedJson =
             typeof activeStoredDrawing.toJSON === 'function'
                 ? (activeStoredDrawing.toJSON() as Babelfont.Layer)
@@ -22551,21 +22649,26 @@ export class OutlineEditor {
                 );
             } else delete currentDrawingData.format_specific;
         }
+        return storedJson;
     }
     private _reconcileDrawingBeforeDragSave(
         currentDrawingData: any,
         activeStoredDrawing: any
     ): void {
         if (!activeStoredDrawing) return;
-        this._reconcilePendingRemoteDrawingFieldsBeforeDragSave(
-            currentDrawingData,
-            activeStoredDrawing
-        );
+        const reconciledJson =
+            this._reconcilePendingRemoteDrawingFieldsBeforeDragSave(
+                currentDrawingData,
+                activeStoredDrawing
+            );
         if (
             this._dragType !== 'guide' &&
-            typeof activeStoredDrawing.toJSON === 'function'
+            (reconciledJson !== null ||
+                typeof activeStoredDrawing.toJSON === 'function')
         ) {
-            const storedJson = activeStoredDrawing.toJSON() as Babelfont.Layer;
+            const storedJson =
+                reconciledJson ??
+                (activeStoredDrawing.toJSON() as Babelfont.Layer);
             currentDrawingData.guides = Array.isArray(storedJson?.guides)
                 ? JSON.parse(JSON.stringify(storedJson.guides))
                 : [];
@@ -22574,22 +22677,22 @@ export class OutlineEditor {
     async saveDrawingData(
         changeSource: string = 'unknown',
         fallbackDrawingId?: string | null,
-        options?: { suppressCompile?: boolean }
-    ): Promise<void> {
+        options?: { suppressCompile?: boolean; skipDirtyIndicator?: boolean }
+    ): Promise<Babelfont.Layer | null> {
         // Save drawing data back to Python using from_dict()
-        if (!this.drawingData) return;
+        if (!this.drawingData) return null;
         // Don't save interpolated data - it's not editable and has no drawing ID
         if (this.drawingData.isInterpolated) {
             console.warn(
                 'Cannot save interpolated drawing data - not on an exact drawing location'
             );
-            return;
+            return null;
         }
         const resolvedSelectedDrawingId =
             this.selectedDrawingId ?? fallbackDrawingId ?? null;
         if (!resolvedSelectedDrawingId) {
             console.warn('No drawing selected - cannot save');
-            return;
+            return null;
         }
         try {
             const parsed = this.parseGlyphStack();
@@ -22598,20 +22701,20 @@ export class OutlineEditor {
                     ? parsed[0].glyphName
                     : this.glyphCanvas.getCurrentGlyphName();
             const rootGlyphName = this.getAuthoringGlyphName(rawRootGlyphName);
-            if (!rootGlyphName) return;
+            if (!rootGlyphName) return null;
             const isNestedEditing = this.isEditingComponent();
             const activeDrawingId =
                 this.getCurrentDrawingId() || resolvedSelectedDrawingId;
             if (!activeDrawingId) {
                 console.warn('No active drawing resolved - cannot save');
-                return;
+                return null;
             }
             const rawActiveGlyphName = isNestedEditing
                 ? parsed[parsed.length - 1]?.glyphName
                 : rootGlyphName;
             const activeGlyphName =
                 this.getAuthoringGlyphName(rawActiveGlyphName);
-            if (!activeGlyphName) return;
+            if (!activeGlyphName) return null;
             const activeStoredDrawing = activeDrawingId
                 ? fontManager.currentFont?.fontModel
                       ?.findGlyph(activeGlyphName)
@@ -22621,7 +22724,8 @@ export class OutlineEditor {
                 activeDrawingId?.startsWith('background-') &&
                 !activeStoredDrawing
             )
-                return;
+                return null;
+            let savedDrawing: Babelfont.Layer | null = null;
             if (!isNestedEditing) {
                 // Root editing mode: persist the root glyph drawing.
                 const currentDrawingData =
@@ -22633,13 +22737,21 @@ export class OutlineEditor {
                 console.log(
                     `[SaveDrawingData] Saving ROOT glyph "${rootGlyphName}" with stack: ${this.glyphStack}`
                 );
-                await fontManager!.saveDrawingData(
-                    rootGlyphName,
-                    activeDrawingId,
-                    currentDrawingData,
-                    changeSource,
-                    options
-                );
+                savedDrawing =
+                    options !== undefined
+                        ? await fontManager!.saveDrawingData(
+                              rootGlyphName,
+                              activeDrawingId,
+                              currentDrawingData,
+                              changeSource,
+                              options
+                          )
+                        : await fontManager!.saveDrawingData(
+                              rootGlyphName,
+                              activeDrawingId,
+                              currentDrawingData,
+                              changeSource
+                          );
             } else {
                 // Nested component editing mode: persist only the glyph that is
                 // actually being edited (last item in glyph stack).
@@ -22659,23 +22771,32 @@ export class OutlineEditor {
                         console.warn(
                             '[SaveDrawingData] No current drawing ID for nested editing'
                         );
-                        return;
+                        return null;
                     }
                     console.log(
                         `[SaveDrawingData] Saving nested edited glyph "${componentGlyphName}" with drawing: ${currentDrawingId}`
                     );
                     // Save only the edited glyph definition; do not also persist
                     // the root glyph copy in nested mode.
-                    await fontManager!.saveDrawingData(
-                        componentGlyphName,
-                        currentDrawingId,
-                        currentDrawingData,
-                        changeSource,
-                        options
-                    );
+                    savedDrawing =
+                        options !== undefined
+                            ? await fontManager!.saveDrawingData(
+                                  componentGlyphName,
+                                  currentDrawingId,
+                                  currentDrawingData,
+                                  changeSource,
+                                  options
+                              )
+                            : await fontManager!.saveDrawingData(
+                                  componentGlyphName,
+                                  currentDrawingId,
+                                  currentDrawingData,
+                                  changeSource
+                              );
                 }
             }
             console.log('Drawing data saved successfully');
+            return savedDrawing;
         } catch (error) {
             console.error('Error saving drawing data to Python:', error);
             throw error;

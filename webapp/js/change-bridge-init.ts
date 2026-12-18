@@ -2487,39 +2487,21 @@ function isIdleSidebearingLockEntry(entry: ChangeLogEntry): boolean {
     );
 }
 
-function committedPacketLocksActiveGlyphBbox(
-    entries: ChangeLogEntry[]
-): boolean {
-    if (!window.glyphCanvas?.outlineEditor?.active) return false;
-    return flattenCommittedSemanticEntries(entries).some(
-        isIdleSidebearingLockEntry
-    );
-}
-
-function committedPacketLocksActiveGlyphRightEdge(
-    entries: ChangeLogEntry[]
-): boolean {
-    if (!window.glyphCanvas?.outlineEditor?.active) return false;
-    if (committedPacketLocksActiveGlyphBbox(entries)) return false;
-    return flattenCommittedSemanticEntries(entries).some(
-        (entry) => entry.visualAnchorSide === 'left'
-    );
-}
-
-/**
- * Capture this window's idle viewer lock before a committed packet mutates
- * the canvas. Same lock for local, remote, undo, and redo. Live drags and
- * sidebearing bursts on this window still bypass it. Edit mode locks origin
- * unless the packet is a sidebearing edit (bbox center) or a keyed LSB
- * outline/component realignment (advance right edge).
- */
 function applyIdleViewLock(entries: ChangeLogEntry[]): boolean {
     const gc = window.glyphCanvas;
     if (!gc || typeof gc.captureIdleViewLock !== 'function') return false;
+    const flatEntries = flattenCommittedSemanticEntries(entries);
+    const isOutlineEditActive = Boolean(gc.outlineEditor?.active);
+    const bboxCenter =
+        isOutlineEditActive && flatEntries.some(isIdleSidebearingLockEntry);
+    const rightEdge =
+        isOutlineEditActive &&
+        !bboxCenter &&
+        flatEntries.some((entry) => entry.visualAnchorSide === 'left');
     return gc.captureIdleViewLock({
         kerningPair: committedPacketLocksKerningPair(entries),
-        bboxCenter: committedPacketLocksActiveGlyphBbox(entries),
-        rightEdge: committedPacketLocksActiveGlyphRightEdge(entries)
+        bboxCenter,
+        rightEdge
     });
 }
 
@@ -2540,6 +2522,7 @@ export async function refreshGlyphOverviewFromGlyphNames(
         forceImmediateRefresh?: boolean;
         fallbackToFullRender?: boolean;
         forceFullRender?: boolean;
+        skipComponentDependentExpansion?: boolean;
     }
 ): Promise<void> {
     const changedGlyphNames = new Set<string>();
@@ -2547,16 +2530,21 @@ export async function refreshGlyphOverviewFromGlyphNames(
         if (typeof glyphName === 'string' && glyphName.length > 0)
             changedGlyphNames.add(glyphName);
     }
+    const deferComponentDependents =
+        options?.skipComponentDependentExpansion === true;
     // Include dependent composite glyphs (glyphs that use any changed
     // glyph as a component). Their rendered outlines also change when
     // the source glyph's outline, anchors, or sidebearings are modified.
-    const fontModel =
-        window.fontManager?.currentFont?.fontModel ?? window.currentFontModel;
-    if (fontModel?.collectComponentDependentGlyphs) {
-        for (const dependentGlyphName of fontModel.collectComponentDependentGlyphs(
-            changedGlyphNames
-        ))
-            changedGlyphNames.add(dependentGlyphName);
+    if (!deferComponentDependents) {
+        const fontModel =
+            window.fontManager?.currentFont?.fontModel ??
+            window.currentFontModel;
+        if (fontModel?.collectComponentDependentGlyphs) {
+            for (const dependentGlyphName of fontModel.collectComponentDependentGlyphs(
+                changedGlyphNames
+            ))
+                changedGlyphNames.add(dependentGlyphName);
+        }
     }
     if (changedGlyphNames.size > 0) {
         const glyphNamesArray = [...changedGlyphNames];
@@ -2570,6 +2558,9 @@ export async function refreshGlyphOverviewFromGlyphNames(
                         : undefined),
                     ...(options?.forceImmediateRefresh
                         ? { forceImmediateRefresh: true }
+                        : undefined),
+                    ...(deferComponentDependents
+                        ? { expandComponentDependentsOnFlush: true }
                         : undefined)
                 }
             })
@@ -2638,7 +2629,8 @@ function markAutoQaGlyphsFromCommittedEntries(entries: ChangeLogEntry[]): void {
 }
 
 async function refreshGlyphOverviewFromCommittedEntries(
-    entries: ChangeLogEntry[]
+    entries: ChangeLogEntry[],
+    preCollectedChangedGlyphNames?: Set<string>
 ): Promise<void> {
     const flatEntries = flattenCommittedSemanticEntries(entries);
     const hasGlyphIdentityChange = flatEntries.some((entry) => {
@@ -2669,7 +2661,12 @@ async function refreshGlyphOverviewFromCommittedEntries(
         )
             await window.glyphOverviewInstance.updateGlyphs(glyphs);
     }
-    const changedGlyphNames = collectChangedGlyphNamesFromEntries(entries);
+    const changedGlyphNames =
+        preCollectedChangedGlyphNames ??
+        collectChangedGlyphNamesFromEntries(entries);
+    const touchesAxes = committedEntriesTouchAxes(entries);
+    const overviewHidden =
+        window.glyphOverviewInstance?.isOverviewHidden?.() === true;
     await refreshGlyphOverviewFromGlyphNames(changedGlyphNames, {
         // Kerning, kern groups, features, font info metadata, instances, and
         // station name/guides/format_specific change no glyph outline tile.
@@ -2677,7 +2674,13 @@ async function refreshGlyphOverviewFromCommittedEntries(
         // Mixed axis + glyph commits (e.g. axis reorder with variation rule
         // remaps) still require a full overview re-render with shared cache
         // invalidation.
-        forceFullRender: committedEntriesTouchAxes(entries)
+        forceFullRender: touchesAxes,
+        // PM-209: When the overview is hidden and there is no glyph-identity
+        // or axis change, skip the component-dependent graph walk on the
+        // commit/undo/redo critical path; GlyphOverview expands dependents
+        // lazily when it becomes visible.
+        skipComponentDependentExpansion:
+            overviewHidden && !hasGlyphIdentityChange && !touchesAxes
     });
 }
 
@@ -2903,13 +2906,17 @@ export async function handleCommittedChangeRefresh(
     const awaitWorkerSync =
         dependencies?.awaitWorkerSync ??
         (() => fontCompilation.awaitWorkerDocumentReadyForCompile());
+    const changedGlyphNames = collectChangedGlyphNamesFromEntries(entries);
     let postCommitUiRefreshed = false;
     const refreshPostCommitUi = async () => {
         if (postCommitUiRefreshed) return;
         postCommitUiRefreshed = true;
         if (committedEntriesTouchAxes(entries))
             await window.glyphCanvas?.axesManager?.updateAxesUI?.();
-        await refreshGlyphOverviewFromCommittedEntries(entries);
+        await refreshGlyphOverviewFromCommittedEntries(
+            entries,
+            changedGlyphNames
+        );
         const filterManager = window.glyphOverviewFilterManager;
         if (
             typeof filterManager?.handleCommittedChangeEntries === 'function'
@@ -3028,7 +3035,6 @@ export async function handleCommittedChangeRefresh(
         const isOutlineUnaffectedCommit =
             entries.length > 0 &&
             entries.every(isOverviewOutlineUnaffectedEntry);
-        const changedGlyphNames = collectChangedGlyphNamesFromEntries(entries);
         const parsedStack =
             window.glyphCanvas?.outlineEditor?.parseGlyphStack?.() || [];
         const openRootGlyphName = unwrapAuthoringGlyphName(
@@ -3040,17 +3046,28 @@ export async function handleCommittedChangeRefresh(
             entriesTouchOnlyGlyphs(entries) &&
             (!!selectedGlyphName || !!openRootGlyphName)
         ) {
-            const affectedGlyphNames = new Set(
-                expandGlyphNamesWithComponentDependents([...changedGlyphNames])
-            );
-            const touchesSelectedGlyph =
-                !!selectedGlyphName &&
-                affectedGlyphNames.has(selectedGlyphName);
-            const touchesRootGlyph =
-                !!openRootGlyphName &&
-                affectedGlyphNames.has(openRootGlyphName);
-            isUnrelatedGlyphOnlyCommit =
-                !touchesSelectedGlyph && !touchesRootGlyph;
+            const directlyTouchesEdited =
+                (!!selectedGlyphName &&
+                    changedGlyphNames.has(selectedGlyphName)) ||
+                (!!openRootGlyphName &&
+                    changedGlyphNames.has(openRootGlyphName));
+            if (directlyTouchesEdited) {
+                isUnrelatedGlyphOnlyCommit = false;
+            } else {
+                const affectedGlyphNames = new Set(
+                    expandGlyphNamesWithComponentDependents([
+                        ...changedGlyphNames
+                    ])
+                );
+                const touchesSelectedGlyph =
+                    !!selectedGlyphName &&
+                    affectedGlyphNames.has(selectedGlyphName);
+                const touchesRootGlyph =
+                    !!openRootGlyphName &&
+                    affectedGlyphNames.has(openRootGlyphName);
+                isUnrelatedGlyphOnlyCommit =
+                    !touchesSelectedGlyph && !touchesRootGlyph;
+            }
         }
         const canPreferExactVisualRefresh =
             !requiresBackgroundDrawingRefresh &&

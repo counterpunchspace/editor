@@ -4,3 +4,47 @@
 export function isRecord(value: unknown): value is Record<string, unknown> {
     return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
+
+/**
+ * Extract a human-readable message from an unknown thrown value.
+ */
+export function getErrorMessage(error: unknown): string {
+    return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * LRU cache lookup on a JS Map (refreshes recency on hit).
+ */
+export function lruGet<K, V>(cache: Map<K, V>, key: K): V | undefined {
+    const value = cache.get(key);
+    if (value !== undefined) {
+        cache.delete(key);
+        cache.set(key, value);
+    }
+    return value;
+}
+
+/**
+ * LRU cache insert on a JS Map bounded to `maxEntries`.
+ */
+export function lruSet<K, V>(
+    cache: Map<K, V>,
+    key: K,
+    value: V,
+    maxEntries: number
+): void {
+    if (cache.has(key)) {
+        cache.delete(key);
+    } else if (cache.size >= maxEntries) {
+        const oldest = cache.keys().next().value;
+        if (oldest !== undefined) cache.delete(oldest);
+    }
+    cache.set(key, value);
+}
+
+/**
+ * True only when `?test=true` automated session mode is active.
+ */
+export function isAutomatedSession(): boolean {
+    return typeof window !== 'undefined' && !!window.isTestMode?.();
+}

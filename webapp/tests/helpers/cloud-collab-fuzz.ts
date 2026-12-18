@@ -4154,6 +4154,7 @@ export async function readCompiledOutlines(
         onlySeedHash?: boolean;
         onlyComposites?: boolean;
         awaitCompileReady?: boolean;
+        awaitEditingFontChangeFromPrev?: boolean;
         readTiles?: {
             glyphNames: string[];
             fixedLocation: Record<string, number>;
@@ -4176,6 +4177,7 @@ export async function readCompiledOutlines(
     composites?: { mismatches: string[]; compileReady: boolean };
     tiles?: { staleNames: string[]; outlinesHash: string | null };
     stateMachineIssues?: string[];
+    pendingSyncCount?: number;
     error?: string;
 }> {
     const raw = await collectBinaryFacts(page, {
@@ -4192,6 +4194,8 @@ export async function readCompiledOutlines(
         onlySeedHash: options?.onlySeedHash === true,
         onlyComposites: options?.onlyComposites === true,
         awaitCompileReady: options?.awaitCompileReady === true,
+        awaitEditingFontChangeFromPrev:
+            options?.awaitEditingFontChangeFromPrev === true,
         checkComposites:
             options?.checkComposites === true
                 ? FUZZ_COMPOSITES.concat(['adieresis.ss01'])
@@ -4213,6 +4217,9 @@ export async function readCompiledOutlines(
         ...(raw.tiles ? { tiles: raw.tiles } : {}),
         ...(raw.stateMachineIssues
             ? { stateMachineIssues: raw.stateMachineIssues }
+            : {}),
+        ...(typeof raw.pendingSyncCount === 'number'
+            ? { pendingSyncCount: raw.pendingSyncCount }
             : {})
     };
 }

@@ -8,6 +8,7 @@
 import tippy, { type Instance as TippyInstance } from 'tippy.js';
 import { Logger } from './logger';
 import { escapeHtml } from './ui/escape-html';
+import { isAutomatedSession } from './type-guards';
 import { bindModalEscape, type ModalEscapeBinding } from './ui/modal-escape';
 import { getTheme } from './tippy-utils';
 import { isFileSystemAccessSupported } from './file-system-adapter';
@@ -136,10 +137,6 @@ export function isFolderSetupComplete(status: FolderSetupStatus): boolean {
 export function isSettingsFolderReadySync(): boolean {
     const status = getHost().cachedStatus;
     return !!status && status.settings.state === 'ready';
-}
-
-function isAutomatedSession(): boolean {
-    return !!window.isTestMode?.();
 }
 
 export async function refreshFolderSetupStatus(): Promise<FolderSetupStatus> {

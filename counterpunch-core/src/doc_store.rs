@@ -973,75 +973,41 @@ fn is_known_babelfont_layer_key(key: &str) -> bool {
     )
 }
 
-fn clone_fs_compile_relevant(fs: &babelfont::FormatSpecific) -> babelfont::FormatSpecific {
-    if babelfont::FormatSpecific::is_empty(fs) {
-        return babelfont::FormatSpecific::default();
-    }
-    let mut out = babelfont::FormatSpecific::default();
-    for (k, v) in fs.iter() {
-        if crate::compile::is_compile_relevant_glyph_or_layer_fs_key(k.as_str()) {
-            out.insert(k.clone(), v.clone());
-        }
-    }
-    out
-}
-
 fn clone_layer_stripping_non_compile_fs(layer: &babelfont::Layer) -> babelfont::Layer {
-    babelfont::Layer {
-        width: layer.width,
-        name: layer.name.clone(),
-        id: layer.id.clone(),
-        master: layer.master.clone(),
-        guides: layer.guides.clone(),
-        shapes: layer.shapes.clone(),
-        anchors: layer.anchors.clone(),
-        color: layer.color,
-        layer_index: layer.layer_index,
-        is_background: layer.is_background,
-        background_layer_id: layer.background_layer_id.clone(),
-        location: layer.location.clone(),
-        smart_component_location: layer.smart_component_location.clone(),
-        active: layer.active,
-        vertical_advance: layer.vertical_advance,
-        vertical_origin: layer.vertical_origin,
-        format_specific: clone_fs_compile_relevant(&layer.format_specific),
-    }
+    crate::compile::clone_layer_with(
+        layer,
+        layer.guides.clone(),
+        layer.shapes.clone(),
+        crate::compile::clone_compile_relevant_format_specific(&layer.format_specific),
+    )
 }
 
 fn clone_glyph_stripping_non_compile_fs(
     glyph: &babelfont::Glyph,
     only_layer_idx: Option<usize>,
 ) -> babelfont::Glyph {
-    babelfont::Glyph {
-        name: glyph.name.clone(),
-        production_name: glyph.production_name.clone(),
-        category: glyph.category.clone(),
-        codepoints: glyph.codepoints.clone(),
-        layers: glyph
-            .layers
-            .iter()
-            .enumerate()
-            .map(|(idx, l)| {
-                if only_layer_idx.is_none_or(|target| target == idx) {
-                    clone_layer_stripping_non_compile_fs(l)
-                } else {
-                    l.clone()
-                }
-            })
-            .collect(),
-        exported: glyph.exported,
-        direction: glyph.direction,
-        component_axes: glyph.component_axes.clone(),
-        format_specific: if only_layer_idx.is_none() {
-            clone_fs_compile_relevant(&glyph.format_specific)
-        } else {
-            glyph.format_specific.clone()
-        },
-    }
+    let layers = glyph
+        .layers
+        .iter()
+        .enumerate()
+        .map(|(idx, l)| {
+            if only_layer_idx.is_none_or(|target| target == idx) {
+                clone_layer_stripping_non_compile_fs(l)
+            } else {
+                l.clone()
+            }
+        })
+        .collect();
+    let format_specific = if only_layer_idx.is_none() {
+        crate::compile::clone_compile_relevant_format_specific(&glyph.format_specific)
+    } else {
+        glyph.format_specific.clone()
+    };
+    crate::compile::clone_glyph_with(glyph, layers, format_specific)
 }
 
 fn strip_non_compile_fs_in_place(fs: &mut babelfont::FormatSpecific) {
-    *fs = clone_fs_compile_relevant(fs);
+    *fs = crate::compile::clone_compile_relevant_format_specific(fs);
 }
 
 pub use crate::layer::{FontDelta, FontLayer, SharedUnifiedFont};
@@ -1958,11 +1924,61 @@ impl RustDoc {
             }
         }
 
+        struct FilteredFontFsMapAccess<'de> {
+            iter: serde_json::map::Iter<'de>,
+            pending_val: Option<&'de Value>,
+        }
+        impl<'de> MapAccess<'de> for FilteredFontFsMapAccess<'de> {
+            type Error = serde_json::Error;
+            fn next_key_seed<K: DeserializeSeed<'de>>(
+                &mut self,
+                seed: K,
+            ) -> Result<Option<K::Value>, Self::Error> {
+                for (k, v) in self.iter.by_ref() {
+                    if crate::compile::is_non_compile_font_format_specific_key(k.as_str()) {
+                        continue;
+                    }
+                    self.pending_val = Some(v);
+                    return seed.deserialize(k.as_str().into_deserializer()).map(Some);
+                }
+                Ok(None)
+            }
+            fn next_value_seed<V: DeserializeSeed<'de>>(
+                &mut self,
+                seed: V,
+            ) -> Result<V::Value, Self::Error> {
+                let v = self.pending_val.take().expect("value without key");
+                seed.deserialize(NormalizedValDe(v))
+            }
+        }
+        struct FilteredFontFsDe<'de>(&'de Map<String, Value>);
+        impl<'de> Deserializer<'de> for FilteredFontFsDe<'de> {
+            type Error = serde_json::Error;
+            fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+                visitor.visit_map(FilteredFontFsMapAccess {
+                    iter: self.0.iter(),
+                    pending_val: None,
+                })
+            }
+            fn deserialize_newtype_struct<V: Visitor<'de>>(
+                self,
+                _name: &'static str,
+                visitor: V,
+            ) -> Result<V::Value, Self::Error> {
+                visitor.visit_newtype_struct(self)
+            }
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf option unit unit_struct seq tuple
+                tuple_struct map struct enum identifier ignored_any
+            }
+        }
+
         struct BorrowedHeaderMapAccess<'de> {
             meta_iter: serde_json::map::Iter<'de>,
             overrides: &'de [(&'static str, Value)],
             override_idx: usize,
-            pending_val: Option<&'de Value>,
+            pending_val: Option<(&'de str, &'de Value)>,
         }
         impl<'de> MapAccess<'de> for BorrowedHeaderMapAccess<'de> {
             type Error = serde_json::Error;
@@ -1978,12 +1994,12 @@ impl RustDoc {
                     {
                         continue;
                     }
-                    self.pending_val = Some(v);
+                    self.pending_val = Some((k.as_str(), v));
                     return seed.deserialize(k.as_str().into_deserializer()).map(Some);
                 }
                 if let Some((k, v)) = self.overrides.get(self.override_idx) {
                     self.override_idx += 1;
-                    self.pending_val = Some(v);
+                    self.pending_val = Some((*k, v));
                     return seed.deserialize((*k).into_deserializer()).map(Some);
                 }
                 Ok(None)
@@ -1992,7 +2008,12 @@ impl RustDoc {
                 &mut self,
                 seed: V,
             ) -> Result<V::Value, Self::Error> {
-                let v = self.pending_val.take().expect("value without key");
+                let (k, v) = self.pending_val.take().expect("value without key");
+                if k == "format_specific" {
+                    if let Value::Object(fs_map) = v {
+                        return seed.deserialize(FilteredFontFsDe(fs_map));
+                    }
+                }
                 seed.deserialize(NormalizedValDe(v))
             }
         }
@@ -7450,5 +7471,32 @@ mod tests {
         assert_eq!(light["layers"][0]["width"], 500.0);
         assert_eq!(light["layers"][0]["anchors"][0]["name"], "top");
         assert!(light["layers"][0].get("format_specific").is_none());
+    }
+
+    #[test]
+    fn cw220_parse_header_font_filters_non_compile_font_format_specific() {
+        let font_json = serde_json::json!({
+            "upm": 1000,
+            "masters": [{"id": "M1", "name": {"dflt": "Regular"}, "location": {}}],
+            "format_specific": {
+                "com.counterpunch.tabs": [{"text": "ABC"}],
+                "com.schriftgestalt.Glyphs.displayStrings": ["hello"],
+                "com.schriftgestalt.Glyphs.userData": {"k": "v"},
+                "fuzz.payload": "huge",
+                "norad.lib": "editor-only",
+                "com.schriftgestalt.Glyphs.numberNames": ["stem"],
+                "com.schriftgestalt.Glyphs.customParameters": []
+            },
+            "glyphs": []
+        });
+        let doc = RustDoc::from_value(font_json).expect("open doc");
+        let header = doc.parse_header_font().expect("parse header");
+        assert!(!header.format_specific.contains_key("com.counterpunch.tabs"));
+        assert!(!header.format_specific.contains_key("com.schriftgestalt.Glyphs.displayStrings"));
+        assert!(!header.format_specific.contains_key("com.schriftgestalt.Glyphs.userData"));
+        assert!(!header.format_specific.contains_key("fuzz.payload"));
+        assert!(!header.format_specific.contains_key("norad.lib"));
+        assert!(header.format_specific.contains_key("com.schriftgestalt.Glyphs.numberNames"));
+        assert!(header.format_specific.contains_key("com.schriftgestalt.Glyphs.customParameters"));
     }
 }

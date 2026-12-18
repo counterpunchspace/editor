@@ -1,4 +1,4 @@
-import { createEl as el } from './ui/dom';
+import { createButton as createDomButton, createEl as el } from './ui/dom';
 import {
     FontDestinationManifest,
     fontDestinationPluginManager
@@ -89,24 +89,17 @@ async function reloadPluginManager(content: HTMLElement): Promise<void> {
     scroller.scrollTop = scrollTop;
 }
 
-function createTextElement<K extends keyof HTMLElementTagNameMap>(
+const createTextElement = <K extends keyof HTMLElementTagNameMap>(
     tagName: K,
     text: string,
     className?: string
-): HTMLElementTagNameMap[K] {
-    return el(tagName, className, text);
-}
+): HTMLElementTagNameMap[K] => el(tagName, className, text);
 
-function createButton(
+const createButton = (
     text: string,
     className: string,
     onClick?: () => void
-): HTMLButtonElement {
-    const button = el('button', className, text);
-    button.type = 'button';
-    if (onClick) button.addEventListener('click', onClick);
-    return button;
-}
+): HTMLButtonElement => createDomButton(className, text, onClick);
 
 function findInstalledWheel(
     paths: Iterable<string>,
