@@ -28895,7 +28895,7 @@ test.describe('cloud collaboration fuzz', () => {
                                             ?.findDrawingById?.(drawingId);
                                         return Number(
                                             d?.shapes?.[pathIdx]?.asPath?.()
-                                                ?.nodes?.[1]?.x
+                                                ?.nodes?.[0]?.x
                                         );
                                     },
                                     {
@@ -28910,7 +28910,7 @@ test.describe('cloud collaboration fuzz', () => {
                                     'FH-41: O2 converged M redo on p.feaVar.0 before O2 remote nudge'
                             }
                         )
-                        .toBe(afterMShift.n1X);
+                        .toBe(varSetup!.n0X + 10);
 
                     await reopenedSecond.evaluate(
                         async ({ drawingId, pathIdx }) => {
