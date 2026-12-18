@@ -18,10 +18,11 @@ import {
 } from '../path-stroke';
 import {
     type PenEvaluatedHandle,
+    MAX_PEN_ANGLE_DEG,
     evaluatePenPath,
     expandPenPathContours,
     extractSkeletonSegments,
-    getPenTensionKnobPositions,
+    getPenTensionRailGeometry,
     readPathPenData,
     resolveEffectivePenPoints
 } from '../pen-engine';
@@ -2835,6 +2836,11 @@ export class GlyphCanvasRenderer {
             segmentCount?: number;
             isDarkTheme?: boolean;
             showTensionKnobs?: boolean;
+            fenceState?: {
+                hitAngleFence: boolean;
+                hitInnerFoldFence: boolean;
+                snappedCenter: boolean;
+            } | null;
         }
     ): void {
         const {
@@ -2848,7 +2854,8 @@ export class GlyphCanvasRenderer {
             closed = false,
             segmentCount = 0,
             isDarkTheme = false,
-            showTensionKnobs = false
+            showTensionKnobs = false,
+            fenceState = null
         } = options;
         const isActive = isSelected || hotPart !== null || Boolean(isPreview);
         const diamondRadius = 4.25 * invScale;
@@ -2909,7 +2916,59 @@ export class GlyphCanvasRenderer {
             this.ctx.stroke();
         }
 
-        // Incoming / outgoing tension knobs along the skeleton tangent
+        // Amber ±60° angle fence fan when dragging hits the angle limit
+        if (fenceState?.hitAngleFence) {
+            const fanLen =
+                Math.max(h.leftWidth, h.rightWidth, 30 * invScale) * 1.15;
+            const maxRad = (MAX_PEN_ANGLE_DEG * Math.PI) / 180;
+            this.ctx.save();
+            this.ctx.strokeStyle = '#f59e0b';
+            this.ctx.lineWidth = 1.2 * invScale;
+            this.ctx.setLineDash([3 * invScale, 2.5 * invScale]);
+            for (const sign of [-1, 1] as const) {
+                const rad = sign * maxRad;
+                const s = Math.sin(rad);
+                const c = Math.cos(rad);
+                const dx = h.nx * c - h.ny * s;
+                const dy = h.nx * s + h.ny * c;
+                this.ctx.beginPath();
+                this.ctx.moveTo(h.cx - dx * fanLen, h.cy - dy * fanLen);
+                this.ctx.lineTo(h.cx + dx * fanLen, h.cy + dy * fanLen);
+                this.ctx.stroke();
+            }
+            this.ctx.restore();
+        }
+
+        // 50/50 center detent ring when Alt-dragging snaps through the midpoint
+        if (fenceState?.snappedCenter) {
+            this.ctx.save();
+            this.ctx.beginPath();
+            this.ctx.arc(h.cx, h.cy, 8.5 * invScale, 0, Math.PI * 2);
+            this.ctx.strokeStyle = '#10b981';
+            this.ctx.lineWidth = 1.35 * invScale;
+            this.ctx.setLineDash([2.5 * invScale, 2 * invScale]);
+            this.ctx.stroke();
+            this.ctx.restore();
+        }
+
+        // Amber ring on active outer diamond when soft-fenced at inner fold limit
+        if (
+            fenceState?.hitInnerFoldFence &&
+            (hotPart === 'left' || hotPart === 'right')
+        ) {
+            const fx = hotPart === 'left' ? h.lx : h.rx;
+            const fy = hotPart === 'left' ? h.ly : h.ry;
+            this.ctx.save();
+            this.ctx.beginPath();
+            this.ctx.arc(fx, fy, 9 * invScale, 0, Math.PI * 2);
+            this.ctx.strokeStyle = '#f59e0b';
+            this.ctx.lineWidth = 1.4 * invScale;
+            this.ctx.setLineDash([2.5 * invScale, 2 * invScale]);
+            this.ctx.stroke();
+            this.ctx.restore();
+        }
+
+        // Incoming / outgoing tension rail + 1.00 snap notch + knobs along the skeleton tangent
         const hasModifiedTension =
             Math.abs((h.tensionIn ?? 1) - 1) > 0.01 ||
             Math.abs((h.tensionOut ?? 1) - 1) > 0.01;
@@ -2922,31 +2981,76 @@ export class GlyphCanvasRenderer {
                 hotPart === 'tensionOut' ||
                 hasModifiedTension)
         ) {
-            const { inKnob, outKnob } = getPenTensionKnobPositions(
+            const { inRail, outRail } = getPenTensionRailGeometry(
                 h,
                 closed,
                 segmentCount,
                 invScale
             );
             const tensionColor = isDarkTheme ? '#a78bfa' : '#7c3aed';
+            const railColor = isDarkTheme
+                ? 'rgba(167, 139, 250, 0.35)'
+                : 'rgba(124, 58, 237, 0.28)';
             const knobR = 3.1 * invScale;
-            for (const [part, knob] of [
-                ['tensionIn', inKnob],
-                ['tensionOut', outKnob]
+            const tickHalf = 4.2 * invScale;
+            const endHalf = 2.6 * invScale;
+            const perpX = -h.ty;
+            const perpY = h.tx;
+
+            for (const [part, rail] of [
+                ['tensionIn', inRail],
+                ['tensionOut', outRail]
             ] as const) {
-                if (!knob) continue;
+                if (!rail) continue;
                 const isHot = hotPart === part;
+                const showFullRail = isHot || isSelected;
                 const r = isHot ? knobR * 1.3 : knobR;
-                this.ctx.beginPath();
-                this.ctx.moveTo(h.cx, h.cy);
-                this.ctx.lineTo(knob.x, knob.y);
-                this.ctx.strokeStyle = tensionColor;
-                this.ctx.globalAlpha = isHot || isSelected ? 0.85 : 0.45;
-                this.ctx.lineWidth = (isHot ? 1.3 : 0.95) * invScale;
-                this.ctx.stroke();
+
+                if (showFullRail) {
+                    // Full fenced rail [0.20 .. 2.50] with end-stops and 1.00 snap notch
+                    this.ctx.beginPath();
+                    this.ctx.moveTo(rail.minPt.x, rail.minPt.y);
+                    this.ctx.lineTo(rail.maxPt.x, rail.maxPt.y);
+                    this.ctx.strokeStyle = railColor;
+                    this.ctx.globalAlpha = 1;
+                    this.ctx.lineWidth = 1.6 * invScale;
+                    this.ctx.stroke();
+
+                    this.ctx.beginPath();
+                    for (const ep of [rail.minPt, rail.maxPt]) {
+                        this.ctx.moveTo(
+                            ep.x - perpX * endHalf,
+                            ep.y - perpY * endHalf
+                        );
+                        this.ctx.lineTo(
+                            ep.x + perpX * endHalf,
+                            ep.y + perpY * endHalf
+                        );
+                    }
+                    this.ctx.moveTo(
+                        rail.defaultPt.x - perpX * tickHalf,
+                        rail.defaultPt.y - perpY * tickHalf
+                    );
+                    this.ctx.lineTo(
+                        rail.defaultPt.x + perpX * tickHalf,
+                        rail.defaultPt.y + perpY * tickHalf
+                    );
+                    this.ctx.strokeStyle = tensionColor;
+                    this.ctx.globalAlpha = 0.75;
+                    this.ctx.lineWidth = 1.2 * invScale;
+                    this.ctx.stroke();
+                } else {
+                    this.ctx.beginPath();
+                    this.ctx.moveTo(h.cx, h.cy);
+                    this.ctx.lineTo(rail.curPt.x, rail.curPt.y);
+                    this.ctx.strokeStyle = tensionColor;
+                    this.ctx.globalAlpha = 0.45;
+                    this.ctx.lineWidth = 0.95 * invScale;
+                    this.ctx.stroke();
+                }
 
                 this.ctx.beginPath();
-                this.ctx.arc(knob.x, knob.y, r, 0, Math.PI * 2);
+                this.ctx.arc(rail.curPt.x, rail.curPt.y, r, 0, Math.PI * 2);
                 this.ctx.globalAlpha = isHot || isSelected ? 1 : 0.7;
                 this.ctx.fillStyle = isHot ? tensionColor : diamondFill;
                 this.ctx.fill();
@@ -3041,6 +3145,12 @@ export class GlyphCanvasRenderer {
                 ) {
                     hotPart = hovered.part;
                 }
+                const activeFence =
+                    editor.activePenFenceState &&
+                    editor.activePenFenceState.contourIndex === ci &&
+                    editor.activePenFenceState.pointId === h.id
+                        ? editor.activePenFenceState
+                        : null;
                 this.drawPenTripletChrome(h, {
                     accent,
                     mutedStroke,
@@ -3051,7 +3161,8 @@ export class GlyphCanvasRenderer {
                     closed,
                     segmentCount: segCount,
                     isDarkTheme,
-                    showTensionKnobs: penModifierHeld
+                    showTensionKnobs: penModifierHeld,
+                    fenceState: activeFence
                 });
             }
         }
@@ -5047,7 +5158,8 @@ export class GlyphCanvasRenderer {
         );
         const showMeasurement =
             this.glyphCanvas.measurementTool.shouldDrawVisuals();
-        if (!showPreviewGuide && !showMeasurement) return;
+        const penHud = this.glyphCanvas.outlineEditor.activePenHud;
+        if (!showPreviewGuide && !showMeasurement && !penHud) return;
         this.ctx.save();
         this.ctx.setTransform(1, 0, 0, 1, 0, 0);
         const rect = this.getFrameCanvasRect();
@@ -5077,6 +5189,64 @@ export class GlyphCanvasRenderer {
                 (previewGuide.top / rect.height) * this.canvas.height,
                 (previewGuide.width / rect.width) * this.canvas.width,
                 (previewGuide.height / rect.height) * this.canvas.height
+            );
+            this.ctx.restore();
+        }
+        // Draw live Pen HUD pill beside the cursor while actively dragging
+        if (penHud && rect.width > 0 && rect.height > 0) {
+            const dpr = cssToCanvasX;
+            const fontSize = 11 * dpr;
+            const padX = 9 * dpr;
+            const dotR = 3.2 * dpr;
+            const dotGap = 11 * dpr;
+            const pillH = 22 * dpr;
+
+            this.ctx.save();
+            this.ctx.font = `600 ${fontSize}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+            const textW = this.ctx.measureText(penHud.text).width;
+            const pillW = padX * 2 + dotGap + textW;
+
+            let px = (penHud.mouseX + 16) * cssToCanvasX;
+            let py = (penHud.mouseY + 14) * cssToCanvasY;
+            if (px + pillW > this.canvas.width - 8 * dpr) {
+                px = Math.max(
+                    8 * dpr,
+                    (penHud.mouseX - 16) * cssToCanvasX - pillW
+                );
+            }
+            if (py + pillH > this.canvas.height - 8 * dpr) {
+                py = Math.max(
+                    8 * dpr,
+                    (penHud.mouseY - 14) * cssToCanvasY - pillH
+                );
+            }
+
+            const r = pillH * 0.5;
+            this.ctx.beginPath();
+            this.ctx.roundRect(px, py, pillW, pillH, r);
+            this.ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
+            this.ctx.fill();
+            this.ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
+            this.ctx.lineWidth = 1 * dpr;
+            this.ctx.stroke();
+
+            this.ctx.beginPath();
+            this.ctx.arc(
+                px + padX + dotR,
+                py + pillH * 0.5,
+                dotR,
+                0,
+                Math.PI * 2
+            );
+            this.ctx.fillStyle = penHud.accent;
+            this.ctx.fill();
+
+            this.ctx.fillStyle = '#f8fafc';
+            this.ctx.textBaseline = 'middle';
+            this.ctx.fillText(
+                penHud.text,
+                px + padX + dotGap,
+                py + pillH * 0.5 + 0.5 * dpr
             );
             this.ctx.restore();
         }

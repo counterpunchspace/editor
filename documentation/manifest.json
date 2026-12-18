@@ -156,6 +156,12 @@
                     "title": "Automatic composition",
                     "kind": "page",
                     "path": "editor/07-automatic-composition.md"
+                },
+                {
+                    "id": "editor/pen-paths",
+                    "title": "Pen paths",
+                    "kind": "page",
+                    "path": "editor/08-pen-paths.md"
                 }
             ]
         },

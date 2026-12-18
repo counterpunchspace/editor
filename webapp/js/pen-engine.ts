@@ -14,13 +14,24 @@ import { getRustDocBackend } from './rust-doc-store';
 
 export const PEN_DATA_KEY = 'com.counterpunch.pen';
 export const GLYPHS_ATTR_KEY = 'com.schriftgestalt.Glyphs.attr';
-export const MAX_PEN_ANGLE_DEG = 75;
+export const MAX_PEN_ANGLE_DEG = 60;
 export const MIN_PEN_TENSION = 0.2;
 export const MAX_PEN_TENSION = 2.5;
 
 export function clampPenTension(v: number): number {
     if (!Number.isFinite(v)) return 1.0;
     return Math.max(MIN_PEN_TENSION, Math.min(MAX_PEN_TENSION, v));
+}
+
+export function snapPenTension(v: number): {
+    value: number;
+    snappedToDefault: boolean;
+} {
+    const clamped = clampPenTension(Math.round(v * 100) / 100);
+    if (Math.abs(clamped - 1.0) <= 0.035) {
+        return { value: 1.0, snappedToDefault: true };
+    }
+    return { value: clamped, snappedToDefault: false };
 }
 
 export const PEN_TENSION_BASE_SCREEN_PX = 28;
@@ -61,6 +72,89 @@ export function getPenTensionKnobPositions(
                   y: h.cy + h.ty * (baseDist * tOut)
               }
             : null
+    };
+}
+
+export interface PenTensionRail {
+    minPt: { x: number; y: number };
+    defaultPt: { x: number; y: number };
+    maxPt: { x: number; y: number };
+    curPt: { x: number; y: number };
+    value: number;
+}
+
+export function getPenTensionRailGeometry(
+    h: PenEvaluatedHandle,
+    closed: boolean,
+    segmentCount: number,
+    invScale: number
+): {
+    inRail: PenTensionRail | null;
+    outRail: PenTensionRail | null;
+} {
+    const isStart = h.t <= 1e-4;
+    const isEnd = h.t >= 1.0 - 1e-4;
+    if (!isStart && !isEnd) {
+        return { inRail: null, outRail: null };
+    }
+    const isOpenPathStart = !closed && h.segmentIndex === 0 && isStart;
+    const isOpenPathEnd =
+        !closed && h.segmentIndex + 1 >= segmentCount && isEnd;
+    const baseDist = PEN_TENSION_BASE_SCREEN_PX * invScale;
+    const mk = (sign: 1 | -1, val: number): PenTensionRail => {
+        const clamped = clampPenTension(val);
+        const pt = (f: number) => ({
+            x: h.cx + h.tx * sign * (baseDist * f),
+            y: h.cy + h.ty * sign * (baseDist * f)
+        });
+        return {
+            minPt: pt(MIN_PEN_TENSION),
+            defaultPt: pt(1.0),
+            maxPt: pt(MAX_PEN_TENSION),
+            curPt: pt(clamped),
+            value: clamped
+        };
+    };
+    return {
+        inRail: !isOpenPathStart ? mk(-1, h.tensionIn ?? 1.0) : null,
+        outRail: !isOpenPathEnd ? mk(1, h.tensionOut ?? 1.0) : null
+    };
+}
+
+/**
+ * Estimate the local concave-side curvature radius `R = 1 / |kappa|` at a pen point.
+ * Returns `{ side: 'left' | 'right', radius }` when the curve bends noticeably, or `null`
+ * on straight/flat segments. Used as a soft inner-radius fold fence during outer-handle drag.
+ */
+export function estimateLocalInnerFoldLimit(
+    nodes: readonly PenNode[],
+    closed: boolean,
+    segmentIndex: number,
+    t: number
+): { side: 'left' | 'right'; radius: number } | null {
+    const segs = extractSkeletonSegments(nodes, closed);
+    const seg = segs[segmentIndex];
+    if (!seg || seg.type !== 'cubic' || seg.pts.length < 4) return null;
+    const [p0, p1, p2, p3] = seg.pts;
+    const tc = Math.max(0, Math.min(1, t));
+    const mt = 1 - tc;
+    const d0x = p1.x - p0.x;
+    const d0y = p1.y - p0.y;
+    const d1x = p2.x - p1.x;
+    const d1y = p2.y - p1.y;
+    const d2x = p3.x - p2.x;
+    const d2y = p3.y - p2.y;
+    const vx = 3 * (mt * mt * d0x + 2 * mt * tc * d1x + tc * tc * d2x);
+    const vy = 3 * (mt * mt * d0y + 2 * mt * tc * d1y + tc * tc * d2y);
+    const ax = 6 * (mt * (d1x - d0x) + tc * (d2x - d1x));
+    const ay = 6 * (mt * (d1y - d0y) + tc * (d2y - d1y));
+    const sp = Math.hypot(vx, vy);
+    if (sp < 1e-4) return null;
+    const kappa = (vx * ay - vy * ax) / (sp * sp * sp);
+    if (Math.abs(kappa) < 1e-4) return null;
+    return {
+        side: kappa > 0 ? 'left' : 'right',
+        radius: 1 / Math.abs(kappa)
     };
 }
 
@@ -273,30 +367,37 @@ export function readPathPenData(
         ...(typeof rec.segmentCount === 'number'
             ? { segmentCount: rec.segmentCount }
             : {}),
-        penPoints: rec.penPoints.map((pp) => ({
-            id: String(pp.id),
-            segmentIndex: Number(pp.segmentIndex) || 0,
-            t: Number(pp.t) || 0,
-            leftWidth: Math.max(0, Number(pp.leftWidth) || 0),
-            rightWidth: Math.max(0, Number(pp.rightWidth) || 0),
-            angleDeg: Number(pp.angleDeg) || 0,
-            ...(typeof pp.tensionIn === 'number' &&
-            Number.isFinite(pp.tensionIn)
-                ? { tensionIn: clampPenTension(pp.tensionIn) }
-                : {}),
-            ...(typeof pp.tensionOut === 'number' &&
-            Number.isFinite(pp.tensionOut)
-                ? { tensionOut: clampPenTension(pp.tensionOut) }
-                : {}),
-            ...(Array.isArray(pp.lastPos) && pp.lastPos.length === 2
-                ? {
-                      lastPos: [
-                          Number(pp.lastPos[0]) || 0,
-                          Number(pp.lastPos[1]) || 0
-                      ] as [number, number]
-                  }
-                : {})
-        }))
+        penPoints: rec.penPoints
+            .map((pp) => {
+                const rawT = Number(pp.t) || 0;
+                const tc = Math.max(0, Math.min(1, rawT));
+                if (tc > 1e-4 && tc < 1 - 1e-4) return null;
+                return {
+                    id: String(pp.id),
+                    segmentIndex: Number(pp.segmentIndex) || 0,
+                    t: tc <= 1e-4 ? 0 : 1,
+                    leftWidth: Math.max(0, Number(pp.leftWidth) || 0),
+                    rightWidth: Math.max(0, Number(pp.rightWidth) || 0),
+                    angleDeg: Number(pp.angleDeg) || 0,
+                    ...(typeof pp.tensionIn === 'number' &&
+                    Number.isFinite(pp.tensionIn)
+                        ? { tensionIn: clampPenTension(pp.tensionIn) }
+                        : {}),
+                    ...(typeof pp.tensionOut === 'number' &&
+                    Number.isFinite(pp.tensionOut)
+                        ? { tensionOut: clampPenTension(pp.tensionOut) }
+                        : {}),
+                    ...(Array.isArray(pp.lastPos) && pp.lastPos.length === 2
+                        ? {
+                              lastPos: [
+                                  Number(pp.lastPos[0]) || 0,
+                                  Number(pp.lastPos[1]) || 0
+                              ] as [number, number]
+                          }
+                        : {})
+                };
+            })
+            .filter((pp): pp is PenPointData => pp !== null)
     };
 }
 
@@ -641,132 +742,60 @@ export function evalSkeletonSegment(
 
 export interface NearestSkeletonHit {
     segmentIndex: number;
-    t: number;
+    t: 0 | 1;
     x: number;
     y: number;
     dist: number;
-    snappedNodeIndex: number | null;
+    snappedNodeIndex: number;
 }
 
-export function findNearestSkeletonPoint(
+/**
+ * Find the nearest skeleton on-curve node within `maxRadius` (defaults to `Infinity`).
+ * Pen points live strictly on skeleton nodes — never mid-segment.
+ */
+export function findNearestSkeletonNode(
     nodes: readonly PenNode[],
     closed: boolean,
     x: number,
     y: number,
-    nodeSnapRadius: number = 0
+    maxRadius: number = Infinity
 ): NearestSkeletonHit | null {
     const segs = extractSkeletonSegments(nodes, closed);
     if (segs.length === 0) return null;
 
-    if (nodeSnapRadius > 0) {
-        let bestNodeDist = nodeSnapRadius;
-        let bestNodeHit: NearestSkeletonHit | null = null;
-        for (const seg of segs) {
-            const pStart = seg.pts[0];
-            const dStart = Math.hypot(x - pStart.x, y - pStart.y);
-            if (dStart < bestNodeDist) {
-                bestNodeDist = dStart;
-                bestNodeHit = {
-                    segmentIndex: seg.segmentIndex,
-                    t: 0,
-                    x: pStart.x,
-                    y: pStart.y,
-                    dist: dStart,
-                    snappedNodeIndex: seg.startNodeIndex
-                };
-            }
-            if (!closed && seg.segmentIndex === segs.length - 1) {
-                const pEnd = seg.pts[seg.pts.length - 1];
-                const dEnd = Math.hypot(x - pEnd.x, y - pEnd.y);
-                if (dEnd < bestNodeDist) {
-                    bestNodeDist = dEnd;
-                    bestNodeHit = {
-                        segmentIndex: seg.segmentIndex,
-                        t: 1,
-                        x: pEnd.x,
-                        y: pEnd.y,
-                        dist: dEnd,
-                        snappedNodeIndex: seg.endNodeIndex
-                    };
-                }
-            }
-        }
-        if (bestNodeHit) return bestNodeHit;
-    }
-
-    let best: NearestSkeletonHit | null = null;
-    const SAMPLES = 24;
-
+    let bestDist = maxRadius;
+    let bestHit: NearestSkeletonHit | null = null;
     for (const seg of segs) {
-        let bestT = 0;
-        let bestDistSq = Infinity;
-        if (seg.type === 'line') {
-            const [p0, p1] = seg.pts;
-            const dx = p1.x - p0.x;
-            const dy = p1.y - p0.y;
-            const lenSq = dx * dx + dy * dy;
-            bestT =
-                lenSq > 1e-9
-                    ? Math.max(
-                          0,
-                          Math.min(
-                              1,
-                              ((x - p0.x) * dx + (y - p0.y) * dy) / lenSq
-                          )
-                      )
-                    : 0;
-            const pt = evalSkeletonSegment(seg, bestT);
-            bestDistSq = (pt.x - x) ** 2 + (pt.y - y) ** 2;
-        } else {
-            for (let i = 0; i <= SAMPLES; i++) {
-                const t = i / SAMPLES;
-                const pt = evalSkeletonSegment(seg, t);
-                const dSq = (pt.x - x) ** 2 + (pt.y - y) ** 2;
-                if (dSq < bestDistSq) {
-                    bestDistSq = dSq;
-                    bestT = t;
-                }
-            }
-            let lo = Math.max(0, bestT - 1 / SAMPLES);
-            let hi = Math.min(1, bestT + 1 / SAMPLES);
-            for (let iter = 0; iter < 10; iter++) {
-                const t1 = lo + (hi - lo) / 3;
-                const t2 = hi - (hi - lo) / 3;
-                const p1 = evalSkeletonSegment(seg, t1);
-                const p2 = evalSkeletonSegment(seg, t2);
-                const d1 = (p1.x - x) ** 2 + (p1.y - y) ** 2;
-                const d2 = (p2.x - x) ** 2 + (p2.y - y) ** 2;
-                if (d1 < d2) {
-                    hi = t2;
-                    if (d1 < bestDistSq) {
-                        bestDistSq = d1;
-                        bestT = t1;
-                    }
-                } else {
-                    lo = t1;
-                    if (d2 < bestDistSq) {
-                        bestDistSq = d2;
-                        bestT = t2;
-                    }
-                }
-            }
-        }
-
-        const dist = Math.sqrt(bestDistSq);
-        if (!best || dist < best.dist) {
-            const pt = evalSkeletonSegment(seg, bestT);
-            best = {
+        const pStart = seg.pts[0];
+        const dStart = Math.hypot(x - pStart.x, y - pStart.y);
+        if (dStart < bestDist) {
+            bestDist = dStart;
+            bestHit = {
                 segmentIndex: seg.segmentIndex,
-                t: bestT,
-                x: pt.x,
-                y: pt.y,
-                dist,
-                snappedNodeIndex: null
+                t: 0,
+                x: pStart.x,
+                y: pStart.y,
+                dist: dStart,
+                snappedNodeIndex: seg.startNodeIndex
             };
         }
+        if (!closed && seg.segmentIndex === segs.length - 1) {
+            const pEnd = seg.pts[seg.pts.length - 1];
+            const dEnd = Math.hypot(x - pEnd.x, y - pEnd.y);
+            if (dEnd < bestDist) {
+                bestDist = dEnd;
+                bestHit = {
+                    segmentIndex: seg.segmentIndex,
+                    t: 1,
+                    x: pEnd.x,
+                    y: pEnd.y,
+                    dist: dEnd,
+                    snappedNodeIndex: seg.endNodeIndex
+                };
+            }
+        }
     }
-
-    return best;
+    return bestHit;
 }
 
 export function seedPenPointsForSkeleton(
@@ -827,37 +856,48 @@ export function remapPenPointsToSkeleton(
 ): PenPointData[] {
     const segs = extractSkeletonSegments(nodes, closed);
     if (segs.length === 0) return [];
-    return penPoints.map((p) => {
+    const seenNodes = new Set<number>();
+    const out: PenPointData[] = [];
+    for (const p of penPoints) {
         if (p.lastPos) {
-            const hit = findNearestSkeletonPoint(
+            const hit = findNearestSkeletonNode(
                 nodes,
                 closed,
                 p.lastPos[0],
-                p.lastPos[1],
-                2.0
+                p.lastPos[1]
             );
-            if (hit) {
-                return {
+            if (hit && !seenNodes.has(hit.snappedNodeIndex)) {
+                seenNodes.add(hit.snappedNodeIndex);
+                out.push({
                     ...p,
                     segmentIndex: hit.segmentIndex,
                     t: hit.t,
                     lastPos: [hit.x, hit.y]
-                };
+                });
+                continue;
             }
         }
         const clampedSeg = Math.max(
             0,
             Math.min(segs.length - 1, p.segmentIndex)
         );
-        const clampedT = Math.max(0, Math.min(1, p.t));
+        const clampedT: 0 | 1 =
+            p.t >= 0.5 && !closed && clampedSeg === segs.length - 1 ? 1 : 0;
+        const nodeIdx =
+            clampedT === 0
+                ? segs[clampedSeg].startNodeIndex
+                : segs[clampedSeg].endNodeIndex;
+        if (seenNodes.has(nodeIdx)) continue;
+        seenNodes.add(nodeIdx);
         const pt = evalSkeletonSegment(segs[clampedSeg], clampedT);
-        return {
+        out.push({
             ...p,
             segmentIndex: clampedSeg,
             t: clampedT,
             lastPos: [pt.x, pt.y]
-        };
-    });
+        });
+    }
+    return out;
 }
 
 export interface OuterHandleDragResult {
@@ -1046,6 +1086,7 @@ export function computeCenterTripletShift(
     centerDeltaY: number;
     leftWidth: number;
     rightWidth: number;
+    snappedCenter: boolean;
 } {
     const [ux, uy] = rotateUnitNormal(
         startHandle.nx,
@@ -1055,15 +1096,27 @@ export function computeCenterTripletShift(
 
     const proj =
         (pointerX - startHandle.cx) * ux + (pointerY - startHandle.cy) * uy;
-    const shift = Math.max(
+    let shift = Math.max(
         -startHandle.rightWidth,
         Math.min(startHandle.leftWidth, proj)
     );
+    const total = startHandle.leftWidth + startHandle.rightWidth;
+    const centerShift = 0.5 * (startHandle.leftWidth - startHandle.rightWidth);
+    let snappedCenter = false;
+    if (
+        total > 4 &&
+        Math.abs(shift - centerShift) <= Math.max(2.5, total * 0.035)
+    ) {
+        shift = centerShift;
+        snappedCenter = true;
+    }
+
     return {
         centerDeltaX: ux * shift,
         centerDeltaY: uy * shift,
         leftWidth: Math.max(0, startHandle.leftWidth - shift),
-        rightWidth: Math.max(0, startHandle.rightWidth + shift)
+        rightWidth: Math.max(0, startHandle.rightWidth + shift),
+        snappedCenter
     };
 }
 
@@ -1086,7 +1139,8 @@ export interface PenThicknessAdjustResult {
 export function computePenThicknessAdjust(
     startHandle: PenEvaluatedHandle,
     deltaX: number,
-    deltaY: number
+    deltaY: number,
+    options?: { lockAngle?: boolean }
 ): PenThicknessAdjustResult {
     const [dx0, dy0] = rotateUnitNormal(
         startHandle.nx,
@@ -1104,13 +1158,102 @@ export function computePenThicknessAdjust(
     const vy = dy0 * wy;
     const newTotal = Math.hypot(vx, vy);
 
-    const ux = newTotal > 1e-6 ? vx / newTotal : dx0;
-    const uy = newTotal > 1e-6 ? vy / newTotal : dy0;
-    const angleDeg = clampedPenAngleDeg(startHandle.nx, startHandle.ny, ux, uy);
+    const angleDeg = options?.lockAngle
+        ? startHandle.angleDeg
+        : clampedPenAngleDeg(
+              startHandle.nx,
+              startHandle.ny,
+              newTotal > 1e-6 ? vx / newTotal : dx0,
+              newTotal > 1e-6 ? vy / newTotal : dy0
+          );
 
     return {
         leftWidth: newTotal * fracL,
         rightWidth: newTotal * fracR,
         angleDeg
     };
+}
+
+export interface PenNudgeSegmentSnapshot {
+    anchor: { x: number; y: number; smooth?: boolean };
+    nearIndex: number;
+    nearStart: { x: number; y: number };
+    farIndex: number | null;
+    farStart: { x: number; y: number } | null;
+}
+
+/**
+ * Box-proportional (interpolated) nudge for a single skeleton curve segment
+ * adjacent to a moving on-curve node: scales both off-curve handles from the
+ * original `(anchor, movingStart)` bounding box into `(anchor, movingStart + d)`
+ * (the exact same box-scaling rule used by the outline engine). Smooth nodes
+ * keep their original handle tangent directions ($G^1$).
+ */
+export function computeInterpolatedNudgeHandles(
+    seg: PenNudgeSegmentSnapshot,
+    movingStart: { x: number; y: number; smooth?: boolean },
+    dx: number,
+    dy: number
+): {
+    near: { x: number; y: number };
+    far: { x: number; y: number } | null;
+} {
+    const oldDx = movingStart.x - seg.anchor.x;
+    const oldDy = movingStart.y - seg.anchor.y;
+    const newDx = oldDx + dx;
+    const newDy = oldDy + dy;
+
+    const axisScale = (oldSpan: number, newSpan: number): number | null => {
+        if (Math.abs(oldSpan) < 1.0 || Math.abs(newSpan) < 1.0) return null;
+        if (Math.sign(oldSpan) !== Math.sign(newSpan)) return null;
+        return Math.max(0.1, Math.min(4.0, newSpan / oldSpan));
+    };
+
+    const sx = axisScale(oldDx, newDx);
+    const sy = axisScale(oldDy, newDy);
+
+    const scaleRel = (
+        rx0: number,
+        ry0: number,
+        keepTangent: boolean
+    ): { x: number; y: number } => {
+        let rx = sx !== null ? rx0 * sx : rx0;
+        let ry = sy !== null ? ry0 * sy : ry0;
+        if (keepTangent) {
+            const len0 = Math.hypot(rx0, ry0);
+            if (len0 > 1e-4) {
+                const ux = rx0 / len0;
+                const uy = ry0 / len0;
+                const proj = Math.max(0.1 * len0, rx * ux + ry * uy);
+                rx = ux * proj;
+                ry = uy * proj;
+            }
+        }
+        return { x: rx, y: ry };
+    };
+
+    const nearRel = scaleRel(
+        seg.nearStart.x - movingStart.x,
+        seg.nearStart.y - movingStart.y,
+        Boolean(movingStart.smooth)
+    );
+    const near = {
+        x: movingStart.x + dx + nearRel.x,
+        y: movingStart.y + dy + nearRel.y
+    };
+
+    let far: { x: number; y: number } | null = null;
+    if (seg.farStart) {
+        const farRel = scaleRel(
+            seg.farStart.x - seg.anchor.x,
+            seg.farStart.y - seg.anchor.y,
+            Boolean(seg.anchor.smooth)
+        );
+        far = {
+            x: seg.anchor.x + farRel.x,
+            y: seg.anchor.y + farRel.y
+        };
+    }
+
+    return { near, far };
 }
