@@ -30002,7 +30002,8 @@ test.describe('cloud collaboration fuzz', () => {
                                     penPath.appendNode(
                                         x3,
                                         Math.round((120 + ctrlY) * 0.5),
-                                        'CurveSmooth'
+                                        'Curve',
+                                        true
                                     );
                                     penPath.appendNode(x4, ctrlY, 'OffCurve');
                                     penPath.appendNode(x5, ctrlY, 'OffCurve');
@@ -30272,7 +30273,7 @@ test.describe('cloud collaboration fuzz', () => {
                         { x: 100, y: 120, nodetype: 'Move' },
                         { x: 160, y: 300, nodetype: 'OffCurve' },
                         { x: 240, y: 300, nodetype: 'OffCurve' },
-                        { x: 300, y: 220, nodetype: 'CurveSmooth' },
+                        { x: 300, y: 220, nodetype: 'Curve', smooth: true },
                         { x: 360, y: 300, nodetype: 'OffCurve' },
                         { x: 440, y: 300, nodetype: 'OffCurve' },
                         { x: 500, y: 120, nodetype: 'Curve' }
