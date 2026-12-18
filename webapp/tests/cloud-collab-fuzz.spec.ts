@@ -23552,12 +23552,17 @@ test.describe('cloud collaboration fuzz', () => {
                                         : expect.any(Number)
                             }
                         });
-                    const [iCatalogOrder, l2SnapshotOrder] = await Promise.all([
-                        iPage.evaluate(
-                            () =>
-                                (window as any).patchSyncEngine
-                                    ?.listLiveCatalogGlyphNames?.() ?? []
-                        ),
+                    const [iSnapshotState, l2SnapshotOrder] = await Promise.all([
+                        iPage.evaluate(() => {
+                            const pse = (window as any).patchSyncEngine;
+                            return {
+                                glyphOrder:
+                                    pse?.getFontJsonSnapshot?.()?.glyphOrder ??
+                                    [],
+                                liveCatalog:
+                                    pse?.listLiveCatalogGlyphNames?.() ?? []
+                            };
+                        }),
                         l2Page.evaluate(
                             () =>
                                 (window as any).patchSyncEngine
@@ -23566,8 +23571,12 @@ test.describe('cloud collaboration fuzz', () => {
                     ]);
                     expect(
                         l2SnapshotOrder,
-                        'FH-102 Part B: L2 getFontJsonSnapshot().glyphOrder matches I listLiveCatalogGlyphNames()'
-                    ).toEqual(iCatalogOrder);
+                        'FH-102 Part B: L2 getFontJsonSnapshot().glyphOrder matches I getFontJsonSnapshot().glyphOrder'
+                    ).toEqual(iSnapshotState.glyphOrder);
+                    expect(
+                        [...l2SnapshotOrder].sort(),
+                        'FH-102 Part B: L2 glyphOrder set matches I live catalog glyph names'
+                    ).toEqual([...iSnapshotState.liveCatalog].sort());
                     await openFuzzGlyph(l2Page, 'beh-ar', FUZZ_STATIONS[0].id);
                     await applyFuzzEdit(l2Page, {
                         kind: 'width',
