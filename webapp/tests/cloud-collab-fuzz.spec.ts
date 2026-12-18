@@ -30678,6 +30678,7 @@ test.describe('cloud collaboration fuzz', () => {
                 // guard, stale selection prune, cancelActivePointerDrag Y.Doc
                 // restore, and reconcile+finishPenEditDrag (0 cloud commits).
                 {
+                    await openFuzzGlyph(mainPage, 'n', FUZZ_STATIONS[0].id);
                     const fh87 = await mainPage.evaluate(async () => {
                         const w = window as any;
                         const gc = w.glyphCanvas;
@@ -30686,22 +30687,9 @@ test.describe('cloud collaboration fuzz', () => {
                         if (!gc || !oe || !bridge) {
                             return { skipped: true as const };
                         }
-                        const prevGlyph =
-                            gc.getCurrentGlyphName?.() ?? 'a';
-                        const prevDrawingId =
-                            oe.selectedDrawingId ?? 'M1';
-                        const prevActive = Boolean(oe.active);
                         const restoreEditor = async () => {
-                            if (prevActive) {
-                                await gc.openGlyphForEditing?.(
-                                    prevGlyph,
-                                    prevDrawingId
-                                );
-                            } else {
-                                oe.exitEditMode?.();
-                            }
+                            oe.deactivate?.();
                         };
-                        await gc.openGlyphForEditing?.('n', 'M1');
                         const syntheticPenEvent = {
                             clientX: 10,
                             clientY: 10,
