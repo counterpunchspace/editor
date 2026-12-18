@@ -2000,6 +2000,7 @@ pub fn assert_complete_glyph_state_v1(update: &[u8], document_id: &str) -> Resul
     let mut decoder = DecoderV1::from(update);
     let mut client_segments: Vec<(ClientID, u32, u32)> = Vec::new();
     let mut references: Vec<ID> = Vec::new();
+    let mut chained_origins: Vec<ID> = Vec::new();
     let mut glyph_item_ids: std::collections::HashSet<ID> = std::collections::HashSet::new();
     // (item_id, is_name_key, is_nonempty_string)
     let mut glyph_entries: Vec<(ID, bool, bool)> = Vec::new();
@@ -2040,21 +2041,19 @@ pub fn assert_complete_glyph_state_v1(update: &[u8], document_id: &str) -> Resul
                 }
                 info => {
                     let cant_copy_parent_info = info & (HAS_ORIGIN | HAS_RIGHT_ORIGIN) == 0;
-                    let mut origin_id = None;
-                    let mut right_origin_id = None;
                     if info & HAS_ORIGIN != 0 {
                         let id = decoder
                             .read_left_id()
                             .map_err(|error| decode_error(document_id, error))?;
                         references.push(id);
-                        origin_id = Some(id);
+                        chained_origins.push(id);
                     }
                     if info & HAS_RIGHT_ORIGIN != 0 {
                         let id = decoder
                             .read_right_id()
                             .map_err(|error| decode_error(document_id, error))?;
                         references.push(id);
-                        right_origin_id = Some(id);
+                        chained_origins.push(id);
                     }
                     let mut is_root_glyph_entry = false;
                     let mut is_name_key = false;
@@ -2084,11 +2083,6 @@ pub fn assert_complete_glyph_state_v1(update: &[u8], document_id: &str) -> Resul
                                 is_name_key = true;
                             }
                         }
-                    } else if origin_id.is_some_and(|id| glyph_item_ids.contains(&id))
-                        || right_origin_id.is_some_and(|id| glyph_item_ids.contains(&id))
-                    {
-                        // Origin-chained entry on root `"glyph"` map (e.g. map overwrite / concurrent race).
-                        needs_probe_fallback = true;
                     }
 
                     let item_id = ID::new(client, clock);
@@ -2140,6 +2134,17 @@ pub fn assert_complete_glyph_state_v1(update: &[u8], document_id: &str) -> Resul
         &StateVector::default(),
         document_id,
     )?;
+
+    // CW-212b: Check origin-chained entries AFTER parsing all clients so
+    // lower-ClientID overwrites (e.g. glyph renames) appearing before the
+    // original higher-ClientID entry still trigger probe fallback.
+    if !needs_probe_fallback
+        && chained_origins
+            .iter()
+            .any(|id| glyph_item_ids.contains(id))
+    {
+        needs_probe_fallback = true;
+    }
 
     if !needs_probe_fallback {
         let mut live_glyph_count = 0usize;
