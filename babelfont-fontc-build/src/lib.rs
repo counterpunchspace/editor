@@ -10270,6 +10270,37 @@ fn native_features_from_json(features_json: &serde_json::Value) -> Option<babelf
 fn deserialize_font_from_value_str(
     json_value: &serde_json::Value,
 ) -> Result<babelfont::Font, String> {
+    let has_non_empty_vs = json_value
+        .get("variation_sequences")
+        .and_then(|v| v.as_object())
+        .is_some_and(|m| !m.is_empty());
+    if has_non_empty_vs {
+        // CW-241: `serde_json::Value` map keys are strings and cannot
+        // deserialize directly into `BTreeMap<u32, BTreeMap<u32, SmolStr>>`.
+        let vs = counterpunch_core::doc_store::parse_variation_sequences_from_json_value(
+            &json_value["variation_sequences"],
+        )?;
+        let mut stripped = json_value.clone();
+        if let Some(obj) = stripped.as_object_mut() {
+            obj.insert(
+                "variation_sequences".to_string(),
+                serde_json::Value::Object(serde_json::Map::new()),
+            );
+        }
+        let mut font: babelfont::Font = serde_path_to_error::deserialize(&stripped).map_err(|e| {
+            let path = e.path().to_string();
+            format!(
+                "Font deserialization error: {} (path: {}{})",
+                e.inner(),
+                path,
+                glyph_name_for_error_path(json_value, &path)
+                    .map(|name| format!(", glyph {}", name))
+                    .unwrap_or_default()
+            )
+        })?;
+        font.variation_sequences = vs;
+        return Ok(font);
+    }
     serde_path_to_error::deserialize(json_value).map_err(|e| {
         let path = e.path().to_string();
         format!(

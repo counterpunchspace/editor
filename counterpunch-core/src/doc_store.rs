@@ -21,6 +21,49 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+/// Parse Babelfont's nested `variation_sequences` JSON object
+/// (`{ "<selector_u32>": { "<codepoint_u32>": "<glyph_name>" } }`) directly
+/// from a `serde_json::Value`, avoiding `serde_json::Value`'s limitation where
+/// `MapDeserializer` yields string keys that fail `BTreeMap<u32, ...>` parsing.
+pub fn parse_variation_sequences_from_json_value(
+    val: &Value,
+) -> Result<std::collections::BTreeMap<(u32, u32), SmolStr>, String> {
+    let mut out = std::collections::BTreeMap::new();
+    let Some(outer) = val.as_object() else {
+        return Ok(out);
+    };
+    for (sel_str, inner_val) in outer {
+        let sel: u32 = sel_str.parse().map_err(|_| {
+            format!(
+                "Failed to parse babelfont header: invalid variation_sequences selector {:?}",
+                sel_str
+            )
+        })?;
+        let Some(inner) = inner_val.as_object() else {
+            return Err(format!(
+                "Failed to parse babelfont header: expected object for variation_sequences[{}]",
+                sel_str
+            ));
+        };
+        for (cp_str, glyph_val) in inner {
+            let cp: u32 = cp_str.parse().map_err(|_| {
+                format!(
+                    "Failed to parse babelfont header: invalid variation_sequences codepoint {:?}",
+                    cp_str
+                )
+            })?;
+            let Some(glyph_name) = glyph_val.as_str() else {
+                return Err(format!(
+                    "Failed to parse babelfont header: expected string for variation_sequences[{}][{}]",
+                    sel_str, cp_str
+                ));
+            };
+            out.insert((sel, cp), SmolStr::from(glyph_name));
+        }
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 pub enum PathSeg {
@@ -2064,8 +2107,26 @@ impl RustDoc {
         if matches!(meta.get("custom_ot_values"), Some(Value::Array(_))) {
             overrides.push(("custom_ot_values", Value::Object(Map::new())));
         }
-        if matches!(meta.get("variation_sequences"), Some(Value::Array(_))) {
-            overrides.push(("variation_sequences", Value::Object(Map::new())));
+        let mut parsed_variation_sequences: Option<
+            std::collections::BTreeMap<(u32, u32), SmolStr>,
+        > = None;
+        if let Some(vs_val) = meta.get("variation_sequences") {
+            match vs_val {
+                Value::Array(_) => {
+                    overrides.push(("variation_sequences", Value::Object(Map::new())));
+                }
+                Value::Object(map) if !map.is_empty() => {
+                    // CW-241: `babelfont::Font`'s `variation_sequences_de`
+                    // deserializes `BTreeMap<u32, BTreeMap<u32, SmolStr>>`,
+                    // which fails under `serde_json::Value`'s `MapDeserializer`
+                    // (expects u32, receives JSON string key). Parse here and
+                    // override with `{}` during `Font::deserialize`.
+                    parsed_variation_sequences =
+                        Some(parse_variation_sequences_from_json_value(vs_val)?);
+                    overrides.push(("variation_sequences", Value::Object(Map::new())));
+                }
+                _ => {}
+            }
         }
         if !meta.contains_key("names") {
             overrides.push(("names", Value::Object(Map::new())));
@@ -2191,8 +2252,12 @@ impl RustDoc {
             meta,
             overrides: &overrides,
         };
-        babelfont::Font::deserialize(view)
-            .map_err(|e| format!("Failed to parse babelfont header: {e}"))
+        let mut font = babelfont::Font::deserialize(view)
+            .map_err(|e| format!("Failed to parse babelfont header: {e}"))?;
+        if let Some(vs) = parsed_variation_sequences {
+            font.variation_sequences = vs;
+        }
+        Ok(font)
     }
 
     pub fn typed_glyph_count(&self) -> usize {
