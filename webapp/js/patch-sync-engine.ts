@@ -13945,7 +13945,20 @@ export class PatchSyncEngine {
                 for (const glyphId of [...this._glyphShards.keys()]) {
                     const docId = glyphDocumentId(glyphId);
                     const mappedName = this._glyphNameById.get(glyphId);
+                    // CT-107: If catalog:* tombstone arrives before the glyph:*
+                    // delete update has removed `mappedName` from the model,
+                    // wait for the glyph:* delete (or unloadCleanGlyphDocuments)
+                    // rather than tearing down the shard while `mappedName` is
+                    // still modeled under `glyphId`.
+                    const stillModeledUnderThisId =
+                        !!mappedName &&
+                        this._glyphIdByName.get(mappedName) === glyphId &&
+                        (this._docView()?.glyphs ?? []).some(
+                            (g: { name?: string } | null | undefined) =>
+                                g?.name === mappedName
+                        );
                     if (
+                        !stillModeledUnderThisId &&
                         this._isTombstonedGlyphDocument(docId) &&
                         !this._glyphHasRetainedLocalState(
                             glyphId,
