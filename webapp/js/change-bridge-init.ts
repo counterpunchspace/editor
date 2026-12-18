@@ -2081,8 +2081,8 @@ function syncImmediateUndoOutlineDrawingFromModel(
     if (!outlineEditor.canRefreshSelectedDrawingFromModelExactly?.())
         return false;
     if (!outlineEditor.refreshSelectedDrawingFromModel?.()) return false;
-    gc.updatePropertyPanel?.();
     if (!deferRender) {
+        gc.updatePropertyPanel?.();
         outlineEditor?.performHitDetection?.(null);
         gc.render?.();
     }
@@ -2347,7 +2347,8 @@ function buildHistoryItemFromCommittedEntries(
 function applyLocalUndoRedoVisualSync(
     entries: ChangeLogEntry[],
     context?: LocalUndoRedoVisualContext,
-    localCompileContext?: LocalCommittedCompileContext | null
+    localCompileContext?: LocalCommittedCompileContext | null,
+    deferRenderForCompile: boolean = false
 ): {
     skipLayerDataFetch: boolean;
     deferAdvanceRefreshUntilCommittedCanvas: boolean;
@@ -2394,7 +2395,9 @@ function applyLocalUndoRedoVisualSync(
             collectLiveAdvanceDeltas(entries, drawingId, editedGlyphName)
         ).length > 0;
     const deferUndoCanvasPaint =
-        isSidebearingUndoRedo || deferAdvanceRefreshUntilCommittedCanvas;
+        isSidebearingUndoRedo ||
+        deferAdvanceRefreshUntilCommittedCanvas ||
+        deferRenderForCompile;
     const refreshedExactDrawing =
         !committedEntriesTouchAxes(entries) &&
         !entriesTouchMasters(entries) &&
@@ -2927,25 +2930,76 @@ export async function handleCommittedChangeRefresh(
     // refresh or the compile fails; a tile otherwise keeps the old outline.
     let compileCompleted = false;
     try {
+        const isRemote = origin === 'remote';
+        const { editType, changeSource } = isRemote
+            ? readStampForOrigin(entries, 'remote')
+            : (localCompileContext ??
+              resolveLocalCommittedCompileContext(entries));
+        const willTriggerEditingCompile = !(
+            editType && NON_COMPILING_EDIT_TYPES.has(editType)
+        );
+        const acmStatus = window.autoCompileManager?.getStatus?.();
+        const willImmediateCompilePaint =
+            willTriggerEditingCompile &&
+            !deferIntermediateUndoBurstCompile &&
+            Boolean(window.autoCompileManager) &&
+            acmStatus?.isEnabled !== false &&
+            acmStatus?.isStartupBlocked !== true;
+        const fm = window.fontManager as
+            | {
+                  workerCacheUpdatePromise?: Promise<void> | null;
+                  canPipelineBehindSyncSharedFont?: () => boolean;
+              }
+            | undefined;
+        const workerSyncAllowsPipeline =
+            !dependencies?.awaitWorkerSync ||
+            dependencies.canPipelineWorkerSync === true;
+        const workerCacheAllowsPipeline =
+            !fm?.workerCacheUpdatePromise ||
+            fm.canPipelineBehindSyncSharedFont?.() === true;
+        const canPipelineCompile =
+            workerSyncAllowsPipeline &&
+            (activePendingUnifiedWorkerBatches?.size ?? 0) === 0 &&
+            workerCacheAllowsPipeline &&
+            (window.fontCompilation?.hasWorkerCacheDocument?.() === true ||
+                window.fontCompilation?.canPipelineBehindPostedSyncSharedFont?.() ===
+                    true) &&
+            typeof window.fontCompilation?.isSharedMemoryUnifiedMode ===
+                'function' &&
+            window.fontCompilation.isSharedMemoryUnifiedMode() === true;
+        const selectedDrawingId =
+            window.glyphCanvas?.outlineEditor?.selectedDrawingId;
+        const selectedGlyphName = getActiveEditedGlyphName();
+        const selectedDrawing =
+            selectedGlyphName && selectedDrawingId
+                ? window.fontManager?.currentFont?.fontModel
+                      ?.findGlyph?.(selectedGlyphName)
+                      ?.findDrawingById?.(selectedDrawingId)
+                : null;
+        const requiresBackgroundDrawingRefresh =
+            selectedDrawing?.is_background === true ||
+            (selectedDrawingId?.startsWith('background-') ?? false);
+        const canParallelizeNonExact =
+            isUndoRedoPacket ||
+            (!isRemote &&
+                !requiresBackgroundDrawingRefresh &&
+                workerSyncAllowsPipeline);
+        const earlyCompilePromise: Promise<void> | null =
+            canPipelineCompile && canParallelizeNonExact
+                ? requestCompile(changeSource, editType)
+                : null;
         const localUndoRedoVisualSync =
             origin === 'local'
                 ? applyLocalUndoRedoVisualSync(
                       entries,
                       dependencies?.localUndoRedoContext,
-                      localCompileContext
+                      localCompileContext,
+                      willImmediateCompilePaint
                   )
                 : null;
         const replayTargets = collectReplayTargetsFromEntries(entries);
-        const selectedDrawingId =
-            window.glyphCanvas?.outlineEditor?.selectedDrawingId;
-        const selectedGlyphName = getActiveEditedGlyphName();
-        const isRemote = origin === 'remote';
         const isSidebearingCommit =
             !isRemote && hasSidebearingVisualAnchor(entries);
-        const { editType, changeSource } = isRemote
-            ? readStampForOrigin(entries, 'remote')
-            : (localCompileContext ??
-              resolveLocalCommittedCompileContext(entries));
         const liveAdvanceDeltas =
             shouldApplyCommittedLiveAdvanceRefresh(editType) &&
             !isSidebearingCommit
@@ -2982,15 +3036,6 @@ export async function handleCommittedChangeRefresh(
             isUnrelatedGlyphOnlyCommit =
                 !touchesSelectedGlyph && !touchesRootGlyph;
         }
-        const selectedDrawing =
-            selectedGlyphName && selectedDrawingId
-                ? window.fontManager?.currentFont?.fontModel
-                      ?.findGlyph?.(selectedGlyphName)
-                      ?.findDrawingById?.(selectedDrawingId)
-                : null;
-        const requiresBackgroundDrawingRefresh =
-            selectedDrawing?.is_background === true ||
-            (selectedDrawingId?.startsWith('background-') ?? false);
         const canPreferExactVisualRefresh =
             !requiresBackgroundDrawingRefresh &&
             !committedEntriesTouchAxes(entries) &&
@@ -3040,9 +3085,6 @@ export async function handleCommittedChangeRefresh(
                         entry.compileChangeSource === 'metrics-key-cascade' ||
                         entry.compileChangeSource === 'auto-composition-cascade'
                 );
-            const willTriggerEditingCompile = !(
-                editType && NON_COMPILING_EDIT_TYPES.has(editType)
-            );
             refreshOptions = {
                 skipDeferredCanvasRepaint:
                     (appliedIdleViewLock ||
@@ -3071,28 +3113,6 @@ export async function handleCommittedChangeRefresh(
                 (refreshOptions.preferExactDrawingDataRefresh === true &&
                     window.glyphCanvas?.outlineEditor?.canRefreshSelectedDrawingFromModelExactly?.() ===
                         true));
-        const fm = window.fontManager as
-            | {
-                  workerCacheUpdatePromise?: Promise<void> | null;
-                  canPipelineBehindSyncSharedFont?: () => boolean;
-              }
-            | undefined;
-        const workerSyncAllowsPipeline =
-            !dependencies?.awaitWorkerSync ||
-            dependencies.canPipelineWorkerSync === true;
-        const workerCacheAllowsPipeline =
-            !fm?.workerCacheUpdatePromise ||
-            fm.canPipelineBehindSyncSharedFont?.() === true;
-        const canPipelineCompile =
-            workerSyncAllowsPipeline &&
-            (activePendingUnifiedWorkerBatches?.size ?? 0) === 0 &&
-            workerCacheAllowsPipeline &&
-            (window.fontCompilation?.hasWorkerCacheDocument?.() === true ||
-                window.fontCompilation?.canPipelineBehindPostedSyncSharedFont?.() ===
-                    true) &&
-            typeof window.fontCompilation?.isSharedMemoryUnifiedMode ===
-                'function' &&
-            window.fontCompilation.isSharedMemoryUnifiedMode() === true;
         const refreshOptsWithReplay = {
             ...refreshOptions,
             ...(replayTargets.length > 0
@@ -3117,11 +3137,6 @@ export async function handleCommittedChangeRefresh(
             ).then(() => {
                 reapplyIdleViewLockAfterModelSync(appliedIdleViewLock);
             });
-        const canParallelizeNonExact =
-            isUndoRedoPacket ||
-            (!isRemote &&
-                !requiresBackgroundDrawingRefresh &&
-                workerSyncAllowsPipeline);
         let settledWorkerCachePromise: Promise<void> | null;
         let pendingCanvasRefresh: Promise<void> | null = null;
         if (canRefreshBeforeWorkerSync || (canParallelizeNonExact && canPipelineCompile)) {
@@ -3129,7 +3144,9 @@ export async function handleCommittedChangeRefresh(
                 awaitCommittedWorkerCacheSettled(awaitWorkerSync);
             workerSettledPromise.catch(() => undefined);
             if (canPipelineCompile) {
-                const compilePromise = requestCompile(changeSource, editType);
+                const compilePromise =
+                    earlyCompilePromise ??
+                    requestCompile(changeSource, editType);
                 const canvasRefreshPromise = canRefreshBeforeWorkerSync
                     ? runCanvasRefresh({
                           beforeWorkerFetch: () => workerSettledPromise
@@ -3291,7 +3308,10 @@ export function runBridgeUndoRedo(
             clearPendingUndoRedoQueue();
             return false;
         }
-        if (window.fontManager?.workerCacheUpdatePromise) {
+        if (
+            window.fontManager?.workerCacheUpdatePromise &&
+            !window.fontManager?.canPipelineBehindSyncSharedFont?.()
+        ) {
             await awaitWorkerCacheUpdateOrReport(
                 window.fontManager?.awaitWorkerCacheUpdate?.bind(
                     window.fontManager
@@ -3988,7 +4008,11 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                 changeLogEntries.every((e) => isGlyphRevisionPath(e.path));
             const hasTopologyNonGlyphHint =
                 nonGlyphChangeHints.some(
-                    (h) => h !== 'cache-neutral' && h !== 'kerning-value'
+                    (h) =>
+                        h === 'feature-code' ||
+                        h === 'top-level:glyphCatalog' ||
+                        h === 'top-level:glyphOrder' ||
+                        h === 'top-level:font'
                 ) ||
                 changeLogEntries.some((e) => e.path === FONT_DEPS_ENTRY_PATH);
             if (

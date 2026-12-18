@@ -197,6 +197,17 @@ pub fn encode_state_as_update_v1_presized<T: ReadTxn>(txn: &T, sv: &StateVector)
     encoder.to_vec()
 }
 
+/// CW-193: Encode a decoded `yrs::Update` into an exact-capacity `Vec<u8>` using
+/// a zero-alloc counting pass followed by a single pre-sized encoding pass.
+pub fn encode_update_v1_presized(update: &yrs::Update) -> Vec<u8> {
+    use yrs::updates::encoder::{Encode, Encoder};
+    let mut counter = CountingEncoderV1(0);
+    update.encode(&mut counter);
+    let mut encoder = PreSizedEncoderV1::with_capacity(counter.0);
+    update.encode(&mut encoder);
+    encoder.to_vec()
+}
+
 /// Merge multiple Yjs v1 updates into a single compressed v1 update.
 pub fn merge_updates_v1(updates: &[&[u8]]) -> Result<Vec<u8>, String> {
     if updates.is_empty() {
@@ -205,7 +216,14 @@ pub fn merge_updates_v1(updates: &[&[u8]]) -> Result<Vec<u8>, String> {
     if updates.len() == 1 {
         return Ok(updates[0].to_vec());
     }
-    yrs::merge_updates_v1(updates).map_err(|e| format!("merge_updates_v1 failed: {e:?}"))
+    let mut decoded = Vec::with_capacity(updates.len());
+    for u in updates {
+        decoded.push(
+            yrs::Update::decode_v1(u).map_err(|e| format!("merge_updates_v1 failed: {e:?}"))?,
+        );
+    }
+    let merged = yrs::Update::merge_updates(decoded);
+    Ok(encode_update_v1_presized(&merged))
 }
 
 /// Encode the Yjs v1 state vector of an encoded v1 update.
@@ -946,6 +964,24 @@ mod tests {
             count_doc_structs(&txn),
             count_encoded_structs_v1(&expected_full).unwrap()
         );
+
+        // CW-193: encode_update_v1_presized matches yrs::Update::encode_v1 byte-for-byte,
+        // and split_yjs_update_v1_streaming produces bit-identical parts to split_yjs_update_v1.
+        let decoded = yrs::Update::decode_v1(&expected_full).unwrap();
+        assert_eq!(
+            encode_update_v1_presized(&decoded),
+            yrs::updates::encoder::Encode::encode_v1(&decoded)
+        );
+        let expected_parts = crate::update_split::split_yjs_update_v1(&expected_full, 64, 128).unwrap();
+        assert!(expected_parts.len() > 1, "should split into multiple parts");
+        let mut streamed_parts = Vec::new();
+        assert!(crate::update_split::split_yjs_update_v1_streaming(
+            &expected_full,
+            64,
+            128,
+            |part| streamed_parts.push(part)
+        ));
+        assert_eq!(streamed_parts, expected_parts);
     }
 }
 
@@ -1501,31 +1537,35 @@ fn parse_update_for_split<'a>(
     Ok((structs, ranges))
 }
 
-/// Split `update` into parts of at most `max_bytes`, each aiming for `target_bytes`.
-/// Returns `Some(vec![update.to_vec()])` when it already fits, and `None` when
-/// decoding fails or a single unsplittable value exceeds `max_bytes`.
-pub fn split_yjs_update_v1(
+/// CW-193: Streaming variant of `split_yjs_update_v1` that invokes `on_part` as
+/// each part is encoded so callers can copy & drop each buffer immediately without
+/// retaining all parts simultaneously in WASM linear memory.
+/// Returns `true` on success, `false` when decoding fails or a single unsplittable
+/// value exceeds `max_bytes`.
+pub fn split_yjs_update_v1_streaming(
     update: &[u8],
     target_bytes: usize,
     max_bytes: usize,
-) -> Option<Vec<Vec<u8>>> {
+    mut on_part: impl FnMut(Vec<u8>),
+) -> bool {
     let target_bytes = target_bytes.min(max_bytes);
     if update.len() <= max_bytes {
-        return Some(vec![update.to_vec()]);
+        on_part(update.to_vec());
+        return true;
     }
-    let (structs, delete_ranges) = parse_update_for_split(update, target_bytes).ok()?;
+    let Ok((structs, delete_ranges)) = parse_update_for_split(update, target_bytes) else {
+        return false;
+    };
 
-    // CW-85: Encode each completed PartBuilder immediately into `encoded` instead of
-    // buffering all PartBuilders until the end, and borrow raw_bytes via Cow::Borrowed.
-    let mut encoded: Vec<Vec<u8>> = Vec::new();
+    // CW-85 / CW-193: Encode and stream each completed PartBuilder immediately.
     let mut part: PartBuilder<'_> = PartBuilder::new();
-    let start_new_part = |encoded: &mut Vec<Vec<u8>>, part: &mut PartBuilder<'_>| -> bool {
+    let mut flush_part = |part: &mut PartBuilder<'_>| -> bool {
         if part.has_structs() {
             let finished = std::mem::replace(part, PartBuilder::new()).encode();
             if finished.len() > max_bytes {
                 return false;
             }
-            encoded.push(finished);
+            on_part(finished);
         } else {
             *part = PartBuilder::new();
         }
@@ -1548,8 +1588,8 @@ pub fn split_yjs_update_v1(
             };
             let room = target_bytes.saturating_sub(part.bytes + header);
             if room == 0 && !part.groups.is_empty() {
-                if !start_new_part(&mut encoded, &mut part) {
-                    return None;
+                if !flush_part(&mut part) {
+                    return false;
                 }
                 continue;
             }
@@ -1593,42 +1633,44 @@ pub fn split_yjs_update_v1(
                         let next_start = piece.end_offset;
                         part.append_piece(piece);
                         start = next_start;
-                        if !start_new_part(&mut encoded, &mut part) {
-                            return None;
+                        if !flush_part(&mut part) {
+                            return false;
                         }
                         continue;
                     }
                 }
                 if !part.groups.is_empty() {
-                    if !start_new_part(&mut encoded, &mut part) {
-                        return None;
+                    if !flush_part(&mut part) {
+                        return false;
                     }
                     continue;
                 }
                 let hard_room = max_bytes.saturating_sub(PART_HEADER_RESERVE + header);
-                let unit = largest_piece_that_fits(&parsed, start, hard_room)?;
+                let Some(unit) = largest_piece_that_fits(&parsed, start, hard_room) else {
+                    return false;
+                };
                 let next_start = unit.end_offset;
                 part.append_piece(unit);
                 start = next_start;
-                if !start_new_part(&mut encoded, &mut part) {
-                    return None;
+                if !flush_part(&mut part) {
+                    return false;
                 }
                 continue;
             }
 
             if !part.groups.is_empty() {
-                if !start_new_part(&mut encoded, &mut part) {
-                    return None;
+                if !flush_part(&mut part) {
+                    return false;
                 }
                 continue;
             }
             if whole_len + PART_HEADER_RESERVE + header > max_bytes {
-                return None;
+                return false;
             }
             append_whole(&mut part, &parsed, start, &mut cached_whole);
             start = parsed.len;
-            if !start_new_part(&mut encoded, &mut part) {
-                return None;
+            if !flush_part(&mut part) {
+                return false;
             }
         }
     }
@@ -1661,9 +1703,9 @@ pub fn split_yjs_update_v1(
         if non_empty && struct_bytes + next_delete_set_bytes > target_bytes {
             let finished = std::mem::replace(&mut part, PartBuilder::new()).encode();
             if finished.len() > max_bytes {
-                return None;
+                return false;
             }
-            encoded.push(finished);
+            on_part(finished);
             struct_bytes = part.bytes;
             part_has_structs = false;
             delete_counts.clear();
@@ -1680,12 +1722,30 @@ pub fn split_yjs_update_v1(
     if part.has_structs() || !part.deletes.is_empty() {
         let finished = part.encode();
         if finished.len() > max_bytes {
-            return None;
+            return false;
         }
-        encoded.push(finished);
+        on_part(finished);
     }
 
-    Some(encoded)
+    true
+}
+
+/// Split `update` into parts of at most `max_bytes`, each aiming for `target_bytes`.
+/// Returns `Some(vec![update.to_vec()])` when it already fits, and `None` when
+/// decoding fails or a single unsplittable value exceeds `max_bytes`.
+pub fn split_yjs_update_v1(
+    update: &[u8],
+    target_bytes: usize,
+    max_bytes: usize,
+) -> Option<Vec<Vec<u8>>> {
+    let mut encoded = Vec::new();
+    if split_yjs_update_v1_streaming(update, target_bytes, max_bytes, |part| {
+        encoded.push(part);
+    }) {
+        Some(encoded)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]

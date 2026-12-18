@@ -168,7 +168,11 @@ fn base_glyph_packets(value: &JsValue) -> Result<Vec<(String, Vec<u8>)>, JsValue
                         || value.is_instance_of::<js_sys::ArrayBuffer>()
                 })
                 .ok_or_else(|| malformed("byte update"))?;
-            Ok((document_id, js_sys::Uint8Array::new(&update).to_vec()))
+            let bytes = update
+                .dyn_into::<js_sys::Uint8Array>()
+                .unwrap_or_else(|v| js_sys::Uint8Array::new(&v))
+                .to_vec();
+            Ok((document_id, bytes))
         })
         .collect()
 }
@@ -3335,10 +3339,11 @@ mod tests {
             txn.apply_update(yrs::Update::decode_v1(initial.as_slice()).unwrap());
         }
         let result = reinterpolate_layer_yjs("A", "brace-1").unwrap();
-        let update = js_sys::Uint8Array::new(
-            &js_sys::Reflect::get(&result, &JsValue::from_str("update")).unwrap(),
-        )
-        .to_vec();
+        let update = js_sys::Reflect::get(&result, &JsValue::from_str("update"))
+            .unwrap()
+            .dyn_into::<js_sys::Uint8Array>()
+            .unwrap_or_else(|v| js_sys::Uint8Array::new(&v))
+            .to_vec();
         assert!(!update.is_empty());
         let metadata: JsonValue = serde_json::from_str(
             &js_sys::Reflect::get(&result, &JsValue::from_str("metadataJson"))

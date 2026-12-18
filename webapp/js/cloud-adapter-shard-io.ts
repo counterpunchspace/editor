@@ -1207,6 +1207,7 @@ export const cloudAdapterShardIoMethods = {
         // Log ids named by shard receipts, by shard.
         const receiptLogIds = new Map<string, number | null>();
         let packError: PackStreamError | null = null;
+        let streamCompleted = false;
         try {
             await readPackResponseStream(
                 body,
@@ -1259,10 +1260,14 @@ export const cloudAdapterShardIoMethods = {
                     }
                 }
             );
+            streamCompleted = true;
         } finally {
             // Record log ids and preserve received shards even on mid-stream
-            // errors so retries only request the unreceived remainder.
+            // errors so retries only request the unreceived remainder, but only
+            // commit shards confirmed by a receipt or a clean stream end (CT-94).
             for (const [documentId, bytes] of result) {
+                if (!streamCompleted && !receiptLogIds.has(documentId))
+                    continue;
                 this._noteHydratedLogId?.(
                     documentId,
                     receiptLogIds.get(documentId) ?? null

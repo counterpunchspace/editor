@@ -272,8 +272,12 @@ fn encode_hydrated_glyph_entry(
 }
 
 #[wasm_bindgen]
-pub fn doc_open_json(json: &str) -> Result<u32, JsValue> {
-    DOC_STORE.with(|cell| cell.borrow_mut().open_json(json).map_err(err_to_js))
+pub fn doc_open_json(json: String) -> Result<u32, JsValue> {
+    // CW-194: Parse JSON and drop the owned `String` BEFORE `RustDoc::from_value`
+    // builds typed glyphs so raw JSON and `RustDoc` never overlap in WASM memory.
+    let val: serde_json::Value = serde_json::from_str(&json).map_err(err_to_js)?;
+    drop(json);
+    DOC_STORE.with(|cell| cell.borrow_mut().open_value(val).map_err(err_to_js))
 }
 
 /// Publish `DOC_STORE[handle]`'s current `Arc<babelfont::Glyph>` pointers and
@@ -584,6 +588,17 @@ pub fn doc_get_path_json(handle: u32, path_json: &str) -> Result<String, JsValue
     })
 }
 
+/// CW-191: Return JSON for `glyphs[glyph_idx]` omitting both glyph-level and
+/// layer-level `format_specific` maps while preserving all other fields.
+#[wasm_bindgen]
+pub fn doc_get_glyph_light_json(handle: u32, glyph_idx: u32) -> Result<String, JsValue> {
+    with_doc_result(handle, String::new, |doc| {
+        Ok(doc
+            .get_glyph_light_json_string(glyph_idx as usize)
+            .unwrap_or_default())
+    })
+}
+
 #[wasm_bindgen]
 pub fn doc_set_path_json(handle: u32, path_json: &str, value_json: String) -> Result<bool, JsValue> {
     let segs = parse_path_segs(path_json)?;
@@ -661,9 +676,10 @@ pub fn doc_array_len(handle: u32, path_json: &str) -> Result<i32, JsValue> {
 }
 
 #[wasm_bindgen]
-pub fn doc_array_push_json(handle: u32, path_json: &str, value_json: &str) -> Result<i32, JsValue> {
+pub fn doc_array_push_json(handle: u32, path_json: &str, value_json: String) -> Result<i32, JsValue> {
     let segs = parse_path_segs(path_json)?;
-    let val: serde_json::Value = serde_json::from_str(value_json).map_err(err_to_js)?;
+    let val: serde_json::Value = serde_json::from_str(&value_json).map_err(err_to_js)?;
+    drop(value_json);
     with_doc_mut_result(handle, || -1, |doc| Ok(doc.array_push(&segs, val)))
 }
 
@@ -681,10 +697,11 @@ pub fn doc_array_splice_json(
     path_json: &str,
     start: usize,
     delete_count: usize,
-    items_json: &str,
+    items_json: String,
 ) -> Result<String, JsValue> {
     let segs = parse_path_segs(path_json)?;
-    let items = parse_json_array_or_empty(items_json)?;
+    let items = parse_json_array_or_empty(&items_json)?;
+    drop(items_json);
     with_doc_mut_result(handle, || "[]".to_string(), |doc| {
         match doc.array_splice(&segs, start, delete_count, items) {
             Some(removed) => {
@@ -703,10 +720,11 @@ pub fn doc_array_splice_discard(
     path_json: &str,
     start: i32,
     delete_count: i32,
-    items_json: &str,
+    items_json: String,
 ) -> Result<bool, JsValue> {
     let segs = parse_path_segs(path_json)?;
-    let items = parse_json_array_or_empty(items_json)?;
+    let items = parse_json_array_or_empty(&items_json)?;
+    drop(items_json);
     let dc = (delete_count >= 0).then_some(delete_count as usize);
     with_doc_mut_result(handle, || false, |doc| {
         doc.array_splice_discard(&segs, start as isize, dc, items)
@@ -2236,8 +2254,9 @@ pub fn yrs_font_map_to_json(handle: u32, font_map_id: u32) -> Result<String, JsV
 
 /// Populate a glyph `YrsMap` from Babelfont glyph JSON (`fillGlyphYMap`).
 #[wasm_bindgen]
-pub fn yrs_map_fill_glyph(handle: u32, map_id: u32, glyph_json: &str) -> Result<(), JsValue> {
-    let val: serde_json::Value = from_json_js(glyph_json)?;
+pub fn yrs_map_fill_glyph(handle: u32, map_id: u32, glyph_json: String) -> Result<(), JsValue> {
+    let val: serde_json::Value = from_json_js(&glyph_json)?;
+    drop(glyph_json);
     with_yrs_map_mut(handle, map_id, |txn, m| {
         counterpunch_core::ydoc_write::fill_glyph_ymap(txn, m, &val).map_err(err_to_js)
     })
@@ -2245,8 +2264,9 @@ pub fn yrs_map_fill_glyph(handle: u32, map_id: u32, glyph_json: &str) -> Result<
 
 /// Populate a font-core `YrsMap` from Babelfont Font JSON (`jsonToCoreFontMap`).
 #[wasm_bindgen]
-pub fn yrs_map_json_to_core_font(handle: u32, map_id: u32, font_json: &str) -> Result<(), JsValue> {
-    let val: serde_json::Value = from_json_js(font_json)?;
+pub fn yrs_map_json_to_core_font(handle: u32, map_id: u32, font_json: String) -> Result<(), JsValue> {
+    let val: serde_json::Value = from_json_js(&font_json)?;
+    drop(font_json);
     with_yrs_map_mut(handle, map_id, |txn, m| {
         counterpunch_core::ydoc_write::json_to_core_font_map(txn, m, &val).map_err(err_to_js)
     })
@@ -2254,8 +2274,9 @@ pub fn yrs_map_json_to_core_font(handle: u32, map_id: u32, font_json: &str) -> R
 
 /// Populate a full `font` `YrsMap` from Babelfont Font JSON (`jsonToYDoc`).
 #[wasm_bindgen]
-pub fn yrs_map_json_to_ydoc(handle: u32, map_id: u32, font_json: &str) -> Result<(), JsValue> {
-    let val: serde_json::Value = from_json_js(font_json)?;
+pub fn yrs_map_json_to_ydoc(handle: u32, map_id: u32, font_json: String) -> Result<(), JsValue> {
+    let val: serde_json::Value = from_json_js(&font_json)?;
+    drop(font_json);
     with_yrs_map_mut(handle, map_id, |txn, m| {
         counterpunch_core::ydoc_write::json_to_ydoc(txn, m, &val).map_err(err_to_js)
     })
@@ -2520,16 +2541,18 @@ pub fn yjs_empty_doc_state() -> Vec<u8> {
 #[wasm_bindgen]
 pub fn yjs_merge_updates(updates: &js_sys::Array) -> Result<Vec<u8>, JsValue> {
     use yrs::updates::decoder::Decode;
-    use yrs::updates::encoder::Encode;
     use yrs::Update;
     let len = updates.length();
-    // CW-148: Fast-path when there is only 1 non-empty input buffer — return it
-    // directly without `Update::decode_v1` / `merge_updates` / `encode_v1`.
+    // CW-148 / CW-192: Fast-path when there is only 1 non-empty input buffer —
+    // use zero-copy `dyn_into::<Uint8Array>()` and return directly without decode/re-encode.
     let mut single_non_empty: Option<u32> = None;
     let mut non_empty_count = 0u32;
     for i in 0..len {
         let val = updates.get(i);
-        if js_sys::Uint8Array::new(&val).length() > 0 {
+        let arr = val
+            .dyn_into::<js_sys::Uint8Array>()
+            .unwrap_or_else(|v| js_sys::Uint8Array::new(&v));
+        if arr.length() > 0 {
             non_empty_count += 1;
             single_non_empty = Some(i);
             if non_empty_count > 1 {
@@ -2542,18 +2565,25 @@ pub fn yjs_merge_updates(updates: &js_sys::Array) -> Result<Vec<u8>, JsValue> {
     }
     if non_empty_count == 1 {
         let val = updates.get(single_non_empty.unwrap());
-        return Ok(js_sys::Uint8Array::new(&val).to_vec());
+        return Ok(val
+            .dyn_into::<js_sys::Uint8Array>()
+            .unwrap_or_else(|v| js_sys::Uint8Array::new(&v))
+            .to_vec());
     }
     let mut decoded: Vec<Update> = Vec::with_capacity(len as usize);
     for i in 0..len {
         let val = updates.get(i);
-        let buf = js_sys::Uint8Array::new(&val).to_vec();
+        let buf = val
+            .dyn_into::<js_sys::Uint8Array>()
+            .unwrap_or_else(|v| js_sys::Uint8Array::new(&v))
+            .to_vec();
         if !buf.is_empty() {
             decoded.push(Update::decode_v1(&buf).map_err(err_to_js)?);
         }
         // `buf` drops immediately here before copying the next JS Uint8Array (CW-58).
     }
-    Ok(Update::merge_updates(decoded).encode_v1())
+    let merged = Update::merge_updates(decoded);
+    Ok(counterpunch_core::yjs_utils::encode_update_v1_presized(&merged))
 }
 
 #[wasm_bindgen]
@@ -2579,16 +2609,23 @@ pub fn yjs_inspect_update_json(update: &[u8]) -> Result<String, JsValue> {
 
 #[wasm_bindgen]
 pub fn yjs_split_update(update: &[u8], target_bytes: usize, max_bytes: usize) -> JsValue {
-    match counterpunch_core::update_split::split_yjs_update_v1(update, target_bytes, max_bytes) {
-        None => JsValue::NULL,
-        Some(parts) => {
-            let out = js_sys::Array::new_with_length(parts.len() as u32);
-            for (i, part) in parts.into_iter().enumerate() {
-                let arr = js_sys::Uint8Array::from(part.as_slice());
-                out.set(i as u32, arr.into());
-            }
-            out.into()
-        }
+    // CW-193: Stream each encoded part directly to a JS Uint8Array and drop the
+    // WASM `Vec<u8>` immediately instead of holding all parts in WASM memory.
+    let out = js_sys::Array::new();
+    let ok = counterpunch_core::update_split::split_yjs_update_v1_streaming(
+        update,
+        target_bytes,
+        max_bytes,
+        |part| {
+            let arr = js_sys::Uint8Array::from(part.as_slice());
+            drop(part);
+            out.push(&arr.into());
+        },
+    );
+    if ok {
+        out.into()
+    } else {
+        JsValue::NULL
     }
 }
 
@@ -3028,17 +3065,17 @@ pub fn yrs_doc_end_txn(handle: u32) -> Result<Vec<u8>, JsValue> {
         if chunks.len() == 1 {
             return Ok(chunks.into_iter().next().unwrap());
         }
-        // CW-181: Decode and drop each raw `Vec<u8>` chunk immediately before decoding
-        // the next one so raw chunks and decoded Updates don't overlap in WASM memory.
+        // CW-181 / CW-193: Decode and drop each raw `Vec<u8>` chunk immediately before
+        // decoding the next one, then pre-size encode the merged update.
         use yrs::updates::decoder::Decode;
-        use yrs::updates::encoder::Encode;
         let mut decoded = Vec::with_capacity(chunks.len());
         for buf in chunks {
             let u = yrs::Update::decode_v1(&buf).map_err(err_to_js)?;
             drop(buf);
             decoded.push(u);
         }
-        Ok(yrs::Update::merge_updates(decoded).encode_v1())
+        let merged = yrs::Update::merge_updates(decoded);
+        Ok(counterpunch_core::yjs_utils::encode_update_v1_presized(&merged))
     })
 }
 
@@ -3162,7 +3199,10 @@ pub fn yrs_doc_apply_updates_with_integrity(
         let mut txn = Some(entry.doc.transact_mut());
         for i in 0..updates.length() {
             let val = updates.get(i);
-            let buf = js_sys::Uint8Array::new(&val).to_vec();
+            let buf = val
+                .dyn_into::<js_sys::Uint8Array>()
+                .unwrap_or_else(|v| js_sys::Uint8Array::new(&v))
+                .to_vec();
             let buf_len = buf.len();
             if buf_len == 0 {
                 continue;
@@ -3401,8 +3441,7 @@ fn js_value_to_yrs_any(value: &JsValue) -> Result<yrs::Any, JsValue> {
     if let Some(s) = value.as_string() {
         return Ok(yrs::Any::String(s.into_boxed_str().into()));
     }
-    if value.is_instance_of::<js_sys::Uint8Array>() {
-        let arr = js_sys::Uint8Array::new(value);
+    if let Some(arr) = value.dyn_ref::<js_sys::Uint8Array>() {
         return Ok(yrs::Any::Buffer(arr.to_vec().into_boxed_slice().into()));
     }
     // Plain JS object/array stored as Any (not YMap/YArray)
@@ -4220,7 +4259,7 @@ mod ct4_yrs_ref_tests {
             }]
         })
         .to_string();
-        let doc_handle = doc_open_json(&font_json).expect("open doc");
+        let doc_handle = doc_open_json(font_json).expect("open doc");
         let yrs_handle = yrs_doc_create(Some(5100.0), false);
         let gmap = yrs_doc_get_map_ref(yrs_handle, "glyph").expect("glyph map");
 
@@ -4309,7 +4348,7 @@ mod ct4_yrs_ref_tests {
                         "shapes": []
                     }]
                 }]
-            }"#,
+            }"#.to_string(),
         )
         .unwrap();
 

@@ -276,15 +276,35 @@ fn record_component_dependencies_batch(font: &babelfont::Font, entries: &[(&str,
         if let Some(c) = crate::lock_unpoisoned(&LAYER_CACHE).as_ref() {
             live.extend(c.layers.keys().cloned());
         }
-        let mut deps = crate::lock_unpoisoned(&COMPONENT_DEPENDENTS);
-        if let Some(ref mut dep_map) = *deps {
-            dep_map.retain(|_, dependents| {
-                dependents.retain(|d| live.contains(d));
-                !dependents.is_empty()
-            });
-            if dep_map.len() > MAX_COMPONENT_DEPENDENTS_BASES {
-                dep_map.clear();
+        let exceeded_cap = {
+            let mut deps = crate::lock_unpoisoned(&COMPONENT_DEPENDENTS);
+            if let Some(ref mut dep_map) = *deps {
+                // CW-189: Fixed-point retain so multi-hop chains (A -> B -> C where
+                // C is in `live` and B is an intermediate base key) survive pruning.
+                loop {
+                    let mut changed = false;
+                    let active_bases: HashSet<String> = dep_map.keys().cloned().collect();
+                    dep_map.retain(|_, dependents| {
+                        let before = dependents.len();
+                        dependents.retain(|d| live.contains(d) || active_bases.contains(d));
+                        if dependents.len() != before {
+                            changed = true;
+                        }
+                        !dependents.is_empty()
+                    });
+                    if !changed {
+                        break;
+                    }
+                }
+                dep_map.len() > MAX_COMPONENT_DEPENDENTS_BASES
+            } else {
+                false
             }
+        };
+        if exceeded_cap {
+            // CW-189: Release COMPONENT_DEPENDENTS lock first and reset all outline
+            // caches together so no cached composite loses its dependency edges.
+            clear_outline_cache();
         }
     }
 }
@@ -382,6 +402,14 @@ pub fn clear_outline_cache() {
 
 /// Clear outline/layer cache entries for a batch of glyphs and any composites
 /// that (transitively) reference them in a single pass per cache.
+/// CW-194: Clear transient outline/layer caches before unified-mode `fontc`
+/// compiles while keeping `OVERVIEW_BINARY_CACHE` and `COMPONENT_DEPENDENTS` warm.
+pub fn clear_transient_outline_caches_for_compile() {
+    OUTLINE_CACHE_EPOCH.fetch_add(1, Ordering::AcqRel);
+    *crate::lock_unpoisoned(&OUTLINE_CACHE) = None;
+    *crate::lock_unpoisoned(&LAYER_CACHE) = None;
+}
+
 pub fn clear_outline_cache_for_glyphs<'a>(glyph_names: impl IntoIterator<Item = &'a str>) {
     // Collect the set of glyph names to invalidate: the direct glyphs plus
     // any composite glyphs that (transitively) reference them.
@@ -2559,5 +2587,99 @@ mod tests {
                 "CW-101: stroked path ({name}, closed={closed}) must emit overview contours"
             );
         }
+    }
+
+    #[test]
+    fn cw189_component_dependents_prune_preserves_multihop_and_resets_on_cap_overflow() {
+        clear_outline_cache();
+        // Seed live cache with only the leaf composite `C` (not intermediate `B`).
+        {
+            let mut cache = crate::lock_unpoisoned(&OUTLINE_CACHE);
+            let mut results = HashMap::new();
+            results.insert("C".to_string(), "{}".to_string());
+            let mut order = VecDeque::new();
+            order.push_back("C".to_string());
+            *cache = Some(OutlineCache {
+                location_json: "{}".to_string(),
+                flatten_components: false,
+                results,
+                order,
+            });
+        }
+        // Build a multi-hop chain A -> B -> C plus dead bases exceeding the cap,
+        // and verify pruning keeps A -> B -> C while dropping dead entries.
+        let mut font = babelfont::Font::new();
+        font.glyphs.push(babelfont::Glyph::new("A"));
+        let mut g_b = babelfont::Glyph::new("B");
+        let mut l_b = Layer::new(500.0);
+        l_b.shapes.push(Shape::Component(babelfont::Component {
+            reference: SmolStr::new("A"),
+            transform: Default::default(),
+            location: Default::default(),
+            id: None,
+            format_specific: Default::default(),
+        }));
+        g_b.layers.push(l_b);
+        font.glyphs.push(g_b);
+
+        let mut l_c = Layer::new(500.0);
+        l_c.shapes.push(Shape::Component(babelfont::Component {
+            reference: SmolStr::new("B"),
+            transform: Default::default(),
+            location: Default::default(),
+            id: None,
+            format_specific: Default::default(),
+        }));
+
+        {
+            let mut deps = crate::lock_unpoisoned(&COMPONENT_DEPENDENTS);
+            let map = deps.get_or_insert_with(HashMap::new);
+            map.entry("A".to_string()).or_default().insert("B".to_string());
+            map.entry("B".to_string()).or_default().insert("C".to_string());
+            for i in 0..=MAX_COMPONENT_DEPENDENTS_BASES {
+                map.entry(format!("dead_base_{i}"))
+                    .or_default()
+                    .insert(format!("dead_dep_{i}"));
+            }
+        }
+        record_component_dependencies_batch(&font, &[("C", &l_c)]);
+        {
+            let deps = crate::lock_unpoisoned(&COMPONENT_DEPENDENTS);
+            let map = deps.as_ref().expect("dep map must exist");
+            assert!(
+                map.get("A").is_some_and(|s| s.contains("B")),
+                "CW-189: multi-hop edge A -> B must survive pruning when C is live"
+            );
+            assert!(
+                map.get("B").is_some_and(|s| s.contains("C")),
+                "CW-189: leaf edge B -> C must survive pruning when C is live"
+            );
+            assert!(
+                !map.contains_key("dead_base_0"),
+                "CW-189: dead entries must be pruned"
+            );
+        }
+
+        // Now make all MAX+1 bases live so pruning cannot reduce below cap -> full reset!
+        {
+            let mut cache = crate::lock_unpoisoned(&OUTLINE_CACHE);
+            let c = cache.as_mut().unwrap();
+            let mut deps = crate::lock_unpoisoned(&COMPONENT_DEPENDENTS);
+            let map = deps.as_mut().unwrap();
+            for i in 0..=MAX_COMPONENT_DEPENDENTS_BASES {
+                let dep = format!("live_dep_{i}");
+                c.results.insert(dep.clone(), "{}".to_string());
+                map.entry(format!("live_base_{i}")).or_default().insert(dep);
+            }
+        }
+        record_component_dependencies_batch(&font, &[("C", &l_c)]);
+        assert!(
+            crate::lock_unpoisoned(&OUTLINE_CACHE).is_none(),
+            "CW-189: cap overflow after pruning must reset OUTLINE_CACHE together with COMPONENT_DEPENDENTS"
+        );
+        assert!(
+            crate::lock_unpoisoned(&COMPONENT_DEPENDENTS).is_none(),
+            "CW-189: cap overflow after pruning must reset COMPONENT_DEPENDENTS"
+        );
     }
 }

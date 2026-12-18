@@ -4064,6 +4064,7 @@ export class CloudLiveSession {
             const caughtUp = new Set<string>();
             this._caughtUpForWalReplay = caughtUp;
             try {
+                await this._ensureWalLoaded();
                 await this._catchUpLiveSubsetAndDeps();
                 await this._replayPendingHttpWal({ includeLiveAdapters: true });
             } finally {

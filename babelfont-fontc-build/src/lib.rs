@@ -138,6 +138,9 @@ struct SubsetHeaderCacheEntry {
     pruned_masters: Vec<babelfont::Master>,
     retained_glyph_names: Vec<SmolStr>,
     glyph_topology: HashMap<SmolStr, (bool, Vec<SmolStr>)>,
+    /// CW-187: Component dependency glyph names that were present before
+    /// `RetainGlyphs::apply` and decomposed/dropped during subsetting.
+    decomposed_component_deps: HashSet<SmolStr>,
 }
 
 static SUBSET_HEADER_CACHE: Mutex<Option<SubsetHeaderCacheEntry>> = Mutex::new(None);
@@ -154,6 +157,7 @@ fn store_subset_header_cache(
     header_revision: u64,
     closure_subset: &[String],
     subset_font: &babelfont::Font,
+    decomposed_component_deps: HashSet<SmolStr>,
 ) {
     let current_ep = SUBSET_FEATURES_EPOCH.load(Ordering::Relaxed);
     if current_ep != features_epoch {
@@ -185,6 +189,7 @@ fn store_subset_header_cache(
         pruned_masters: subset_font.masters.clone(),
         retained_glyph_names,
         glyph_topology,
+        decomposed_component_deps,
     });
     // CW-05: acquire SUBSET_PRUNED_FEATURES_CACHE sequentially after dropping SUBSET_HEADER_CACHE.
     *lock_unpoisoned(&SUBSET_PRUNED_FEATURES_CACHE) = Some((
@@ -2851,9 +2856,11 @@ pub fn sync_shared_font_on_worker(
                 {
                     must_clear = true;
                 }
-                // CW-68: If any newly added/hydrated glyph in `changed_glyphs` is
-                // referenced as a component by an existing glyph in `subset_font`,
-                // clear `SUBSET_FONT_CACHE` so the component target is pulled in.
+                // CW-68 / CW-187: If any newly added/hydrated or edited non-retained glyph
+                // in `changed_glyphs` is referenced (directly in `subset_font` or
+                // transitively in `shared`'s pre-decomposition component closure of
+                // `subset_font.glyphs`), clear `SUBSET_FONT_CACHE` so decomposed
+                // composites re-sync cleanly.
                 if !must_clear && !newly_present.is_empty() {
                     let has_dangling_ref = subset_font.glyphs.iter().any(|g| {
                         g.layers.iter().filter(|l| !l.is_background).any(|l| {
@@ -2867,6 +2874,36 @@ pub fn sync_shared_font_on_worker(
                     });
                     if has_dangling_ref {
                         must_clear = true;
+                    } else {
+                        let mut visited: HashSet<&str> = HashSet::new();
+                        let mut stack: Vec<&str> = subset_font
+                            .glyphs
+                            .iter()
+                            .map(|g| g.name.as_str())
+                            .collect();
+                        'closure_scan: while let Some(curr) = stack.pop() {
+                            if !visited.insert(curr) {
+                                continue;
+                            }
+                            if let Some(sg) = shared.get_glyph(curr) {
+                                for l in &sg.layers {
+                                    if l.is_background {
+                                        continue;
+                                    }
+                                    for s in &l.shapes {
+                                        if let babelfont::Shape::Component(c) = s {
+                                            if newly_present.contains(c.reference.as_str()) {
+                                                must_clear = true;
+                                                break 'closure_scan;
+                                            }
+                                            if !visited.contains(c.reference.as_str()) {
+                                                stack.push(c.reference.as_str());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 if !must_clear
@@ -3101,7 +3138,9 @@ pub fn sync_shared_font_on_worker(
                             .glyph_topology
                             .values()
                             .any(|(_, refs)| refs.iter().any(|r| r.as_str() == name.as_str()));
-                        if in_key || referenced {
+                        let in_decomposed =
+                            entry.decomposed_component_deps.contains(name.as_str());
+                        if in_key || referenced || in_decomposed {
                             any_in_subset = true;
                             topology_changed = true;
                             break;
@@ -3280,6 +3319,7 @@ fn get_or_rebuild_subset_font_cache(
 fn try_assemble_subset_from_header_cache(
     prepared_subset_key: &str,
     features_epoch: u64,
+    keep_all_paths: bool,
 ) -> Option<babelfont::Font> {
     let shared_guard = crate::model_bridge::SHARED_ACTIVE_FONT.load();
     let shared = shared_guard.as_deref()?;
@@ -3327,7 +3367,7 @@ fn try_assemble_subset_from_header_cache(
         if has_external_comp {
             return None;
         }
-        glyphs_vec.push(clone_glyph_for_compile(g, true));
+        glyphs_vec.push(clone_glyph_for_compile(g, keep_all_paths));
     }
     let cached = shared.header.as_ref();
     Some(babelfont::Font {
@@ -3440,15 +3480,14 @@ fn prepare_non_retained_components_before_retain(
         }
     }
 
-    // CW-177: Bake automatic sidebearing offsets on retained layers whose
-    // components are about to be decomposed by `Fip001Boolean` or `RetainGlyphs`
-    // (non-retained component targets or boolean/subtraction targets), and
-    // neutralize their layer metricLeft to `"=0"` so the later
-    // `bake_automatic_sidebearing_offsets_in_font` pass cannot double-bake.
+    // CW-177 / CW-188: Bake automatic sidebearing offsets on BOTH non-retained
+    // glyphs (which `RetainGlyphs` decomposes into retained composites) AND
+    // retained layers whose components are about to be decomposed by
+    // `Fip001Boolean` or `RetainGlyphs`, neutralizing their layer metricLeft to
+    // `"=0"` so the later `bake_automatic_sidebearing_offsets_in_font` pass
+    // cannot double-bake.
     for glyph in font.glyphs.iter_mut() {
-        if !retained.contains(glyph.name.as_str()) {
-            continue;
-        }
+        let is_retained = retained.contains(glyph.name.as_str());
         let glyph_left_key = glyph
             .format_specific
             .get(GLYPHS_GLYPH_METRIC_LEFT_KEY)
@@ -3463,14 +3502,16 @@ fn prepare_non_retained_components_before_retain(
             {
                 continue;
             }
-            let will_decompose_component = layer.shapes.iter().any(|shape| {
-                matches!(
-                    shape,
-                    babelfont::Shape::Component(c)
-                        if !retained.contains(c.reference.as_str())
-                            || (non_retained_has_bool && bool_glyphs.contains(&c.reference))
-                )
-            });
+            let will_decompose_component = !is_retained
+                || (non_retained_has_bool && bool_glyphs.contains(&glyph.name))
+                || layer.shapes.iter().any(|shape| {
+                    matches!(
+                        shape,
+                        babelfont::Shape::Component(c)
+                            if !retained.contains(c.reference.as_str())
+                                || (non_retained_has_bool && bool_glyphs.contains(&c.reference))
+                    )
+                });
             if will_decompose_component
                 && counterpunch_core::compile::automatic_left_sidebearing_delta(
                     layer,
@@ -3491,16 +3532,11 @@ fn prepare_non_retained_components_before_retain(
         }
     }
 
-    // CW-176: When any non-retained glyph carries a FIP-001 boolean shape
+    // CW-176 / CW-195: When any non-retained glyph carries a FIP-001 boolean shape
     // (including pure-cutter or composite helper glyphs), run `ExpandStrokes` +
     // `Fip001Boolean` directly on `font` instead of an isolated temporary font.
     if non_retained_has_bool {
-        counterpunch_core::expand_strokes::ExpandStrokes::new(Vec::new())
-            .apply(font)
-            .map_err(|e| JsValue::from_str(&format!("ExpandStrokes failed: {e}")))?;
-        babelfont::filters::Fip001Boolean::default()
-            .apply(font)
-            .map_err(|e| JsValue::from_str(&format!("Fip001Boolean failed: {e}")))?;
+        apply_expand_strokes_and_booleans(font, false)?;
     } else if non_retained_stroked {
         for glyph in font.glyphs.iter_mut() {
             if retained.contains(glyph.name.as_str()) {
@@ -3527,7 +3563,7 @@ fn build_subset_font_from_closure_subset_with_key(
     }
     let features_epoch = SUBSET_FEATURES_EPOCH.load(Ordering::Relaxed);
     if let Some(key) = prepared_subset_key {
-        if let Some(fast_font) = try_assemble_subset_from_header_cache(key, features_epoch) {
+        if let Some(fast_font) = try_assemble_subset_from_header_cache(key, features_epoch, true) {
             return Ok(fast_font);
         }
     }
@@ -3548,9 +3584,16 @@ fn build_subset_font_from_closure_subset_with_key(
             })
             .map(|(_, _, _, f)| Arc::clone(f))
     });
-    let subset_font = if let Some(pruned_features) = cached_pruned_features {
+    let (subset_font, decomposed_component_deps) = if let Some(pruned_features) =
+        cached_pruned_features
+    {
         let (mut subset_font, _source_header) =
             subset_source_font_with_header(closure_subset, false)?;
+        let pre_retain_closure: Vec<SmolStr> =
+            collect_component_closure(&subset_font.glyphs, closure_subset, true)
+                .into_iter()
+                .map(SmolStr::new)
+                .collect();
         prepare_non_retained_components_before_retain(
             &mut subset_font,
             closure_subset,
@@ -3560,17 +3603,30 @@ fn build_subset_font_from_closure_subset_with_key(
             .apply(&mut subset_font)
             .map_err(|error| JsValue::from_str(&format!("Subsetting failed: {:?}", error)))?;
         subset_font.features = (*pruned_features).clone();
-        subset_font
+        let decomposed: HashSet<SmolStr> = pre_retain_closure
+            .into_iter()
+            .filter(|n| subset_font.glyphs.get(n.as_str()).is_none())
+            .collect();
+        (subset_font, decomposed)
     } else {
         let (mut subset_font, source_header) =
             subset_source_font_with_header(closure_subset, true)?;
+        let pre_retain_closure: Vec<SmolStr> =
+            collect_component_closure(&subset_font.glyphs, closure_subset, true)
+                .into_iter()
+                .map(SmolStr::new)
+                .collect();
         subset_font_using_source_features(
             &mut subset_font,
             &source_header.features,
             closure_subset,
             strip_dangling_components,
         )?;
-        subset_font
+        let decomposed: HashSet<SmolStr> = pre_retain_closure
+            .into_iter()
+            .filter(|n| subset_font.glyphs.get(n.as_str()).is_none())
+            .collect();
+        (subset_font, decomposed)
     };
     if let Some(key) = prepared_subset_key {
         store_subset_header_cache(
@@ -3579,6 +3635,7 @@ fn build_subset_font_from_closure_subset_with_key(
             header_revision,
             closure_subset,
             &subset_font,
+            decomposed_component_deps,
         );
     }
     Ok(subset_font)
@@ -4545,6 +4602,31 @@ fn drop_incompatible_paths_and_components(
         .map_err(|msg| JsValue::from_str(&msg))
 }
 
+/// CW-195: Run `ExpandStrokes` followed by `Fip001Boolean` (optionally gated on
+/// `font_has_fip001_boolean`).
+fn apply_expand_strokes_and_booleans(
+    font: &mut babelfont::Font,
+    check_has_boolean: bool,
+) -> Result<(), JsValue> {
+    counterpunch_core::expand_strokes::ExpandStrokes::new(Vec::new())
+        .apply(font)
+        .map_err(|e| JsValue::from_str(&format!("ExpandStrokes failed: {:?}", e)))?;
+    if !check_has_boolean || font_has_fip001_boolean(font) {
+        Fip001Boolean
+            .apply(font)
+            .map_err(|e| JsValue::from_str(&format!("Fip001Boolean failed: {:?}", e)))?;
+    }
+    Ok(())
+}
+
+/// CW-195: Shared pre-compile preparation for unfiltered fonts (dangling axis
+/// sanitization, automatic sidebearing bake, stroke expansion, and FIP-001 booleans).
+fn prepare_unfiltered_font_for_compile(font: &mut babelfont::Font) -> Result<(), JsValue> {
+    sanitize_dangling_axis_references(font);
+    bake_automatic_sidebearing_offsets_in_font(font, &HashSet::new());
+    apply_expand_strokes_and_booleans(font, true)
+}
+
 /// `names_and_features_only` drops every shape once smart components have
 /// decided which glyphs stay. The later filters choose glyph names and
 /// feature code without looking at shapes, so the result has the same names
@@ -4561,13 +4643,7 @@ fn apply_filter_pipeline_inner(
     remove_background_layers_for_generation(&mut filtered);
     sanitize_dangling_axis_references(&mut filtered);
 
-    counterpunch_core::expand_strokes::ExpandStrokes::new(Vec::new())
-        .apply(&mut filtered)
-        .map_err(|e| JsValue::from_str(&format!("ExpandStrokes failed: {:?}", e)))?;
-
-    Fip001Boolean
-        .apply(&mut filtered)
-        .map_err(|e| JsValue::from_str(&format!("Fip001Boolean failed: {:?}", e)))?;
+    apply_expand_strokes_and_booleans(&mut filtered, false)?;
 
     drop_incompatible_paths_and_components(&mut filtered, options)?;
 
@@ -7213,22 +7289,10 @@ pub fn compile_babelfont(babelfont_json: &str, options: &JsValue) -> Result<Vec<
         prepare_font_for_layout_subset(&mut font, Some(&json_value));
         // Free the intermediate JSON DOM before ExpandStrokes, RetainGlyphs, and fontc run.
         drop(json_value);
-        // CW-177: Sanitize dangling axis refs and bake automatic sidebearing
-        // offsets BEFORE ExpandStrokes/Fip001Boolean/RetainGlyphs so composites
-        // whose components are decomposed keep their baked sidebearing offset.
-        sanitize_dangling_axis_references(&mut font);
-        bake_automatic_sidebearing_offsets_in_font(&mut font, &HashSet::new());
-        // CW-102: Expand strokes (and FIP001 booleans) BEFORE RetainGlyphs so
-        // kept composites referencing dropped stroked components decompose cleanly
-        // in component-local space before component transforms are applied.
-        counterpunch_core::expand_strokes::ExpandStrokes::new(Vec::new())
-            .apply(&mut font)
-            .map_err(|e| JsValue::from_str(&format!("ExpandStrokes failed: {:?}", e)))?;
-        if font_has_fip001_boolean(&font) {
-            Fip001Boolean
-                .apply(&mut font)
-                .map_err(|e| JsValue::from_str(&format!("Fip001Boolean failed: {:?}", e)))?;
-        }
+        // CW-177 / CW-195: Sanitize dangling axis refs, bake automatic sidebearing
+        // offsets, and expand strokes/booleans BEFORE RetainGlyphs so composites
+        // whose components are decomposed keep their baked offset and local strokes.
+        prepare_unfiltered_font_for_compile(&mut font)?;
         let subsetter = babelfont::filters::RetainGlyphs::new(subset_glyphs);
         subsetter
             .apply(&mut font)
@@ -7249,16 +7313,7 @@ pub fn compile_babelfont(babelfont_json: &str, options: &JsValue) -> Result<Vec<
 
     let options = parse_compilation_options(options);
     if !subset_pre_filtered {
-        sanitize_dangling_axis_references(&mut font);
-        bake_automatic_sidebearing_offsets_in_font(&mut font, &HashSet::new());
-        counterpunch_core::expand_strokes::ExpandStrokes::new(Vec::new())
-            .apply(&mut font)
-            .map_err(|e| JsValue::from_str(&format!("ExpandStrokes failed: {:?}", e)))?;
-        if font_has_fip001_boolean(&font) {
-            Fip001Boolean
-                .apply(&mut font)
-                .map_err(|e| JsValue::from_str(&format!("Fip001Boolean failed: {:?}", e)))?;
-        }
+        prepare_unfiltered_font_for_compile(&mut font)?;
     }
     drop_incompatible_paths_and_components(&mut font, &options)?;
 
@@ -7378,12 +7433,7 @@ pub fn expand_stroked_paths_json(paths_json: &str, remove_overlaps: bool) -> Res
 #[wasm_bindgen]
 pub fn filtered_boolean_fingerprints(glyph_name: &str) -> Result<JsValue, JsValue> {
     let mut font = generation_font_for_glyphs(&[glyph_name])?;
-    counterpunch_core::expand_strokes::ExpandStrokes::new(Vec::new())
-        .apply(&mut font)
-        .map_err(|e| JsValue::from_str(&format!("ExpandStrokes failed: {:?}", e)))?;
-    Fip001Boolean
-        .apply(&mut font)
-        .map_err(|e| JsValue::from_str(&format!("Fip001Boolean failed: {:?}", e)))?;
+    apply_expand_strokes_and_booleans(&mut font, false)?;
     let glyph = font.glyphs.get(glyph_name).ok_or_else(|| {
         JsValue::from_str(&format!(
             "filtered_boolean_fingerprints: glyph '{}' not found",
@@ -13325,14 +13375,17 @@ fn load_filtered_base_font_with_kerning_overlay(
     Ok(kerning_font)
 }
 
-/// CW-185 / CW-121 / CW-131 / CW-136: Drop cached TTF & parsed FEA AST before
-/// `fontc::generate_font` so they never overlap in WASM linear memory.
+/// CW-185 / CW-121 / CW-131 / CW-136 / CW-194: Drop cached TTF, parsed FEA AST,
+/// transient outline/layer caches, and debug font cache before `fontc::generate_font`
+/// so they never overlap in WASM linear memory.
 fn clear_unified_pre_compile_caches(clear_last_ttf_always: bool) {
     let unified = crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.load(Ordering::Relaxed);
     if clear_last_ttf_always || unified {
         *lock_unpoisoned(&LAST_COMPILED_TTF_CACHE) = None;
         if unified {
             lock_unpoisoned(&RECENT_SUBSET_PARSED_FEA).clear();
+            glyph_outlines::clear_transient_outline_caches_for_compile();
+            lock_unpoisoned(&DEBUG_FONT_BYTES_CACHE).clear();
         }
     }
 }
@@ -13432,6 +13485,83 @@ fn compile_preview_cached_font_from_last_layout_closure_arc(
                     return Ok(base_ttf);
                 }
                 if unified {
+                    // CW-190: Fast path for unified-mode live kerning preview:
+                    // when `SUBSET_HEADER_CACHE` hits and there are no FIP-001
+                    // booleans or smart composites, assemble without path outlines
+                    // and run only metadata/Glyphs filters + in-place GPOS prep.
+                    let features_epoch = SUBSET_FEATURES_EPOCH.load(Ordering::Relaxed);
+                    if !subset_font_has_fip001_boolean(&prepared_subset_key) {
+                        if let Some(mut fast_font) = try_assemble_subset_from_header_cache(
+                            &prepared_subset_key,
+                            features_epoch,
+                            false,
+                        ) {
+                            if !counterpunch_core::compile::font_has_smart_composites(&fast_font)
+                                && fast_font.glyphs.iter().all(|g| g.exported)
+                            {
+                                sanitize_dangling_axis_references(&mut fast_font);
+                                bake_automatic_sidebearing_offsets_in_font(
+                                    &mut fast_font,
+                                    &HashSet::new(),
+                                );
+                                let filters_ok = (|| -> Result<(), JsValue> {
+                                    if !compilation_options.skip_features
+                                        && fast_font
+                                            .format_specific
+                                            .contains_key("com.schriftgestalt.Glyphs.numberNames")
+                                    {
+                                        GlyphsNumberValue
+                                            .apply(&mut fast_font)
+                                            .map_err(|e| {
+                                                JsValue::from_str(&format!(
+                                                    "GlyphsNumberValue failed: {:?}",
+                                                    e
+                                                ))
+                                            })?;
+                                    }
+                                    GlyphsData.apply(&mut fast_font).map_err(|e| {
+                                        JsValue::from_str(&format!("GlyphsData failed: {:?}", e))
+                                    })?;
+                                    GlyphsStylisticSetLabel
+                                        .apply(&mut fast_font)
+                                        .map_err(|e| {
+                                            JsValue::from_str(&format!(
+                                                "GlyphsStylisticSetLabel failed: {:?}",
+                                                e
+                                            ))
+                                        })?;
+                                    GlyphsBracketLayers::new(vec![])
+                                        .apply(&mut fast_font)
+                                        .map_err(|e| {
+                                            JsValue::from_str(&format!(
+                                                "GlyphsBracketLayers failed: {:?}",
+                                                e
+                                            ))
+                                        })?;
+                                    Ok(())
+                                })()
+                                .is_ok();
+                                if filters_ok {
+                                    let keep_anchors = font_has_exported_anchors(&fast_font);
+                                    if let Some((gpos_font, gpos_opts)) = prepare_gpos_font_owned(
+                                        fast_font,
+                                        keep_anchors,
+                                        &kerning_overlay_entries,
+                                        &compilation_options,
+                                    ) {
+                                        if let Some(patched) = run_gpos_fontc_and_splice(
+                                            gpos_font,
+                                            gpos_opts,
+                                            &base_ttf,
+                                            &base_glyph_order,
+                                        ) {
+                                            return Ok(Arc::new(patched));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let (owned, _) = take_or_build_filtered_base_font_owned(
                         &prepared_subset_key,
                         current_filter_epoch,
@@ -13769,6 +13899,7 @@ fn take_or_build_filtered_base_font_owned(
                         header_revision,
                         closure_subset,
                         &owned,
+                        HashSet::new(),
                     );
                 }
             }
@@ -13938,6 +14069,42 @@ fn prepare_gpos_font(
     };
     strip_gsub_only_features_for_gpos(&mut gpos_font);
     mutate_font(&mut gpos_font)?;
+    if !kerning_overlay_entries.is_empty() {
+        apply_kerning_overlay_entries_to_filtered_subset_font(
+            &mut gpos_font,
+            kerning_overlay_entries,
+        );
+    }
+    prepare_features_for_compile(&mut gpos_font, &gpos_opts);
+    Some((gpos_font, gpos_opts))
+}
+
+/// CW-190: Owned variant of `prepare_gpos_font` that strips shapes/GSUB features
+/// and applies `kerning_overlay_entries` in place without cloning `gpos_font`.
+fn prepare_gpos_font_owned(
+    mut gpos_font: babelfont::Font,
+    keep_anchors: bool,
+    kerning_overlay_entries: &[PreviewKerningOverlayEntry],
+    compilation_options: &CompilationOptions,
+) -> Option<(babelfont::Font, CompilationOptions)> {
+    if !can_compile_already_filtered(&gpos_font, compilation_options) {
+        return None;
+    }
+    let mut gpos_opts = compilation_options.clone();
+    gpos_opts.skip_outlines = !keep_anchors;
+    gpos_opts.produce_varc_table = false;
+    for glyph in gpos_font.glyphs.iter_mut() {
+        for layer in glyph.layers.iter_mut() {
+            if keep_anchors {
+                layer
+                    .shapes
+                    .retain(|shape| matches!(shape, babelfont::Shape::Component(_)));
+            } else {
+                layer.shapes.clear();
+            }
+        }
+    }
+    strip_gsub_only_features_for_gpos(&mut gpos_font);
     if !kerning_overlay_entries.is_empty() {
         apply_kerning_overlay_entries_to_filtered_subset_font(
             &mut gpos_font,
@@ -15319,6 +15486,25 @@ fn parse_ufo_layout(
         .map_err(js_error("Failed to read UFO layout"))
 }
 
+/// CW-195: Shared `.glif` parsing & serialization helper for `load_ufo_glyphs`
+/// and `load_designspace_glyphs`.
+fn load_glifs_and_serialize<F>(
+    glifs_json: &str,
+    glyph_names_json: &str,
+    load_fn: F,
+) -> Result<String, JsValue>
+where
+    F: FnOnce(&HashMap<String, String>, &[String]) -> Result<Vec<babelfont::Glyph>, JsValue>,
+{
+    let glifs: HashMap<String, String> = serde_json::from_str(glifs_json)
+        .map_err(|e| JsValue::from_str(&format!("Invalid glif files: {}", e)))?;
+    let names: Vec<String> = serde_json::from_str(glyph_names_json)
+        .map_err(|e| JsValue::from_str(&format!("Invalid glyph names: {}", e)))?;
+    let glyphs = load_fn(&glifs, &names)?;
+    serde_json::to_string(&glyphs)
+        .map_err(|e| JsValue::from_str(&format!("Failed to serialize glyphs: {}", e)))
+}
+
 /// Loads UFO glyphs from their `.glif` files alone, with layers assigned to
 /// the master `master_id`. Only layers and codepoints are meaningful; the
 /// rest of a UFO glyph lives in its `lib.plist`. Returns a JSON array of
@@ -15331,15 +15517,10 @@ pub fn load_ufo_glyphs(
     master_id: &str,
 ) -> Result<String, JsValue> {
     let layout = parse_ufo_layout(layout_entries_json)?;
-    let glifs: HashMap<String, String> = serde_json::from_str(glifs_json)
-        .map_err(|e| JsValue::from_str(&format!("Invalid glif files: {}", e)))?;
-    let names: Vec<String> = serde_json::from_str(glyph_names_json)
-        .map_err(|e| JsValue::from_str(&format!("Invalid glyph names: {}", e)))?;
-    let glyphs =
-        babelfont::convertors::ufo::load_glyphs_from_glifs(&layout, &glifs, &names, master_id)
-            .map_err(js_error("Failed to load UFO glyphs"))?;
-    serde_json::to_string(&glyphs)
-        .map_err(|e| JsValue::from_str(&format!("Failed to serialize glyphs: {}", e)))
+    load_glifs_and_serialize(glifs_json, glyph_names_json, |glifs, names| {
+        babelfont::convertors::ufo::load_glyphs_from_glifs(&layout, glifs, names, master_id)
+            .map_err(js_error("Failed to load UFO glyphs"))
+    })
 }
 
 /// The UFOs a designspace document's sources live in, as a JSON array of
@@ -15390,16 +15571,10 @@ pub fn load_designspace_glyphs(
     glyph_names_json: &str,
 ) -> Result<String, JsValue> {
     let layouts = parse_designspace_layouts(document, layout_entries_json)?;
-    let glifs: HashMap<String, String> = serde_json::from_str(glifs_json)
-        .map_err(|e| JsValue::from_str(&format!("Invalid glif files: {}", e)))?;
-    let names: Vec<String> = serde_json::from_str(glyph_names_json)
-        .map_err(|e| JsValue::from_str(&format!("Invalid glyph names: {}", e)))?;
-    let glyphs = babelfont::convertors::designspace::load_glyphs_from_glifs(
-        document, &layouts, &glifs, &names,
-    )
-    .map_err(js_error("Failed to load designspace glyphs"))?;
-    serde_json::to_string(&glyphs)
-        .map_err(|e| JsValue::from_str(&format!("Failed to serialize glyphs: {}", e)))
+    load_glifs_and_serialize(glifs_json, glyph_names_json, |glifs, names| {
+        babelfont::convertors::designspace::load_glyphs_from_glifs(document, &layouts, glifs, names)
+            .map_err(js_error("Failed to load designspace glyphs"))
+    })
 }
 
 /// Loads `.glyphspackage` glyphs from their glyph files alone, with the font
@@ -35110,6 +35285,7 @@ mod tests {
         let fast = try_assemble_subset_from_header_cache(
             "A",
             SUBSET_FEATURES_EPOCH.load(Ordering::Relaxed),
+            true,
         )
         .expect("CW-135: SUBSET_HEADER_CACHE hit must assemble subset directly");
         assert_eq!(fast.glyphs.len(), subset_font.glyphs.len());
@@ -35193,6 +35369,7 @@ mod tests {
             try_assemble_subset_from_header_cache(
                 subset_key,
                 SUBSET_FEATURES_EPOCH.load(Ordering::Relaxed),
+                true,
             )
             .is_none(),
             "CW-144: mismatched header_revision must miss SUBSET_HEADER_CACHE"
@@ -35211,6 +35388,7 @@ mod tests {
             try_assemble_subset_from_header_cache(
                 subset_key,
                 SUBSET_FEATURES_EPOCH.load(Ordering::Relaxed),
+                true,
             )
             .is_none(),
             "CW-144: layer targeting missing station must miss SUBSET_HEADER_CACHE"
@@ -35302,7 +35480,14 @@ mod tests {
         retained_font
             .glyphs
             .push(font.glyphs.get("a.alt").unwrap().clone());
-        store_subset_header_cache("a", feat_ep, 1, &["a".to_string(), "a.alt".to_string()], &retained_font);
+        store_subset_header_cache(
+            "a",
+            feat_ep,
+            1,
+            &["a".to_string(), "a.alt".to_string()],
+            &retained_font,
+            HashSet::new(),
+        );
         assert!(
             subset_font_has_fip001_boolean("a"),
             "CW-152: must detect GSUB-reachable fip001-boolean from SUBSET_HEADER_CACHE.retained_glyph_names"
@@ -35695,6 +35880,158 @@ mod tests {
         assert!(
             !a_layer.shapes.iter().any(shape_has_fip001_boolean),
             "CW-176: subtraction marker should be consumed by Fip001Boolean"
+        );
+    }
+
+    #[test]
+    fn cw187_editing_decomposed_non_retained_component_invalidates_subset_header_cache() {
+        clear_font_cache();
+        let mut font = babelfont::Font::new();
+        font.upm = 1000;
+        let mut master = babelfont::Master::new("Regular", "M1", Default::default());
+        master.metrics.insert(babelfont::MetricType::Ascender, 800);
+        master.metrics.insert(babelfont::MetricType::Descender, -200);
+        font.masters.push(master);
+
+        let mut g_part = babelfont::Glyph::new("_part");
+        g_part.exported = false;
+        let mut l_part = babelfont::Layer::new(400.0);
+        l_part.id = Some("M1".to_string());
+        l_part.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        l_part.shapes.push(babelfont::Shape::Path(babelfont::Path {
+            nodes: vec![
+                babelfont::Node::new_line(0, 0),
+                babelfont::Node::new_line(200, 0),
+                babelfont::Node::new_line(200, 200),
+            ],
+            closed: true,
+            ..Default::default()
+        }));
+        g_part.layers.push(l_part);
+        font.glyphs.push(g_part);
+
+        let mut g_a = babelfont::Glyph::new("A");
+        g_a.exported = true;
+        let mut l_a = babelfont::Layer::new(500.0);
+        l_a.id = Some("M1".to_string());
+        l_a.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        l_a.shapes.push(babelfont::Shape::Component(babelfont::Component {
+            reference: SmolStr::new("_part"),
+            ..Default::default()
+        }));
+        g_a.layers.push(l_a);
+        font.glyphs.push(g_a);
+
+        crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(
+            counterpunch_core::layer::SharedUnifiedFont::from_font(font),
+        )));
+
+        let _sub = build_subset_font_from_closure_subset_with_key(
+            Some("A"),
+            &["A".to_string()],
+            false,
+        )
+        .expect("CW-187: subset build must succeed");
+        {
+            let guard = lock_unpoisoned(&SUBSET_HEADER_CACHE);
+            let entry = guard.as_ref().expect("SUBSET_HEADER_CACHE must be warm");
+            assert!(
+                entry.decomposed_component_deps.contains("_part"),
+                "CW-187: `_part` must be tracked in decomposed_component_deps"
+            );
+        }
+
+        // Editing `_part` must invalidate SUBSET_HEADER_CACHE instead of treating it as off-subset.
+        let report_json = sync_shared_font_on_worker(r#"["_part"]"#, false, None, None, None)
+            .expect("sync_shared_font_on_worker");
+        let report: serde_json::Value = serde_json::from_str(&report_json).unwrap();
+        assert_eq!(report["layoutClosureCleared"], serde_json::json!(true));
+        assert!(
+            lock_unpoisoned(&SUBSET_HEADER_CACHE).is_none(),
+            "CW-187: editing decomposed component `_part` must clear SUBSET_HEADER_CACHE"
+        );
+        clear_font_cache();
+    }
+
+    #[test]
+    fn cw188_non_retained_auto_aligned_component_and_retained_bool_glyph_bake_offset() {
+        let mut font = babelfont::Font::new();
+        font.upm = 1000;
+        let mut master = babelfont::Master::new("Regular", "M1", Default::default());
+        master.metrics.insert(babelfont::MetricType::Ascender, 800);
+        master.metrics.insert(babelfont::MetricType::Descender, -200);
+        font.masters.push(master);
+
+        let mut g_base = babelfont::Glyph::new("_base");
+        g_base.exported = false;
+        let mut l_base = babelfont::Layer::new(400.0);
+        l_base.id = Some("M1".to_string());
+        l_base.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        l_base.shapes.push(babelfont::Shape::Path(babelfont::Path {
+            nodes: vec![
+                babelfont::Node::new_line(0, 0),
+                babelfont::Node::new_line(300, 0),
+                babelfont::Node::new_line(300, 300),
+                babelfont::Node::new_line(0, 300),
+            ],
+            closed: true,
+            ..Default::default()
+        }));
+        g_base.layers.push(l_base);
+        font.glyphs.push(g_base);
+
+        // Non-retained intermediate composite `_mid` with automatic alignment and `metric_left = "=+30"`.
+        let mut g_mid = babelfont::Glyph::new("_mid");
+        g_mid.exported = false;
+        g_mid
+            .format_specific
+            .insert(GLYPHS_GLYPH_METRIC_LEFT_KEY.to_string(), serde_json::json!("=+30"));
+        let mut l_mid = babelfont::Layer::new(400.0);
+        l_mid.id = Some("M1".to_string());
+        l_mid.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        let mut comp_fs = babelfont::FormatSpecific::default();
+        comp_fs.insert(GLYPHS_COMPONENT_ALIGNMENT_KEY.to_string(), serde_json::json!(1));
+        l_mid.shapes.push(babelfont::Shape::Component(babelfont::Component {
+            reference: SmolStr::new("_base"),
+            format_specific: comp_fs.clone(),
+            ..Default::default()
+        }));
+        g_mid.layers.push(l_mid);
+        font.glyphs.push(g_mid);
+
+        // Retained glyph `A` references `_mid` with no extra offset.
+        let mut g_a = babelfont::Glyph::new("A");
+        g_a.exported = true;
+        let mut l_a = babelfont::Layer::new(400.0);
+        l_a.id = Some("M1".to_string());
+        l_a.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        l_a.shapes.push(babelfont::Shape::Component(babelfont::Component {
+            reference: SmolStr::new("_mid"),
+            format_specific: comp_fs,
+            ..Default::default()
+        }));
+        g_a.layers.push(l_a);
+        font.glyphs.push(g_a);
+
+        prepare_non_retained_components_before_retain(&mut font, &["A".to_string()], false)
+            .expect("CW-188 prepare must succeed");
+        RetainGlyphs::new(vec!["A".to_string()])
+            .apply(&mut font)
+            .expect("RetainGlyphs must succeed");
+        let a_layer = &font.glyphs.get("A").unwrap().layers[0];
+        let min_x = a_layer
+            .shapes
+            .iter()
+            .filter_map(|s| match s {
+                babelfont::Shape::Path(p) => Some(p),
+                _ => None,
+            })
+            .flat_map(|p| p.nodes.iter())
+            .map(|n| n.x)
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            (min_x - 30.0).abs() < 1e-3,
+            "CW-188: non-retained auto-aligned `_mid` offset (+30) must bake before RetainGlyphs, got {min_x}"
         );
     }
 }

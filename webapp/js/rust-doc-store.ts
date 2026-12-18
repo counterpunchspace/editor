@@ -959,7 +959,18 @@ function readCachedGlyphObject(
         win.glyphs.set(glyphIdx, hit);
         return hit;
     }
-    const raw = backend.doc_get_path_json(handle, `["glyphs",${glyphIdx}]`);
+    const lightGetter = (
+        backend as {
+            doc_get_glyph_light_json?: (
+                docHandle: number,
+                index: number
+            ) => string;
+        }
+    ).doc_get_glyph_light_json;
+    const raw =
+        typeof lightGetter === 'function'
+            ? lightGetter(handle, glyphIdx)
+            : backend.doc_get_path_json(handle, `["glyphs",${glyphIdx}]`);
     if (!raw) return undefined;
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     if (win.glyphs.size >= MAX_GLYPH_READ_WINDOW) {
@@ -985,7 +996,6 @@ const CACHED_SMALL_META_KEYS = new Set([
     'version',
     'note',
     'date',
-    'format_specific',
     'glyphOrder',
     'codepointIndex',
     'first_kern_groups',
@@ -1048,6 +1058,13 @@ function readCachedGlyphCodepoints(
     return parsed;
 }
 
+function isFormatSpecificGlyphPath(path: (string | number)[]): boolean {
+    return (
+        path[2] === 'format_specific' ||
+        (path[2] === 'layers' && path[4] === 'format_specific')
+    );
+}
+
 function readCachedPlainAtPath(
     backend: RustDocBackend,
     handle: number,
@@ -1068,10 +1085,16 @@ function readCachedPlainAtPath(
         path[0] === 'glyphs' &&
         typeof path[1] === 'number'
     ) {
+        if (
+            path.length === 2 ||
+            (path.length === 4 && path[2] === 'layers') ||
+            isFormatSpecificGlyphPath(path)
+        ) {
+            return { hit: false };
+        }
         const glyphObj = readCachedGlyphObject(backend, handle, path[1]);
         if (glyphObj === undefined) return { hit: true, value: undefined };
-        const val =
-            path.length === 2 ? glyphObj : stepPlainValue(glyphObj, path, 2);
+        const val = stepPlainValue(glyphObj, path, 2);
         return { hit: true, value: val };
     }
     if (path.length >= 1 && typeof path[0] === 'string') {
@@ -1179,71 +1202,77 @@ function patchReadWindowAfterGlyphWrite(
             path[0] === 'glyphs' &&
             typeof path[1] === 'number'
         ) {
-            const gIdx = path[1];
-            const cachedGlyph = win.glyphs.get(gIdx);
-            if (cachedGlyph !== undefined) {
-                let parent: unknown = cachedGlyph;
-                for (let i = 2; i < path.length - 1; i++) {
-                    if (
-                        parent === null ||
-                        parent === undefined ||
-                        typeof parent !== 'object'
-                    ) {
-                        parent = undefined;
-                        break;
-                    }
-                    parent = (parent as Record<string | number, unknown>)[
-                        path[i]
-                    ];
-                }
-                const lastKey = path[path.length - 1];
-                if (
-                    parent !== null &&
-                    parent !== undefined &&
-                    typeof parent === 'object'
-                ) {
-                    if (isDelete) {
-                        if (Array.isArray(parent)) {
-                            win.glyphs.delete(gIdx);
-                        } else {
-                            delete (parent as Record<string | number, unknown>)[
-                                lastKey
-                            ];
+            if (isFormatSpecificGlyphPath(path)) {
+                win.rev = nextRev;
+            } else {
+                const gIdx = path[1];
+                const cachedGlyph = win.glyphs.get(gIdx);
+                if (cachedGlyph !== undefined) {
+                    let parent: unknown = cachedGlyph;
+                    for (let i = 2; i < path.length - 1; i++) {
+                        if (
+                            parent === null ||
+                            parent === undefined ||
+                            typeof parent !== 'object'
+                        ) {
+                            parent = undefined;
+                            break;
                         }
-                    } else if (value === null || typeof value !== 'object') {
-                        (parent as Record<string | number, unknown>)[lastKey] =
-                            value;
-                    } else if (getRustDocHandle(value) === null) {
-                        // Keep glyph warm in read window on plain object/array writes
-                        // (e.g. component.transform during automatic recomposition)
-                        try {
+                        parent = (parent as Record<string | number, unknown>)[
+                            path[i]
+                        ];
+                    }
+                    const lastKey = path[path.length - 1];
+                    if (
+                        parent !== null &&
+                        parent !== undefined &&
+                        typeof parent === 'object'
+                    ) {
+                        if (isDelete) {
+                            if (Array.isArray(parent)) {
+                                win.glyphs.delete(gIdx);
+                            } else {
+                                delete (
+                                    parent as Record<string | number, unknown>
+                                )[lastKey];
+                            }
+                        } else if (value === null || typeof value !== 'object') {
                             (parent as Record<string | number, unknown>)[
                                 lastKey
-                            ] = JSON.parse(
-                                preSerializedJson !== undefined
-                                    ? preSerializedJson
-                                    : JSON.stringify(value)
-                            );
-                        } catch {
+                            ] = value;
+                        } else if (getRustDocHandle(value) === null) {
+                            // Keep glyph warm in read window on plain object/array writes
+                            // (e.g. component.transform during automatic recomposition)
+                            try {
+                                (parent as Record<string | number, unknown>)[
+                                    lastKey
+                                ] = JSON.parse(
+                                    preSerializedJson !== undefined
+                                        ? preSerializedJson
+                                        : JSON.stringify(value)
+                                );
+                            } catch {
+                                win.glyphs.delete(gIdx);
+                            }
+                        } else {
+                            // Evict only this one glyph so metaFields & glyphNames stay warm
                             win.glyphs.delete(gIdx);
                         }
-                    } else {
-                        // Evict only this one glyph so metaFields & glyphNames stay warm
-                        win.glyphs.delete(gIdx);
-                    }
-                } else win.glyphs.delete(gIdx);
-            }
-            if (path.length === 3 && path[2] === 'name') {
-                win.glyphCodepoints.delete(gIdx);
-                if (win.glyphNames) {
-                    if (typeof value === 'string') win.glyphNames[gIdx] = value;
-                    else win.glyphNames = null;
+                    } else win.glyphs.delete(gIdx);
                 }
+                if (path.length === 3 && path[2] === 'name') {
+                    win.glyphCodepoints.delete(gIdx);
+                    if (win.glyphNames) {
+                        if (typeof value === 'string')
+                            win.glyphNames[gIdx] = value;
+                        else win.glyphNames = null;
+                    }
+                }
+                if (path[2] === 'codepoints') {
+                    win.glyphCodepoints.delete(gIdx);
+                }
+                win.rev = nextRev;
             }
-            if (path[2] === 'codepoints') {
-                win.glyphCodepoints.delete(gIdx);
-            }
-            win.rev = nextRev;
         } else if (
             path.length === 2 &&
             path[0] === 'glyphs' &&

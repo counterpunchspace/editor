@@ -175,13 +175,6 @@ export class Logger {
     }
 
     /**
-     * Static method to get all facilities and their states
-     */
-    static getRegistry(): Record<string, boolean> {
-        return { ...FACILITY_REGISTRY };
-    }
-
-    /**
      * Static method to reset all facilities to default (all enabled)
      */
     static reset(): void {

@@ -1123,3 +1123,33 @@ def test_cw112_pen_points_preserve_t_1_prog_and_reindex_on_resort() -> None:
     pp2.width = 95.0
     assert node._raw_pen_points()[0]["width"] == 95.0
     assert node._raw_pen_points()[1]["width"] == 30.0
+
+
+def test_ct96_fetch_pack_raises_on_no_progress_deferred_loop() -> None:
+    """CT-96: `_fetch_pack_with_receipts` breaks out with RuntimeError when server defers entire batch with no progress."""
+    import time
+    from unittest.mock import patch
+
+    from counterpunch import cloud
+    from counterpunch.cloud import CloudSession
+
+    session = CloudSession(
+        asset_id="asset-ct96",
+        api_token="api-tok",
+        api_url="https://counterpunch.space",
+        read_only=False,
+        room_token="tok",
+        room_url="https://rooms.counterpunch.space/r/asset-ct96",
+        room_token_acquired_at=time.monotonic(),
+    )
+
+    with (
+        patch.object(session, "_request_with_retry", return_value=(b"CPK1", {})),
+        patch.object(
+            cloud,
+            "parse_cpk1_pack_with_receipts",
+            return_value=({}, {}, ["glyph:a", "glyph:b"]),
+        ),
+    ):
+        with pytest.raises(RuntimeError, match="made no progress"):
+            session._fetch_pack_with_receipts(["glyph:a", "glyph:b"])

@@ -81,13 +81,10 @@ export {
     catchUpCloudDocument,
     publishCloudDocumentUpdate,
     runCloudVisibleReconnectRebaseline,
-    CLOUD_GLYPH_CATCH_UP_MAX_ATTEMPTS,
-    CLOUD_GLYPH_CATCH_UP_RETRY_MS,
     CLOUD_GLYPH_CATCH_UP_CONCURRENCY,
     CLOUD_GLYPH_PUBLISH_CONCURRENCY,
     CLOUD_PING_INTERVAL_MS,
     CLOUD_LIVENESS_STALE_MS,
-    CLOUD_RECONNECT_BASE_MS,
     CLOUD_RECONNECT_MAX_MS
 } from './cloud-adapter-support';
 import { cloudAdapterShardIoMethods } from './cloud-adapter-shard-io';

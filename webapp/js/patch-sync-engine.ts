@@ -2816,6 +2816,32 @@ export class PatchSyncEngine {
         if (glyphName && this._glyphIdByName.get(glyphName) === glyphId)
             this._glyphIdByName.delete(glyphName);
     }
+    private _createSyntheticLogEntry(
+        overrides: Partial<Parameters<typeof createLogEntry>[0]> & {
+            path: string;
+            transactionLabel: string;
+        }
+    ): ChangeLogEntry {
+        return createLogEntry({
+            timestamp: Date.now(),
+            windowId: this.windowId,
+            windowRoleLabel: this._getWindowRoleLabel(),
+            historyItemId:
+                'historyItemId' in overrides
+                    ? overrides.historyItemId
+                    : this._createHistoryItemId(),
+            historyAction: 'change',
+            transactionId: null,
+            op: 'set',
+            oldValue: undefined,
+            newValue: undefined,
+            replayOldValue: undefined,
+            replayNewValue: undefined,
+            compileChangeSource: null,
+            compileEditType: null,
+            ...overrides
+        });
+    }
     private _wholeDocumentEntry(
         documentId: string,
         label: string,
@@ -2843,10 +2869,7 @@ export class PatchSyncEngine {
               : isLayoutDocumentId(documentId)
                 ? layoutTopLevelKey(documentId)
                 : 'font';
-        return createLogEntry({
-            timestamp: Date.now(),
-            windowId: this.windowId,
-            windowRoleLabel: this._getWindowRoleLabel(),
+        return this._createSyntheticLogEntry({
             historyItemId:
                 abandonedReplay?.historyItemId ?? this._createHistoryItemId(),
             historyAction: abandonedReplay?.historyAction ?? 'change',
@@ -2854,15 +2877,7 @@ export class PatchSyncEngine {
                 ? { targetHistoryItemId: abandonedReplay.targetHistoryItemId }
                 : {}),
             transactionLabel: label,
-            transactionId: null,
-            op: 'set',
             path,
-            oldValue: undefined,
-            newValue: undefined,
-            replayOldValue: undefined,
-            replayNewValue: undefined,
-            compileChangeSource: null,
-            compileEditType: null,
             ...(glyphName ? { undoScope: 'glyph' as const } : {})
         });
     }
@@ -3184,22 +3199,10 @@ export class PatchSyncEngine {
             written += writes.length;
             const topKey = layoutTopLevelKey(target);
             touchedKeys.add(topKey);
-            const entry = createLogEntry({
-                timestamp: Date.now(),
-                windowId: this.windowId,
-                windowRoleLabel: this._getWindowRoleLabel(),
-                historyItemId: this._createHistoryItemId(),
-                historyAction: 'change',
+            const entry = this._createSyntheticLogEntry({
                 transactionLabel: 'Room layout',
-                transactionId: null,
-                op: 'set',
                 path: topKey,
-                oldValue: undefined,
-                newValue: undefined,
-                replayOldValue: undefined,
-                replayNewValue: undefined,
-                compileChangeSource: 'cloud-room-layout',
-                compileEditType: null
+                compileChangeSource: 'cloud-room-layout'
             });
             this._emitLocalUpdate(this._takeOutbox(target), [entry], target, {
                 skipCollaborationLog: true
@@ -4245,22 +4248,11 @@ export class PatchSyncEngine {
                 CORE_GLYPH_CATALOG_KEY,
                 'masters'
             ].map((path) =>
-                createLogEntry({
-                    timestamp: Date.now(),
-                    windowId: this.windowId,
-                    windowRoleLabel: this._getWindowRoleLabel(),
+                this._createSyntheticLogEntry({
                     historyItemId,
-                    historyAction: 'change',
                     transactionLabel: 'Room layout',
-                    transactionId: null,
-                    op: 'set',
                     path,
-                    oldValue: undefined,
-                    newValue: undefined,
-                    replayOldValue: undefined,
-                    replayNewValue: undefined,
-                    compileChangeSource: 'cloud-room-layout',
-                    compileEditType: null
+                    compileChangeSource: 'cloud-room-layout'
                 })
             );
             this._emitLocalUpdate(update, entries, FONT_CORE_DOCUMENT_ID, {
@@ -4281,22 +4273,10 @@ export class PatchSyncEngine {
                     entriesToEmit = (
                         scopedTopKeys.length ? scopedTopKeys : ['note']
                     ).map((path) =>
-                        createLogEntry({
-                            timestamp: Date.now(),
-                            windowId: this.windowId,
-                            windowRoleLabel: this._getWindowRoleLabel(),
+                        this._createSyntheticLogEntry({
                             historyItemId,
-                            historyAction: 'change',
                             transactionLabel: 'Document update',
-                            transactionId: null,
-                            op: 'set',
-                            path,
-                            oldValue: undefined,
-                            newValue: undefined,
-                            replayOldValue: undefined,
-                            replayNewValue: undefined,
-                            compileChangeSource: null,
-                            compileEditType: null
+                            path
                         })
                     );
                 }
@@ -6228,13 +6208,10 @@ export class PatchSyncEngine {
                         ? String(path[3])
                         : null;
                 return [
-                    createLogEntry({
+                    this._createSyntheticLogEntry({
                         timestamp,
                         windowId: 'remote',
-                        windowRoleLabel: this._getWindowRoleLabel(),
-                        historyAction: 'change',
                         transactionLabel: 'Collaborator edit',
-                        transactionId: null,
                         historyItemId,
                         op: forward.op === 'replace' ? 'set' : forward.op,
                         undoScope: drawingId
@@ -6248,7 +6225,6 @@ export class PatchSyncEngine {
                         newValue:
                             forward.op === 'remove' ? undefined : forward.value,
                         compileChangeSource: CATCH_UP_COMPILE_SOURCE,
-                        compileEditType: null,
                         ...(glyphName && drawingId
                             ? {
                                   workerReplayTargets: [
@@ -7017,22 +6993,11 @@ export class PatchSyncEngine {
         }
         const update = this._takeOutbox(FONT_DEPS_DOCUMENT_ID);
         if (isEmptyYjsUpdate(update)) return;
-        const entry = createLogEntry({
-            timestamp: Date.now(),
-            windowId: this.windowId,
-            windowRoleLabel: this._getWindowRoleLabel(),
-            historyItemId: this._createHistoryItemId(),
-            historyAction: 'change',
+        const entry = this._createSyntheticLogEntry({
             transactionLabel: 'Font dependencies',
-            transactionId: null,
-            op: 'set',
             path: FONT_DEPS_ENTRY_PATH,
-            oldValue: undefined,
             newValue: sourceIds,
-            replayOldValue: undefined,
-            replayNewValue: undefined,
-            compileChangeSource: 'cloud-font-deps',
-            compileEditType: null
+            compileChangeSource: 'cloud-font-deps'
         });
         this._emitLocalUpdate(update, [], FONT_DEPS_DOCUMENT_ID, {
             skipCollaborationLog: true,
@@ -11795,20 +11760,13 @@ export class PatchSyncEngine {
         const timestamp = Date.now();
         const historyItemId = this._createHistoryItemId();
         const changeLogEntries = uniqueTargets.map((target) =>
-            createLogEntry({
+            this._createSyntheticLogEntry({
                 timestamp,
-                windowId: this.windowId,
-                windowRoleLabel: this._getWindowRoleLabel(),
                 historyItemId,
-                historyAction: 'change',
                 transactionLabel: label,
-                transactionId: null,
-                op: 'set',
                 path: `glyphs.${target.glyphName}:layers.${target.layerId}`,
                 oldValue: oldValue ?? target.glyphName,
                 newValue: newValue ?? label,
-                replayOldValue: undefined,
-                replayNewValue: undefined,
                 editSource: editSource ?? compileChangeSource ?? null,
                 compileChangeSource: compileChangeSource ?? null,
                 compileEditType: compileEditType ?? null,
@@ -12995,16 +12953,13 @@ export class PatchSyncEngine {
                 ]);
                 // Log entry before replay so it's available when the Y.Doc
                 // update event fires and WindowSync broadcasts it.
-                const entry = createLogEntry({
+                const entry = this._createSyntheticLogEntry({
                     timestamp,
-                    windowId: this.windowId,
-                    windowRoleLabel: this._getWindowRoleLabel(),
+                    historyItemId: undefined,
                     historyAction,
                     targetHistoryItemId: historyItem.id,
                     transactionLabel:
                         historyAction === 'undo' ? 'Undo' : 'Redo',
-                    transactionId: null,
-                    op: 'set' as ChangeOp,
                     undoScope: scope,
                     path:
                         scope === 'layer' && target.glyphName && target.layerId
@@ -13020,7 +12975,6 @@ export class PatchSyncEngine {
                                     target.glyphName
                                 ])
                               : 'font',
-                    oldValue: undefined,
                     newValue: historyAction,
                     workerReplayTargets,
                     semanticChangeLogEntries: metadataEntries ?? undefined
@@ -16441,15 +16395,8 @@ export class PatchSyncEngine {
                         LAYOUT_FORWARD_ORIGIN
                     );
                     const entries = writes.map(({ target, record }) =>
-                        createLogEntry({
-                            timestamp: Date.now(),
-                            windowId: this.windowId,
-                            windowRoleLabel: this._getWindowRoleLabel(),
-                            historyItemId: this._createHistoryItemId(),
-                            historyAction: 'change',
+                        this._createSyntheticLogEntry({
                             transactionLabel: 'Settle collaborator cascade',
-                            transactionId: null,
-                            op: 'set',
                             undoScope: 'layer',
                             path: joinPathWithGlyphSeparator([
                                 'glyphs',
@@ -16457,10 +16404,7 @@ export class PatchSyncEngine {
                                 'layers',
                                 target.layerId
                             ]),
-                            oldValue: undefined,
                             newValue: cloneHistoryValue(record),
-                            replayOldValue: undefined,
-                            replayNewValue: undefined,
                             compileChangeSource: 'remote-cascade-preview',
                             compileEditType: 'anchor'
                         })
@@ -17474,25 +17418,10 @@ export class PatchSyncEngine {
                             documentId === FONT_CORE_DOCUMENT_ID &&
                             renewedGlyphOrder
                                 ? [
-                                      createLogEntry({
-                                          timestamp: Date.now(),
-                                          windowId: this.windowId,
-                                          windowRoleLabel:
-                                              this._getWindowRoleLabel(),
-                                          historyItemId:
-                                              this._createHistoryItemId(),
-                                          historyAction: 'change',
+                                      this._createSyntheticLogEntry({
                                           transactionLabel:
                                               label ?? 'Document update',
-                                          transactionId: null,
-                                          op: 'set',
-                                          path: 'glyphOrder',
-                                          oldValue: undefined,
-                                          newValue: undefined,
-                                          replayOldValue: undefined,
-                                          replayNewValue: undefined,
-                                          compileChangeSource: null,
-                                          compileEditType: null
+                                          path: 'glyphOrder'
                                       })
                                   ]
                                 : [

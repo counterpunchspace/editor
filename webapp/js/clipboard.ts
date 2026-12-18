@@ -66,13 +66,10 @@ export {
     serializeFontStationsForClipboard as serializeFontMastersForClipboard,
     serializeGlyphForClipboard,
     serializeGuideForClipboard,
-    serializeDrawingForClipboard as serializeLayerForClipboard,
     serializeStationGuideForClipboard as serializeMasterGuideForClipboard,
     serializePathForClipboard,
     stringifyClipboardDocument,
-    summarizeClipboardDocument,
-    wrapClipboardEnvelope,
-    COUNTERPUNCH_CLIPBOARD_VERSION
+    summarizeClipboardDocument
 } from './clipboard/serialize';
 export type {
     CounterpunchClipboardDocument,
@@ -86,13 +83,7 @@ export {
     extractCounterpunchJsonFromSvg
 } from './clipboard/svg';
 export type { SerializePathsToSvgOptions } from './clipboard/svg';
-export {
-    COUNTERPUNCH_CLIPBOARD_MIME,
-    COUNTERPUNCH_CLIPBOARD_VENDOR,
-    COUNTERPUNCH_CLIPBOARD_METADATA_ID,
-    FONT_EDITOR_CLIPBOARD_SCHEMA,
-    FONT_EDITOR_CLIPBOARD_SCHEMA_VERSION
-} from './clipboard/json';
+export { COUNTERPUNCH_CLIPBOARD_MIME } from './clipboard/json';
 export {
     FONTRA_CLIPBOARD_MIME,
     FONTRA_CLIPBOARD_MIME_TYPES,

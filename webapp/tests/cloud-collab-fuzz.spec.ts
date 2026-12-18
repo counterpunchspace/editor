@@ -1776,6 +1776,14 @@ test.describe('cloud collaboration fuzz', () => {
             const lastBinarySectionByKey: Partial<
                 Record<BinarySectionKey, { hash: string; value: unknown }>
             > = {};
+            // FS-23: 64-entry Node LRU for non-component ModelGlyphFacts.
+            const MODEL_GLYPH_FACTS_LRU_MAX = 64;
+            const modelGlyphFactsByKey = new Map<
+                string,
+                Awaited<
+                    ReturnType<typeof collectBinaryFacts>
+                >['model']['glyphs'][number]
+            >();
             const getKnownSectionHashes = (): Partial<
                 Record<BinarySectionKey, string>
             > => {
@@ -1789,6 +1797,43 @@ test.describe('cloud collaboration fuzz', () => {
             const rememberOrReattachBinaryFacts = (
                 raw: Awaited<ReturnType<typeof collectBinaryFacts>>
             ) => {
+                // FS-23: reattach omitted non-component ModelGlyphFacts and
+                // populate LRU from received glyphs.
+                if (raw.model?.glyphs) {
+                    if (Array.isArray(raw.omittedModelGlyphKeys)) {
+                        for (const {
+                            index,
+                            cacheKey
+                        } of raw.omittedModelGlyphKeys) {
+                            const hit = modelGlyphFactsByKey.get(cacheKey);
+                            if (hit) {
+                                modelGlyphFactsByKey.delete(cacheKey);
+                                modelGlyphFactsByKey.set(cacheKey, hit);
+                                raw.model.glyphs[index] = hit;
+                            }
+                        }
+                    }
+                    for (const glyph of raw.model.glyphs) {
+                        if (
+                            glyph &&
+                            !glyph.hasComponents &&
+                            typeof glyph.cacheKey === 'string'
+                        ) {
+                            modelGlyphFactsByKey.delete(glyph.cacheKey);
+                            if (
+                                modelGlyphFactsByKey.size >=
+                                MODEL_GLYPH_FACTS_LRU_MAX
+                            ) {
+                                const oldest =
+                                    modelGlyphFactsByKey.keys().next().value;
+                                if (oldest !== undefined) {
+                                    modelGlyphFactsByKey.delete(oldest);
+                                }
+                            }
+                            modelGlyphFactsByKey.set(glyph.cacheKey, glyph);
+                        }
+                    }
+                }
                 if (
                     raw.binary === null &&
                     typeof raw.cachedBinaryHash === 'string'
@@ -1800,8 +1845,72 @@ test.describe('cloud collaboration fuzz', () => {
                         raw.binary = hit;
                     }
                 } else if (raw.binary) {
+                    const binRec = raw.binary as Record<string, unknown>;
+                    // FS-24: reconstruct outlines from incremental delta.
+                    if (
+                        raw.outlinesDelta &&
+                        lastBinarySectionByKey.outlines?.hash ===
+                            raw.outlinesDelta.baseHash
+                    ) {
+                        const baseOutlines = lastBinarySectionByKey.outlines
+                            .value as Record<
+                            string,
+                            | Array<[string, number]>
+                            | Record<number, [string, number]>
+                        >;
+                        const nextOutlines: Record<
+                            string,
+                            | Array<[string, number]>
+                            | Record<number, [string, number]>
+                        > = { ...baseOutlines };
+                        for (const removedLoc of raw.outlinesDelta
+                            .removedLocations) {
+                            delete nextOutlines[removedLoc];
+                        }
+                        for (const [locKey, patch] of Object.entries(
+                            raw.outlinesDelta.locations
+                        )) {
+                            const prevRow = baseOutlines[locKey];
+                            if (patch.isArray) {
+                                const nextArr: Array<[string, number]> =
+                                    Array.isArray(prevRow)
+                                        ? prevRow.slice(
+                                              0,
+                                              patch.length ?? prevRow.length
+                                          )
+                                        : new Array(patch.length ?? 0);
+                                if (
+                                    typeof patch.length === 'number' &&
+                                    nextArr.length !== patch.length
+                                ) {
+                                    nextArr.length = patch.length;
+                                }
+                                for (const [gid, entry] of patch.changed) {
+                                    nextArr[gid] = entry;
+                                }
+                                nextOutlines[locKey] = nextArr;
+                            } else {
+                                const nextMap: Record<
+                                    number,
+                                    [string, number]
+                                > =
+                                    prevRow && !Array.isArray(prevRow)
+                                        ? { ...prevRow }
+                                        : {};
+                                if (patch.removedGids) {
+                                    for (const gid of patch.removedGids) {
+                                        delete nextMap[gid];
+                                    }
+                                }
+                                for (const [gid, entry] of patch.changed) {
+                                    nextMap[gid] = entry;
+                                }
+                                nextOutlines[locKey] = nextMap;
+                            }
+                        }
+                        binRec.outlines = nextOutlines;
+                    }
                     if (raw.cachedSectionHashes) {
-                        const binRec = raw.binary as Record<string, unknown>;
                         for (const key of BINARY_SECTION_KEYS) {
                             const h = raw.cachedSectionHashes[key];
                             const cached = lastBinarySectionByKey[key];
@@ -1811,7 +1920,6 @@ test.describe('cloud collaboration fuzz', () => {
                         }
                     }
                     if (raw.sectionHashes) {
-                        const binRec = raw.binary as Record<string, unknown>;
                         for (const key of BINARY_SECTION_KEYS) {
                             const h = raw.sectionHashes[key];
                             if (h && binRec[key] !== undefined) {
@@ -1904,7 +2012,10 @@ test.describe('cloud collaboration fuzz', () => {
                                 knownBinaryHashes: Array.from(
                                     binaryFactsByHash.keys()
                                 ),
-                                knownSectionHashes: getKnownSectionHashes()
+                                knownSectionHashes: getKnownSectionHashes(),
+                                knownModelGlyphKeys: Array.from(
+                                    modelGlyphFactsByKey.keys()
+                                )
                             }),
                             60000,
                             `${window.name}: reading its compiled font`
@@ -2051,7 +2162,10 @@ test.describe('cloud collaboration fuzz', () => {
                                             binaryFactsByHash.keys()
                                         ),
                                         knownSectionHashes:
-                                            getKnownSectionHashes()
+                                            getKnownSectionHashes(),
+                                        knownModelGlyphKeys: Array.from(
+                                            modelGlyphFactsByKey.keys()
+                                        )
                                     }),
                                     180000,
                                     `${window.name}: compiling its font fresh & collecting binary facts`
@@ -22439,7 +22553,45 @@ test.describe('cloud collaboration fuzz', () => {
                             bridge.endTransaction();
                         }
                         await bridge.waitForPendingCloudCommits?.();
-                        return { liveDocs, lruSize };
+                        // FH-90 (CT-88): mutate 'a'/M1 live model width outside
+                        // any Y.Doc tx and restore [evictedName, 'a'] while at
+                        // LRU cap 64 -> must keep liveDocs & lruSize <= 64 and
+                        // restore 'a'/M1 width cleanly.
+                        const aM1 = font
+                            ?.findGlyph?.('a')
+                            ?.findDrawingById?.('M1');
+                        const origAWidth = aM1?.width ?? null;
+                        const evictedDocId = catalogIds.find(
+                            (docId) => !bridge?.hasResidentGlyphDocument?.(docId)
+                        );
+                        const evictedName = evictedDocId
+                            ? bridge?._catalogGlyphName?.(
+                                  evictedDocId.replace(/^glyph:/, '')
+                              ) ?? null
+                            : null;
+                        if (aM1 && typeof origAWidth === 'number') {
+                            aM1.width = origAWidth + 19;
+                        }
+                        const restoreTargets = evictedName
+                            ? [evictedName, 'a']
+                            : ['a'];
+                        bridge?.restoreGlyphsFromYDoc?.(restoreTargets);
+                        await w.fontManager?.workerCacheUpdatePromise;
+                        const restoreLiveDocs =
+                            bridge?.listLiveGlyphDocumentIds?.()?.length ?? -1;
+                        const restoreLruSize =
+                            bridge?._liveGlyphLruOrder?.size ?? -1;
+                        const restoredAWidth =
+                            font?.findGlyph?.('a')?.findDrawingById?.('M1')
+                                ?.width ?? null;
+                        return {
+                            liveDocs,
+                            lruSize,
+                            origAWidth,
+                            restoredAWidth,
+                            restoreLiveDocs,
+                            restoreLruSize
+                        };
                     });
                     expect(
                         pm160Counts.liveDocs,
@@ -22449,6 +22601,18 @@ test.describe('cloud collaboration fuzz', () => {
                         pm160Counts.lruSize,
                         'FH-82 (PM-160): O2 _liveGlyphLruOrder <= 64 immediately after adding 2 glyphs at LRU cap'
                     ).toBeLessThanOrEqual(64);
+                    expect(
+                        pm160Counts.restoreLiveDocs,
+                        'FH-90 (CT-88): O2 liveDocs <= 64 after restoreGlyphsFromYDoc([evictedName, "a"])'
+                    ).toBeLessThanOrEqual(64);
+                    expect(
+                        pm160Counts.restoreLruSize,
+                        'FH-90 (CT-88): O2 _liveGlyphLruOrder <= 64 after restoreGlyphsFromYDoc([evictedName, "a"])'
+                    ).toBeLessThanOrEqual(64);
+                    expect(
+                        pm160Counts.restoredAWidth,
+                        'FH-90 (CT-88): restoreGlyphsFromYDoc restored a/M1 width to authoritative Y.Doc value'
+                    ).toBe(pm160Counts.origAWidth);
                 }
                 snapshot = await checkAll('after O2 sparse re-hydration', {
                     convergeTimeout: 180000,
@@ -24470,6 +24634,11 @@ test.describe('cloud collaboration fuzz', () => {
                                 aWidth: 410
                             });
 
+                        const sparseTopoBeforeSwap = await iPage.evaluate(
+                            () =>
+                                (window as any).fontManager
+                                    ?._sparseTopologyVersion ?? -1
+                        );
                         record(
                             `sparse cyclic rename (FH-204): O2 runs cyclic renameGlyphs(${sparseSwapA} <-> ${sparseSwapB}) with asymmetric residency on I`
                         );
@@ -24561,6 +24730,17 @@ test.describe('cloud collaboration fuzz', () => {
                                 origAResident: true,
                                 bWidth: 410
                             });
+                        // FH-90 (CT-89): cyclic rename on I must bump
+                        // _sparseTopologyVersion so sparse caches invalidate.
+                        const sparseTopoAfterSwap = await iPage.evaluate(
+                            () =>
+                                (window as any).fontManager
+                                    ?._sparseTopologyVersion ?? -1
+                        );
+                        expect(
+                            sparseTopoAfterSwap,
+                            'FH-90 (CT-89): I _sparseTopologyVersion incremented after cyclic sparse rename'
+                        ).toBeGreaterThan(sparseTopoBeforeSwap);
 
                         // Force real sparse hydration of the dormant shard under
                         // its new name on I, then open both renamed glyphs on I
@@ -30792,6 +30972,38 @@ test.describe('cloud collaboration fuzz', () => {
                                 oe.pendingRemoteRefreshAfterDrag
                             );
 
+                            // 4. FH-91 (PM-167): Pen thickness drag with moved=true
+                            // commits with compileEditType === null, then undo cleanly.
+                            resetHoverMiss();
+                            const startedCommitDrag = Boolean(
+                                oe.handlePenEditMouseDown(syntheticPenEvent)
+                            );
+                            const ddCommit = oe.getCurrentDrawingDataFromStack?.();
+                            for (const sh of ddCommit?.shapes ?? []) {
+                                const pen =
+                                    sh?.format_specific?.[
+                                        'com.counterpunch.pen'
+                                    ];
+                                if (pen?.penPoints?.[0]) {
+                                    pen.penPoints[0].leftWidth =
+                                        Number(pen.penPoints[0].leftWidth) + 5;
+                                    break;
+                                }
+                            }
+                            if (oe.activePenThicknessDrag) {
+                                oe.activePenThicknessDrag.moved = true;
+                            }
+                            await oe.finishPenEditDrag();
+                            const changeLog = bridge._changeLog ?? [];
+                            const lastEntry =
+                                changeLog.length > 0
+                                    ? changeLog[changeLog.length - 1]
+                                    : null;
+                            const penCommitEditType =
+                                lastEntry?.compileEditType;
+                            await bridge.undo();
+                            await bridge.waitForPendingCloudCommits?.();
+
                             await restoreEditor();
                             const exitSelectedSize =
                                 oe.selectedPenPointIds?.size ?? -1;
@@ -30809,6 +31021,8 @@ test.describe('cloud collaboration fuzz', () => {
                                 startedFinishDrag,
                                 finishDragNull,
                                 finishPendingRemote,
+                                startedCommitDrag,
+                                penCommitEditType,
                                 exitSelectedSize
                             };
                         } catch (err) {
@@ -30866,6 +31080,14 @@ test.describe('cloud collaboration fuzz', () => {
                             finishPendingRemote: false,
                             exitSelectedSize: 0
                         });
+                        expect(
+                            fh87.startedCommitDrag,
+                            'FH-91 (PM-167): committed Pen thickness drag started'
+                        ).toBe(true);
+                        expect(
+                            fh87.penCommitEditType,
+                            'FH-91 (PM-167): committed Pen thickness drag records compileEditType === null'
+                        ).toBeNull();
                     }
                 }
                 // O2 expands strokes on m/M1, waits for M to observe it, then undoes; M removes the temporary stroked paths.
@@ -32039,7 +32261,155 @@ test.describe('cloud collaboration fuzz', () => {
                         const isLatchedAfterDanglingComp =
                             w.autoCompileManager?.getStatus?.()
                                 ?.isCurrentRequestFailureLatched === true;
-                        // 3. Clean up m.cw144 & m.cw152_part and restore FUZZ_TEXT.
+                        // FH-89 (CW-176 + CW-177 + CW-178): pure-component
+                        // m.cw144 referencing unexported m.cw152_part with a
+                        // subtracting Pen cutter + auto-LSB metricLeft='+30'.
+                        const parseSvgMinX = (svgPath: string): number => {
+                            const tokens =
+                                svgPath.match(
+                                    /[MLQCZ]|-?\d*\.?\d+(?:e-?\d+)?/gi
+                                ) ?? [];
+                            let idx = 0;
+                            let minX = Infinity;
+                            while (idx < tokens.length) {
+                                const cmd = tokens[idx++].toUpperCase();
+                                const pairs =
+                                    cmd === 'M' || cmd === 'L'
+                                        ? 1
+                                        : cmd === 'Q'
+                                          ? 2
+                                          : cmd === 'C'
+                                            ? 3
+                                            : 0;
+                                for (let p = 0; p < pairs; p++) {
+                                    const x = Number(tokens[idx++]);
+                                    idx++; // y
+                                    if (Number.isFinite(x) && x < minX) {
+                                        minX = x;
+                                    }
+                                }
+                            }
+                            return minX;
+                        };
+                        // 1. Make m.cw144 pure-component (only m.cw152_part,
+                        // automatic=true, no metricLeft) and overlap Pen path
+                        // across m.cw152_part's base rect.
+                        bridge.beginTransaction(
+                            'FH-89 pure component m.cw144 + overlapping Pen path',
+                            null,
+                            {
+                                compileChangeSource: 'outline',
+                                compileEditType: null
+                            }
+                        );
+                        try {
+                            const g = font.findGlyph('m.cw144');
+                            const part = font.findGlyph('m.cw152_part');
+                            for (const stId of ['M1', 'M2']) {
+                                const d = g?.findDrawingByStationId?.(stId);
+                                if (d) {
+                                    const shapes = d.shapes ?? [];
+                                    for (
+                                        let i = shapes.length - 1;
+                                        i >= 0;
+                                        i--
+                                    ) {
+                                        const sh = shapes[i];
+                                        if (
+                                            sh?.isPath?.() ||
+                                            (sh?.isComponent?.() &&
+                                                sh.asComponent()?.reference !==
+                                                    'm.cw152_part')
+                                        ) {
+                                            d.removeShape(i);
+                                        }
+                                    }
+                                    const comp = d.components?.[0];
+                                    if (comp) {
+                                        comp.automatic = true;
+                                    }
+                                    if (d.format_specific) {
+                                        const fs = { ...d.format_specific };
+                                        delete fs[
+                                            'com.schriftgestalt.Glyphs.metricLeft'
+                                        ];
+                                        d.format_specific = fs;
+                                    }
+                                }
+                                const pd = part?.findDrawingByStationId?.(stId);
+                                const penPath = pd?.paths?.[1];
+                                if (penPath?.nodes?.length >= 2) {
+                                    penPath.nodes[0].x = 40;
+                                    penPath.nodes[0].y = 70;
+                                    penPath.nodes[1].x = 160;
+                                    penPath.nodes[1].y = 70;
+                                }
+                            }
+                        } finally {
+                            bridge.endTransaction();
+                        }
+                        await recompileAndApply();
+                        const outlinePureComp = readGlyphOutline('m.cw144');
+                        // 2. Tag m.cw152_part's Pen path with fip001-boolean='subtraction'
+                        // while preserving com.counterpunch.pen (CW-176 + CW-178).
+                        bridge.beginTransaction(
+                            'FH-89 tag m.cw152_part Pen path as subtraction cutter',
+                            'm.cw152_part',
+                            {
+                                compileChangeSource: 'outline',
+                                compileEditType: null
+                            }
+                        );
+                        try {
+                            const part = font.findGlyph('m.cw152_part');
+                            for (const stId of ['M1', 'M2']) {
+                                const pd = part?.findDrawingByStationId?.(stId);
+                                const penPath = pd?.paths?.[1];
+                                if (penPath) {
+                                    penPath.format_specific = {
+                                        ...(penPath.format_specific ?? {}),
+                                        'fip001-boolean': 'subtraction'
+                                    };
+                                }
+                            }
+                        } finally {
+                            bridge.endTransaction();
+                        }
+                        await recompileAndApply();
+                        const outlineWithBoolCutter =
+                            readGlyphOutline('m.cw144');
+                        const minXBeforeAutoLsb = parseSvgMinX(
+                            outlineWithBoolCutter
+                        );
+                        // 3. Set metricLeft='+30' on m.cw144 M1/M2 (CW-177).
+                        bridge.beginTransaction(
+                            'FH-89 set metricLeft +30 on pure-component m.cw144',
+                            'm.cw144',
+                            {
+                                compileChangeSource: 'outline',
+                                compileEditType: null
+                            }
+                        );
+                        try {
+                            const g = font.findGlyph('m.cw144');
+                            for (const stId of ['M1', 'M2']) {
+                                const d = g?.findDrawingByStationId?.(stId);
+                                if (d) {
+                                    d.format_specific = {
+                                        ...(d.format_specific ?? {}),
+                                        'com.schriftgestalt.Glyphs.metricLeft':
+                                            '+30'
+                                    };
+                                }
+                            }
+                        } finally {
+                            bridge.endTransaction();
+                        }
+                        await recompileAndApply();
+                        const outlineWithAutoLsb = readGlyphOutline('m.cw144');
+                        const minXAfterAutoLsb =
+                            parseSvgMinX(outlineWithAutoLsb);
+                        // 4. Clean up m.cw144 & m.cw152_part and restore FUZZ_TEXT.
                         bridge.beginTransaction(
                             'FH-72/FH-78/FH-79 delete temp glyphs',
                             null,
@@ -32067,7 +32437,12 @@ test.describe('cloud collaboration fuzz', () => {
                             afterDanglingComp,
                             outlineAfterDanglingComp,
                             compileErrorAfterDanglingComp,
-                            isLatchedAfterDanglingComp
+                            isLatchedAfterDanglingComp,
+                            outlinePureComp,
+                            outlineWithBoolCutter,
+                            outlineWithAutoLsb,
+                            minXBeforeAutoLsb,
+                            minXAfterAutoLsb
                         };
                     }, FUZZ_TEXT);
                     expect(
@@ -32118,6 +32493,29 @@ test.describe('cloud collaboration fuzz', () => {
                         fh72Result.outlineAfterDanglingComp,
                         'FH-86 (CW-167): dangling component on m.cw144 preserves exact compiled outline from before dangling component'
                     ).toBe(fh72Result.outlineAfterPartMutate);
+                    expect(
+                        fh72Result.outlineWithBoolCutter.length,
+                        'FH-89 (CW-176 + CW-178): subtracting Pen cutter on unexported component produces non-empty outline'
+                    ).toBeGreaterThan(0);
+                    expect(
+                        fh72Result.outlineWithBoolCutter,
+                        'FH-89 (CW-176 + CW-178): tagging m.cw152_part Pen path as subtraction cutter changes compiled outline of m.cw144'
+                    ).not.toBe(fh72Result.outlinePureComp);
+                    expect(
+                        fh72Result.outlineWithAutoLsb.length,
+                        'FH-89 (CW-177): pure-component m.cw144 with metricLeft=+30 produces non-empty outline'
+                    ).toBeGreaterThan(0);
+                    expect(
+                        fh72Result.outlineWithAutoLsb,
+                        'FH-89 (CW-177): setting metricLeft=+30 on pure-component m.cw144 changes compiled outline'
+                    ).not.toBe(fh72Result.outlineWithBoolCutter);
+                    expect(
+                        Math.round(
+                            fh72Result.minXAfterAutoLsb -
+                                fh72Result.minXBeforeAutoLsb
+                        ),
+                        'FH-89 (CW-177): setting metricLeft=+30 shifts pure-component m.cw144 minX by +30'
+                    ).toBe(30);
                 }
 
                 // Author-only undo on feature:ss01:1: M edits ss01, O2 edits
@@ -33498,27 +33896,33 @@ test.describe('cloud collaboration fuzz', () => {
                         'multi-target live preview (FG-1): L1 a/M2 has zero model-vs-document drift'
                     ).not.toContain('DRIFTED');
 
-                    await expect
-                        .poll(
-                            async () => {
-                                const compiled =
-                                    await readCompiledOutlines(linkedPage);
-                                return (
-                                    !compiled.error &&
-                                    compiled.editing !== null &&
-                                    compiled.fresh !== null &&
-                                    JSON.stringify(compiled.editing) ===
-                                        JSON.stringify(compiled.fresh)
-                                );
-                            },
+                    // FS-25: compute fresh compile once, then event-wait on
+                    // editingFontCompiled if editing !== fresh.
+                    const l1InitialCompiled =
+                        await readCompiledOutlines(linkedPage);
+                    expect(
+                        l1InitialCompiled.error,
+                        'multi-target live preview (FG-1): L1 fresh compile succeeded'
+                    ).toBeUndefined();
+                    expect(l1InitialCompiled.fresh).not.toBeNull();
+                    const l1FreshJson = JSON.stringify(l1InitialCompiled.fresh);
+                    if (JSON.stringify(l1InitialCompiled.editing) !== l1FreshJson) {
+                        const l1Settled = await readCompiledOutlines(
+                            linkedPage,
                             {
-                                timeout: 30000,
-                                intervals: [25, 50, 100, 200],
-                                message:
-                                    'multi-target live preview (FG-1): L1 editingFont matches fresh authoritative compile after partial settle + endLivePreview'
+                                skipFreshCompile: true,
+                                skipSeedHash: true,
+                                awaitEditingOutlinesMatch: {
+                                    expectedJson: l1FreshJson,
+                                    timeoutMs: 30000
+                                }
                             }
-                        )
-                        .toBe(true);
+                        );
+                        expect(
+                            JSON.stringify(l1Settled.editing),
+                            'multi-target live preview (FG-1): L1 editingFont matches fresh authoritative compile after partial settle + endLivePreview'
+                        ).toBe(l1FreshJson);
+                    }
 
                     snapshot = await checkAll(
                         'after linked live preview multi-target partial settle',
@@ -33727,27 +34131,33 @@ test.describe('cloud collaboration fuzz', () => {
                         iDrift[0],
                         'linked live preview window-closing (FG-1): I a/M1 has zero model-vs-document drift'
                     ).not.toContain('DRIFTED');
-                    await expect
-                        .poll(
-                            async () => {
-                                const compiled =
-                                    await readCompiledOutlines(inviteePage);
-                                return (
-                                    !compiled.error &&
-                                    compiled.editing !== null &&
-                                    compiled.fresh !== null &&
-                                    JSON.stringify(compiled.editing) ===
-                                        JSON.stringify(compiled.fresh)
-                                );
-                            },
+                    // FS-25: compute fresh compile once, then event-wait on
+                    // editingFontCompiled if editing !== fresh.
+                    const iInitialCompiled =
+                        await readCompiledOutlines(inviteePage);
+                    expect(
+                        iInitialCompiled.error,
+                        'linked live preview window-closing (FG-1): I fresh compile succeeded'
+                    ).toBeUndefined();
+                    expect(iInitialCompiled.fresh).not.toBeNull();
+                    const iFreshJson = JSON.stringify(iInitialCompiled.fresh);
+                    if (JSON.stringify(iInitialCompiled.editing) !== iFreshJson) {
+                        const iSettled = await readCompiledOutlines(
+                            inviteePage,
                             {
-                                timeout: 30000,
-                                intervals: [25, 50, 100, 200],
-                                message:
-                                    'linked live preview window-closing (FG-1): I editingFont matches fresh authoritative compile after endFromWindow cleared PREVIEW_OVERLAY'
+                                skipFreshCompile: true,
+                                skipSeedHash: true,
+                                awaitEditingOutlinesMatch: {
+                                    expectedJson: iFreshJson,
+                                    timeoutMs: 30000
+                                }
                             }
-                        )
-                        .toBe(true);
+                        );
+                        expect(
+                            JSON.stringify(iSettled.editing),
+                            'linked live preview window-closing (FG-1): I editingFont matches fresh authoritative compile after endFromWindow cleared PREVIEW_OVERLAY'
+                        ).toBe(iFreshJson);
+                    }
                     await reopenL2();
                     l2Closed = false;
                 } finally {
@@ -33855,13 +34265,7 @@ test.describe('cloud collaboration fuzz', () => {
                             noopState.liveKerningKind,
                             'live kerning preview no-op revert returned liveKerningPreviewState to idle'
                         ).toBe('idle');
-                        const noopCompiled =
-                            await readCompiledOutlines(mainPage);
-                        expect(noopCompiled.error).toBeUndefined();
-                        expect(
-                            JSON.stringify(noopCompiled.editing),
-                            'live kerning preview no-op revert: editingFont matches fresh authoritative compile'
-                        ).toBe(JSON.stringify(noopCompiled.fresh));
+                        // FS-25: checkAll immediately verifies editingFont === fresh.
                         snapshot = await checkAll(
                             'after live kerning preview no-op revert',
                             { convergeTimeout: 90000 }
@@ -33943,6 +34347,76 @@ test.describe('cloud collaboration fuzz', () => {
                             glyph: 'a',
                             master: 'M1'
                         });
+                        // FH-91 (CW-186): mixed glyph outline + kerning-group
+                        // transaction must invalidate overview tile outline for
+                        // `o` on commit and restore it on undo.
+                        {
+                            const beforeDigest = await overviewTileDigest(
+                                mainPage,
+                                ['o'],
+                                FUZZ_COMPARE_LOCATION
+                            );
+                            await mainPage.evaluate(async () => {
+                                const w = window as any;
+                                const bridge = w.patchSyncEngine;
+                                const font = w.currentFontModel;
+                                bridge.beginTransaction(
+                                    'FH-91 CW-186 mixed outline + kerning-group',
+                                    null,
+                                    {
+                                        compileChangeSource: 'kerning-group',
+                                        compileEditType: null
+                                    }
+                                );
+                                try {
+                                    const nd = font
+                                        ?.findGlyph?.('o')
+                                        ?.findDrawingByStationId?.('M1')
+                                        ?.paths?.[0]?.nodes?.[0];
+                                    if (nd) nd.x = (nd.x ?? 0) + 12;
+                                    if (font?.first_kern_groups) {
+                                        font.first_kern_groups['fuzz_cw186'] = [
+                                            'o'
+                                        ];
+                                    }
+                                } finally {
+                                    bridge.endTransaction();
+                                }
+                                await w.fontManager?.workerCacheUpdatePromise;
+                            });
+                            const afterMixedDigest = await overviewTileDigest(
+                                mainPage,
+                                ['o'],
+                                FUZZ_COMPARE_LOCATION
+                            );
+                            expect(
+                                afterMixedDigest.staleNames,
+                                'FH-91 (CW-186): overview tile for o has zero stale names after mixed outline + kerning-group commit'
+                            ).toEqual([]);
+                            expect(
+                                afterMixedDigest.outlinesHash,
+                                'FH-91 (CW-186): overview tile outline hash for o updated after mixed outline + kerning-group commit'
+                            ).not.toBe(beforeDigest.outlinesHash);
+                            await mainPage.evaluate(async () => {
+                                const w = window as any;
+                                await w.patchSyncEngine?.undo?.();
+                                await w.fontManager?.workerCacheUpdatePromise;
+                                await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                            });
+                            const afterUndoDigest = await overviewTileDigest(
+                                mainPage,
+                                ['o'],
+                                FUZZ_COMPARE_LOCATION
+                            );
+                            expect(
+                                afterUndoDigest.staleNames,
+                                'FH-91 (CW-186): overview tile for o has zero stale names after undo'
+                            ).toEqual([]);
+                            expect(
+                                afterUndoDigest.outlinesHash,
+                                'FH-91 (CW-186): overview tile outline hash for o restored after undo'
+                            ).toBe(beforeDigest.outlinesHash);
+                        }
                         snapshot = await checkAll(
                             'after live kerning preview commit',
                             { convergeTimeout: 90000, expectChange: true }

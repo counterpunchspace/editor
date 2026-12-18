@@ -267,6 +267,10 @@ impl<'a> Serialize for TypedGuideSer<'a> {
 
 impl_typed_slice_ser!(TypedGuideSliceSer, babelfont::Guide, TypedGuideSer);
 
+/// CW-191: Internal-only flag bit passed to `TypedLayerSer` to omit `format_specific`
+/// when serializing lightweight glyph snapshots (`get_glyph_light_json_string`).
+const FLAG_OMIT_FORMAT_SPECIFIC: u8 = 1 << 7;
+
 /// Streaming serializer for `babelfont::Layer` preserving lossless key presence
 /// via `json_flags`.
 struct TypedLayerSer<'a>(&'a babelfont::Layer, u8);
@@ -276,11 +280,13 @@ impl<'a> Serialize for TypedLayerSer<'a> {
         use serde::ser::SerializeMap;
         let l = self.0;
         let flags = self.1;
+        let omit_fs = (flags & FLAG_OMIT_FORMAT_SPECIFIC) != 0;
         let emit_anchors = !l.anchors.is_empty() || (flags & FLAG_EMIT_EMPTY_ANCHORS) != 0;
         let emit_guides = !l.guides.is_empty() || (flags & FLAG_EMIT_EMPTY_GUIDES) != 0;
         let emit_smooth = (flags & FLAG_EMIT_SMOOTH_FALSE) != 0;
-        let emit_fs = !babelfont::FormatSpecific::is_empty(&l.format_specific)
-            || (flags & FLAG_EMIT_EMPTY_LAYER_FORMAT_SPECIFIC) != 0;
+        let emit_fs = !omit_fs
+            && (!babelfont::FormatSpecific::is_empty(&l.format_specific)
+                || (flags & FLAG_EMIT_EMPTY_LAYER_FORMAT_SPECIFIC) != 0);
         let mut count = 3; // width, master, shapes
         if l.active {
             count += 1;
@@ -391,13 +397,17 @@ impl<'a> Serialize for TypedLayerSer<'a> {
 
 impl_typed_slice_ser!(TypedLayerSliceSer, babelfont::Layer, u8, TypedLayerSer);
 
-impl Serialize for TypedGlyph {
+struct TypedGlyphSer<'a>(&'a TypedGlyph, bool /* omit_fs */);
+
+impl<'a> Serialize for TypedGlyphSer<'a> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
-        let g = self.glyph.as_ref();
-        let emit_exported = !g.exported || (self.json_flags & FLAG_EMIT_EXPORTED_TRUE) != 0;
+        let tg = self.0;
+        let omit_fs = self.1;
+        let g = tg.glyph.as_ref();
+        let emit_exported = !g.exported || (tg.json_flags & FLAG_EMIT_EXPORTED_TRUE) != 0;
         let mut count = 3 + usize::from(emit_exported); // name, category, layers, [exported]
-        if self.id.is_some() {
+        if tg.id.is_some() {
             count += 1;
         }
         if g.production_name.is_some() {
@@ -412,17 +422,23 @@ impl Serialize for TypedGlyph {
         if !g.component_axes.is_empty() {
             count += 1;
         }
-        let emit_fs = !babelfont::FormatSpecific::is_empty(&g.format_specific)
-            || (self.json_flags & FLAG_EMIT_EMPTY_GLYPH_FORMAT_SPECIFIC) != 0;
+        let emit_fs = !omit_fs
+            && (!babelfont::FormatSpecific::is_empty(&g.format_specific)
+                || (tg.json_flags & FLAG_EMIT_EMPTY_GLYPH_FORMAT_SPECIFIC) != 0);
         if emit_fs {
             count += 1;
         }
-        if let Some(extras) = &self.extras {
+        if let Some(extras) = &tg.extras {
             count += extras.len();
         }
 
+        let layer_flags = if omit_fs {
+            tg.json_flags | FLAG_OMIT_FORMAT_SPECIFIC
+        } else {
+            tg.json_flags
+        };
         let mut map = serializer.serialize_map(Some(count))?;
-        if let Some(id) = &self.id {
+        if let Some(id) = &tg.id {
             map.serialize_entry("id", id)?;
         }
         map.serialize_entry("name", &g.name)?;
@@ -433,7 +449,7 @@ impl Serialize for TypedGlyph {
         if !g.codepoints.is_empty() {
             map.serialize_entry("codepoints", &g.codepoints)?;
         }
-        map.serialize_entry("layers", &TypedLayerSliceSer(&g.layers, self.json_flags))?;
+        map.serialize_entry("layers", &TypedLayerSliceSer(&g.layers, layer_flags))?;
         if emit_exported {
             map.serialize_entry("exported", &g.exported)?;
         }
@@ -446,12 +462,18 @@ impl Serialize for TypedGlyph {
         if emit_fs {
             map.serialize_entry("format_specific", &g.format_specific)?;
         }
-        if let Some(extras) = &self.extras {
+        if let Some(extras) = &tg.extras {
             for (k, v) in extras.iter() {
                 map.serialize_entry(k, v)?;
             }
         }
         map.end()
+    }
+}
+
+impl Serialize for TypedGlyph {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        TypedGlyphSer(self, false).serialize(serializer)
     }
 }
 
@@ -1216,6 +1238,28 @@ impl RustDoc {
         true
     }
 
+    /// CW-196: Shared helper for `strip_glyph_non_compile_format_specific` and
+    /// `prepare_glyph_layer_replace_preserving_compile_keys`.
+    fn strip_typed_slot_non_compile_fs(slot: &mut GlyphSlot, layer_idx: Option<usize>) {
+        if let GlyphSlot::Typed(t) = slot {
+            if let Some(g_mut) = Arc::get_mut(&mut t.glyph) {
+                match layer_idx {
+                    Some(idx) => {
+                        strip_non_compile_fs_in_place(&mut g_mut.layers[idx].format_specific);
+                    }
+                    None => {
+                        strip_non_compile_fs_in_place(&mut g_mut.format_specific);
+                        for l in &mut g_mut.layers {
+                            strip_non_compile_fs_in_place(&mut l.format_specific);
+                        }
+                    }
+                }
+            } else {
+                t.glyph = Arc::new(clone_glyph_stripping_non_compile_fs(&t.glyph, layer_idx));
+            }
+        }
+    }
+
     /// CW-158: Strip ONLY non-compile-relevant `format_specific` keys from `glyphs[glyph_idx]`
     /// (preserving all shapes, `id`, `width`, `master`, and compile-relevant keys) so callers
     /// can publish a valid stripped `Arc<Glyph>` into `SHARED_ACTIVE_FONT` to release old
@@ -1238,16 +1282,7 @@ impl RustDoc {
         }
         let prev_rev = self.revision;
         self.detach_cached_shared_glyph(prev_rev, glyph_idx, true);
-        if let GlyphSlot::Typed(t) = &mut self.glyphs[glyph_idx] {
-            if let Some(g_mut) = Arc::get_mut(&mut t.glyph) {
-                strip_non_compile_fs_in_place(&mut g_mut.format_specific);
-                for l in &mut g_mut.layers {
-                    strip_non_compile_fs_in_place(&mut l.format_specific);
-                }
-            } else {
-                t.glyph = Arc::new(clone_glyph_stripping_non_compile_fs(&t.glyph, None));
-            }
-        }
+        Self::strip_typed_slot_non_compile_fs(&mut self.glyphs[glyph_idx], None);
         self.update_cached_shared_glyph(prev_rev, glyph_idx);
         true
     }
@@ -1277,14 +1312,7 @@ impl RustDoc {
         let prev_rev = self.revision;
         self.detach_cached_shared_glyph(prev_rev, glyph_idx, true);
         if has_non_compile {
-            if let GlyphSlot::Typed(t) = &mut self.glyphs[glyph_idx] {
-                if let Some(g_mut) = Arc::get_mut(&mut t.glyph) {
-                    strip_non_compile_fs_in_place(&mut g_mut.layers[layer_idx].format_specific);
-                } else {
-                    t.glyph =
-                        Arc::new(clone_glyph_stripping_non_compile_fs(&t.glyph, Some(layer_idx)));
-                }
-            }
+            Self::strip_typed_slot_non_compile_fs(&mut self.glyphs[glyph_idx], Some(layer_idx));
         }
         Some((prev_rev, layer_idx, has_non_compile))
     }
@@ -3070,9 +3098,78 @@ impl RustDoc {
         None
     }
 
+    /// CW-191: Serialize `glyphs[glyph_idx]` to JSON omitting both glyph-level
+    /// and layer-level `format_specific` maps while preserving all other fields.
+    pub fn get_glyph_light_json_string(&self, glyph_idx: usize) -> Option<String> {
+        match self.glyphs.get(glyph_idx)? {
+            GlyphSlot::Typed(t) => to_json_string_presized(&TypedGlyphSer(t, true)).ok(),
+            GlyphSlot::Raw(v) => {
+                let Some(obj) = v.as_object() else {
+                    return to_json_string_presized(v.as_ref()).ok();
+                };
+                let mut light = Map::with_capacity(obj.len());
+                for (k, val) in obj {
+                    if k == "format_specific" {
+                        continue;
+                    }
+                    if k == "layers" {
+                        if let Some(layers) = val.as_array() {
+                            let stripped: Vec<Value> = layers
+                                .iter()
+                                .map(|lv| match lv.as_object() {
+                                    Some(lo) => {
+                                        let mut m = Map::with_capacity(lo.len());
+                                        for (lk, lval) in lo {
+                                            if lk != "format_specific" {
+                                                m.insert(lk.clone(), lval.clone());
+                                            }
+                                        }
+                                        Value::Object(m)
+                                    }
+                                    None => lv.clone(),
+                                })
+                                .collect();
+                            light.insert(k.clone(), Value::Array(stripped));
+                            continue;
+                        }
+                    }
+                    light.insert(k.clone(), val.clone());
+                }
+                to_json_string_presized(&Value::Object(light)).ok()
+            }
+        }
+    }
+
     // ========================================================================
     // Hot zero-string integer-indexed accessors (native typed fast path!)
     // ========================================================================
+
+    /// CW-196: Shared raw-layer lookup helper.
+    fn get_raw_layer_ref(&self, glyph_idx: usize, layer_idx: usize) -> Option<&Value> {
+        let GlyphSlot::Raw(g) = self.glyphs.get(glyph_idx)? else {
+            return None;
+        };
+        g.get("layers")?.as_array()?.get(layer_idx)
+    }
+
+    /// CW-196: Shared raw shape nodes slice lookup (supports both flat and `{"Path": ...}`).
+    fn raw_shape_nodes(shape: &Value) -> Option<&Vec<Value>> {
+        shape
+            .get("nodes")
+            .or_else(|| shape.get("Path").and_then(|p| p.get("nodes")))
+            .and_then(Value::as_array)
+    }
+
+    fn raw_shape_nodes_mut(shape: &mut Value) -> Option<&mut Vec<Value>> {
+        if shape.get("nodes").is_some() {
+            shape.get_mut("nodes").and_then(Value::as_array_mut)
+        } else {
+            shape
+                .get_mut("Path")
+                .and_then(|p| p.get_mut("nodes"))
+                .and_then(Value::as_array_mut)
+        }
+    }
 
     pub fn drawing_get_width(&self, glyph_idx: usize, layer_idx: usize) -> f64 {
         match self.glyphs.get(glyph_idx) {
@@ -3082,10 +3179,8 @@ impl RustDoc {
                 .get(layer_idx)
                 .map(|l| l.width as f64)
                 .unwrap_or(f64::NAN),
-            Some(GlyphSlot::Raw(g)) => g
-                .get("layers")
-                .and_then(Value::as_array)
-                .and_then(|a| a.get(layer_idx))
+            Some(GlyphSlot::Raw(_)) => self
+                .get_raw_layer_ref(glyph_idx, layer_idx)
                 .and_then(|l| l.get("width"))
                 .and_then(Value::as_f64)
                 .unwrap_or(f64::NAN),
@@ -3153,12 +3248,7 @@ impl RustDoc {
     }
 
     fn get_raw_shape_ref(&self, glyph_idx: usize, layer_idx: usize, shape_idx: usize) -> Option<&Value> {
-        let GlyphSlot::Raw(g) = self.glyphs.get(glyph_idx)? else {
-            return None;
-        };
-        g.get("layers")?
-            .as_array()?
-            .get(layer_idx)?
+        self.get_raw_layer_ref(glyph_idx, layer_idx)?
             .get("shapes")?
             .as_array()?
             .get(shape_idx)
@@ -3175,15 +3265,11 @@ impl RustDoc {
                 Some(babelfont::Shape::Path(p)) => p.nodes.len() as i32,
                 _ => -1,
             },
-            Some(GlyphSlot::Raw(_)) => {
-                let Some(s) = self.get_raw_shape_ref(glyph_idx, layer_idx, shape_idx) else {
-                    return -1;
-                };
-                let nodes = s
-                    .get("nodes")
-                    .or_else(|| s.get("Path").and_then(|p| p.get("nodes")));
-                nodes.and_then(Value::as_array).map(|a| a.len() as i32).unwrap_or(-1)
-            }
+            Some(GlyphSlot::Raw(_)) => self
+                .get_raw_shape_ref(glyph_idx, layer_idx, shape_idx)
+                .and_then(Self::raw_shape_nodes)
+                .map(|a| a.len() as i32)
+                .unwrap_or(-1),
             None => -1,
         }
     }
@@ -3210,23 +3296,13 @@ impl RustDoc {
                     .unwrap_or(f64::NAN),
                 _ => f64::NAN,
             },
-            Some(GlyphSlot::Raw(_)) => {
-                let Some(s) = self.get_raw_shape_ref(glyph_idx, layer_idx, shape_idx) else {
-                    return f64::NAN;
-                };
-                let Some(nodes) = s
-                    .get("nodes")
-                    .or_else(|| s.get("Path").and_then(|p| p.get("nodes")))
-                    .and_then(Value::as_array)
-                else {
-                    return f64::NAN;
-                };
-                nodes
-                    .get(node_idx)
-                    .and_then(|n| n.get(axis))
-                    .and_then(Value::as_f64)
-                    .unwrap_or(f64::NAN)
-            }
+            Some(GlyphSlot::Raw(_)) => self
+                .get_raw_shape_ref(glyph_idx, layer_idx, shape_idx)
+                .and_then(Self::raw_shape_nodes)
+                .and_then(|nodes| nodes.get(node_idx))
+                .and_then(|n| n.get(axis))
+                .and_then(Value::as_f64)
+                .unwrap_or(f64::NAN),
             None => f64::NAN,
         }
     }
@@ -3306,16 +3382,7 @@ impl RustDoc {
             },
             |g, nx, ny, rev| {
                 let node = Self::get_raw_shape_mut(g, layer_idx, shape_idx)
-                    .and_then(|shape| {
-                        if shape.get("nodes").is_some() {
-                            shape.get_mut("nodes").and_then(Value::as_array_mut)
-                        } else {
-                            shape
-                                .get_mut("Path")
-                                .and_then(|p| p.get_mut("nodes"))
-                                .and_then(Value::as_array_mut)
-                        }
-                    })
+                    .and_then(Self::raw_shape_nodes_mut)
                     .and_then(|a| a.get_mut(node_idx))
                     .and_then(Value::as_object_mut);
                 Self::set_raw_xy_object(node, nx, ny, rev)
@@ -3346,10 +3413,8 @@ impl RustDoc {
                     anchor.y
                 }
             }
-            Some(GlyphSlot::Raw(g)) => g
-                .get("layers")
-                .and_then(Value::as_array)
-                .and_then(|a| a.get(layer_idx))
+            Some(GlyphSlot::Raw(_)) => self
+                .get_raw_layer_ref(glyph_idx, layer_idx)
                 .and_then(|l| l.get("anchors"))
                 .and_then(Value::as_array)
                 .and_then(|a| a.get(anchor_idx))
@@ -5548,6 +5613,11 @@ impl RustDocStore {
         Ok(self.insert_doc(doc))
     }
 
+    pub fn open_value(&mut self, value: Value) -> Result<u32, String> {
+        let doc = RustDoc::from_value(value)?;
+        Ok(self.insert_doc(doc))
+    }
+
     pub fn insert_doc(&mut self, doc: RustDoc) -> u32 {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
@@ -7266,5 +7336,38 @@ mod tests {
         assert!(!doc.delete_path(&bad_del_path));
         let shared3 = doc.to_shared_unified_arc().expect("shared after failed delete");
         assert_eq!(shared3.get_glyph("a").unwrap().name.as_str(), "a");
+    }
+
+    #[test]
+    fn cw191_get_glyph_light_json_omits_format_specific_and_preserves_other_fields() {
+        let font_json = serde_json::json!({
+            "upm": 1000,
+            "masters": [{"id": "M1", "name": {"dflt": "Regular"}, "location": {}}],
+            "glyphs": [{
+                "id": "gid-a",
+                "name": "a",
+                "category": "Base",
+                "codepoints": [97],
+                "format_specific": {"big.glyph.key": "huge-payload"},
+                "layers": [{
+                    "id": "M1",
+                    "width": 500.0,
+                    "master": {"type": "DefaultForMaster", "master": "M1"},
+                    "shapes": [],
+                    "anchors": [{"name": "top", "x": 250.0, "y": 500.0}],
+                    "format_specific": {"big.layer.key": "huge-layer-payload"}
+                }]
+            }]
+        });
+        let doc = RustDoc::from_value(font_json).expect("open doc");
+        let light_str = doc.get_glyph_light_json_string(0).expect("light json");
+        let light: Value = serde_json::from_str(&light_str).expect("valid json");
+        assert_eq!(light["id"], "gid-a");
+        assert_eq!(light["name"], "a");
+        assert_eq!(light["codepoints"], serde_json::json!([97]));
+        assert!(light.get("format_specific").is_none());
+        assert_eq!(light["layers"][0]["width"], 500.0);
+        assert_eq!(light["layers"][0]["anchors"][0]["name"], "top");
+        assert!(light["layers"][0].get("format_specific").is_none());
     }
 }

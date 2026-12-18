@@ -132,10 +132,26 @@ export type BinarySectionKey =
     | 'tables';
 export type BinarySectionHashes = Partial<Record<BinarySectionKey, string>>;
 
+export type BinaryOutlinesDelta = {
+    baseHash: string;
+    removedLocations: string[];
+    locations: Record<
+        string,
+        {
+            isArray: boolean;
+            length?: number;
+            changed: Array<[number, [string, number]]>;
+            removedGids?: number[];
+        }
+    >;
+};
+
 export type ModelGlyphFacts = {
     name: string;
     productionName: string | null;
     category: string;
+    /** FS-23: Non-component glyph cache key for CDP omission. */
+    cacheKey?: string;
     /**
      * A mark of subcategory Nonspacing, stated or (without one) a combining
      * character, as Glyphs' data has it. It compiles without an advance.
@@ -168,6 +184,10 @@ export type RawFacts = {
      * Node reattaches them before `compareBinaryWithModel()`.
      */
     cachedSectionHashes?: BinarySectionHashes;
+    /** FS-24: Incremental outlines delta against `knownSectionHashes.outlines`. */
+    outlinesDelta?: BinaryOutlinesDelta;
+    /** FS-23: Non-component `model.glyphs` entries omitted over CDP. */
+    omittedModelGlyphKeys?: Array<{ index: number; cacheKey: string }>;
     /** Lightweight per-window JS heap & WASM linear memory telemetry (MB). */
     memory?: { heapMb: number; wasmMb: number };
     model: {
@@ -568,6 +588,11 @@ export type CollectBinaryFactsOptions = {
      * `marks`, `kerning`, `tables`) are omitted over CDP.
      */
     knownSectionHashes?: BinarySectionHashes;
+    /**
+     * FS-23: Cache keys of non-component `ModelGlyphFacts` already cached in
+     * Node's 64-entry LRU so unchanged glyphs are omitted over CDP.
+     */
+    knownModelGlyphKeys?: string[];
 };
 
 /**
@@ -631,7 +656,8 @@ export async function collectBinaryFacts(
             onlyStateMachines,
             awaitEditingOutlinesMatch,
             knownBinaryHashes,
-            knownSectionHashes
+            knownSectionHashes,
+            knownModelGlyphKeys
         }) => {
             const w = window as any;
             const readWindowMemoryNow = (): {
@@ -4127,6 +4153,9 @@ export async function collectBinaryFacts(
                         name: String(glyph.name),
                         productionName: glyph.production_name ?? null,
                         category,
+                        ...(glyphCacheKey && !hasComponents
+                            ? { cacheKey: glyphCacheKey }
+                            : {}),
                         nonspacing:
                             category === 'Mark' &&
                             (typeof glyph.format_specific?.subcategory ===
@@ -4193,6 +4222,40 @@ export async function collectBinaryFacts(
                     name: String(instance.name?.dflt ?? ''),
                     location: full(plain(instance.location))
                 }))
+            };
+            const knownModelGlyphKeySet =
+                Array.isArray(knownModelGlyphKeys) &&
+                knownModelGlyphKeys.length > 0
+                    ? new Set(knownModelGlyphKeys)
+                    : null;
+            const buildWireModel = () => {
+                if (!knownModelGlyphKeySet) {
+                    return {
+                        wireModel: model,
+                        omittedModelGlyphKeys: undefined
+                    };
+                }
+                const omitted: Array<{ index: number; cacheKey: string }> = [];
+                const wireGlyphs = model.glyphs.map((g: any, index: number) => {
+                    if (
+                        !g.hasComponents &&
+                        typeof g.cacheKey === 'string' &&
+                        knownModelGlyphKeySet.has(g.cacheKey)
+                    ) {
+                        omitted.push({ index, cacheKey: g.cacheKey });
+                        return null;
+                    }
+                    return g;
+                });
+                return omitted.length > 0
+                    ? {
+                          wireModel: { ...model, glyphs: wireGlyphs },
+                          omittedModelGlyphKeys: omitted
+                      }
+                    : {
+                          wireModel: model,
+                          omittedModelGlyphKeys: undefined
+                      };
             };
 
             // ── Binary ───────────────────────────────────────────────────
@@ -4286,9 +4349,11 @@ export async function collectBinaryFacts(
                     typeof binaryHash === 'string' &&
                     Array.isArray(knownBinaryHashes) &&
                     knownBinaryHashes.includes(binaryHash);
+                const { wireModel, omittedModelGlyphKeys } = buildWireModel();
                 return {
                     binaryHash,
-                    model,
+                    model: wireModel,
+                    ...(omittedModelGlyphKeys ? { omittedModelGlyphKeys } : {}),
                     binary: nodeKnowsBinary
                         ? null
                         : reusedBinaryFromSeedCache,
@@ -5777,13 +5842,128 @@ export async function collectBinaryFacts(
                         }
                     }
                 }
+                let outlinesDelta: BinaryOutlinesDelta | undefined;
+                const prevSentOutlines = w.__fuzzLastSentBinaryOutlines as
+                    | {
+                          hash: string;
+                          outlines: Record<
+                              string,
+                              | Array<[string, number]>
+                              | Record<number, [string, number]>
+                          >;
+                      }
+                    | undefined;
+                if (
+                    !cachedSectionHashes.outlines &&
+                    outlinesCacheKey &&
+                    prevSentOutlines &&
+                    knownSectionHashes?.outlines === prevSentOutlines.hash &&
+                    prevSentOutlines.hash !== outlinesCacheKey
+                ) {
+                    const prevOutlines = prevSentOutlines.outlines;
+                    const removedLocations: string[] = [];
+                    for (const locKey of Object.keys(prevOutlines)) {
+                        if (!(locKey in outlines)) {
+                            removedLocations.push(locKey);
+                        }
+                    }
+                    const deltaLocations: BinaryOutlinesDelta['locations'] = {};
+                    for (const [locKey, curRow] of Object.entries(outlines)) {
+                        const prevRow = prevOutlines[locKey];
+                        if (Array.isArray(curRow)) {
+                            const prevArr = Array.isArray(prevRow)
+                                ? prevRow
+                                : null;
+                            const changed: Array<[number, [string, number]]> =
+                                [];
+                            for (let gid = 0; gid < curRow.length; gid++) {
+                                const curEntry = curRow[gid];
+                                const prevEntry = prevArr?.[gid];
+                                if (
+                                    !prevEntry ||
+                                    prevEntry[0] !== curEntry[0] ||
+                                    prevEntry[1] !== curEntry[1]
+                                ) {
+                                    changed.push([gid, curEntry]);
+                                }
+                            }
+                            if (
+                                !prevArr ||
+                                prevArr.length !== curRow.length ||
+                                changed.length > 0
+                            ) {
+                                deltaLocations[locKey] = {
+                                    isArray: true,
+                                    length: curRow.length,
+                                    changed
+                                };
+                            }
+                        } else {
+                            const prevRec =
+                                prevRow && !Array.isArray(prevRow)
+                                    ? prevRow
+                                    : null;
+                            const changed: Array<[number, [string, number]]> =
+                                [];
+                            const removedGids: number[] = [];
+                            for (const [gidStr, curEntry] of Object.entries(
+                                curRow
+                            )) {
+                                const gid = Number(gidStr);
+                                const prevEntry = prevRec?.[gid];
+                                if (
+                                    !prevEntry ||
+                                    prevEntry[0] !== curEntry[0] ||
+                                    prevEntry[1] !== curEntry[1]
+                                ) {
+                                    changed.push([gid, curEntry]);
+                                }
+                            }
+                            if (prevRec) {
+                                for (const gidStr of Object.keys(prevRec)) {
+                                    if (!(gidStr in curRow)) {
+                                        removedGids.push(Number(gidStr));
+                                    }
+                                }
+                            }
+                            if (
+                                !prevRec ||
+                                changed.length > 0 ||
+                                removedGids.length > 0
+                            ) {
+                                deltaLocations[locKey] = {
+                                    isArray: false,
+                                    changed,
+                                    ...(removedGids.length > 0
+                                        ? { removedGids }
+                                        : {})
+                                };
+                            }
+                        }
+                    }
+                    delete wireBinary.outlines;
+                    outlinesDelta = {
+                        baseHash: prevSentOutlines.hash,
+                        removedLocations,
+                        locations: deltaLocations
+                    };
+                }
+                if (outlinesCacheKey) {
+                    w.__fuzzLastSentBinaryOutlines = {
+                        hash: outlinesCacheKey,
+                        outlines
+                    };
+                }
+                const { wireModel, omittedModelGlyphKeys } = buildWireModel();
                 const tiles = await tilesPromise;
                 return {
                     binaryHash,
                     sectionHashes,
                     ...(hasCachedSections ? { cachedSectionHashes } : {}),
+                    ...(outlinesDelta ? { outlinesDelta } : {}),
+                    ...(omittedModelGlyphKeys ? { omittedModelGlyphKeys } : {}),
                     memory: readWindowMemoryNow(),
-                    model,
+                    model: wireModel,
                     binary: wireBinary as typeof extractedBinary,
                     ...(compiledOutlines ? { compiledOutlines } : {}),
                     ...(composites ? { composites } : {}),
@@ -5860,7 +6040,8 @@ export async function collectBinaryFacts(
             awaitEditingOutlinesMatch:
                 options?.awaitEditingOutlinesMatch ?? null,
             knownBinaryHashes: options?.knownBinaryHashes ?? null,
-            knownSectionHashes: options?.knownSectionHashes ?? null
+            knownSectionHashes: options?.knownSectionHashes ?? null,
+            knownModelGlyphKeys: options?.knownModelGlyphKeys ?? null
         }
     ) as Promise<RawFacts>;
 }

@@ -292,6 +292,8 @@ class CloudSession:
             assert res is not None
             raw, _headers = res
             got, got_receipts, deferred = parse_cpk1_pack_with_receipts(raw)
+            if deferred and not got and len(deferred) >= len(batch):
+                raise RuntimeError("Counterpunch collab pack hydrate made no progress")
             collected.update(got)
             receipts.update(got_receipts)
             if deferred:

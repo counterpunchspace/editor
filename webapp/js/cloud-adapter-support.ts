@@ -1599,7 +1599,7 @@ export async function catchUpCloudDocument(options: {
         const bytes = new Uint8Array(await response.arrayBuffer());
         throwIfAborted(options.signal);
         const ok = applyCatchUpBytes(bytes, through !== null);
-        if (bytes.byteLength && through !== null) {
+        if (ok && bytes.byteLength && through !== null) {
             // The state is the checkpoint folded with the live tail through
             // this log id; later catch-ups start after it.
             advanceLogCursor(through);
@@ -1807,7 +1807,9 @@ export async function catchUpCloudDocument(options: {
                 : false;
             // Everything through the tail’s high-water log id is now in the
             // document; a retry or the next catch-up starts after it.
-            advanceLogCursor(tailHighWater);
+            if (applied && Number.isInteger(tailHighWater)) {
+                advanceLogCursor(tailHighWater);
+            }
             if (updatesToApply.some((part) => part.byteLength)) {
                 // Main keeps these parts even when the revision is not there
                 // yet or it had them already; its linked windows may not.

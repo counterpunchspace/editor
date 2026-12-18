@@ -158,28 +158,16 @@ export {
     decodeBase64UrlJson,
     extractRoleFromRoomToken,
     normalizeCloudComponentTransform,
-    formatCloudDebugTimestamp,
     formatCloudByteCount,
     describeCloudStoredPiece,
-    worstCloudPieceSizeReport,
-    cloudPieceSizeWarningState,
-    glyphNameForCloudDocument,
-    escapeCloudTooltipText,
     formatCloudStatusTooltipHtml,
     validateCloudExportForFontOpen,
     glyphIdsFromCoreJson,
     catalogEntriesFromCoreJson,
-    getCloudFontJsonFromBridge,
-    assertCloudBridgeStateCanBeSaved,
     estimateCloudTransferTimeoutMs,
-    cloneEncodedShards,
-    encodedShardByteLength,
     flushPendingCloudSaveMutations,
-    waitForCloudSaveBridge,
     captureCloudSaveSeedState,
-    recaptureCloudSaveSeedIfBridgeChanged,
-    waitForCloudSaveReady,
-    EMPTY_CLOUD_LIVE_SHARD_STATS
+    recaptureCloudSaveSeedIfBridgeChanged
 } from './cloud-plugin-support';
 
 export type {
