@@ -5491,11 +5491,33 @@ fn get_ordered_map_entries<T: ReadTxn>(
 
 /// CW-87: Populate a `babelfont::FormatSpecific` directly from a `yrs::MapRef`
 /// without building an intermediate `serde_json::Map`.
+/// CW-229d: Minimum key count in a glyph or layer `format_specific` map before
+/// offloading non-compile keys to `YRS_FS_BACKING`. Normal glyphs (<= 32 user/plugin
+/// keys) retain all keys in `DOC_STORE` and `SHARED_ACTIVE_FONT` so worker exports
+/// (`export_cached_font_as_babelfont_json`) remain 100% lossless, while bloated
+/// metadata blobs (> 32 keys, e.g. 600+ parted fuzz keys) stay single-copy in
+/// `YRS_DOC_ARENA`.
+pub const YRS_FS_BACKING_MIN_KEYS: usize = 32;
+
 pub fn from_ymap_to_format_specific<T: ReadTxn>(
     txn: &T,
     m: &yrs::MapRef,
 ) -> babelfont::FormatSpecific {
     from_ymap_to_format_specific_filtered(txn, m, |_| true)
+}
+
+/// CW-229d: Read all keys when `m.len(txn) <= YRS_FS_BACKING_MIN_KEYS`, or only
+/// compile-relevant keys when `m.len(txn) > YRS_FS_BACKING_MIN_KEYS` (returning
+/// `true` in the second tuple element when non-compile keys were offloaded).
+pub fn from_ymap_to_format_specific_or_compile_if_large<T: ReadTxn>(
+    txn: &T,
+    m: &yrs::MapRef,
+) -> (babelfont::FormatSpecific, bool) {
+    if (m.len(txn) as usize) > YRS_FS_BACKING_MIN_KEYS {
+        (from_ymap_to_compile_format_specific(txn, m), true)
+    } else {
+        (from_ymap_to_format_specific(txn, m), false)
+    }
 }
 
 /// CW-229: Read only compile-relevant keys from a `format_specific` Y.Map so
@@ -5997,6 +6019,83 @@ pub fn read_yglyph_format_specific<T: ReadTxn>(
     Vec<Option<babelfont::FormatSpecific>>,
 ) {
     read_yglyph_format_specific_filtered(txn, glyph_map, layer_ids, |_| true)
+}
+
+/// CW-229d: Read glyph & layer `format_specific` maps, retaining all keys when
+/// a map has `<= YRS_FS_BACKING_MIN_KEYS` entries and filtering to compile-relevant
+/// keys only when a map exceeds `YRS_FS_BACKING_MIN_KEYS`. Returns
+/// `(glyph_fs, layer_fs, glyph_offloaded, offloaded_layer_ids)`.
+pub fn read_yglyph_format_specific_with_offload_flags<T: ReadTxn>(
+    txn: &T,
+    glyph_map: &yrs::MapRef,
+    layer_ids: &[String],
+) -> (
+    Option<babelfont::FormatSpecific>,
+    Vec<Option<babelfont::FormatSpecific>>,
+    bool,
+    Vec<String>,
+) {
+    let (glyph_fs, glyph_offloaded) = match glyph_map.get(txn, DRAWING_FORMAT_SPECIFIC_KEY) {
+        Some(Value::YMap(fs_map)) => {
+            let (fs, offloaded) = from_ymap_to_format_specific_or_compile_if_large(txn, &fs_map);
+            (Some(fs), offloaded)
+        }
+        Some(Value::Any(Any::Map(any_map))) => {
+            if any_map.len() > YRS_FS_BACKING_MIN_KEYS {
+                (
+                    Some(any_map_to_format_specific_filtered(
+                        &any_map,
+                        crate::compile::is_compile_relevant_glyph_or_layer_fs_key,
+                    )),
+                    true,
+                )
+            } else {
+                (
+                    Some(any_map_to_format_specific_filtered(&any_map, |_| true)),
+                    false,
+                )
+            }
+        }
+        _ => (None, false),
+    };
+    let mut layer_fs = Vec::with_capacity(layer_ids.len());
+    let mut offloaded_layer_ids = Vec::new();
+    if let Some(Value::YMap(drawings_map)) = glyph_map.get(txn, "layers") {
+        for drawing_id in layer_ids {
+            let (l_fs, l_offloaded) = match drawings_map.get(txn, drawing_id.as_str()) {
+                Some(Value::YMap(dm)) => match dm.get(txn, DRAWING_FORMAT_SPECIFIC_KEY) {
+                    Some(Value::YMap(fs_map)) => {
+                        let (fs, offloaded) =
+                            from_ymap_to_format_specific_or_compile_if_large(txn, &fs_map);
+                        (Some(fs), offloaded)
+                    }
+                    Some(Value::Any(Any::Map(any_map))) => {
+                        if any_map.len() > YRS_FS_BACKING_MIN_KEYS {
+                            (
+                                Some(any_map_to_format_specific_filtered(
+                                    &any_map,
+                                    crate::compile::is_compile_relevant_glyph_or_layer_fs_key,
+                                )),
+                                true,
+                            )
+                        } else {
+                            (
+                                Some(any_map_to_format_specific_filtered(&any_map, |_| true)),
+                                false,
+                            )
+                        }
+                    }
+                    _ => (None, false),
+                },
+                _ => (None, false),
+            };
+            if l_offloaded {
+                offloaded_layer_ids.push(drawing_id.clone());
+            }
+            layer_fs.push(l_fs);
+        }
+    }
+    (glyph_fs, layer_fs, glyph_offloaded, offloaded_layer_ids)
 }
 
 /// CW-229: Filtered variant of `read_yglyph_format_specific` retaining only

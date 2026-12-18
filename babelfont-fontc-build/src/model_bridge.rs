@@ -3702,15 +3702,22 @@ pub fn yrs_glyph_doc_to_rust_doc(
     if !ok {
         return Ok(false);
     }
+    let mut glyph_offloaded = false;
+    let mut offloaded_layer_ids: Vec<String> = Vec::new();
     if needs_phase2 {
-        // CW-229: Retain ONLY compile-relevant `format_specific` keys in DOC_STORE
-        // and SHARED_ACTIVE_FONT; non-compile keys stay authoritative in YRS_DOC_ARENA
-        // and are served transparently through `YRS_FS_BACKING`.
-        let (glyph_fs, layer_fs) = with_yrs_glyph_map(yrs_handle, |txn, glyph_map| {
-            Ok(counterpunch_core::ydoc_read::read_yglyph_compile_format_specific(
-                txn, glyph_map, &layer_ids,
-            ))
-        })?;
+        // CW-229 / CW-229d: Retain all `format_specific` keys when a map has
+        // `<= YRS_FS_BACKING_MIN_KEYS` entries (lossless worker exports); offload
+        // non-compile keys to `YRS_FS_BACKING` only for large maps (> 32 keys).
+        let (glyph_fs, layer_fs, g_offloaded, l_offloaded) =
+            with_yrs_glyph_map(yrs_handle, |txn, glyph_map| {
+                Ok(
+                    counterpunch_core::ydoc_read::read_yglyph_format_specific_with_offload_flags(
+                        txn, glyph_map, &layer_ids,
+                    ),
+                )
+            })?;
+        glyph_offloaded = g_offloaded;
+        offloaded_layer_ids = l_offloaded;
         let _ = with_doc_mut_result(doc_handle, || (), |doc| {
             doc.attach_glyph_format_specific(glyph_idx, glyph_fs, layer_fs);
             Ok(())
@@ -3724,16 +3731,20 @@ pub fn yrs_glyph_doc_to_rust_doc(
                     map.remove(&(doc_handle, prev.to_string()));
                 }
             }
-            map.insert(
-                (doc_handle, new_name),
-                YrsFsBackingEntry {
-                    yrs_handle,
-                    glyph_backed: true,
-                    all_layers_backed: true,
-                    backed_layers: HashSet::new(),
-                    detached_layers: HashSet::new(),
-                },
-            );
+            if glyph_offloaded || !offloaded_layer_ids.is_empty() {
+                map.insert(
+                    (doc_handle, new_name),
+                    YrsFsBackingEntry {
+                        yrs_handle,
+                        glyph_backed: glyph_offloaded,
+                        all_layers_backed: false,
+                        backed_layers: offloaded_layer_ids.into_iter().collect(),
+                        detached_layers: HashSet::new(),
+                    },
+                );
+            } else {
+                map.remove(&(doc_handle, new_name));
+            }
         });
     }
     // CW-158: Always publish the final complete `Arc<Glyph>` into `SHARED_ACTIVE_FONT`
@@ -3810,17 +3821,19 @@ fn yrs_drawing_to_rust_doc_str(
     } else {
         false
     };
-    let layer_fs = if let Some(fs_map) = fs_ymap {
-        // CW-229: Retain ONLY compile-relevant keys in DOC_STORE; non-compile keys
-        // remain authoritative in YRS_DOC_ARENA via `YRS_FS_BACKING`.
+    let (layer_fs, layer_offloaded) = if let Some(fs_map) = fs_ymap {
+        // CW-229 / CW-229d: Retain all keys when `<= YRS_FS_BACKING_MIN_KEYS`;
+        // offload non-compile keys to `YRS_FS_BACKING` only when `> 32` keys.
         with_yrs_doc_str(yrs_handle, |doc| {
             let txn = doc.transact();
-            Ok(Some(
-                counterpunch_core::ydoc_read::from_ymap_to_compile_format_specific(&txn, &fs_map),
-            ))
+            let (fs, offloaded) =
+                counterpunch_core::ydoc_read::from_ymap_to_format_specific_or_compile_if_large(
+                    &txn, &fs_map,
+                );
+            Ok((Some(fs), offloaded))
         })?
     } else {
-        None
+        (None, false)
     };
     let ok = with_doc_mut(doc_handle, |doc| {
         doc.finish_glyph_layer_replace(
@@ -3837,26 +3850,33 @@ fn yrs_drawing_to_rust_doc_str(
         if let Some((gname, _)) = doc_glyph_and_layer_identity(doc_handle, glyph_idx, None) {
             YRS_FS_BACKING.with(|cell| {
                 let mut map = cell.borrow_mut();
-                match map.get_mut(&(doc_handle, gname.clone())) {
-                    Some(entry) if entry.yrs_handle == yrs_handle => {
-                        entry.detached_layers.remove(drawing_id);
-                        if !entry.all_layers_backed {
-                            entry.backed_layers.insert(drawing_id.to_string());
+                if layer_offloaded {
+                    match map.get_mut(&(doc_handle, gname.clone())) {
+                        Some(entry) if entry.yrs_handle == yrs_handle => {
+                            entry.detached_layers.remove(drawing_id);
+                            if !entry.all_layers_backed {
+                                entry.backed_layers.insert(drawing_id.to_string());
+                            }
+                        }
+                        _ => {
+                            let mut backed = HashSet::new();
+                            backed.insert(drawing_id.to_string());
+                            map.insert(
+                                (doc_handle, gname),
+                                YrsFsBackingEntry {
+                                    yrs_handle,
+                                    glyph_backed: false,
+                                    all_layers_backed: false,
+                                    backed_layers: backed,
+                                    detached_layers: HashSet::new(),
+                                },
+                            );
                         }
                     }
-                    _ => {
-                        let mut backed = HashSet::new();
-                        backed.insert(drawing_id.to_string());
-                        map.insert(
-                            (doc_handle, gname),
-                            YrsFsBackingEntry {
-                                yrs_handle,
-                                glyph_backed: false,
-                                all_layers_backed: false,
-                                backed_layers: backed,
-                                detached_layers: HashSet::new(),
-                            },
-                        );
+                } else if let Some(entry) = map.get_mut(&(doc_handle, gname.clone())) {
+                    entry.detach_layer(drawing_id);
+                    if entry.is_empty() {
+                        map.remove(&(doc_handle, gname));
                     }
                 }
             });
@@ -5361,6 +5381,10 @@ mod ct4_yrs_ref_tests {
             gmap.insert(&mut txn, "exported", true);
             let gfs = gmap.insert(&mut txn, "format_specific", yrs::MapPrelim::<yrs::Any>::new());
             gfs.insert(&mut txn, "metric_left", "=n");
+            // > YRS_FS_BACKING_MIN_KEYS (32) keys triggers offloading on glyph `format_specific`.
+            for i in 0..=counterpunch_core::ydoc_read::YRS_FS_BACKING_MIN_KEYS {
+                gfs.insert(&mut txn, format!("fuzzParted.g{i}"), format!("gval-{i}"));
+            }
             gfs.insert(&mut txn, "fuzzParted.big", "huge-glyph-payload");
             let layers = gmap.insert(&mut txn, "layers", yrs::MapPrelim::<yrs::Any>::new());
             let _order = gmap.insert(
@@ -5376,6 +5400,9 @@ mod ct4_yrs_ref_tests {
             mref.insert(&mut txn, "master", "M1");
             let lfs = lmap.insert(&mut txn, "format_specific", yrs::MapPrelim::<yrs::Any>::new());
             lfs.insert(&mut txn, "com.schriftgestalt.Glyphs.metricLeft", "=+10");
+            for i in 0..=counterpunch_core::ydoc_read::YRS_FS_BACKING_MIN_KEYS {
+                lfs.insert(&mut txn, format!("fuzzParted.l{i}"), format!("lval-{i}"));
+            }
             lfs.insert(&mut txn, "fuzzParted.layerBlob", "huge-layer-payload");
             lfs.insert(&mut txn, "fuzzParted.sibling", "keep-me");
             Ok(())
@@ -5494,7 +5521,14 @@ mod ct4_yrs_ref_tests {
             mref.insert(&mut txn, "type", "DefaultForMaster");
             mref.insert(&mut txn, "master", "M1");
             let lfs = lmap.insert(&mut txn, "format_specific", yrs::MapPrelim::<yrs::Any>::new());
-            lfs.insert(&mut txn, "com.counterpunch.fuzzParted.0", "payload-0");
+            // > 32 keys triggers offloading to `YRS_FS_BACKING`.
+            for i in 0..=counterpunch_core::ydoc_read::YRS_FS_BACKING_MIN_KEYS {
+                lfs.insert(
+                    &mut txn,
+                    format!("com.counterpunch.fuzzParted.{i}"),
+                    format!("payload-{i}"),
+                );
+            }
             lfs.insert(&mut txn, "com.counterpunch.fuzzParted.num", 42.0);
             lfs.insert(&mut txn, "com.counterpunch.fuzzParted.boolTrue", true);
             lfs.insert(&mut txn, "com.counterpunch.fuzzParted.boolFalse", false);
@@ -5601,6 +5635,77 @@ mod ct4_yrs_ref_tests {
             doc_get_str_inner(doc_handle, &p_str).as_deref(),
             Some("payload-0")
         );
+        assert!(doc_close(doc_handle));
+    }
+
+    #[test]
+    fn cw229d_small_format_specific_retained_directly_in_doc_store_for_lossless_worker_export() {
+        let initial_font = serde_json::json!({
+            "upm": 1000,
+            "masters": [{"id": "M1", "name": {"dflt": "Regular"}, "location": {}}],
+            "glyphs": [{
+                "name": "a",
+                "category": "Base",
+                "exported": true,
+                "layers": [{
+                    "id": "M1",
+                    "width": 500.0,
+                    "master": {"type": "DefaultForMaster", "master": "M1"},
+                    "shapes": []
+                }]
+            }]
+        });
+        let doc_handle = doc_open_json(initial_font.to_string()).unwrap();
+
+        let yrs_handle = yrs_doc_create(None, false);
+        with_yrs_doc_str(yrs_handle, |ydoc| {
+            let gmap = ydoc.get_or_insert_map("glyph");
+            let mut txn = ydoc.transact_mut();
+            gmap.insert(&mut txn, "name", "a");
+            gmap.insert(&mut txn, "category", "Base");
+            gmap.insert(&mut txn, "exported", true);
+            let gfs = gmap.insert(&mut txn, "format_specific", yrs::MapPrelim::<yrs::Any>::new());
+            gfs.insert(&mut txn, "com.counterpunch.cw138-glyph", "glyph-meta");
+            let layers = gmap.insert(&mut txn, "layers", yrs::MapPrelim::<yrs::Any>::new());
+            let _order = gmap.insert(&mut txn, "layerOrder", yrs::ArrayPrelim::from(vec!["M1"]));
+            let lmap = layers.insert(&mut txn, "M1", yrs::MapPrelim::<yrs::Any>::new());
+            lmap.insert(&mut txn, "id", "M1");
+            lmap.insert(&mut txn, "width", 500.0);
+            let mref = lmap.insert(&mut txn, "master", yrs::MapPrelim::<yrs::Any>::new());
+            mref.insert(&mut txn, "type", "DefaultForMaster");
+            mref.insert(&mut txn, "master", "M1");
+            let lfs = lmap.insert(&mut txn, "format_specific", yrs::MapPrelim::<yrs::Any>::new());
+            lfs.insert(&mut txn, "com.counterpunch.cw138-layer", "layer-meta");
+            Ok(())
+        })
+        .unwrap();
+
+        assert!(yrs_glyph_doc_to_rust_doc(yrs_handle, doc_handle, 0).unwrap());
+
+        // <= 32 keys must NOT offload to YRS_FS_BACKING and MUST remain directly in DOC_STORE.
+        assert!(!doc_has_any_yrs_fs_backing(doc_handle));
+        with_doc(doc_handle, |doc| {
+            let counterpunch_core::doc_store::GlyphSlot::Typed(t) = &doc.glyphs[0] else {
+                panic!("expected Typed glyph");
+            };
+            assert_eq!(
+                t.glyph
+                    .format_specific
+                    .get("com.counterpunch.cw138-glyph")
+                    .and_then(serde_json::Value::as_str),
+                Some("glyph-meta")
+            );
+            assert_eq!(
+                t.glyph.layers[0]
+                    .format_specific
+                    .get("com.counterpunch.cw138-layer")
+                    .and_then(serde_json::Value::as_str),
+                Some("layer-meta")
+            );
+        })
+        .unwrap();
+
+        assert!(yrs_doc_destroy(yrs_handle));
         assert!(doc_close(doc_handle));
     }
 }
