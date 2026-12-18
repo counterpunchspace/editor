@@ -22570,7 +22570,13 @@ test.describe('cloud collaboration fuzz', () => {
                               ) ?? null
                             : null;
                         if (aM1 && typeof origAWidth === 'number') {
-                            aM1.width = origAWidth + 19;
+                            const prevSyncing = bridge._isSyncing;
+                            bridge._isSyncing = true;
+                            try {
+                                aM1.width = origAWidth + 19;
+                            } finally {
+                                bridge._isSyncing = prevSyncing;
+                            }
                         }
                         const restoreTargets = evictedName
                             ? [evictedName, 'a']
