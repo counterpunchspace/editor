@@ -127,6 +127,26 @@ pub struct PenEvalOutput {
     pub preview: Option<PenEvaluatedHandle>,
 }
 
+/// CW-199: Sanitize non-finite floats (NaN/Inf) before clamping/arithmetic.
+#[inline]
+fn sanitize_finite(v: f64, fallback: f64) -> f64 {
+    if v.is_finite() {
+        v
+    } else {
+        fallback
+    }
+}
+
+/// CW-199: Clamp pen tension safely (non-finite inputs fall back to `1.0`).
+#[inline]
+fn clamp_pen_tension(v: f64) -> f64 {
+    if v.is_finite() {
+        v.clamp(MIN_PEN_TENSION, MAX_PEN_TENSION)
+    } else {
+        1.0
+    }
+}
+
 fn is_off_curve(nodetype: &str) -> bool {
     nodetype == "OffCurve" || nodetype == "o"
 }
@@ -152,9 +172,9 @@ fn parse_skeleton_segments_with_smooth(
         return Vec::new();
     }
 
-    let mut segs = Vec::new();
     let num_on = on_curve_indices.len();
     let seg_count = if closed { num_on } else { num_on - 1 };
+    let mut segs = Vec::with_capacity(seg_count);
 
     for k in 0..seg_count {
         let start_idx = on_curve_indices[k];
@@ -162,24 +182,27 @@ fn parse_skeleton_segments_with_smooth(
         let p0 = Point::new(nodes[start_idx].x, nodes[start_idx].y);
         let p_end = Point::new(nodes[end_idx].x, nodes[end_idx].y);
 
-        let mut offs = Vec::new();
+        // CW-200: Track first/last off-curve on the stack (zero heap `Vec` per segment).
+        let mut first_off: Option<Point> = None;
+        let mut last_off: Option<Point> = None;
+        let mut off_count: usize = 0;
         let mut cur = (start_idx + 1) % n;
         while cur != end_idx {
             if is_off_curve(&nodes[cur].nodetype) {
-                offs.push(Point::new(nodes[cur].x, nodes[cur].y));
+                let pt = Point::new(nodes[cur].x, nodes[cur].y);
+                if first_off.is_none() {
+                    first_off = Some(pt);
+                }
+                last_off = Some(pt);
+                off_count += 1;
             }
             cur = (cur + 1) % n;
         }
 
-        let seg = match offs.len() {
+        let seg = match off_count {
             0 => PathSeg::Line(Line::new(p0, p_end)),
-            1 => PathSeg::Quad(QuadBez::new(p0, offs[0], p_end)),
-            2 => PathSeg::Cubic(CubicBez::new(p0, offs[0], offs[1], p_end)),
-            _ => {
-                let first = offs[0];
-                let last = *offs.last().unwrap();
-                PathSeg::Cubic(CubicBez::new(p0, first, last, p_end))
-            }
+            1 => PathSeg::Quad(QuadBez::new(p0, first_off.unwrap(), p_end)),
+            _ => PathSeg::Cubic(CubicBez::new(p0, first_off.unwrap(), last_off.unwrap(), p_end)),
         };
         segs.push((seg, nodes[end_idx].smooth));
     }
@@ -234,7 +257,7 @@ impl SegLut {
     }
 
     fn s_of_t(&self, t: f64) -> f64 {
-        let tc = t.clamp(0.0, 1.0);
+        let tc = sanitize_finite(t, 0.0).clamp(0.0, 1.0);
         let scaled = tc * LUT_STEPS as f64;
         let idx = (scaled.floor() as usize).min(LUT_STEPS - 1);
         let frac = scaled - idx as f64;
@@ -341,15 +364,14 @@ impl PenProfile {
                     s = 0.0;
                 }
             }
-            let angle_rad = p
-                .angle_deg
+            let angle_rad = sanitize_finite(p.angle_deg, 0.0)
                 .clamp(-MAX_PEN_ANGLE_DEG, MAX_PEN_ANGLE_DEG)
                 .to_radians();
             let cos_a = angle_rad.cos().max(0.1);
             pts.push(SortedPenPoint {
                 s,
-                w_l_perp: p.left_width.max(0.0) * cos_a,
-                w_r_perp: p.right_width.max(0.0) * cos_a,
+                w_l_perp: sanitize_finite(p.left_width, 0.0).max(0.0) * cos_a,
+                w_r_perp: sanitize_finite(p.right_width, 0.0).max(0.0) * cos_a,
                 angle_rad,
             });
         }
@@ -377,9 +399,9 @@ impl PenProfile {
 
         Self {
             points: deduped,
-            total_len: total_len.max(1e-6),
+            total_len: sanitize_finite(total_len, 0.0).max(1e-6),
             closed,
-            default_half: (default_width.max(0.0)) * 0.5,
+            default_half: sanitize_finite(default_width, 0.0).max(0.0) * 0.5,
         }
     }
 
@@ -574,13 +596,31 @@ fn natural_terminal_tangent(
 /// - **Zero `1/B1(u)` singularity:** `det >= lambda^2 > 0` everywhere.
 /// - **Zero snap-back:** smoothly clamps onto the convex boundary when dragged past it.
 /// - **Unified for 1..N free pen points** on the same segment.
+/// CW-205: Shared tangent-triangle convexity bound for cubic handle lengths.
+fn tangent_triangle_max_handles(dq: Vec2, t0: Vec2, t1: Vec2, tri_cap: f64) -> (f64, f64) {
+    let chord = dq.hypot();
+    let det_tri = t0.x * t1.y - t0.y * t1.x;
+    if det_tri.abs() > 1e-4 {
+        let s_int = (dq.x * t1.y - dq.y * t1.x) / det_tri;
+        let r_int = (t0.x * dq.y - t0.y * dq.x) / det_tri;
+        if s_int > 4.0 && r_int > 4.0 {
+            return (
+                (tri_cap * s_int).min(chord * 1.15),
+                (tri_cap * r_int).min(chord * 1.15),
+            );
+        }
+    }
+    (chord * 1.15, chord * 1.15)
+}
+
 fn pull_single_cubic_regularized(
     base_c: CubicBez,
     t0: Vec2,
     t1: Vec2,
-    targets: &[(f64, Point)],
+    free_pts: &[(f64, Point, Point)],
+    is_left: bool,
 ) -> CubicBez {
-    if targets.is_empty() {
+    if free_pts.is_empty() {
         return base_c;
     }
     let q0 = base_c.p0;
@@ -595,18 +635,7 @@ fn pull_single_cubic_regularized(
     let len1_base = (q3 - base_c.p2).hypot();
 
     // Tangent triangle convexity bound (0.88 cap prevents inflections and k_in collapse)
-    let det_tri = t0.x * t1.y - t0.y * t1.x;
-    let (max_len0, max_len1) = if det_tri.abs() > 1e-4 {
-        let s_int = (dq.x * t1.y - dq.y * t1.x) / det_tri;
-        let r_int = (t0.x * dq.y - t0.y * dq.x) / det_tri;
-        if s_int > 4.0 && r_int > 4.0 {
-            ((0.88 * s_int).min(chord * 1.15), (0.88 * r_int).min(chord * 1.15))
-        } else {
-            (chord * 1.15, chord * 1.15)
-        }
-    } else {
-        (chord * 1.15, chord * 1.15)
-    };
+    let (max_len0, max_len1) = tangent_triangle_max_handles(dq, t0, t1, 0.88);
 
     const LAMBDA: f64 = 0.006;
     let mut m11 = LAMBDA;
@@ -615,10 +644,11 @@ fn pull_single_cubic_regularized(
     let mut r1 = 0.0;
     let mut r2 = 0.0;
 
-    for &(u_raw, target) in targets {
+    for &(u_raw, l_pt, r_pt) in free_pts {
+        let target = if is_left { l_pt } else { r_pt };
         // Find nearest parameter `u` on `base_c` so parameter-speed mismatch along the
         // tangent is never mistaken for geometric error from the curve.
-        let mut u = u_raw.clamp(0.0, 1.0);
+        let mut u = sanitize_finite(u_raw, 0.5).clamp(0.0, 1.0);
         let mut best_d2 = base_c.eval(u).distance_squared(target);
         for i in 1..32 {
             let cand_u = i as f64 / 32.0;
@@ -647,15 +677,26 @@ fn pull_single_cubic_regularized(
         r2 += weight * a2.dot(err);
     }
 
+    if r1 == 0.0 && r2 == 0.0 {
+        return base_c;
+    }
     let det = m11 * m22 - m12 * m12;
     if det.abs() < 1e-12 {
         return base_c;
     }
     let d0 = (r1 * m22 - r2 * m12) / det;
     let d1 = (m11 * r2 - m12 * r1) / det;
+    if d0.abs() < 1e-9 && d1.abs() < 1e-9 {
+        return base_c;
+    }
 
-    let len0 = (len0_base + d0).clamp(4.0, max_len0.max(4.0));
-    let len1 = (len1_base + d1).clamp(4.0, max_len1.max(4.0));
+    // CW-198: Preserve exact identity at zero pull and never inflate short chords past `chord`.
+    let min_len0 = len0_base.min(4.0).min(chord * 0.25);
+    let min_len1 = len1_base.min(4.0).min(chord * 0.25);
+    let hi0 = max_len0.max(len0_base).max(min_len0);
+    let hi1 = max_len1.max(len1_base).max(min_len1);
+    let len0 = (len0_base + d0).clamp(min_len0, hi0);
+    let len1 = (len1_base + d1).clamp(min_len1, hi1);
     CubicBez::new(q0, q0 + t0 * len0, q3 - t1 * len1, q3)
 }
 
@@ -673,8 +714,8 @@ fn apply_tension_to_cubic(
     tension_in: f64,
     is_left: bool,
 ) -> CubicBez {
-    let t_out = tension_out.clamp(MIN_PEN_TENSION, MAX_PEN_TENSION);
-    let t_in = tension_in.clamp(MIN_PEN_TENSION, MAX_PEN_TENSION);
+    let t_out = clamp_pen_tension(tension_out);
+    let t_in = clamp_pen_tension(tension_in);
     if (t_out - 1.0).abs() < 1e-4 && (t_in - 1.0).abs() < 1e-4 {
         return c;
     }
@@ -682,16 +723,18 @@ fn apply_tension_to_cubic(
     let h1_vec = c.p3 - c.p2;
     let len0_base = h0_vec.hypot();
     let len1_base = h1_vec.hypot();
-    if len0_base < 1e-5 || len1_base < 1e-5 {
+    let has_h0 = len0_base >= 1e-5;
+    let has_h1 = len1_base >= 1e-5;
+    if !has_h0 && !has_h1 {
         return c;
     }
-    let t0 = h0_vec / len0_base;
-    let t1 = h1_vec / len1_base;
 
-    // Determine whether this offset side is the convex (outer) or concave (inner) side of the bend
+    // CW-197: Sample midpoint tangent `skel_tm` so 180° / >180° arches don't vanish
+    // or flip convex/concave side.
     let skel_t0 = seg_unit_tangent(sub, 0.0);
+    let skel_tm = seg_unit_tangent(sub, 0.5);
     let skel_t1 = seg_unit_tangent(sub, 1.0);
-    let bend = skel_t0.x * skel_t1.y - skel_t0.y * skel_t1.x;
+    let bend = skel_t0.cross(skel_tm) + skel_tm.cross(skel_t1);
     let is_convex_side = if bend < -1e-4 {
         is_left
     } else if bend > 1e-4 {
@@ -705,22 +748,31 @@ fn apply_tension_to_cubic(
 
     let dq = c.p3 - c.p0;
     let chord = dq.hypot();
-    let det_tri = t0.x * t1.y - t0.y * t1.x;
-    let (max_len0, max_len1) = if det_tri.abs() > 1e-4 {
-        let s_int = (dq.x * t1.y - dq.y * t1.x) / det_tri;
-        let r_int = (t0.x * dq.y - t0.y * dq.x) / det_tri;
-        if s_int > 4.0 && r_int > 4.0 {
-            ((0.90 * s_int).min(chord * 1.15), (0.90 * r_int).min(chord * 1.15))
-        } else {
-            (chord * 1.15, chord * 1.15)
-        }
+    let (max_len0, max_len1) = if has_h0 && has_h1 {
+        let t0 = h0_vec / len0_base;
+        let t1 = h1_vec / len1_base;
+        tangent_triangle_max_handles(dq, t0, t1, 0.90)
     } else {
         (chord * 1.15, chord * 1.15)
     };
 
-    let len0 = (len0_base * scale_out).clamp(2.0, max_len0.max(2.0));
-    let len1 = (len1_base * scale_in).clamp(2.0, max_len1.max(2.0));
-    CubicBez::new(c.p0, c.p0 + t0 * len0, c.p3 - t1 * len1, c.p3)
+    let p1 = if has_h0 {
+        let t0 = h0_vec / len0_base;
+        let min0 = len0_base.min(2.0);
+        let len0 = (len0_base * scale_out).clamp(min0, max_len0.max(min0));
+        c.p0 + t0 * len0
+    } else {
+        c.p1
+    };
+    let p2 = if has_h1 {
+        let t1 = h1_vec / len1_base;
+        let min1 = len1_base.min(2.0);
+        let len1 = (len1_base * scale_in).clamp(min1, max_len1.max(min1));
+        c.p3 - t1 * len1
+    } else {
+        c.p2
+    };
+    CubicBez::new(c.p0, p1, p2, c.p3)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -790,21 +842,17 @@ fn line_cubic(a: Point, b: Point) -> CubicBez {
 /// - At a corner skeleton node (`prev_end_smooth == false`), ALWAYS emits 1 bevel
 ///   `Line` segment (even when length is 0 in a Hairline station), guaranteeing
 ///   identical point counts across every variable-font station.
-fn append_fixed_join(acc: &mut Vec<OutSeg>, mut seg_out: Vec<OutSeg>, prev_end_smooth: bool) {
-    if seg_out.is_empty() {
-        return;
-    }
+fn append_fixed_join(acc: &mut Vec<OutSeg>, mut seg_out: OutSeg, prev_end_smooth: bool) {
     if let Some(&prev) = acc.last() {
-        let next0 = seg_out[0];
         if prev_end_smooth {
-            let mid = prev.cubic.p3.midpoint(next0.cubic.p0);
+            let mid = prev.cubic.p3.midpoint(seg_out.cubic.p0);
             acc.last_mut().unwrap().cubic.p3 = mid;
-            seg_out[0].cubic.p0 = mid;
+            seg_out.cubic.p0 = mid;
         } else {
-            acc.push(OutSeg::line(prev.cubic.p3, next0.cubic.p0));
+            acc.push(OutSeg::line(prev.cubic.p3, seg_out.cubic.p0));
         }
     }
-    acc.extend(seg_out);
+    acc.push(seg_out);
 }
 
 /// Compute endpoint curvature magnitude `|kappa|` of a `PathSeg` at `t` (`0.0` or `1.0`).
@@ -988,14 +1036,16 @@ fn evaluate_handle_at(
     segs: &[PathSeg],
 ) -> Option<PenEvaluatedHandle> {
     let seg = segs.get(segment_index)?;
-    let tc = t.clamp(0.0, 1.0);
+    let tc = sanitize_finite(t, 0.0).clamp(0.0, 1.0);
     let c = seg.eval(tc);
     let tan = seg_unit_tangent(seg, tc);
     let normal = Vec2::new(-tan.y, tan.x);
-    let clamped_deg = angle_deg.clamp(-MAX_PEN_ANGLE_DEG, MAX_PEN_ANGLE_DEG);
+    let clamped_deg = sanitize_finite(angle_deg, 0.0).clamp(-MAX_PEN_ANGLE_DEG, MAX_PEN_ANGLE_DEG);
+    let lw = sanitize_finite(left_width, 0.0).max(0.0);
+    let rw = sanitize_finite(right_width, 0.0).max(0.0);
     let dir = rotate_vec(normal, clamped_deg.to_radians());
-    let l = c + dir * left_width.max(0.0);
-    let r = c - dir * right_width.max(0.0);
+    let l = c + dir * lw;
+    let r = c - dir * rw;
 
     Some(PenEvaluatedHandle {
         id,
@@ -1007,11 +1057,11 @@ fn evaluate_handle_at(
         ly: l.y,
         rx: r.x,
         ry: r.y,
-        left_width: left_width.max(0.0),
-        right_width: right_width.max(0.0),
+        left_width: lw,
+        right_width: rw,
         angle_deg: clamped_deg,
-        tension_in: tension_in.clamp(MIN_PEN_TENSION, MAX_PEN_TENSION),
-        tension_out: tension_out.clamp(MIN_PEN_TENSION, MAX_PEN_TENSION),
+        tension_in: clamp_pen_tension(tension_in),
+        tension_out: clamp_pen_tension(tension_out),
         nx: normal.x,
         ny: normal.y,
         tx: tan.x,
@@ -1148,9 +1198,9 @@ pub fn evaluate_pen_path(input: &PenEvalInput) -> PenEvalOutput {
         if p.segment_index >= segs.len() {
             continue;
         }
-        let tc = p.t.clamp(0.0, 1.0);
-        let t_in = p.tension_in.clamp(MIN_PEN_TENSION, MAX_PEN_TENSION);
-        let t_out = p.tension_out.clamp(MIN_PEN_TENSION, MAX_PEN_TENSION);
+        let tc = sanitize_finite(p.t, 0.0).clamp(0.0, 1.0);
+        let t_in = clamp_pen_tension(p.tension_in);
+        let t_out = clamp_pen_tension(p.tension_out);
         if tc <= 1e-4 {
             seg_tension_out[p.segment_index] = t_out;
             if p.segment_index > 0 {
@@ -1173,7 +1223,7 @@ pub fn evaluate_pen_path(input: &PenEvalInput) -> PenEvalOutput {
     let mut seg_free_pts: Vec<Vec<(f64, Point, Point)>> = vec![Vec::new(); segs.len()];
     for p in &input.pen_points {
         if p.segment_index < segs.len() {
-            let tc = p.t.clamp(0.0, 1.0);
+            let tc = sanitize_finite(p.t, 0.0).clamp(0.0, 1.0);
             if tc > 1e-4 && tc < 1.0 - 1e-4 {
                 let seg = &segs[p.segment_index];
                 let c = seg.eval(tc);
@@ -1181,12 +1231,12 @@ pub fn evaluate_pen_path(input: &PenEvalInput) -> PenEvalOutput {
                 let n = Vec2::new(-tan.y, tan.x);
                 let dir = rotate_vec(
                     n,
-                    p.angle_deg
+                    sanitize_finite(p.angle_deg, 0.0)
                         .clamp(-MAX_PEN_ANGLE_DEG, MAX_PEN_ANGLE_DEG)
                         .to_radians(),
                 );
-                let l_pt = c + dir * p.left_width.max(0.0);
-                let r_pt = c - dir * p.right_width.max(0.0);
+                let l_pt = c + dir * sanitize_finite(p.left_width, 0.0).max(0.0);
+                let r_pt = c - dir * sanitize_finite(p.right_width, 0.0).max(0.0);
                 seg_free_pts[p.segment_index].push((tc, l_pt, r_pt));
             }
         }
@@ -1195,10 +1245,10 @@ pub fn evaluate_pen_path(input: &PenEvalInput) -> PenEvalOutput {
         pts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
     }
 
-    let mut left_segs: Vec<OutSeg> = Vec::new();
-    let mut right_segs: Vec<OutSeg> = Vec::new();
-    let mut skel_sub_segs: Vec<PathSeg> = Vec::new();
-    let mut join_is_smooth_flags: Vec<bool> = Vec::new();
+    let mut left_segs: Vec<OutSeg> = Vec::with_capacity(segs.len());
+    let mut right_segs: Vec<OutSeg> = Vec::with_capacity(segs.len());
+    let mut skel_sub_segs: Vec<PathSeg> = Vec::with_capacity(segs.len());
+    let mut join_is_smooth_flags: Vec<bool> = Vec::with_capacity(segs.len());
     let mut preview_seg_slot: Option<(usize, f64)> = None;
 
     for (seg_idx, seg) in segs.iter().enumerate() {
@@ -1225,61 +1275,53 @@ pub fn evaluate_pen_path(input: &PenEvalInput) -> PenEvalOutput {
         // Natural dw/ds flare at open path terminals only (interior smooth joins stay G1 locked)
         let is_open_start = !input.closed && seg_idx == 0 && !is_line;
         let is_open_end = !input.closed && seg_idx + 1 == segs.len() && !is_line;
-
-        let t0_l = if is_open_start {
-            natural_terminal_tangent(seg, &luts[seg_idx], seg_starts[seg_idx], &profile, true, true)
-        } else {
-            tan0
-        };
-        let t1_l = if is_open_end {
-            natural_terminal_tangent(seg, &luts[seg_idx], seg_starts[seg_idx], &profile, false, true)
-        } else {
-            tan1
-        };
-        let t0_r = if is_open_start {
-            natural_terminal_tangent(seg, &luts[seg_idx], seg_starts[seg_idx], &profile, true, false)
-        } else {
-            tan0
-        };
-        let t1_r = if is_open_end {
-            natural_terminal_tangent(seg, &luts[seg_idx], seg_starts[seg_idx], &profile, false, false)
-        } else {
-            tan1
-        };
-
         let free_pts = &seg_free_pts[seg_idx];
-        let lc_base = offset_subsegment_xy_scale_with_tangents(seg, l0, l3, t0_l, t1_l);
-        let rc_base = offset_subsegment_xy_scale_with_tangents(seg, r0, r3, t0_r, t1_r);
-        let (lc_raw, rc_raw) = if is_line || free_pts.is_empty() {
-            (lc_base, rc_base)
-        } else {
-            let l_targets: Vec<(f64, Point)> = free_pts.iter().map(|&(u, l, _)| (u, l)).collect();
-            let r_targets: Vec<(f64, Point)> = free_pts.iter().map(|&(u, _, r)| (u, r)).collect();
-            (
-                pull_single_cubic_regularized(lc_base, t0_l, t1_l, &l_targets),
-                pull_single_cubic_regularized(rc_base, t0_r, t1_r, &r_targets),
-            )
-        };
-        let (lc, rc) = if is_line {
-            (lc_raw, rc_raw)
-        } else {
-            (
-                apply_tension_to_cubic(
-                    lc_raw,
+
+        let build_side = |q0: Point, q3: Point, is_left: bool| -> CubicBez {
+            let t0 = if is_open_start {
+                natural_terminal_tangent(
                     seg,
-                    seg_tension_out[seg_idx],
-                    seg_tension_in[seg_idx],
+                    &luts[seg_idx],
+                    seg_starts[seg_idx],
+                    &profile,
                     true,
-                ),
+                    is_left,
+                )
+            } else {
+                tan0
+            };
+            let t1 = if is_open_end {
+                natural_terminal_tangent(
+                    seg,
+                    &luts[seg_idx],
+                    seg_starts[seg_idx],
+                    &profile,
+                    false,
+                    is_left,
+                )
+            } else {
+                tan1
+            };
+            let base = offset_subsegment_xy_scale_with_tangents(seg, q0, q3, t0, t1);
+            let pulled = if is_line || free_pts.is_empty() {
+                base
+            } else {
+                pull_single_cubic_regularized(base, t0, t1, free_pts, is_left)
+            };
+            if is_line {
+                pulled
+            } else {
                 apply_tension_to_cubic(
-                    rc_raw,
+                    pulled,
                     seg,
                     seg_tension_out[seg_idx],
                     seg_tension_in[seg_idx],
-                    false,
-                ),
-            )
+                    is_left,
+                )
+            }
         };
+        let lc = build_side(l0, l3, true);
+        let rc = build_side(r0, r3, false);
 
         let prev_end_smooth = if seg_idx > 0 {
             end_smooth[seg_idx - 1]
@@ -1294,7 +1336,10 @@ pub fn evaluate_pen_path(input: &PenEvalInput) -> PenEvalOutput {
                 } else {
                     0
                 };
-                preview_seg_slot = Some((left_segs.len() + join_extra, q.t.clamp(0.0, 1.0)));
+                preview_seg_slot = Some((
+                    left_segs.len() + join_extra,
+                    sanitize_finite(q.t, 0.0).clamp(0.0, 1.0),
+                ));
             }
         }
 
@@ -1311,16 +1356,8 @@ pub fn evaluate_pen_path(input: &PenEvalInput) -> PenEvalOutput {
 
         skel_sub_segs.push(*seg);
 
-        append_fixed_join(
-            &mut left_segs,
-            vec![OutSeg { cubic: lc, is_line }],
-            prev_end_smooth,
-        );
-        append_fixed_join(
-            &mut right_segs,
-            vec![OutSeg { cubic: rc, is_line }],
-            prev_end_smooth,
-        );
+        append_fixed_join(&mut left_segs, OutSeg { cubic: lc, is_line }, prev_end_smooth);
+        append_fixed_join(&mut right_segs, OutSeg { cubic: rc, is_line }, prev_end_smooth);
     }
 
     // Rebalance smooth curved joins for Relative-G2 continuity (Panel 2 Neighbor Handle
@@ -1367,7 +1404,7 @@ pub fn evaluate_pen_path(input: &PenEvalInput) -> PenEvalOutput {
         if q.segment_index >= segs.len() {
             return None;
         }
-        let tc = q.t.clamp(0.0, 1.0);
+        let tc = sanitize_finite(q.t, 0.0).clamp(0.0, 1.0);
         let s = seg_starts[q.segment_index] + luts[q.segment_index].s_of_t(tc);
         let prof = profile.eval_sample(s);
         let seg = &segs[q.segment_index];
@@ -1376,22 +1413,18 @@ pub fn evaluate_pen_path(input: &PenEvalInput) -> PenEvalOutput {
         let normal = Vec2::new(-tan.y, tan.x);
         let dir = rotate_vec(normal, prof.angle_rad);
 
-        let left_width = preview_seg_slot
-            .and_then(|(slot, u_guess)| {
-                left_segs
-                    .get(slot)
-                    .and_then(|s| ray_intersect_cubic_distance(origin, dir, &s.cubic, u_guess))
-            })
-            .or_else(|| ray_intersect_chain_distance(origin, dir, &left_segs, prof.left_width))
-            .unwrap_or(prof.left_width);
-        let right_width = preview_seg_slot
-            .and_then(|(slot, u_guess)| {
-                right_segs
-                    .get(slot)
-                    .and_then(|s| ray_intersect_cubic_distance(origin, -dir, &s.cubic, u_guess))
-            })
-            .or_else(|| ray_intersect_chain_distance(origin, -dir, &right_segs, prof.right_width))
-            .unwrap_or(prof.right_width);
+        let fit_side_width = |ray_dir: Vec2, side_segs: &[OutSeg], fallback: f64| -> f64 {
+            preview_seg_slot
+                .and_then(|(slot, u_guess)| {
+                    side_segs
+                        .get(slot)
+                        .and_then(|s| ray_intersect_cubic_distance(origin, ray_dir, &s.cubic, u_guess))
+                })
+                .or_else(|| ray_intersect_chain_distance(origin, ray_dir, side_segs, fallback))
+                .unwrap_or(fallback)
+        };
+        let left_width = fit_side_width(dir, &left_segs, prof.left_width);
+        let right_width = fit_side_width(-dir, &right_segs, prof.right_width);
 
         evaluate_handle_at(
             "__preview__".to_string(),
@@ -2393,5 +2426,144 @@ mod tests {
             "moving pen point 6u off skeleton node jumped outline by {:.1}u",
             max_delta
         );
+    }
+
+    #[test]
+    fn cw197_tension_on_180_arch_is_monotonic_and_supports_half_handle_cubics() {
+        // Build a clockwise arch sweeping ~179.5°, 180.0°, and 180.5°:
+        // start tangent is (0, +1); end tangent sweeps across (0, -1).
+        let arch_handle_len = |deg: f64, is_left: bool| -> f64 {
+            let rad = deg.to_radians();
+            // Tangent at t=1 rotated clockwise from (0, 1) by `rad`
+            let t1 = Vec2::new(rad.sin(), rad.cos());
+            let sub = PathSeg::Cubic(CubicBez::new(
+                Point::new(0.0, 0.0),
+                Point::new(0.0, 160.0),
+                Point::new(200.0, 0.0) - t1 * 160.0,
+                Point::new(200.0, 0.0),
+            ));
+            let c = CubicBez::new(
+                Point::new(-20.0, 0.0),
+                Point::new(-20.0, 160.0),
+                Point::new(220.0, 0.0) - t1 * 160.0,
+                Point::new(220.0, 0.0),
+            );
+            let out = apply_tension_to_cubic(c, &sub, 1.4, 1.4, is_left);
+            (out.p1 - out.p0).hypot()
+        };
+        // On a clockwise arch, left is convex (lengthened) and right is concave (shortened),
+        // continuously across 179.5° / 180.0° / 180.5° with no flip!
+        for deg in [179.5, 180.0, 180.5] {
+            let l_len = arch_handle_len(deg, true);
+            let r_len = arch_handle_len(deg, false);
+            assert!(
+                l_len > 160.0 && r_len < 160.0,
+                "CW-197: at {deg}°, convex left ({l_len}) must lengthen and concave right ({r_len}) must shorten"
+            );
+        }
+
+        // Half-handle cubic: p1 == p0 (zero outgoing handle), non-zero incoming handle p2 -> p3.
+        let sub = PathSeg::Cubic(CubicBez::new(
+            Point::new(0.0, 0.0),
+            Point::new(0.0, 0.0),
+            Point::new(100.0, 80.0),
+            Point::new(200.0, 0.0),
+        ));
+        let half = CubicBez::new(
+            Point::new(0.0, 0.0),
+            Point::new(0.0, 0.0),
+            Point::new(100.0, 80.0),
+            Point::new(200.0, 0.0),
+        );
+        let out_half = apply_tension_to_cubic(half, &sub, 1.5, 1.5, true);
+        assert_eq!(out_half.p1, half.p0, "zero handle must stay zero");
+        assert!(
+            (out_half.p3 - out_half.p2).hypot() > (half.p3 - half.p2).hypot(),
+            "CW-197: non-zero handle on half-handle cubic must still scale"
+        );
+    }
+
+    #[test]
+    fn cw198_pull_single_cubic_zero_pull_identity_on_tight_curve() {
+        // Short curve with handle lengths < 4.0u
+        let base = CubicBez::new(
+            Point::new(0.0, 0.0),
+            Point::new(0.0, 2.0),
+            Point::new(6.0, 2.0),
+            Point::new(6.0, 0.0),
+        );
+        let t0 = Vec2::new(0.0, 1.0);
+        let t1 = Vec2::new(0.0, -1.0);
+        let on_curve = base.eval(0.5);
+        let pulled = pull_single_cubic_regularized(base, t0, t1, &[(0.5, on_curve, on_curve)], true);
+        assert!(
+            pulled.p1.distance(base.p1) < 1e-6 && pulled.p2.distance(base.p2) < 1e-6,
+            "CW-198: zero-pull target on tight curve must be exact identity, got {:?} vs {:?}",
+            pulled,
+            base
+        );
+    }
+
+    #[test]
+    fn cw199_non_finite_pen_point_inputs_produce_finite_contours_and_handles() {
+        let out = evaluate_pen_path(&PenEvalInput {
+            nodes: vec![
+                PenSkeletonNode { x: 0.0, y: 0.0, nodetype: "Line".into(), smooth: false },
+                PenSkeletonNode { x: 0.0, y: 200.0, nodetype: "OffCurve".into(), smooth: false },
+                PenSkeletonNode { x: 200.0, y: 200.0, nodetype: "OffCurve".into(), smooth: false },
+                PenSkeletonNode { x: 200.0, y: 0.0, nodetype: "Curve".into(), smooth: false },
+            ],
+            closed: false,
+            default_width: f64::NAN,
+            pen_points: vec![
+                PenPointInput {
+                    id: "p0".into(),
+                    segment_index: 0,
+                    t: f64::NAN,
+                    left_width: f64::INFINITY,
+                    right_width: f64::NAN,
+                    angle_deg: f64::NEG_INFINITY,
+                    tension_in: f64::NAN,
+                    tension_out: f64::INFINITY,
+                    last_pos: None,
+                },
+                PenPointInput {
+                    id: "p1".into(),
+                    segment_index: 0,
+                    t: 0.5,
+                    left_width: 30.0,
+                    right_width: 30.0,
+                    angle_deg: 0.0,
+                    tension_in: 1.0,
+                    tension_out: 1.0,
+                    last_pos: None,
+                },
+            ],
+            preview_query: Some(PenPreviewQuery {
+                segment_index: 0,
+                t: f64::NAN,
+            }),
+        });
+        assert!(!out.contours.is_empty());
+        for c in &out.contours {
+            for n in &c.nodes {
+                assert!(n.x.is_finite() && n.y.is_finite(), "non-finite node: {n:?}");
+            }
+        }
+        for h in &out.handles {
+            assert!(
+                h.cx.is_finite()
+                    && h.cy.is_finite()
+                    && h.lx.is_finite()
+                    && h.ly.is_finite()
+                    && h.rx.is_finite()
+                    && h.ry.is_finite()
+                    && h.tension_in.is_finite()
+                    && h.tension_out.is_finite(),
+                "non-finite handle: {h:?}"
+            );
+        }
+        let prev = out.preview.expect("preview present");
+        assert!(prev.cx.is_finite() && prev.lx.is_finite() && prev.rx.is_finite());
     }
 }

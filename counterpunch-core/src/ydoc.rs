@@ -8242,6 +8242,54 @@ pub fn write_drawing_format_specific(
     Ok(created)
 }
 
+/// CW-201: Owned variant of `write_drawing_format_specific` that consumes
+/// `serde_json::Map` by value (`into_iter()`) so entries drop as written.
+pub fn write_drawing_format_specific_owned(
+    txn: &mut yrs::TransactionMut,
+    drawing_map: &yrs::MapRef,
+    value: Option<JsonValue>,
+) -> Result<bool, String> {
+    let existing = drawing_map.get(txn, DRAWING_FORMAT_SPECIFIC_KEY);
+    let (fs_map, created) = match existing {
+        Some(YValue::YMap(m)) => (m, false),
+        None => (
+            drawing_map.insert(txn, DRAWING_FORMAT_SPECIFIC_KEY, MapPrelim::<Any>::new()),
+            true,
+        ),
+        Some(_) => {
+            return Err(
+                "MISSING_DRAWING:Drawing format_specific is not stored as a map.".to_string(),
+            );
+        }
+    };
+    match value {
+        None | Some(JsonValue::Null) => {
+            let keys: Vec<String> = fs_map.keys(txn).map(str::to_string).collect();
+            for k in keys {
+                fs_map.remove(txn, &k);
+            }
+        }
+        Some(JsonValue::Object(obj)) => {
+            let existing_keys: Vec<String> = fs_map.keys(txn).map(str::to_string).collect();
+            for key in existing_keys {
+                if !obj.contains_key(&key) && !YMAP_INFRASTRUCTURE_KEYS.contains(&key.as_str()) {
+                    fs_map.remove(txn, &key);
+                }
+            }
+            for (key, val) in obj.into_iter() {
+                merge_ymap_value_entry(txn, &fs_map, &key, &val)?;
+                // `key` and `val` drop immediately here as each entry is written.
+            }
+        }
+        Some(_) => {
+            return Err(
+                "TYPE:Drawing format_specific must be an object or null.".to_string(),
+            );
+        }
+    }
+    Ok(created)
+}
+
 /// Tidy stale/duplicate ids out of an indexed pair's `*Order` Y.Array.
 fn tidy_indexed_order(
     txn: &mut yrs::TransactionMut,

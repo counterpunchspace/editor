@@ -273,7 +273,7 @@ function resolveCompilationOptions(
 }
 
 const DEFAULT_DEBUG_FONT_CACHE_BYTES = 8 * 1024 * 1024;
-const MAX_DEBUG_FONT_CACHE_BYTES = 32 * 1024 * 1024;
+const MAX_DEBUG_FONT_CACHE_BYTES = 8 * 1024 * 1024;
 
 function normalizeHarfBuzzFeatures(
     features?: string[] | string | Record<string, boolean | number | string>

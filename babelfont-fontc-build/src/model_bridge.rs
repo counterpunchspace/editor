@@ -2341,6 +2341,10 @@ struct YrsDocEntry {
     texts: YrsRefTable<yrs::TextRef>,
     next_ref_id: u32,
     txn_depth: u32,
+    /// CW-203: When a doc has no preexisting deletions at `begin_txn`, snapshot
+    /// `before_sv` and encode directly via `encode_state_as_update_v1_presized`
+    /// at `end_txn` (zero `observe_update_v1` / `Vec<Vec<u8>>` / `Update::merge`).
+    txn_before_sv: Option<yrs::StateVector>,
     recorded_updates: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
     update_sub: Option<yrs::Subscription>,
     last_sync_revisions: Vec<String>,
@@ -2348,10 +2352,9 @@ struct YrsDocEntry {
 
 impl YrsDocEntry {
     fn new(doc: yrs::Doc) -> Self {
-        // CW-43: Do NOT permanently register `doc.observe_update_v1` here;
-        // attach it lazily in `yrs_doc_begin_txn` and drop on `yrs_doc_end_txn`
-        // so `apply_update` outside transactions never allocates/encodes >1 MiB
-        // update buffers on `TransactionMut::drop`.
+        // CW-43 / CW-203: Do NOT permanently register `doc.observe_update_v1` here;
+        // attach it lazily in `yrs_doc_begin_txn` only when preexisting deletions
+        // prevent the direct `before_sv` diff fast path.
         Self {
             doc,
             maps: YrsRefTable::new(),
@@ -2359,6 +2362,7 @@ impl YrsDocEntry {
             texts: YrsRefTable::new(),
             next_ref_id: 1,
             txn_depth: 0,
+            txn_before_sv: None,
             recorded_updates: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             update_sub: None,
             last_sync_revisions: Vec::new(),
@@ -3019,22 +3023,38 @@ pub fn yrs_doc_encode_snapshot_v1(handle: u32) -> Result<Vec<u8>, JsValue> {
 
 #[wasm_bindgen]
 pub fn yrs_doc_begin_txn(handle: u32) -> Result<(), JsValue> {
+    use yrs::{ReadTxn, Transact};
     with_yrs_entry_mut(handle, |entry| {
         if entry.txn_depth == 0 {
             if let Ok(mut buf) = entry.recorded_updates.lock() {
                 buf.clear();
             }
-            let rec_buf = entry.recorded_updates.clone();
-            entry.update_sub = entry
-                .doc
-                .observe_update_v1(move |_txn, event| {
-                    if !event.update.is_empty() {
-                        if let Ok(mut buf) = rec_buf.lock() {
-                            buf.push(event.update.clone());
+            // CW-203: When the doc has no preexisting deletions, snapshotting
+            // `before_sv` lets `yrs_doc_end_txn` encode the exact delta directly
+            // with `encode_state_as_update_v1_presized` (0 observer allocations,
+            // 0 `Vec<Vec<u8>>` chunks, 0 `Update::merge_updates`).
+            let (before_sv, has_preexisting_deletions) = {
+                let txn = entry.doc.transact();
+                let snap = txn.snapshot();
+                (snap.state_map, !snap.delete_set.is_empty())
+            };
+            if !has_preexisting_deletions {
+                entry.txn_before_sv = Some(before_sv);
+                entry.update_sub = None;
+            } else {
+                entry.txn_before_sv = None;
+                let rec_buf = entry.recorded_updates.clone();
+                entry.update_sub = entry
+                    .doc
+                    .observe_update_v1(move |_txn, event| {
+                        if !event.update.is_empty() {
+                            if let Ok(mut buf) = rec_buf.lock() {
+                                buf.push(event.update.clone());
+                            }
                         }
-                    }
-                })
-                .ok();
+                    })
+                    .ok();
+            }
         }
         entry.txn_depth = entry.txn_depth.saturating_add(1);
         Ok(())
@@ -3043,6 +3063,7 @@ pub fn yrs_doc_begin_txn(handle: u32) -> Result<(), JsValue> {
 
 #[wasm_bindgen]
 pub fn yrs_doc_end_txn(handle: u32) -> Result<Vec<u8>, JsValue> {
+    use yrs::{ReadTxn, Transact};
     with_yrs_entry_mut(handle, |entry| {
         if entry.txn_depth > 0 {
             entry.txn_depth -= 1;
@@ -3051,6 +3072,15 @@ pub fn yrs_doc_end_txn(handle: u32) -> Result<Vec<u8>, JsValue> {
             return Ok(Vec::new());
         }
         entry.update_sub = None;
+        if let Some(before_sv) = entry.txn_before_sv.take() {
+            let txn = entry.doc.transact();
+            if txn.state_vector() == before_sv && txn.snapshot().delete_set.is_empty() {
+                return Ok(Vec::new());
+            }
+            return Ok(
+                counterpunch_core::yjs_utils::encode_state_as_update_v1_presized(&txn, &before_sv),
+            );
+        }
         let chunks: Vec<Vec<u8>> = match entry.recorded_updates.lock() {
             Ok(mut buf) => {
                 let taken = std::mem::take(&mut *buf);
@@ -3402,9 +3432,10 @@ pub fn yrs_map_set_json(
     handle: u32,
     map_id: u32,
     key: &str,
-    value_json: &str,
+    value_json: String,
 ) -> Result<(), JsValue> {
-    let val: serde_json::Value = from_json_js(value_json)?;
+    let val: serde_json::Value = from_json_js(&value_json)?;
+    drop(value_json);
     with_yrs_map_mut(handle, map_id, |txn, m| {
         counterpunch_core::ydoc::insert_json_as_ytype(txn, m, key, &val);
         Ok(())
@@ -3856,9 +3887,10 @@ pub fn yrs_map_apply_indexed_array(
 pub fn yrs_map_replace_contents(
     handle: u32,
     map_id: u32,
-    record_json: &str,
+    record_json: String,
 ) -> Result<(), JsValue> {
-    let val: serde_json::Value = from_json_js(record_json)?;
+    let val: serde_json::Value = from_json_js(&record_json)?;
+    drop(record_json);
     let obj = val
         .as_object()
         .ok_or_else(|| JsValue::from_str("yrs_map_replace_contents: expected JSON object"))?;
@@ -3871,15 +3903,16 @@ pub fn yrs_map_replace_contents(
 pub fn yrs_map_write_drawing_format_specific(
     handle: u32,
     map_id: u32,
-    value_json: &str,
+    value_json: String,
 ) -> Result<bool, JsValue> {
     let val: Option<serde_json::Value> = if value_json.is_empty() {
         None
     } else {
-        Some(from_json_js(value_json)?)
+        Some(from_json_js(&value_json)?)
     };
+    drop(value_json);
     with_yrs_map_mut(handle, map_id, |txn, m| {
-        counterpunch_core::ydoc_path::write_drawing_format_specific(txn, m, val.as_ref())
+        counterpunch_core::ydoc_path::write_drawing_format_specific_owned(txn, m, val)
             .map_err(err_to_js)
     })
 }
@@ -3888,9 +3921,10 @@ pub fn yrs_map_write_drawing_format_specific(
 pub fn yrs_map_merge_drawing_delta(
     handle: u32,
     map_id: u32,
-    delta_json: &str,
+    delta_json: String,
 ) -> Result<String, JsValue> {
-    let val: serde_json::Value = from_json_js(delta_json)?;
+    let val: serde_json::Value = from_json_js(&delta_json)?;
+    drop(delta_json);
     let obj = val
         .as_object()
         .ok_or_else(|| JsValue::from_str("yrs_map_merge_drawing_delta: expected JSON object"))?;
@@ -3918,16 +3952,17 @@ pub fn yrs_map_set_path(
     handle: u32,
     map_id: u32,
     path_json: &str,
-    value_json: &str,
+    value_json: String,
     has_value: bool,
     insert: bool,
 ) -> Result<String, JsValue> {
     let path: Vec<serde_json::Value> = from_json_js(path_json)?;
     let val: Option<serde_json::Value> = if has_value {
-        Some(from_json_js(value_json)?)
+        Some(from_json_js(&value_json)?)
     } else {
         None
     };
+    drop(value_json);
     with_yrs_map_mut(handle, map_id, |txn, m| {
         let late =
             counterpunch_core::ydoc_path::set_ypath(txn, m, &path, val.as_ref(), insert)
@@ -3981,10 +4016,11 @@ pub fn yrs_map_apply_drawing_delta(
     map_id: u32,
     glyph_name: &str,
     drawing_id: &str,
-    data_json: &str,
+    data_json: String,
 ) -> Result<String, JsValue> {
     use yrs::Transact;
-    let data: serde_json::Value = serde_json::from_str(data_json).map_err(err_to_js)?;
+    let data: serde_json::Value = serde_json::from_str(&data_json).map_err(err_to_js)?;
+    drop(data_json);
     with_yrs_entry(handle, |entry| {
         let m = entry
             .maps
@@ -4172,7 +4208,7 @@ mod ct4_yrs_ref_tests {
             let entry = borrow.get(&handle).expect("doc exists");
             assert!(entry.update_sub.is_none());
         });
-        yrs_map_set_json(handle, map_id, "outside", "1").expect("set outside");
+        yrs_map_set_json(handle, map_id, "outside", "1".to_string()).expect("set outside");
         YRS_DOC_ARENA.with(|arena| {
             let borrow = arena.borrow();
             let entry = borrow.get(&handle).expect("doc exists");
@@ -4185,9 +4221,9 @@ mod ct4_yrs_ref_tests {
 
         // Nested begin_txn / end_txn: inner end_txn returns empty, outer returns merged update and drops subscription.
         yrs_doc_begin_txn(handle).expect("outer begin");
-        yrs_map_set_json(handle, map_id, "a", "10").expect("set a");
+        yrs_map_set_json(handle, map_id, "a", "10".to_string()).expect("set a");
         yrs_doc_begin_txn(handle).expect("inner begin");
-        yrs_map_set_json(handle, map_id, "b", "20").expect("set b");
+        yrs_map_set_json(handle, map_id, "b", "20".to_string()).expect("set b");
         let inner_bytes = yrs_doc_end_txn(handle).expect("inner end");
         assert!(inner_bytes.is_empty(), "inner end_txn must defer flush to outer end_txn");
         let outer_bytes = yrs_doc_end_txn(handle).expect("outer end");
@@ -4308,7 +4344,7 @@ mod ct4_yrs_ref_tests {
 
         // 1. Add update -> true on first apply, false on noop re-apply.
         yrs_doc_begin_txn(src).unwrap();
-        yrs_map_set_json(src, src_map, "k", "42").unwrap();
+        yrs_map_set_json(src, src_map, "k", "42".to_string()).unwrap();
         let add_update = yrs_doc_end_txn(src).unwrap();
 
         assert!(yrs_doc_apply_update_v1(dst, add_update.clone()).unwrap());
@@ -4354,12 +4390,12 @@ mod ct4_yrs_ref_tests {
 
         let yrs_handle = yrs_doc_create(Some(9701.0), false);
         let gmap = yrs_doc_get_map_ref(yrs_handle, "glyph").unwrap();
-        yrs_map_set_json(yrs_handle, gmap, "name", r#""A""#).unwrap();
+        yrs_map_set_json(yrs_handle, gmap, "name", r#""A""#.to_string()).unwrap();
         let layers_map = yrs_map_set_new_map(yrs_handle, gmap, "layers").unwrap();
         let dmap = yrs_map_set_new_map(yrs_handle, layers_map, "M1").unwrap();
         // Deliberately write wrong `id` so validation fails!
-        yrs_map_set_json(yrs_handle, dmap, "id", r#""WRONG_ID""#).unwrap();
-        yrs_map_set_json(yrs_handle, dmap, "width", "777").unwrap();
+        yrs_map_set_json(yrs_handle, dmap, "id", r#""WRONG_ID""#.to_string()).unwrap();
+        yrs_map_set_json(yrs_handle, dmap, "width", "777".to_string()).unwrap();
 
         let err = yrs_drawing_to_rust_doc_str(yrs_handle, doc_handle, 0, "M1");
         assert!(err.is_err(), "CW-97: mismatched drawing id must return Err");
@@ -4370,5 +4406,61 @@ mod ct4_yrs_ref_tests {
 
         assert!(yrs_doc_destroy(yrs_handle));
         assert!(doc_close(doc_handle));
+    }
+
+    #[test]
+    fn cw203_txn_diff_fast_path_and_preexisting_deletion_fallback_parity() {
+        use yrs::updates::decoder::Decode;
+        // 1. Fresh doc (no preexisting deletions) uses direct `before_sv` fast path (no update_sub).
+        let h = yrs_doc_create(Some(20301.0), false);
+        let root = yrs_doc_get_map_ref(h, "root").unwrap();
+        yrs_doc_begin_txn(h).unwrap();
+        YRS_DOC_ARENA.with(|arena| {
+            let b = arena.borrow();
+            let e = b.get(&h).unwrap();
+            assert!(e.txn_before_sv.is_some(), "CW-203: fresh doc must take direct diff fast path");
+            assert!(e.update_sub.is_none(), "CW-203: fast path must not register observe_update_v1");
+        });
+        yrs_map_set_json(h, root, "x", "1".to_string()).unwrap();
+        yrs_map_set_json(h, root, "y", "2".to_string()).unwrap();
+        let u1 = yrs_doc_end_txn(h).unwrap();
+        assert!(!u1.is_empty());
+
+        // No-op txn on fresh doc returns empty Vec.
+        yrs_doc_begin_txn(h).unwrap();
+        let empty = yrs_doc_end_txn(h).unwrap();
+        assert!(empty.is_empty(), "CW-203: no-op txn must return empty update");
+
+        // 2. Delete inside txn on fresh doc captures the deletion; subsequent txn sees
+        // preexisting deletions and falls back to `observe_update_v1` without re-emitting old deletes.
+        yrs_doc_begin_txn(h).unwrap();
+        yrs_map_delete(h, root, "x").unwrap();
+        let u2 = yrs_doc_end_txn(h).unwrap();
+        assert!(!u2.is_empty());
+
+        yrs_doc_begin_txn(h).unwrap();
+        YRS_DOC_ARENA.with(|arena| {
+            let b = arena.borrow();
+            let e = b.get(&h).unwrap();
+            assert!(e.txn_before_sv.is_none(), "CW-203: doc with preexisting deletions must use fallback");
+            assert!(e.update_sub.is_some(), "CW-203: fallback must attach observe_update_v1");
+        });
+        yrs_map_set_json(h, root, "z", "3".to_string()).unwrap();
+        let u3 = yrs_doc_end_txn(h).unwrap();
+        assert!(!u3.is_empty());
+
+        // Replay u1 -> u2 -> u3 on a fresh receiver and verify exact final state!
+        let receiver = yrs::Doc::new();
+        for upd in [&u1, &u2, &u3] {
+            let mut txn = receiver.transact_mut();
+            txn.apply_update(yrs::Update::decode_v1(upd).unwrap());
+        }
+        let rmap = receiver.get_or_insert_map("root");
+        let rtxn = receiver.transact();
+        assert!(rmap.get(&rtxn, "x").is_none());
+        assert!(rmap.get(&rtxn, "y").is_some());
+        assert!(rmap.get(&rtxn, "z").is_some());
+
+        assert!(yrs_doc_destroy(h));
     }
 }

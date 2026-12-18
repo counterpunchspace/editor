@@ -9482,7 +9482,8 @@ export class OutlineEditor {
         if (
             !drawing ||
             drawing.is_background ||
-            drawing.station?.type !== 'DefaultForMaster'
+            (drawing.station?.type !== 'DefaultForMaster' &&
+                drawing.station?.type !== 'AssociatedWithMaster')
         )
             return false;
         const hasExplicitLocation =
@@ -16994,7 +16995,6 @@ export class OutlineEditor {
                     pp.tensionOut = nextTension;
                     if (e.altKey) pp.tensionIn = nextTension;
                 }
-                this.glyphCanvas.updatePropertyPanel();
             } else if (drag.part === 'left' || drag.part === 'right') {
                 const res = computeOuterHandleDrag(
                     drag.startHandle,
@@ -17222,6 +17222,7 @@ export class OutlineEditor {
         value: number
     ): Promise<void> {
         if (!this.checkOutlineWriteAllowed('Edit pen point tension')) return;
+        this.settlePendingKeyboardPreviewBeforeAction('pen-edit');
         const currentDrawingData = this.getCurrentDrawingDataFromStack();
         const targets = this.resolveSelectedPenPointTargets();
         if (!currentDrawingData?.shapes || targets.length === 0) return;
@@ -17244,22 +17245,35 @@ export class OutlineEditor {
             );
             if (!contour) continue;
             const { pRec, penData, closed, activePoints } = contour;
+            const segmentCount = extractSkeletonSegments(
+                pRec.nodes,
+                closed
+            ).length;
+            let contourChanged = false;
             for (const pp of activePoints) {
                 if (!ids.has(pp.id)) continue;
+                const isStart = pp.t <= 1e-4;
+                const isEnd = pp.t >= 1.0 - 1e-4;
+                if (!isStart && !isEnd) continue;
+                const isOpenStart = !closed && pp.segmentIndex === 0 && isStart;
+                const isOpenEnd =
+                    !closed && pp.segmentIndex + 1 >= segmentCount && isEnd;
+                if (side === 'in' ? isOpenStart : isOpenEnd) continue;
                 if (side === 'in') {
                     pp.tensionIn = clamped;
                 } else {
                     pp.tensionOut = clamped;
                 }
+                contourChanged = true;
                 changed = true;
             }
-            this.writePenContourPoints(pRec, penData, closed, activePoints);
+            if (contourChanged) {
+                this.writePenContourPoints(pRec, penData, closed, activePoints);
+            }
         }
         if (!changed) return;
 
-        this.glyphCanvas.render();
-        await this.saveDrawingData('edit-pen-tension');
-        this.glyphCanvas.updatePropertyPanel();
+        await this.commitPenMutation('Edit pen tension', 'edit-pen-tension');
     }
     private schedulePenDragLiveCompile(): void {
         this._penLiveCompileDirty = true;

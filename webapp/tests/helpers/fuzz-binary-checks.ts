@@ -3911,14 +3911,18 @@ export async function collectBinaryFacts(
                     : category && typeof category === 'object'
                       ? `Custom:${(category as any).Custom ?? ''}`
                       : 'Unknown';
-            // FS-21: Cache ModelGlyphFacts in w.__fuzzModelGlyphCache (LRU 64)
-            // strictly for non-component glyphs, keyed by font-core + glyph
-            // shard FNV-64 hash + exported/category/productionName.
+            // FS-21 / FS-26: Composite-aware ModelGlyphFacts cache (LRU 64)
+            // + w.__fuzzCompositeDepsCache folding transitive component target
+            // shard hashes into effectiveGlyphCacheKey.
             const MODEL_GLYPH_CACHE_MAX = 64;
             const modelGlyphCache: Map<string, any> =
                 w.__fuzzModelGlyphCache instanceof Map
                     ? w.__fuzzModelGlyphCache
                     : (w.__fuzzModelGlyphCache = new Map());
+            const compositeDepsCache: Map<string, string[]> =
+                w.__fuzzCompositeDepsCache instanceof Map
+                    ? w.__fuzzCompositeDepsCache
+                    : (w.__fuzzCompositeDepsCache = new Map());
             const shardHashByDocId = new Map<string, string>();
             const modelDocs =
                 seedDocumentsRef ??
@@ -3942,6 +3946,101 @@ export async function collectBinaryFacts(
                 }
             }
             const fontCoreHash = shardHashByDocId.get('font-core') ?? '';
+            const glyphModelByName = new Map<string, any>();
+            for (const g of font.glyphs ?? []) {
+                glyphModelByName.set(String(g.name), g);
+            }
+            const getDirectComponentRefs = (
+                g: any,
+                gShardHash: string | null
+            ): string[] => {
+                const depKey = gShardHash
+                    ? `${g.name}\0${gShardHash}`
+                    : null;
+                if (depKey && compositeDepsCache.has(depKey)) {
+                    return compositeDepsCache.get(depKey)!;
+                }
+                const refs = new Set<string>();
+                for (const drawing of g.drawings ?? []) {
+                    if (drawing.is_background) continue;
+                    for (const comp of drawing.components ?? []) {
+                        if (comp?.reference) refs.add(String(comp.reference));
+                    }
+                }
+                const rawLayers: any[] = Array.isArray(g.data?.layers)
+                    ? g.data.layers
+                    : [];
+                for (const layer of rawLayers) {
+                    if (layer?.is_background) continue;
+                    for (const shape of layer?.shapes ?? []) {
+                        if (shape?.reference) refs.add(String(shape.reference));
+                    }
+                }
+                for (const variation of g.featureVariations ?? []) {
+                    for (const station of stations) {
+                        const vd = variation.findDrawingByStationId?.(
+                            station.id
+                        );
+                        for (const comp of vd?.components ?? []) {
+                            if (comp?.reference) {
+                                refs.add(String(comp.reference));
+                            }
+                        }
+                    }
+                }
+                const sortedRefs = Array.from(refs).sort();
+                if (depKey) {
+                    if (compositeDepsCache.size >= 256) {
+                        const oldest = compositeDepsCache.keys().next().value;
+                        if (oldest !== undefined) {
+                            compositeDepsCache.delete(oldest);
+                        }
+                    }
+                    compositeDepsCache.set(depKey, sortedRefs);
+                }
+                return sortedRefs;
+            };
+            const resolveTransitiveComponentDepsHash = (
+                rootGlyph: any,
+                rootShardHash: string
+            ): string | null => {
+                const initialRefs = getDirectComponentRefs(
+                    rootGlyph,
+                    rootShardHash
+                );
+                if (initialRefs.length === 0) return '';
+                const visited = new Set<string>([String(rootGlyph.name)]);
+                const queue = [...initialRefs];
+                const depEntries: string[] = [];
+                while (queue.length > 0) {
+                    const refName = queue.shift()!;
+                    if (visited.has(refName)) continue;
+                    visited.add(refName);
+                    const refDocId =
+                        w.patchSyncEngine?.glyphDocumentIdForName?.(refName) ??
+                        null;
+                    const refShardHash = refDocId
+                        ? (shardHashByDocId.get(refDocId) ?? null)
+                        : null;
+                    const refGlyph = glyphModelByName.get(refName);
+                    if (!refGlyph) {
+                        depEntries.push(`${refName}:missing`);
+                        continue;
+                    }
+                    if (!refShardHash) return null;
+                    depEntries.push(
+                        `${refName}:${refShardHash}:${refGlyph.exported !== false}`
+                    );
+                    for (const nextRef of getDirectComponentRefs(
+                        refGlyph,
+                        refShardHash
+                    )) {
+                        if (!visited.has(nextRef)) queue.push(nextRef);
+                    }
+                }
+                depEntries.sort();
+                return fnvString(depEntries.join('\0'));
+            };
             const glyphs = (font.glyphs ?? [])
                 .filter((glyph: any) => glyph.exported !== false)
                 .map((glyph: any) => {
@@ -3953,14 +4052,29 @@ export async function collectBinaryFacts(
                     const glyphShardHash = glyphDocId
                         ? (shardHashByDocId.get(glyphDocId) ?? null)
                         : null;
-                    const glyphCacheKey =
+                    const depsHash =
                         fontCoreHash && glyphShardHash
-                            ? `${fontCoreHash}\0${glyphShardHash}\0${glyph.exported !== false}\0${category}\0${glyph.production_name ?? ''}`
+                            ? resolveTransitiveComponentDepsHash(
+                                  glyph,
+                                  glyphShardHash
+                              )
                             : null;
-                    if (glyphCacheKey && modelGlyphCache.has(glyphCacheKey)) {
-                        const cachedGlyph = modelGlyphCache.get(glyphCacheKey);
-                        modelGlyphCache.delete(glyphCacheKey);
-                        modelGlyphCache.set(glyphCacheKey, cachedGlyph);
+                    const effectiveGlyphCacheKey =
+                        fontCoreHash && glyphShardHash && depsHash !== null
+                            ? `${fontCoreHash}\0${glyphShardHash}\0${glyph.exported !== false}\0${category}\0${glyph.production_name ?? ''}${depsHash ? `\0deps:${depsHash}` : ''}`
+                            : null;
+                    if (
+                        effectiveGlyphCacheKey &&
+                        modelGlyphCache.has(effectiveGlyphCacheKey)
+                    ) {
+                        const cachedGlyph = modelGlyphCache.get(
+                            effectiveGlyphCacheKey
+                        );
+                        modelGlyphCache.delete(effectiveGlyphCacheKey);
+                        modelGlyphCache.set(
+                            effectiveGlyphCacheKey,
+                            cachedGlyph
+                        );
                         return cachedGlyph;
                     }
                     const stationDrawings: Record<string, any> = {};
@@ -4008,9 +4122,9 @@ export async function collectBinaryFacts(
                             entry.location,
                             willDecomposeInFontir
                         );
-                        if (glyphShardHash && !hasComponents && facts.paths) {
+                        if (effectiveGlyphCacheKey && facts.paths) {
                             (facts as any).pathsKey =
-                                `${glyphShardHash}\0st:${entry.master}`;
+                                `${effectiveGlyphCacheKey}\0st:${entry.master}`;
                         }
                         stationDrawings[entry.master] = facts;
                     }
@@ -4109,13 +4223,9 @@ export async function collectBinaryFacts(
                                     entry.location,
                                     varWillDecompose
                                 );
-                                if (
-                                    glyphShardHash &&
-                                    !varHasComponents &&
-                                    vFacts.paths
-                                ) {
+                                if (effectiveGlyphCacheKey && vFacts.paths) {
                                     (vFacts as any).pathsKey =
-                                        `${glyphShardHash}\0var:${varIdx}:${entry.id}`;
+                                        `${effectiveGlyphCacheKey}\0var:${varIdx}:${entry.id}`;
                                 }
                                 byStation[entry.id] = vFacts;
                             }
@@ -4153,8 +4263,8 @@ export async function collectBinaryFacts(
                         name: String(glyph.name),
                         productionName: glyph.production_name ?? null,
                         category,
-                        ...(glyphCacheKey && !hasComponents
-                            ? { cacheKey: glyphCacheKey }
+                        ...(effectiveGlyphCacheKey
+                            ? { cacheKey: effectiveGlyphCacheKey }
                             : {}),
                         nonspacing:
                             category === 'Mark' &&
@@ -4176,14 +4286,14 @@ export async function collectBinaryFacts(
                         free,
                         variations
                     };
-                    if (glyphCacheKey && !hasComponents) {
+                    if (effectiveGlyphCacheKey) {
                         if (modelGlyphCache.size >= MODEL_GLYPH_CACHE_MAX) {
                             const oldest = modelGlyphCache.keys().next().value;
                             if (oldest !== undefined) {
                                 modelGlyphCache.delete(oldest);
                             }
                         }
-                        modelGlyphCache.set(glyphCacheKey, glyphFacts);
+                        modelGlyphCache.set(effectiveGlyphCacheKey, glyphFacts);
                     }
                     return glyphFacts;
                 });
@@ -4238,7 +4348,6 @@ export async function collectBinaryFacts(
                 const omitted: Array<{ index: number; cacheKey: string }> = [];
                 const wireGlyphs = model.glyphs.map((g: any, index: number) => {
                     if (
-                        !g.hasComponents &&
                         typeof g.cacheKey === 'string' &&
                         knownModelGlyphKeySet.has(g.cacheKey)
                     ) {
@@ -5735,7 +5844,7 @@ export async function collectBinaryFacts(
                             }
                             return shaped;
                         };
-                        const editingOutlines = shapeEditingBytesCached(
+                        let editingOutlines = shapeEditingBytesCached(
                             editingBytes,
                             readOutlines,
                             () => {
@@ -5762,6 +5871,59 @@ export async function collectBinaryFacts(
                         const freshOutlines = shapeOutlinesWithFont(
                             fontAt(full(readOutlines.location))
                         );
+                        // FS-27: If M's editingFont lagged slightly behind the
+                        // fresh compile, wait up to 2000ms in-page on
+                        // `editingFontCompiled` so Node avoids an extra CDP poll.
+                        const freshOutlinesJson = JSON.stringify(freshOutlines);
+                        if (
+                            JSON.stringify(editingOutlines) !==
+                            freshOutlinesJson
+                        ) {
+                            let lastSeenBytes: Uint8Array | null = editingBytes;
+                            await new Promise<void>((resolve) => {
+                                let settled = false;
+                                const finish = () => {
+                                    if (settled) return;
+                                    settled = true;
+                                    window.removeEventListener(
+                                        'editingFontCompiled',
+                                        onCompiled
+                                    );
+                                    clearInterval(pollTimer);
+                                    clearTimeout(timeoutTimer);
+                                    resolve();
+                                };
+                                const checkNow = () => {
+                                    const nextBytes: Uint8Array | null =
+                                        w.fontManager?.editingFont ?? null;
+                                    if (
+                                        !nextBytes ||
+                                        nextBytes === lastSeenBytes
+                                    ) {
+                                        return;
+                                    }
+                                    lastSeenBytes = nextBytes;
+                                    editingOutlines = shapeEditingBytesCached(
+                                        nextBytes,
+                                        readOutlines
+                                    );
+                                    if (
+                                        JSON.stringify(editingOutlines) ===
+                                        freshOutlinesJson
+                                    ) {
+                                        finish();
+                                    }
+                                };
+                                const onCompiled = () => checkNow();
+                                window.addEventListener(
+                                    'editingFontCompiled',
+                                    onCompiled
+                                );
+                                const pollTimer = setInterval(checkNow, 25);
+                                const timeoutTimer = setTimeout(finish, 2000);
+                                checkNow();
+                            });
+                        }
                         if (binaryHashPromise) {
                             await binaryHashPromise;
                         }
@@ -6847,6 +7009,38 @@ function analyzeSvgPath(path: string): {
 const MODEL_CONTOURS_CACHE_MAX = 512;
 const modelContoursCache = new Map<string, ContourSummary[]>();
 
+// FS-27: 2048-entry Node LRU caching only zero-problem (pathsKey, svgPath) pairs.
+const PASSED_CONTOUR_PAIRS_MAX = 2048;
+const passedContourPairs = new Map<string, true>();
+
+function compareContoursCached(
+    drawing: ModelDrawingFacts,
+    svgPath: string,
+    actual: ContourSummary[]
+): string[] {
+    if (!drawing.paths) return [];
+    const pairKey = drawing.pathsKey ? `${drawing.pathsKey}\0${svgPath}` : null;
+    if (pairKey && passedContourPairs.has(pairKey)) {
+        passedContourPairs.delete(pairKey);
+        passedContourPairs.set(pairKey, true);
+        return [];
+    }
+    const probs = compareContours(
+        cachedModelContours(drawing.paths, drawing.pathsKey),
+        actual
+    );
+    if (probs.length === 0 && pairKey) {
+        if (passedContourPairs.size >= PASSED_CONTOUR_PAIRS_MAX) {
+            const oldest = passedContourPairs.keys().next().value;
+            if (oldest !== undefined) {
+                passedContourPairs.delete(oldest);
+            }
+        }
+        passedContourPairs.set(pairKey, true);
+    }
+    return probs;
+}
+
 function cachedModelContours(
     paths: ModelPath[],
     pathsKey?: string
@@ -6996,8 +7190,9 @@ export function compareBinaryWithModel(
                 );
             }
             if (drawing.paths) {
-                for (const problem of compareContours(
-                    cachedModelContours(drawing.paths, drawing.pathsKey),
+                for (const problem of compareContoursCached(
+                    drawing,
+                    path,
                     actual
                 )) {
                     problems.push(`${glyph.name} ${label}: ${problem}`);
@@ -7099,8 +7294,9 @@ export function compareBinaryWithModel(
                     hash
                 } = analyzeSvgPath(path);
                 if (drawing.paths) {
-                    for (const problem of compareContours(
-                        cachedModelContours(drawing.paths, drawing.pathsKey),
+                    for (const problem of compareContoursCached(
+                        drawing,
+                        path,
                         binaryContours
                     )) {
                         problems.push(

@@ -786,11 +786,57 @@ pub fn interpolate_glyph_layer(
             .map_err(|e| format!("{:?}", e));
     };
 
+    // CW-202: Strip non-compile `format_specific` keys (which can be multi-MB
+    // on glyphs with large userData) when cloning into the transient dirty-axis stub.
+    let strip_fs = |fs: &babelfont::FormatSpecific| -> babelfont::FormatSpecific {
+        let mut out = babelfont::FormatSpecific::default();
+        for (k, v) in fs.iter() {
+            if crate::compile::is_compile_relevant_glyph_or_layer_fs_key(k.as_str()) {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+        out
+    };
+    let mut stripped_glyph = babelfont::Glyph {
+        name: glyph.name.clone(),
+        production_name: glyph.production_name.clone(),
+        category: glyph.category.clone(),
+        codepoints: glyph.codepoints.clone(),
+        layers: glyph
+            .layers
+            .iter()
+            .map(|l| babelfont::Layer {
+                width: l.width,
+                name: l.name.clone(),
+                id: l.id.clone(),
+                master: l.master.clone(),
+                guides: Vec::new(),
+                shapes: l.shapes.clone(),
+                anchors: l.anchors.clone(),
+                color: l.color,
+                layer_index: l.layer_index,
+                is_background: l.is_background,
+                background_layer_id: l.background_layer_id.clone(),
+                location: l.location.clone(),
+                smart_component_location: l.smart_component_location.clone(),
+                active: l.active,
+                vertical_advance: l.vertical_advance,
+                vertical_origin: l.vertical_origin,
+                format_specific: strip_fs(&l.format_specific),
+            })
+            .collect(),
+        exported: glyph.exported,
+        direction: glyph.direction,
+        component_axes: glyph.component_axes.clone(),
+        format_specific: strip_fs(&glyph.format_specific),
+    };
+    stripped_glyph.layers.retain(|l| !l.is_background);
+
     let mut stub = babelfont::Font {
         upm: font.upm,
         axes: font.axes.clone(),
         masters: font.masters.clone(),
-        glyphs: babelfont::GlyphList(vec![glyph.clone()]),
+        glyphs: babelfont::GlyphList(vec![stripped_glyph]),
         ..babelfont::Font::default()
     };
     #[cfg(feature = "compiler")]

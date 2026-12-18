@@ -134,18 +134,6 @@ export function collectOperandKerningGroupMemberships(
     return collectKerningGroupMemberships(groups ?? undefined, glyphName);
 }
 
-export function getKerningOperandKeys(
-    glyphName: string,
-    groups: Record<string, string[]> | undefined
-): string[] {
-    return [
-        glyphName,
-        ...collectKerningGroupMemberships(groups, glyphName).map(
-            (name) => `@${name}`
-        )
-    ];
-}
-
 /**
  * Glyph-vs-class precedence for resolving which kerning rule applies:
  * glyph–glyph, glyph–group, group–glyph, then group–group.

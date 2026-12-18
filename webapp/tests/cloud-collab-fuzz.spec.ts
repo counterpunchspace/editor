@@ -1814,11 +1814,7 @@ test.describe('cloud collaboration fuzz', () => {
                         }
                     }
                     for (const glyph of raw.model.glyphs) {
-                        if (
-                            glyph &&
-                            !glyph.hasComponents &&
-                            typeof glyph.cacheKey === 'string'
-                        ) {
+                        if (glyph && typeof glyph.cacheKey === 'string') {
                             modelGlyphFactsByKey.delete(glyph.cacheKey);
                             if (
                                 modelGlyphFactsByKey.size >=
@@ -5254,18 +5250,34 @@ test.describe('cloud collaboration fuzz', () => {
                 );
                 const deletedGlyphRooms = new Set<string>();
                 if (changedGlyphRooms.length > 0) {
-                    const missingNames = await mainPage.evaluate(
-                        (names: string[]) => {
-                            const fm = (window as any).currentFontModel;
-                            if (!fm?.findGlyph) return [] as string[];
-                            return names.filter((name) => !fm.findGlyph(name));
-                        },
-                        changedGlyphRooms.map((room) =>
-                            room.slice('glyph/'.length)
-                        )
+                    const glyphNames = changedGlyphRooms.map((room) =>
+                        room.slice('glyph/'.length)
                     );
-                    for (const name of missingNames) {
-                        deletedGlyphRooms.add(`glyph/${name}`);
+                    // FS-28: Skip mainPage.evaluate when options?.pySnapshot?.glyphs
+                    // already confirms the glyph exists; only query unknownNames.
+                    const knownGlyphs = options?.pySnapshot?.glyphs;
+                    const unknownNames = knownGlyphs
+                        ? glyphNames.filter(
+                              (name) => !Object.prototype.hasOwnProperty.call(
+                                  knownGlyphs,
+                                  name
+                              )
+                          )
+                        : glyphNames;
+                    if (unknownNames.length > 0) {
+                        const missingNames = await mainPage.evaluate(
+                            (names: string[]) => {
+                                const fm = (window as any).currentFontModel;
+                                if (!fm?.findGlyph) return [] as string[];
+                                return names.filter(
+                                    (name) => !fm.findGlyph(name)
+                                );
+                            },
+                            unknownNames
+                        );
+                        for (const name of missingNames) {
+                            deletedGlyphRooms.add(`glyph/${name}`);
+                        }
                     }
                 }
                 try {
@@ -22561,6 +22573,14 @@ test.describe('cloud collaboration fuzz', () => {
                             ?.findGlyph?.('a')
                             ?.findDrawingById?.('M1');
                         const origAWidth = aM1?.width ?? null;
+                        // FH-93 (CT-97): also mutate dependent composite
+                        // adieresis/M1 outside Y.Doc tx (without passing
+                        // 'adieresis' in restoreTargets) and verify
+                        // restoreGlyphsFromYDoc recomposes & restores it.
+                        const adieresisM1 = font
+                            ?.findGlyph?.('adieresis')
+                            ?.findDrawingById?.('M1');
+                        const origAdieresisWidth = adieresisM1?.width ?? null;
                         const evictedDocId = catalogIds.find(
                             (docId) => !bridge?.hasResidentGlyphDocument?.(docId)
                         );
@@ -22574,6 +22594,12 @@ test.describe('cloud collaboration fuzz', () => {
                             bridge._isSyncing = true;
                             try {
                                 aM1.width = origAWidth + 19;
+                                if (
+                                    adieresisM1 &&
+                                    typeof origAdieresisWidth === 'number'
+                                ) {
+                                    adieresisM1.width = origAdieresisWidth + 19;
+                                }
                             } finally {
                                 bridge._isSyncing = prevSyncing;
                             }
@@ -22590,11 +22616,17 @@ test.describe('cloud collaboration fuzz', () => {
                         const restoredAWidth =
                             font?.findGlyph?.('a')?.findDrawingById?.('M1')
                                 ?.width ?? null;
+                        const restoredAdieresisWidth =
+                            font
+                                ?.findGlyph?.('adieresis')
+                                ?.findDrawingById?.('M1')?.width ?? null;
                         return {
                             liveDocs,
                             lruSize,
                             origAWidth,
                             restoredAWidth,
+                            origAdieresisWidth,
+                            restoredAdieresisWidth,
                             restoreLiveDocs,
                             restoreLruSize
                         };
@@ -22619,6 +22651,10 @@ test.describe('cloud collaboration fuzz', () => {
                         pm160Counts.restoredAWidth,
                         'FH-90 (CT-88): restoreGlyphsFromYDoc restored a/M1 width to authoritative Y.Doc value'
                     ).toBe(pm160Counts.origAWidth);
+                    expect(
+                        pm160Counts.restoredAdieresisWidth,
+                        'FH-93 (CT-97): restoreGlyphsFromYDoc recomposed & restored dependent composite adieresis/M1 width without naming it in restoreTargets'
+                    ).toBe(pm160Counts.origAdieresisWidth);
                 }
                 snapshot = await checkAll('after O2 sparse re-hydration', {
                     convergeTimeout: 180000,
@@ -30237,7 +30273,9 @@ test.describe('cloud collaboration fuzz', () => {
                                     defaultWidth: number,
                                     midW: number,
                                     angleDeg: number,
-                                    ctrlY: number
+                                    ctrlY: number,
+                                    tensionIn: number,
+                                    tensionOut: number
                                 ) => {
                                     const penPath = drawing.addPath(false);
                                     penPath.appendNode(x0, 120, 'Move');
@@ -30271,7 +30309,9 @@ test.describe('cloud collaboration fuzz', () => {
                                                 t: 1,
                                                 leftWidth: midW,
                                                 rightWidth: midW,
-                                                angleDeg
+                                                angleDeg,
+                                                tensionIn,
+                                                tensionOut
                                             },
                                             {
                                                 id: 'fh81-p2',
@@ -30290,8 +30330,8 @@ test.describe('cloud collaboration fuzz', () => {
                                         }
                                     };
                                 };
-                                addPenSkeleton(nD1, 30, 20, 10, 300);
-                                addPenSkeleton(nD2, 56, 42, 30, 340);
+                                addPenSkeleton(nD1, 30, 20, 10, 300, 1.6, 0.6);
+                                addPenSkeleton(nD2, 56, 42, 30, 340, 0.7, 2.0);
                             }
                         } finally {
                             w.patchSyncEngine.endTransaction();
@@ -30395,7 +30435,7 @@ test.describe('cloud collaboration fuzz', () => {
                     // com.counterpunch.pen on `n`, unified fontc compiled `n`
                     // at wght=550, and wasmNode.evaluate_pen_path_json expands
                     // contours + handles.
-                    const [o2HasPen, iHasPen, nInterpOutline] =
+                    const [o2PenInfo, iHasPen, nInterpOutline] =
                         await Promise.all([
                             windows[2].page.evaluate(() => {
                                 const d1 = (
@@ -30403,7 +30443,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 ).currentFontModel
                                     ?.findGlyph?.('n')
                                     ?.findDrawingByStationId?.('M1');
-                                return (d1?.paths ?? []).some(
+                                const penPath = (d1?.paths ?? []).find(
                                     (p: any) =>
                                         Boolean(
                                             p?.format_specific?.[
@@ -30411,6 +30451,17 @@ test.describe('cloud collaboration fuzz', () => {
                                             ]
                                         )
                                 );
+                                const pen =
+                                    penPath?.format_specific?.[
+                                        'com.counterpunch.pen'
+                                    ] ?? null;
+                                return {
+                                    hasPen: Boolean(pen),
+                                    p1TensionIn:
+                                        pen?.penPoints?.[1]?.tensionIn ?? null,
+                                    p1TensionOut:
+                                        pen?.penPoints?.[1]?.tensionOut ?? null
+                                };
                             }),
                             windows[1].page.evaluate(() => {
                                 const d1 = (
@@ -30443,9 +30494,16 @@ test.describe('cloud collaboration fuzz', () => {
                             })
                         ]);
                     expect(
-                        o2HasPen,
+                        o2PenInfo.hasPen,
                         'FH-81: O2 received com.counterpunch.pen on n/M1'
                     ).toBe(true);
+                    expect(
+                        {
+                            tensionIn: o2PenInfo.p1TensionIn,
+                            tensionOut: o2PenInfo.p1TensionOut
+                        },
+                        'FH-94: O2 received fh81-p1 tensionIn=1.6 & tensionOut=0.6 on n/M1'
+                    ).toEqual({ tensionIn: 1.6, tensionOut: 0.6 });
                     expect(
                         iHasPen,
                         'FH-81: I received com.counterpunch.pen on n/M1'
@@ -30859,6 +30917,130 @@ test.describe('cloud collaboration fuzz', () => {
                             ) > 1,
                         'FH-88 (CW-169): remove_overlaps=true produces a distinct contour/node summary from false on crossed Pen path'
                     ).toBe(true);
+                    // FH-94 (Node WASM): tension clamping [0.2, 2.5], high vs
+                    // low tension area monotonicity, and interior free pen point
+                    // (t: 0.5, asymmetric widths + tension) finite closed contours.
+                    const tensionNodes = [
+                        { x: 100, y: 120, nodetype: 'Move' },
+                        { x: 180, y: 360, nodetype: 'OffCurve' },
+                        { x: 320, y: 360, nodetype: 'OffCurve' },
+                        { x: 400, y: 120, nodetype: 'Curve' }
+                    ];
+                    const makeTensionEval = (
+                        tOutStart: number,
+                        tInEnd: number
+                    ) =>
+                        JSON.parse(
+                            wasmNode.evaluate_pen_path_json(
+                                JSON.stringify({
+                                    closed: false,
+                                    defaultWidth: 40,
+                                    nodes: tensionNodes,
+                                    penPoints: [
+                                        {
+                                            id: 't-start',
+                                            segmentIndex: 0,
+                                            t: 0,
+                                            leftWidth: 10,
+                                            rightWidth: 10,
+                                            angleDeg: 0,
+                                            tensionOut: tOutStart
+                                        },
+                                        {
+                                            id: 't-end',
+                                            segmentIndex: 0,
+                                            t: 1,
+                                            leftWidth: 45,
+                                            rightWidth: 45,
+                                            angleDeg: 0,
+                                            tensionIn: tInEnd
+                                        }
+                                    ]
+                                })
+                            )
+                        ) as {
+                            contours?: Array<{
+                                closed?: boolean;
+                                nodes?: Array<{ x: number; y: number }>;
+                            }>;
+                            handles?: Array<{
+                                id: string;
+                                tensionIn?: number;
+                                tensionOut?: number;
+                            }>;
+                        };
+                    const clampedEval = makeTensionEval(-5.0, 99.0);
+                    const startHandle = clampedEval.handles?.find(
+                        (h) => h.id === 't-start'
+                    );
+                    const endTensionHandle = clampedEval.handles?.find(
+                        (h) => h.id === 't-end'
+                    );
+                    expect(
+                        startHandle?.tensionOut,
+                        'FH-94: out-of-range low tensionOut clamps to 0.2'
+                    ).toBeCloseTo(0.2, 3);
+                    expect(
+                        endTensionHandle?.tensionIn,
+                        'FH-94: out-of-range high tensionIn clamps to 2.5'
+                    ).toBeCloseTo(2.5, 3);
+                    const lowTensionArea = summarizeNodes(
+                        makeTensionEval(0.25, 0.25).contours ?? []
+                    ).area;
+                    const highTensionArea = summarizeNodes(
+                        makeTensionEval(2.4, 2.4).contours ?? []
+                    ).area;
+                    expect(
+                        highTensionArea,
+                        'FH-94: higher tension toward wider endpoint increases expanded contour area monotonically'
+                    ).toBeGreaterThan(lowTensionArea);
+                    const interiorFreeContours = JSON.parse(
+                        wasmNode.expand_stroked_paths_json(
+                            JSON.stringify([
+                                {
+                                    closed: false,
+                                    nodes: tensionNodes,
+                                    format_specific: {
+                                        'com.counterpunch.pen': {
+                                            version: 1,
+                                            defaultWidth: 36,
+                                            segmentCount: 1,
+                                            penPoints: [
+                                                {
+                                                    id: 'fh94-interior',
+                                                    segmentIndex: 0,
+                                                    t: 0.5,
+                                                    leftWidth: 42,
+                                                    rightWidth: 14,
+                                                    angleDeg: 18,
+                                                    tensionIn: 1.5,
+                                                    tensionOut: 0.6
+                                                }
+                                            ]
+                                        }
+                                    }
+                                }
+                            ]),
+                            false
+                        )
+                    ) as Array<{
+                        closed?: boolean;
+                        nodes?: Array<{ x: number; y: number }>;
+                    }>;
+                    const interiorSummary =
+                        summarizeNodes(interiorFreeContours);
+                    expect(
+                        interiorFreeContours.filter((c) => c.closed).length,
+                        'FH-94: interior free pen point (t=0.5, asymmetric widths + tension) produces >= 1 closed contour'
+                    ).toBeGreaterThanOrEqual(1);
+                    expect(
+                        interiorSummary.allFinite,
+                        'FH-94: interior free pen point contours have finite coordinates'
+                    ).toBe(true);
+                    expect(
+                        interiorSummary.area,
+                        'FH-94: interior free pen point contours have non-zero area'
+                    ).toBeGreaterThan(0);
                 }
                 // FH-87 (CT-85..CT-87 + PM-161): Pen thickness drag read-only
                 // guard, stale selection prune, cancelActivePointerDrag Y.Doc
@@ -32415,6 +32597,95 @@ test.describe('cloud collaboration fuzz', () => {
                         const outlineWithAutoLsb = readGlyphOutline('m.cw144');
                         const minXAfterAutoLsb =
                             parseSvgMinX(outlineWithAutoLsb);
+                        // FH-92 (CW-187): with SUBSET_HEADER_CACHE &
+                        // LAST_COMPILED_TTF_CACHE warm (NO clearEditingCompileContext),
+                        // mutating unexported m.cw152_part must update m.cw144.
+                        bridge.beginTransaction(
+                            'FH-92 CW-187 warm-cache unexported part mutate',
+                            'm.cw152_part',
+                            {
+                                compileChangeSource: 'outline',
+                                compileEditType: 'outline'
+                            }
+                        );
+                        try {
+                            const part = font.findGlyph('m.cw152_part');
+                            for (const stId of ['M1', 'M2']) {
+                                const pd = part?.findDrawingByStationId?.(stId);
+                                const nd = pd?.paths?.[0]?.nodes?.[0];
+                                if (nd) nd.x = (nd.x ?? 20) + 25;
+                            }
+                        } finally {
+                            bridge.endTransaction();
+                        }
+                        await recompileAndApply();
+                        const outlineAfterWarmPartMutate =
+                            readGlyphOutline('m.cw144');
+                        // FH-92 (CW-188): append a closed subtraction cutter
+                        // directly on retained composite m.cw144 (keeping
+                        // automaticAlignment=true & metricLeft='==+30'), then
+                        // delete metricLeft and verify minX shift === 30.
+                        bridge.beginTransaction(
+                            'FH-92 CW-188 direct subtraction cutter on retained composite m.cw144',
+                            'm.cw144',
+                            {
+                                compileChangeSource: 'outline',
+                                compileEditType: null
+                            }
+                        );
+                        try {
+                            const g = font.findGlyph('m.cw144');
+                            for (const stId of ['M1', 'M2']) {
+                                const d = g?.findDrawingByStationId?.(stId);
+                                if (d) {
+                                    const comp = d.components?.[0];
+                                    if (comp) {
+                                        comp.automaticAlignment = true;
+                                    }
+                                    const cutter = d.addPath(true);
+                                    cutter.appendNode(80, 40, 'Line');
+                                    cutter.appendNode(110, 40, 'Line');
+                                    cutter.appendNode(110, 90, 'Line');
+                                    cutter.appendNode(80, 90, 'Line');
+                                    cutter.format_specific = {
+                                        'fip001-boolean': 'subtraction'
+                                    };
+                                }
+                            }
+                        } finally {
+                            bridge.endTransaction();
+                        }
+                        await recompileAndApply();
+                        const minXSelfBoolWithLsb = parseSvgMinX(
+                            readGlyphOutline('m.cw144')
+                        );
+                        bridge.beginTransaction(
+                            'FH-92 CW-188 delete metricLeft on m.cw144',
+                            'm.cw144',
+                            {
+                                compileChangeSource: 'outline',
+                                compileEditType: null
+                            }
+                        );
+                        try {
+                            const g = font.findGlyph('m.cw144');
+                            for (const stId of ['M1', 'M2']) {
+                                const d = g?.findDrawingByStationId?.(stId);
+                                if (d?.format_specific) {
+                                    const fs = { ...d.format_specific };
+                                    delete fs[
+                                        'com.schriftgestalt.Glyphs.metricLeft'
+                                    ];
+                                    d.format_specific = fs;
+                                }
+                            }
+                        } finally {
+                            bridge.endTransaction();
+                        }
+                        await recompileAndApply();
+                        const minXSelfBoolNoLsb = parseSvgMinX(
+                            readGlyphOutline('m.cw144')
+                        );
                         // 4. Clean up m.cw144 & m.cw152_part and restore FUZZ_TEXT.
                         bridge.beginTransaction(
                             'FH-72/FH-78/FH-79 delete temp glyphs',
@@ -32448,7 +32719,10 @@ test.describe('cloud collaboration fuzz', () => {
                             outlineWithBoolCutter,
                             outlineWithAutoLsb,
                             minXBeforeAutoLsb,
-                            minXAfterAutoLsb
+                            minXAfterAutoLsb,
+                            outlineAfterWarmPartMutate,
+                            minXSelfBoolWithLsb,
+                            minXSelfBoolNoLsb
                         };
                     }, FUZZ_TEXT);
                     expect(
@@ -32521,6 +32795,17 @@ test.describe('cloud collaboration fuzz', () => {
                                 fh72Result.minXBeforeAutoLsb
                         ),
                         'FH-89 (CW-177): setting metricLeft=+30 shifts pure-component m.cw144 minX by +30'
+                    ).toBe(30);
+                    expect(
+                        fh72Result.outlineAfterWarmPartMutate,
+                        'FH-92 (CW-187): mutating unexported m.cw152_part with warm caches updates composite m.cw144 outline'
+                    ).not.toBe(fh72Result.outlineWithAutoLsb);
+                    expect(
+                        Math.round(
+                            fh72Result.minXSelfBoolWithLsb -
+                                fh72Result.minXSelfBoolNoLsb
+                        ),
+                        'FH-92 (CW-188): direct subtraction cutter on retained composite m.cw144 preserves +30 metricLeft shift'
                     ).toBe(30);
                 }
 

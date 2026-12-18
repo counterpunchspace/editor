@@ -533,41 +533,17 @@ export function runRustRecomposeCascadeWithDiff(
     );
 }
 
-export function runRustRecomposeForKerningPairWithDiff(
+export function runRustCascadeWithDiffOp<Args extends unknown[]>(
     handle: number,
-    firstKey: string,
-    secondKey: string,
-    stationId?: string,
-    publishMode = 0
+    method: keyof RustDocBackend,
+    ...args: Args
 ): { mutated: string[]; diffs: RustCascadeLayerDiff[] } | null {
-    return runRustCascadeWithDiff(handle, (backend) =>
-        typeof backend.doc_recompose_for_kerning_pair_with_diff === 'function'
-            ? backend.doc_recompose_for_kerning_pair_with_diff(
-                  handle,
-                  firstKey,
-                  secondKey,
-                  stationId,
-                  publishMode
-              )
-            : undefined
-    );
-}
-
-export function runRustRecomposeForKerningGroupMembershipWithDiff(
-    handle: number,
-    glyphNames: string[],
-    publishMode = 0
-): { mutated: string[]; diffs: RustCascadeLayerDiff[] } | null {
-    return runRustCascadeWithDiff(handle, (backend) =>
-        typeof backend.doc_recompose_for_kerning_group_membership_with_diff ===
-        'function'
-            ? backend.doc_recompose_for_kerning_group_membership_with_diff(
-                  handle,
-                  JSON.stringify(glyphNames),
-                  publishMode
-              )
-            : undefined
-    );
+    return runRustCascadeWithDiff(handle, (backend) => {
+        const fn = backend[method] as
+            | ((handle: number, ...a: Args) => string | undefined)
+            | undefined;
+        return typeof fn === 'function' ? fn(handle, ...args) : undefined;
+    });
 }
 
 export interface RustAutomaticCompositionLayout {
@@ -697,7 +673,7 @@ export function runRustOutlineCompatibility(
     }
 }
 
-function callOptionalMutatedGlyphs<Args extends unknown[]>(
+export function runRustMutatedGlyphsOp<Args extends unknown[]>(
     handle: number,
     method: keyof RustDocBackend,
     ...args: Args
@@ -709,34 +685,6 @@ function callOptionalMutatedGlyphs<Args extends unknown[]>(
         return typeof fn === 'function' ? fn(handle, ...args) : undefined;
     });
 }
-
-export const runRustRecomposeForKerningPair = (
-    handle: number,
-    firstKey: string,
-    secondKey: string,
-    stationId?: string,
-    publishMode = 0
-): string[] | null =>
-    callOptionalMutatedGlyphs(
-        handle,
-        'doc_recompose_for_kerning_pair',
-        firstKey,
-        secondKey,
-        stationId,
-        publishMode
-    );
-
-export const runRustRecomposeForKerningGroupMembership = (
-    handle: number,
-    glyphNames: string[],
-    publishMode = 0
-): string[] | null =>
-    callOptionalMutatedGlyphs(
-        handle,
-        'doc_recompose_for_kerning_group_membership',
-        JSON.stringify(glyphNames),
-        publishMode
-    );
 
 function runRustMutatedGlyphs(
     handle: number,
@@ -755,96 +703,6 @@ function runRustMutatedGlyphs(
         return null;
     }
 }
-
-export const runRustMoveAnchorAndCascade = (
-    handle: number,
-    glyphIdx: number,
-    layerIdx: number,
-    anchorIdx: number,
-    x: number,
-    y: number,
-    publishMode = 0
-): string[] | null =>
-    callOptionalMutatedGlyphs(
-        handle,
-        'doc_move_anchor_and_cascade',
-        glyphIdx,
-        layerIdx,
-        anchorIdx,
-        x,
-        y,
-        publishMode
-    );
-
-export const runRustSetLsbAndCascade = (
-    handle: number,
-    glyphIdx: number,
-    layerIdx: number,
-    targetLsb: number,
-    publishMode = 0
-): string[] | null =>
-    callOptionalMutatedGlyphs(
-        handle,
-        'doc_set_lsb_and_cascade',
-        glyphIdx,
-        layerIdx,
-        targetLsb,
-        publishMode
-    );
-
-export const runRustSetRsbAndCascade = (
-    handle: number,
-    glyphIdx: number,
-    layerIdx: number,
-    targetRsb: number,
-    publishMode = 0
-): string[] | null =>
-    callOptionalMutatedGlyphs(
-        handle,
-        'doc_set_rsb_and_cascade',
-        glyphIdx,
-        layerIdx,
-        targetRsb,
-        publishMode
-    );
-
-export const runRustSetWidthAndCascade = (
-    handle: number,
-    glyphIdx: number,
-    layerIdx: number,
-    width: number,
-    publishMode = 0
-): string[] | null =>
-    callOptionalMutatedGlyphs(
-        handle,
-        'doc_set_width_and_cascade',
-        glyphIdx,
-        layerIdx,
-        width,
-        publishMode
-    );
-
-export const runRustMoveNodeAndCascade = (
-    handle: number,
-    glyphIdx: number,
-    layerIdx: number,
-    shapeIdx: number,
-    nodeIdx: number,
-    x: number,
-    y: number,
-    publishMode = 0
-): string[] | null =>
-    callOptionalMutatedGlyphs(
-        handle,
-        'doc_move_node_and_cascade',
-        glyphIdx,
-        layerIdx,
-        shapeIdx,
-        nodeIdx,
-        x,
-        y,
-        publishMode
-    );
 
 function proxyCacheKey(path: (string | number)[]): string {
     const len = path.length;

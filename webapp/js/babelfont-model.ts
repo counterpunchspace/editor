@@ -15,21 +15,14 @@ import {
     openRustDoc,
     registerRustDocForGC,
     retainRustDocToken,
+    runRustCascadeWithDiffOp,
     runRustGetAutomaticComponentTargetAnchorOptions,
     runRustGetAutomaticCompositionLayout,
-    runRustMoveAnchorAndCascade,
-    runRustMoveNodeAndCascade,
+    runRustMutatedGlyphsOp,
     runRustOutlineCompatibility,
     runRustPreflightManualComponentConversion,
     runRustRecomposeCascade,
     runRustRecomposeCascadeWithDiff,
-    runRustRecomposeForKerningGroupMembership,
-    runRustRecomposeForKerningGroupMembershipWithDiff,
-    runRustRecomposeForKerningPair,
-    runRustRecomposeForKerningPairWithDiff,
-    runRustSetLsbAndCascade,
-    runRustSetRsbAndCascade,
-    runRustSetWidthAndCascade,
     unregisterRustDocForGC,
     type RustCascadeLayerDiff
 } from './rust-doc-store';
@@ -106,7 +99,6 @@ import {
     filterKerningMap,
     type GlyphDeletePreflight
 } from './delete-glyphs-preflight';
-import { getKerningOperandKeys } from './kerning-utils';
 import { recordCompileBenchRecomposition } from './compile-bench-probe';
 
 export type { GlyphDeletePreflight };
@@ -3110,8 +3102,9 @@ export class Node extends SelectableArrayElementBase<Babelfont.Node, Path> {
                 if (
                     shapeIdx !== null &&
                     runDirectRustCascadeOnDrawing(drawing, (addr) =>
-                        runRustMoveNodeAndCascade(
+                        runRustMutatedGlyphsOp(
                             addr.handle,
+                            'doc_move_node_and_cascade',
                             addr.glyphIdx,
                             addr.layerIdx,
                             shapeIdx,
@@ -5281,8 +5274,9 @@ export class Anchor extends SelectableArrayElementBase<AnchorData, Drawing> {
             suppressModelRecordingDepth === 0 &&
             canUseDirectRustCascade(this) &&
             runDirectRustCascadeOnDrawing(drawing, (addr) =>
-                runRustMoveAnchorAndCascade(
+                runRustMutatedGlyphsOp(
                     addr.handle,
+                    'doc_move_anchor_and_cascade',
                     addr.glyphIdx,
                     addr.layerIdx,
                     this._index,
@@ -7057,89 +7051,6 @@ export class Drawing extends ArrayElementBase {
         if (!font) return undefined;
         return font.findStation(drawingStation.master);
     }
-    private collectUnattachedAutomaticBaseReferencePairs(): Array<
-        [string, string]
-    > {
-        if (!this.isAutomaticAlignedDrawing()) return [];
-        const layout = this.getAutomaticCompositionLayout();
-        if (!layout) return [];
-        const pairs: Array<[string, string]> = [];
-        let previousReference: string | null = null;
-        const components = this.components;
-        for (let index = 0; index < components.length; index++) {
-            const placement = layout.placements[index];
-            const reference = components[index]?.reference;
-            if (!placement || placement.hasAttachment || !reference) continue;
-            if (previousReference) pairs.push([previousReference, reference]);
-            previousReference = reference;
-        }
-        return pairs;
-    }
-    /**
-     * True when this automatic drawing stacks unattached bases that resolve to
-     * the kerning pair (`glyph` or `@group` keys).
-     */
-    usesAutomaticLigatureKerningPair(
-        firstKey: string,
-        secondKey: string
-    ): boolean {
-        const font = this.getFont();
-        if (!font) return false;
-        for (const [
-            leftRef,
-            rightRef
-        ] of this.collectUnattachedAutomaticBaseReferencePairs()) {
-            const leftKeys = getKerningOperandKeys(
-                leftRef,
-                font.first_kern_groups
-            );
-            const rightKeys = getKerningOperandKeys(
-                rightRef,
-                font.second_kern_groups
-            );
-            if (leftKeys.includes(firstKey) && rightKeys.includes(secondKey))
-                return true;
-        }
-        return false;
-    }
-    /**
-     * True when an unattached ligature operand is one of the glyphs whose
-     * kern-group membership just changed (`first` = left of the pair).
-     */
-    usesAutomaticLigatureKerningGroupMembership(
-        pairSide: 'first' | 'second',
-        glyphNames: Iterable<string>
-    ): boolean {
-        let names: ReadonlySet<string>;
-        if (glyphNames instanceof Set) names = glyphNames;
-        else {
-            const normalized = new Set<string>();
-            for (const name of glyphNames) {
-                if (typeof name === 'string' && name.length > 0)
-                    normalized.add(name);
-            }
-            names = normalized;
-        }
-        if (names.size === 0) return false;
-        for (const [
-            leftRef,
-            rightRef
-        ] of this.collectUnattachedAutomaticBaseReferencePairs()) {
-            if (
-                pairSide === 'first' &&
-                leftRef.length > 0 &&
-                names.has(leftRef)
-            )
-                return true;
-            if (
-                pairSide === 'second' &&
-                rightRef.length > 0 &&
-                names.has(rightRef)
-            )
-                return true;
-        }
-        return false;
-    }
     getComputedName(): string {
         if (isAssociatedFreeDrawing(this)) return 'Free drawing';
         const station = this.getStation();
@@ -7173,8 +7084,9 @@ export class Drawing extends ArrayElementBase {
         if (
             canUseDirectRustCascade(this) &&
             runDirectRustCascadeOnDrawing(this, (addr) =>
-                runRustSetWidthAndCascade(
+                runRustMutatedGlyphsOp(
                     addr.handle,
+                    'doc_set_width_and_cascade',
                     addr.glyphIdx,
                     addr.layerIdx,
                     rounded,
@@ -7202,21 +7114,16 @@ export class Drawing extends ArrayElementBase {
         if (
             canUseDirectRustCascade(this) &&
             runDirectRustCascadeOnDrawing(this, (addr) =>
-                side === 'left'
-                    ? runRustSetLsbAndCascade(
-                          addr.handle,
-                          addr.glyphIdx,
-                          addr.layerIdx,
-                          value,
-                          0
-                      )
-                    : runRustSetRsbAndCascade(
-                          addr.handle,
-                          addr.glyphIdx,
-                          addr.layerIdx,
-                          value,
-                          0
-                      )
+                runRustMutatedGlyphsOp(
+                    addr.handle,
+                    side === 'left'
+                        ? 'doc_set_lsb_and_cascade'
+                        : 'doc_set_rsb_and_cascade',
+                    addr.glyphIdx,
+                    addr.layerIdx,
+                    value,
+                    0
+                )
             )
         ) {
             return;
@@ -11399,16 +11306,18 @@ export class Font extends ModelBase {
     ): Set<string> {
         return this._runKerningRecompose(
             () =>
-                runRustRecomposeForKerningPairWithDiff(
+                runRustCascadeWithDiffOp(
                     this._docHandle,
+                    'doc_recompose_for_kerning_pair_with_diff',
                     firstKey,
                     secondKey,
                     undefined,
                     0
                 ),
             () =>
-                runRustRecomposeForKerningPair(
+                runRustMutatedGlyphsOp(
                     this._docHandle,
+                    'doc_recompose_for_kerning_pair',
                     firstKey,
                     secondKey,
                     undefined,
@@ -11440,15 +11349,17 @@ export class Font extends ModelBase {
         if (normalizedGlyphNames.length === 0) return new Set();
         return this._runKerningRecompose(
             () =>
-                runRustRecomposeForKerningGroupMembershipWithDiff(
+                runRustCascadeWithDiffOp(
                     this._docHandle,
-                    normalizedGlyphNames,
+                    'doc_recompose_for_kerning_group_membership_with_diff',
+                    JSON.stringify(normalizedGlyphNames),
                     0
                 ),
             () =>
-                runRustRecomposeForKerningGroupMembership(
+                runRustMutatedGlyphsOp(
                     this._docHandle,
-                    normalizedGlyphNames,
+                    'doc_recompose_for_kerning_group_membership',
+                    JSON.stringify(normalizedGlyphNames),
                     0
                 )
         );

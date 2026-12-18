@@ -1200,19 +1200,24 @@ function hasPenFlag(fs: unknown): boolean {
 
 function shapeFormatSpecificTopologySignature(fs: unknown): string {
     if (!isPlainRecord(fs)) return '0||||0|0';
+    const strokeSrc = isPlainRecord(fs['com.schriftgestalt.Glyphs.attr'])
+        ? fs['com.schriftgestalt.Glyphs.attr']
+        : fs;
     const stroked =
-        typeof fs.strokeWidth === 'number' && fs.strokeWidth > 0 ? '1' : '0';
+        typeof strokeSrc.strokeWidth === 'number' && strokeSrc.strokeWidth > 0
+            ? '1'
+            : '0';
     const capStart =
-        fs.lineCapStart !== undefined && fs.lineCapStart !== null
-            ? String(fs.lineCapStart)
+        strokeSrc.lineCapStart !== undefined && strokeSrc.lineCapStart !== null
+            ? String(strokeSrc.lineCapStart)
             : '';
     const capEnd =
-        fs.lineCapEnd !== undefined && fs.lineCapEnd !== null
-            ? String(fs.lineCapEnd)
+        strokeSrc.lineCapEnd !== undefined && strokeSrc.lineCapEnd !== null
+            ? String(strokeSrc.lineCapEnd)
             : '';
     const join =
-        fs.lineJoin !== undefined && fs.lineJoin !== null
-            ? String(fs.lineJoin)
+        strokeSrc.lineJoin !== undefined && strokeSrc.lineJoin !== null
+            ? String(strokeSrc.lineJoin)
             : '';
     const sub = fs['fip001-boolean'] === 'subtraction' ? '1' : '0';
     const pen = hasPenFlag(fs) ? '1' : '0';
@@ -1239,16 +1244,19 @@ function formatSpecificSubPathChangesTopology(
         return Boolean(oldValue) !== Boolean(newValue);
     }
     if (joined === 'com.schriftgestalt.Glyphs.attr') {
-        const oldPen =
-            isPlainRecord(oldValue) &&
-            Boolean(oldValue['com.counterpunch.pen']);
-        const newPen =
-            isPlainRecord(newValue) &&
-            Boolean(newValue['com.counterpunch.pen']);
-        return oldPen !== newPen;
+        return (
+            shapeFormatSpecificTopologySignature(oldValue) !==
+            shapeFormatSpecificTopologySignature(newValue)
+        );
     }
-    if (subRest.length !== 1) return false;
-    const prop = subRest[0];
+    let prop: string | null = null;
+    if (subRest.length === 1) {
+        prop = subRest[0];
+    } else if (joined.startsWith('com.schriftgestalt.Glyphs.attr.')) {
+        const nested = joined.slice('com.schriftgestalt.Glyphs.attr.'.length);
+        if (!nested.includes('.')) prop = nested;
+    }
+    if (!prop) return false;
     if (prop === 'strokeWidth') {
         const oldStroked = typeof oldValue === 'number' && oldValue > 0;
         const newStroked = typeof newValue === 'number' && newValue > 0;
@@ -4714,7 +4722,34 @@ export class PatchSyncEngine {
             if (glyphId === activeGlyphId) continue;
             if (this._parkGlyphDoc(glyphId, protectGlyphId)) parked += 1;
         }
+        this._sweepTombstonedDormantShards();
         return parked;
+    }
+    /** Tear down dormant tombstoned glyph shards that no longer have local state or catch-up (PM-190). */
+    private _sweepTombstonedDormantShards(): void {
+        if (this._hasConnectedLinkedPeers()) return;
+        const unloadedDocIds: string[] = [];
+        for (const [glyphId, shard] of [...this._glyphShards.entries()]) {
+            if (shard.kind !== 'dormant') continue;
+            const docId = glyphDocumentId(glyphId);
+            const mappedName = this._glyphNameById.get(glyphId);
+            if (
+                this._isTombstonedGlyphDocument(docId) &&
+                !this._glyphHasRetainedLocalState(glyphId, mappedName) &&
+                !this.hasUnsentLocalUpdates(docId) &&
+                !this.hasGlyphCatchUp(docId) &&
+                !this.isDocumentIdBroken(docId)
+            ) {
+                this._teardownGlyphShard(glyphId);
+                this._forgetGlyphNameForId(glyphId);
+                this._deleteGlyphNameIfOwned(mappedName, glyphId);
+                this._sparseWorkingGlyphIds.delete(glyphId);
+                unloadedDocIds.push(docId);
+            }
+        }
+        if (unloadedDocIds.length > 0) {
+            this._workerDocumentUnloadCallback?.(unloadedDocIds);
+        }
     }
     /**
      * The document `documentId` names. One this window does not hold is an
@@ -21323,6 +21358,7 @@ export class PatchSyncEngine {
             }
             this._collaboratorDrawingSetTouches = shifted;
         }
+        this._sweepTombstonedDormantShards();
         if (this._droppedCollaboratorTouchMaxSeq !== null) {
             const nextSeq = this._droppedCollaboratorTouchMaxSeq - cut;
             this._droppedCollaboratorTouchMaxSeq = nextSeq > 0 ? nextSeq : null;

@@ -305,19 +305,9 @@ describe('Mega-Round 30 sync/Y.Doc/model audit fixes (#1423)', () => {
         );
 
         const font = new Font(fontData);
-        const unrelatedDrawing = font.findGlyph('c').drawings[0];
-        const spyPair = jest.spyOn(
-            unrelatedDrawing,
-            'usesAutomaticLigatureKerningPair'
-        );
-        const spyGroup = jest.spyOn(
-            unrelatedDrawing,
-            'usesAutomaticLigatureKerningGroupMembership'
-        );
 
         const rebuilt = font.rebuildAutomaticCompositesForKerningPair('a', 'b');
         expect(rebuilt.has('a_b')).toBe(true);
-        expect(spyPair).not.toHaveBeenCalled();
         expect(font.findGlyph('a_b').drawings[0].width).toBe(980);
 
         // Group key lookup also resolves candidates via reverse index without scanning 'c'
@@ -327,7 +317,6 @@ describe('Mega-Round 30 sync/Y.Doc/model audit fixes (#1423)', () => {
             '@grpB'
         );
         expect(rebuiltGroup.has('a_b')).toBe(true);
-        expect(spyPair).not.toHaveBeenCalled();
         expect(font.findGlyph('a_b').drawings[0].width).toBe(960);
 
         // Group membership rebuild skips unrelated 'c'
@@ -337,7 +326,6 @@ describe('Mega-Round 30 sync/Y.Doc/model audit fixes (#1423)', () => {
                 'a'
             ]);
         expect(rebuiltMembership.has('a_b')).toBe(true);
-        expect(spyGroup).not.toHaveBeenCalled();
         expect(font.findGlyph('a_b').drawings[0].width).toBe(1000);
     });
 

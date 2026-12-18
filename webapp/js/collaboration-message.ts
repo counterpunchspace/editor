@@ -16,6 +16,7 @@ import {
     type GlyphRename,
     type WorkerReplayTarget
 } from './change-log';
+import { getRustDocHandle } from './rust-doc-store';
 
 export type CollaborationChangeDescriptor = {
     path: string;
@@ -290,8 +291,14 @@ export function withFullReplayValues(
         filled = true;
         return {
             ...change,
-            replayOldValue: cloneValue(replayOldValue),
-            replayNewValue: cloneValue(replayNewValue)
+            replayOldValue:
+                getRustDocHandle(replayOldValue) !== null
+                    ? cloneValue(replayOldValue)
+                    : replayOldValue,
+            replayNewValue:
+                getRustDocHandle(replayNewValue) !== null
+                    ? cloneValue(replayNewValue)
+                    : replayNewValue
         };
     });
     return filled ? { ...envelope, changes } : envelope;

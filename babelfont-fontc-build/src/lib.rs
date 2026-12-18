@@ -1129,7 +1129,8 @@ where
         let mut incoming_layer = match layer_ref {
             PreviewOverlayLayerRef::Typed(typed_layer) => clone_layer_for_compile(typed_layer, true),
             PreviewOverlayLayerRef::Json(layer_json) => {
-                let mut layer = existing_layer.clone();
+                // CW-202: Strip non-compile format_specific keys before applying sparse JSON.
+                let mut layer = clone_layer_for_compile(existing_layer, true);
                 apply_sparse_layer_json_to_cached_layer(
                     &mut layer,
                     &target.glyph_name,
@@ -2709,10 +2710,8 @@ pub fn sync_shared_font_on_worker(
         let should_invalidate_closure =
             invalidate_layout_closure.unwrap_or(true) || shared_guard.is_none();
         let should_clear_outlines = clear_outlines.unwrap_or(true) || shared_guard.is_none();
-        *lock_unpoisoned(&SUBSET_FONT_CACHE) = None;
-        SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
+        clear_subset_and_header_caches();
         *lock_unpoisoned(&FILTERED_FONT_CACHE) = None;
-        *lock_unpoisoned(&SUBSET_HEADER_CACHE) = None;
         invalidate_last_compiled_ttf();
         if should_invalidate_closure {
             invalidate_feature_and_closure_caches();
@@ -3026,9 +3025,7 @@ pub fn sync_shared_font_on_worker(
                 .iter()
                 .any(|name| !graph.contains_glyph(name.as_str()));
             if missing_from_graph {
-                *lock_unpoisoned(&SUBSET_FONT_CACHE) = None;
-                SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
-                *lock_unpoisoned(&SUBSET_HEADER_CACHE) = None;
+                clear_subset_and_header_caches();
                 subset_cleared = true;
                 invalidate_feature_and_closure_caches();
                 closure_invalidated = true;
@@ -3065,9 +3062,7 @@ pub fn sync_shared_font_on_worker(
                     }
                 }
                 if closure_hits_new {
-                    *lock_unpoisoned(&SUBSET_FONT_CACHE) = None;
-                    SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
-                    *lock_unpoisoned(&SUBSET_HEADER_CACHE) = None;
+                    clear_subset_and_header_caches();
                     subset_cleared = true;
                     clear_layout_closure_caches();
                     closure_invalidated = true;
@@ -3081,9 +3076,7 @@ pub fn sync_shared_font_on_worker(
             // CW-95 / CW-144: Conservative invalidation when GSUB_CLOSURE_GRAPH_CACHE is cold
             // and the font carries features/prefixes, so newly hydrated GSUB targets
             // cannot be missed by a warm subset or header cache.
-            *lock_unpoisoned(&SUBSET_FONT_CACHE) = None;
-            SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
-            *lock_unpoisoned(&SUBSET_HEADER_CACHE) = None;
+            clear_subset_and_header_caches();
             subset_cleared = true;
             clear_layout_closure_caches();
             closure_invalidated = true;
@@ -4239,7 +4232,7 @@ fn clone_font_metadata(src: &babelfont::Font, glyphs: babelfont::GlyphList) -> b
         features: src.features.clone(),
         first_kern_groups: src.first_kern_groups.clone(),
         second_kern_groups: src.second_kern_groups.clone(),
-        format_specific: src.format_specific.clone(),
+        format_specific: clone_font_format_specific_for_compile(&src.format_specific),
         source: src.source.clone(),
     }
 }
@@ -4690,30 +4683,41 @@ fn apply_filter_pipeline_inner(
             .map_err(|e| JsValue::from_str(&format!("RetainGlyphs failed: {:?}", e)))?;
     }
 
+    apply_glyphs_metadata_filters(&mut filtered, options.skip_features)?;
+
+    Ok(filtered)
+}
+
+/// CW-204: Shared Glyphs metadata filter sequence (`GlyphsNumberValue`, `GlyphsData`,
+/// `GlyphsStylisticSetLabel`, `GlyphsBracketLayers`) used by both full
+/// `apply_filter_pipeline_inner` and CW-190's pathless live kerning preview.
+fn apply_glyphs_metadata_filters(
+    font: &mut babelfont::Font,
+    skip_features: bool,
+) -> Result<(), JsValue> {
     // `GlyphsNumberValue::apply` serializes `font.features.to_fea()` and parses
     // the full FEA AST before checking `com.schriftgestalt.Glyphs.numberNames`;
     // skip the filter entirely when features are stripped or the font defines
     // no Glyphs Number Values.
-    if !options.skip_features
-        && filtered
+    if !skip_features
+        && font
             .format_specific
             .contains_key("com.schriftgestalt.Glyphs.numberNames")
     {
         GlyphsNumberValue
-            .apply(&mut filtered)
+            .apply(font)
             .map_err(|e| JsValue::from_str(&format!("GlyphsNumberValue failed: {:?}", e)))?;
     }
     GlyphsData
-        .apply(&mut filtered)
+        .apply(font)
         .map_err(|e| JsValue::from_str(&format!("GlyphsData failed: {:?}", e)))?;
     GlyphsStylisticSetLabel
-        .apply(&mut filtered)
+        .apply(font)
         .map_err(|e| JsValue::from_str(&format!("GlyphsStylisticSetLabel failed: {:?}", e)))?;
     GlyphsBracketLayers::new(vec![])
-        .apply(&mut filtered)
+        .apply(font)
         .map_err(|e| JsValue::from_str(&format!("GlyphsBracketLayers failed: {:?}", e)))?;
-
-    Ok(filtered)
+    Ok(())
 }
 
 fn parse_usize_prefix(text: &str) -> Option<(usize, usize)> {
@@ -8780,13 +8784,19 @@ fn install_native_font_cache(font: babelfont::Font) {
     install_font_and_feature_caches(font);
 }
 
-/// Drop all derived caches (subset, filtered, feature, GSUB closure, compiled TTF,
-/// glyph outlines, and preview overlays) so stale data is never reused and WASM
-/// linear memory is released before installing a new font.
-fn clear_derived_font_caches() {
+/// CW-204: Clear `SUBSET_FONT_CACHE` (and its built-at epoch) + `SUBSET_HEADER_CACHE`
+/// sequentially (preserving CW-05 non-nested mutex discipline).
+fn clear_subset_and_header_caches() {
     *lock_unpoisoned(&SUBSET_FONT_CACHE) = None;
     SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
     *lock_unpoisoned(&SUBSET_HEADER_CACHE) = None;
+}
+
+/// Drop all derived caches (subset, filtered, feature, GSUB closure, compiled TTF,
+/// glyph outlines, and optionally preview overlays) so stale data is never reused
+/// and WASM linear memory is released before installing a new font or running full export.
+fn clear_derived_font_caches(clear_preview: bool) {
+    clear_subset_and_header_caches();
     *lock_unpoisoned(&SUBSET_PRUNED_FEATURES_CACHE) = None;
     SUBSET_FEATURES_EPOCH.fetch_add(1, Ordering::Relaxed);
     *lock_unpoisoned(&FILTERED_FONT_CACHE) = None;
@@ -8794,7 +8804,9 @@ fn clear_derived_font_caches() {
     lock_unpoisoned(&RECENT_SUBSET_PARSED_FEA).clear();
     invalidate_last_compiled_ttf();
     glyph_outlines::clear_outline_cache();
-    clear_preview_overlay_internal();
+    if clear_preview {
+        clear_preview_overlay_internal();
+    }
 }
 
 fn invalidate_caches_before_ydoc_rebuild() {
@@ -8805,7 +8817,7 @@ fn invalidate_caches_before_ydoc_rebuild() {
     *lock_unpoisoned(&FONT_CACHE) = None;
     FONT_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed);
     FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
-    clear_derived_font_caches();
+    clear_derived_font_caches(true);
 }
 
 #[wasm_bindgen]
@@ -8897,7 +8909,7 @@ fn merge_ydoc_set_into_font_cache_str() -> Result<(), String> {
             .map_err(|err| err.as_string().unwrap_or_else(|| format!("{:?}", err)));
     };
     *lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE) = None;
-    clear_derived_font_caches();
+    clear_derived_font_caches(true);
 
     // Unwrap without cloning when we hold the sole Arc reference (the normal case).
     let previous_font = match Arc::try_unwrap(previous_font_arc) {
@@ -9263,7 +9275,7 @@ pub fn patch_seeded_glyph_shards_into_font_cache(glyph_ids_json: &str) -> Result
                             should_clone_for_subset = false;
                         }
                         if should_clone_for_subset {
-                            subset_patches.push(glyph.clone());
+                            subset_patches.push(clone_glyph_for_compile(&glyph, true));
                         }
                         *slot = glyph;
                     }
@@ -9535,32 +9547,17 @@ fn clear_active_subset_caches_for_closure_invalidation() {
     FILTER_EPOCH.fetch_add(1, Ordering::Relaxed);
 }
 
-fn parse_masters_json(
-    masters_json: Option<&serde_json::Value>,
-) -> Result<Option<Vec<babelfont::Master>>, JsValue> {
-    let Some(masters_json) = masters_json else {
+/// CW-204: Generic optional cache-update JSON deserializer for `masters` / `axes`.
+fn parse_optional_cache_json<T: serde::de::DeserializeOwned>(
+    value: Option<&serde_json::Value>,
+    label: &str,
+) -> Result<Option<T>, JsValue> {
+    let Some(value) = value else {
         return Ok(None);
     };
-
-    deserialize_json(masters_json).map(Some).map_err(|error| {
+    deserialize_json(value).map(Some).map_err(|error| {
         JsValue::from_str(&format!(
-            "apply_yjs_update: failed to deserialize masters cache update: {}",
-            error
-        ))
-    })
-}
-
-fn parse_axes_json(
-    axes_json: Option<&serde_json::Value>,
-) -> Result<Option<Vec<babelfont::Axis>>, JsValue> {
-    let Some(axes_json) = axes_json else {
-        return Ok(None);
-    };
-
-    deserialize_json(axes_json).map(Some).map_err(|error| {
-        JsValue::from_str(&format!(
-            "apply_yjs_update: failed to deserialize axes cache update: {}",
-            error
+            "apply_yjs_update: failed to deserialize {label} cache update: {error}"
         ))
     })
 }
@@ -9667,7 +9664,7 @@ fn refresh_masters_related_caches_from_json(
     // CW-05: deserialize masters once BEFORE locking FONT_CACHE / SUBSET_FONT_CACHE
     // so malformed JSON never leaves caches half-mutated.
     let parsed_masters = if has_native || has_subset {
-        parse_masters_json(masters_json.as_ref())?
+        parse_optional_cache_json::<Vec<babelfont::Master>>(masters_json.as_ref(), "masters")?
     } else {
         None
     };
@@ -10275,7 +10272,7 @@ fn store_font_from_value(mut json_value: serde_json::Value) -> Result<(), JsValu
     LOCAL_SPARSE_BACKED_FONT.store(false, Ordering::Relaxed);
     *lock_unpoisoned(&FONT_CACHE) = None;
     clear_layout_closure_caches();
-    clear_derived_font_caches();
+    clear_derived_font_caches(true);
 
     // Deserialize into babelfont::Font straight from the value (no string
     // round trip or retained serde_json::Value duplicate).
@@ -10579,7 +10576,7 @@ fn apply_shared_preview_layer_overlay_internal(
                 target.glyph_name, target.layer_id
             ));
         };
-        let mut owned_layer = layer.clone();
+        let mut owned_layer = clone_layer_for_compile(layer, true);
         if layer_is_automatic_aligned(&owned_layer) {
             let glyph_left_key =
                 format_specific_string(&glyph.format_specific, GLYPHS_GLYPH_METRIC_LEFT_KEY);
@@ -11269,12 +11266,18 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                         // FONT_CACHE so fallible JSON parsing never runs under
                         // a held mutex.
                         let parsed_masters = if has_native_font && refresh_masters {
-                            parse_masters_json(masters_json.as_ref())?
+                            parse_optional_cache_json::<Vec<babelfont::Master>>(
+                                masters_json.as_ref(),
+                                "masters",
+                            )?
                         } else {
                             None
                         };
                         let parsed_axes = if has_native_font && refresh_axes {
-                            parse_axes_json(axes_json.as_ref())?
+                            parse_optional_cache_json::<Vec<babelfont::Axis>>(
+                                axes_json.as_ref(),
+                                "axes",
+                            )?
                         } else {
                             None
                         };
@@ -11495,7 +11498,7 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                         // directly via `stream_native_font_from_ydoc_set()`.
                         *lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE) = None;
                         *lock_unpoisoned(&FONT_CACHE) = None;
-                        clear_derived_font_caches();
+                        clear_derived_font_caches(true);
                         FONT_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed);
                         FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
                         FILTER_EPOCH.fetch_add(1, Ordering::Relaxed);
@@ -11561,7 +11564,7 @@ pub fn clear_font_cache() {
     lock_unpoisoned(&PENDING_SHARD_PREV_NAMES).clear();
     clear_layout_closure_caches();
     lock_unpoisoned(&COMPILE_FEATURE_OVERLAY).clear();
-    clear_derived_font_caches();
+    clear_derived_font_caches(true);
     reset_debug_font_caches_with_fingerprint(None);
     FONT_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed);
     FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
@@ -13504,42 +13507,10 @@ fn compile_preview_cached_font_from_last_layout_closure_arc(
                                     &mut fast_font,
                                     &HashSet::new(),
                                 );
-                                let filters_ok = (|| -> Result<(), JsValue> {
-                                    if !compilation_options.skip_features
-                                        && fast_font
-                                            .format_specific
-                                            .contains_key("com.schriftgestalt.Glyphs.numberNames")
-                                    {
-                                        GlyphsNumberValue
-                                            .apply(&mut fast_font)
-                                            .map_err(|e| {
-                                                JsValue::from_str(&format!(
-                                                    "GlyphsNumberValue failed: {:?}",
-                                                    e
-                                                ))
-                                            })?;
-                                    }
-                                    GlyphsData.apply(&mut fast_font).map_err(|e| {
-                                        JsValue::from_str(&format!("GlyphsData failed: {:?}", e))
-                                    })?;
-                                    GlyphsStylisticSetLabel
-                                        .apply(&mut fast_font)
-                                        .map_err(|e| {
-                                            JsValue::from_str(&format!(
-                                                "GlyphsStylisticSetLabel failed: {:?}",
-                                                e
-                                            ))
-                                        })?;
-                                    GlyphsBracketLayers::new(vec![])
-                                        .apply(&mut fast_font)
-                                        .map_err(|e| {
-                                            JsValue::from_str(&format!(
-                                                "GlyphsBracketLayers failed: {:?}",
-                                                e
-                                            ))
-                                        })?;
-                                    Ok(())
-                                })()
+                                let filters_ok = apply_glyphs_metadata_filters(
+                                    &mut fast_font,
+                                    compilation_options.skip_features,
+                                )
                                 .is_ok();
                                 if filters_ok {
                                     let keep_anchors = font_has_exported_anchors(&fast_font);
@@ -14791,19 +14762,11 @@ fn compile_cached_font_inner(
             }
         }
         _ => {
-            // CW-44 / CW-121(c): Before full-font export, drop transient caches so they do
-            // not overlap with full-font `fontc::generate_font` in WASM memory.
-            *lock_unpoisoned(&FILTERED_FONT_CACHE) = None;
-            *lock_unpoisoned(&SUBSET_FONT_CACHE) = None;
-            SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
-            *lock_unpoisoned(&SUBSET_HEADER_CACHE) = None;
-            *lock_unpoisoned(&SUBSET_PRUNED_FEATURES_CACHE) = None;
-            SUBSET_FEATURES_EPOCH.fetch_add(1, Ordering::Relaxed);
-            lock_unpoisoned(&RECENT_SUBSET_PARSED_FEA).clear();
-            *lock_unpoisoned(&GSUB_CLOSURE_GRAPH_CACHE) = None;
+            // CW-44 / CW-121(c) / CW-204: Before full-font export, drop transient caches
+            // (preserving preview overlays) so they do not overlap with full-font
+            // `fontc::generate_font` in WASM memory.
+            clear_derived_font_caches(false);
             lock_unpoisoned(&DEBUG_FONT_BYTES_CACHE).clear();
-            invalidate_last_compiled_ttf();
-            glyph_outlines::clear_outline_cache();
             (get_or_rebuild_font_cache_owned()?, None)
         }
     };
@@ -27407,7 +27370,7 @@ mod tests {
         clear_font_cache();
         set_compile_feature_overlay("feature kern { pos A A -25; } kern;");
         SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(42, Ordering::Relaxed);
-        clear_derived_font_caches();
+        clear_derived_font_caches(true);
         assert_eq!(
             SUBSET_FONT_CACHE_BUILT_AT_EPOCH.load(Ordering::Relaxed),
             0,

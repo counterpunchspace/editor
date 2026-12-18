@@ -5350,48 +5350,26 @@ fn parse_component_affine(transform: Option<&Value>) -> kurbo::Affine {
         }
     }
     if let Some(obj) = t.as_object() {
-        let tx = obj
-            .get("translation")
-            .and_then(Value::as_array)
-            .and_then(|a| a.first())
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0);
-        let ty = obj
-            .get("translation")
-            .and_then(Value::as_array)
-            .and_then(|a| a.get(1))
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0);
-        let sx = obj
-            .get("scale")
-            .and_then(Value::as_array)
-            .and_then(|a| a.first())
-            .and_then(Value::as_f64)
-            .unwrap_or(1.0);
-        let sy = obj
-            .get("scale")
-            .and_then(Value::as_array)
-            .and_then(|a| a.get(1))
-            .and_then(Value::as_f64)
-            .unwrap_or(1.0);
+        let read_f64_pair = |key: &str, default: f64| -> (f64, f64) {
+            let arr = obj.get(key).and_then(Value::as_array);
+            (
+                arr.and_then(|a| a.first())
+                    .and_then(Value::as_f64)
+                    .unwrap_or(default),
+                arr.and_then(|a| a.get(1))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(default),
+            )
+        };
+        let translation = read_f64_pair("translation", 0.0);
+        let scale = read_f64_pair("scale", 1.0);
         let rot = obj.get("rotation").and_then(Value::as_f64).unwrap_or(0.0);
-        let skx = obj
-            .get("skew")
-            .and_then(Value::as_array)
-            .and_then(|a| a.first())
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0);
-        let sky = obj
-            .get("skew")
-            .and_then(Value::as_array)
-            .and_then(|a| a.get(1))
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0);
+        let skew = read_f64_pair("skew", 0.0);
         let decomposed = babelfont::DecomposedAffine {
-            translation: (tx, ty),
-            scale: (sx, sy),
+            translation,
+            scale,
             rotation: rot,
-            skew: (skx, sky),
+            skew,
             ..Default::default()
         };
         return decomposed.as_affine();

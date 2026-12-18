@@ -2819,6 +2819,22 @@ function entriesTouchMasters(entries: ChangeLogEntry[]): boolean {
     });
 }
 
+function entriesTouchMasterLocationOrTopology(
+    entries: ChangeLogEntry[]
+): boolean {
+    return entries.some((entry) => {
+        if (entry.semanticChangeLogEntries?.length)
+            return entriesTouchMasterLocationOrTopology(
+                entry.semanticChangeLogEntries
+            );
+        const segments = getPathSegments(entry.path ?? '');
+        return (
+            segments[0] === 'masters' &&
+            (segments.length <= 2 || segments[2] === 'location')
+        );
+    });
+}
+
 function entriesTouchOnlyGlyphs(entries: ChangeLogEntry[]): boolean {
     if (entries.length === 0) return false;
     return entries.every((entry) => {
@@ -3039,7 +3055,7 @@ export async function handleCommittedChangeRefresh(
         const canPreferExactVisualRefresh =
             !requiresBackgroundDrawingRefresh &&
             !committedEntriesTouchAxes(entries) &&
-            !entriesTouchMasters(entries) &&
+            !entriesTouchMasterLocationOrTopology(entries) &&
             selectedDrawing?.isAutomaticAlignedDrawing?.() !== true;
         let refreshOptions: Parameters<
             typeof refreshCanvasFromCommittedModelSync
@@ -3096,6 +3112,7 @@ export async function handleCommittedChangeRefresh(
                     !localUndoRedoVisualSync!
                         .deferAdvanceRefreshUntilCommittedCanvas,
                 skipLayerDataFetch:
+                    !window.glyphCanvas?.outlineEditor?.active ||
                     localUndoRedoVisualSync!.skipLayerDataFetch ||
                     isOutlineUnaffectedCommit ||
                     isUnrelatedGlyphOnlyCommit ||

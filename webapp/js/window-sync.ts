@@ -617,7 +617,13 @@ export class WindowSync {
                 meta
             ) => {
                 // Linked windows share this history: they need the full
-                // replay values the cloud envelope leaves out.
+                // replay values the cloud envelope leaves out. Skip when
+                // main has no linked peers connected (PM-189).
+                if (
+                    window.windowRole?.isMainWindow?.() &&
+                    this._peers.size === 0
+                )
+                    return;
                 this._queueOutboundBroadcast(
                     _update,
                     isCollaborationMessageEnvelope(collaborationMessage)
