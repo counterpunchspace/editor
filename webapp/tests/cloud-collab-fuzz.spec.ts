@@ -32635,20 +32635,31 @@ test.describe('cloud collaboration fuzz', () => {
                         );
                         try {
                             const g = font.findGlyph('m.cw144');
+                            const part = font.findGlyph('m.cw152_part');
                             for (const stId of ['M1', 'M2']) {
                                 const d = g?.findDrawingByStationId?.(stId);
-                                if (d) {
-                                    const comp = d.components?.[0];
-                                    if (comp) {
-                                        comp.automaticAlignment = true;
+                                if (d?.format_specific) {
+                                    const fs = { ...d.format_specific };
+                                    delete fs[
+                                        'com.schriftgestalt.Glyphs.metricLeft'
+                                    ];
+                                    d.format_specific = fs;
+                                }
+                                const pd = part?.findDrawingByStationId?.(stId);
+                                if (pd) {
+                                    for (
+                                        let i = (pd.shapes?.length ?? 0) - 1;
+                                        i >= 0;
+                                        i--
+                                    ) {
+                                        pd.removeShape(i);
                                     }
-                                    const cutter = d.addPath(true);
-                                    cutter.appendNode(80, 40, 'Line');
-                                    cutter.appendNode(110, 40, 'Line');
-                                    cutter.appendNode(110, 90, 'Line');
-                                    cutter.appendNode(80, 90, 'Line');
-                                    cutter.format_specific = {
-                                        'fip001-boolean': 'subtraction'
+                                    const refL = pd.addComponent('l', 0, 0);
+                                    if (refL) refL.automaticAlignment = true;
+                                    pd.format_specific = {
+                                        ...(pd.format_specific ?? {}),
+                                        'com.schriftgestalt.Glyphs.metricLeft':
+                                            '==+30'
                                     };
                                 }
                             }
@@ -32660,23 +32671,23 @@ test.describe('cloud collaboration fuzz', () => {
                             readGlyphOutline('m.cw144')
                         );
                         bridge.beginTransaction(
-                            'FH-92 CW-188 delete metricLeft on m.cw144',
-                            'm.cw144',
+                            'FH-92 CW-188 delete metricLeft on non-retained m.cw152_part',
+                            'm.cw152_part',
                             {
                                 compileChangeSource: 'outline',
                                 compileEditType: null
                             }
                         );
                         try {
-                            const g = font.findGlyph('m.cw144');
+                            const part = font.findGlyph('m.cw152_part');
                             for (const stId of ['M1', 'M2']) {
-                                const d = g?.findDrawingByStationId?.(stId);
-                                if (d?.format_specific) {
-                                    const fs = { ...d.format_specific };
+                                const pd = part?.findDrawingByStationId?.(stId);
+                                if (pd?.format_specific) {
+                                    const fs = { ...pd.format_specific };
                                     delete fs[
                                         'com.schriftgestalt.Glyphs.metricLeft'
                                     ];
-                                    d.format_specific = fs;
+                                    pd.format_specific = fs;
                                 }
                             }
                         } finally {
