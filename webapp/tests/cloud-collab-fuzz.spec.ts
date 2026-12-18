@@ -8026,7 +8026,7 @@ test.describe('cloud collaboration fuzz', () => {
                                                         ?.findGlyph?.(comp)
                                                         ?.findDrawingById?.(
                                                             'M1'
-                                                        )?.shapes?.[0]
+                                                        )?.components?.[0]
                                                         ?.reference === from;
                                                 return {
                                                     hasTo:
