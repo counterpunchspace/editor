@@ -33454,11 +33454,11 @@ test.describe('cloud collaboration fuzz', () => {
                     'FH-107: variation_sequences & cross_axis_mappings'
                 );
                 expect(
-                    (pySnap4c as any)?.variationSequences,
+                    (pySnap4c as any)?.snapshot?.variationSequences,
                     'FH-107 (CT-110): pyPeer observes variation_sequences'
                 ).toEqual({ '65038': { '65': 'a' } });
                 expect(
-                    (pySnap4c as any)?.crossAxisMappings,
+                    (pySnap4c as any)?.snapshot?.crossAxisMappings,
                     'FH-107 (CT-110): pyPeer observes cross_axis_mappings'
                 ).toEqual([{ input: { wght: 400 }, output: { wght: 400 } }]);
             }
