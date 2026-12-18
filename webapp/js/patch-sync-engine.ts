@@ -11166,22 +11166,63 @@ export class PatchSyncEngine {
         if (closing.restoreModelOnAbort)
             this._restoreFontJsonFromCommittedYDoc(closing);
     }
-    /** Re-project committed Y.Doc state for `glyphNames` back into the live model (CT-85, CT-88). */
+    /** Re-project committed Y.Doc state for `glyphNames` (and their resident dependents) back into the live model (CT-85, CT-88, CT-97). */
     restoreGlyphsFromYDoc(glyphNames: Iterable<string>): void {
         if (!this._docView() || this.yDoc.getMap('font').size === 0) return;
+        const targets = new Set<string>();
+        const seedIds: string[] = [];
+        for (const glyphName of glyphNames) {
+            if (typeof glyphName !== 'string' || glyphName.length === 0)
+                continue;
+            targets.add(glyphName);
+            const docId = this.glyphDocumentIdForName(glyphName);
+            if (docId && docId.startsWith('glyph:'))
+                seedIds.push(docId.slice(6));
+        }
+        if (targets.size === 0) return;
+        // CT-97: Live model mutations (e.g. cancelled preview drags) cascade-
+        // recompose automatic composites & metrics-key dependents on the live
+        // model. Restore any resident reverse dependents from Y.Doc too without
+        // waking evicted glyph documents.
+        if (seedIds.length > 0) {
+            for (const depId of this._sparseReverseDependentGlyphIdsForSourceIds(
+                seedIds
+            )) {
+                if (!this._hasHeldGlyphDoc(depId)) continue;
+                const depName = this._catalogGlyphName(depId);
+                if (depName) targets.add(depName);
+            }
+        }
+        const liveFont =
+            typeof window !== 'undefined'
+                ? (window as Unsafe).currentFontModel
+                : undefined;
+        if (typeof liveFont?.collectComponentDependentGlyphs === 'function') {
+            for (const depName of liveFont.collectComponentDependentGlyphs(
+                targets,
+                { includeSourceGlyphNames: true }
+            )) {
+                if (
+                    typeof depName !== 'string' ||
+                    depName.length === 0 ||
+                    targets.has(depName)
+                )
+                    continue;
+                const depDocId = this.glyphDocumentIdForName(depName);
+                if (
+                    depDocId &&
+                    depDocId.startsWith('glyph:') &&
+                    !this._hasHeldGlyphDoc(depDocId.slice(6))
+                )
+                    continue;
+                targets.add(depName);
+            }
+        }
         const patched: string[] = [];
-        const seen = new Set<string>();
         this._isSyncing = true;
         try {
             this._withGlyphEvictionSuspended(() => {
-                for (const glyphName of glyphNames) {
-                    if (
-                        typeof glyphName !== 'string' ||
-                        glyphName.length === 0 ||
-                        seen.has(glyphName)
-                    )
-                        continue;
-                    seen.add(glyphName);
+                for (const glyphName of targets) {
                     this._patchGlyphFromYDoc(glyphName);
                     patched.push(glyphName);
                 }
