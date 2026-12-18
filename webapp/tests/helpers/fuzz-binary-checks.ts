@@ -50,6 +50,7 @@ function expandStrokedModelPathNode(path: ModelPath): ModelPath[] | null {
                 x: Number(n.x),
                 y: Number(n.y),
                 nodetype: String(n.nodetype ?? 'Line'),
+                ...(n.smooth ? { smooth: true } : {}),
                 ...(n.format_specific
                     ? { format_specific: n.format_specific }
                     : {})
@@ -89,6 +90,7 @@ export type ModelNode = {
     x: number;
     y: number;
     nodetype?: string;
+    smooth?: boolean;
     format_specific?: Record<string, unknown>;
 };
 export type ModelPath = {
