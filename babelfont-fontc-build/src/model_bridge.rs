@@ -755,6 +755,93 @@ fn merge_backed_fs_into_glyph_obj(
     }
 }
 
+/// CW-229: Materialize all backed non-compile glyph & layer `format_specific` keys
+/// for `(doc_handle, gname)` from `YRS_DOC_ARENA[entry.yrs_handle]` into `DOC_STORE`
+/// if `gname` still exists in `DOC_STORE[doc_handle]`.
+fn materialize_backing_entry_into_doc(doc_handle: u32, gname: &str, entry: &YrsFsBackingEntry) {
+    let target: Option<(usize, Vec<(usize, String)>)> = with_doc(doc_handle, |doc| {
+        let gi = *doc.glyph_index.get(gname)?;
+        let layer_ids = match doc.glyphs.get(gi) {
+            Some(counterpunch_core::doc_store::GlyphSlot::Typed(t)) => t
+                .glyph
+                .layers
+                .iter()
+                .enumerate()
+                .filter_map(|(i, l)| l.id.clone().map(|id| (i, id)))
+                .collect(),
+            _ => Vec::new(),
+        };
+        Some((gi, layer_ids))
+    })
+    .flatten();
+    let Some((gi, layer_ids)) = target else {
+        return;
+    };
+    if entry.glyph_backed {
+        let extra = read_backed_non_compile_entries(entry.yrs_handle, None);
+        if !extra.is_empty() {
+            let _ = with_doc_mut(doc_handle, |doc| {
+                doc.merge_non_compile_format_specific(gi, None, extra);
+            });
+        }
+    }
+    for (li, lid) in layer_ids {
+        if entry.is_layer_backed(&lid) {
+            let extra = read_backed_non_compile_entries(entry.yrs_handle, Some(&lid));
+            if !extra.is_empty() {
+                let _ = with_doc_mut(doc_handle, |doc| {
+                    doc.merge_non_compile_format_specific(gi, Some(li), extra);
+                });
+            }
+        }
+    }
+}
+
+/// CW-229: When splicing `["glyphs"]`, remove `YRS_FS_BACKING` entries ONLY for
+/// the glyph(s) actually removed in `[start..start+delete_count]` (plus any
+/// colliding inserted glyph names), preserving backing for all untouched glyphs.
+fn detach_spliced_glyph_backing(
+    doc_handle: u32,
+    start: isize,
+    delete_count: Option<usize>,
+    inserted_items: &[serde_json::Value],
+) {
+    if !doc_has_any_yrs_fs_backing(doc_handle) {
+        return;
+    }
+    let removed_names: Vec<String> = with_doc(doc_handle, |doc| {
+        let len = doc.glyphs.len();
+        let s = if start < 0 {
+            len.saturating_sub(start.unsigned_abs())
+        } else {
+            (start as usize).min(len)
+        };
+        let end = match delete_count {
+            Some(dc) => s.saturating_add(dc).min(len),
+            None => len,
+        };
+        doc.glyphs[s..end]
+            .iter()
+            .filter_map(|slot| slot.name().map(str::to_string))
+            .collect()
+    })
+    .unwrap_or_default();
+    if removed_names.is_empty() && inserted_items.is_empty() {
+        return;
+    }
+    YRS_FS_BACKING.with(|cell| {
+        let mut map = cell.borrow_mut();
+        for name in removed_names {
+            map.remove(&(doc_handle, name));
+        }
+        for item in inserted_items {
+            if let Some(name) = item.get("name").and_then(serde_json::Value::as_str) {
+                map.remove(&(doc_handle, name.to_string()));
+            }
+        }
+    });
+}
+
 /// CW-229: Materialize non-compile `format_specific` keys into `DOC_STORE` and detach
 /// the affected backing entry before a local mutation/delete so local edits never lose
 /// sibling keys and never get shadowed by stale `YRS_DOC_ARENA` data.
@@ -768,7 +855,9 @@ fn prepare_yrs_fs_backing_for_mutation(
     }
     match segs {
         [PathSeg::Key(g)] if g == "glyphs" => {
-            YRS_FS_BACKING.with(|cell| cell.borrow_mut().retain(|(dh, _), _| *dh != doc_handle));
+            if is_whole_replace_or_delete {
+                YRS_FS_BACKING.with(|cell| cell.borrow_mut().retain(|(dh, _), _| *dh != doc_handle));
+            }
         }
         [PathSeg::Key(g), PathSeg::Index(gi), rest @ ..] if g == "glyphs" => {
             let layer_idx = match rest {
@@ -1372,7 +1461,15 @@ pub fn doc_array_push_json(handle: u32, path_json: &str, value_json: String) -> 
     let segs = parse_path_segs(path_json)?;
     let val: serde_json::Value = serde_json::from_str(&value_json).map_err(err_to_js)?;
     drop(value_json);
-    prepare_yrs_fs_backing_for_mutation(handle, &segs, false);
+    if matches!(segs.as_slice(), [PathSeg::Key(g)] if g == "glyphs") {
+        if let Some(name) = val.get("name").and_then(serde_json::Value::as_str) {
+            YRS_FS_BACKING.with(|cell| {
+                cell.borrow_mut().remove(&(handle, name.to_string()));
+            });
+        }
+    } else {
+        prepare_yrs_fs_backing_for_mutation(handle, &segs, false);
+    }
     with_doc_mut_result(handle, || -1, |doc| Ok(doc.array_push(&segs, val)))
 }
 
@@ -1395,7 +1492,11 @@ pub fn doc_array_splice_json(
     let segs = parse_path_segs(path_json)?;
     let items = parse_json_array_or_empty(&items_json)?;
     drop(items_json);
-    prepare_yrs_fs_backing_for_mutation(handle, &segs, false);
+    if matches!(segs.as_slice(), [PathSeg::Key(g)] if g == "glyphs") {
+        detach_spliced_glyph_backing(handle, start as isize, Some(delete_count), &items);
+    } else {
+        prepare_yrs_fs_backing_for_mutation(handle, &segs, false);
+    }
     with_doc_mut_result(handle, || "[]".to_string(), |doc| {
         match doc.array_splice(&segs, start, delete_count, items) {
             Some(removed) => {
@@ -1419,8 +1520,12 @@ pub fn doc_array_splice_discard(
     let segs = parse_path_segs(path_json)?;
     let items = parse_json_array_or_empty(&items_json)?;
     drop(items_json);
-    prepare_yrs_fs_backing_for_mutation(handle, &segs, false);
     let dc = (delete_count >= 0).then_some(delete_count as usize);
+    if matches!(segs.as_slice(), [PathSeg::Key(g)] if g == "glyphs") {
+        detach_spliced_glyph_backing(handle, start as isize, dc, &items);
+    } else {
+        prepare_yrs_fs_backing_for_mutation(handle, &segs, false);
+    }
     with_doc_mut_result(handle, || false, |doc| {
         doc.array_splice_discard(&segs, start as isize, dc, items)
             .map_err(err_to_js)
@@ -3420,7 +3525,23 @@ pub fn yrs_doc_create(client_id: Option<f64>, skip_gc: bool) -> u32 {
 
 #[wasm_bindgen]
 pub fn yrs_doc_destroy(handle: u32) -> bool {
-    YRS_FS_BACKING.with(|cell| cell.borrow_mut().retain(|_, e| e.yrs_handle != handle));
+    // CW-229: When parking a live glyph shard to dormant, the glyph still lives
+    // in `DOC_STORE`. Materialize any backed non-compile `format_specific` keys
+    // into `DOC_STORE` BEFORE removing `handle` from `YRS_DOC_ARENA`.
+    let affected: Vec<(u32, String, YrsFsBackingEntry)> = YRS_FS_BACKING.with(|cell| {
+        let mut map = cell.borrow_mut();
+        let keys: Vec<(u32, String)> = map
+            .iter()
+            .filter(|(_, e)| e.yrs_handle == handle)
+            .map(|(k, _)| k.clone())
+            .collect();
+        keys.into_iter()
+            .filter_map(|k| map.remove(&k).map(|e| (k.0, k.1, e)))
+            .collect()
+    });
+    for (doc_handle, gname, entry) in affected {
+        materialize_backing_entry_into_doc(doc_handle, &gname, &entry);
+    }
     YRS_DOC_ARENA.with(|arena| {
         let mut map = arena.borrow_mut();
         let removed = map.remove(&handle).is_some();
@@ -5445,7 +5566,41 @@ mod ct4_yrs_ref_tests {
         assert_eq!(doc_value_kind_inner(doc_handle, &p_true), 3);
         assert_eq!(doc_value_kind_inner(doc_handle, &p_num), 4);
 
+        // CW-229: Pushing & splicing OTHER glyphs in `["glyphs"]` must preserve
+        // `YRS_FS_BACKING` for `"fuzz.parted"`.
+        let other_glyph = serde_json::json!({
+            "name": "fuzz.renamed",
+            "category": "Base",
+            "exported": true,
+            "layers": []
+        });
+        assert_eq!(
+            doc_array_push_json(doc_handle, "[\"glyphs\"]", other_glyph.to_string()).unwrap(),
+            2
+        );
+        assert_eq!(
+            doc_get_str_inner(doc_handle, &p_str).as_deref(),
+            Some("payload-0")
+        );
+        assert!(yrs_fs_backing_entry(doc_handle, "fuzz.parted").is_some());
+
+        // Splice out index 1 (`fuzz.renamed`): `fuzz.parted` at index 0 stays backed.
+        let _ = doc_array_splice_json(doc_handle, "[\"glyphs\"]", 1, 1, "[]".to_string()).unwrap();
+        assert!(yrs_fs_backing_entry(doc_handle, "fuzz.parted").is_some());
+        assert_eq!(
+            doc_get_str_inner(doc_handle, &p_str).as_deref(),
+            Some("payload-0")
+        );
+
+        // CW-229: Destroying `yrs_handle` (dormant shard parking) while `fuzz.parted`
+        // still lives in `DOC_STORE` must materialize non-compile keys so reads still work.
         assert!(yrs_doc_destroy(yrs_handle));
+        assert!(!doc_has_any_yrs_fs_backing(doc_handle));
+        assert_eq!(doc_value_kind_inner(doc_handle, &p_str), 5);
+        assert_eq!(
+            doc_get_str_inner(doc_handle, &p_str).as_deref(),
+            Some("payload-0")
+        );
         assert!(doc_close(doc_handle));
     }
 }
