@@ -2241,7 +2241,19 @@ export class GlyphOverviewView {
             }
         }
         this.container.scrollTop = savedScrollTop;
-        if (addedIds.length > 0) this.scheduleBatchRender();
+        if (addedIds.length > 0) {
+            if (this.isOverviewHidden()) {
+                this.pendingHiddenFullOutlineRender = {
+                    location: { ...this.currentLocation },
+                    invalidateSharedOutlines: Boolean(
+                        this.pendingHiddenFullOutlineRender
+                            ?.invalidateSharedOutlines
+                    )
+                };
+            } else {
+                this.scheduleBatchRender();
+            }
+        }
         this.onGlyphsSynced();
         if (removedIds.length > 0 || addedIds.length > 0) {
             console.log(

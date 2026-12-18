@@ -857,6 +857,12 @@ class GlyphOverview extends GlyphOverviewView {
                     this.cancelChangedGlyphRefresh();
                 }
             } else {
+                // PM-216: While the overview is hidden, drop stale tile data
+                // immediately instead of retaining stale-while-revalidate
+                // geometry until visibility returns.
+                if (this.isOverviewHidden()) {
+                    targetTile.cachedData = undefined;
+                }
                 this.pendingChangedGlyphs.add(glyphName);
             }
             queuedAnyGlyph = true;
