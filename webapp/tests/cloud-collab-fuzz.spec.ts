@@ -32332,7 +32332,7 @@ test.describe('cloud collaboration fuzz', () => {
                                     }
                                     const comp = d.components?.[0];
                                     if (comp) {
-                                        comp.automatic = true;
+                                        comp.automaticAlignment = true;
                                     }
                                     if (d.format_specific) {
                                         const fs = { ...d.format_specific };
