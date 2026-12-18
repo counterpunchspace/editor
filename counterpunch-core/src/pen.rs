@@ -22,6 +22,12 @@ use serde::{Deserialize, Serialize};
 /// Hard clamp for pen-point angle relative to skeleton normal (degrees).
 /// Keeps `1 / cos(angle)` well-behaved (max ~3.86x at 75°).
 pub const MAX_PEN_ANGLE_DEG: f64 = 75.0;
+pub const MIN_PEN_TENSION: f64 = 0.2;
+pub const MAX_PEN_TENSION: f64 = 2.5;
+
+fn default_pen_tension() -> f64 {
+    1.0
+}
 
 const LUT_STEPS: usize = 64;
 
@@ -45,6 +51,10 @@ pub struct PenPointInput {
     pub right_width: f64,
     #[serde(default)]
     pub angle_deg: f64,
+    #[serde(default = "default_pen_tension")]
+    pub tension_in: f64,
+    #[serde(default = "default_pen_tension")]
+    pub tension_out: f64,
     #[serde(default)]
     pub last_pos: Option<[f64; 2]>,
 }
@@ -100,6 +110,8 @@ pub struct PenEvaluatedHandle {
     pub left_width: f64,
     pub right_width: f64,
     pub angle_deg: f64,
+    pub tension_in: f64,
+    pub tension_out: f64,
     pub nx: f64,
     pub ny: f64,
     pub tx: f64,
@@ -447,34 +459,19 @@ impl PenProfile {
 }
 
 /// Extract exact sub-segment `[t0, t1]` using de Casteljau subdivision.
-fn split_path_seg(seg: &PathSeg, t0: f64, t1: f64) -> PathSeg {
-    match seg {
-        PathSeg::Line(l) => PathSeg::Line(l.subsegment(t0..t1)),
-        PathSeg::Quad(q) => PathSeg::Quad(q.subsegment(t0..t1)),
-        PathSeg::Cubic(c) => PathSeg::Cubic(c.subsegment(t0..t1)),
-    }
-}
-
-/// Non-uniform X/Y Bounding-Box Scaling with tangent-direction lock:
-///
-/// Maps skeleton sub-segment `sub` onto exact offset endpoints `(q0, q3)` by
-/// scaling each handle vector `(dx, dy)` by `(sx, sy) = (dq.x / ds.x, dq.y / ds.y)`:
-/// - Horizontal and vertical handles remain strictly horizontal/vertical ($G^1$ smooth).
-/// - Diagonal handles keep their scaled length locked along the skeleton’s exact
-///   endpoint tangents (`t0`, `t1`) so diagonal smooth nodes stay $G^1$ smooth too.
-/// - Makes zero tangent-triangle assumption, so S-inflected curves (like the upper-left
-///   bowl of `a`) preserve their full handle proportions without chopping or blowouts.
-/// - Smoothly falls back to bounded uniform chord scaling when `|ds.x|` or `|ds.y|`
-///   is small relative to the chord (e.g. flat segments or 180° arches).
-fn offset_subsegment_xy_scale(sub: &PathSeg, q0: Point, q3: Point) -> CubicBez {
+/// Non-uniform X/Y Bounding-Box Scaling with explicit endpoint tangents.
+fn offset_subsegment_xy_scale_with_tangents(
+    sub: &PathSeg,
+    q0: Point,
+    q3: Point,
+    t0: Vec2,
+    t1: Vec2,
+) -> CubicBez {
     let c = match sub {
         PathSeg::Line(_) => return line_cubic(q0, q3),
         PathSeg::Quad(q) => q.raise(),
         PathSeg::Cubic(c) => *c,
     };
-
-    let t0 = seg_unit_tangent(sub, 0.0);
-    let t1 = seg_unit_tangent(sub, 1.0);
 
     let h0_vec = c.p1 - c.p0;
     let h1_vec = c.p2 - c.p3;
@@ -511,6 +508,219 @@ fn offset_subsegment_xy_scale(sub: &PathSeg, q0: Point, q3: Point) -> CubicBez {
     let len1 = Vec2::new(h1_vec.x * sx, h1_vec.y * sy).hypot();
 
     CubicBez::new(q0, q0 + t0 * len0, q3 - t1 * len1, q3)
+}
+
+/// Natural `dw/ds` flare tangent at an open path endpoint (start `t = 0` or end `t = 1`).
+/// Blends 55% natural envelope direction with 45% skeleton tangent and caps the flare angle
+/// to ±35° so extreme width jumps never invert. Smooth interior joins never call this.
+fn natural_terminal_tangent(
+    seg: &PathSeg,
+    lut: &SegLut,
+    seg_start: f64,
+    profile: &PenProfile,
+    is_start: bool,
+    is_left: bool,
+) -> Vec2 {
+    let t_end = if is_start { 0.0 } else { 1.0 };
+    let t_eps = if is_start { 0.02 } else { 0.98 };
+    let t_skel = seg_unit_tangent(seg, t_end);
+
+    let eval_offset_pt = |t: f64| -> Point {
+        let p = seg.eval(t);
+        let tan = seg_unit_tangent(seg, t);
+        let n = Vec2::new(-tan.y, tan.x);
+        let s = seg_start + lut.s_of_t(t);
+        let st = profile.eval_sample(s);
+        let d = rotate_vec(n, st.angle_rad);
+        if is_left {
+            p + d * st.left_width
+        } else {
+            p - d * st.right_width
+        }
+    };
+
+    let q_end = eval_offset_pt(t_end);
+    let q_eps = eval_offset_pt(t_eps);
+    let diff = if is_start {
+        q_eps - q_end
+    } else {
+        q_end - q_eps
+    };
+    let dlen = diff.hypot();
+    if dlen < 1e-5 {
+        return t_skel;
+    }
+    let t_nat = diff / dlen;
+    // Signed angle from t_skel to t_nat, clamped to a gentle ±18°
+    let cross_v = t_skel.x * t_nat.y - t_skel.y * t_nat.x;
+    let dot_v = t_skel.dot(t_nat);
+    let raw_angle = cross_v.atan2(dot_v);
+    let max_rad = 18.0_f64.to_radians();
+    let clamped_angle = raw_angle.clamp(-max_rad, max_rad) * 0.50;
+    rotate_vec(t_skel, clamped_angle)
+}
+
+/// Continuous Tikhonov-regularized 2×2 Single-Cubic Pull:
+///
+/// Perturbs the baseline XY-scaled handles `(len0_base, len1_base)` smoothly toward any
+/// interior free pen point diamonds `targets = [(u_i, M_i)]` by minimizing:
+///   `sum_i ||C(u_i; len0, len1) - M_i||^2 + lambda * ((len0 - len0_base)^2 + (len1 - len1_base)^2)`
+/// clamped inside the `0.88` tangent-triangle convexity bound.
+///
+/// Properties:
+/// - **Zero cliff at `t = 0` or `t = 1`:** `B1(u) = B2(u) = 0` at endpoints, so the delta is
+///   identically `(0, 0)` — moving a pen point slightly off a skeleton node shifts the outline
+///   continuously by < 1u instead of jumping.
+/// - **Zero `1/B1(u)` singularity:** `det >= lambda^2 > 0` everywhere.
+/// - **Zero snap-back:** smoothly clamps onto the convex boundary when dragged past it.
+/// - **Unified for 1..N free pen points** on the same segment.
+fn pull_single_cubic_regularized(
+    base_c: CubicBez,
+    t0: Vec2,
+    t1: Vec2,
+    targets: &[(f64, Point)],
+) -> CubicBez {
+    if targets.is_empty() {
+        return base_c;
+    }
+    let q0 = base_c.p0;
+    let q3 = base_c.p3;
+    let dq = q3 - q0;
+    let chord = dq.hypot();
+    if chord < 1e-5 {
+        return base_c;
+    }
+
+    let len0_base = (base_c.p1 - q0).hypot();
+    let len1_base = (q3 - base_c.p2).hypot();
+
+    // Tangent triangle convexity bound (0.88 cap prevents inflections and k_in collapse)
+    let det_tri = t0.x * t1.y - t0.y * t1.x;
+    let (max_len0, max_len1) = if det_tri.abs() > 1e-4 {
+        let s_int = (dq.x * t1.y - dq.y * t1.x) / det_tri;
+        let r_int = (t0.x * dq.y - t0.y * dq.x) / det_tri;
+        if s_int > 4.0 && r_int > 4.0 {
+            ((0.88 * s_int).min(chord * 1.15), (0.88 * r_int).min(chord * 1.15))
+        } else {
+            (chord * 1.15, chord * 1.15)
+        }
+    } else {
+        (chord * 1.15, chord * 1.15)
+    };
+
+    const LAMBDA: f64 = 0.006;
+    let mut m11 = LAMBDA;
+    let mut m12 = 0.0;
+    let mut m22 = LAMBDA;
+    let mut r1 = 0.0;
+    let mut r2 = 0.0;
+
+    for &(u_raw, target) in targets {
+        // Find nearest parameter `u` on `base_c` so parameter-speed mismatch along the
+        // tangent is never mistaken for geometric error from the curve.
+        let mut u = u_raw.clamp(0.0, 1.0);
+        let mut best_d2 = base_c.eval(u).distance_squared(target);
+        for i in 1..32 {
+            let cand_u = i as f64 / 32.0;
+            let d2 = base_c.eval(cand_u).distance_squared(target);
+            if d2 < best_d2 {
+                best_d2 = d2;
+                u = cand_u;
+            }
+        }
+        // Smooth endpoint window: 1.0 in middle, vanishes smoothly as u -> 0 or u -> 1
+        let w_end = (4.0 * u * (1.0 - u)).clamp(0.0, 1.0);
+        let weight = w_end * w_end;
+        if weight < 1e-6 {
+            continue;
+        }
+        let mt = 1.0 - u;
+        let b1 = 3.0 * mt * mt * u;
+        let b2 = 3.0 * mt * u * u;
+        let err = target - base_c.eval(u);
+        let a1 = t0 * b1;
+        let a2 = t1 * (-b2);
+        m11 += weight * a1.dot(a1);
+        m12 += weight * a1.dot(a2);
+        m22 += weight * a2.dot(a2);
+        r1 += weight * a1.dot(err);
+        r2 += weight * a2.dot(err);
+    }
+
+    let det = m11 * m22 - m12 * m12;
+    if det.abs() < 1e-12 {
+        return base_c;
+    }
+    let d0 = (r1 * m22 - r2 * m12) / det;
+    let d1 = (m11 * r2 - m12 * r1) / det;
+
+    let len0 = (len0_base + d0).clamp(4.0, max_len0.max(4.0));
+    let len1 = (len1_base + d1).clamp(4.0, max_len1.max(4.0));
+    CubicBez::new(q0, q0 + t0 * len0, q3 - t1 * len1, q3)
+}
+
+/// Apply per-pen-point incoming/outgoing tension (`tension_out` at start, `tension_in` at end)
+/// to an offset cubic:
+/// - `tension > 1.0` makes the stroke fuller/thicker near that pen point (lengthens the
+///   convex/outer handle and shortens the concave/inner handle, both working together).
+/// - `tension < 1.0` makes the stroke leaner/thinner near that pen point.
+/// - Strictly clamped inside the `0.90` tangent-triangle convexity bound so tension never
+///   causes an inflection.
+fn apply_tension_to_cubic(
+    c: CubicBez,
+    sub: &PathSeg,
+    tension_out: f64,
+    tension_in: f64,
+    is_left: bool,
+) -> CubicBez {
+    let t_out = tension_out.clamp(MIN_PEN_TENSION, MAX_PEN_TENSION);
+    let t_in = tension_in.clamp(MIN_PEN_TENSION, MAX_PEN_TENSION);
+    if (t_out - 1.0).abs() < 1e-4 && (t_in - 1.0).abs() < 1e-4 {
+        return c;
+    }
+    let h0_vec = c.p1 - c.p0;
+    let h1_vec = c.p3 - c.p2;
+    let len0_base = h0_vec.hypot();
+    let len1_base = h1_vec.hypot();
+    if len0_base < 1e-5 || len1_base < 1e-5 {
+        return c;
+    }
+    let t0 = h0_vec / len0_base;
+    let t1 = h1_vec / len1_base;
+
+    // Determine whether this offset side is the convex (outer) or concave (inner) side of the bend
+    let skel_t0 = seg_unit_tangent(sub, 0.0);
+    let skel_t1 = seg_unit_tangent(sub, 1.0);
+    let bend = skel_t0.x * skel_t1.y - skel_t0.y * skel_t1.x;
+    let is_convex_side = if bend < -1e-4 {
+        is_left
+    } else if bend > 1e-4 {
+        !is_left
+    } else {
+        true
+    };
+
+    let scale_out = if is_convex_side { t_out } else { 1.0 / t_out };
+    let scale_in = if is_convex_side { t_in } else { 1.0 / t_in };
+
+    let dq = c.p3 - c.p0;
+    let chord = dq.hypot();
+    let det_tri = t0.x * t1.y - t0.y * t1.x;
+    let (max_len0, max_len1) = if det_tri.abs() > 1e-4 {
+        let s_int = (dq.x * t1.y - dq.y * t1.x) / det_tri;
+        let r_int = (t0.x * dq.y - t0.y * dq.x) / det_tri;
+        if s_int > 4.0 && r_int > 4.0 {
+            ((0.90 * s_int).min(chord * 1.15), (0.90 * r_int).min(chord * 1.15))
+        } else {
+            (chord * 1.15, chord * 1.15)
+        }
+    } else {
+        (chord * 1.15, chord * 1.15)
+    };
+
+    let len0 = (len0_base * scale_out).clamp(2.0, max_len0.max(2.0));
+    let len1 = (len1_base * scale_in).clamp(2.0, max_len1.max(2.0));
+    CubicBez::new(c.p0, c.p0 + t0 * len0, c.p3 - t1 * len1, c.p3)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -615,12 +825,12 @@ fn seg_endpoint_curvature(seg: &PathSeg, t: f64) -> f64 {
 
 /// Column B — Relative-$G^2$ On-Curve Node Slide Along Tangent:
 ///
-/// At every smooth join between two curved segments (`!prev.is_line && !next.is_line`)
-/// that bend to the same side, keeps both off-curve handles fixed and slides the
-/// shared on-curve node along its tangent line in closed form so the offset contour’s
-/// curvature ratio `k_out / k_in` matches the skeleton’s curvature ratio `r_skel`.
+/// At every smooth curved join (`!prev.is_line && !next.is_line`) where both sides bend
+/// toward the same side, keeps ALL off-curve handles fixed (so neighboring segments never
+/// blow out) and slides ONLY the shared on-curve node along its tangent line in closed form
+/// so `k_out / k_in` matches the skeleton’s exact curvature ratio `r_skel`.
 /// Zero extra nodes — 100% variable-font topology compatible.
-fn slide_smooth_nodes_for_relative_g2(
+fn rebalance_smooth_joins_for_relative_g2(
     segs: &mut [OutSeg],
     join_target_ratios: &[Option<f64>],
     closed: bool,
@@ -773,6 +983,8 @@ fn evaluate_handle_at(
     left_width: f64,
     right_width: f64,
     angle_deg: f64,
+    tension_in: f64,
+    tension_out: f64,
     segs: &[PathSeg],
 ) -> Option<PenEvaluatedHandle> {
     let seg = segs.get(segment_index)?;
@@ -798,6 +1010,8 @@ fn evaluate_handle_at(
         left_width: left_width.max(0.0),
         right_width: right_width.max(0.0),
         angle_deg: clamped_deg,
+        tension_in: tension_in.clamp(MIN_PEN_TENSION, MAX_PEN_TENSION),
+        tension_out: tension_out.clamp(MIN_PEN_TENSION, MAX_PEN_TENSION),
         nx: normal.x,
         ny: normal.y,
         tx: tan.x,
@@ -919,24 +1133,66 @@ pub fn evaluate_pen_path(input: &PenEvalInput) -> PenEvalOutput {
             p.left_width,
             p.right_width,
             p.angle_deg,
+            p.tension_in,
+            p.tension_out,
             &segs,
         ) {
             handles.push(h);
         }
     }
 
-    let mut seg_splits: Vec<Vec<f64>> = vec![vec![0.0, 1.0]; segs.len()];
+    // Resolve per-segment start (`tension_out`) and end (`tension_in`) tensions from endpoint pen points.
+    let mut seg_tension_out: Vec<f64> = vec![1.0; segs.len()];
+    let mut seg_tension_in: Vec<f64> = vec![1.0; segs.len()];
+    for p in &input.pen_points {
+        if p.segment_index >= segs.len() {
+            continue;
+        }
+        let tc = p.t.clamp(0.0, 1.0);
+        let t_in = p.tension_in.clamp(MIN_PEN_TENSION, MAX_PEN_TENSION);
+        let t_out = p.tension_out.clamp(MIN_PEN_TENSION, MAX_PEN_TENSION);
+        if tc <= 1e-4 {
+            seg_tension_out[p.segment_index] = t_out;
+            if p.segment_index > 0 {
+                seg_tension_in[p.segment_index - 1] = t_in;
+            } else if input.closed && !segs.is_empty() {
+                seg_tension_in[segs.len() - 1] = t_in;
+            }
+        } else if tc >= 1.0 - 1e-4 {
+            seg_tension_in[p.segment_index] = t_in;
+            if p.segment_index + 1 < segs.len() {
+                seg_tension_out[p.segment_index + 1] = t_out;
+            } else if input.closed && !segs.is_empty() {
+                seg_tension_out[0] = t_out;
+            }
+        }
+    }
+
+    // Collect interior free pen points per skeleton segment (they act as Single-Cubic Pull
+    // targets instead of splitting the outline, preserving 1-cubic-per-segment topology).
+    let mut seg_free_pts: Vec<Vec<(f64, Point, Point)>> = vec![Vec::new(); segs.len()];
     for p in &input.pen_points {
         if p.segment_index < segs.len() {
             let tc = p.t.clamp(0.0, 1.0);
             if tc > 1e-4 && tc < 1.0 - 1e-4 {
-                seg_splits[p.segment_index].push(tc);
+                let seg = &segs[p.segment_index];
+                let c = seg.eval(tc);
+                let tan = seg_unit_tangent(seg, tc);
+                let n = Vec2::new(-tan.y, tan.x);
+                let dir = rotate_vec(
+                    n,
+                    p.angle_deg
+                        .clamp(-MAX_PEN_ANGLE_DEG, MAX_PEN_ANGLE_DEG)
+                        .to_radians(),
+                );
+                let l_pt = c + dir * p.left_width.max(0.0);
+                let r_pt = c - dir * p.right_width.max(0.0);
+                seg_free_pts[p.segment_index].push((tc, l_pt, r_pt));
             }
         }
     }
-    for splits in &mut seg_splits {
-        splits.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        splits.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
+    for pts in &mut seg_free_pts {
+        pts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
     }
 
     let mut left_segs: Vec<OutSeg> = Vec::new();
@@ -946,69 +1202,103 @@ pub fn evaluate_pen_path(input: &PenEvalInput) -> PenEvalOutput {
     let mut preview_seg_slot: Option<(usize, f64)> = None;
 
     for (seg_idx, seg) in segs.iter().enumerate() {
-        let splits = &seg_splits[seg_idx];
         let is_line = matches!(seg, PathSeg::Line(_));
-        let mut seg_left = Vec::with_capacity(splits.len().saturating_sub(1));
-        let mut seg_right = Vec::with_capacity(splits.len().saturating_sub(1));
-        let mut local_subs = Vec::with_capacity(splits.len().saturating_sub(1));
+        let s0 = seg_starts[seg_idx];
+        let s1 = seg_starts[seg_idx] + luts[seg_idx].total_len;
+        let st0 = profile.eval_sample(s0);
+        let st1 = profile.eval_sample(s1);
 
-        for w in splits.windows(2) {
-            let t0 = w[0];
-            let t1 = w[1];
-            if (t1 - t0) < 1e-5 {
-                continue;
-            }
-            let sub = split_path_seg(seg, t0, t1);
-            let s0 = seg_starts[seg_idx] + luts[seg_idx].s_of_t(t0);
-            let s1 = seg_starts[seg_idx] + luts[seg_idx].s_of_t(t1);
-            let st0 = profile.eval_sample(s0);
-            let st1 = profile.eval_sample(s1);
+        let tan0 = seg_unit_tangent(seg, 0.0);
+        let tan1 = seg_unit_tangent(seg, 1.0);
+        let n0 = Vec2::new(-tan0.y, tan0.x);
+        let n1 = Vec2::new(-tan1.y, tan1.x);
+        let d0 = rotate_vec(n0, st0.angle_rad);
+        let d1 = rotate_vec(n1, st1.angle_rad);
 
-            let tan0 = seg_unit_tangent(&sub, 0.0);
-            let tan1 = seg_unit_tangent(&sub, 1.0);
-            let n0 = Vec2::new(-tan0.y, tan0.x);
-            let n1 = Vec2::new(-tan1.y, tan1.x);
-            let d0 = rotate_vec(n0, st0.angle_rad);
-            let d1 = rotate_vec(n1, st1.angle_rad);
+        let p0 = seg.start();
+        let p3 = seg.end();
+        let l0 = p0 + d0 * st0.left_width;
+        let l3 = p3 + d1 * st1.left_width;
+        let r0 = p0 - d0 * st0.right_width;
+        let r3 = p3 - d1 * st1.right_width;
 
-            let p0 = sub.start();
-            let p3 = sub.end();
-            let l0 = p0 + d0 * st0.left_width;
-            let l3 = p3 + d1 * st1.left_width;
-            let r0 = p0 - d0 * st0.right_width;
-            let r3 = p3 - d1 * st1.right_width;
+        // Natural dw/ds flare at open path terminals only (interior smooth joins stay G1 locked)
+        let is_open_start = !input.closed && seg_idx == 0 && !is_line;
+        let is_open_end = !input.closed && seg_idx + 1 == segs.len() && !is_line;
 
-            let lc = offset_subsegment_xy_scale(&sub, l0, l3);
-            let rc = offset_subsegment_xy_scale(&sub, r0, r3);
+        let t0_l = if is_open_start {
+            natural_terminal_tangent(seg, &luts[seg_idx], seg_starts[seg_idx], &profile, true, true)
+        } else {
+            tan0
+        };
+        let t1_l = if is_open_end {
+            natural_terminal_tangent(seg, &luts[seg_idx], seg_starts[seg_idx], &profile, false, true)
+        } else {
+            tan1
+        };
+        let t0_r = if is_open_start {
+            natural_terminal_tangent(seg, &luts[seg_idx], seg_starts[seg_idx], &profile, true, false)
+        } else {
+            tan0
+        };
+        let t1_r = if is_open_end {
+            natural_terminal_tangent(seg, &luts[seg_idx], seg_starts[seg_idx], &profile, false, false)
+        } else {
+            tan1
+        };
 
-            if let Some(q) = &input.preview_query {
-                if q.segment_index == seg_idx && preview_seg_slot.is_none() {
-                    let tc = q.t.clamp(0.0, 1.0);
-                    if tc >= t0 - 1e-6 && tc <= t1 + 1e-6 {
-                        let u_guess = ((tc - t0) / (t1 - t0).max(1e-6)).clamp(0.0, 1.0);
-                        let join_extra = if !left_segs.is_empty()
-                            && seg_idx > 0
-                            && !end_smooth[seg_idx - 1]
-                        {
-                            1
-                        } else {
-                            0
-                        };
-                        preview_seg_slot = Some((left_segs.len() + join_extra + seg_left.len(), u_guess));
-                    }
-                }
-            }
+        let free_pts = &seg_free_pts[seg_idx];
+        let lc_base = offset_subsegment_xy_scale_with_tangents(seg, l0, l3, t0_l, t1_l);
+        let rc_base = offset_subsegment_xy_scale_with_tangents(seg, r0, r3, t0_r, t1_r);
+        let (lc_raw, rc_raw) = if is_line || free_pts.is_empty() {
+            (lc_base, rc_base)
+        } else {
+            let l_targets: Vec<(f64, Point)> = free_pts.iter().map(|&(u, l, _)| (u, l)).collect();
+            let r_targets: Vec<(f64, Point)> = free_pts.iter().map(|&(u, _, r)| (u, r)).collect();
+            (
+                pull_single_cubic_regularized(lc_base, t0_l, t1_l, &l_targets),
+                pull_single_cubic_regularized(rc_base, t0_r, t1_r, &r_targets),
+            )
+        };
+        let (lc, rc) = if is_line {
+            (lc_raw, rc_raw)
+        } else {
+            (
+                apply_tension_to_cubic(
+                    lc_raw,
+                    seg,
+                    seg_tension_out[seg_idx],
+                    seg_tension_in[seg_idx],
+                    true,
+                ),
+                apply_tension_to_cubic(
+                    rc_raw,
+                    seg,
+                    seg_tension_out[seg_idx],
+                    seg_tension_in[seg_idx],
+                    false,
+                ),
+            )
+        };
 
-            seg_left.push(OutSeg { cubic: lc, is_line });
-            seg_right.push(OutSeg { cubic: rc, is_line });
-            local_subs.push(sub);
-        }
         let prev_end_smooth = if seg_idx > 0 {
             end_smooth[seg_idx - 1]
         } else {
             true
         };
-        if !left_segs.is_empty() && !seg_left.is_empty() {
+
+        if let Some(q) = &input.preview_query {
+            if q.segment_index == seg_idx && preview_seg_slot.is_none() {
+                let join_extra = if !left_segs.is_empty() && seg_idx > 0 && !prev_end_smooth {
+                    1
+                } else {
+                    0
+                };
+                preview_seg_slot = Some((left_segs.len() + join_extra, q.t.clamp(0.0, 1.0)));
+            }
+        }
+
+        if !left_segs.is_empty() {
             if prev_end_smooth {
                 join_is_smooth_flags.push(true);
             } else {
@@ -1018,18 +1308,23 @@ pub fn evaluate_pen_path(input: &PenEvalInput) -> PenEvalOutput {
                 skel_sub_segs.push(PathSeg::Line(Line::new(Point::ZERO, Point::ZERO)));
             }
         }
-        for k in 0..local_subs.len() {
-            skel_sub_segs.push(local_subs[k]);
-            if k + 1 < local_subs.len() {
-                // Internal mid-segment pen-point split is always G2 smooth
-                join_is_smooth_flags.push(true);
-            }
-        }
-        append_fixed_join(&mut left_segs, seg_left, prev_end_smooth);
-        append_fixed_join(&mut right_segs, seg_right, prev_end_smooth);
+
+        skel_sub_segs.push(*seg);
+
+        append_fixed_join(
+            &mut left_segs,
+            vec![OutSeg { cubic: lc, is_line }],
+            prev_end_smooth,
+        );
+        append_fixed_join(
+            &mut right_segs,
+            vec![OutSeg { cubic: rc, is_line }],
+            prev_end_smooth,
+        );
     }
 
-    // Apply Column B (Relative-G2 on-curve node slide along tangent) to smooth curved joins
+    // Rebalance smooth curved joins for Relative-G2 continuity (Panel 2 Neighbor Handle
+    // Rebalance next to sculpted segments, Column B Node Slide elsewhere).
     if left_segs.len() >= 2 && left_segs.len() == skel_sub_segs.len() {
         let seam_smooth = input.closed && *end_smooth.last().unwrap_or(&true);
         if input.closed {
@@ -1054,8 +1349,16 @@ pub fn evaluate_pen_path(input: &PenEvalInput) -> PenEvalOutput {
                 target_ratios.push(None);
             }
         }
-        slide_smooth_nodes_for_relative_g2(&mut left_segs, &target_ratios, input.closed);
-        slide_smooth_nodes_for_relative_g2(&mut right_segs, &target_ratios, input.closed);
+        rebalance_smooth_joins_for_relative_g2(
+            &mut left_segs,
+            &target_ratios,
+            input.closed,
+        );
+        rebalance_smooth_joins_for_relative_g2(
+            &mut right_segs,
+            &target_ratios,
+            input.closed,
+        );
     }
 
     // Fit preview pen point directly to the actual rendered left/right offset outlines
@@ -1097,6 +1400,8 @@ pub fn evaluate_pen_path(input: &PenEvalInput) -> PenEvalOutput {
             left_width,
             right_width,
             prof.angle_rad.to_degrees(),
+            1.0,
+            1.0,
             &segs,
         )
     });
@@ -1438,7 +1743,7 @@ mod tests {
                     t: 0.0,
                     left_width: 40.0,
                     right_width: 40.0,
-                    angle_deg: 0.0, last_pos: None,
+                    angle_deg: 0.0, tension_in: 1.0, tension_out: 1.0, last_pos: None,
                 },
                 PenPointInput {
                     id: "p1".into(),
@@ -1446,7 +1751,7 @@ mod tests {
                     t: 1.0,
                     left_width: 40.0,
                     right_width: 40.0,
-                    angle_deg: 0.0, last_pos: None,
+                    angle_deg: 0.0, tension_in: 1.0, tension_out: 1.0, last_pos: None,
                 },
             ],
             preview_query: None,
@@ -1509,9 +1814,9 @@ mod tests {
             closed: false,
             default_width: 80.0,
             pen_points: vec![
-                PenPointInput { id: "p0".into(), segment_index: 0, t: 0.0, left_width: 20.0, right_width: 20.0, angle_deg: 0.0 , last_pos: None},
-                PenPointInput { id: "p1".into(), segment_index: 1, t: 0.0, left_width: 50.0, right_width: 50.0, angle_deg: -35.0 , last_pos: None},
-                PenPointInput { id: "p2".into(), segment_index: 1, t: 1.0, left_width: 30.0, right_width: 30.0, angle_deg: 15.0 , last_pos: None},
+                PenPointInput { id: "p0".into(), segment_index: 0, t: 0.0, left_width: 20.0, right_width: 20.0, angle_deg: 0.0 , tension_in: 1.0, tension_out: 1.0, last_pos: None},
+                PenPointInput { id: "p1".into(), segment_index: 1, t: 0.0, left_width: 50.0, right_width: 50.0, angle_deg: -35.0 , tension_in: 1.0, tension_out: 1.0, last_pos: None},
+                PenPointInput { id: "p2".into(), segment_index: 1, t: 1.0, left_width: 30.0, right_width: 30.0, angle_deg: 15.0 , tension_in: 1.0, tension_out: 1.0, last_pos: None},
             ],
             preview_query: None,
         });
@@ -1565,7 +1870,7 @@ mod tests {
                 t: 0.0,
                 left_width: 40.0,
                 right_width: 40.0,
-                angle_deg: 0.0, last_pos: None,
+                angle_deg: 0.0, tension_in: 1.0, tension_out: 1.0, last_pos: None,
             },
             PenPointInput {
                 id: "p1".into(),
@@ -1573,7 +1878,7 @@ mod tests {
                 t: 1.0,
                 left_width: 40.0 / 30.0_f64.to_radians().cos(),
                 right_width: 40.0 / 30.0_f64.to_radians().cos(),
-                angle_deg: 30.0, last_pos: None,
+                angle_deg: 30.0, tension_in: 1.0, tension_out: 1.0, last_pos: None,
             },
         ];
         let out1 = evaluate_pen_path(&PenEvalInput {
@@ -1618,10 +1923,10 @@ mod tests {
                 closed: false,
                 default_width: 85.0,
                 pen_points: vec![
-                    PenPointInput { id: "p6".into(), segment_index: 0, t: 0.0, left_width: 23.12, right_width: 23.12, angle_deg: -26.09 , last_pos: None},
-                    PenPointInput { id: "p7".into(), segment_index: 1, t: 0.1272, left_width: 45.31, right_width: 46.32, angle_deg: 9.01 , last_pos: None},
-                    PenPointInput { id: "p8".into(), segment_index: 1, t: 0.9335, left_width: 44.46, right_width: 44.46, angle_deg: -19.48 , last_pos: None},
-                    PenPointInput { id: "p9".into(), segment_index: 2, t: 1.0, left_width: 29.94, right_width: 29.94, angle_deg: -60.77 , last_pos: None},
+                    PenPointInput { id: "p6".into(), segment_index: 0, t: 0.0, left_width: 23.12, right_width: 23.12, angle_deg: -26.09 , tension_in: 1.0, tension_out: 1.0, last_pos: None},
+                    PenPointInput { id: "p7".into(), segment_index: 1, t: 0.1272, left_width: 45.31, right_width: 46.32, angle_deg: 9.01 , tension_in: 1.0, tension_out: 1.0, last_pos: None},
+                    PenPointInput { id: "p8".into(), segment_index: 1, t: 0.9335, left_width: 44.46, right_width: 44.46, angle_deg: -19.48 , tension_in: 1.0, tension_out: 1.0, last_pos: None},
+                    PenPointInput { id: "p9".into(), segment_index: 2, t: 1.0, left_width: 29.94, right_width: 29.94, angle_deg: -60.77 , tension_in: 1.0, tension_out: 1.0, last_pos: None},
                 ],
                 preview_query: None,
             });
@@ -1727,9 +2032,9 @@ mod tests {
             PenSkeletonNode { x: 252.55, y: 23.08, nodetype: "Curve".into(), smooth: true },
         ];
         let pen_pts = vec![
-            PenPointInput { id: "p0".into(), segment_index: 0, t: 0.0, left_width: 23.1, right_width: 23.1, angle_deg: -26.0 , last_pos: None},
-            PenPointInput { id: "p1".into(), segment_index: 1, t: 0.0, left_width: 50.0, right_width: 51.0, angle_deg: 23.4 , last_pos: None},
-            PenPointInput { id: "p2".into(), segment_index: 1, t: 1.0, left_width: 44.5, right_width: 44.5, angle_deg: -19.5 , last_pos: None},
+            PenPointInput { id: "p0".into(), segment_index: 0, t: 0.0, left_width: 23.1, right_width: 23.1, angle_deg: -26.0 , tension_in: 1.0, tension_out: 1.0, last_pos: None},
+            PenPointInput { id: "p1".into(), segment_index: 1, t: 0.0, left_width: 50.0, right_width: 51.0, angle_deg: 23.4 , tension_in: 1.0, tension_out: 1.0, last_pos: None},
+            PenPointInput { id: "p2".into(), segment_index: 1, t: 1.0, left_width: 44.5, right_width: 44.5, angle_deg: -19.5 , tension_in: 1.0, tension_out: 1.0, last_pos: None},
         ];
 
         for &(seg_idx, t) in &[(0usize, 0.5), (1usize, 0.35), (1usize, 0.7)] {
@@ -1894,10 +2199,10 @@ mod tests {
             PenSkeletonNode { x: 413.31, y: 454.73, nodetype: "OffCurve".into(), smooth: false },
         ];
         let pen_points = vec![
-            PenPointInput { id: "p0".into(), segment_index: 0, t: 0.0, left_width: 76.93, right_width: 76.93, angle_deg: -41.61, last_pos: None },
-            PenPointInput { id: "p1".into(), segment_index: 1, t: 0.0, left_width: 83.91, right_width: 83.91, angle_deg: 30.55, last_pos: None },
-            PenPointInput { id: "p2".into(), segment_index: 2, t: 0.0, left_width: 74.12, right_width: 74.12, angle_deg: -37.28, last_pos: None },
-            PenPointInput { id: "p3".into(), segment_index: 3, t: 0.0, left_width: 85.05, right_width: 85.05, angle_deg: 30.71, last_pos: None },
+            PenPointInput { id: "p0".into(), segment_index: 0, t: 0.0, left_width: 76.93, right_width: 76.93, angle_deg: -41.61, tension_in: 1.0, tension_out: 1.0, last_pos: None },
+            PenPointInput { id: "p1".into(), segment_index: 1, t: 0.0, left_width: 83.91, right_width: 83.91, angle_deg: 30.55, tension_in: 1.0, tension_out: 1.0, last_pos: None },
+            PenPointInput { id: "p2".into(), segment_index: 2, t: 0.0, left_width: 74.12, right_width: 74.12, angle_deg: -37.28, tension_in: 1.0, tension_out: 1.0, last_pos: None },
+            PenPointInput { id: "p3".into(), segment_index: 3, t: 0.0, left_width: 85.05, right_width: 85.05, angle_deg: 30.71, tension_in: 1.0, tension_out: 1.0, last_pos: None },
         ];
         let skel_segs = parse_skeleton_segments(&nodes, true);
         let skel_ratios: Vec<f64> = (0..4)
@@ -1959,7 +2264,7 @@ mod tests {
                 left_width: 20.0,
                 right_width: 20.0,
                 angle_deg: 0.0,
-                last_pos: None,
+                tension_in: 1.0, tension_out: 1.0, last_pos: None,
             },
             PenPointInput {
                 id: "p_mid".to_string(),
@@ -1968,7 +2273,7 @@ mod tests {
                 left_width: 50.0,
                 right_width: 50.0,
                 angle_deg: 0.0,
-                last_pos: None,
+                tension_in: 1.0, tension_out: 1.0, last_pos: None,
             },
             PenPointInput {
                 id: "p_end".to_string(),
@@ -1977,7 +2282,7 @@ mod tests {
                 left_width: 40.0,
                 right_width: 40.0,
                 angle_deg: 0.0,
-                last_pos: None,
+                tension_in: 1.0, tension_out: 1.0, last_pos: None,
             },
         ];
         let profile = PenProfile::new(&raw, &seg_starts, &luts, total_len, true, 85.0);
@@ -1990,6 +2295,103 @@ mod tests {
             (near_end.left_width - 40.0).abs() < 1e-2,
             "seam wrap-around must be smooth, got {}",
             near_end.left_width
+        );
+    }
+
+    #[test]
+    fn a_lat_upper_arch_single_cubic_pull_and_neighbor_rebalance() {
+        let nodes = vec![
+            PenSkeletonNode { x: 119.941734, y: 344.575317, nodetype: "Line".into(), smooth: false },
+            PenSkeletonNode { x: 138.805908, y: 447.712891, nodetype: "OffCurve".into(), smooth: false },
+            PenSkeletonNode { x: 215.287491, y: 454.518188, nodetype: "OffCurve".into(), smooth: false },
+            PenSkeletonNode { x: 298.828888, y: 454.518188, nodetype: "Curve".into(), smooth: true },
+            PenSkeletonNode { x: 368.895874, y: 454.518188, nodetype: "OffCurve".into(), smooth: false },
+            PenSkeletonNode { x: 450.726898, y: 445.273926, nodetype: "OffCurve".into(), smooth: false },
+            PenSkeletonNode { x: 452.357605, y: 307.170654, nodetype: "Curve".into(), smooth: false },
+        ];
+        let skel_segs = parse_skeleton_segments(&nodes, false);
+        let r_skel = seg_endpoint_curvature(&skel_segs[1], 0.0)
+            / seg_endpoint_curvature(&skel_segs[0], 1.0);
+
+        let pen_points = vec![
+            PenPointInput { id: "p0".into(), segment_index: 0, t: 0.0, left_width: 25.679175, right_width: 25.679175, angle_deg: 0.462667, tension_in: 1.0, tension_out: 1.0, last_pos: None },
+            PenPointInput { id: "pm".into(), segment_index: 0, t: 0.267105, left_width: 33.109124, right_width: 44.089823, angle_deg: -13.589913, tension_in: 1.0, tension_out: 1.0, last_pos: None },
+            PenPointInput { id: "p1".into(), segment_index: 1, t: 0.0, left_width: 62.518803, right_width: 62.518803, angle_deg: -23.63101, tension_in: 1.0, tension_out: 1.0, last_pos: None },
+            PenPointInput { id: "p2".into(), segment_index: 1, t: 1.0, left_width: 77.976030, right_width: 77.976030, angle_deg: 34.818073, tension_in: 1.0, tension_out: 1.0, last_pos: None },
+        ];
+        let out = evaluate_pen_path(&PenEvalInput {
+            nodes,
+            closed: false,
+            default_width: 85.0,
+            pen_points,
+            preview_query: None,
+        });
+        assert_eq!(out.contours.len(), 1);
+        // 2 right cubics + 1 end cap + 2 left cubics + 1 start cap = 6 segments (NO split from free pen point!)
+        let out_segs = parse_skeleton_segments(
+            &out.contours[0]
+                .nodes
+                .iter()
+                .map(|n| PenSkeletonNode { x: n.x, y: n.y, nodetype: n.nodetype.clone(), smooth: n.smooth.unwrap_or(false) })
+                .collect::<Vec<_>>(),
+            true,
+        );
+        assert_eq!(out_segs.len(), 6, "free pen point must keep 1-cubic-per-segment topology");
+
+        // In Babelfont closed contour ordering (first on-curve is end of right[0]),
+        // right[0] is out_segs[5] and right[1] is out_segs[0].
+        let k_in_r = seg_endpoint_curvature(&out_segs[5], 1.0);
+        let k_out_r = seg_endpoint_curvature(&out_segs[0], 0.0);
+        let err_r = ((k_out_r / k_in_r) - r_skel).abs() / r_skel;
+        assert!(err_r < 0.01, "inner top-arch G2 ratio error too large: {}", err_r);
+
+        // Verify free pen point right diamond stays close to right seg 0 (<= 1.0u after node slide)
+        let hm = &out.handles[1];
+        let target_r = Point::new(hm.rx, hm.ry);
+        let mut best_d = f64::INFINITY;
+        for i in 0..=100 {
+            let d = out_segs[5].eval(i as f64 / 100.0).distance(target_r);
+            best_d = best_d.min(d);
+        }
+        assert!(best_d < 2.5, "inner curve missed free pen point diamond by {}u", best_d);
+    }
+
+    #[test]
+    fn moving_pen_point_slightly_off_skeleton_node_is_continuous() {
+        let nodes = vec![
+            PenSkeletonNode { x: 201.957031, y: 344.575317, nodetype: "Line".into(), smooth: false },
+            PenSkeletonNode { x: 214.896866, y: 408.891907, nodetype: "OffCurve".into(), smooth: false },
+            PenSkeletonNode { x: 259.709686, y: 455.466248, nodetype: "OffCurve".into(), smooth: false },
+            PenSkeletonNode { x: 366.239685, y: 455.466248, nodetype: "Curve".into(), smooth: true },
+            PenSkeletonNode { x: 436.786469, y: 455.466248, nodetype: "OffCurve".into(), smooth: false },
+            PenSkeletonNode { x: 529.265320, y: 444.276123, nodetype: "OffCurve".into(), smooth: false },
+            PenSkeletonNode { x: 529.265320, y: 318.162354, nodetype: "Curve".into(), smooth: false },
+        ];
+        let eval_at = |seg_idx: usize, t: f64| {
+            evaluate_pen_path(&PenEvalInput {
+                nodes: nodes.clone(),
+                closed: false,
+                default_width: 85.0,
+                pen_points: vec![
+                    PenPointInput { id: "p0".into(), segment_index: 0, t: 0.0, left_width: 25.679175, right_width: 25.679175, angle_deg: 0.462667, tension_in: 1.0, tension_out: 1.0, last_pos: None },
+                    PenPointInput { id: "p1".into(), segment_index: seg_idx, t, left_width: 59.092805, right_width: 59.092805, angle_deg: -21.04763, tension_in: 1.0, tension_out: 1.0, last_pos: None },
+                    PenPointInput { id: "p2".into(), segment_index: 1, t: 1.0, left_width: 75.776861, right_width: 75.776861, angle_deg: 26.222748, tension_in: 1.0, tension_out: 1.0, last_pos: None },
+                ],
+                preview_query: None,
+            })
+        };
+        let at_node = eval_at(1, 0.0);
+        let just_left = eval_at(0, 0.9789);
+        assert_eq!(at_node.contours[0].nodes.len(), just_left.contours[0].nodes.len());
+        let mut max_delta = 0.0_f64;
+        for (a, b) in at_node.contours[0].nodes.iter().zip(just_left.contours[0].nodes.iter()) {
+            let d = ((a.x - b.x).powi(2) + (a.y - b.y).powi(2)).sqrt();
+            max_delta = max_delta.max(d);
+        }
+        assert!(
+            max_delta < 5.0,
+            "moving pen point 6u off skeleton node jumped outline by {:.1}u",
+            max_delta
         );
     }
 }

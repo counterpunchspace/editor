@@ -65,6 +65,8 @@ import {
     type PenEvaluatedHandle,
     type PenNode,
     type PenPointData,
+    PEN_TENSION_BASE_SCREEN_PX,
+    clampPenTension,
     computeCenterTripletShift,
     computeOuterHandleDrag,
     computePenThicknessAdjust,
@@ -72,6 +74,7 @@ import {
     extractSkeletonSegments,
     findNearestSkeletonPoint,
     generatePenId,
+    getPenTensionKnobPositions,
     getSkeletonNodeIndexForPenPoint,
     inferDefaultPenWidth,
     isOffCurveNodeType,
@@ -1725,7 +1728,7 @@ export class OutlineEditor {
     hoveredPenTarget: {
         contourIndex: number;
         pointId: string;
-        part: 'center' | 'left' | 'right';
+        part: 'center' | 'left' | 'right' | 'tensionIn' | 'tensionOut';
         handle: PenEvaluatedHandle;
     } | null = null;
     hoveredPenAddPreview: {
@@ -1736,7 +1739,7 @@ export class OutlineEditor {
     activePenDrag: {
         contourIndex: number;
         pointId: string;
-        part: 'center' | 'left' | 'right';
+        part: 'center' | 'left' | 'right' | 'tensionIn' | 'tensionOut';
         startHandle: PenEvaluatedHandle;
         skeletonNodeIndex: number | null;
         startNodePos: { x: number; y: number } | null;
@@ -16375,9 +16378,7 @@ export class OutlineEditor {
             new Set(this.selectedPoints.map((p) => p.contourIndex))
         ).sort((a, b) => a - b);
         if (selectedContourIndexes.length === 0) return;
-        const penActionLabel = enabled
-            ? 'Enable pen path'
-            : 'Disable pen path';
+        const penActionLabel = enabled ? 'Enable pen path' : 'Disable pen path';
         if (!this.checkOutlineWriteAllowed(penActionLabel)) return;
 
         const defaultWidth = inferDefaultPenWidth(
@@ -16607,9 +16608,22 @@ export class OutlineEditor {
                 activePoints,
                 penData.defaultWidth
             );
+            const segCount = extractSkeletonSegments(pRec.nodes, closed).length;
+            const invScale = 1 / scale;
             for (const h of evalRes.handles) {
+                const { inKnob, outKnob } = getPenTensionKnobPositions(
+                    h,
+                    closed,
+                    segCount,
+                    invScale
+                );
                 const candidates: Array<{
-                    part: 'left' | 'right' | 'center';
+                    part:
+                        | 'left'
+                        | 'right'
+                        | 'center'
+                        | 'tensionIn'
+                        | 'tensionOut';
                     x: number;
                     y: number;
                 }> = [
@@ -16617,6 +16631,20 @@ export class OutlineEditor {
                     { part: 'right', x: h.rx, y: h.ry },
                     { part: 'center', x: h.cx, y: h.cy }
                 ];
+                if (inKnob) {
+                    candidates.push({
+                        part: 'tensionIn',
+                        x: inKnob.x,
+                        y: inKnob.y
+                    });
+                }
+                if (outKnob) {
+                    candidates.push({
+                        part: 'tensionOut',
+                        x: outKnob.x,
+                        y: outKnob.y
+                    });
+                }
                 for (const c of candidates) {
                     const d = Math.hypot(glyphX - c.x, glyphY - c.y);
                     if (d < bestHandleDist) {
@@ -16944,7 +16972,30 @@ export class OutlineEditor {
                 }
             };
 
-            if (drag.part === 'left' || drag.part === 'right') {
+            if (drag.part === 'tensionIn' || drag.part === 'tensionOut') {
+                const scale = Math.max(
+                    0.05,
+                    this.glyphCanvas.viewportManager?.scale || 1
+                );
+                const baseDist = PEN_TENSION_BASE_SCREEN_PX / scale;
+                const sign = drag.part === 'tensionOut' ? 1 : -1;
+                const dx = glyphX - drag.startHandle.cx;
+                const dy = glyphY - drag.startHandle.cy;
+                const proj =
+                    dx * (drag.startHandle.tx * sign) +
+                    dy * (drag.startHandle.ty * sign);
+                const nextTension = clampPenTension(
+                    Math.round((proj / Math.max(1e-3, baseDist)) * 100) / 100
+                );
+                if (drag.part === 'tensionIn') {
+                    pp.tensionIn = nextTension;
+                    if (e.altKey) pp.tensionOut = nextTension;
+                } else {
+                    pp.tensionOut = nextTension;
+                    if (e.altKey) pp.tensionIn = nextTension;
+                }
+                this.glyphCanvas.updatePropertyPanel();
+            } else if (drag.part === 'left' || drag.part === 'right') {
                 const res = computeOuterHandleDrag(
                     drag.startHandle,
                     drag.part,
@@ -17033,6 +17084,182 @@ export class OutlineEditor {
         }
         this.liveDragEditFunnel.clearQueued();
         return { wasActive, didSave };
+    }
+    private resolveSelectedPenPointTargets(): Array<{
+        contourIndex: number;
+        pointId: string;
+        closed: boolean;
+        segmentCount: number;
+    }> {
+        const currentDrawingData = this.getCurrentDrawingDataFromStack();
+        if (!currentDrawingData?.shapes || currentDrawingData.isInterpolated) {
+            return [];
+        }
+        const results: Array<{
+            contourIndex: number;
+            pointId: string;
+            closed: boolean;
+            segmentCount: number;
+        }> = [];
+        const seen = new Set<string>();
+
+        const addTarget = (
+            ci: number,
+            pointId: string,
+            closed: boolean,
+            segmentCount: number
+        ) => {
+            const key = `${ci}:${pointId}`;
+            if (seen.has(key)) return;
+            seen.add(key);
+            results.push({ contourIndex: ci, pointId, closed, segmentCount });
+        };
+
+        // 1. Explicitly selected pen points
+        for (const key of this.selectedPenPointIds) {
+            const sep = key.indexOf(':');
+            if (sep <= 0) continue;
+            const ci = Number(key.slice(0, sep));
+            const pointId = key.slice(sep + 1);
+            const contour = this.readResolvedPenContour(
+                currentDrawingData.shapes[ci]
+            );
+            if (!contour) continue;
+            if (!contour.activePoints.some((p) => p.id === pointId)) continue;
+            const segCount = extractSkeletonSegments(
+                contour.pRec.nodes,
+                contour.closed
+            ).length;
+            addTarget(ci, pointId, contour.closed, segCount);
+        }
+
+        // 2. Also include pen points anchored on selected skeleton nodes
+        if (results.length === 0 && this.selectedPoints.length > 0) {
+            for (const pt of this.selectedPoints) {
+                const contour = this.readResolvedPenContour(
+                    currentDrawingData.shapes[pt.contourIndex]
+                );
+                if (!contour) continue;
+                const segCount = extractSkeletonSegments(
+                    contour.pRec.nodes,
+                    contour.closed
+                ).length;
+                for (const pp of contour.activePoints) {
+                    const nodeIdx = getSkeletonNodeIndexForPenPoint(
+                        contour.pRec.nodes,
+                        contour.closed,
+                        pp.segmentIndex,
+                        pp.t
+                    );
+                    if (nodeIdx === pt.nodeIndex) {
+                        addTarget(
+                            pt.contourIndex,
+                            pp.id,
+                            contour.closed,
+                            segCount
+                        );
+                    }
+                }
+            }
+        }
+        return results;
+    }
+    getSelectedPenPointTensionState(): {
+        count: number;
+        tensionIn: number | null;
+        tensionOut: number | null;
+        hasIn: boolean;
+        hasOut: boolean;
+    } {
+        const currentDrawingData = this.getCurrentDrawingDataFromStack();
+        const targets = this.resolveSelectedPenPointTargets();
+        if (!currentDrawingData?.shapes || targets.length === 0) {
+            return {
+                count: 0,
+                tensionIn: null,
+                tensionOut: null,
+                hasIn: false,
+                hasOut: false
+            };
+        }
+        const inVals: number[] = [];
+        const outVals: number[] = [];
+        for (const t of targets) {
+            const contour = this.readResolvedPenContour(
+                currentDrawingData.shapes[t.contourIndex]
+            );
+            if (!contour) continue;
+            const pp = contour.activePoints.find((p) => p.id === t.pointId);
+            if (!pp) continue;
+            const isStart = pp.t <= 1e-4;
+            const isEnd = pp.t >= 1.0 - 1e-4;
+            if (!isStart && !isEnd) continue;
+            const isOpenStart = !t.closed && pp.segmentIndex === 0 && isStart;
+            const isOpenEnd =
+                !t.closed && pp.segmentIndex + 1 >= t.segmentCount && isEnd;
+            if (!isOpenStart) {
+                inVals.push(clampPenTension(pp.tensionIn ?? 1.0));
+            }
+            if (!isOpenEnd) {
+                outVals.push(clampPenTension(pp.tensionOut ?? 1.0));
+            }
+        }
+        const shared = (vals: number[]): number | null => {
+            if (vals.length === 0) return null;
+            const first = vals[0];
+            return vals.every((v) => Math.abs(v - first) < 1e-3) ? first : null;
+        };
+        return {
+            count: inVals.length + outVals.length > 0 ? targets.length : 0,
+            tensionIn: shared(inVals),
+            tensionOut: shared(outVals),
+            hasIn: inVals.length > 0,
+            hasOut: outVals.length > 0
+        };
+    }
+    async setSelectedPenPointTension(
+        side: 'in' | 'out',
+        value: number
+    ): Promise<void> {
+        if (!this.checkOutlineWriteAllowed('Edit pen point tension')) return;
+        const currentDrawingData = this.getCurrentDrawingDataFromStack();
+        const targets = this.resolveSelectedPenPointTargets();
+        if (!currentDrawingData?.shapes || targets.length === 0) return;
+
+        const clamped = clampPenTension(Math.round(value * 100) / 100);
+        const byContour = new Map<number, Set<string>>();
+        for (const t of targets) {
+            let ids = byContour.get(t.contourIndex);
+            if (!ids) {
+                ids = new Set();
+                byContour.set(t.contourIndex, ids);
+            }
+            ids.add(t.pointId);
+        }
+
+        let changed = false;
+        for (const [ci, ids] of byContour.entries()) {
+            const contour = this.readResolvedPenContour(
+                currentDrawingData.shapes[ci]
+            );
+            if (!contour) continue;
+            const { pRec, penData, closed, activePoints } = contour;
+            for (const pp of activePoints) {
+                if (!ids.has(pp.id)) continue;
+                if (side === 'in') {
+                    pp.tensionIn = clamped;
+                } else {
+                    pp.tensionOut = clamped;
+                }
+                changed = true;
+            }
+            this.writePenContourPoints(pRec, penData, closed, activePoints);
+        }
+        if (!changed) return;
+
+        this.glyphCanvas.render();
+        await this.saveDrawingData('edit-pen-tension');
+        this.glyphCanvas.updatePropertyPanel();
     }
     private schedulePenDragLiveCompile(): void {
         this._penLiveCompileDirty = true;

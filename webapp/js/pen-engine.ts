@@ -15,6 +15,54 @@ import { getRustDocBackend } from './rust-doc-store';
 export const PEN_DATA_KEY = 'com.counterpunch.pen';
 export const GLYPHS_ATTR_KEY = 'com.schriftgestalt.Glyphs.attr';
 export const MAX_PEN_ANGLE_DEG = 75;
+export const MIN_PEN_TENSION = 0.2;
+export const MAX_PEN_TENSION = 2.5;
+
+export function clampPenTension(v: number): number {
+    if (!Number.isFinite(v)) return 1.0;
+    return Math.max(MIN_PEN_TENSION, Math.min(MAX_PEN_TENSION, v));
+}
+
+export const PEN_TENSION_BASE_SCREEN_PX = 28;
+
+export function getPenTensionKnobPositions(
+    h: PenEvaluatedHandle,
+    closed: boolean,
+    segmentCount: number,
+    invScale: number
+): {
+    inKnob: { x: number; y: number } | null;
+    outKnob: { x: number; y: number } | null;
+} {
+    const isStart = h.t <= 1e-4;
+    const isEnd = h.t >= 1.0 - 1e-4;
+    if (!isStart && !isEnd) {
+        return { inKnob: null, outKnob: null };
+    }
+    const isOpenPathStart = !closed && h.segmentIndex === 0 && isStart;
+    const isOpenPathEnd =
+        !closed && h.segmentIndex + 1 >= segmentCount && isEnd;
+    const hasIn = !isOpenPathStart;
+    const hasOut = !isOpenPathEnd;
+    const baseDist = PEN_TENSION_BASE_SCREEN_PX * invScale;
+    const tIn = clampPenTension(h.tensionIn ?? 1.0);
+    const tOut = clampPenTension(h.tensionOut ?? 1.0);
+
+    return {
+        inKnob: hasIn
+            ? {
+                  x: h.cx - h.tx * (baseDist * tIn),
+                  y: h.cy - h.ty * (baseDist * tIn)
+              }
+            : null,
+        outKnob: hasOut
+            ? {
+                  x: h.cx + h.tx * (baseDist * tOut),
+                  y: h.cy + h.ty * (baseDist * tOut)
+              }
+            : null
+    };
+}
 
 export interface PenNode {
     x: number;
@@ -31,6 +79,10 @@ export interface PenPointData {
     leftWidth: number;
     rightWidth: number;
     angleDeg: number;
+    /** Incoming curve tension at this pen point (default 1.0, range 0.2..2.5). */
+    tensionIn?: number;
+    /** Outgoing curve tension at this pen point (default 1.0, range 0.2..2.5). */
+    tensionOut?: number;
     /** Last evaluated canvas position, used to remap after structural skeleton edits. */
     lastPos?: [number, number];
 }
@@ -56,6 +108,8 @@ export interface PenEvaluatedHandle {
     leftWidth: number;
     rightWidth: number;
     angleDeg: number;
+    tensionIn: number;
+    tensionOut: number;
     nx: number;
     ny: number;
     tx: number;
@@ -84,7 +138,10 @@ export function clearPenEvalCache(): void {
     penEvalCache.clear();
 }
 
-if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+if (
+    typeof window !== 'undefined' &&
+    typeof window.addEventListener === 'function'
+) {
     window.addEventListener('fontLoaded', clearPenEvalCache);
 }
 
@@ -179,6 +236,14 @@ export function toPlistSafePathPenData(
             leftWidth: pp.leftWidth,
             rightWidth: pp.rightWidth,
             angleDeg: pp.angleDeg,
+            ...(typeof pp.tensionIn === 'number' &&
+            Math.abs(pp.tensionIn - 1.0) > 1e-4
+                ? { tensionIn: clampPenTension(pp.tensionIn) }
+                : {}),
+            ...(typeof pp.tensionOut === 'number' &&
+            Math.abs(pp.tensionOut - 1.0) > 1e-4
+                ? { tensionOut: clampPenTension(pp.tensionOut) }
+                : {}),
             ...(pp.lastPos ? { lastPos: [pp.lastPos[0], pp.lastPos[1]] } : {})
         }))
     };
@@ -215,6 +280,14 @@ export function readPathPenData(
             leftWidth: Math.max(0, Number(pp.leftWidth) || 0),
             rightWidth: Math.max(0, Number(pp.rightWidth) || 0),
             angleDeg: Number(pp.angleDeg) || 0,
+            ...(typeof pp.tensionIn === 'number' &&
+            Number.isFinite(pp.tensionIn)
+                ? { tensionIn: clampPenTension(pp.tensionIn) }
+                : {}),
+            ...(typeof pp.tensionOut === 'number' &&
+            Number.isFinite(pp.tensionOut)
+                ? { tensionOut: clampPenTension(pp.tensionOut) }
+                : {}),
             ...(Array.isArray(pp.lastPos) && pp.lastPos.length === 2
                 ? {
                       lastPos: [
@@ -392,7 +465,15 @@ export function evaluatePenPath(
             t: p.t,
             leftWidth: p.leftWidth,
             rightWidth: p.rightWidth,
-            angleDeg: p.angleDeg
+            angleDeg: p.angleDeg,
+            tensionIn:
+                typeof p.tensionIn === 'number'
+                    ? clampPenTension(p.tensionIn)
+                    : 1.0,
+            tensionOut:
+                typeof p.tensionOut === 'number'
+                    ? clampPenTension(p.tensionOut)
+                    : 1.0
         })),
         ...(previewQuery
             ? {
