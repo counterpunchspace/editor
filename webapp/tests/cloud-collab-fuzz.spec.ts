@@ -4791,22 +4791,29 @@ test.describe('cloud collaboration fuzz', () => {
                         ));
                     }
                 } else {
-                    const fallbackScoped = baseline
-                        ? (() => {
-                              const {
-                                  touchedDocIds,
-                                  allUrlsMapped: allPrepUrlsMapped
-                              } = extractTouchedRoomDocs(
-                                  prepCountsBefore,
-                                  new Set(roomDocs)
-                              );
-                              return allPrepUrlsMapped
-                                  ? Array.from(
-                                        new Set(['font-core', ...touchedDocIds])
-                                    )
-                                  : null;
-                          })()
-                        : null;
+                    const fallbackScoped =
+                        baseline &&
+                        allDocsInBaseline &&
+                        !anyUnsettledWork &&
+                        beforePrepSig === baseline.signature
+                            ? (() => {
+                                  const {
+                                      touchedDocIds,
+                                      allUrlsMapped: allPrepUrlsMapped
+                                  } = extractTouchedRoomDocs(
+                                      prepCountsBefore,
+                                      new Set(roomDocs)
+                                  );
+                                  return allPrepUrlsMapped
+                                      ? Array.from(
+                                            new Set([
+                                                'font-core',
+                                                ...touchedDocIds
+                                            ])
+                                        )
+                                      : null;
+                              })()
+                            : null;
                     ({ rooms, mark } = await settledRoomTrafficStart(
                         mainPage,
                         roomDocs,
