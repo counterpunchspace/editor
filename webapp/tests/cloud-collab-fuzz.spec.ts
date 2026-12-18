@@ -31482,7 +31482,9 @@ test.describe('cloud collaboration fuzz', () => {
                                     ? tensionLog[tensionLog.length - 1]
                                     : null;
                             const tensionCommitDesc =
-                                tensionEntry?.description ?? null;
+                                tensionEntry?.label ??
+                                tensionEntry?.description ??
+                                null;
                             const tensionCommitEditType =
                                 tensionEntry?.compileEditType;
 
