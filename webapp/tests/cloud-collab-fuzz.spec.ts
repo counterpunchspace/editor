@@ -20391,7 +20391,7 @@ test.describe('cloud collaboration fuzz', () => {
                             hasTombName: true
                         });
                     const residentTombChecked = await o2Page.evaluate(
-                        async ({ tombId2, tombId3, tombName, wght }) => {
+                        async ({ tombId1, tombId2, tombId3, tombName, wght }) => {
                             const w = window as any;
                             const bridge = w.patchSyncEngine;
                             const fm = w.fontManager;
