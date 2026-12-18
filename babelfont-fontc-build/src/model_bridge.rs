@@ -1427,40 +1427,51 @@ pub fn doc_array_splice_discard(
     })
 }
 
+fn doc_value_kind_inner(handle: u32, segs: &[PathSeg]) -> u8 {
+    let kind = with_doc(handle, |doc| doc.get_path_kind(segs)).unwrap_or(0);
+    if kind != 0 {
+        return kind;
+    }
+    if let Some(val) = resolve_backed_fs_key_value(handle, segs) {
+        return match val {
+            serde_json::Value::Null => 1,
+            serde_json::Value::Bool(false) => 2,
+            serde_json::Value::Bool(true) => 3,
+            serde_json::Value::Number(_) => 4,
+            serde_json::Value::String(_) => 5,
+            serde_json::Value::Array(_) => 6,
+            serde_json::Value::Object(_) => 7,
+        };
+    }
+    if doc_has_path_inner(handle, segs) {
+        // Backed non-empty `format_specific` object whose DOC_STORE slot was omitted.
+        return 7;
+    }
+    0
+}
+
 #[wasm_bindgen]
 pub fn doc_value_kind(handle: u32, path_json: &str) -> Result<u8, JsValue> {
     let segs = parse_path_segs(path_json)?;
-    let kind = with_doc(handle, |doc| doc.get_path_kind(&segs)).unwrap_or(0);
-    if kind != 0 {
-        return Ok(kind);
+    Ok(doc_value_kind_inner(handle, &segs))
+}
+
+fn doc_get_str_inner(handle: u32, segs: &[PathSeg]) -> Option<String> {
+    if let Some(s) = with_doc(handle, |doc| doc.get_path_str(segs)).flatten() {
+        return Some(s);
     }
-    if let Some(val) = resolve_backed_fs_key_value(handle, &segs) {
-        return Ok(match val {
-            serde_json::Value::Null => 1,
-            serde_json::Value::Bool(_) => 2,
-            serde_json::Value::Number(_) => 3,
-            serde_json::Value::String(_) => 4,
-            serde_json::Value::Array(_) => 5,
-            serde_json::Value::Object(_) => 6,
-        });
+    if let Some(serde_json::Value::String(s)) = resolve_backed_fs_key_value(handle, segs) {
+        return Some(s);
     }
-    if doc_has_path_inner(handle, &segs) {
-        // Backed non-empty `format_specific` object whose DOC_STORE slot was omitted.
-        return Ok(6);
-    }
-    Ok(0)
+    None
 }
 
 #[wasm_bindgen]
 pub fn doc_get_str(handle: u32, path_json: &str) -> Result<JsValue, JsValue> {
     let segs = parse_path_segs(path_json)?;
-    if let Some(s) = with_doc(handle, |doc| doc.get_path_str(&segs)).flatten() {
-        return Ok(JsValue::from_str(&s));
-    }
-    if let Some(serde_json::Value::String(s)) = resolve_backed_fs_key_value(handle, &segs) {
-        return Ok(JsValue::from_str(&s));
-    }
-    Ok(JsValue::UNDEFINED)
+    Ok(doc_get_str_inner(handle, &segs)
+        .map(|s| JsValue::from_str(&s))
+        .unwrap_or(JsValue::UNDEFINED))
 }
 
 #[wasm_bindgen]
@@ -5324,6 +5335,117 @@ mod ct4_yrs_ref_tests {
         // Cleanup on destroy/close leaves no dangling entries.
         assert!(yrs_doc_destroy(yrs_handle));
         assert!(!doc_has_any_yrs_fs_backing(doc_handle));
+        assert!(doc_close(doc_handle));
+    }
+
+    #[test]
+    fn cw229_dotted_glyph_and_key_value_kind_and_get_str_match_rust_doc_proxy() {
+        let initial_font = serde_json::json!({
+            "upm": 1000,
+            "masters": [{"id": "M1", "name": {"dflt": "Regular"}, "location": {}}],
+            "glyphs": [{
+                "name": "fuzz.parted",
+                "category": "Base",
+                "exported": true,
+                "layers": [{
+                    "id": "M1",
+                    "width": 500.0,
+                    "master": {"type": "DefaultForMaster", "master": "M1"},
+                    "shapes": []
+                }]
+            }]
+        });
+        let doc_handle = doc_open_json(initial_font.to_string()).unwrap();
+
+        let yrs_handle = yrs_doc_create(None, false);
+        with_yrs_doc_str(yrs_handle, |ydoc| {
+            let gmap = ydoc.get_or_insert_map("glyph");
+            let mut txn = ydoc.transact_mut();
+            gmap.insert(&mut txn, "name", "fuzz.parted");
+            gmap.insert(&mut txn, "category", "Base");
+            gmap.insert(&mut txn, "exported", true);
+            let layers = gmap.insert(&mut txn, "layers", yrs::MapPrelim::<yrs::Any>::new());
+            let _order = gmap.insert(&mut txn, "layerOrder", yrs::ArrayPrelim::from(vec!["M1"]));
+            let lmap = layers.insert(&mut txn, "M1", yrs::MapPrelim::<yrs::Any>::new());
+            lmap.insert(&mut txn, "id", "M1");
+            lmap.insert(&mut txn, "width", 500.0);
+            let mref = lmap.insert(&mut txn, "master", yrs::MapPrelim::<yrs::Any>::new());
+            mref.insert(&mut txn, "type", "DefaultForMaster");
+            mref.insert(&mut txn, "master", "M1");
+            let lfs = lmap.insert(&mut txn, "format_specific", yrs::MapPrelim::<yrs::Any>::new());
+            lfs.insert(&mut txn, "com.counterpunch.fuzzParted.0", "payload-0");
+            lfs.insert(&mut txn, "com.counterpunch.fuzzParted.num", 42.0);
+            lfs.insert(&mut txn, "com.counterpunch.fuzzParted.boolTrue", true);
+            lfs.insert(&mut txn, "com.counterpunch.fuzzParted.boolFalse", false);
+            Ok(())
+        })
+        .unwrap();
+
+        assert!(yrs_glyph_doc_to_rust_doc(yrs_handle, doc_handle, 0).unwrap());
+
+        let p_fs = [
+            PathSeg::Key("glyphs".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("layers".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("format_specific".into()),
+        ];
+        // Backed format_specific map must report kind 7 (object).
+        assert_eq!(doc_value_kind_inner(doc_handle, &p_fs), 7);
+        assert!(doc_has_path_inner(doc_handle, &p_fs));
+        let keys = doc_object_keys_vec(doc_handle, &p_fs).unwrap();
+        assert!(keys.contains(&"com.counterpunch.fuzzParted.0".to_string()));
+
+        let p_str = [
+            PathSeg::Key("glyphs".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("layers".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("format_specific".into()),
+            PathSeg::Key("com.counterpunch.fuzzParted.0".into()),
+        ];
+        // Kind 5 = string, matching `rust-doc-store.ts::readRustDocValue`.
+        assert_eq!(doc_value_kind_inner(doc_handle, &p_str), 5);
+        assert_eq!(
+            doc_get_str_inner(doc_handle, &p_str).as_deref(),
+            Some("payload-0")
+        );
+        assert_eq!(
+            doc_get_path_json_str(doc_handle, &p_str).unwrap(),
+            "\"payload-0\""
+        );
+        assert!(doc_has_path_inner(doc_handle, &p_str));
+
+        // Verify bool/number kind codes match `rust-doc-store.ts` (2=false, 3=true, 4=number).
+        let p_num = [
+            PathSeg::Key("glyphs".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("layers".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("format_specific".into()),
+            PathSeg::Key("com.counterpunch.fuzzParted.num".into()),
+        ];
+        let p_true = [
+            PathSeg::Key("glyphs".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("layers".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("format_specific".into()),
+            PathSeg::Key("com.counterpunch.fuzzParted.boolTrue".into()),
+        ];
+        let p_false = [
+            PathSeg::Key("glyphs".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("layers".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("format_specific".into()),
+            PathSeg::Key("com.counterpunch.fuzzParted.boolFalse".into()),
+        ];
+        assert_eq!(doc_value_kind_inner(doc_handle, &p_false), 2);
+        assert_eq!(doc_value_kind_inner(doc_handle, &p_true), 3);
+        assert_eq!(doc_value_kind_inner(doc_handle, &p_num), 4);
+
+        assert!(yrs_doc_destroy(yrs_handle));
         assert!(doc_close(doc_handle));
     }
 }
