@@ -2714,33 +2714,40 @@ pub fn sync_shared_font_on_worker(
         }
         if should_clear_outlines {
             glyph_outlines::clear_outline_cache();
-        } else if clear_ligature_outlines_only.unwrap_or(false) {
-            // CW-163: Kerning-only metadata edits affect auto-aligned multi-component
-            // ligatures (>= 2 components) without altering simple or 1-component outlines.
-            if let Some(shared) = shared_guard.as_deref() {
-                let ligature_names: Vec<&str> = shared
-                    .glyphs
-                    .iter()
-                    .filter(|g| {
-                        g.layers.iter().any(|l| {
-                            !l.is_background
-                                && l.shapes
-                                    .iter()
-                                    .filter(|s| matches!(s, babelfont::Shape::Component(_)))
-                                    .count()
-                                    >= 2
+        } else {
+            if clear_ligature_outlines_only.unwrap_or(false) {
+                // CW-163: Kerning-only metadata edits affect auto-aligned multi-component
+                // ligatures (>= 2 components) without altering simple or 1-component outlines.
+                if let Some(shared) = shared_guard.as_deref() {
+                    let ligature_names: Vec<&str> = shared
+                        .glyphs
+                        .iter()
+                        .filter(|g| {
+                            g.layers.iter().any(|l| {
+                                !l.is_background
+                                    && l.shapes
+                                        .iter()
+                                        .filter(|s| matches!(s, babelfont::Shape::Component(_)))
+                                        .count()
+                                        >= 2
+                            })
                         })
-                    })
-                    .map(|g| g.name.as_str())
-                    .collect();
-                if !ligature_names.is_empty() {
-                    glyph_outlines::clear_outline_cache_for_glyphs(ligature_names);
+                        .map(|g| g.name.as_str())
+                        .collect();
+                    if !ligature_names.is_empty() {
+                        glyph_outlines::clear_outline_cache_for_glyphs(ligature_names);
+                    }
                 }
             }
-        } else if !changed_glyphs.is_empty() {
-            glyph_outlines::clear_outline_cache_for_glyphs(
-                changed_glyphs.iter().map(String::as_str),
-            );
+            // CW-186: When a single commit/undo packet touches BOTH kerning/group
+            // metadata (`clear_ligature_outlines_only == true`) AND a glyph with < 2
+            // components (`changed_glyphs` non-empty), clear `changed_glyphs` too so
+            // overview tiles never serve stale cached outlines for that glyph.
+            if !changed_glyphs.is_empty() {
+                glyph_outlines::clear_outline_cache_for_glyphs(
+                    changed_glyphs.iter().map(String::as_str),
+                );
+            }
         }
         let next_epoch = FONT_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
         FONT_CACHE_BUILT_AT_EPOCH.store(next_epoch, Ordering::Relaxed);
