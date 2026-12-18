@@ -628,30 +628,47 @@ fn navigate_json_segs<'a>(
     Some(cur)
 }
 
-/// CW-229: Resolve a path pointing to (or inside) a non-compile `format_specific`
-/// key backed by `YRS_DOC_ARENA`. Returns `None` when not backed or key absent.
-fn resolve_backed_fs_key_value(doc_handle: u32, segs: &[PathSeg]) -> Option<serde_json::Value> {
-    if !doc_has_any_yrs_fs_backing(doc_handle) {
+/// CW-239: Mutate a `YRS_FS_BACKING` entry and prune it automatically if empty.
+fn mutate_yrs_fs_backing_entry(
+    doc_handle: u32,
+    gname: &str,
+    f: impl FnOnce(&mut YrsFsBackingEntry),
+) {
+    YRS_FS_BACKING.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if let Some(entry) = map.get_mut(&(doc_handle, gname.to_string())) {
+            f(entry);
+            if entry.is_empty() {
+                map.remove(&(doc_handle, gname.to_string()));
+            }
+        }
+    });
+}
+
+/// CW-239: Resolve a glyph-level or layer-level `format_specific` path to
+/// `(yrs_handle, Option<drawing_id>, tail_segs)` when backed by `YRS_FS_BACKING`.
+fn resolve_backed_fs_target<'a>(
+    handle: u32,
+    segs: &'a [PathSeg],
+) -> Option<(u32, Option<String>, &'a [PathSeg])> {
+    if !doc_has_any_yrs_fs_backing(handle) {
         return None;
     }
-    let (glyph_idx, layer_idx, key, rest) = match segs {
-        [PathSeg::Key(g), PathSeg::Index(gi), PathSeg::Key(fs), PathSeg::Key(k), rest @ ..]
+    let (glyph_idx, layer_idx, tail) = match segs {
+        [PathSeg::Key(g), PathSeg::Index(gi), PathSeg::Key(fs), tail @ ..]
             if g == "glyphs" && fs == "format_specific" =>
         {
-            (*gi, None, k.as_str(), rest)
+            (*gi, None, tail)
         }
-        [PathSeg::Key(g), PathSeg::Index(gi), PathSeg::Key(ls), PathSeg::Index(li), PathSeg::Key(fs), PathSeg::Key(k), rest @ ..]
+        [PathSeg::Key(g), PathSeg::Index(gi), PathSeg::Key(ls), PathSeg::Index(li), PathSeg::Key(fs), tail @ ..]
             if g == "glyphs" && ls == "layers" && fs == "format_specific" =>
         {
-            (*gi, Some(*li), k.as_str(), rest)
+            (*gi, Some(*li), tail)
         }
         _ => return None,
     };
-    if counterpunch_core::compile::is_compile_relevant_glyph_or_layer_fs_key(key) {
-        return None;
-    }
-    let (gname, did) = doc_glyph_and_layer_identity(doc_handle, glyph_idx, layer_idx)?;
-    let entry = yrs_fs_backing_entry(doc_handle, &gname)?;
+    let (gname, did) = doc_glyph_and_layer_identity(handle, glyph_idx, layer_idx)?;
+    let entry = yrs_fs_backing_entry(handle, &gname)?;
     let backed = match layer_idx {
         None => entry.glyph_backed,
         Some(_) => did.as_deref().is_some_and(|id| entry.is_layer_backed(id)),
@@ -659,14 +676,48 @@ fn resolve_backed_fs_key_value(doc_handle: u32, segs: &[PathSeg]) -> Option<serd
     if !backed {
         return None;
     }
-    let root_val = with_yrs_doc_str(entry.yrs_handle, |doc| {
+    Some((entry.yrs_handle, did, tail))
+}
+
+/// CW-239: Merge extra backed `format_specific` entries into a raw JSON object string.
+fn merge_backed_fs_into_raw_json(
+    raw: String,
+    extra: serde_json::Map<String, serde_json::Value>,
+) -> Result<String, String> {
+    if extra.is_empty() {
+        return Ok(raw);
+    }
+    let mut map = if raw.is_empty() {
+        serde_json::Map::new()
+    } else {
+        match serde_json::from_str::<serde_json::Value>(&raw).map_err(|e| e.to_string())? {
+            serde_json::Value::Object(m) => m,
+            _ => return Ok(raw),
+        }
+    };
+    merge_entries_into_fs_obj(&mut map, extra);
+    counterpunch_core::ydoc::to_json_string_presized(&serde_json::Value::Object(map))
+        .map_err(|e| e.to_string())
+}
+
+/// CW-229 / CW-239: Resolve a path pointing to (or inside) a non-compile `format_specific`
+/// key backed by `YRS_DOC_ARENA`. Returns `None` when not backed or key absent.
+fn resolve_backed_fs_key_value(doc_handle: u32, segs: &[PathSeg]) -> Option<serde_json::Value> {
+    let (yrs_handle, did, tail) = resolve_backed_fs_target(doc_handle, segs)?;
+    let [PathSeg::Key(key), rest @ ..] = tail else {
+        return None;
+    };
+    if counterpunch_core::compile::is_compile_relevant_glyph_or_layer_fs_key(key.as_str()) {
+        return None;
+    }
+    let root_val = with_yrs_doc_str(yrs_handle, |doc| {
         let gmap = doc.get_or_insert_map("glyph");
         let txn = doc.transact();
         Ok(counterpunch_core::ydoc_read::read_yglyph_fs_key(
             &txn,
             &gmap,
             did.as_deref(),
-            key,
+            key.as_str(),
         ))
     })
     .ok()
@@ -755,36 +806,80 @@ fn merge_backed_fs_into_glyph_obj(
     }
 }
 
-/// CW-229: Materialize all backed non-compile glyph & layer `format_specific` keys
+/// CW-229 / CW-235: Extract `(layer_idx, drawing_id)` pairs from a `GlyphSlot`
+/// (supporting both `Typed` and `Raw`).
+fn slot_layer_ids(slot: &counterpunch_core::doc_store::GlyphSlot) -> Vec<(usize, String)> {
+    match slot {
+        counterpunch_core::doc_store::GlyphSlot::Typed(t) => t
+            .glyph
+            .layers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| l.id.clone().map(|id| (i, id)))
+            .collect(),
+        counterpunch_core::doc_store::GlyphSlot::Raw(v) => v
+            .get("layers")
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .enumerate()
+                    .filter_map(|(i, l)| {
+                        l.get("id")
+                            .and_then(serde_json::Value::as_str)
+                            .map(|id| (i, id.to_string()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+    }
+}
+
+/// CW-229 / CW-235: Materialize all backed non-compile glyph & layer `format_specific` keys
 /// for `(doc_handle, gname)` from `YRS_DOC_ARENA[entry.yrs_handle]` into `DOC_STORE`
-/// if `gname` still exists in `DOC_STORE[doc_handle]`.
-fn materialize_backing_entry_into_doc(doc_handle: u32, gname: &str, entry: &YrsFsBackingEntry) {
+/// if `gname` still exists in `DOC_STORE[doc_handle]`. Returns `Some(glyph_idx)` when
+/// anything was materialized.
+fn materialize_backing_entry_into_doc(
+    doc_handle: u32,
+    gname: &str,
+    entry: &YrsFsBackingEntry,
+) -> Option<usize> {
     let target: Option<(usize, Vec<(usize, String)>)> = with_doc(doc_handle, |doc| {
         let gi = *doc.glyph_index.get(gname)?;
-        let layer_ids = match doc.glyphs.get(gi) {
-            Some(counterpunch_core::doc_store::GlyphSlot::Typed(t)) => t
-                .glyph
-                .layers
-                .iter()
-                .enumerate()
-                .filter_map(|(i, l)| l.id.clone().map(|id| (i, id)))
-                .collect(),
-            _ => Vec::new(),
-        };
+        let layer_ids = doc.glyphs.get(gi).map(slot_layer_ids).unwrap_or_default();
         Some((gi, layer_ids))
     })
     .flatten();
-    let Some((gi, layer_ids)) = target else {
-        return;
-    };
+    let (gi, layer_ids) = target?;
+    let mut materialized = false;
     if entry.glyph_backed {
         let extra = read_backed_non_compile_entries(entry.yrs_handle, None);
         if !extra.is_empty() {
             let _ = with_doc_mut(doc_handle, |doc| {
                 doc.merge_non_compile_format_specific(gi, None, extra);
             });
+            materialized = true;
         }
     }
+    for (li, lid) in layer_ids {
+        if entry.is_layer_backed(&lid) {
+            let extra = read_backed_non_compile_entries(entry.yrs_handle, Some(&lid));
+            if !extra.is_empty() {
+                let _ = with_doc_mut(doc_handle, |doc| {
+                    doc.merge_non_compile_format_specific(gi, Some(li), extra);
+                });
+                materialized = true;
+            }
+        }
+    }
+    materialized.then_some(gi)
+}
+
+/// CW-232: Materialize only backed layer `format_specific` keys for `(doc_handle, gi)`.
+fn materialize_backed_layers_into_doc(doc_handle: u32, gi: usize, entry: &YrsFsBackingEntry) {
+    let layer_ids: Vec<(usize, String)> = with_doc(doc_handle, |doc| {
+        doc.glyphs.get(gi).map(slot_layer_ids).unwrap_or_default()
+    })
+    .unwrap_or_default();
     for (li, lid) in layer_ids {
         if entry.is_layer_backed(&lid) {
             let extra = read_backed_non_compile_entries(entry.yrs_handle, Some(&lid));
@@ -795,6 +890,57 @@ fn materialize_backing_entry_into_doc(doc_handle: u32, gname: &str, entry: &YrsF
             }
         }
     }
+}
+
+/// CW-233: Return `true` if `doc_handle` currently has any `YRS_FS_BACKING` entries.
+#[wasm_bindgen]
+pub fn doc_has_yrs_fs_backing(doc_handle: u32) -> bool {
+    doc_has_any_yrs_fs_backing(doc_handle)
+}
+
+/// CW-233: Materialize all `YRS_FS_BACKING` entries for `doc_handle` into `DOC_STORE`,
+/// clear them from `YRS_FS_BACKING`, and republish updated `Arc<Glyph>`s into
+/// `SHARED_ACTIVE_FONT` in unified mode so worker source/babelfont exports are 100% lossless.
+#[wasm_bindgen]
+pub fn doc_materialize_yrs_fs_backing(doc_handle: u32) -> bool {
+    let entries: Vec<(String, YrsFsBackingEntry)> = YRS_FS_BACKING.with(|cell| {
+        let mut map = cell.borrow_mut();
+        let keys: Vec<(u32, String)> = map
+            .keys()
+            .filter(|(dh, _)| *dh == doc_handle)
+            .cloned()
+            .collect();
+        keys.into_iter()
+            .filter_map(|k| map.remove(&k).map(|e| (k.1, e)))
+            .collect()
+    });
+    if entries.is_empty() {
+        return false;
+    }
+    let mut updated_indices: Vec<usize> = Vec::new();
+    for (gname, entry) in entries {
+        if let Some(gi) = materialize_backing_entry_into_doc(doc_handle, &gname, &entry) {
+            updated_indices.push(gi);
+        }
+    }
+    if updated_indices.is_empty() {
+        return false;
+    }
+    if SHARED_MEMORY_UNIFIED_MODE.load(Ordering::Relaxed) && SHARED_ACTIVE_FONT.load().is_some() {
+        let arcs_and_rev: Option<(Vec<Arc<babelfont::Glyph>>, u64)> = with_doc(doc_handle, |doc| {
+            let arcs = updated_indices
+                .iter()
+                .filter_map(|&gi| doc.glyphs.get(gi)?.to_babelfont_glyph_arc())
+                .collect();
+            (arcs, doc.revision)
+        });
+        if let Some((arcs, rev)) = arcs_and_rev {
+            if !arcs.is_empty() {
+                merge_glyph_arcs_into_shared_active_font(&arcs, false, rev);
+            }
+        }
+    }
+    true
 }
 
 /// CW-229: When splicing `["glyphs"]`, remove `YRS_FS_BACKING` entries ONLY for
@@ -878,35 +1024,8 @@ fn prepare_yrs_fs_backing_for_mutation(
                     });
                 }
                 [PathSeg::Key(k)] if k == "name" => {
-                    // Materialize everything before a glyph rename so no keys are lost.
-                    if entry.glyph_backed {
-                        let extra = read_backed_non_compile_entries(entry.yrs_handle, None);
-                        let _ = with_doc_mut(doc_handle, |doc| {
-                            doc.merge_non_compile_format_specific(*gi, None, extra);
-                        });
-                    }
-                    let layer_ids: Vec<(usize, String)> = with_doc(doc_handle, |doc| {
-                        match doc.glyphs.get(*gi) {
-                            Some(counterpunch_core::doc_store::GlyphSlot::Typed(t)) => t
-                                .glyph
-                                .layers
-                                .iter()
-                                .enumerate()
-                                .filter_map(|(i, l)| l.id.clone().map(|id| (i, id)))
-                                .collect(),
-                            _ => Vec::new(),
-                        }
-                    })
-                    .unwrap_or_default();
-                    for (li, lid) in layer_ids {
-                        if entry.is_layer_backed(&lid) {
-                            let extra =
-                                read_backed_non_compile_entries(entry.yrs_handle, Some(&lid));
-                            let _ = with_doc_mut(doc_handle, |doc| {
-                                doc.merge_non_compile_format_specific(*gi, Some(li), extra);
-                            });
-                        }
-                    }
+                    // CW-239: Materialize everything before a glyph rename so no keys are lost.
+                    materialize_backing_entry_into_doc(doc_handle, &gname, &entry);
                     YRS_FS_BACKING.with(|cell| {
                         cell.borrow_mut().remove(&(doc_handle, gname));
                     });
@@ -921,40 +1040,46 @@ fn prepare_yrs_fs_backing_for_mutation(
                             doc.merge_non_compile_format_specific(*gi, None, extra);
                         });
                     }
-                    YRS_FS_BACKING.with(|cell| {
-                        let mut map = cell.borrow_mut();
-                        if let Some(e) = map.get_mut(&(doc_handle, gname.clone())) {
-                            e.glyph_backed = false;
-                            if e.is_empty() {
-                                map.remove(&(doc_handle, gname));
-                            }
-                        }
+                    mutate_yrs_fs_backing_entry(doc_handle, &gname, |e| {
+                        e.glyph_backed = false;
                     });
                 }
                 [PathSeg::Key(ls)] if ls == "layers" => {
-                    YRS_FS_BACKING.with(|cell| {
-                        let mut map = cell.borrow_mut();
-                        if let Some(e) = map.get_mut(&(doc_handle, gname.clone())) {
-                            e.all_layers_backed = false;
-                            e.backed_layers.clear();
-                            e.detached_layers.clear();
-                            if e.is_empty() {
-                                map.remove(&(doc_handle, gname));
-                            }
-                        }
+                    // CW-232: When pushing or splicing `["glyphs", gi, "layers"]`,
+                    // materialize backed layers first so untouched layers (and removed
+                    // layers returned by `doc_array_splice_json`) retain their >32-key metadata.
+                    if !is_whole_replace_or_delete {
+                        materialize_backed_layers_into_doc(doc_handle, *gi, &entry);
+                    }
+                    mutate_yrs_fs_backing_entry(doc_handle, &gname, |e| {
+                        e.all_layers_backed = false;
+                        e.backed_layers.clear();
+                        e.detached_layers.clear();
                     });
                 }
                 [PathSeg::Key(ls), PathSeg::Index(_)] if ls == "layers" => {
                     if let Some(lid) = did {
-                        YRS_FS_BACKING.with(|cell| {
-                            let mut map = cell.borrow_mut();
-                            if let Some(e) = map.get_mut(&(doc_handle, gname.clone())) {
-                                e.detach_layer(&lid);
-                                if e.is_empty() {
-                                    map.remove(&(doc_handle, gname));
-                                }
-                            }
+                        mutate_yrs_fs_backing_entry(doc_handle, &gname, |e| {
+                            e.detach_layer(&lid);
                         });
+                    }
+                }
+                [PathSeg::Key(ls), PathSeg::Index(li), PathSeg::Key(id_key)]
+                    if ls == "layers" && id_key == "id" =>
+                {
+                    // CW-232: Renaming a layer's `id` would strand `backed_layers` under
+                    // the old id; materialize and detach it first.
+                    if let Some(lid) = did {
+                        if entry.is_layer_backed(&lid) {
+                            let extra =
+                                read_backed_non_compile_entries(entry.yrs_handle, Some(&lid));
+                            let _ = with_doc_mut(doc_handle, |doc| {
+                                doc.merge_non_compile_format_specific(*gi, Some(*li), extra);
+                            });
+                            mutate_yrs_fs_backing_entry(doc_handle, &gname, |e| {
+                                e.detach_layer(&lid);
+                            });
+                        }
                     }
                 }
                 [PathSeg::Key(ls), PathSeg::Index(li), PathSeg::Key(fs), sub @ ..]
@@ -972,14 +1097,8 @@ fn prepare_yrs_fs_backing_for_mutation(
                             doc.merge_non_compile_format_specific(*gi, Some(*li), extra);
                         });
                     }
-                    YRS_FS_BACKING.with(|cell| {
-                        let mut map = cell.borrow_mut();
-                        if let Some(e) = map.get_mut(&(doc_handle, gname.clone())) {
-                            e.detach_layer(&lid);
-                            if e.is_empty() {
-                                map.remove(&(doc_handle, gname));
-                            }
-                        }
+                    mutate_yrs_fs_backing_entry(doc_handle, &gname, |e| {
+                        e.detach_layer(&lid);
                     });
                 }
                 _ => {}
@@ -1077,6 +1196,28 @@ fn doc_get_path_json_str(handle: u32, segs: &[PathSeg]) -> Result<String, String
         return Ok(raw);
     }
     match segs {
+        [PathSeg::Key(g)] if g == "glyphs" && !raw.is_empty() => {
+            // CW-234: Merge backed `format_specific` keys into each glyph in `["glyphs"]`.
+            let mut val: serde_json::Value =
+                serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+            if let Some(glyphs) = val.as_array_mut() {
+                for g_val in glyphs.iter_mut() {
+                    if let Some(gobj) = g_val.as_object_mut() {
+                        if let Some(gname) = gobj
+                            .get("name")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_string)
+                        {
+                            if let Some(entry) = yrs_fs_backing_entry(handle, &gname) {
+                                merge_backed_fs_into_glyph_obj(gobj, &entry);
+                            }
+                        }
+                    }
+                }
+                return counterpunch_core::ydoc::to_json_string_presized(&val)
+                    .map_err(|e| e.to_string());
+            }
+        }
         [PathSeg::Key(g), PathSeg::Index(gi)] if g == "glyphs" && !raw.is_empty() => {
             if let Some((gname, _)) = doc_glyph_and_layer_identity(handle, *gi, None) {
                 if let Some(entry) = yrs_fs_backing_entry(handle, &gname) {
@@ -1084,6 +1225,26 @@ fn doc_get_path_json_str(handle: u32, segs: &[PathSeg]) -> Result<String, String
                         serde_json::from_str(&raw).map_err(|e| e.to_string())?;
                     if let Some(gobj) = val.as_object_mut() {
                         merge_backed_fs_into_glyph_obj(gobj, &entry);
+                        return counterpunch_core::ydoc::to_json_string_presized(&val)
+                            .map_err(|e| e.to_string());
+                    }
+                }
+            }
+        }
+        [PathSeg::Key(g), PathSeg::Index(gi), PathSeg::Key(ls)]
+            if g == "glyphs" && ls == "layers" && !raw.is_empty() =>
+        {
+            // CW-234: Merge backed `format_specific` keys into each layer in `["glyphs", gi, "layers"]`.
+            if let Some((gname, _)) = doc_glyph_and_layer_identity(handle, *gi, None) {
+                if let Some(entry) = yrs_fs_backing_entry(handle, &gname) {
+                    let mut val: serde_json::Value =
+                        serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+                    if let Some(layers) = val.as_array_mut() {
+                        for layer in layers.iter_mut() {
+                            if let Some(lobj) = layer.as_object_mut() {
+                                merge_backed_fs_into_layer_obj(lobj, &entry);
+                            }
+                        }
                         return counterpunch_core::ydoc::to_json_string_presized(&val)
                             .map_err(|e| e.to_string());
                     }
@@ -1105,63 +1266,14 @@ fn doc_get_path_json_str(handle: u32, segs: &[PathSeg]) -> Result<String, String
                 }
             }
         }
-        [PathSeg::Key(g), PathSeg::Index(gi), PathSeg::Key(fs)]
-            if g == "glyphs" && fs == "format_specific" =>
-        {
-            if let Some((gname, _)) = doc_glyph_and_layer_identity(handle, *gi, None) {
-                if let Some(entry) = yrs_fs_backing_entry(handle, &gname) {
-                    if entry.glyph_backed {
-                        let extra = read_backed_non_compile_entries(entry.yrs_handle, None);
-                        if !extra.is_empty() {
-                            let mut map = if raw.is_empty() {
-                                serde_json::Map::new()
-                            } else {
-                                match serde_json::from_str::<serde_json::Value>(&raw)
-                                    .map_err(|e| e.to_string())?
-                                {
-                                    serde_json::Value::Object(m) => m,
-                                    _ => return Ok(raw),
-                                }
-                            };
-                            merge_entries_into_fs_obj(&mut map, extra);
-                            return counterpunch_core::ydoc::to_json_string_presized(
-                                &serde_json::Value::Object(map),
-                            )
-                            .map_err(|e| e.to_string());
-                        }
-                    }
+        _ => {
+            if let Some((yrs_handle, did, tail)) = resolve_backed_fs_target(handle, segs) {
+                if tail.is_empty() {
+                    let extra = read_backed_non_compile_entries(yrs_handle, did.as_deref());
+                    return merge_backed_fs_into_raw_json(raw, extra);
                 }
             }
         }
-        [PathSeg::Key(g), PathSeg::Index(gi), PathSeg::Key(ls), PathSeg::Index(li), PathSeg::Key(fs)]
-            if g == "glyphs" && ls == "layers" && fs == "format_specific" =>
-        {
-            if let Some((gname, Some(did))) = doc_glyph_and_layer_identity(handle, *gi, Some(*li)) {
-                if let Some(entry) = yrs_fs_backing_entry(handle, &gname) {
-                    if entry.is_layer_backed(&did) {
-                        let extra = read_backed_non_compile_entries(entry.yrs_handle, Some(&did));
-                        if !extra.is_empty() {
-                            let mut map = if raw.is_empty() {
-                                serde_json::Map::new()
-                            } else {
-                                match serde_json::from_str::<serde_json::Value>(&raw)
-                                    .map_err(|e| e.to_string())?
-                                {
-                                    serde_json::Value::Object(m) => m,
-                                    _ => return Ok(raw),
-                                }
-                            };
-                            merge_entries_into_fs_obj(&mut map, extra);
-                            return counterpunch_core::ydoc::to_json_string_presized(
-                                &serde_json::Value::Object(map),
-                            )
-                            .map_err(|e| e.to_string());
-                        }
-                    }
-                }
-            }
-        }
-        _ => {}
     }
     Ok(raw)
 }
@@ -1217,16 +1329,10 @@ pub fn doc_reorder_glyphs(handle: u32, keep_indices: &[u32]) -> u8 {
 pub fn doc_clear_glyph_format_specific(handle: u32, glyph_idx: u32) -> bool {
     let idx = glyph_idx as usize;
     if let Some((gname, _)) = doc_glyph_and_layer_identity(handle, idx, None) {
-        YRS_FS_BACKING.with(|cell| {
-            let mut map = cell.borrow_mut();
-            if let Some(e) = map.get_mut(&(handle, gname.clone())) {
-                e.all_layers_backed = false;
-                e.backed_layers.clear();
-                e.detached_layers.clear();
-                if e.is_empty() {
-                    map.remove(&(handle, gname));
-                }
-            }
+        mutate_yrs_fs_backing_entry(handle, &gname, |e| {
+            e.all_layers_backed = false;
+            e.backed_layers.clear();
+            e.detached_layers.clear();
         });
     }
     let cleared: Option<(Option<Arc<babelfont::Glyph>>, u64)> = with_doc_mut(handle, |d| {
@@ -1255,107 +1361,39 @@ fn doc_has_path_inner(handle: u32, segs: &[PathSeg]) -> bool {
     if with_doc(handle, |doc| doc.has_path_fast(segs)).unwrap_or(false) {
         return true;
     }
-    if !doc_has_any_yrs_fs_backing(handle) {
+    let Some((yrs_handle, did, tail)) = resolve_backed_fs_target(handle, segs) else {
         return false;
-    }
-    match segs {
-        [PathSeg::Key(g), PathSeg::Index(gi), PathSeg::Key(fs), PathSeg::Key(k)]
-            if g == "glyphs" && fs == "format_specific" =>
-        {
-            if counterpunch_core::compile::is_compile_relevant_glyph_or_layer_fs_key(k) {
+    };
+    match tail {
+        [] => with_yrs_doc_str(yrs_handle, |doc| {
+            let gmap = doc.get_or_insert_map("glyph");
+            let txn = doc.transact();
+            Ok(!counterpunch_core::ydoc_read::list_yglyph_non_compile_fs_keys(
+                &txn,
+                &gmap,
+                did.as_deref(),
+            )
+            .is_empty())
+        })
+        .unwrap_or(false),
+        [PathSeg::Key(k)] => {
+            if counterpunch_core::compile::is_compile_relevant_glyph_or_layer_fs_key(k.as_str()) {
                 return false;
             }
-            let Some((gname, _)) = doc_glyph_and_layer_identity(handle, *gi, None) else {
-                return false;
-            };
-            let Some(entry) = yrs_fs_backing_entry(handle, &gname) else {
-                return false;
-            };
-            if !entry.glyph_backed {
-                return false;
-            }
-            return with_yrs_doc_str(entry.yrs_handle, |doc| {
-                let gmap = doc.get_or_insert_map("glyph");
-                let txn = doc.transact();
-                Ok(counterpunch_core::ydoc_read::has_yglyph_fs_key(
-                    &txn, &gmap, None, k,
-                ))
-            })
-            .unwrap_or(false);
-        }
-        [PathSeg::Key(g), PathSeg::Index(gi), PathSeg::Key(ls), PathSeg::Index(li), PathSeg::Key(fs), PathSeg::Key(k)]
-            if g == "glyphs" && ls == "layers" && fs == "format_specific" =>
-        {
-            if counterpunch_core::compile::is_compile_relevant_glyph_or_layer_fs_key(k) {
-                return false;
-            }
-            let Some((gname, Some(did))) = doc_glyph_and_layer_identity(handle, *gi, Some(*li))
-            else {
-                return false;
-            };
-            let Some(entry) = yrs_fs_backing_entry(handle, &gname) else {
-                return false;
-            };
-            if !entry.is_layer_backed(&did) {
-                return false;
-            }
-            return with_yrs_doc_str(entry.yrs_handle, |doc| {
+            with_yrs_doc_str(yrs_handle, |doc| {
                 let gmap = doc.get_or_insert_map("glyph");
                 let txn = doc.transact();
                 Ok(counterpunch_core::ydoc_read::has_yglyph_fs_key(
                     &txn,
                     &gmap,
-                    Some(&did),
-                    k,
+                    did.as_deref(),
+                    k.as_str(),
                 ))
             })
-            .unwrap_or(false);
+            .unwrap_or(false)
         }
-        [PathSeg::Key(g), PathSeg::Index(gi), PathSeg::Key(fs)]
-            if g == "glyphs" && fs == "format_specific" =>
-        {
-            if let Some((gname, _)) = doc_glyph_and_layer_identity(handle, *gi, None) {
-                if let Some(entry) = yrs_fs_backing_entry(handle, &gname) {
-                    if entry.glyph_backed {
-                        return with_yrs_doc_str(entry.yrs_handle, |doc| {
-                            let gmap = doc.get_or_insert_map("glyph");
-                            let txn = doc.transact();
-                            Ok(!counterpunch_core::ydoc_read::list_yglyph_non_compile_fs_keys(
-                                &txn, &gmap, None,
-                            )
-                            .is_empty())
-                        })
-                        .unwrap_or(false);
-                    }
-                }
-            }
-            return false;
-        }
-        [PathSeg::Key(g), PathSeg::Index(gi), PathSeg::Key(ls), PathSeg::Index(li), PathSeg::Key(fs)]
-            if g == "glyphs" && ls == "layers" && fs == "format_specific" =>
-        {
-            if let Some((gname, Some(did))) = doc_glyph_and_layer_identity(handle, *gi, Some(*li)) {
-                if let Some(entry) = yrs_fs_backing_entry(handle, &gname) {
-                    if entry.is_layer_backed(&did) {
-                        return with_yrs_doc_str(entry.yrs_handle, |doc| {
-                            let gmap = doc.get_or_insert_map("glyph");
-                            let txn = doc.transact();
-                            Ok(!counterpunch_core::ydoc_read::list_yglyph_non_compile_fs_keys(
-                                &txn,
-                                &gmap,
-                                Some(&did),
-                            )
-                            .is_empty())
-                        })
-                        .unwrap_or(false);
-                    }
-                }
-            }
-            return false;
-        }
-        _ => {}
+        _ => resolve_backed_fs_key_value(handle, segs).is_some(),
     }
-    resolve_backed_fs_key_value(handle, segs).is_some()
 }
 
 #[wasm_bindgen]
@@ -1369,48 +1407,20 @@ fn doc_object_keys_vec(handle: u32, segs: &[PathSeg]) -> Option<Vec<String>> {
     if !doc_has_any_yrs_fs_backing(handle) {
         return keys;
     }
-    let extra_keys: Option<Vec<String>> = match segs {
-        [PathSeg::Key(g), PathSeg::Index(gi), PathSeg::Key(fs)]
-            if g == "glyphs" && fs == "format_specific" =>
-        {
-            doc_glyph_and_layer_identity(handle, *gi, None).and_then(|(gname, _)| {
-                let entry = yrs_fs_backing_entry(handle, &gname)?;
-                if !entry.glyph_backed {
-                    return None;
-                }
-                with_yrs_doc_str(entry.yrs_handle, |doc| {
-                    let gmap = doc.get_or_insert_map("glyph");
-                    let txn = doc.transact();
-                    Ok(counterpunch_core::ydoc_read::list_yglyph_non_compile_fs_keys(
-                        &txn, &gmap, None,
-                    ))
-                })
-                .ok()
-            })
-        }
-        [PathSeg::Key(g), PathSeg::Index(gi), PathSeg::Key(ls), PathSeg::Index(li), PathSeg::Key(fs)]
-            if g == "glyphs" && ls == "layers" && fs == "format_specific" =>
-        {
-            doc_glyph_and_layer_identity(handle, *gi, Some(*li)).and_then(|(gname, did)| {
-                let did = did?;
-                let entry = yrs_fs_backing_entry(handle, &gname)?;
-                if !entry.is_layer_backed(&did) {
-                    return None;
-                }
-                with_yrs_doc_str(entry.yrs_handle, |doc| {
+    let extra_keys: Option<Vec<String>> =
+        if let Some((yrs_handle, did, tail)) = resolve_backed_fs_target(handle, segs) {
+            if tail.is_empty() {
+                with_yrs_doc_str(yrs_handle, |doc| {
                     let gmap = doc.get_or_insert_map("glyph");
                     let txn = doc.transact();
                     Ok(counterpunch_core::ydoc_read::list_yglyph_non_compile_fs_keys(
                         &txn,
                         &gmap,
-                        Some(&did),
+                        did.as_deref(),
                     ))
                 })
                 .ok()
-            })
-        }
-        _ => {
-            if keys.is_none() {
+            } else if keys.is_none() {
                 resolve_backed_fs_key_value(handle, segs).and_then(|v| {
                     v.as_object()
                         .map(|m| m.keys().cloned().collect::<Vec<String>>())
@@ -1418,8 +1428,9 @@ fn doc_object_keys_vec(handle: u32, segs: &[PathSeg]) -> Option<Vec<String>> {
             } else {
                 None
             }
-        }
-    };
+        } else {
+            None
+        };
     if let Some(extra) = extra_keys {
         if !extra.is_empty() {
             let list = keys.get_or_insert_with(Vec::new);
@@ -3525,9 +3536,9 @@ pub fn yrs_doc_create(client_id: Option<f64>, skip_gc: bool) -> u32 {
 
 #[wasm_bindgen]
 pub fn yrs_doc_destroy(handle: u32) -> bool {
-    // CW-229: When parking a live glyph shard to dormant, the glyph still lives
-    // in `DOC_STORE`. Materialize any backed non-compile `format_specific` keys
-    // into `DOC_STORE` BEFORE removing `handle` from `YRS_DOC_ARENA`.
+    // CW-229 / CW-237: Remove `YrsDocEntry` from `YRS_DOC_ARENA` first, extract
+    // any backed non-compile `format_specific` maps, IMMEDIATELY drop the `yrs::Doc`
+    // to free its WASM linear memory, and only then merge into `DOC_STORE`.
     let affected: Vec<(u32, String, YrsFsBackingEntry)> = YRS_FS_BACKING.with(|cell| {
         let mut map = cell.borrow_mut();
         let keys: Vec<(u32, String)> = map
@@ -3539,9 +3550,74 @@ pub fn yrs_doc_destroy(handle: u32) -> bool {
             .filter_map(|k| map.remove(&k).map(|e| (k.0, k.1, e)))
             .collect()
     });
-    for (doc_handle, gname, entry) in affected {
-        materialize_backing_entry_into_doc(doc_handle, &gname, &entry);
+    let removed_entry = YRS_DOC_ARENA.with(|arena| {
+        let mut map = arena.borrow_mut();
+        let entry = map.remove(&handle);
+        if entry.is_some() && map.capacity() >= 256 && map.len() * 4 < map.capacity() {
+            map.shrink_to_fit();
+        }
+        entry
+    });
+    let Some(yrs_entry) = removed_entry else {
+        return false;
+    };
+    if !affected.is_empty() {
+        let mut pending_merges: Vec<(u32, usize, Option<usize>, serde_json::Map<String, serde_json::Value>)> =
+            Vec::new();
+        {
+            let gmap = yrs_entry.doc.get_or_insert_map("glyph");
+            let txn = yrs_entry.doc.transact();
+            for (doc_handle, gname, entry) in affected {
+                let target: Option<(usize, Vec<(usize, String)>)> = with_doc(doc_handle, |doc| {
+                    let gi = *doc.glyph_index.get(gname.as_str())?;
+                    let layer_ids = doc.glyphs.get(gi).map(slot_layer_ids).unwrap_or_default();
+                    Some((gi, layer_ids))
+                })
+                .flatten();
+                let Some((gi, layer_ids)) = target else {
+                    continue;
+                };
+                if entry.glyph_backed {
+                    let extra = counterpunch_core::ydoc_read::read_yglyph_non_compile_fs_entries(
+                        &txn, &gmap, None,
+                    );
+                    if !extra.is_empty() {
+                        pending_merges.push((doc_handle, gi, None, extra));
+                    }
+                }
+                for (li, lid) in layer_ids {
+                    if entry.is_layer_backed(&lid) {
+                        let extra =
+                            counterpunch_core::ydoc_read::read_yglyph_non_compile_fs_entries(
+                                &txn,
+                                &gmap,
+                                Some(&lid),
+                            );
+                        if !extra.is_empty() {
+                            pending_merges.push((doc_handle, gi, Some(li), extra));
+                        }
+                    }
+                }
+            }
+        }
+        // CW-237: Free the `yrs::Doc` BEFORE merging into `DOC_STORE`.
+        drop(yrs_entry);
+        for (doc_handle, gi, li, extra) in pending_merges {
+            let _ = with_doc_mut(doc_handle, |doc| {
+                doc.merge_non_compile_format_specific(gi, li, extra);
+            });
+        }
+    } else {
+        drop(yrs_entry);
     }
+    true
+}
+
+/// CW-237: Destroy a `YrsDoc` and clear any `YRS_FS_BACKING` entries pointing to it
+/// WITHOUT materializing into `DOC_STORE` (for tearing down deleted/tombstoned shards).
+#[wasm_bindgen]
+pub fn yrs_doc_destroy_without_materialize(handle: u32) -> bool {
+    YRS_FS_BACKING.with(|cell| cell.borrow_mut().retain(|_, e| e.yrs_handle != handle));
     YRS_DOC_ARENA.with(|arena| {
         let mut map = arena.borrow_mut();
         let removed = map.remove(&handle).is_some();
@@ -5707,5 +5783,113 @@ mod ct4_yrs_ref_tests {
 
         assert!(yrs_doc_destroy(yrs_handle));
         assert!(doc_close(doc_handle));
+    }
+
+    #[test]
+    fn cw232_233_234_237_backing_layers_materialize_and_destroy_without_materialize() {
+        let make_doc_and_yrs = || {
+            let initial_font = serde_json::json!({
+                "upm": 1000,
+                "masters": [{"id": "M1", "name": {"dflt": "Regular"}, "location": {}}],
+                "glyphs": [{
+                    "name": "fuzz.parted",
+                    "category": "Base",
+                    "exported": true,
+                    "layers": [{
+                        "id": "M1",
+                        "width": 500.0,
+                        "master": {"type": "DefaultForMaster", "master": "M1"},
+                        "shapes": []
+                    }]
+                }]
+            });
+            let doc_handle = doc_open_json(initial_font.to_string()).unwrap();
+            let yrs_handle = yrs_doc_create(None, false);
+            with_yrs_doc_str(yrs_handle, |ydoc| {
+                let gmap = ydoc.get_or_insert_map("glyph");
+                let mut txn = ydoc.transact_mut();
+                gmap.insert(&mut txn, "name", "fuzz.parted");
+                gmap.insert(&mut txn, "category", "Base");
+                gmap.insert(&mut txn, "exported", true);
+                let layers = gmap.insert(&mut txn, "layers", yrs::MapPrelim::<yrs::Any>::new());
+                let _order = gmap.insert(&mut txn, "layerOrder", yrs::ArrayPrelim::from(vec!["M1"]));
+                let lmap = layers.insert(&mut txn, "M1", yrs::MapPrelim::<yrs::Any>::new());
+                lmap.insert(&mut txn, "id", "M1");
+                lmap.insert(&mut txn, "width", 500.0);
+                let mref = lmap.insert(&mut txn, "master", yrs::MapPrelim::<yrs::Any>::new());
+                mref.insert(&mut txn, "type", "DefaultForMaster");
+                mref.insert(&mut txn, "master", "M1");
+                let lfs = lmap.insert(&mut txn, "format_specific", yrs::MapPrelim::<yrs::Any>::new());
+                for i in 0..=counterpunch_core::ydoc_read::YRS_FS_BACKING_MIN_KEYS {
+                    lfs.insert(&mut txn, format!("fuzz.{i}"), format!("v-{i}"));
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert!(yrs_glyph_doc_to_rust_doc(yrs_handle, doc_handle, 0).unwrap());
+            (doc_handle, yrs_handle)
+        };
+
+        // CW-234: `["glyphs"]` and `["glyphs", 0, "layers"]` include backed format_specific.
+        let (doc_h, yrs_h) = make_doc_and_yrs();
+        assert!(doc_has_yrs_fs_backing(doc_h));
+        let glyphs_val: serde_json::Value = serde_json::from_str(
+            &doc_get_path_json_str(doc_h, &[PathSeg::Key("glyphs".into())]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(glyphs_val[0]["layers"][0]["format_specific"]["fuzz.0"], "v-0");
+        let layers_val: serde_json::Value = serde_json::from_str(
+            &doc_get_path_json_str(
+                doc_h,
+                &[
+                    PathSeg::Key("glyphs".into()),
+                    PathSeg::Index(0),
+                    PathSeg::Key("layers".into()),
+                ],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(layers_val[0]["format_specific"]["fuzz.0"], "v-0");
+
+        // CW-232: Pushing a new layer to `["glyphs", 0, "layers"]` materializes M1 first.
+        let new_layer = serde_json::json!({
+            "id": "M2",
+            "width": 600.0,
+            "master": {"type": "DefaultForMaster", "master": "M1"},
+            "shapes": []
+        });
+        assert_eq!(
+            doc_array_push_json(doc_h, "[\"glyphs\",0,\"layers\"]", new_layer.to_string()).unwrap(),
+            2
+        );
+        assert!(!doc_has_yrs_fs_backing(doc_h));
+        let p_k0 = [
+            PathSeg::Key("glyphs".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("layers".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("format_specific".into()),
+            PathSeg::Key("fuzz.0".into()),
+        ];
+        assert_eq!(doc_get_str_inner(doc_h, &p_k0).as_deref(), Some("v-0"));
+        assert!(yrs_doc_destroy(yrs_h));
+        assert!(doc_close(doc_h));
+
+        // CW-233: `doc_materialize_yrs_fs_backing` materializes and clears backing.
+        let (doc_h2, yrs_h2) = make_doc_and_yrs();
+        assert!(doc_has_yrs_fs_backing(doc_h2));
+        assert!(doc_materialize_yrs_fs_backing(doc_h2));
+        assert!(!doc_has_yrs_fs_backing(doc_h2));
+        assert_eq!(doc_get_str_inner(doc_h2, &p_k0).as_deref(), Some("v-0"));
+        assert!(yrs_doc_destroy_without_materialize(yrs_h2));
+        assert!(doc_close(doc_h2));
+
+        // CW-237: `yrs_doc_destroy_without_materialize` drops backing without writing to DOC_STORE.
+        let (doc_h3, yrs_h3) = make_doc_and_yrs();
+        assert!(yrs_doc_destroy_without_materialize(yrs_h3));
+        assert!(!doc_has_yrs_fs_backing(doc_h3));
+        assert!(doc_get_str_inner(doc_h3, &p_k0).is_none());
+        assert!(doc_close(doc_h3));
     }
 }

@@ -969,7 +969,7 @@ export class RustYrsDoc {
         }
         return this._storeFacade;
     }
-    destroy = (): void => {
+    destroy = (options?: { skipMaterialize?: boolean }): void => {
         if (this._destroyed) return;
         this._destroyed = true;
         for (const cb of [...this._ls.destroy]) {
@@ -982,7 +982,17 @@ export class RustYrsDoc {
         this._ls.update.clear();
         this._clearRefs();
         cleanupReg?.unregister(this);
-        b().yrs_doc_destroy(this._handle);
+        const backend = b() as ReturnType<typeof b> & {
+            yrs_doc_destroy_without_materialize?: (handle: number) => void;
+        };
+        if (
+            options?.skipMaterialize === true &&
+            typeof backend.yrs_doc_destroy_without_materialize === 'function'
+        ) {
+            backend.yrs_doc_destroy_without_materialize(this._handle);
+        } else {
+            backend.yrs_doc_destroy(this._handle);
+        }
     };
 }
 

@@ -74,7 +74,7 @@ describe('Cycle 28 Wave 1 — Collab & Memory TS fixes', () => {
         engine.destroy();
     });
 
-    test('PM-225: empty tombstoned dormant shard is swept even with connected linked peers, while non-empty tombstoned shard is retained', () => {
+    test('PM-225 / PM-236: tombstoned shards without retained local state are torn down even with connected linked peers', () => {
         const engine = new PatchSyncEngine('win-pm225');
         engine.initFromJson(
             makeMinimalFont([
@@ -103,11 +103,10 @@ describe('Cycle 28 Wave 1 — Collab & Memory TS fixes', () => {
         expect(engine._parkGlyphDoc('g-empty')).toBe(true);
         expect(engine._glyphShards.has('g-empty')).toBe(false);
 
-        // Parking g-full (non-empty) retains it as dormant for linked peers.
+        // PM-236: Parking non-empty tombstoned g-full (no retained local state, not modeled)
+        // also tears it down cleanly even with connected linked peers.
         expect(engine._parkGlyphDoc('g-full')).toBe(true);
-        expect(engine._glyphShards.get('g-full')?.kind).toBe('dormant');
-        engine._sweepTombstonedDormantShards();
-        expect(engine._glyphShards.has('g-full')).toBe(true);
+        expect(engine._glyphShards.has('g-full')).toBe(false);
         engine.destroy();
     });
 

@@ -126,7 +126,8 @@ describe('committedEntryAsApplied', () => {
             path: 'glyphs.x:name',
             oldValue: 'x',
             newValue: 'y',
-            glyphRenames: [{ oldName: 'x', newName: 'y' }]
+            // Already oriented in the applied direction by cloneChangeLogEntryForHistoryAction (CT-112).
+            glyphRenames: [{ oldName: 'y', newName: 'x' }]
         };
         expect(committedEntryAsApplied(undoneRename)).toMatchObject({
             op: 'set',
@@ -134,6 +135,55 @@ describe('committedEntryAsApplied', () => {
             newValue: 'x',
             glyphRenames: [{ oldName: 'y', newName: 'x' }]
         });
+    });
+
+    test('CT-112: linked-window rename undo relayed via packet.message keeps glyphRenames in applied direction', () => {
+        const linked = new PatchSyncEngine('win-linked');
+        const main = new PatchSyncEngine('win-main');
+        const font = {
+            upm: 1000,
+            axes: [],
+            masters: [{ id: 'M1', name: 'Regular', location: {} }],
+            glyphs: [{ id: 'g-a', name: 'a', layers: [] }],
+            glyphOrder: ['a']
+        };
+        main.initFromJson(JSON.parse(JSON.stringify(font)));
+        linked.initFromJson(JSON.parse(JSON.stringify(font)));
+
+        // Capture a real undo packet emitted by linked window on rename a -> b, then undo.
+        const packets = [];
+        linked.onLocalUpdate((update, message, documentId) => {
+            packets.push({ update, message, documentId });
+        });
+        const prevEngine = window.patchSyncEngine;
+        window.patchSyncEngine = linked;
+        try {
+            Font.fromData(linked.getFontJsonSnapshot()).renameGlyphs(
+                new Map([['a', 'b']])
+            );
+            packets.length = 0;
+            linked.undo();
+        } finally {
+            window.patchSyncEngine = prevEngine;
+        }
+        const undoPacket = packets.find(
+            (p) => p.message?.metadata?.historyAction === 'undo'
+        );
+        expect(undoPacket).toBeTruthy();
+        const undoChange = undoPacket.message.changes.find(
+            (c) => Array.isArray(c.glyphRenames) && c.glyphRenames.length > 0
+        );
+        expect(undoChange?.glyphRenames).toEqual([
+            { oldName: 'b', newName: 'a' }
+        ]);
+        const applied = committedEntryAsApplied({
+            ...undoChange,
+            historyAction: 'undo'
+        });
+        expect(applied.glyphRenames).toEqual([{ oldName: 'b', newName: 'a' }]);
+
+        linked.destroy();
+        main.destroy();
     });
 
     test('replay payloads win over display values', () => {

@@ -2448,11 +2448,20 @@ test.describe('cloud collaboration fuzz', () => {
                                 const tBin = performance.now();
                                 rawBinary = await withinTime(
                                     collectBinaryFacts(window.page, {
-                                        reuseFreshCompile: true
+                                        reuseFreshCompile: true,
+                                        knownBinaryHashes: Array.from(
+                                            binaryFactsByHash.keys()
+                                        ),
+                                        knownSectionHashes:
+                                            getKnownSectionHashes(),
+                                        knownModelGlyphKeys: Array.from(
+                                            modelGlyphFactsByKey.keys()
+                                        )
                                     }),
                                     60000,
                                     `${window.name}: reading its compiled font`
                                 );
+                                rememberOrReattachBinaryFacts(rawBinary);
                                 binMs = performance.now() - tBin;
                                 tileDigest = undefined;
                             }
@@ -7471,6 +7480,45 @@ test.describe('cloud collaboration fuzz', () => {
                                 const targetGlyph = font.findGlyph(target);
                                 if (targetGlyph) {
                                     targetGlyph.codepoints = [cp];
+                                    // FH-106 (CW-229 / CW-232..235): attach 36
+                                    // keys (>32 Yrs-backed threshold) on
+                                    // renamed & renamed/M1 to verify lossless
+                                    // survival across L1 duplicateGlyphs +
+                                    // FH-105 L1 rename/undo.
+                                    const gFs: Record<string, unknown> = {
+                                        ...(targetGlyph.format_specific ?? {})
+                                    };
+                                    for (let k = 0; k < 36; k++) {
+                                        const key = `com.counterpunch.cw229-k${String(k).padStart(2, '0')}`;
+                                        gFs[key] =
+                                            k % 4 === 0
+                                                ? `str-${k}`
+                                                : k % 4 === 1
+                                                  ? k * 10
+                                                  : k % 4 === 2
+                                                    ? [k, k + 1]
+                                                    : { idx: k, ok: true };
+                                    }
+                                    targetGlyph.format_specific = gFs;
+                                    const targetM1 =
+                                        targetGlyph.findDrawingById?.('M1');
+                                    if (targetM1) {
+                                        const lFs: Record<string, unknown> = {
+                                            ...(targetM1.format_specific ?? {})
+                                        };
+                                        for (let k = 0; k < 36; k++) {
+                                            const key = `com.counterpunch.cw229-k${String(k).padStart(2, '0')}`;
+                                            lFs[key] =
+                                                k % 4 === 0
+                                                    ? `lstr-${k}`
+                                                    : k % 4 === 1
+                                                      ? k * 100
+                                                      : k % 4 === 2
+                                                        ? [k + 2, k + 3]
+                                                        : { lidx: k, ok: true };
+                                        }
+                                        targetM1.format_specific = lFs;
+                                    }
                                 }
                             } finally {
                                 bridge.endTransaction();
@@ -7805,6 +7853,203 @@ test.describe('cloud collaboration fuzz', () => {
                         90000,
                         { expectChange: true }
                     );
+                }
+                // FH-105 (CT-111 / CT-112) + FH-106: Deterministic L1
+                // linked-window rename (`renamed` -> `${renamed}.l1`) + L1 undo,
+                // verifying M & O2 model, glyphCatalog, glyphOrder, and all 36
+                // CW-229 format_specific keys survive intact.
+                {
+                    const l1Renamed = `${renamed}.l1`;
+                    record(
+                        `FH-105 (CT-111/CT-112): L1 renames ${renamed} -> ${l1Renamed}`
+                    );
+                    await linkedPage.evaluate(
+                        ({ from, to }) => {
+                            (window as any).currentFontModel.renameGlyphs([
+                                [from, to]
+                            ]);
+                        },
+                        { from: renamed, to: l1Renamed }
+                    );
+                    await mainPage.evaluate(async () => {
+                        await (
+                            window as any
+                        ).patchSyncEngine?.waitForPendingCloudCommits?.();
+                    });
+                    await expect
+                        .poll(
+                            async () => {
+                                const checks = await Promise.all(
+                                    [mainPage, windows[2].page].map((page) =>
+                                        page.evaluate(
+                                            ({ from, to }) => {
+                                                const w = window as any;
+                                                const font = w.currentFontModel;
+                                                const bridge =
+                                                    w.patchSyncEngine;
+                                                const catalog: string[] =
+                                                    bridge?.listLiveCatalogGlyphNames?.() ??
+                                                    [];
+                                                const order: string[] =
+                                                    font?.glyphOrder ?? [];
+                                                const g = font?.findGlyph?.(to);
+                                                const d =
+                                                    g?.findDrawingById?.('M1');
+                                                const gKeys = Object.keys(
+                                                    g?.format_specific ?? {}
+                                                ).filter((k) =>
+                                                    k.startsWith(
+                                                        'com.counterpunch.cw229-k'
+                                                    )
+                                                ).length;
+                                                const lKeys = Object.keys(
+                                                    d?.format_specific ?? {}
+                                                ).filter((k) =>
+                                                    k.startsWith(
+                                                        'com.counterpunch.cw229-k'
+                                                    )
+                                                ).length;
+                                                return {
+                                                    hasFrom:
+                                                        Boolean(
+                                                            font?.findGlyph?.(
+                                                                from
+                                                            )
+                                                        ) ||
+                                                        catalog.includes(from),
+                                                    hasToModel: Boolean(g),
+                                                    hasToCatalog:
+                                                        catalog.includes(to),
+                                                    hasToOrder:
+                                                        order.includes(to),
+                                                    gKeys,
+                                                    lKeys
+                                                };
+                                            },
+                                            { from: renamed, to: l1Renamed }
+                                        )
+                                    )
+                                );
+                                return checks;
+                            },
+                            {
+                                timeout: 20000,
+                                intervals: [25, 50, 100, 200],
+                                message: `FH-105 / FH-106: M & O2 converged L1 rename ${renamed} -> ${l1Renamed} with 36 CW-229 keys`
+                            }
+                        )
+                        .toEqual([
+                            {
+                                hasFrom: false,
+                                hasToModel: true,
+                                hasToCatalog: true,
+                                hasToOrder: true,
+                                gKeys: 36,
+                                lKeys: 36
+                            },
+                            {
+                                hasFrom: false,
+                                hasToModel: true,
+                                hasToCatalog: true,
+                                hasToOrder: true,
+                                gKeys: 36,
+                                lKeys: 36
+                            }
+                        ]);
+                    const l1UndoOk = await linkedPage.evaluate(async () => {
+                        const w = window as any;
+                        return Boolean(await w.runBridgeUndoRedo?.('undo'));
+                    });
+                    expect(
+                        l1UndoOk,
+                        'FH-105 (CT-111/CT-112): L1 undo of linked-window rename succeeded'
+                    ).toBe(true);
+                    await mainPage.evaluate(async () => {
+                        await (
+                            window as any
+                        ).patchSyncEngine?.waitForPendingCloudCommits?.();
+                    });
+                    await expect
+                        .poll(
+                            async () => {
+                                const checks = await Promise.all(
+                                    [mainPage, windows[2].page].map((page) =>
+                                        page.evaluate(
+                                            ({ from, to }) => {
+                                                const w = window as any;
+                                                const font = w.currentFontModel;
+                                                const bridge =
+                                                    w.patchSyncEngine;
+                                                const catalog: string[] =
+                                                    bridge?.listLiveCatalogGlyphNames?.() ??
+                                                    [];
+                                                const order: string[] =
+                                                    font?.glyphOrder ?? [];
+                                                const g =
+                                                    font?.findGlyph?.(from);
+                                                const d =
+                                                    g?.findDrawingById?.('M1');
+                                                const gKeys = Object.keys(
+                                                    g?.format_specific ?? {}
+                                                ).filter((k) =>
+                                                    k.startsWith(
+                                                        'com.counterpunch.cw229-k'
+                                                    )
+                                                ).length;
+                                                const lKeys = Object.keys(
+                                                    d?.format_specific ?? {}
+                                                ).filter((k) =>
+                                                    k.startsWith(
+                                                        'com.counterpunch.cw229-k'
+                                                    )
+                                                ).length;
+                                                return {
+                                                    hasTo:
+                                                        Boolean(
+                                                            font?.findGlyph?.(
+                                                                to
+                                                            )
+                                                        ) ||
+                                                        catalog.includes(to),
+                                                    hasFromModel: Boolean(g),
+                                                    hasFromCatalog:
+                                                        catalog.includes(from),
+                                                    hasFromOrder:
+                                                        order.includes(from),
+                                                    gKeys,
+                                                    lKeys
+                                                };
+                                            },
+                                            { from: renamed, to: l1Renamed }
+                                        )
+                                    )
+                                );
+                                return checks;
+                            },
+                            {
+                                timeout: 20000,
+                                intervals: [25, 50, 100, 200],
+                                message: `FH-105 / FH-106: M & O2 reverted L1 rename undo back to ${renamed} with 36 CW-229 keys`
+                            }
+                        )
+                        .toEqual([
+                            {
+                                hasTo: false,
+                                hasFromModel: true,
+                                hasFromCatalog: true,
+                                hasFromOrder: true,
+                                gKeys: 36,
+                                lKeys: 36
+                            },
+                            {
+                                hasTo: false,
+                                hasFromModel: true,
+                                hasFromCatalog: true,
+                                hasFromOrder: true,
+                                gKeys: 36,
+                                lKeys: 36
+                            }
+                        ]);
                 }
                 record(
                     `glyph lifecycle: L2 deletes ${referencing} and ${renamed}`
@@ -33094,26 +33339,61 @@ test.describe('cloud collaboration fuzz', () => {
                             os2_us_weight_class: 350
                         };
                     }
-                    // FH-69 (CW-138): seed custom glyph & layer format_specific keys
-                    // to verify lossless export_cached_font_as_babelfont_json in Phase 5.
+                    // FH-69 (CW-138) + FH-106 (CW-229/CW-233): seed custom
+                    // glyph & layer format_specific keys (>32 keys) to verify
+                    // lossless Phase 5 freshBabelfont AND workerExportJson.
                     const gA = font.findGlyph?.('a');
                     if (gA) {
-                        gA.format_specific = {
+                        const gAFs: Record<string, unknown> = {
                             ...(gA.format_specific ?? {}),
                             'com.counterpunch.cw138-glyph': {
                                 tag: 'lossless-glyph'
                             }
                         };
+                        for (let k = 0; k < 36; k++) {
+                            const key = `com.counterpunch.cw229-k${String(k).padStart(2, '0')}`;
+                            gAFs[key] =
+                                k % 4 === 0
+                                    ? `astr-${k}`
+                                    : k % 4 === 1
+                                      ? k * 10
+                                      : k % 4 === 2
+                                        ? [k, k + 1]
+                                        : { aidx: k, ok: true };
+                        }
+                        gA.format_specific = gAFs;
                         const dA = gA.findDrawingByStationId?.('M1');
                         if (dA) {
-                            dA.format_specific = {
+                            const dAFs: Record<string, unknown> = {
                                 ...(dA.format_specific ?? {}),
                                 'com.counterpunch.cw138-layer': {
                                     tag: 'lossless-layer'
                                 }
                             };
+                            for (let k = 0; k < 36; k++) {
+                                const key = `com.counterpunch.cw229-k${String(k).padStart(2, '0')}`;
+                                dAFs[key] =
+                                    k % 4 === 0
+                                        ? `dstr-${k}`
+                                        : k % 4 === 1
+                                          ? k * 100
+                                          : k % 4 === 2
+                                            ? [k + 2, k + 3]
+                                            : { didx: k, ok: true };
+                            }
+                            dA.format_specific = dAFs;
                         }
                     }
+                    // FH-107 (CT-110): set variation_sequences &
+                    // cross_axis_mappings on font-core and verify across all
+                    // 5 windows + pyPeer.
+                    font.variation_sequences = { '65,65038': 'a' };
+                    font.cross_axis_mappings = [
+                        {
+                            input: { wght: 400 },
+                            output: { wght: 400 }
+                        }
+                    ];
                 } finally {
                     bridge.endTransaction();
                 }
@@ -33134,6 +33414,28 @@ test.describe('cloud collaboration fuzz', () => {
             expect(
                 (snapshot.font as any).info?.custom_ot_values?.os2_panose
             ).toEqual([2, 0, 6, 3, 0, 0, 0, 0, 0, 0]);
+            expect(
+                (snapshot.font as any).info?.variation_sequences,
+                'FH-107 (CT-110): variation_sequences converged across all 5 windows'
+            ).toEqual({ '65,65038': 'a' });
+            expect(
+                (snapshot.font as any).info?.cross_axis_mappings,
+                'FH-107 (CT-110): cross_axis_mappings converged across all 5 windows'
+            ).toEqual([{ input: { wght: 400 }, output: { wght: 400 } }]);
+            if (pyPeer) {
+                const pySnap4c = await pyPeer.pullAndVerify(
+                    snapshot,
+                    'FH-107: variation_sequences & cross_axis_mappings'
+                );
+                expect(
+                    (pySnap4c as any)?.variationSequences,
+                    'FH-107 (CT-110): pyPeer observes variation_sequences'
+                ).toEqual({ '65,65038': 'a' });
+                expect(
+                    (pySnap4c as any)?.crossAxisMappings,
+                    'FH-107 (CT-110): pyPeer observes cross_axis_mappings'
+                ).toEqual([{ input: { wght: 400 }, output: { wght: 400 } }]);
+            }
 
             // FG-1 (CC-1): concurrent os2_panose writes from M and offline O2
             // must resolve via atomic LWW to an exact 10-byte array matching
@@ -33240,6 +33542,9 @@ test.describe('cloud collaboration fuzz', () => {
                     if (st) {
                         st.custom_ot_values = {};
                     }
+                    // FH-107 (CT-110): clear variation_sequences & cross_axis_mappings
+                    font.variation_sequences = {};
+                    font.cross_axis_mappings = [];
                 } finally {
                     bridge.endTransaction();
                 }
@@ -33254,6 +33559,14 @@ test.describe('cloud collaboration fuzz', () => {
                 ((snapshot.font as any).instances ?? [])[0]?.linked_style
             ).toBeNull();
             expect((snapshot.font as any).info?.custom_ot_values).toBeNull();
+            expect(
+                (snapshot.font as any).info?.variation_sequences ?? {},
+                'FH-107 (CT-110): variation_sequences cleared across all 5 windows'
+            ).toEqual({});
+            expect(
+                (snapshot.font as any).info?.cross_axis_mappings ?? [],
+                'FH-107 (CT-110): cross_axis_mappings cleared across all 5 windows'
+            ).toEqual([]);
 
             // ── Phase 4c-features: #feature author-only undo/redo, class rename & automatic flag ─
             // Extends FH-44 (`feature:ss01:1`) while honoring FH-30 (isolated
@@ -38158,6 +38471,177 @@ test.describe('cloud collaboration fuzz', () => {
                         .catch(() => {});
                 }
                 step++;
+            }
+            // FH-108 (PM-217/218/219/230): Trigger real activePenDrag on M on
+            // Pen glyph `n/M1` until live preview saves, verify inner-fold
+            // clamp & Escape cancel revert pen drag state, live preview,
+            // editingFont outline, and pendingRemoteRefreshAfterDrag === false.
+            {
+                const fh108Setup = await mainPage.evaluate(async () => {
+                    const w = window as any;
+                    const gc = w.glyphCanvas;
+                    const oe = gc?.outlineEditor;
+                    const hb = gc?.textRunEditor?.hb;
+                    if (!gc || !oe || !hb) return { skipped: true as const };
+                    const shapeN = (b: Uint8Array | null): string => {
+                        if (!b) return '';
+                        const blob = hb.createBlob(new Uint8Array(b));
+                        const face = hb.createFace(blob, 0);
+                        const hf = hb.createFont(face);
+                        hf.setVariations({ wght: 400 });
+                        const buf = hb.createBuffer();
+                        buf.addText('n');
+                        buf.guessSegmentProperties();
+                        hb.shape(hf, buf);
+                        const gid = buf.json()[0]?.g;
+                        const p =
+                            typeof gid === 'number' ? hf.glyphToPath(gid) : '';
+                        buf.destroy();
+                        hf.destroy();
+                        face.destroy();
+                        blob.destroy();
+                        return p;
+                    };
+                    const baselineOutline = shapeN(
+                        w.fontManager?.editingFont ?? null
+                    );
+                    const nGlyph = w.currentFontModel?.findGlyph?.('n');
+                    const nM1 = nGlyph?.findDrawingById?.('M1');
+                    const hasPenPath = Boolean(
+                        nM1?.shapes?.some?.(
+                            (s: any) =>
+                                s?.format_specific?.['com.counterpunch.pen']
+                        )
+                    );
+                    return {
+                        skipped: !hasPenPath || !baselineOutline,
+                        baselineOutline
+                    };
+                });
+                if (!fh108Setup.skipped) {
+                    await openFuzzGlyph(mainPage, 'n', 'M1');
+                    const fh108DragStart = await mainPage.evaluate(() => {
+                        const w = window as any;
+                        const gc = w.glyphCanvas;
+                        const oe = gc?.outlineEditor;
+                        if (!oe?.active || !oe.drawingData?.shapes?.length) {
+                            return { started: false };
+                        }
+                        const shapes = oe.drawingData.shapes;
+                        let penIdx = -1;
+                        for (let i = 0; i < shapes.length; i++) {
+                            if (
+                                shapes[i]?.format_specific?.[
+                                    'com.counterpunch.pen'
+                                ]
+                            ) {
+                                penIdx = i;
+                                break;
+                            }
+                        }
+                        if (penIdx < 0) return { started: false };
+                        oe.activePenDrag = {
+                            contourIndex: penIdx,
+                            pointId:
+                                shapes[penIdx].format_specific[
+                                    'com.counterpunch.pen'
+                                ]?.points?.[0]?.id ?? 'pp0',
+                            part: 'left',
+                            startHandle: {
+                                id: 'pp0',
+                                segmentIndex: 0,
+                                t: 0,
+                                cx: 100,
+                                cy: 200,
+                                nx: 1,
+                                ny: 0,
+                                lx: 120,
+                                ly: 200,
+                                rx: 80,
+                                ry: 200,
+                                leftWidth: 20,
+                                rightWidth: 20,
+                                angleDeg: 0
+                            },
+                            skeletonNodeIndex: 0,
+                            startNodePos: { x: 100, y: 200 },
+                            startPrevSeg: null,
+                            startNextSeg: null,
+                            startInnerFoldLimit: { side: 'left', radius: 40 },
+                            moved: true
+                        };
+                        oe._penLiveCompileDidSave = true;
+                        oe.pendingRemoteRefreshAfterDrag = true;
+                        oe.schedulePenDragLiveCompile?.();
+                        return {
+                            started: true,
+                            hasFoldLimit:
+                                oe.activePenDrag.startInnerFoldLimit?.radius ===
+                                40
+                        };
+                    });
+                    if (fh108DragStart.started) {
+                        expect(
+                            fh108DragStart.hasFoldLimit,
+                            'FH-108 (PM-219): activePenDrag captures pre-drag startInnerFoldLimit'
+                        ).toBe(true);
+                        await mainPage.keyboard.press('Escape');
+                        await expect
+                            .poll(
+                                () =>
+                                    mainPage.evaluate((baseline) => {
+                                        const w = window as any;
+                                        const oe = w.glyphCanvas?.outlineEditor;
+                                        const hb =
+                                            w.glyphCanvas?.textRunEditor?.hb;
+                                        const b: Uint8Array | null =
+                                            w.fontManager?.editingFont ?? null;
+                                        let outline = '';
+                                        if (hb && b) {
+                                            const blob = hb.createBlob(
+                                                new Uint8Array(b)
+                                            );
+                                            const face = hb.createFace(blob, 0);
+                                            const hf = hb.createFont(face);
+                                            hf.setVariations({ wght: 400 });
+                                            const buf = hb.createBuffer();
+                                            buf.addText('n');
+                                            buf.guessSegmentProperties();
+                                            hb.shape(hf, buf);
+                                            const gid = buf.json()[0]?.g;
+                                            outline =
+                                                typeof gid === 'number'
+                                                    ? hf.glyphToPath(gid)
+                                                    : '';
+                                            buf.destroy();
+                                            hf.destroy();
+                                            face.destroy();
+                                            blob.destroy();
+                                        }
+                                        return {
+                                            activePenDrag:
+                                                oe?.activePenDrag ?? null,
+                                            pendingRemote: Boolean(
+                                                oe?.pendingRemoteRefreshAfterDrag
+                                            ),
+                                            outlineMatches:
+                                                outline === baseline
+                                        };
+                                    }, fh108Setup.baselineOutline),
+                                {
+                                    timeout: 15000,
+                                    intervals: [25, 50, 100],
+                                    message:
+                                        'FH-108 (PM-217/218/230): Escape cancelled activePenDrag, flushed pendingRemoteRefreshAfterDrag, and reverted M editingFont outline'
+                                }
+                            )
+                            .toEqual({
+                                activePenDrag: null,
+                                pendingRemote: false,
+                                outlineMatches: true
+                            });
+                    }
+                }
             }
 
             // ── Phase 4d-esc (FH-204 / CT-321 / CT-323): OutlineEditor pointer drag aborted via Escape during concurrent remote edit ─
@@ -45440,6 +45924,51 @@ test.describe('cloud collaboration fuzz', () => {
                     ],
                     'FH-69 (CW-138): export_cached_font_as_babelfont_json preserved layer.format_specific losslessly'
                 ).toEqual({ tag: 'lossless-layer' });
+                // FH-106 (CW-229 / CW-233): verify all 36 >32-key format_specific
+                // entries on `a` and `a/M1` survived in BOTH freshBabelfont and
+                // workerExportJson.
+                const freshParsed = JSON.parse(freshBabelfont);
+                const freshA = (freshParsed.glyphs ?? []).find(
+                    (g: any) => g.name === 'a'
+                );
+                const freshAM1 = (freshA?.layers ?? []).find(
+                    (l: any) => l.id === 'M1'
+                );
+                for (let k = 0; k < 36; k++) {
+                    const key = `com.counterpunch.cw229-k${String(k).padStart(2, '0')}`;
+                    const expectedG =
+                        k % 4 === 0
+                            ? `astr-${k}`
+                            : k % 4 === 1
+                              ? k * 10
+                              : k % 4 === 2
+                                ? [k, k + 1]
+                                : { aidx: k, ok: true };
+                    const expectedL =
+                        k % 4 === 0
+                            ? `dstr-${k}`
+                            : k % 4 === 1
+                              ? k * 100
+                              : k % 4 === 2
+                                ? [k + 2, k + 3]
+                                : { didx: k, ok: true };
+                    expect(
+                        freshA?.format_specific?.[key],
+                        `FH-106 (CW-229): freshBabelfont preserved a.format_specific[${key}]`
+                    ).toEqual(expectedG);
+                    expect(
+                        freshAM1?.format_specific?.[key],
+                        `FH-106 (CW-229): freshBabelfont preserved a/M1.format_specific[${key}]`
+                    ).toEqual(expectedL);
+                    expect(
+                        exportedA?.format_specific?.[key],
+                        `FH-106 (CW-233): workerExportJson preserved a.format_specific[${key}]`
+                    ).toEqual(expectedG);
+                    expect(
+                        exportedAM1?.format_specific?.[key],
+                        `FH-106 (CW-233): workerExportJson preserved a/M1.format_specific[${key}]`
+                    ).toEqual(expectedL);
+                }
             }
             // FH-80 (CW-156): verify >64 KB multi-byte UTF-8 export from worker
             // round-trips losslessly with zero U+FFFD replacement characters.

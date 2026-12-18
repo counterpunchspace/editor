@@ -687,22 +687,16 @@ impl CloudRoomState {
                 catalog_glyphs.push((gid.to_string(), glyph_name.clone()));
             }
 
-            let doc = self.docs.entry(shard_id.clone()).or_insert_with(Doc::new);
-            let before_snap = doc.transact().snapshot();
-            let had_deletes = {
-                let mut txn = doc.transact_mut();
+            let glyph_gid = shard_id.strip_prefix("glyph:").map(str::to_string);
+            self.mutate_shard_tracked(shard_id, true, |txn| {
                 let glyph_map = txn.get_or_insert_map("glyph");
                 if is_new {
-                    if let Some(gid) = shard_id.strip_prefix("glyph:") {
-                        glyph_map.insert(&mut txn, "id", Any::String(gid.into()));
+                    if let Some(gid) = glyph_gid.as_deref() {
+                        glyph_map.insert(txn, "id", Any::String(gid.into()));
                     }
                 }
-                sync_glyph_json_into_ymap(&mut txn, &glyph_map, &glyph_json)?;
-                !txn.delete_set().is_empty()
-            };
-            if had_deletes || doc.transact().state_vector() != before_snap.state_map {
-                self.pending_base_sv.entry(shard_id).or_insert(before_snap);
-            }
+                sync_glyph_json_into_ymap(txn, &glyph_map, &glyph_json)
+            })?;
         }
 
         // CT-26: Reconcile catalog metadata for added & modified glyphs (even when `touched_core` is false).
@@ -712,55 +706,34 @@ impl CloudRoomState {
                     continue;
                 };
                 let cdoc_id = layout.catalog_doc_id(gid);
-                let cdoc = self.docs.entry(cdoc_id.clone()).or_insert_with(Doc::new);
-                let before_snap = cdoc.transact().snapshot();
-                let had_deletes = {
-                    let mut txn = cdoc.transact_mut();
+                self.mutate_shard_tracked(cdoc_id, true, |txn| {
                     let cmap = txn.get_or_insert_map("catalog");
-                    sync_catalog_entry_into_ymap(&mut txn, &cmap, gid, glyph);
-                    !txn.delete_set().is_empty()
-                };
-                if had_deletes || cdoc.transact().state_vector() != before_snap.state_map {
-                    self.pending_base_sv.entry(cdoc_id).or_insert(before_snap);
-                }
+                    sync_catalog_entry_into_ymap(txn, &cmap, gid, glyph);
+                    Ok(())
+                })?;
             }
             for gid in &removed_shard_ids {
                 let cdoc_id = layout.catalog_doc_id(gid);
-                let cdoc = self.docs.entry(cdoc_id.clone()).or_insert_with(Doc::new);
-                let before_snap = cdoc.transact().snapshot();
-                let had_deletes = {
-                    let mut txn = cdoc.transact_mut();
+                self.mutate_shard_tracked(cdoc_id, true, |txn| {
                     let cmap = txn.get_or_insert_map("catalog");
-                    let entry = get_or_insert_child_map(&mut txn, &cmap, gid);
-                    set_if_changed_any(&mut txn, &entry, "deleted", Any::Bool(true));
-                    !txn.delete_set().is_empty()
-                };
-                if had_deletes || cdoc.transact().state_vector() != before_snap.state_map {
-                    self.pending_base_sv.entry(cdoc_id).or_insert(before_snap);
-                }
+                    let entry = get_or_insert_child_map(txn, &cmap, gid);
+                    set_if_changed_any(txn, &entry, "deleted", Any::Bool(true));
+                    Ok(())
+                })?;
             }
         } else if !touched_core && !catalog_glyphs.is_empty() {
-            if let Some(core_doc) = self.docs.get_mut("font-core") {
-                let before_snap = core_doc.transact().snapshot();
-                let had_deletes = {
-                    let mut txn = core_doc.transact_mut();
-                    if let Some(font_map) = txn.get_map("font") {
-                        if let Some(Value::YMap(cat_map)) = font_map.get(&txn, "glyphCatalog") {
-                            for (gid, gname) in &catalog_glyphs {
-                                if let Some(glyph) = font.glyphs.get(gname.as_str()) {
-                                    sync_catalog_entry_into_ymap(&mut txn, &cat_map, gid, glyph);
-                                }
+            self.mutate_shard_tracked("font-core".to_string(), false, |txn| {
+                if let Some(font_map) = txn.get_map("font") {
+                    if let Some(Value::YMap(cat_map)) = font_map.get(txn, "glyphCatalog") {
+                        for (gid, gname) in &catalog_glyphs {
+                            if let Some(glyph) = font.glyphs.get(gname.as_str()) {
+                                sync_catalog_entry_into_ymap(txn, &cat_map, gid, glyph);
                             }
                         }
                     }
-                    !txn.delete_set().is_empty()
-                };
-                if had_deletes || core_doc.transact().state_vector() != before_snap.state_map {
-                    self.pending_base_sv
-                        .entry("font-core".to_string())
-                        .or_insert(before_snap);
                 }
-            }
+                Ok(())
+            })?;
         }
 
         // 3. Write font-core (and Room Layout 2 `features`, `kerning:*` shards)
@@ -771,22 +744,14 @@ impl CloudRoomState {
 
             // Room Layout 2: sync `features` and `kerning:<n>` shards
             if let Some(layout) = self.room_layout.clone() {
-
                 // CT-4: Room Layout 2 `features` shard
                 if let Some(feat_val) = header_obj.get("features") {
-                    let fdoc_id = "features".to_string();
-                    let fdoc = self.docs.entry(fdoc_id.clone()).or_insert_with(Doc::new);
-                    let before_snap = fdoc.transact().snapshot();
-                    let had_deletes = {
-                        let mut txn = fdoc.transact_mut();
+                    self.mutate_shard_tracked("features".to_string(), true, |txn| {
                         let root = txn.get_or_insert_map("font");
-                        let fmap = get_or_insert_child_map(&mut txn, &root, "features");
-                        sync_features_into_ymap(&mut txn, &fmap, feat_val);
-                        !txn.delete_set().is_empty()
-                    };
-                    if had_deletes || fdoc.transact().state_vector() != before_snap.state_map {
-                        self.pending_base_sv.entry(fdoc_id).or_insert(before_snap);
-                    }
+                        let fmap = get_or_insert_child_map(txn, &root, "features");
+                        sync_features_into_ymap(txn, &fmap, feat_val);
+                        Ok(())
+                    })?;
                 }
 
                 // Room Layout 2: sync `kerning:<n>` shards
@@ -817,26 +782,20 @@ impl CloudRoomState {
                     for i in 0..layout.kerning_buckets {
                         let kdoc_id = format!("kerning:{}", layout.kerning_base + i);
                         let desired = kern_by_bucket.remove(&kdoc_id).unwrap_or_default();
-                        let kdoc = self.docs.entry(kdoc_id.clone()).or_insert_with(Doc::new);
-                        let before_snap = kdoc.transact().snapshot();
-                        let had_deletes = {
-                            let mut txn = kdoc.transact_mut();
+                        self.mutate_shard_tracked(kdoc_id, true, |txn| {
                             let kmap = txn.get_or_insert_map("kerning");
-                            retain_ymap_keys(&mut txn, &kmap, |k| desired.contains_key(k));
+                            retain_ymap_keys(txn, &kmap, |k| desired.contains_key(k));
                             for (k, v) in desired {
                                 let same = kmap
-                                    .get(&txn, k.as_str())
-                                    .and_then(|val| yval_to_json(&txn, val).as_i64())
+                                    .get(txn, k.as_str())
+                                    .and_then(|val| yval_to_json(txn, val).as_i64())
                                     == Some(v);
                                 if !same {
-                                    kmap.insert(&mut txn, k.as_str(), Any::Number(v as f64));
+                                    kmap.insert(txn, k.as_str(), Any::Number(v as f64));
                                 }
                             }
-                            !txn.delete_set().is_empty()
-                        };
-                        if had_deletes || kdoc.transact().state_vector() != before_snap.state_map {
-                            self.pending_base_sv.entry(kdoc_id).or_insert(before_snap);
-                        }
+                            Ok(())
+                        })?;
                     }
                 }
             }
@@ -844,16 +803,10 @@ impl CloudRoomState {
             // Sync `font-core` (in Layout 2, `sync_core_font_into_ymap` strips
             // `kerning` and `kerning_rtl` from `masters`).
             let is_layout2 = self.room_layout.is_some();
-            let core_doc = self
-                .docs
-                .entry("font-core".to_string())
-                .or_insert_with(Doc::new);
-            let before_snap = core_doc.transact().snapshot();
-            let had_deletes = {
-                let mut txn = core_doc.transact_mut();
+            self.mutate_shard_tracked("font-core".to_string(), true, |txn| {
                 let font_map = txn.get_or_insert_map("font");
                 sync_core_font_into_ymap(
-                    &mut txn,
+                    txn,
                     &font_map,
                     &header_obj,
                     &glyph_order,
@@ -861,16 +814,42 @@ impl CloudRoomState {
                     font,
                     &catalog_glyphs,
                     &removed_shard_ids,
-                )?;
-                !txn.delete_set().is_empty()
-            };
-            if had_deletes || core_doc.transact().state_vector() != before_snap.state_map {
-                self.pending_base_sv
-                    .entry("font-core".to_string())
-                    .or_insert(before_snap);
-            }
+                )
+            })?;
         }
 
+        Ok(())
+    }
+
+    /// CW-240: Snapshot `doc_id` before running `f` inside a mutable transaction
+    /// and record `before_snap` in `pending_base_sv` whenever the transaction
+    /// produced new blocks or deletions.
+    fn mutate_shard_tracked<F>(
+        &mut self,
+        doc_id: String,
+        create_if_missing: bool,
+        f: F,
+    ) -> CoreResult<()>
+    where
+        F: FnOnce(&mut TransactionMut<'_>) -> CoreResult<()>,
+    {
+        let doc = if create_if_missing {
+            self.docs.entry(doc_id.clone()).or_insert_with(Doc::new)
+        } else {
+            let Some(doc) = self.docs.get_mut(&doc_id) else {
+                return Ok(());
+            };
+            doc
+        };
+        let before_snap = doc.transact().snapshot();
+        let had_deletes = {
+            let mut txn = doc.transact_mut();
+            f(&mut txn)?;
+            !txn.delete_set().is_empty()
+        };
+        if had_deletes || doc.transact().state_vector() != before_snap.state_map {
+            self.pending_base_sv.entry(doc_id).or_insert(before_snap);
+        }
         Ok(())
     }
 

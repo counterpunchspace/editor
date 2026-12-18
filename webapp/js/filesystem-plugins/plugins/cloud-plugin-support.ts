@@ -13,7 +13,6 @@ import { getCloudRequestHeaders } from '../../cloud-website-api';
 import type { PatchSyncEngine } from '../../patch-sync-engine';
 import {
     getPathSegments,
-    glyphRenamesForHistoryAction,
     historyReplayValue,
     type ChangeLogEntry
 } from '../../change-log';
@@ -75,15 +74,7 @@ export function committedEntryAsApplied<T extends ChangeLogEntry>(entry: T): T {
         oldValue: historyReplayValue(entry, 'redo'),
         newValue: historyReplayValue(entry, 'undo'),
         replayOldValue: entry.replayNewValue,
-        replayNewValue: entry.replayOldValue,
-        ...(entry.glyphRenames
-            ? {
-                  glyphRenames: glyphRenamesForHistoryAction(
-                      entry.glyphRenames,
-                      'undo'
-                  )
-              }
-            : {})
+        replayNewValue: entry.replayOldValue
     };
 }
 

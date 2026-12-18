@@ -6335,6 +6335,7 @@ class FontInfoManager {
             insertionIndex,
             (index) => {
                 this.selectedStationIndex = index;
+                this.selectedStationIndices = new Set([index]);
             },
             (stations) =>
                 this.commitStationsListChange('Reorder stations', stations)
@@ -6396,6 +6397,7 @@ class FontInfoManager {
             insertionIndex,
             (index) => {
                 this.selectedInstanceIndex = index;
+                this.selectedInstanceIndices = new Set([index]);
             },
             (instances) =>
                 this.commitInstancesListChange('Reorder instances', instances)
@@ -6854,6 +6856,7 @@ class FontInfoManager {
             insertionIndex,
             (index) => {
                 this.selectedAxisIndex = index;
+                this.selectedAxisIndices = new Set([index]);
             },
             (axes) => this.commitAxesListChange('Reorder axes', axes)
         );

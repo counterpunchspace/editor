@@ -6879,14 +6879,26 @@ fn perf_measure(name: &str, start: &str, end: &str) {
 #[cfg(not(target_arch = "wasm32"))]
 fn perf_measure(_name: &str, _start: &str, _end: &str) {}
 
+/// CW-238: Gate `PerfSpan` allocations and `performance.mark`/`measure` calls
+/// behind an explicit flag (default `false`) so hot compile paths do zero tracing
+/// allocations unless tracing is enabled.
+static PERF_TRACE_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[wasm_bindgen]
+pub fn set_perf_trace_enabled(enabled: bool) {
+    PERF_TRACE_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
 struct PerfSpan {
-    measure_name: String,
-    start_mark: String,
-    end_mark: String,
+    active: Option<(String, String, String)>,
 }
 
 impl PerfSpan {
     fn start(stage: &str) -> Self {
+        if !PERF_TRACE_ENABLED.load(Ordering::Relaxed) {
+            return Self { active: None };
+        }
         let span_id = PERF_SPAN_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
         let trace_suffix = current_perf_trace_suffix();
         let start_mark = format!(
@@ -6898,17 +6910,17 @@ impl PerfSpan {
         perf_mark(&start_mark);
 
         Self {
-            measure_name,
-            start_mark,
-            end_mark,
+            active: Some((measure_name, start_mark, end_mark)),
         }
     }
 }
 
 impl Drop for PerfSpan {
     fn drop(&mut self) {
-        perf_mark(&self.end_mark);
-        perf_measure(&self.measure_name, &self.start_mark, &self.end_mark);
+        if let Some((measure_name, start_mark, end_mark)) = &self.active {
+            perf_mark(end_mark);
+            perf_measure(measure_name, start_mark, end_mark);
+        }
     }
 }
 
@@ -8197,6 +8209,18 @@ pub fn reset_ydoc_set_preserving_font_cache() {
     lock_unpoisoned(&KERNING_DOCS).clear();
     *lock_unpoisoned(&Y_DOC) = None;
     update_integrity::clear_all_broken_documents();
+}
+
+/// CW-236: Clear the worker's transient Y.Doc set AND drop `FONT_CACHE` +
+/// `CANONICAL_GLYPH_INDEX_CACHE` when in unified mode so `SHARED_ACTIVE_FONT`
+/// remains the single copy of font glyphs on the worker.
+#[wasm_bindgen]
+pub fn reset_ydoc_set_clearing_font_cache() {
+    reset_ydoc_set_preserving_font_cache();
+    if crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.load(Ordering::Relaxed) {
+        *lock_unpoisoned(&FONT_CACHE) = None;
+        *lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE) = None;
+    }
 }
 
 pub(crate) fn has_any_glyph_shards() -> bool {

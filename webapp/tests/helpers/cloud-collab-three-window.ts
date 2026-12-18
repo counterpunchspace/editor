@@ -300,39 +300,52 @@ export async function waitForCloudLiveIdle(
     timeoutMs = 90000
 ): Promise<void> {
     try {
-        // An edit made just before this call may not be queued yet, so the
-        // pending count can read 0 before the edit is sent. Wait for the
-        // engine's queued cloud commits first, and check idle status in the
-        // same evaluate to skip `waitForFunction` when already idle.
-        const alreadyIdle = await page.evaluate(async () => {
-            await (
-                window as any
-            ).patchSyncEngine?.waitForPendingCloudCommits?.();
-            const plugin = (window as any).cloudPlugin;
-            const assetId = plugin?.activeAssetId;
-            return (
-                !!plugin &&
-                !!assetId &&
-                plugin.connectionStatus === 'connected' &&
-                plugin.getAssetPendingSyncCount(assetId) === 0
-            );
-        });
-        if (!alreadyIdle) {
-            await page.waitForFunction(
-                () => {
-                    const plugin = (window as any).cloudPlugin;
-                    const assetId = plugin?.activeAssetId;
-                    if (!plugin || !assetId) {
-                        return false;
-                    }
-                    return (
-                        plugin.connectionStatus === 'connected' &&
-                        plugin.getAssetPendingSyncCount(assetId) === 0
+        // FS-36: Fuse waitForPendingCloudCommits + event-driven idle wait into
+        // a single page.evaluate woken by `cloudConnectionStatusChanged` (with
+        // a 25ms fallback interval) instead of a second `waitForFunction` IPC.
+        const settled = await page.evaluate(async (timeout: number) => {
+            const w = window as any;
+            await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+            const isIdle = (): boolean => {
+                const plugin = w.cloudPlugin;
+                const assetId = plugin?.activeAssetId;
+                return (
+                    !!plugin &&
+                    !!assetId &&
+                    plugin.connectionStatus === 'connected' &&
+                    plugin.getAssetPendingSyncCount(assetId) === 0
+                );
+            };
+            if (isIdle()) {
+                return true;
+            }
+            return new Promise<boolean>((resolve) => {
+                let done = false;
+                const finish = (ok: boolean) => {
+                    if (done) return;
+                    done = true;
+                    window.removeEventListener(
+                        'cloudConnectionStatusChanged',
+                        check
                     );
-                },
-                null,
-                { timeout: timeoutMs, polling: 25 }
-            );
+                    clearInterval(pollTimer);
+                    clearTimeout(timeoutTimer);
+                    resolve(ok);
+                };
+                const check = () => {
+                    if (isIdle()) finish(true);
+                };
+                window.addEventListener('cloudConnectionStatusChanged', check);
+                const pollTimer = setInterval(check, 25);
+                const timeoutTimer = setTimeout(
+                    () => finish(isIdle()),
+                    Math.max(100, timeout)
+                );
+                check();
+            });
+        }, timeoutMs);
+        if (!settled) {
+            throw new Error(`Timeout ${timeoutMs}ms exceeded`);
         }
     } catch (error) {
         const snapshot = await page.evaluate(() => {

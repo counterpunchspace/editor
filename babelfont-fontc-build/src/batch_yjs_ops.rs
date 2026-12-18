@@ -289,8 +289,209 @@ fn stream_sharded_glyph_batch<Item>(
     Ok((packets, recorder))
 }
 
+/// CW-236: Borrow font metadata and glyphs from `FONT_CACHE` or directly from
+/// `SHARED_ACTIVE_FONT` in unified mode without materializing/cloning a full
+/// `babelfont::Font` on the worker.
+enum BatchFontRef {
+    Cached(std::sync::Arc<babelfont::Font>),
+    Shared(std::sync::Arc<counterpunch_core::layer::SharedUnifiedFont>),
+}
+
+impl BatchFontRef {
+    fn header(&self) -> &babelfont::Font {
+        match self {
+            Self::Cached(f) => f.as_ref(),
+            Self::Shared(s) => s.header.as_ref(),
+        }
+    }
+
+    fn glyph_count(&self) -> usize {
+        match self {
+            Self::Cached(f) => f.glyphs.len(),
+            Self::Shared(s) => s.glyphs.len(),
+        }
+    }
+
+    fn glyph_at(&self, index: usize) -> Option<&babelfont::Glyph> {
+        match self {
+            Self::Cached(f) => f.glyphs.get_by_index(index),
+            Self::Shared(s) => s.glyphs.get(index).map(std::sync::Arc::as_ref),
+        }
+    }
+
+    fn collect_reinterpolation_targets(
+        &self,
+        master_id: &str,
+    ) -> Result<Vec<ReinterpolationTarget>, String> {
+        match self {
+            Self::Cached(f) => collect_reinterpolation_targets(f, master_id),
+            Self::Shared(s) => {
+                let mut targets = Vec::new();
+                for (glyph_index, glyph) in s.glyphs.iter().enumerate() {
+                    let glyph_name = glyph.name.to_string();
+                    if glyph_name.is_empty() {
+                        continue;
+                    }
+                    for layer in &glyph.layers {
+                        let is_matching_master = match &layer.master {
+                            babelfont::LayerType::DefaultForMaster(candidate) => {
+                                candidate == master_id
+                            }
+                            babelfont::LayerType::AssociatedWithMaster(candidate) => {
+                                candidate == master_id
+                            }
+                            babelfont::LayerType::FreeFloating => false,
+                        };
+                        if !is_matching_master || layer.is_background {
+                            continue;
+                        }
+                        let layer_id = layer_id_for_batch(&glyph_name, layer)?;
+                        targets.push(ReinterpolationTarget {
+                            glyph_index,
+                            glyph_name: glyph_name.clone(),
+                            layer_id,
+                            layer: layer.clone(),
+                        });
+                    }
+                }
+                Ok(targets)
+            }
+        }
+    }
+
+    fn require_reinterpolation_target(
+        &self,
+        glyph_name: &str,
+        layer_id: &str,
+    ) -> Result<ReinterpolationTarget, String> {
+        match self {
+            Self::Cached(f) => require_reinterpolation_target(f, glyph_name, layer_id),
+            Self::Shared(s) => {
+                let Some((glyph_index, glyph)) = s
+                    .glyph_index
+                    .get(glyph_name)
+                    .and_then(|&idx| s.glyphs.get(idx).map(|g| (idx, g)))
+                else {
+                    return Err(format!(
+                        "Refusing to reinterpolate drawing {}::{}: the font has no such drawing",
+                        glyph_name, layer_id
+                    ));
+                };
+                let Some(layer) = glyph
+                    .layers
+                    .iter()
+                    .find(|layer| layer.id.as_deref() == Some(layer_id))
+                else {
+                    return Err(format!(
+                        "Refusing to reinterpolate drawing {}::{}: the font has no such drawing",
+                        glyph_name, layer_id
+                    ));
+                };
+                Ok(ReinterpolationTarget {
+                    glyph_index,
+                    glyph_name: glyph_name.to_string(),
+                    layer_id: layer_id.to_string(),
+                    layer: layer.clone(),
+                })
+            }
+        }
+    }
+
+    fn collect_background_entries(
+        &self,
+        removed_station_ids: &[String],
+        targets: &[ReinterpolationTarget],
+    ) -> Result<Vec<counterpunch_core::batch_ops::BackgroundEntry>, String> {
+        match self {
+            Self::Cached(f) => collect_background_entries(f, removed_station_ids, targets),
+            Self::Shared(s) => {
+                let target_keys: HashSet<(&str, &str)> = targets
+                    .iter()
+                    .map(|target| (target.glyph_name.as_str(), target.layer_id.as_str()))
+                    .collect();
+                let mut entries = Vec::new();
+                for glyph in s.glyphs.iter() {
+                    let glyph_name = glyph.name.to_string();
+                    for background in glyph.layers.iter().filter(|layer| layer.is_background) {
+                        let names_removed_station = match &background.master {
+                            babelfont::LayerType::DefaultForMaster(id)
+                            | babelfont::LayerType::AssociatedWithMaster(id) => {
+                                removed_station_ids.iter().any(|removed| removed == id)
+                            }
+                            babelfont::LayerType::FreeFloating => false,
+                        };
+                        let Some(background_id) =
+                            background.id.as_deref().filter(|id| !id.is_empty())
+                        else {
+                            if names_removed_station {
+                                return Err(format!(
+                                    "Refusing to remove the station: glyph {} has a background drawing without an id linked to it",
+                                    glyph_name
+                                ));
+                            }
+                            continue;
+                        };
+                        let mut owners = Vec::new();
+                        let mut surviving_owners = Vec::new();
+                        for owner in glyph.layers.iter().filter(|layer| {
+                            !layer.is_background
+                                && layer.background_layer_id.as_deref() == Some(background_id)
+                        }) {
+                            match owner.id.as_deref() {
+                                Some(owner_id)
+                                    if target_keys.contains(&(glyph_name.as_str(), owner_id)) =>
+                                {
+                                    owners.push(owner_id.to_string())
+                                }
+                                Some(owner_id) if !owner_id.is_empty() => {
+                                    surviving_owners.push(owner_id.to_string())
+                                }
+                                _ if names_removed_station => {
+                                    return Err(format!(
+                                        "Refusing to remove the station: background drawing {}::{} is linked to it, and a drawing without an id that stays owns it",
+                                        glyph_name, background_id
+                                    ));
+                                }
+                                _ => surviving_owners.push(String::new()),
+                            }
+                        }
+                        if !surviving_owners.is_empty() && !names_removed_station {
+                            continue;
+                        }
+                        if owners.is_empty() && !names_removed_station {
+                            continue;
+                        }
+                        entries.push(counterpunch_core::batch_ops::BackgroundEntry {
+                            glyph_name: glyph_name.clone(),
+                            layer_id: background_id.to_string(),
+                            owners,
+                            names_removed_station,
+                            surviving_owners,
+                        });
+                    }
+                }
+                Ok(entries)
+            }
+        }
+    }
+}
+
+fn load_batch_font_ref() -> Result<BatchFontRef, JsValue> {
+    if let Some(cached) = crate::lock_unpoisoned(&crate::FONT_CACHE).clone() {
+        return Ok(BatchFontRef::Cached(cached));
+    }
+    if crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        if let Some(shared) = crate::model_bridge::SHARED_ACTIVE_FONT.load_full() {
+            return Ok(BatchFontRef::Shared(shared));
+        }
+    }
+    Ok(BatchFontRef::Cached(get_or_rebuild_font_cache()?))
+}
+
 fn reinterpolate_targets_yjs(
-    font: &babelfont::Font,
+    font: &BatchFontRef,
     targets: Vec<ReinterpolationTarget>,
     context: &'static str,
 ) -> Result<
@@ -301,17 +502,14 @@ fn reinterpolate_targets_yjs(
     ),
     JsValue,
 > {
-    let mut interpolation_stub = interpolation_stub_font(font, None).map_err(to_js_err)?;
+    let mut interpolation_stub = interpolation_stub_font(font.header(), None).map_err(to_js_err)?;
     let regenerated = regenerate_reinterpolation_targets(targets, |target| {
-        let glyph = font
-            .glyphs
-            .get_by_index(target.glyph_index)
-            .ok_or_else(|| {
-                format!(
-                    "Missing glyph index {} for {}",
-                    target.glyph_index, target.glyph_name
-                )
-            })?;
+        let glyph = font.glyph_at(target.glyph_index).ok_or_else(|| {
+            format!(
+                "Missing glyph index {} for {}",
+                target.glyph_index, target.glyph_name
+            )
+        })?;
         build_reinterpolated_layer_with_stub(
             &mut interpolation_stub,
             glyph,
@@ -349,8 +547,10 @@ fn reinterpolate_targets_yjs(
 
 #[wasm_bindgen]
 pub fn reinterpolate_master_layers_yjs(master_id: &str) -> Result<JsValue, JsValue> {
-    let font = get_or_rebuild_font_cache()?;
-    let targets = collect_reinterpolation_targets(&font, master_id).map_err(to_js_err)?;
+    let font = load_batch_font_ref()?;
+    let targets = font
+        .collect_reinterpolation_targets(master_id)
+        .map_err(to_js_err)?;
     if targets.is_empty() {
         return encode_empty_batch(Vec::new());
     }
@@ -367,8 +567,10 @@ fn build_reinterpolate_layer_batch(
     glyph_name: &str,
     layer_id: &str,
 ) -> Result<(String, Vec<u8>, BatchMetadata), JsValue> {
-    let font = get_or_rebuild_font_cache()?;
-    let target = require_reinterpolation_target(&font, glyph_name, layer_id).map_err(to_js_err)?;
+    let font = load_batch_font_ref()?;
+    let target = font
+        .require_reinterpolation_target(glyph_name, layer_id)
+        .map_err(to_js_err)?;
     let (core_clone, shard_packets, metadata) =
         reinterpolate_targets_yjs(&font, vec![target], "reinterpolate_layer_yjs")?;
     let (document_id, update) = match (core_clone, shard_packets) {
@@ -441,8 +643,9 @@ fn sync_masters_list(
 pub fn add_master_with_interpolated_layers_yjs(master_json: &str) -> Result<JsValue, JsValue> {
     let (new_master, interpolation_locations, next_axes) =
         parse_add_master_batch_payload(master_json).map_err(|error| JsValue::from_str(&error))?;
-    let font = get_or_rebuild_font_cache()?;
-    let mut interpolation_stub = interpolation_stub_font(&font, next_axes.as_ref()).map_err(to_js_err)?;
+    let font = load_batch_font_ref()?;
+    let mut interpolation_stub =
+        interpolation_stub_font(font.header(), next_axes.as_ref()).map_err(to_js_err)?;
     let (clone_doc, edits) = clone_current_ydoc()?;
 
     // The station list comes from the cloned document, never from the
@@ -522,7 +725,8 @@ pub fn add_master_with_interpolated_layers_yjs(master_json: &str) -> Result<JsVa
     };
 
     let (glyph_packets, recorder) = if has_any_glyph_shards() {
-        let items = font.glyphs.iter().filter_map(|glyph| {
+        let items = (0..font.glyph_count()).filter_map(|idx| {
+            let glyph = font.glyph_at(idx)?;
             let name = glyph.name.to_string();
             // A glyph the worker holds no drawings for gets none at the new
             // station; one with drawings must have its document loaded.
@@ -537,7 +741,10 @@ pub fn add_master_with_interpolated_layers_yjs(master_json: &str) -> Result<JsVa
         (Some(packets), rec)
     } else {
         let mut store = GlyphWriteStore::core_from_doc(&clone_doc).map_err(to_js_err)?;
-        for glyph in font.glyphs.iter() {
+        for idx in 0..font.glyph_count() {
+            let Some(glyph) = font.glyph_at(idx) else {
+                continue;
+            };
             let glyph_name = glyph.name.to_string();
             if !glyph_name.is_empty() {
                 apply_glyph(&mut store, glyph, &glyph_name, &mut recorder)?;
@@ -657,7 +864,7 @@ pub fn remove_masters_yjs(master_ids_json: &str) -> Result<JsValue, JsValue> {
         return encode_empty_batch(Vec::new());
     }
 
-    let font = get_or_rebuild_font_cache()?;
+    let font = load_batch_font_ref()?;
     let (clone_doc, edits) = clone_current_ydoc()?;
     // The station list comes from the cloned document, never from the
     // worker's font cache: a station a collaborator added that reached the
@@ -677,11 +884,12 @@ pub fn remove_masters_yjs(master_ids_json: &str) -> Result<JsValue, JsValue> {
     let mut targets = Vec::new();
     for master_id in &normalized_master_ids {
         targets.extend(
-            collect_reinterpolation_targets(&font, master_id)
+            font.collect_reinterpolation_targets(master_id)
                 .map_err(|error| JsValue::from_str(&error))?,
         );
     }
-    let background_entries = collect_background_entries(&font, &normalized_master_ids, &targets)
+    let background_entries = font
+        .collect_background_entries(&normalized_master_ids, &targets)
         .map_err(to_js_err)?;
 
     edit_core_font_map(&clone_doc, |txn, font_map| {
@@ -754,7 +962,7 @@ pub fn add_axis_with_master_copies_yjs(plan_json: &str) -> Result<JsValue, JsVal
     let plan: AxisMasterCopyPlan = serde_json::from_str(plan_json).map_err(|error| {
         JsValue::from_str(&format!("Axis master copy plan parse failed: {}", error))
     })?;
-    let font = get_or_rebuild_font_cache()?;
+    let font = load_batch_font_ref()?;
     let (clone_doc, edits) = clone_current_ydoc()?;
     // Read pre-mutation top-level state from `clone_doc` directly so we avoid
     // a redundant second `Y_DOC` lock (CW-05) and snapshot atomically with the clone.
@@ -769,9 +977,8 @@ pub fn add_axis_with_master_copies_yjs(plan_json: &str) -> Result<JsValue, JsVal
                 .map_err(|error| JsValue::from_str(&error))?,
         )
     };
-    let glyph_layer_ids: Vec<(String, Vec<String>)> = font
-        .glyphs
-        .iter()
+    let glyph_layer_ids: Vec<(String, Vec<String>)> = (0..font.glyph_count())
+        .filter_map(|idx| font.glyph_at(idx))
         .filter(|glyph| !glyph.name.is_empty())
         .map(|glyph| {
             let name = glyph.name.to_string();

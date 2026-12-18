@@ -511,6 +511,8 @@ def _build_snapshot(
 
     names = _normalize_names(raw.get("names"))
     format_specific = _normalize_format_specific(raw.get("format_specific"))
+    variation_sequences = raw.get("variation_sequences") or None
+    cross_axis_mappings = raw.get("cross_axis_mappings") or None
     features_code, feature_set = _normalize_features(
         raw.get("features"), feature_tag=feature_tag
     )
@@ -525,6 +527,8 @@ def _build_snapshot(
         "stationMetrics": station_metrics,
         "names": names,
         "formatSpecific": format_specific,
+        "variationSequences": variation_sequences,
+        "crossAxisMappings": cross_axis_mappings,
         "features": features_code,
         "featureSet": feature_set,
     }

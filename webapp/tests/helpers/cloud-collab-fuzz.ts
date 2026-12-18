@@ -1440,6 +1440,10 @@ export async function readFuzzConvergeState(
                                 keys.map((k) => [k, rawOt[k]])
                             );
                         })(),
+                        variation_sequences:
+                            plainDefined(fontRaw?.variation_sequences) ?? null,
+                        cross_axis_mappings:
+                            plainDefined(fontRaw?.cross_axis_mappings) ?? null,
                         format_specific: (() => {
                             const rawFs = plainDefined(
                                 fontRaw?.format_specific
@@ -1842,18 +1846,54 @@ export async function runFuzzWindowPrep(
             w.fontManager?.notifyActiveEditorGlyphRoom?.();
             await w.patchSyncEngine?.waitForPendingCloudCommits?.();
             const plugin = w.cloudPlugin;
-            const assetId = plugin?.activeAssetId;
-            const isIdle =
-                !!plugin &&
-                !!assetId &&
-                plugin.connectionStatus === 'connected' &&
-                plugin.getAssetPendingSyncCount(assetId) === 0;
+            const checkIdle = (): boolean => {
+                const assetId = plugin?.activeAssetId;
+                return (
+                    !!plugin &&
+                    !!assetId &&
+                    plugin.connectionStatus === 'connected' &&
+                    plugin.getAssetPendingSyncCount(assetId) === 0
+                );
+            };
+            // FS-37: Event-driven in-page idle wait (up to 1500ms) woken by
+            // `cloudConnectionStatusChanged` + 25ms fallback before settling
+            // live documents, avoiding redundant Node-side waitForCloudLiveIdle.
+            let isIdle = checkIdle();
+            if (!isIdle && plugin) {
+                isIdle = await new Promise<boolean>((resolve) => {
+                    let done = false;
+                    const finish = (ok: boolean) => {
+                        if (done) return;
+                        done = true;
+                        window.removeEventListener(
+                            'cloudConnectionStatusChanged',
+                            check
+                        );
+                        clearInterval(pollTimer);
+                        clearTimeout(timeoutTimer);
+                        resolve(ok);
+                    };
+                    const check = () => {
+                        if (checkIdle()) finish(true);
+                    };
+                    window.addEventListener(
+                        'cloudConnectionStatusChanged',
+                        check
+                    );
+                    const pollTimer = setInterval(check, 25);
+                    const timeoutTimer = setTimeout(
+                        () => finish(checkIdle()),
+                        1500
+                    );
+                    check();
+                });
+            }
             const session = plugin?._liveSession;
             let unsettledLive: string[] | null = isIdle
                 ? ((await session?.settleLiveDocuments?.()) ?? [])
                 : null;
             if (isIdle && unsettledLive && unsettledLive.length > 0) {
-                const settleDeadline = Date.now() + 400;
+                const settleDeadline = Date.now() + 1500;
                 while (
                     unsettledLive.length > 0 &&
                     Date.now() < settleDeadline

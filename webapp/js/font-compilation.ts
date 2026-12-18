@@ -38,6 +38,7 @@ import {
     toTransferableArrayBuffer
 } from './transferable-bytes';
 import { ensureRustKernelReady, getRustKernelIfReady } from './rust-kernel';
+import * as babelfontWasm from '../wasm-dist/babelfont_fontc_web';
 
 export { fingerprintFontJson };
 
@@ -1740,12 +1741,18 @@ export class FontCompilation {
     private buildWorkerDocumentPayload(
         type: 'seedYdoc' | 'replaceYdocDocuments',
         documents: Array<{ documentId: string; bytes: Uint8Array }>,
-        options?: { preserveLocalFont?: boolean }
+        options?: {
+            preserveLocalFont?: boolean;
+            skipRebuildFontCache?: boolean;
+        }
     ): Record<string, unknown> {
         const preserveLocalFont = this.shouldPreserveLocalFont(options);
         return {
             type,
             ...(preserveLocalFont ? { preserveLocalFont: true } : undefined),
+            ...(options?.skipRebuildFontCache
+                ? { skipRebuildFontCache: true }
+                : undefined),
             documents: documents.map((document) => ({
                 documentId: document.documentId,
                 state: document.bytes
@@ -2603,7 +2610,8 @@ export class FontCompilation {
             if (docs?.length) {
                 await this.sendMessage(
                     this.buildWorkerDocumentPayload('seedYdoc', docs, {
-                        preserveLocalFont: true
+                        preserveLocalFont: true,
+                        skipRebuildFontCache: true
                     }),
                     undefined,
                     { skipSyncTracking: true, skipStateMachine: true }
@@ -2620,6 +2628,33 @@ export class FontCompilation {
                         { skipSyncTracking: true }
                     ).catch(() => undefined);
                 }
+            }
+        }
+        // CW-233: In unified mode, materialize any >32-key Yrs-backed
+        // format_specific entries into SHARED_ACTIVE_FONT before the worker
+        // serializes the cached font for export/save.
+        if (
+            messageType === 'sourceWasmOp' &&
+            (data.op === 'export_cached_font_as_babelfont_json' ||
+                data.op === 'save_cached_font_as_glyphs' ||
+                data.op === 'save_cached_font_as_glyphs_with_version' ||
+                data.op === 'save_cached_font_source_entries') &&
+            this.isSharedMemoryUnifiedMode()
+        ) {
+            const docHandle = this.getActiveRustDocHandle();
+            const wasmAny = babelfontWasm as Record<string, unknown>;
+            if (
+                docHandle !== null &&
+                typeof wasmAny.doc_has_yrs_fs_backing === 'function' &&
+                (wasmAny.doc_has_yrs_fs_backing as (h: number) => boolean)(
+                    docHandle
+                ) === true &&
+                typeof wasmAny.doc_materialize_yrs_fs_backing === 'function'
+            ) {
+                (wasmAny.doc_materialize_yrs_fs_backing as (h: number) => void)(
+                    docHandle
+                );
+                publishRustDocToSharedActiveFont(docHandle, false);
             }
         }
         if (

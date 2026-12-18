@@ -2405,7 +2405,7 @@ impl RustDoc {
     /// CW-106: Clear `layer.format_specific` on every layer of `glyph_idx` in place
     /// (detaching `cached_shared` if needed so `Arc::make_mut` mutates in place,
     /// without bumping `topology_revision`).
-    /// CW-229: Materialize non-compile `format_specific` keys from `YRS_DOC_ARENA`
+    /// CW-229 / CW-235: Materialize non-compile `format_specific` keys from `YRS_DOC_ARENA`
     /// into `self.glyphs[glyph_idx]` right before a local key-level mutation/delete,
     /// without bumping `revision` or `topology_revision` (preserving existing keys in `DOC_STORE`).
     pub fn merge_non_compile_format_specific(
@@ -2419,22 +2419,45 @@ impl RustDoc {
         }
         let prev_rev = self.revision;
         self.detach_cached_shared_glyph(prev_rev, glyph_idx, false);
-        if let GlyphSlot::Typed(t) = &mut self.glyphs[glyph_idx] {
-            let g_mut = Arc::make_mut(&mut t.glyph);
-            match layer_idx {
-                None => {
-                    for (k, v) in entries {
-                        if !g_mut.format_specific.contains_key(k.as_str()) {
-                            g_mut.format_specific.insert(k, v);
+        match &mut self.glyphs[glyph_idx] {
+            GlyphSlot::Typed(t) => {
+                let g_mut = Arc::make_mut(&mut t.glyph);
+                match layer_idx {
+                    None => {
+                        for (k, v) in entries {
+                            if !g_mut.format_specific.contains_key(k.as_str()) {
+                                g_mut.format_specific.insert(k, v);
+                            }
+                        }
+                    }
+                    Some(li) => {
+                        if let Some(layer) = g_mut.layers.get_mut(li) {
+                            for (k, v) in entries {
+                                if !layer.format_specific.contains_key(k.as_str()) {
+                                    layer.format_specific.insert(k, v);
+                                }
+                            }
                         }
                     }
                 }
-                Some(li) => {
-                    if let Some(layer) = g_mut.layers.get_mut(li) {
+            }
+            GlyphSlot::Raw(raw_arc) => {
+                let raw_val = Arc::make_mut(raw_arc);
+                let target_obj = match layer_idx {
+                    None => raw_val.as_object_mut(),
+                    Some(li) => raw_val
+                        .get_mut("layers")
+                        .and_then(Value::as_array_mut)
+                        .and_then(|arr| arr.get_mut(li))
+                        .and_then(Value::as_object_mut),
+                };
+                if let Some(obj) = target_obj {
+                    let fs_val = obj
+                        .entry("format_specific".to_string())
+                        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+                    if let Some(fs_map) = fs_val.as_object_mut() {
                         for (k, v) in entries {
-                            if !layer.format_specific.contains_key(k.as_str()) {
-                                layer.format_specific.insert(k, v);
-                            }
+                            fs_map.entry(k).or_insert(v);
                         }
                     }
                 }

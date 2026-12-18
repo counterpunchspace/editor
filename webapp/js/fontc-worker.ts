@@ -2,6 +2,7 @@
 // Direct .babelfont JSON → TTF compilation (no file system)
 // Consolidated worker supporting multiple message protocols
 
+import * as wasmExports from '../wasm-dist/babelfont_fontc_web.js';
 import init, {
     compile_cached_font,
     compile_cached_font_to_debug_hash,
@@ -1788,7 +1789,7 @@ function handleStoreFontJsonMessage(
 
 const handleSeedYdocMessage = typedWorkerHandler(
     'seedYdoc',
-    ({ state, documents, preserveLocalFont }) => {
+    ({ state, documents, preserveLocalFont, skipRebuildFontCache }) => {
         resetWorkerClosureSentinels('bump');
         if (Array.isArray(documents) && documents.length) {
             if (preserveLocalFont === true) {
@@ -1805,10 +1806,12 @@ const handleSeedYdocMessage = typedWorkerHandler(
                     )
                 );
             }
-            if (preserveLocalFont === true) {
-                merge_ydoc_set_into_font_cache();
-            } else {
-                rebuild_caches_from_ydoc_set();
+            if (skipRebuildFontCache !== true) {
+                if (preserveLocalFont === true) {
+                    merge_ydoc_set_into_font_cache();
+                } else {
+                    rebuild_caches_from_ydoc_set();
+                }
             }
         } else {
             const raw =
@@ -2110,7 +2113,21 @@ const PRE_INIT_HANDLERS: Record<string, WorkerMessageHandler> = {
         'clearWorkerYdocTransient',
         () => {
             if (isWasmInitialized()) {
-                reset_ydoc_set_preserving_font_cache();
+                const wasmAny = wasmExports as Record<string, unknown>;
+                const isUnified =
+                    typeof wasmAny.is_shared_memory_unified_mode ===
+                        'function' &&
+                    (wasmAny.is_shared_memory_unified_mode as () => boolean)() ===
+                        true;
+                if (
+                    isUnified &&
+                    typeof wasmAny.reset_ydoc_set_clearing_font_cache ===
+                        'function'
+                ) {
+                    (wasmAny.reset_ydoc_set_clearing_font_cache as () => void)();
+                } else {
+                    reset_ydoc_set_preserving_font_cache();
+                }
             }
             return { success: true };
         },
@@ -2503,7 +2520,14 @@ function registerWorkerMessageTail(next: Promise<void>): Promise<void> {
     return next;
 }
 
+let workerPerfClearMessageCount = 0;
+
 self.onmessage = (event) => {
+    workerPerfClearMessageCount += 1;
+    if (workerPerfClearMessageCount % 200 === 0) {
+        performance.clearMarks?.();
+        performance.clearMeasures?.();
+    }
     const run = () => handleWorkerMessage(event);
     if (workerDispatchState.kind === 'idle') {
         workerDispatchState = { kind: 'running-sync' };

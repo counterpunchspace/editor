@@ -5284,13 +5284,20 @@ export class OutlineEditor {
             explicitDrawingInput
         );
     }
-    private async syncDependentGlyphsAfterSidebearingEdit(
+    private async runDependentGlyphSync(
         glyphName: string | null | undefined,
         affectedGlyphNames: Set<string>,
-        options?: {
-            liveVisibleOnly?: boolean;
-            explicitDrawingInput?: ExplicitDrawingCacheInput;
-        }
+        options:
+            | {
+                  liveVisibleOnly?: boolean;
+                  explicitDrawingInput?: ExplicitDrawingCacheInput;
+              }
+            | undefined,
+        onCommitted: (ctx: {
+            currentFont: NonNullable<typeof fontManager.currentFont>;
+            currentDrawingId: string | null;
+            downstreamGlyphNames: string[];
+        }) => Promise<void> | void
     ): Promise<void> {
         const downstreamGlyphNames = this.collectDownstreamGlyphNames(
             glyphName,
@@ -5308,28 +5315,52 @@ export class OutlineEditor {
             );
             return;
         }
-        // Non-drag path: incremental worker cache update + a single
-        // batched glyphChanged event covers source+downstream tiles in the
-        // overview. The redundant per-glyph dispatch loop that used to live
-        // here caused a multi-second main-thread freeze when a sidebearing
-        // edit cascaded to many dependent glyphs (history-view re-renders
-        // synchronously per event).
-        if (downstreamGlyphNames.length === 0) return;
-        return fontManager
-            .refreshGlyphsAfterModelBatch(
-                [...(glyphName ? [glyphName] : []), ...downstreamGlyphNames],
-                currentDrawingId
-            )
-            .then(() => {
-                currentFont.requestRecompileWithoutDataChange();
-                window.autoCompileManager?.checkAndSchedule?.();
-            })
-            .catch((error) => {
-                console.error(
-                    '[OutlineEditor] Error refreshing sidebearing-dependent glyphs:',
-                    error
-                );
-            });
+        await onCommitted({
+            currentFont,
+            currentDrawingId,
+            downstreamGlyphNames
+        });
+    }
+    private async syncDependentGlyphsAfterSidebearingEdit(
+        glyphName: string | null | undefined,
+        affectedGlyphNames: Set<string>,
+        options?: {
+            liveVisibleOnly?: boolean;
+            explicitDrawingInput?: ExplicitDrawingCacheInput;
+        }
+    ): Promise<void> {
+        return this.runDependentGlyphSync(
+            glyphName,
+            affectedGlyphNames,
+            options,
+            ({ currentFont, currentDrawingId, downstreamGlyphNames }) => {
+                // Non-drag path: incremental worker cache update + a single
+                // batched glyphChanged event covers source+downstream tiles in the
+                // overview. The redundant per-glyph dispatch loop that used to live
+                // here caused a multi-second main-thread freeze when a sidebearing
+                // edit cascaded to many dependent glyphs (history-view re-renders
+                // synchronously per event).
+                if (downstreamGlyphNames.length === 0) return;
+                return fontManager
+                    .refreshGlyphsAfterModelBatch(
+                        [
+                            ...(glyphName ? [glyphName] : []),
+                            ...downstreamGlyphNames
+                        ],
+                        currentDrawingId
+                    )
+                    .then(() => {
+                        currentFont.requestRecompileWithoutDataChange();
+                        window.autoCompileManager?.checkAndSchedule?.();
+                    })
+                    .catch((error) => {
+                        console.error(
+                            '[OutlineEditor] Error refreshing sidebearing-dependent glyphs:',
+                            error
+                        );
+                    });
+            }
+        );
     }
     hasPendingKeyboardPreviewCommit(): boolean {
         return (
@@ -6643,54 +6674,45 @@ export class OutlineEditor {
             explicitDrawingInput?: ExplicitDrawingCacheInput;
         }
     ): Promise<void> {
-        const currentDrawingId = this.getCurrentDrawingId();
-        const downstreamGlyphNames = this.collectDownstreamGlyphNames(
+        return this.runDependentGlyphSync(
             glyphName,
-            affectedGlyphNames
-        );
-        const currentFont = fontManager.currentFont;
-        if (!currentFont) return;
-        if (options?.liveVisibleOnly) {
-            await this.stageDependentGlyphsLivePreview(
-                glyphName,
-                downstreamGlyphNames,
-                currentDrawingId,
-                options.explicitDrawingInput
-            );
-            return;
-        }
-        const refreshSourceGlyphPromise =
-            glyphName && currentDrawingId
-                ? fontManager.refreshWorkerCacheForReplayTargets([
-                      {
-                          glyphName,
-                          layerId: currentDrawingId
-                      }
-                  ])
-                : Promise.resolve(false);
-        if (downstreamGlyphNames.length === 0) return;
-        if (
-            Array.isArray(currentFont.babelfontData?.glyphs) &&
-            !this.syncDrawingTargetsToCanonicalStorage(
-                this.collectMatchingDrawingWorkerReplayTargets(
-                    affectedGlyphNames,
+            affectedGlyphNames,
+            options,
+            async ({ currentFont, currentDrawingId, downstreamGlyphNames }) => {
+                const refreshSourceGlyphPromise =
+                    glyphName && currentDrawingId
+                        ? fontManager.refreshWorkerCacheForReplayTargets([
+                              {
+                                  glyphName,
+                                  layerId: currentDrawingId
+                              }
+                          ])
+                        : Promise.resolve(false);
+                if (downstreamGlyphNames.length === 0) return;
+                if (
+                    Array.isArray(currentFont.babelfontData?.glyphs) &&
+                    !this.syncDrawingTargetsToCanonicalStorage(
+                        this.collectMatchingDrawingWorkerReplayTargets(
+                            affectedGlyphNames,
+                            currentDrawingId
+                        ),
+                        {
+                            contextLabel: 'anchor cascade drawings',
+                            requireNonEmpty: true
+                        }
+                    )
+                )
+                    return;
+                await refreshSourceGlyphPromise;
+                await fontManager.refreshGlyphsAfterModelBatch(
+                    downstreamGlyphNames,
                     currentDrawingId
-                ),
-                {
-                    contextLabel: 'anchor cascade drawings',
-                    requireNonEmpty: true
-                }
-            )
-        )
-            return;
-        await refreshSourceGlyphPromise;
-        await fontManager.refreshGlyphsAfterModelBatch(
-            downstreamGlyphNames,
-            currentDrawingId
+                );
+                fontManager.forceFullEditingCacheRefresh = true;
+                currentFont.requestRecompileWithoutDataChange();
+                window.autoCompileManager?.checkAndSchedule?.();
+            }
         );
-        fontManager.forceFullEditingCacheRefresh = true;
-        currentFont.requestRecompileWithoutDataChange();
-        window.autoCompileManager?.checkAndSchedule?.();
     }
     private resetLiveAnchorRefreshState(): void {
         this.liveDragEditFunnel?.clearQueued?.();
@@ -15059,9 +15081,19 @@ export class OutlineEditor {
                         }
                     }
                     endDragTransaction();
-                    // Final property panel update after endDragTransaction so
-                    // the worker compile starts immediately.
-                    this.glyphCanvas.updatePropertyPanel();
+                    // PM-234: Defer property panel DOM rebuild to the next rAF
+                    // so handleCommittedChangeRefresh posts compileEditingCached
+                    // on the first microtask.
+                    if (typeof requestAnimationFrame === 'function') {
+                        const gcRef = this.glyphCanvas;
+                        requestAnimationFrame(() => {
+                            if (gcRef && gcRef.canvas?.isConnected !== false) {
+                                gcRef.updatePropertyPanel?.();
+                            }
+                        });
+                    } else {
+                        this.glyphCanvas?.updatePropertyPanel?.();
+                    }
                     if (dragType === 'guide') {
                         const handle = this.selectedGuideHandle;
                         const station = this.getRootStationModel();
@@ -15111,7 +15143,11 @@ export class OutlineEditor {
                             recompile:
                                 hadMovedAtMouseUp &&
                                 dragType !== 'guide' &&
-                                !committedToYDoc
+                                !committedToYDoc,
+                            skipWorkerClear:
+                                committedToYDoc &&
+                                window.fontCompilation?.isSharedMemoryUnifiedMode?.() ===
+                                    true
                         });
                         this._pointDragDeltaX = 0;
                         this._componentDragDeltaX = 0;
@@ -16758,6 +16794,29 @@ export class OutlineEditor {
             }
         );
     }
+    private forEachEvaluatedPenContour(
+        shapes: unknown[],
+        visitor: (ctx: {
+            ci: number;
+            closed: boolean;
+            evalRes: ReturnType<typeof evaluatePenPath>;
+            segCount: number;
+        }) => void
+    ): void {
+        for (let ci = 0; ci < shapes.length; ci++) {
+            const contour = this.readResolvedPenContour(shapes[ci]);
+            if (!contour) continue;
+            const { pRec, penData, closed, activePoints } = contour;
+            const evalRes = evaluatePenPath(
+                pRec.nodes,
+                closed,
+                activePoints,
+                penData.defaultWidth
+            );
+            const segCount = extractSkeletonSegments(pRec.nodes, closed).length;
+            visitor({ ci, closed, evalRes, segCount });
+        }
+    }
     private updateHoveredPenEditTarget(): void {
         this.hoveredPenTarget = null;
         this.hoveredPenAddPreview = null;
@@ -16777,69 +16836,60 @@ export class OutlineEditor {
 
         // Pass 1: hit-test existing pen point outer handles & centers
         let bestHandleDist = handleHitRadius;
-        for (let ci = 0; ci < currentDrawingData.shapes.length; ci++) {
-            const contour = this.readResolvedPenContour(
-                currentDrawingData.shapes[ci]
-            );
-            if (!contour) continue;
-            const { pRec, penData, closed, activePoints } = contour;
-            const evalRes = evaluatePenPath(
-                pRec.nodes,
-                closed,
-                activePoints,
-                penData.defaultWidth
-            );
-            const segCount = extractSkeletonSegments(pRec.nodes, closed).length;
-            const invScale = 1 / scale;
-            for (const h of evalRes.handles) {
-                const { inKnob, outKnob } = getPenTensionKnobPositions(
-                    h,
-                    closed,
-                    segCount,
-                    invScale
-                );
-                const candidates: Array<{
-                    part:
-                        | 'left'
-                        | 'right'
-                        | 'center'
-                        | 'tensionIn'
-                        | 'tensionOut';
-                    x: number;
-                    y: number;
-                }> = [
-                    { part: 'left', x: h.lx, y: h.ly },
-                    { part: 'right', x: h.rx, y: h.ry },
-                    { part: 'center', x: h.cx, y: h.cy }
-                ];
-                if (inKnob) {
-                    candidates.push({
-                        part: 'tensionIn',
-                        x: inKnob.x,
-                        y: inKnob.y
-                    });
-                }
-                if (outKnob) {
-                    candidates.push({
-                        part: 'tensionOut',
-                        x: outKnob.x,
-                        y: outKnob.y
-                    });
-                }
-                for (const c of candidates) {
-                    const d = Math.hypot(glyphX - c.x, glyphY - c.y);
-                    if (d < bestHandleDist) {
-                        bestHandleDist = d;
-                        this.hoveredPenTarget = {
-                            contourIndex: ci,
-                            pointId: h.id,
-                            part: c.part,
-                            handle: h
-                        };
+        this.forEachEvaluatedPenContour(
+            currentDrawingData.shapes,
+            ({ ci, closed, evalRes, segCount }) => {
+                const invScale = 1 / scale;
+                for (const h of evalRes.handles) {
+                    const { inKnob, outKnob } = getPenTensionKnobPositions(
+                        h,
+                        closed,
+                        segCount,
+                        invScale
+                    );
+                    const candidates: Array<{
+                        part:
+                            | 'left'
+                            | 'right'
+                            | 'center'
+                            | 'tensionIn'
+                            | 'tensionOut';
+                        x: number;
+                        y: number;
+                    }> = [
+                        { part: 'left', x: h.lx, y: h.ly },
+                        { part: 'right', x: h.rx, y: h.ry },
+                        { part: 'center', x: h.cx, y: h.cy }
+                    ];
+                    if (inKnob) {
+                        candidates.push({
+                            part: 'tensionIn',
+                            x: inKnob.x,
+                            y: inKnob.y
+                        });
+                    }
+                    if (outKnob) {
+                        candidates.push({
+                            part: 'tensionOut',
+                            x: outKnob.x,
+                            y: outKnob.y
+                        });
+                    }
+                    for (const c of candidates) {
+                        const d = Math.hypot(glyphX - c.x, glyphY - c.y);
+                        if (d < bestHandleDist) {
+                            bestHandleDist = d;
+                            this.hoveredPenTarget = {
+                                contourIndex: ci,
+                                pointId: h.id,
+                                part: c.part,
+                                handle: h
+                            };
+                        }
                     }
                 }
             }
-        }
+        );
         if (this.hoveredPenTarget) return;
 
         // Pass 2: live preview for restoring a pen point on a bare skeleton node
@@ -17076,43 +17126,31 @@ export class OutlineEditor {
                 startHandle: PenEvaluatedHandle;
                 isTerminal: boolean;
             }> = [];
-            for (let ci = 0; ci < currentDrawingData.shapes.length; ci++) {
-                const contour = this.readResolvedPenContour(
-                    currentDrawingData.shapes[ci]
-                );
-                if (!contour) continue;
-                const { pRec, penData, closed, activePoints } = contour;
-                const evalRes = evaluatePenPath(
-                    pRec.nodes,
-                    closed,
-                    activePoints,
-                    penData.defaultWidth
-                );
-                const segCount = extractSkeletonSegments(
-                    pRec.nodes,
-                    closed
-                ).length;
-                for (const h of evalRes.handles) {
-                    const isTerminal =
-                        !closed &&
-                        ((h.segmentIndex === 0 && h.t <= 1e-4) ||
-                            (h.segmentIndex + 1 >= segCount &&
-                                h.t >= 1.0 - 1e-4));
-                    const entry = {
-                        contourIndex: ci,
-                        pointId: h.id,
-                        startHandle: h,
-                        isTerminal
-                    };
-                    allEntries.push(entry);
-                    if (
-                        restrictToSelected &&
-                        this.selectedPenPointIds.has(`${ci}:${h.id}`)
-                    ) {
-                        selectedEntries.push(entry);
+            this.forEachEvaluatedPenContour(
+                currentDrawingData.shapes,
+                ({ ci, closed, evalRes, segCount }) => {
+                    for (const h of evalRes.handles) {
+                        const isTerminal =
+                            !closed &&
+                            ((h.segmentIndex === 0 && h.t <= 1e-4) ||
+                                (h.segmentIndex + 1 >= segCount &&
+                                    h.t >= 1.0 - 1e-4));
+                        const entry = {
+                            contourIndex: ci,
+                            pointId: h.id,
+                            startHandle: h,
+                            isTerminal
+                        };
+                        allEntries.push(entry);
+                        if (
+                            restrictToSelected &&
+                            this.selectedPenPointIds.has(`${ci}:${h.id}`)
+                        ) {
+                            selectedEntries.push(entry);
+                        }
                     }
                 }
-            }
+            );
             let entries = restrictToSelected ? selectedEntries : allEntries;
             if (restrictToSelected && entries.length === 0) {
                 this.selectedPenPointIds.clear();
@@ -17686,7 +17724,11 @@ export class OutlineEditor {
                 );
             } finally {
                 fontManager.clearLiveDragPreview?.({
-                    recompile: !committed && hadLivePreview
+                    recompile: !committed && hadLivePreview,
+                    skipWorkerClear:
+                        committed &&
+                        window.fontCompilation?.isSharedMemoryUnifiedMode?.() ===
+                            true
                 });
                 this.flushPendingRemoteRefreshAfterDrag();
             }
@@ -21076,7 +21118,12 @@ export class OutlineEditor {
                 this.isDraggingAnchor ||
                 this.isDraggingComponent ||
                 this.isDraggingSidebearing ||
-                this.isDraggingGuide;
+                this.isDraggingGuide ||
+                Boolean(
+                    this.draggingPenPoint ||
+                        this.activePenDrag ||
+                        this.activePenThicknessDrag
+                );
             const wasMarqueeSelecting = this.isMarqueeSelecting;
             const wasDraggingTransientAnchor = this.isDraggingTransientAnchor;
             if (wasDragging) {

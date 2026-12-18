@@ -5070,7 +5070,7 @@ class FontManager {
             const subsetKeyForSparseCheck =
                 this._lastRecompileSparseHydration !== null &&
                 Array.isArray(subsetGlyphs)
-                    ? subsetGlyphs.join(',')
+                    ? subsetGlyphs.join('\u001f')
                     : '';
             const alreadyCheckedSparseInRecompile =
                 this._lastRecompileSparseHydration !== null &&
@@ -5079,6 +5079,9 @@ class FontManager {
                 this._lastRecompileSparseHydration.text === resolvedText &&
                 this._lastRecompileSparseHydration.subsetKey ===
                     subsetKeyForSparseCheck;
+            const recompileSubsetKey = alreadyCheckedSparseInRecompile
+                ? this._lastRecompileSparseHydration!.subsetKey
+                : null;
             this._lastRecompileSparseHydration = null;
             if (
                 !isLocalSparseTextInput &&
@@ -5171,7 +5174,15 @@ class FontManager {
                 glyphsToInclude =
                     this.constrainSubsetToHydratedGlyphs(glyphsToInclude);
             }
-            this.updateEditingSubsetSnapshot(glyphsToInclude);
+            if (
+                !(
+                    subsetAlreadyConstrained &&
+                    recompileSubsetKey !== null &&
+                    recompileSubsetKey === this.editingSubsetSnapshotKey
+                )
+            ) {
+                this.updateEditingSubsetSnapshot(glyphsToInclude);
+            }
             this.notifyActiveEditorGlyphRoom();
             if (fontOpenSessionState.kind !== 'idle') {
                 const incomingSubsetKey = `${this.currentFont.compileRequestVersion}\0${this.createSubsetKey(glyphsToInclude)}`;
@@ -5233,7 +5244,9 @@ class FontManager {
                     isKeyboardSource
                 } = readCompileRequestContext(requestedRevisionKey));
                 dragActiveAtRequest =
-                    isMouseDragSource ||
+                    (isMouseDragSource &&
+                        dataFreshnessModeAtRequest !==
+                            'authoritative-worker-yjs') ||
                     !!window.glyphCanvas?.outlineEditor?.draggingSomething;
                 const forceFullWorkerCompile = forceFullWorkerCompileAtStart;
                 if (forceFullWorkerCompile)
@@ -5464,7 +5477,12 @@ class FontManager {
                         ...(subsetForCompile
                             ? {
                                   memoizedSubsetKey:
-                                      subsetForCompile.join('\u001f')
+                                      subsetAlreadyConstrained &&
+                                      recompileSubsetKey !== null &&
+                                      recompileSubsetKey ===
+                                          this.editingSubsetSnapshotKey
+                                          ? this.editingSubsetSnapshotKey
+                                          : subsetForCompile.join('\u001f')
                               }
                             : undefined)
                     }
@@ -5855,7 +5873,7 @@ class FontManager {
             topologyVersion: this._sparseTopologyVersion,
             text: textBuffer,
             subsetKey: finalSubsetForCompile
-                ? finalSubsetForCompile.join(',')
+                ? finalSubsetForCompile.join('\u001f')
                 : ''
         };
         await this.compileEditingFont(
@@ -8099,6 +8117,7 @@ class FontManager {
         notifyPeers?: boolean;
         recompile?: boolean;
         changeSource?: string;
+        skipWorkerClear?: boolean;
     }): void {
         this._stagedLinkedPreview = null;
         this._fusedPreviewOverlay = null;
@@ -8107,9 +8126,11 @@ class FontManager {
             window.windowSync?.endLivePreview?.(
                 options?.recompile ? { discardPending: true } : undefined
             );
-        void this.enqueueClearPreviewOverlay(
-            '[FontManager] Failed to clear worker preview drawing overlay:'
-        );
+        if (options?.skipWorkerClear !== true) {
+            void this.enqueueClearPreviewOverlay(
+                '[FontManager] Failed to clear worker preview drawing overlay:'
+            );
+        }
         if (options?.recompile === true && this.currentFont) {
             this.currentFont.requestRecompileWithoutDataChange?.({
                 compileContext: {

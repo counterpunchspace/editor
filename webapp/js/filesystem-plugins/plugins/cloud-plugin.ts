@@ -94,6 +94,7 @@ import {
     FONT_CORE_DOCUMENT_ID,
     FONT_DEPS_DOCUMENT_ID,
     glyphDocumentId,
+    glyphIdFromDocumentId,
     hydrateSparseGlyphsToFixedPoint,
     type EncodedShard
 } from '../cloud-document-set';
@@ -3406,11 +3407,21 @@ export class CloudPlugin extends FilesystemPlugin {
                 path[0] === 'glyphs' &&
                 path.length === 2
             ) {
-                const value = entry.newValue as Record<string, unknown> | null;
-                const id = value?.id;
+                const rawValue = entry.newValue ?? entry.replayNewValue;
+                const record =
+                    rawValue !== null &&
+                    typeof rawValue === 'object' &&
+                    !Array.isArray(rawValue)
+                        ? (rawValue as Record<string, unknown>)
+                        : null;
+                const id =
+                    (typeof record?.id === 'string' && record.id) ||
+                    (context.documentId
+                        ? glyphIdFromDocumentId(context.documentId)
+                        : null);
                 if (typeof id === 'string' && id) {
                     addedGlyphIds[String(path[1])] = id;
-                    addedGlyphRecords[id] = value;
+                    if (record) addedGlyphRecords[id] = record;
                 }
             }
             if (!catalogNeedsUpdate(path)) continue;

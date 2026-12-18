@@ -1094,6 +1094,7 @@ function conflictTouchPathsForEntry(entry: {
     op?: string;
     path?: string;
     newValue?: unknown;
+    replayNewValue?: unknown;
     glyphRenames?: GlyphRename[];
 }): string[] {
     const primary = collaboratorTouchPathForEntry(entry);
@@ -1106,12 +1107,15 @@ function conflictTouchPathsForEntry(entry: {
         segments[1]
     ) {
         paths.push(joinPathWithGlyphSeparator(['glyphs', segments[1]]));
-        if (
-            typeof entry.newValue === 'string' &&
-            entry.newValue &&
-            entry.newValue !== segments[1]
-        )
-            paths.push(joinPathWithGlyphSeparator(['glyphs', entry.newValue]));
+        const targetName =
+            typeof entry.newValue === 'string' && entry.newValue
+                ? entry.newValue
+                : typeof entry.replayNewValue === 'string' &&
+                    entry.replayNewValue
+                  ? entry.replayNewValue
+                  : null;
+        if (targetName && targetName !== segments[1])
+            paths.push(joinPathWithGlyphSeparator(['glyphs', targetName]));
     }
     for (const rename of normalizeGlyphRenames(entry.glyphRenames)) {
         paths.push(joinPathWithGlyphSeparator(['glyphs', rename.oldName]));
@@ -1149,17 +1153,20 @@ function entryChangesDrawingSet(entry: {
     path?: string;
     oldValue?: unknown;
     newValue?: unknown;
+    replayOldValue?: unknown;
+    replayNewValue?: unknown;
 }): string | null {
     const segments = historyPathSegments(String(entry.path || ''));
     if (segments[0] !== 'glyphs' || segments[2] !== 'layers' || !segments[1])
         return null;
     if (segments.length === 3) return segments[1];
     if (segments.length === 4) {
+        if (entry.op === 'add' || entry.op === 'remove') return segments[1];
+        const oldValue = historyReplayValue(entry as ChangeLogEntry, 'undo');
+        const newValue = historyReplayValue(entry as ChangeLogEntry, 'redo');
         if (
-            entry.op === 'add' ||
-            entry.op === 'remove' ||
-            (entry.oldValue == null && entry.newValue != null) ||
-            (entry.oldValue != null && entry.newValue == null)
+            (oldValue == null && newValue != null) ||
+            (oldValue != null && newValue == null)
         )
             return segments[1];
     }
@@ -4631,16 +4638,13 @@ export class PatchSyncEngine {
             this.isDocumentIdBroken(documentId)
         )
             return false;
-        // CW-107 / CT-99 / CT-109 / PM-225: Tombstoned glyphs with no retained
+        // CW-107 / CT-99 / CT-109 / PM-236: Tombstoned glyphs with no retained
         // local state and no remaining live model entry can be torn down directly
-        // instead of encoding into dormant bytes. While linked peers are
-        // connected, only already-empty tombstoned shards (deletion integrated)
-        // are torn down so CT-82 linked-peer deletion packets are preserved.
+        // instead of encoding into dormant bytes.
         const mappedName = this._glyphNameById.get(glyphId);
         const glyphMap = doc.getMap('glyph');
         const isEmpty = glyphMap.size === 0;
         if (
-            (!this._mustRetainShardsForLinkedPeers() || isEmpty) &&
             this._isTombstonedGlyphDocument(documentId) &&
             !this._isGlyphStillModeledUnderId(glyphId, mappedName) &&
             !this._glyphHasRetainedLocalState(glyphId, mappedName)
@@ -4748,7 +4752,13 @@ export class PatchSyncEngine {
         const shard = this._glyphShards.get(glyphId);
         if (shard?.kind === 'live') {
             this._deleteEncodedDocCache(shard.doc);
-            shard.doc.destroy();
+            const mappedName = this._glyphNameById.get(glyphId);
+            const skipMaterialize =
+                this._isTombstonedGlyphDocument(documentId) &&
+                !this._isGlyphStillModeledUnderId(glyphId, mappedName);
+            shard.doc.destroy(
+                skipMaterialize ? { skipMaterialize: true } : undefined
+            );
         }
         this._glyphShards.delete(glyphId);
         this._liveGlyphLruOrder.delete(glyphId);
@@ -4812,6 +4822,30 @@ export class PatchSyncEngine {
             )
         );
     }
+    private static readonly LARGE_GLYPH_APPLY_CLEAR_FS_BYTES = 256 * 1024;
+    /**
+     * CW-106 / PM-238: On large glyph applies (>= 256 KiB) for a resident glyph,
+     * release heavy `format_specific` payloads in RustDocStore before
+     * `applyUpdatesWithIntegrity` so old and new payloads don't coexist.
+     */
+    private _maybeClearResidentGlyphFormatSpecificBeforeLargeApply(
+        glyphName: string | null,
+        parts: readonly Uint8Array[]
+    ): boolean {
+        if (!glyphName) return false;
+        let totalPartBytes = 0;
+        for (const part of parts) totalPartBytes += part.byteLength;
+        if (totalPartBytes < PatchSyncEngine.LARGE_GLYPH_APPLY_CLEAR_FS_BYTES)
+            return false;
+        const fontRec = this._docView() as Record<string, unknown> | null;
+        const glyphsArr = Array.isArray(fontRec?.glyphs)
+            ? (fontRec.glyphs as Unsafe[])
+            : null;
+        if (!glyphsArr) return false;
+        const gIdx = this._findFontJsonGlyphIndexByName(glyphsArr, glyphName);
+        if (gIdx < 0) return false;
+        return clearRustGlyphFormatSpecific(glyphsArr, gIdx);
+    }
     /**
      * Consolidated tombstoned glyph shard eviction (PM-227).
      * Returns `glyphDocumentId(glyphId)` so callers can batch unload notices.
@@ -4826,13 +4860,11 @@ export class PatchSyncEngine {
         this._sparseWorkingGlyphIds.delete(glyphId);
         return glyphDocumentId(glyphId);
     }
-    /** Tear down dormant tombstoned glyph shards that no longer have local state or catch-up (PM-190 / CT-109 / PM-225). */
+    /** Tear down dormant tombstoned glyph shards that no longer have local state or catch-up (PM-190 / CT-109 / PM-236). */
     private _sweepTombstonedDormantShards(): void {
-        const retainForLinkedPeers = this._mustRetainShardsForLinkedPeers();
         const unloadedDocIds: string[] = [];
         for (const [glyphId, shard] of [...this._glyphShards.entries()]) {
             if (shard.kind !== 'dormant') continue;
-            if (retainForLinkedPeers && shard.isEmpty !== true) continue;
             const docId = glyphDocumentId(glyphId);
             const mappedName = this._glyphNameById.get(glyphId);
             if (
@@ -5751,33 +5783,13 @@ export class PatchSyncEngine {
                       ? (doc.getMap('glyph').get('name') as string)
                       : null))
                 : null;
-            // CW-106: On large catch-ups (>= 256 KiB) for a resident glyph,
-            // release heavy `format_specific` payloads in RustDocStore before
-            // `applyUpdatesWithIntegrity` so old and new payloads don't coexist.
-            let clearedFormatSpecific = false;
-            if (isGlyphDoc && wasResidentGlyphBefore && glyphNameBefore) {
-                let totalPartBytes = 0;
-                for (const part of parts) totalPartBytes += part.byteLength;
-                if (totalPartBytes >= 256 * 1024) {
-                    const fontRec = this._docView() as Record<
-                        string,
-                        unknown
-                    > | null;
-                    const glyphsArr = Array.isArray(fontRec?.glyphs)
-                        ? (fontRec.glyphs as Unsafe[])
-                        : null;
-                    if (glyphsArr) {
-                        const gIdx = this._findFontJsonGlyphIndexByName(
-                            glyphsArr,
-                            glyphNameBefore
-                        );
-                        if (gIdx >= 0) {
-                            clearedFormatSpecific =
-                                clearRustGlyphFormatSpecific(glyphsArr, gIdx);
-                        }
-                    }
-                }
-            }
+            const clearedFormatSpecific =
+                isGlyphDoc && wasResidentGlyphBefore
+                    ? this._maybeClearResidentGlyphFormatSpecificBeforeLargeApply(
+                          glyphNameBefore,
+                          parts
+                      )
+                    : false;
             try {
                 didChange = applyUpdatesWithIntegrity(
                     doc,
@@ -8497,16 +8509,14 @@ export class PatchSyncEngine {
                 if (!this._hasHeldGlyphDoc(glyphId)) {
                     this._forgetGlyphNameForId(glyphId);
                 } else if (
-                    !this._mustRetainShardsForLinkedPeers() &&
                     this._isTombstonedGlyphDocument(docId) &&
+                    !this._isGlyphStillModeledUnderId(glyphId, mapped) &&
                     !this._glyphHasRetainedLocalState(glyphId, mapped) &&
                     !this.hasGlyphCatchUp(docId) &&
                     !this.isDocumentIdBroken(docId)
                 ) {
-                    this._teardownGlyphShard(glyphId);
-                    this._forgetGlyphNameForId(glyphId);
-                    this._sparseWorkingGlyphIds.delete(glyphId);
-                    this._workerDocumentUnloadCallback?.([docId]);
+                    const evictedDocId = this._evictGlyphShard(glyphId, mapped);
+                    this._workerDocumentUnloadCallback?.([evictedDocId]);
                 }
             }
         }
@@ -13737,41 +13747,19 @@ export class PatchSyncEngine {
                 resolvedDocumentId.startsWith('glyph:') &&
                 !createdGlyphRollback
             ) {
-                let totalPartBytes = 0;
-                for (const part of parts) totalPartBytes += part.byteLength;
-                if (totalPartBytes >= 256 * 1024) {
-                    const glyphIdBefore = resolvedDocumentId.slice(
-                        'glyph:'.length
+                const glyphIdBefore = resolvedDocumentId.slice(
+                    'glyph:'.length
+                );
+                remoteGlyphNameBefore =
+                    this._glyphNameById.get(glyphIdBefore) ??
+                    (typeof targetDoc.getMap('glyph').get('name') === 'string'
+                        ? (targetDoc.getMap('glyph').get('name') as string)
+                        : null);
+                clearedFormatSpecific =
+                    this._maybeClearResidentGlyphFormatSpecificBeforeLargeApply(
+                        remoteGlyphNameBefore,
+                        parts
                     );
-                    remoteGlyphNameBefore =
-                        this._glyphNameById.get(glyphIdBefore) ??
-                        (typeof targetDoc.getMap('glyph').get('name') ===
-                        'string'
-                            ? (targetDoc.getMap('glyph').get('name') as string)
-                            : null);
-                    if (remoteGlyphNameBefore) {
-                        const fontRec = this._docView() as Record<
-                            string,
-                            unknown
-                        > | null;
-                        const glyphsArr = Array.isArray(fontRec?.glyphs)
-                            ? (fontRec.glyphs as Unsafe[])
-                            : null;
-                        if (glyphsArr) {
-                            const gIdx = this._findFontJsonGlyphIndexByName(
-                                glyphsArr,
-                                remoteGlyphNameBefore
-                            );
-                            if (gIdx >= 0) {
-                                clearedFormatSpecific =
-                                    clearRustGlyphFormatSpecific(
-                                        glyphsArr,
-                                        gIdx
-                                    );
-                            }
-                        }
-                    }
-                }
             }
             try {
                 didChange = applyUpdatesWithIntegrity(
@@ -13964,10 +13952,7 @@ export class PatchSyncEngine {
                         : undefined)
                 });
             }
-            if (
-                resolvedDocumentId.startsWith('glyph:') &&
-                !this._mustRetainShardsForLinkedPeers()
-            ) {
+            if (resolvedDocumentId.startsWith('glyph:')) {
                 const glyphId = resolvedDocumentId.slice('glyph:'.length);
                 const mappedName = this._glyphNameById.get(glyphId);
                 const activeIdForMappedName = mappedName
@@ -13987,10 +13972,7 @@ export class PatchSyncEngine {
                     );
                     this._workerDocumentUnloadCallback?.([evictedDocId]);
                 }
-            } else if (
-                resolvedDocumentId.startsWith('catalog:') &&
-                !this._mustRetainShardsForLinkedPeers()
-            ) {
+            } else if (resolvedDocumentId.startsWith('catalog:')) {
                 // PM-153: When catalog:0 marks a resident glyph shard deleted
                 // (including delete+recreate under the same name, where glyphOrder
                 // still contains the name), tear down the tombstoned shard so it
