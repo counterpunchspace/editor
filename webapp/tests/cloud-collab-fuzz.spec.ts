@@ -32404,7 +32404,7 @@ test.describe('cloud collaboration fuzz', () => {
                                     d.format_specific = {
                                         ...(d.format_specific ?? {}),
                                         'com.schriftgestalt.Glyphs.metricLeft':
-                                            '+30'
+                                            '==+30'
                                     };
                                 }
                             }
