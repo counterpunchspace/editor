@@ -32001,7 +32001,19 @@ test.describe('cloud collaboration fuzz', () => {
                         .toBe(nextJoin);
                     const fh95Undo = await mainPage.evaluate((gName) => {
                         const w = window as any;
-                        const res = w.patchSyncEngine.undo(gName, 'M1');
+                        let blockedReason: string | null = null;
+                        const unsub =
+                            w.patchSyncEngine.onHistoryReplayProblem?.(
+                                (problem: any) => {
+                                    blockedReason = problem?.reason ?? null;
+                                }
+                            );
+                        let res: any = null;
+                        try {
+                            res = w.patchSyncEngine.undo(gName, 'M1');
+                        } finally {
+                            unsub?.();
+                        }
                         const d1 = w.currentFontModel
                             ?.findGlyph?.(gName)
                             ?.findDrawingByStationId?.('M1');
@@ -32010,7 +32022,7 @@ test.describe('cloud collaboration fuzz', () => {
                         );
                         return {
                             applied: Boolean(res?.applied),
-                            reason: res?.reason ?? null,
+                            reason: blockedReason ?? res?.reason ?? null,
                             xAfter: sp?.nodes?.[0]?.x ?? null
                         };
                     }, strokeGlyph);
