@@ -1596,16 +1596,7 @@ function estimateChangeLogSnapshotBytes(value: unknown): number {
     if (isCompactReplayJsonValue(value)) {
         return value.__cpCompactJson.length * 2 + 128;
     }
-    const raw = estimateValueApproxBytes(value);
-    if (
-        value !== null &&
-        typeof value === 'object' &&
-        !(value instanceof Uint8Array) &&
-        !(value instanceof ArrayBuffer)
-    ) {
-        return Math.round(raw * 2.5);
-    }
-    return raw;
+    return estimateValueApproxBytes(value);
 }
 
 function getChangeLogEntryApproxBytes(
@@ -21395,7 +21386,7 @@ export class PatchSyncEngine {
         const MAX_CHANGE_LOG_BYTES =
             typeof window !== 'undefined' &&
             window.windowRole?.isLinkedWindow?.() === true
-                ? 256 * 1024
+                ? 768 * 1024
                 : Math.round(1.5 * 1024 * 1024);
         if (
             this._changeLog.length <= MAX_CHANGE_LOG_ITEMS &&
