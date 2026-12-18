@@ -1,7 +1,6 @@
 import TabLifecycleManager from './tab-lifecycle';
 import ThemeSwitcher from './theme-switcher';
 import AIAssistant from './ai-assistant';
-import CacheManager from './cache-manager';
 import type { FontCompilation } from './font-compilation';
 import FontManager from './font-manager';
 import { GlyphCanvas } from './glyph-canvas';
@@ -267,10 +266,6 @@ declare global {
                 isStartupBlocked: boolean;
             };
         };
-
-        // From cache-manager.js
-        cacheManager: CacheManager;
-        cacheStats: () => Record<string, unknown>;
 
         // From save-button.ts
         saveButton: SaveButton;

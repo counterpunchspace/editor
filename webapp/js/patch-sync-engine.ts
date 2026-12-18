@@ -11201,18 +11201,66 @@ export class PatchSyncEngine {
         if (closing.restoreModelOnAbort)
             this._restoreFontJsonFromCommittedYDoc(closing);
     }
-    /** Re-project committed Y.Doc state for `glyphNames` back into the live model (CT-85). */
+    /** Re-project committed Y.Doc state for `glyphNames` back into the live model (CT-85, CT-88). */
     restoreGlyphsFromYDoc(glyphNames: Iterable<string>): void {
         if (!this._docView() || this.yDoc.getMap('font').size === 0) return;
+        const patched: string[] = [];
+        const seen = new Set<string>();
         this._isSyncing = true;
         try {
-            for (const glyphName of glyphNames) {
-                if (typeof glyphName === 'string' && glyphName.length > 0) {
+            this._withGlyphEvictionSuspended(() => {
+                for (const glyphName of glyphNames) {
+                    if (
+                        typeof glyphName !== 'string' ||
+                        glyphName.length === 0 ||
+                        seen.has(glyphName)
+                    )
+                        continue;
+                    seen.add(glyphName);
                     this._patchGlyphFromYDoc(glyphName);
+                    patched.push(glyphName);
                 }
-            }
+            });
         } finally {
             this._isSyncing = false;
+        }
+        this._evictIdleLiveGlyphDocs();
+        if (patched.length === 0) return;
+        this._onAfterSync?.();
+        const fm =
+            typeof window !== 'undefined'
+                ? (window as Unsafe).fontManager
+                : undefined;
+        const fc =
+            typeof window !== 'undefined'
+                ? (window as Unsafe).fontCompilation
+                : undefined;
+        if (typeof fm?.syncSharedFontCacheForGlyphs === 'function') {
+            void fm
+                .syncSharedFontCacheForGlyphs(patched, {
+                    metaChanged: false,
+                    dispatchGlyphChanged: true,
+                    requestRecompile: true
+                })
+                .catch((err: unknown) => {
+                    console.warn(
+                        '[PatchSyncEngine] syncSharedFontCacheForGlyphs after restoreGlyphsFromYDoc failed:',
+                        err
+                    );
+                });
+        } else if (fc?.isSharedMemoryUnifiedMode?.() === true) {
+            void fc
+                .syncSharedFont({
+                    changedGlyphs: patched,
+                    metaChanged: false,
+                    mergeIntoExisting: fm?.isLocalSparseFont?.() === true
+                })
+                .catch((err: unknown) => {
+                    console.warn(
+                        '[PatchSyncEngine] syncSharedFont after restoreGlyphsFromYDoc failed:',
+                        err
+                    );
+                });
         }
     }
     private _restoreFontJsonFromCommittedYDoc(

@@ -5480,78 +5480,61 @@ pub fn from_ydrawing_map_streamable<'a, T: ReadTxn>(
     }
 }
 
-/// CW-99: Streaming version of `from_yglyph_map` that keeps glyph-level and
-/// per-layer `format_specific` `Y.Map`s unmaterialized for streaming JSON output.
+/// CW-99 / CW-184: Streaming version of `from_yglyph_map` delegating to
+/// `from_yglyph_map_inner(..., FsMode::SkipYMap)` and attaching glyph-level and
+/// per-layer `format_specific` `Y.Map`s as unmaterialized `StreamableYValue::YMapRef`.
 pub fn from_yglyph_map_streamable<'a, T: ReadTxn>(
     txn: &'a T,
     glyph_map: &yrs::MapRef,
     traces: &mut Vec<SkippedPairTrace>,
 ) -> Result<StreamableYValue<'a, T>, YDocReadError> {
-    let mut out: std::collections::BTreeMap<String, StreamableYValue<'a, T>> =
-        std::collections::BTreeMap::new();
-    let glyph_name = match glyph_map.get(txn, "name") {
-        Some(Value::Any(Any::String(s))) => Some(s.to_string()),
-        _ => None,
-    };
-    for (k, v) in glyph_map.iter(txn) {
-        if matches!(v, Value::Any(Any::Undefined)) || k == "layers" || k == "layerOrder" {
-            continue;
-        }
-        if k == "codepoints" {
-            if let Value::YMap(cp_map) = v {
+    let (val, _has_glyph_fs, _layer_has_fs, layer_ids) =
+        from_yglyph_map_inner(txn, glyph_map, traces, FsMode::SkipYMap)?;
+    let mut out = json_obj_to_streamable(val);
+    if let Some(fs_val) = glyph_map.get(txn, DRAWING_FORMAT_SPECIFIC_KEY) {
+        match fs_val {
+            Value::YMap(fs_map) => {
                 out.insert(
-                    k.to_string(),
-                    StreamableYValue::Json(membership_map_to_array(txn, &cp_map, true)),
+                    DRAWING_FORMAT_SPECIFIC_KEY.to_string(),
+                    StreamableYValue::YMapRef(txn, fs_map),
                 );
-                continue;
             }
-        }
-        if k == DRAWING_FORMAT_SPECIFIC_KEY {
-            if let Value::YMap(fs_map) = v {
-                out.insert(k.to_string(), StreamableYValue::YMapRef(txn, fs_map));
-                continue;
+            Value::Any(Any::Map(_)) => {
+                out.insert(
+                    DRAWING_FORMAT_SPECIFIC_KEY.to_string(),
+                    StreamableYValue::Json(from_yval(txn, fs_val, Some(DRAWING_FORMAT_SPECIFIC_KEY), traces)?),
+                );
             }
+            _ => {}
         }
-        out.insert(
-            k.to_string(),
-            StreamableYValue::Json(from_yval(txn, v, Some(k), traces)?),
-        );
     }
     if let Some(Value::YMap(drawings_map)) = glyph_map.get(txn, "layers") {
-        let mut drawings = Vec::new();
-        for (drawing_id, drawing_val) in
-            get_ordered_map_entries(txn, &drawings_map, glyph_map.get(txn, "layerOrder"))
-        {
-            let Value::YMap(drawing_map) = drawing_val else {
-                return Err(YDocReadError::MissingDrawing(format!(
-                    "Drawing “{drawing_id}” is not a map in the document."
-                )));
-            };
-            let drawing_stream =
-                from_ydrawing_map_streamable(txn, &drawing_map, glyph_name.as_deref(), traces)?;
-            let stored_id = match &drawing_stream {
-                StreamableYValue::Json(v) => v
-                    .as_object()
-                    .and_then(|m| m.get("id"))
-                    .and_then(JsonValue::as_str),
-                StreamableYValue::Object(m) => match m.get("id") {
-                    Some(StreamableYValue::Json(JsonValue::String(s))) => Some(s.as_str()),
+        if let Some(StreamableYValue::Json(JsonValue::Array(raw_drawings))) = out.remove("layers") {
+            let mut stream_drawings = Vec::with_capacity(raw_drawings.len());
+            for (drawing_val, drawing_id) in raw_drawings.into_iter().zip(layer_ids.iter()) {
+                let fs_ymap = match drawings_map.get(txn, drawing_id.as_str()) {
+                    Some(Value::YMap(dm)) => match dm.get(txn, DRAWING_FORMAT_SPECIFIC_KEY) {
+                        Some(Value::YMap(m)) if m.len(txn) > 0 => Some(m),
+                        _ => None,
+                    },
                     _ => None,
-                },
-                _ => None,
-            };
-            if stored_id != Some(drawing_id.as_str()) {
-                let actual = match stored_id {
-                    Some(s) if !s.is_empty() => format!("the id “{s}”"),
-                    _ => "no id".to_string(),
                 };
-                return Err(YDocReadError::MissingDrawing(format!(
-                    "Drawing “{drawing_id}” has {actual} in the document."
-                )));
+                if let Some(fs_map) = fs_ymap {
+                    let mut d_out = json_obj_to_streamable(drawing_val);
+                    d_out.insert(
+                        DRAWING_FORMAT_SPECIFIC_KEY.to_string(),
+                        StreamableYValue::YMapRef(txn, fs_map),
+                    );
+                    stream_drawings.push(StreamableYValue::Object(d_out));
+                } else {
+                    stream_drawings.push(StreamableYValue::Json(drawing_val));
+                }
             }
-            drawings.push(drawing_stream);
+            out.insert(
+                "layers".to_string(),
+                StreamableYValue::Array(stream_drawings),
+            );
         }
-        out.insert("layers".to_string(), StreamableYValue::Array(drawings));
     }
     Ok(StreamableYValue::Object(out))
 }
@@ -8485,6 +8468,63 @@ pub fn apply_indexed_map_array(
     Ok(late_maps)
 }
 
+/// CW-184: Canonicalize component transforms and write a drawing's `shapes` array
+/// into normalized `Y.Map` geometry.
+fn write_canonical_drawing_shapes(
+    txn: &mut yrs::TransactionMut,
+    target: &yrs::MapRef,
+    layer_id: &str,
+    shapes_value: &JsonValue,
+    client_id: u64,
+) -> Result<(), String> {
+    let canonical =
+        with_canonical_component_transforms(&serde_json::json!({ "shapes": shapes_value }));
+    let shapes = canonical
+        .get("shapes")
+        .and_then(JsonValue::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    write_drawing_geometry(txn, target, layer_id, shapes, client_id)
+}
+
+/// CW-184: Merge a generic JSON value into `target[key]` in place (shared by
+/// `replace_ymap_contents` and `merge_drawing_delta_into_ymap`).
+fn merge_ymap_value_entry(
+    txn: &mut yrs::TransactionMut,
+    target: &yrs::MapRef,
+    key: &str,
+    value: &JsonValue,
+) -> Result<(), String> {
+    match target.get(txn, key) {
+        Some(YValue::YMap(existing_map)) if value.is_object() => {
+            replace_ymap_contents(txn, &existing_map, value.as_object().unwrap())?;
+        }
+        Some(YValue::YArray(existing_arr)) if value.is_array() => {
+            let next_arr = value.as_array().unwrap();
+            if ATOMIC_TUPLE_ARRAY_KEYS.contains(&key) {
+                let current = yval_to_json(txn, YValue::YArray(existing_arr));
+                if !json_values_equal(&current, value) {
+                    let new_arr: yrs::ArrayRef =
+                        target.insert(txn, key, ArrayPrelim::from(Vec::<Any>::new()));
+                    fill_json_array(txn, &new_arr, next_arr)?;
+                }
+            } else {
+                diff_json_array(txn, &existing_arr, next_arr)?;
+            }
+        }
+        Some(existing_val) => {
+            let current_json = yval_to_json(txn, existing_val);
+            if !json_values_equal(&current_json, value) {
+                replace_json_map_entry(txn, target, key, value)?;
+            }
+        }
+        None => {
+            set_json_map_entry(txn, target, key, value)?;
+        }
+    }
+    Ok(())
+}
+
 /// Canonical `replaceYMapContents`: merge `next_record` into `target` in place,
 /// preserving `YMAP_INFRASTRUCTURE_KEYS` and drawing identity/format_specific invariants.
 pub fn replace_ymap_contents(
@@ -8550,43 +8590,14 @@ pub fn replace_ymap_contents(
                 })
                 .unwrap_or_default();
             let client_id = txn.doc().client_id();
-            let canonical =
-                with_canonical_component_transforms(&serde_json::json!({ "shapes": value }));
-            let shapes = canonical["shapes"].as_array().unwrap();
-            write_drawing_geometry(txn, target, &layer_id, shapes, client_id)?;
+            write_canonical_drawing_shapes(txn, target, &layer_id, value, client_id)?;
             continue;
         }
         if key == "nodes" && !value.is_array() {
             return Err("TYPE:Y.Doc path nodes must be arrays.".to_string());
         }
 
-        match target.get(txn, key) {
-            Some(YValue::YMap(existing_map)) if value.is_object() => {
-                replace_ymap_contents(txn, &existing_map, value.as_object().unwrap())?;
-            }
-            Some(YValue::YArray(existing_arr)) if value.is_array() => {
-                let next_arr = value.as_array().unwrap();
-                if ATOMIC_TUPLE_ARRAY_KEYS.contains(&key.as_str()) {
-                    let current = yval_to_json(txn, YValue::YArray(existing_arr));
-                    if !json_values_equal(&current, value) {
-                        let new_arr: yrs::ArrayRef =
-                            target.insert(txn, key.as_str(), ArrayPrelim::from(Vec::<Any>::new()));
-                        fill_json_array(txn, &new_arr, next_arr)?;
-                    }
-                } else {
-                    diff_json_array(txn, &existing_arr, next_arr)?;
-                }
-            }
-            Some(existing_val) => {
-                let current_json = yval_to_json(txn, existing_val);
-                if !json_values_equal(&current_json, value) {
-                    replace_json_map_entry(txn, target, key, value)?;
-                }
-            }
-            None => {
-                set_json_map_entry(txn, target, key, value)?;
-            }
-        }
+        merge_ymap_value_entry(txn, target, key, value)?;
     }
     Ok(())
 }
@@ -8639,13 +8650,7 @@ pub fn merge_drawing_delta_into_ymap(
                 late_maps.push(DRAWING_FORMAT_SPECIFIC_KEY.to_string());
             }
         } else if key == "shapes" && value.is_array() {
-            let canonical = with_canonical_component_transforms(&serde_json::json!({ "shapes": value }));
-            let shapes = canonical
-                .get("shapes")
-                .and_then(JsonValue::as_array)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            write_drawing_geometry(txn, drawing_map, &layer_id, shapes, client_id)?;
+            write_canonical_drawing_shapes(txn, drawing_map, &layer_id, value, client_id)?;
         } else if (key == "anchors" || key == "guides") && value.is_array() {
             late_maps.extend(apply_indexed_map_array(
                 txn,
@@ -8654,33 +8659,7 @@ pub fn merge_drawing_delta_into_ymap(
                 value.as_array().unwrap(),
             )?);
         } else {
-            match drawing_map.get(txn, key) {
-                Some(YValue::YMap(existing_map)) if value.is_object() => {
-                    replace_ymap_contents(txn, &existing_map, value.as_object().unwrap())?;
-                }
-                Some(YValue::YArray(existing_arr)) if value.is_array() => {
-                    let next_arr = value.as_array().unwrap();
-                    if ATOMIC_TUPLE_ARRAY_KEYS.contains(&key.as_str()) {
-                        let current = yval_to_json(txn, YValue::YArray(existing_arr));
-                        if !json_values_equal(&current, value) {
-                            let new_arr: yrs::ArrayRef = drawing_map
-                                .insert(txn, key.as_str(), ArrayPrelim::from(Vec::<Any>::new()));
-                            fill_json_array(txn, &new_arr, next_arr)?;
-                        }
-                    } else {
-                        diff_json_array(txn, &existing_arr, next_arr)?;
-                    }
-                }
-                Some(existing_val) => {
-                    let current_json = yval_to_json(txn, existing_val);
-                    if !json_values_equal(&current_json, value) {
-                        replace_json_map_entry(txn, drawing_map, key, value)?;
-                    }
-                }
-                None => {
-                    set_json_map_entry(txn, drawing_map, key, value)?;
-                }
-            }
+            merge_ymap_value_entry(txn, drawing_map, key, value)?;
         }
     }
     Ok(late_maps)

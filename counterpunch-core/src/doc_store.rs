@@ -951,26 +951,13 @@ fn is_known_babelfont_layer_key(key: &str) -> bool {
     )
 }
 
-/// CW-158: Keys on glyph/layer `format_specific` that affect compilation/filtering and must
-/// NEVER be dropped during pre-hydration memory-release publishes into `SHARED_ACTIVE_FONT`.
-fn is_compile_relevant_fs_key(key: &str) -> bool {
-    key == babelfont::FEATURE_VARIATION_ATTRIBUTES_KEY
-        || key == "metric_left"
-        || key == "metric_right"
-        || key == "fip001-boolean"
-        || key == "com.counterpunch.pen"
-        || (key.starts_with("com.schriftgestalt.Glyphs.")
-            && key != "com.schriftgestalt.Glyphs.userData"
-            && key != "com.schriftgestalt.Glyphs.layer.userData")
-}
-
 fn clone_fs_compile_relevant(fs: &babelfont::FormatSpecific) -> babelfont::FormatSpecific {
     if babelfont::FormatSpecific::is_empty(fs) {
         return babelfont::FormatSpecific::default();
     }
     let mut out = babelfont::FormatSpecific::default();
     for (k, v) in fs.iter() {
-        if is_compile_relevant_fs_key(k.as_str()) {
+        if crate::compile::is_compile_relevant_glyph_or_layer_fs_key(k.as_str()) {
             out.insert(k.clone(), v.clone());
         }
     }
@@ -1236,15 +1223,13 @@ impl RustDoc {
     pub fn strip_glyph_non_compile_format_specific(&mut self, glyph_idx: usize) -> bool {
         let has_non_compile = match self.glyphs.get(glyph_idx) {
             Some(GlyphSlot::Typed(t)) => {
-                t.glyph
-                    .format_specific
-                    .iter()
-                    .any(|(k, _)| !is_compile_relevant_fs_key(k.as_str()))
-                    || t.glyph.layers.iter().any(|l| {
-                        l.format_specific
-                            .iter()
-                            .any(|(k, _)| !is_compile_relevant_fs_key(k.as_str()))
+                t.glyph.format_specific.iter().any(|(k, _)| {
+                    !crate::compile::is_compile_relevant_glyph_or_layer_fs_key(k.as_str())
+                }) || t.glyph.layers.iter().any(|l| {
+                    l.format_specific.iter().any(|(k, _)| {
+                        !crate::compile::is_compile_relevant_glyph_or_layer_fs_key(k.as_str())
                     })
+                })
             }
             _ => return false,
         };
@@ -1282,10 +1267,9 @@ impl RustDoc {
                     .layers
                     .iter()
                     .position(|l| l.id.as_deref() == Some(drawing_id))?;
-                let has_nc = t.glyph.layers[idx]
-                    .format_specific
-                    .iter()
-                    .any(|(k, _)| !is_compile_relevant_fs_key(k.as_str()));
+                let has_nc = t.glyph.layers[idx].format_specific.iter().any(|(k, _)| {
+                    !crate::compile::is_compile_relevant_glyph_or_layer_fs_key(k.as_str())
+                });
                 (idx, has_nc)
             }
             GlyphSlot::Raw(_) => return None,

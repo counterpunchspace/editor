@@ -10007,127 +10007,138 @@ class GlyphCanvas {
             return inp;
         };
 
-        const whCol = createCanvasEl('div', 'glyph-path-stroke-stack');
-        const wRow = createCanvasEl('div', 'glyph-path-stroke-mini-row');
-        wRow.appendChild(
-            createCanvasEl('span', 'glyph-path-stroke-sublabel', 'W')
-        );
-        wRow.appendChild(
-            makeNumInput(
-                'pen-point-width',
-                curW,
-                String(Math.round(fallbackWidth)),
-                'Pen point width (font units)',
-                1,
-                null,
-                (v) => this.outlineEditor.setSelectedNodesPenPoint({ width: v })
-            )
-        );
-        const hRow = createCanvasEl('div', 'glyph-path-stroke-mini-row');
-        hRow.appendChild(
-            createCanvasEl('span', 'glyph-path-stroke-sublabel', 'H')
-        );
-        hRow.appendChild(
-            makeNumInput(
-                'pen-point-height',
-                curH,
-                curW !== null ? String(Math.round(curW)) : '—',
-                'Pen point height (empty inherits width)',
-                1,
-                null,
-                (v) =>
-                    this.outlineEditor.setSelectedNodesPenPoint({ height: v })
-            )
-        );
-        whCol.appendChild(wRow);
-        whCol.appendChild(hRow);
-        details.appendChild(whCol);
-
-        details.appendChild(createCanvasEl('div', 'glyph-path-stroke-sep'));
-
-        const apCol = createCanvasEl('div', 'glyph-path-stroke-stack');
-        const aRow = createCanvasEl('div', 'glyph-path-stroke-mini-row');
-        aRow.appendChild(
-            createCanvasEl('span', 'glyph-path-stroke-sublabel', 'A')
-        );
-        aRow.appendChild(
-            makeNumInput(
-                'pen-point-angle',
-                curA,
-                '0°',
-                'Calligraphic nib angle (degrees)',
-                -180,
-                180,
-                (v) =>
-                    this.outlineEditor.setSelectedNodesPenPoint({
-                        angle: v ?? 0
-                    })
-            )
-        );
-        const pRow = createCanvasEl('div', 'glyph-path-stroke-mini-row');
-        pRow.appendChild(
-            createCanvasEl('span', 'glyph-path-stroke-sublabel', 'P')
-        );
-        pRow.appendChild(
-            makeNumInput(
-                'pen-point-pos',
-                curPos,
-                '0.5',
-                'Stroke position (0 outside, 0.5 center, 1 inside)',
-                0,
-                1,
-                (v) =>
-                    this.outlineEditor.setSelectedNodesPenPoint({
-                        position: v
-                    })
-            )
-        );
-        apCol.appendChild(aRow);
-        apCol.appendChild(pRow);
-        details.appendChild(apCol);
-
-        details.appendChild(createCanvasEl('div', 'glyph-path-stroke-sep'));
-
-        const progCol = createCanvasEl('div', 'glyph-path-stroke-stack');
-        const inRow = createCanvasEl('div', 'glyph-path-stroke-mini-row');
-        inRow.appendChild(
-            createCanvasEl('span', 'glyph-path-stroke-sublabel', 'In')
-        );
-        inRow.appendChild(
-            makeNumInput(
-                'pen-point-prog-in',
-                curProgIn,
-                '1',
-                'Incoming transition progression (0 linear, 1 smooth)',
-                0,
-                4,
-                (v) =>
-                    this.outlineEditor.setSelectedNodesPenPoint({
-                        progIn: v ?? 1
-                    })
-            )
-        );
-        const outRow = createCanvasEl('div', 'glyph-path-stroke-mini-row');
-        outRow.appendChild(
-            createCanvasEl('span', 'glyph-path-stroke-sublabel', 'Out')
-        );
-        outRow.appendChild(
-            makeNumInput(
-                'pen-point-prog-out',
-                curProgOut,
-                '1',
-                'Outgoing transition progression (0 linear, 1 smooth)',
-                0,
-                4,
-                (v) =>
-                    this.outlineEditor.setSelectedNodesPenPoint({
-                        progOut: v ?? 1
-                    })
-            )
-        );
-        progCol.appendChild(inRow);
-        progCol.appendChild(outRow);
-        details.appendChild(progCol);
+        const penPointGroups: Array<
+            Array<{
+                label: string;
+                field: string;
+                value: number | null;
+                placeholder: string;
+                title: string;
+                min: number | null;
+                max: number | null;
+                onCommit: (v: number | null) => void;
+            }>
+        > = [
+            [
+                {
+                    label: 'W',
+                    field: 'pen-point-width',
+                    value: curW,
+                    placeholder: String(Math.round(fallbackWidth)),
+                    title: 'Pen point width (font units)',
+                    min: 1,
+                    max: null,
+                    onCommit: (v) =>
+                        this.outlineEditor.setSelectedNodesPenPoint({
+                            width: v
+                        })
+                },
+                {
+                    label: 'H',
+                    field: 'pen-point-height',
+                    value: curH,
+                    placeholder:
+                        curW !== null ? String(Math.round(curW)) : '—',
+                    title: 'Pen point height (empty inherits width)',
+                    min: 1,
+                    max: null,
+                    onCommit: (v) =>
+                        this.outlineEditor.setSelectedNodesPenPoint({
+                            height: v
+                        })
+                }
+            ],
+            [
+                {
+                    label: 'A',
+                    field: 'pen-point-angle',
+                    value: curA,
+                    placeholder: '0°',
+                    title: 'Calligraphic nib angle (degrees)',
+                    min: -180,
+                    max: 180,
+                    onCommit: (v) =>
+                        this.outlineEditor.setSelectedNodesPenPoint({
+                            angle: v ?? 0
+                        })
+                },
+                {
+                    label: 'P',
+                    field: 'pen-point-pos',
+                    value: curPos,
+                    placeholder: '0.5',
+                    title: 'Stroke position (0 outside, 0.5 center, 1 inside)',
+                    min: 0,
+                    max: 1,
+                    onCommit: (v) =>
+                        this.outlineEditor.setSelectedNodesPenPoint({
+                            position: v
+                        })
+                }
+            ],
+            [
+                {
+                    label: 'In',
+                    field: 'pen-point-prog-in',
+                    value: curProgIn,
+                    placeholder: '1',
+                    title: 'Incoming transition progression (0 linear, 1 smooth)',
+                    min: 0,
+                    max: 4,
+                    onCommit: (v) =>
+                        this.outlineEditor.setSelectedNodesPenPoint({
+                            progIn: v ?? 1
+                        })
+                },
+                {
+                    label: 'Out',
+                    field: 'pen-point-prog-out',
+                    value: curProgOut,
+                    placeholder: '1',
+                    title: 'Outgoing transition progression (0 linear, 1 smooth)',
+                    min: 0,
+                    max: 4,
+                    onCommit: (v) =>
+                        this.outlineEditor.setSelectedNodesPenPoint({
+                            progOut: v ?? 1
+                        })
+                }
+            ]
+        ];
+        penPointGroups.forEach((group, groupIndex) => {
+            if (groupIndex > 0) {
+                details.appendChild(
+                    createCanvasEl('div', 'glyph-path-stroke-sep')
+                );
+            }
+            const col = createCanvasEl('div', 'glyph-path-stroke-stack');
+            for (const spec of group) {
+                const miniRow = createCanvasEl(
+                    'div',
+                    'glyph-path-stroke-mini-row'
+                );
+                miniRow.appendChild(
+                    createCanvasEl(
+                        'span',
+                        'glyph-path-stroke-sublabel',
+                        spec.label
+                    )
+                );
+                miniRow.appendChild(
+                    makeNumInput(
+                        spec.field,
+                        spec.value,
+                        spec.placeholder,
+                        spec.title,
+                        spec.min,
+                        spec.max,
+                        spec.onCommit
+                    )
+                );
+                col.appendChild(miniRow);
+            }
+            details.appendChild(col);
+        });
 
         row.appendChild(details);
         cell.appendChild(row);

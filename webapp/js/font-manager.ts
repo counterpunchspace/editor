@@ -5932,7 +5932,13 @@ class FontManager {
         // Extract from compiled editing font using WASM
         if (this.editingFont) {
             try {
-                const glyphOrder = get_glyph_order(this.editingFont);
+                const tr = window.glyphCanvas?.textRunEditor;
+                const fastOrder =
+                    tr && tr.fontBlob === this.editingFont
+                        ? tr.hbFont?.glyphOrder?.()
+                        : null;
+                const glyphOrder =
+                    fastOrder ?? get_glyph_order(this.editingFont);
                 // Cache the result
                 this.glyphOrderCache = glyphOrder;
                 return glyphOrder;

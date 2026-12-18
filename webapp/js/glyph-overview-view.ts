@@ -2398,6 +2398,22 @@ export class GlyphOverviewView {
     public setOutlinePaintAllowed(allowed: boolean): void {
         this.outlinePaintAllowed = allowed;
     }
+    protected pendingHiddenFullOutlineRender: {
+        location: Record<string, number>;
+        invalidateSharedOutlines: boolean;
+    } | null = null;
+    protected isOverviewHidden(): boolean {
+        return false;
+    }
+    protected flushPendingHiddenFullOutlineRender(): void {
+        const pending = this.pendingHiddenFullOutlineRender;
+        if (!pending || this.isOverviewHidden() || !this.outlinePaintAllowed)
+            return;
+        this.pendingHiddenFullOutlineRender = null;
+        void this.renderGlyphOutlines(pending.location, {
+            invalidateSharedOutlines: pending.invalidateSharedOutlines
+        });
+    }
     /**
      * Render glyph outlines at a specific location in designspace
      * @param location - Axis location object, e.g., { wght: 400 }. Empty object uses default location.
@@ -2414,6 +2430,24 @@ export class GlyphOverviewView {
             this.outlineRenderGeneration += 1;
             clearSharedGlyphOutlines();
         }
+        if (this.isOverviewHidden() && !options?.force) {
+            this.tiles.forEach((tile) => {
+                tile.cachedData = undefined;
+            });
+            this.pendingGlyphIds.clear();
+            this.pendingHiddenFullOutlineRender = {
+                location: { ...location },
+                invalidateSharedOutlines:
+                    Boolean(options?.invalidateSharedOutlines) ||
+                    Boolean(
+                        this.pendingHiddenFullOutlineRender
+                            ?.invalidateSharedOutlines
+                    )
+            };
+            this.markViewportFullRepaint();
+            return;
+        }
+        this.pendingHiddenFullOutlineRender = null;
         if (!this.outlinePaintAllowed && !options?.force) {
             // Even while outline painting is deferred (e.g. Editor view after
             // reload), drop cached tile outlines populated by `glyphChanged` so

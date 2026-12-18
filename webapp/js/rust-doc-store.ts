@@ -1004,6 +1004,13 @@ function readCachedMetaField(
     const raw = backend.doc_get_path_json(handle, JSON.stringify([key]));
     const parsed = raw ? JSON.parse(raw) : undefined;
     win.metaFields.set(key, parsed);
+    if (raw && raw.length > 64 * 1024) {
+        queueMicrotask(() => {
+            if (win.metaFields.get(key) === parsed) {
+                win.metaFields.delete(key);
+            }
+        });
+    }
     return { hit: true, value: parsed };
 }
 

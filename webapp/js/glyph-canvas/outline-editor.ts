@@ -10983,7 +10983,8 @@ export class OutlineEditor {
             (this._pointerReleaseGeneration ?? 0) + 1;
         this._dragTransactionGeneration =
             (this._dragTransactionGeneration ?? 0) + 1;
-        if (this._hasOpenDragTransaction) {
+        const hadOpenTx = this._hasOpenDragTransaction;
+        if (hadOpenTx) {
             this.abortActiveDragTransaction();
             fontManager.clearLiveDragPreview?.();
             this._dragType = null;
@@ -11012,6 +11013,14 @@ export class OutlineEditor {
         this.hoveredPenAddPreview = null;
         const cancelledPen = this.cancelPenEditDragState();
         if (cancelledPen.wasActive) fontManager.clearLiveDragPreview?.();
+        if (cancelledPen.didSave && !hadOpenTx) {
+            const glyphNames = this.getActiveTransactionAbortGlyphNames([
+                ...(this._liveOutlineRefreshGlyphNames ?? [])
+            ]);
+            if (glyphNames.size > 0) {
+                window.patchSyncEngine?.restoreGlyphsFromYDoc?.(glyphNames);
+            }
+        }
         this.resetInteractionState();
         this.isSlidingSmoothPointAlongCurve = false;
         this.isSnappedToCloseOpenPath = false;
@@ -16489,11 +16498,7 @@ export class OutlineEditor {
                             changedDrawingTargets,
                             workerReplayTargets
                         },
-                        {
-                            editSource: 'outline-editor',
-                            changeSource,
-                            editType: 'outline'
-                        }
+                        this.getCommittedCompileMetadata(changeSource)
                     );
                 });
             } catch (error) {
@@ -16989,8 +16994,10 @@ export class OutlineEditor {
     private _penLiveCompileDirty = false;
     private _penLiveCompilePromise: Promise<void> | null = null;
     private _penLiveCompileDidSave = false;
+    private _penDragCancelGeneration = 0;
     private _penCommitReconcileActive = false;
     private cancelPenEditDragState(): { wasActive: boolean; didSave: boolean } {
+        this._penDragCancelGeneration += 1;
         const wasActive = Boolean(
             this.activePenDrag || this.activePenThicknessDrag
         );
@@ -17026,6 +17033,7 @@ export class OutlineEditor {
             this._penLiveCompileDirty = false;
             this._penLiveCompileInFlight = true;
             this._lastDragSaveTime = performance.now();
+            const cancelGen = this._penDragCancelGeneration;
             const parsed = this.parseGlyphStack();
             const rawGlyphName =
                 parsed.length > 0
@@ -17034,6 +17042,19 @@ export class OutlineEditor {
             const activeGlyphName = this.getAuthoringGlyphName(rawGlyphName);
             const run = this.saveDrawingData('mouse-drag-outline')
                 .then(() => {
+                    if (cancelGen !== this._penDragCancelGeneration) {
+                        if (
+                            !this.activePenDrag &&
+                            !this.activePenThicknessDrag &&
+                            !this._activeDragCommitPromise &&
+                            activeGlyphName
+                        ) {
+                            window.patchSyncEngine?.restoreGlyphsFromYDoc?.([
+                                activeGlyphName
+                            ]);
+                        }
+                        return;
+                    }
                     this._penLiveCompileDidSave = true;
                     if (
                         (this.activePenDrag || this.activePenThicknessDrag) &&

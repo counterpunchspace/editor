@@ -59,6 +59,7 @@ export interface HarfrustCompatFont {
     glyphToPath(glyphId: number): string;
     glyphHAdvance(glyphId: number): number;
     glyphName(glyphId: number): string;
+    glyphOrder?(): string[] | null;
     destroy(): void;
 }
 
@@ -439,6 +440,23 @@ function buildHarfrustHbCompat(): HarfrustHbCompatApi {
                 glyphName(glyphId: number): string {
                     if (destroyed) return '';
                     return harfrust_glyph_name(id, glyphId);
+                },
+                glyphOrder(): string[] | null {
+                    if (destroyed) return null;
+                    const fn = (
+                        wasmBindings as {
+                            harfrust_glyph_order?: (
+                                fontId: number
+                            ) => string[] | null | undefined;
+                        }
+                    ).harfrust_glyph_order;
+                    if (typeof fn !== 'function') return null;
+                    try {
+                        const order = fn(id);
+                        return Array.isArray(order) ? order : null;
+                    } catch {
+                        return null;
+                    }
                 },
                 destroy() {
                     if (destroyed) return;

@@ -336,7 +336,6 @@ import { initLinkNavigationGuard } from './link-navigation';
 initLinkNavigationGuard();
 import './ai-assistant';
 import './auto-compile-manager';
-import './cache-manager';
 import './window-role';
 import './font-windows/font-window-init';
 import './font-windows/update-reload';

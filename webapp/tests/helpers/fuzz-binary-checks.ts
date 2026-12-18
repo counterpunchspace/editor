@@ -117,8 +117,20 @@ export type ModelDrawingFacts = {
     width: number;
     /** Flattened outline, or null when components could not be resolved. */
     paths: ModelPath[] | null;
+    /** FS-21: Optional shard-scoped cache key for non-component drawings. */
+    pathsKey?: string;
     anchors: Array<{ name: string; x: number; y: number }>;
 };
+
+export type BinarySectionKey =
+    | 'outlines'
+    | 'cmap'
+    | 'substitutions'
+    | 'variationSamples'
+    | 'marks'
+    | 'kerning'
+    | 'tables';
+export type BinarySectionHashes = Partial<Record<BinarySectionKey, string>>;
 
 export type ModelGlyphFacts = {
     name: string;
@@ -149,6 +161,13 @@ export type RawFacts = {
      * `binary` is omitted (`null`) over CDP and Node reattaches it from its LRU.
      */
     cachedBinaryHash?: string;
+    /** FS-20: Per-section SFNT cache hashes for the extracted binary. */
+    sectionHashes?: BinarySectionHashes;
+    /**
+     * FS-20: Sections omitted over CDP because `knownSectionHashes` matched;
+     * Node reattaches them before `compareBinaryWithModel()`.
+     */
+    cachedSectionHashes?: BinarySectionHashes;
     /** Lightweight per-window JS heap & WASM linear memory telemetry (MB). */
     memory?: { heapMb: number; wasmMb: number };
     model: {
@@ -543,6 +562,12 @@ export type CollectBinaryFactsOptions = {
      * the page omits `binary` over CDP and returns `{ binary: null, cachedBinaryHash }`.
      */
     knownBinaryHashes?: string[];
+    /**
+     * FS-20: Last-seen per-section cache hashes held by Node so unchanged
+     * sections (`outlines`, `cmap`, `substitutions`, `variationSamples`,
+     * `marks`, `kerning`, `tables`) are omitted over CDP.
+     */
+    knownSectionHashes?: BinarySectionHashes;
 };
 
 /**
@@ -605,7 +630,8 @@ export async function collectBinaryFacts(
             checkStateMachines,
             onlyStateMachines,
             awaitEditingOutlinesMatch,
-            knownBinaryHashes
+            knownBinaryHashes,
+            knownSectionHashes
         }) => {
             const w = window as any;
             const readWindowMemoryNow = (): {
@@ -2171,9 +2197,9 @@ export async function collectBinaryFacts(
                     };
                 }
                 const namesKey = names.join('\0');
-                const hashFixedBinaryDigests = async (
+                const hashFixedBinaryDigests = (
                     digests: Map<string, string>
-                ): Promise<string> => {
+                ): string => {
                     const canonical = names
                         .map((name) => `${name}\0${digests.get(name) ?? ''}`)
                         .join('\n');
@@ -2193,8 +2219,7 @@ export async function collectBinaryFacts(
                     ) {
                         return cachedFixedHash.outlinesHash;
                     }
-                    const encoded = new TextEncoder().encode(canonical);
-                    const outlinesHash = await hashBytes(encoded);
+                    const outlinesHash = `fnv64:${fnvString(canonical)}`;
                     w.__fuzzLastFixedOutlinesHash = {
                         rawFixed: canonical,
                         namesKey,
@@ -2225,8 +2250,7 @@ export async function collectBinaryFacts(
                     if (fixedDigests.size > 0 || names.length === 0) {
                         return {
                             staleNames: [],
-                            outlinesHash:
-                                await hashFixedBinaryDigests(fixedDigests)
+                            outlinesHash: hashFixedBinaryDigests(fixedDigests)
                         };
                     }
                     const atFixed = await outlinesAt(fixedLocation);
@@ -2241,10 +2265,9 @@ export async function collectBinaryFacts(
                             outline: drawable(atFixedByName.get(name))
                         }))
                     );
-                    const encoded = new TextEncoder().encode(canonical);
                     return {
                         staleNames: [],
-                        outlinesHash: await hashBytes(encoded)
+                        outlinesHash: `fnv64:${fnvString(canonical)}`
                     };
                 }
                 let initialTileSnapRef: {
@@ -2583,8 +2606,7 @@ export async function collectBinaryFacts(
                         outline: drawable(atFixedByName.get(name))
                     }))
                 );
-                const encoded = new TextEncoder().encode(canonical);
-                const outlinesHash = await hashBytes(encoded);
+                const outlinesHash = `fnv64:${fnvString(canonical)}`;
                 w.__fuzzLastFixedOutlinesHash = {
                     rawFixed,
                     namesKey,
@@ -3200,11 +3222,10 @@ export async function collectBinaryFacts(
                     }>;
                     if (seedHit?.bytes instanceof Uint8Array) {
                         freshBytes = seedHit.bytes;
-                        // SY-6: overlap async SubtleCrypto SHA-256 with sync HarfBuzz shaping.
-                        const freshHashPromise =
+                        freshHash =
                             typeof seedHit.hash === 'string'
-                                ? Promise.resolve(seedHit.hash)
-                                : hashBytes(freshBytes);
+                                ? seedHit.hash
+                                : `fnv64:${fnvSlice(freshBytes)}`;
                         freshOutlines =
                             seedHit.freshOutlinesKey === freshOutlinesKey &&
                             Array.isArray(seedHit.freshOutlines)
@@ -3214,7 +3235,6 @@ export async function collectBinaryFacts(
                             editingBytes,
                             readOutlines
                         );
-                        freshHash = await freshHashPromise;
                         storeFreshEntry({
                             ...seedHit,
                             seedHash,
@@ -3224,9 +3244,6 @@ export async function collectBinaryFacts(
                             freshOutlines
                         });
                     } else {
-                        // SY-6: overlap main-thread editing-font shaping with off-thread
-                        // worker compile, then overlap SubtleCrypto SHA-256 with sync
-                        // fresh-font shaping.
                         const freshCompilePromise = compileFreshFromDocuments(
                             documents,
                             'fuzz-fresh.ttf'
@@ -3236,9 +3253,8 @@ export async function collectBinaryFacts(
                             readOutlines
                         );
                         freshBytes = await freshCompilePromise;
-                        const freshHashPromise = hashBytes(freshBytes);
+                        freshHash = `fnv64:${fnvSlice(freshBytes)}`;
                         freshOutlines = shapeBytes(freshBytes, readOutlines);
-                        freshHash = await freshHashPromise;
                         storeFreshEntry({
                             seedHash,
                             bytes: freshBytes,
@@ -3326,6 +3342,10 @@ export async function collectBinaryFacts(
                 }
                 matchedSeedCacheEntry = cachedFresh;
             }
+            let seedDocumentsRef: Array<{
+                documentId: string;
+                bytes: Uint8Array;
+            }> | null = null;
             const compileBytesPromise = (async () => {
                 if (!matchedSeedCacheEntry) {
                     try {
@@ -3333,6 +3353,7 @@ export async function collectBinaryFacts(
                             w.fontManager.buildWorkerSeedDocumentSet({
                                 copyBytes: false
                             });
+                        seedDocumentsRef = documents;
                         seedHash = hashDocumentSet(documents);
                         const seedHit = lookupFreshBySeedHash(seedHash);
                         if (seedHit?.bytes instanceof Uint8Array) {
@@ -3371,12 +3392,7 @@ export async function collectBinaryFacts(
                     }
                 }
                 if (bytes && !binaryHash) {
-                    // SY-6: kick off SubtleCrypto SHA-256 off-thread without
-                    // blocking HarfBuzz blob/face/outline extraction.
-                    binaryHashPromise = hashBytes(bytes).then((digest) => {
-                        binaryHash = digest;
-                        return digest;
-                    });
+                    binaryHash = `fnv64:${fnvSlice(bytes)}`;
                 }
             })();
             const plain = (value: unknown): any => {
@@ -3869,9 +3885,58 @@ export async function collectBinaryFacts(
                     : category && typeof category === 'object'
                       ? `Custom:${(category as any).Custom ?? ''}`
                       : 'Unknown';
+            // FS-21: Cache ModelGlyphFacts in w.__fuzzModelGlyphCache (LRU 64)
+            // strictly for non-component glyphs, keyed by font-core + glyph
+            // shard FNV-64 hash + exported/category/productionName.
+            const MODEL_GLYPH_CACHE_MAX = 64;
+            const modelGlyphCache: Map<string, any> =
+                w.__fuzzModelGlyphCache instanceof Map
+                    ? w.__fuzzModelGlyphCache
+                    : (w.__fuzzModelGlyphCache = new Map());
+            const shardHashByDocId = new Map<string, string>();
+            const modelDocs =
+                seedDocumentsRef ??
+                w.fontManager?.buildWorkerSeedDocumentSet?.({
+                    copyBytes: false
+                }) ??
+                null;
+            if (Array.isArray(modelDocs)) {
+                const shardCache: WeakMap<Uint8Array, string> =
+                    (w.__fuzzShardHashCache ??= new WeakMap<
+                        Uint8Array,
+                        string
+                    >());
+                for (const doc of modelDocs) {
+                    let digest = shardCache.get(doc.bytes);
+                    if (digest === undefined) {
+                        digest = fnvSlice(doc.bytes);
+                        shardCache.set(doc.bytes, digest);
+                    }
+                    shardHashByDocId.set(doc.documentId, digest);
+                }
+            }
+            const fontCoreHash = shardHashByDocId.get('font-core') ?? '';
             const glyphs = (font.glyphs ?? [])
                 .filter((glyph: any) => glyph.exported !== false)
                 .map((glyph: any) => {
+                    const category = categoryName(plain(glyph.category));
+                    const glyphDocId =
+                        w.patchSyncEngine?.glyphDocumentIdForName?.(
+                            glyph.name
+                        ) ?? null;
+                    const glyphShardHash = glyphDocId
+                        ? (shardHashByDocId.get(glyphDocId) ?? null)
+                        : null;
+                    const glyphCacheKey =
+                        fontCoreHash && glyphShardHash
+                            ? `${fontCoreHash}\0${glyphShardHash}\0${glyph.exported !== false}\0${category}\0${glyph.production_name ?? ''}`
+                            : null;
+                    if (glyphCacheKey && modelGlyphCache.has(glyphCacheKey)) {
+                        const cachedGlyph = modelGlyphCache.get(glyphCacheKey);
+                        modelGlyphCache.delete(glyphCacheKey);
+                        modelGlyphCache.set(glyphCacheKey, cachedGlyph);
+                        return cachedGlyph;
+                    }
                     const stationDrawings: Record<string, any> = {};
                     const free: any[] = [];
                     let hasComponents = false;
@@ -3912,11 +3977,16 @@ export async function collectBinaryFacts(
                         hasComponents
                     );
                     for (const entry of activeStationDrawings) {
-                        stationDrawings[entry.master] = drawingFacts(
+                        const facts = drawingFacts(
                             entry.drawing,
                             entry.location,
                             willDecomposeInFontir
                         );
+                        if (glyphShardHash && !hasComponents && facts.paths) {
+                            (facts as any).pathsKey =
+                                `${glyphShardHash}\0st:${entry.master}`;
+                        }
+                        stationDrawings[entry.master] = facts;
                     }
                     // Free drawings from the stored layers: glyph.drawings lists
                     // only those tied to a station, not free-floating ones.
@@ -3941,18 +4011,26 @@ export async function collectBinaryFacts(
                             continue;
                         }
                         const shapes: any[] = layer.shapes ?? [];
-                        if (shapes.some((shape) => shape?.reference)) {
+                        const freeHasComp = shapes.some(
+                            (shape) => shape?.reference
+                        );
+                        if (freeHasComp) {
                             hasComponents = true;
                         }
                         free.push({
                             location: full(layer.location),
                             width: Number(layer.width ?? 0),
-                            paths: shapes.some((shape) => shape?.reference)
+                            paths: freeHasComp
                                 ? null
                                 : shapes.map((shape) => ({
                                       nodes: plain(shape.nodes ?? []),
                                       closed: shape.closed
                                   })),
+                            ...(glyphShardHash && !freeHasComp
+                                ? {
+                                      pathsKey: `${glyphShardHash}\0free:${free.length}`
+                                  }
+                                : {}),
                             anchors: (layer.anchors ?? []).map(
                                 (anchor: any) => ({
                                     name: String(anchor.name),
@@ -3963,7 +4041,7 @@ export async function collectBinaryFacts(
                         });
                     }
                     const variations = (glyph.featureVariations ?? [])
-                        .map((variation: any) => {
+                        .map((variation: any, varIdx: number) => {
                             const byStation: Record<string, any> = {};
                             const varDrawings: Array<{
                                 id: string;
@@ -3991,17 +4069,29 @@ export async function collectBinaryFacts(
                                     });
                                 }
                             }
+                            if (varHasComponents) {
+                                hasComponents = true;
+                            }
                             const varWillDecompose = willDecomposeComponents(
                                 varDrawings,
                                 varHasPaths,
                                 varHasComponents
                             );
                             for (const entry of varDrawings) {
-                                byStation[entry.id] = drawingFacts(
+                                const vFacts = drawingFacts(
                                     entry.drawing,
                                     entry.location,
                                     varWillDecompose
                                 );
+                                if (
+                                    glyphShardHash &&
+                                    !varHasComponents &&
+                                    vFacts.paths
+                                ) {
+                                    (vFacts as any).pathsKey =
+                                        `${glyphShardHash}\0var:${varIdx}:${entry.id}`;
+                                }
+                                byStation[entry.id] = vFacts;
                             }
                             // Match Rust `sanitize_dangling_axis_references`
                             // (CW-256): ignore positional `axisRules` slots
@@ -4033,8 +4123,7 @@ export async function collectBinaryFacts(
                             };
                         })
                         .filter((v: any) => v.rules.length > 0);
-                    const category = categoryName(plain(glyph.category));
-                    return {
+                    const glyphFacts = {
                         name: String(glyph.name),
                         productionName: glyph.production_name ?? null,
                         category,
@@ -4058,6 +4147,16 @@ export async function collectBinaryFacts(
                         free,
                         variations
                     };
+                    if (glyphCacheKey && !hasComponents) {
+                        if (modelGlyphCache.size >= MODEL_GLYPH_CACHE_MAX) {
+                            const oldest = modelGlyphCache.keys().next().value;
+                            if (oldest !== undefined) {
+                                modelGlyphCache.delete(oldest);
+                            }
+                        }
+                        modelGlyphCache.set(glyphCacheKey, glyphFacts);
+                    }
+                    return glyphFacts;
                 });
             const features = (font.features?.features ?? []).map(
                 (entry: any) => ({
@@ -4317,6 +4416,7 @@ export async function collectBinaryFacts(
                     Record<string, [number, number, number, number]>
                 >;
                 kerning: Map<string, Record<string, [number, number]>>;
+                tables: Map<string, Record<string, string | null>>;
             } =
                 w.__fuzzBinaryTableCache &&
                 w.__fuzzBinaryTableCache.outlines instanceof Map &&
@@ -4325,7 +4425,8 @@ export async function collectBinaryFacts(
                 w.__fuzzBinaryTableCache.substitutions instanceof Map &&
                 w.__fuzzBinaryTableCache.variationSamples instanceof Map &&
                 w.__fuzzBinaryTableCache.marks instanceof Map &&
-                w.__fuzzBinaryTableCache.kerning instanceof Map
+                w.__fuzzBinaryTableCache.kerning instanceof Map &&
+                w.__fuzzBinaryTableCache.tables instanceof Map
                     ? w.__fuzzBinaryTableCache
                     : (w.__fuzzBinaryTableCache = {
                           outlines: new Map(),
@@ -4334,7 +4435,8 @@ export async function collectBinaryFacts(
                           substitutions: new Map(),
                           variationSamples: new Map(),
                           marks: new Map(),
-                          kerning: new Map()
+                          kerning: new Map(),
+                          tables: new Map()
                       });
             const lookupTableCache = <T>(
                 map: Map<string, T>,
@@ -5173,6 +5275,7 @@ export async function collectBinaryFacts(
                         samples
                     });
                 }
+                let variationSamplesCacheKey: string | null = null;
                 if (
                     variationSamplePoints.length > 0 &&
                     sampleGlyphs.length > 0
@@ -5228,6 +5331,7 @@ export async function collectBinaryFacts(
                                 ])
                             })
                         );
+                        variationSamplesCacheKey = variationCacheKey;
                         const cachedVariations = lookupTableCache(
                             tableCache.variationSamples,
                             variationCacheKey
@@ -5508,16 +5612,27 @@ export async function collectBinaryFacts(
                         names[String(entry.nameId)] = String(text);
                     }
                 }
-                const tables: Record<string, string | null> = {};
-                for (const tag of [
-                    'OS/2',
-                    'MVAR',
-                    'fvar',
-                    'avar',
-                    'head',
-                    'GDEF'
-                ]) {
-                    tables[tag] = table(tag);
+                const tablesCacheKey = hashSfntInputs(
+                    ['OS/2', 'MVAR', 'fvar', 'avar', 'head', 'GDEF'],
+                    ''
+                );
+                let tables = lookupTableCache(
+                    tableCache.tables,
+                    tablesCacheKey
+                );
+                if (!tables) {
+                    tables = {};
+                    for (const tag of [
+                        'OS/2',
+                        'MVAR',
+                        'fvar',
+                        'avar',
+                        'head',
+                        'GDEF'
+                    ]) {
+                        tables[tag] = table(tag);
+                    }
+                    storeTableCache(tableCache.tables, tablesCacheKey, tables);
                 }
                 await compileReadyPromise;
                 const composites = checkCompositesNow();
@@ -5610,6 +5725,19 @@ export async function collectBinaryFacts(
                     names,
                     tables
                 };
+                const sectionHashes: BinarySectionHashes = {
+                    ...(outlinesCacheKey ? { outlines: outlinesCacheKey } : {}),
+                    ...(cmapCacheKey ? { cmap: cmapCacheKey } : {}),
+                    ...(substitutionsCacheKey
+                        ? { substitutions: substitutionsCacheKey }
+                        : {}),
+                    ...(variationSamplesCacheKey
+                        ? { variationSamples: variationSamplesCacheKey }
+                        : {}),
+                    ...(marksCacheKey ? { marks: marksCacheKey } : {}),
+                    ...(kerningCacheKey ? { kerning: kerningCacheKey } : {}),
+                    ...(tablesCacheKey ? { tables: tablesCacheKey } : {})
+                };
                 if (bytes && binaryHash) {
                     storeFreshEntry({
                         ...(matchedSeedCacheEntry ?? {}),
@@ -5617,6 +5745,7 @@ export async function collectBinaryFacts(
                         bytes,
                         hash: binaryHash,
                         binary: extractedBinary,
+                        sectionHashes,
                         ...(readOutlines
                             ? {
                                   freshOutlinesKey: outlinesKey,
@@ -5625,12 +5754,37 @@ export async function collectBinaryFacts(
                             : {})
                     });
                 }
+                const cachedSectionHashes: BinarySectionHashes = {};
+                let hasCachedSections = false;
+                const wireBinary: Record<string, unknown> = {
+                    ...extractedBinary
+                };
+                if (knownSectionHashes) {
+                    for (const key of [
+                        'outlines',
+                        'cmap',
+                        'substitutions',
+                        'variationSamples',
+                        'marks',
+                        'kerning',
+                        'tables'
+                    ] as const) {
+                        const secHash = sectionHashes[key];
+                        if (secHash && knownSectionHashes[key] === secHash) {
+                            delete wireBinary[key];
+                            cachedSectionHashes[key] = secHash;
+                            hasCachedSections = true;
+                        }
+                    }
+                }
                 const tiles = await tilesPromise;
                 return {
                     binaryHash,
+                    sectionHashes,
+                    ...(hasCachedSections ? { cachedSectionHashes } : {}),
                     memory: readWindowMemoryNow(),
                     model,
-                    binary: extractedBinary,
+                    binary: wireBinary as typeof extractedBinary,
                     ...(compiledOutlines ? { compiledOutlines } : {}),
                     ...(composites ? { composites } : {}),
                     ...(tiles ? { tiles } : {}),
@@ -5705,7 +5859,8 @@ export async function collectBinaryFacts(
             onlyStateMachines: options?.onlyStateMachines ?? null,
             awaitEditingOutlinesMatch:
                 options?.awaitEditingOutlinesMatch ?? null,
-            knownBinaryHashes: options?.knownBinaryHashes ?? null
+            knownBinaryHashes: options?.knownBinaryHashes ?? null,
+            knownSectionHashes: options?.knownSectionHashes ?? null
         }
     ) as Promise<RawFacts>;
 }
@@ -6511,8 +6666,11 @@ function analyzeSvgPath(path: string): {
 const MODEL_CONTOURS_CACHE_MAX = 512;
 const modelContoursCache = new Map<string, ContourSummary[]>();
 
-function cachedModelContours(paths: ModelPath[]): ContourSummary[] {
-    const key = JSON.stringify(paths);
+function cachedModelContours(
+    paths: ModelPath[],
+    pathsKey?: string
+): ContourSummary[] {
+    const key = pathsKey ?? JSON.stringify(paths);
     const hit = modelContoursCache.get(key);
     if (hit) {
         modelContoursCache.delete(key);
@@ -6658,7 +6816,7 @@ export function compareBinaryWithModel(
             }
             if (drawing.paths) {
                 for (const problem of compareContours(
-                    cachedModelContours(drawing.paths),
+                    cachedModelContours(drawing.paths, drawing.pathsKey),
                     actual
                 )) {
                     problems.push(`${glyph.name} ${label}: ${problem}`);
@@ -6761,7 +6919,7 @@ export function compareBinaryWithModel(
                 } = analyzeSvgPath(path);
                 if (drawing.paths) {
                     for (const problem of compareContours(
-                        cachedModelContours(drawing.paths),
+                        cachedModelContours(drawing.paths, drawing.pathsKey),
                         binaryContours
                     )) {
                         problems.push(

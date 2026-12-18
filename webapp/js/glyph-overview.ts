@@ -230,7 +230,7 @@ class GlyphOverview extends GlyphOverviewView {
     private pendingHiddenFontModelSync = false;
     private overviewVisibilityObserver: MutationObserver | null = null;
 
-    private isOverviewHidden(): boolean {
+    protected override isOverviewHidden(): boolean {
         if (typeof document === 'undefined') return false;
         const overviewView = document.getElementById('view-overview');
         if (!overviewView) return false;
@@ -246,13 +246,12 @@ class GlyphOverview extends GlyphOverviewView {
 
     public override setOutlinePaintAllowed(allowed: boolean): void {
         super.setOutlinePaintAllowed(allowed);
-        if (
-            allowed &&
-            this.pendingHiddenFontModelSync &&
-            !this.isOverviewHidden()
-        ) {
-            this.pendingHiddenFontModelSync = false;
-            this.onFontModelSyncBound();
+        if (allowed && !this.isOverviewHidden()) {
+            if (this.pendingHiddenFontModelSync) {
+                this.pendingHiddenFontModelSync = false;
+                this.onFontModelSyncBound();
+            }
+            this.flushPendingHiddenFullOutlineRender();
         }
     }
 
@@ -416,6 +415,7 @@ class GlyphOverview extends GlyphOverviewView {
                         this.pendingHiddenFontModelSync = false;
                         this.onFontModelSyncBound();
                     }
+                    this.flushPendingHiddenFullOutlineRender();
                     if (this.pendingChangedGlyphs.size > 0) {
                         this.schedulePendingChangedGlyphRefresh(true);
                     }

@@ -1529,6 +1529,18 @@ fn stroke_with_pen_points(
     vec![bp]
 }
 
+fn stamp_subtraction_if_needed(paths: &mut [Path], is_subtraction: bool) {
+    if !is_subtraction {
+        return;
+    }
+    for p in paths.iter_mut() {
+        p.format_specific.insert(
+            "fip001-boolean".to_string(),
+            serde_json::json!("subtraction"),
+        );
+    }
+}
+
 /// Expand a single stroked `Path` into one or more closed filled `Path`s.
 ///
 /// When `remove_overlaps` is `false`, uses deterministic fixed-topology
@@ -1538,8 +1550,10 @@ pub fn expand_stroked_path_with_options(
     path: &Path,
     remove_overlaps: bool,
 ) -> Result<Option<Vec<Path>>, BabelfontError> {
-    let contours = if let Some(pen_contours) = crate::pen::expand_pen_path(path) {
+    let is_subtraction = babelfont::filters::path_is_subtraction(path);
+    let contours = if let Some(mut pen_contours) = crate::pen::expand_pen_path(path) {
         if !remove_overlaps {
+            stamp_subtraction_if_needed(&mut pen_contours, is_subtraction);
             return Ok(Some(pen_contours));
         }
         // CW-169: When `remove_overlaps` is requested for a pen path, convert contours
@@ -1569,7 +1583,9 @@ pub fn expand_stroked_path_with_options(
         if is_point {
             let center = Point::new(path.nodes[0].x, path.nodes[0].y);
             let bp = ellipse_bezpath(center, settings.width * 0.5, settings.height * 0.5);
-            return Ok(Some(vec![Path::from(bp)]));
+            let mut out = vec![Path::from(bp)];
+            stamp_subtraction_if_needed(&mut out, is_subtraction);
+            return Ok(Some(out));
         }
 
         let mut skeleton = path.to_kurbo()?;
@@ -1616,7 +1632,9 @@ pub fn expand_stroked_path_with_options(
     };
 
     if !remove_overlaps {
-        return Ok(Some(contours.into_iter().map(Path::from).collect()));
+        let mut out: Vec<Path> = contours.into_iter().map(Path::from).collect();
+        stamp_subtraction_if_needed(&mut out, is_subtraction);
+        return Ok(Some(out));
     }
 
     let mut combined = BezPath::new();
@@ -1639,6 +1657,7 @@ pub fn expand_stroked_path_with_options(
         }
         out.push(p);
     }
+    stamp_subtraction_if_needed(&mut out, is_subtraction);
     Ok(Some(out))
 }
 
@@ -1671,23 +1690,39 @@ pub fn expand_strokes_in_layer(
 
     for shape in shapes {
         match shape {
-            // CW-114: When `remove_overlaps == true`, skip per-path boolean union and run
-            // `linesweeper` once across all expanded strokes in the layer below.
-            Shape::Path(path) => match expand_stroked_path_with_options(&path, false)? {
-                Some(expanded) => {
-                    had_expanded = true;
-                    if remove_overlaps {
-                        for p in expanded {
-                            combined_strokes.extend(p.to_kurbo()?);
+            // CW-114 / CW-178: When `remove_overlaps == true`, positive strokes merge
+            // into `combined_strokes` for a single `linesweeper` union, while stroked
+            // FIP-001 subtraction cutters are unioned separately in place to preserve
+            // their `fip001-boolean` tag and shape order.
+            Shape::Path(path) => {
+                let is_sub = babelfont::filters::path_is_subtraction(&path);
+                if remove_overlaps && is_sub {
+                    match expand_stroked_path_with_options(&path, true)? {
+                        Some(expanded) => {
+                            for p in expanded {
+                                new_shapes.push(Shape::Path(p));
+                            }
                         }
-                    } else {
-                        for p in expanded {
-                            new_shapes.push(Shape::Path(p));
+                        None => new_shapes.push(Shape::Path(path)),
+                    }
+                } else {
+                    match expand_stroked_path_with_options(&path, false)? {
+                        Some(expanded) => {
+                            if remove_overlaps {
+                                had_expanded = true;
+                                for p in expanded {
+                                    combined_strokes.extend(p.to_kurbo()?);
+                                }
+                            } else {
+                                for p in expanded {
+                                    new_shapes.push(Shape::Path(p));
+                                }
+                            }
                         }
+                        None => new_shapes.push(Shape::Path(path)),
                     }
                 }
-                None => new_shapes.push(Shape::Path(path)),
-            },
+            }
             other => new_shapes.push(other),
         }
     }
@@ -2395,5 +2430,67 @@ mod tests {
             unioned.len() > raw.len() || unioned[0].nodes.len() != raw[0].nodes.len(),
             "CW-169: remove_overlaps=true must run linesweeper union on pen contours"
         );
+    }
+
+    #[test]
+    fn cw178_stroked_subtraction_path_preserves_fip001_boolean_tag() {
+        let mut cutter = Path {
+            nodes: vec![
+                Node { x: 0.0, y: 100.0, nodetype: NodeType::Move, smooth: false, id: None, format_specific: Default::default() },
+                Node { x: 200.0, y: 100.0, nodetype: NodeType::Line, smooth: false, id: None, format_specific: Default::default() },
+            ],
+            closed: false,
+            ..Default::default()
+        };
+        cutter.format_specific.insert(
+            "com.counterpunch.pen".to_string(),
+            json!({ "defaultWidth": 30.0 }),
+        );
+        cutter.format_specific.insert(
+            "fip001-boolean".to_string(),
+            json!("subtraction"),
+        );
+
+        let expanded_raw = expand_stroked_path_with_options(&cutter, false).unwrap().unwrap();
+        assert!(!expanded_raw.is_empty());
+        assert!(
+            expanded_raw.iter().all(babelfont::filters::path_is_subtraction),
+            "CW-178: expanded subtraction stroke must keep fip001-boolean=subtraction"
+        );
+
+        // Layer with positive stroke + stroked subtraction cutter under remove_overlaps=true:
+        // cutter must stay separate with its subtraction tag intact!
+        let mut positive = Path {
+            nodes: vec![
+                Node { x: 100.0, y: 0.0, nodetype: NodeType::Move, smooth: false, id: None, format_specific: Default::default() },
+                Node { x: 100.0, y: 200.0, nodetype: NodeType::Line, smooth: false, id: None, format_specific: Default::default() },
+            ],
+            closed: false,
+            ..Default::default()
+        };
+        positive.format_specific.insert(
+            "com.counterpunch.pen".to_string(),
+            json!({ "defaultWidth": 40.0 }),
+        );
+
+        let mut layer = Layer::new(500.0);
+        layer.shapes.push(Shape::Path(positive));
+        layer.shapes.push(Shape::Path(cutter));
+        expand_strokes_in_layer(&mut layer, true).unwrap();
+
+        let sub_count = layer
+            .shapes
+            .iter()
+            .filter_map(Shape::as_path)
+            .filter(|p| babelfont::filters::path_is_subtraction(p))
+            .count();
+        let pos_count = layer
+            .shapes
+            .iter()
+            .filter_map(Shape::as_path)
+            .filter(|p| !babelfont::filters::path_is_subtraction(p))
+            .count();
+        assert!(pos_count >= 1, "positive stroke must remain non-subtraction");
+        assert!(sub_count >= 1, "CW-178: subtraction cutter must remain separate with fip001-boolean tag");
     }
 }

@@ -932,6 +932,7 @@ export class CloudDurableWal {
                 ([key]) =>
                     !this._records.has(key) ||
                     this._unpersisted.has(key) ||
+                    this._latestWriteVersion.has(key) ||
                     this._records.get(key)?.seq === undefined
             )
             .sort(([, a], [, b]) => compareWalRecords(a, b));

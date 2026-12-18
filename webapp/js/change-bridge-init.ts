@@ -2896,16 +2896,31 @@ export async function handleCommittedChangeRefresh(
             typeof filterManager?.handleCommittedChangeEntries === 'function'
         ) {
             const queuedEntries = entries;
-            window.setTimeout(() => {
-                pendingOverviewFilterUpdateQueue =
-                    pendingOverviewFilterUpdateQueue
-                        .then(() =>
-                            filterManager.handleCommittedChangeEntries(
-                                queuedEntries
+            const scheduleFilterRun = () => {
+                const runWhenIdle = () => {
+                    if (
+                        window.autoCompileManager?.getStatus?.()?.isCompiling ===
+                        true
+                    ) {
+                        window.setTimeout(runWhenIdle, 16);
+                        return;
+                    }
+                    pendingOverviewFilterUpdateQueue =
+                        pendingOverviewFilterUpdateQueue
+                            .then(() =>
+                                filterManager.handleCommittedChangeEntries(
+                                    queuedEntries
+                                )
                             )
-                        )
-                        .catch(() => undefined);
-            }, 0);
+                            .catch(() => undefined);
+                };
+                window.setTimeout(runWhenIdle, 0);
+            };
+            if (typeof requestAnimationFrame === 'function') {
+                requestAnimationFrame(scheduleFilterRun);
+            } else {
+                scheduleFilterRun();
+            }
         }
     };
     // The overview and filters follow the change even when the canvas
@@ -3946,6 +3961,7 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                 )
                     fullFontCompilation.resetWorkerDocumentTracking();
                 else fullFontCompilation.setWorkerCacheDocumentReady?.(false);
+                window.fontManager?.bumpSparseTopologyVersion?.();
                 return;
             }
             // Extract affected glyph names from the change-log entries so Rust can

@@ -2813,7 +2813,14 @@ export class TextRunEditor {
             return this._cachedGlyphOrder;
         }
         try {
-            const order = get_glyph_order(blob);
+            const matchingHbFont =
+                blob === this.shapingFontBlob
+                    ? this.shapingHbFont
+                    : blob === this.fontBlob
+                      ? this.hbFont
+                      : null;
+            const order =
+                matchingHbFont?.glyphOrder?.() ?? get_glyph_order(blob);
             this._cachedGlyphOrderBlob = blob;
             this._cachedGlyphOrder = order;
             return order;
@@ -2878,7 +2885,10 @@ export class TextRunEditor {
             return;
         }
         try {
-            const glyphOrder = get_glyph_order(this.fontBlob);
+            const glyphOrder =
+                this.hbFont?.glyphOrder?.() ??
+                this.getCachedGlyphOrderForBlob(this.fontBlob);
+            if (!glyphOrder) return;
             for (let gid = 0; gid < glyphOrder.length; gid++) {
                 this.editingFontNameToGid.set(glyphOrder[gid], gid);
             }

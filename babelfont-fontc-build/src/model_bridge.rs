@@ -1072,6 +1072,24 @@ pub fn harfrust_create_font_from_last_compiled(
     Some(id)
 }
 
+/// CW-182: Return the compiled TTF's glyph order directly from `CachedShaperFont.ttf_bytes`
+/// without copying TTF bytes across JS→WASM.
+#[wasm_bindgen]
+pub fn harfrust_glyph_order(font_id: u32) -> Result<Vec<String>, JsValue> {
+    let entry = {
+        let guard = lock_hf();
+        guard.get(&font_id).map(Arc::clone)
+    };
+    let Some(entry) = entry else {
+        return Err(JsValue::from_str(&format!(
+            "harfrust font {font_id} not found"
+        )));
+    };
+    crate::fast_ttf_patch::extract_ttf_glyph_order(entry.ttf_bytes())
+        .map(|names| names.into_iter().map(|s| s.to_string()).collect())
+        .ok_or_else(|| JsValue::from_str("Failed to extract glyph order from harfrust font"))
+}
+
 /// Destroy a registered `harfrust` font handle.
 #[wasm_bindgen]
 pub fn harfrust_destroy_font(font_id: u32) {
@@ -3010,8 +3028,17 @@ pub fn yrs_doc_end_txn(handle: u32) -> Result<Vec<u8>, JsValue> {
         if chunks.len() == 1 {
             return Ok(chunks.into_iter().next().unwrap());
         }
-        let slices: Vec<&[u8]> = chunks.iter().map(|c| c.as_slice()).collect();
-        counterpunch_core::yjs_utils::merge_updates_v1(&slices).map_err(err_to_js)
+        // CW-181: Decode and drop each raw `Vec<u8>` chunk immediately before decoding
+        // the next one so raw chunks and decoded Updates don't overlap in WASM memory.
+        use yrs::updates::decoder::Decode;
+        use yrs::updates::encoder::Encode;
+        let mut decoded = Vec::with_capacity(chunks.len());
+        for buf in chunks {
+            let u = yrs::Update::decode_v1(&buf).map_err(err_to_js)?;
+            drop(buf);
+            decoded.push(u);
+        }
+        Ok(yrs::Update::merge_updates(decoded).encode_v1())
     })
 }
 

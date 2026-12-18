@@ -2780,6 +2780,7 @@ export class CloudLiveSession {
             )
                 void this.keepUnsentEditsAfterWriteAccessLost();
             else if (
+                this._sessionLifecycle.kind === 'active' &&
                 (this._isWriteAccessLost() || previousRole === 'viewer') &&
                 this._currentTokenRole() !== 'viewer'
             )
@@ -3596,7 +3597,7 @@ export class CloudLiveSession {
             existingState?.kind === 'connecting' &&
             existingState.connectPromise !== null
         )
-            return Promise.resolve();
+            return existingState.connectPromise;
         if (retries) this._cancelConnectRetryTimer(documentId);
         const {
             assetId,

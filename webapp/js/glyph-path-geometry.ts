@@ -2229,17 +2229,15 @@ export function promoteNodeToSmoothWhenEligible<T extends Babelfont.Node>(
     return nextNodes;
 }
 
-function reverseOpenPathNodeArray<T extends Babelfont.Node>(nodes: T[]): T[] {
+export function reversePathNodeArray<T extends Babelfont.Node>(
+    nodes: T[],
+    closed: boolean
+): T[] | null {
     const descriptors = buildPathSegmentDescriptors({
         nodes: nodes as Babelfont.Node[],
-        closed: false
+        closed
     });
-    if (!descriptors.length) {
-        return normalizePathNodeArray(
-            nodes.map((node) => cloneNodeData(node)) as T[],
-            false
-        );
-    }
+    if (!descriptors.length) return null;
     const reverseControlNodes = (descriptor: PathSegmentDescriptor) =>
         descriptor.controlNodeIndices
             .slice()
@@ -2249,26 +2247,64 @@ function reverseOpenPathNodeArray<T extends Babelfont.Node>(nodes: T[]): T[] {
                     nodetype: 'OffCurve' as Babelfont.NodeType
                 } as Partial<T>)
             );
-    const orderedDescriptors = descriptors.slice().reverse();
-    const firstDescriptor = orderedDescriptors[0];
-    const reversedNodes: Babelfont.Node[] = [
-        cloneNodeData(nodes[firstDescriptor.endNodeIndex], {
-            nodetype: 'Move' as Babelfont.NodeType,
-            smooth: false
-        } as Partial<T>)
-    ];
-    for (const descriptor of orderedDescriptors) {
-        reversedNodes.push(...reverseControlNodes(descriptor));
-        reversedNodes.push(cloneNodeData(nodes[descriptor.startNodeIndex]));
+    const reversedNodes: Babelfont.Node[] = [];
+    if (closed) {
+        const startDescriptorIndex = descriptors.findIndex(
+            (descriptor) => descriptor.endNodeIndex === 0
+        );
+        if (startDescriptorIndex < 0) return null;
+        const orderedDescriptors = Array.from(
+            { length: descriptors.length },
+            (_value, offset) =>
+                descriptors[
+                    (startDescriptorIndex - offset + descriptors.length) %
+                        descriptors.length
+                ]
+        );
+        reversedNodes.push(cloneNodeData(nodes[0]));
+        orderedDescriptors.forEach((descriptor, descriptorIndex) => {
+            reversedNodes.push(...reverseControlNodes(descriptor));
+            if (descriptorIndex < orderedDescriptors.length - 1) {
+                reversedNodes.push(
+                    cloneNodeData(nodes[descriptor.startNodeIndex])
+                );
+            }
+        });
+    } else {
+        const orderedDescriptors = descriptors.slice().reverse();
+        const firstDescriptor = orderedDescriptors[0];
+        reversedNodes.push(
+            cloneNodeData(nodes[firstDescriptor.endNodeIndex], {
+                nodetype: 'Move' as Babelfont.NodeType,
+                smooth: false
+            } as Partial<T>)
+        );
+        for (const descriptor of orderedDescriptors) {
+            reversedNodes.push(...reverseControlNodes(descriptor));
+            reversedNodes.push(cloneNodeData(nodes[descriptor.startNodeIndex]));
+        }
     }
-    const normalizedNodes = normalizePathNodeArray(reversedNodes as T[], false);
-    if (normalizedNodes.length) {
+    const normalizedNodes = normalizePathNodeArray(
+        reversedNodes as T[],
+        closed
+    );
+    if (!closed && normalizedNodes.length) {
         normalizedNodes[0] = cloneNodeData(normalizedNodes[0], {
             nodetype: 'Move' as Babelfont.NodeType,
             smooth: false
         } as Partial<T>);
     }
     return normalizedNodes;
+}
+
+function reverseOpenPathNodeArray<T extends Babelfont.Node>(nodes: T[]): T[] {
+    return (
+        reversePathNodeArray(nodes, false) ??
+        normalizePathNodeArray(
+            nodes.map((node) => cloneNodeData(node)) as T[],
+            false
+        )
+    );
 }
 
 export function splitOpenPathNodeArray<T extends Babelfont.Node>(

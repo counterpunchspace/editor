@@ -472,6 +472,21 @@ pub fn bake_automatic_sidebearing_offsets_in_font(
     }
 }
 
+/// CW-183: Canonical predicate for glyph/layer `format_specific` keys that affect
+/// compilation or filtering and must be retained in compile/subset caches and
+/// pre-hydration memory-release publishes into `SHARED_ACTIVE_FONT`.
+pub fn is_compile_relevant_glyph_or_layer_fs_key(key: &str) -> bool {
+    key == babelfont::FEATURE_VARIATION_ATTRIBUTES_KEY
+        || key == "metric_left"
+        || key == "metric_right"
+        || key == "fip001-boolean"
+        || key == "com.counterpunch.pen"
+        || (key.starts_with("com.schriftgestalt.Glyphs.")
+            && key != "com.schriftgestalt.Glyphs.userData"
+            && key != "com.schriftgestalt.Glyphs.layer.userData"
+            && key != "com.schriftgestalt.Glyphs.displayStrings")
+}
+
 pub fn shape_has_fip001_boolean(shape: &babelfont::Shape) -> bool {
     match shape {
         babelfont::Shape::Path(path) => {

@@ -204,6 +204,7 @@ import {
     buildInsertedSegmentNodeArray,
     buildLineCurvedSegmentNodeArray,
     normalizePathNodeArray,
+    reversePathNodeArray,
     promoteNodeToSmoothWhenEligible,
     splitOpenPathNodeArray,
     connectOpenPathNodeArrays,
@@ -1492,36 +1493,6 @@ async function awaitStationWorkerBatch(
     }
 }
 
-function sameStoredValue(a: unknown, b: unknown): boolean {
-    if (a === b) return true;
-    if (
-        !a ||
-        !b ||
-        typeof a !== 'object' ||
-        typeof b !== 'object' ||
-        Array.isArray(a) !== Array.isArray(b)
-    )
-        return false;
-    if (Array.isArray(a)) {
-        const other = b as unknown[];
-        return (
-            a.length === other.length &&
-            a.every((entry, index) => sameStoredValue(entry, other[index]))
-        );
-    }
-    const left = a as Record<string, unknown>;
-    const right = b as Record<string, unknown>;
-    const keys = Object.keys(left);
-    return (
-        keys.length === Object.keys(right).length &&
-        keys.every(
-            (key) =>
-                Object.prototype.hasOwnProperty.call(right, key) &&
-                sameStoredValue(left[key], right[key])
-        )
-    );
-}
-
 export interface StationRemovalDrawingPlan {
     removeIds: string[];
     replacements: Array<{ id: string; layer: Babelfont.Layer }>;
@@ -1637,8 +1608,8 @@ export function planStationRemovalDrawings(
                 const candidate = { master, location: owner.location };
                 if (!link) link = candidate;
                 else if (
-                    !sameStoredValue(link.master, candidate.master) ||
-                    !sameStoredValue(link.location, candidate.location)
+                    !isDeepEqual(link.master, candidate.master) ||
+                    !isDeepEqual(link.location, candidate.location)
                 ) {
                     throw new Error(
                         `Can’t remove the station: the drawings of glyph “${glyphName}” that own background drawing “${backgroundId}” sit at different locations.`
@@ -1668,7 +1639,7 @@ export function planStationRemovalDrawings(
         }
         if (
             locations.some(
-                (location) => !sameStoredValue(location, locations[0])
+                (location) => !isDeepEqual(location, locations[0])
             )
         ) {
             throw new Error(
@@ -4670,71 +4641,11 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
             const nodeArray = this.getMutableNodeArray();
             if (nodeArray.length < 2) return false;
             const oldNodes = nodeArray.map((node) => cloneNodeData(node));
-            const descriptors = buildPathSegmentDescriptors({
-                nodes: nodeArray,
-                closed: this.closed
-            });
-            if (!descriptors.length) return false;
-            const reverseControlNodes = (descriptor: PathSegmentDescriptor) =>
-                descriptor.controlNodeIndices
-                    .slice()
-                    .reverse()
-                    .map((controlNodeIndex) =>
-                        cloneNodeData(nodeArray[controlNodeIndex], {
-                            nodetype: 'OffCurve' as Babelfont.NodeType
-                        })
-                    );
-            const nextNodes: Babelfont.Node[] = [];
-            if (this.closed) {
-                const startDescriptorIndex = descriptors.findIndex(
-                    (descriptor) => descriptor.endNodeIndex === 0
-                );
-                if (startDescriptorIndex < 0) return false;
-                const orderedDescriptors = Array.from(
-                    { length: descriptors.length },
-                    (_value, offset) =>
-                        descriptors[
-                            (startDescriptorIndex -
-                                offset +
-                                descriptors.length) %
-                                descriptors.length
-                        ]
-                );
-                nextNodes.push(cloneNodeData(nodeArray[0]));
-                orderedDescriptors.forEach((descriptor, descriptorIndex) => {
-                    nextNodes.push(...reverseControlNodes(descriptor));
-                    if (descriptorIndex < orderedDescriptors.length - 1) {
-                        nextNodes.push(
-                            cloneNodeData(nodeArray[descriptor.startNodeIndex])
-                        );
-                    }
-                });
-            } else {
-                const orderedDescriptors = descriptors.slice().reverse();
-                const firstDescriptor = orderedDescriptors[0];
-                nextNodes.push(
-                    cloneNodeData(nodeArray[firstDescriptor.endNodeIndex], {
-                        nodetype: 'Move' as Babelfont.NodeType,
-                        smooth: false
-                    })
-                );
-                for (const descriptor of orderedDescriptors) {
-                    nextNodes.push(...reverseControlNodes(descriptor));
-                    nextNodes.push(
-                        cloneNodeData(nodeArray[descriptor.startNodeIndex])
-                    );
-                }
-            }
-            const normalizedNodes = normalizePathNodeArray(
-                nextNodes,
+            const normalizedNodes = reversePathNodeArray(
+                nodeArray,
                 this.closed
             );
-            if (!this.closed && normalizedNodes.length) {
-                normalizedNodes[0] = cloneNodeData(normalizedNodes[0], {
-                    nodetype: 'Move' as Babelfont.NodeType,
-                    smooth: false
-                });
-            }
+            if (!normalizedNodes) return false;
             this._commitNodes(oldNodes, normalizedNodes);
             return true;
         });

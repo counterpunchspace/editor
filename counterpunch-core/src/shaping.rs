@@ -45,6 +45,11 @@ impl CachedShaperFont {
         })
     }
 
+    /// Borrow the underlying compiled TTF/OTF bytes zero-copy.
+    pub fn ttf_bytes(&self) -> &[u8] {
+        self.ttf_bytes.as_slice()
+    }
+
     /// Return a new `CachedShaperFont` sharing the same `ttf_bytes` and `base_font`
     /// with updated variation coordinates.
     pub fn with_variations(&self, variations: &[(&str, f32)]) -> Self {

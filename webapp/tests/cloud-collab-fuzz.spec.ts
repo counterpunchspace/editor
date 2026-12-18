@@ -1746,8 +1746,9 @@ test.describe('cloud collaboration fuzz', () => {
             // after the last check, for the per-edit change check.
             let binaryDefaults: Record<string, string> | null = null;
             let binaryDigest: BinaryDigest | null = null;
-            // FS-18: Node-side LRU (cap 12) keyed by binaryHash so
-            // reusedBinaryFromSeedCache hits omit RawFacts['binary'] over CDP.
+            // FS-18 / FS-20: Node-side LRU (cap 12) keyed by binaryHash +
+            // 1-entry-per-section cache so unchanged binary sections are
+            // omitted over CDP and reattached before compareBinaryWithModel().
             const BINARY_FACTS_LRU_MAX = 12;
             const binaryFactsByHash = new Map<
                 string,
@@ -1755,6 +1756,36 @@ test.describe('cloud collaboration fuzz', () => {
                     Awaited<ReturnType<typeof collectBinaryFacts>>['binary']
                 >
             >();
+            type BinarySectionKey =
+                | 'outlines'
+                | 'cmap'
+                | 'substitutions'
+                | 'variationSamples'
+                | 'marks'
+                | 'kerning'
+                | 'tables';
+            const BINARY_SECTION_KEYS: BinarySectionKey[] = [
+                'outlines',
+                'cmap',
+                'substitutions',
+                'variationSamples',
+                'marks',
+                'kerning',
+                'tables'
+            ];
+            const lastBinarySectionByKey: Partial<
+                Record<BinarySectionKey, { hash: string; value: unknown }>
+            > = {};
+            const getKnownSectionHashes = (): Partial<
+                Record<BinarySectionKey, string>
+            > => {
+                const out: Partial<Record<BinarySectionKey, string>> = {};
+                for (const key of BINARY_SECTION_KEYS) {
+                    const entry = lastBinarySectionByKey[key];
+                    if (entry) out[key] = entry.hash;
+                }
+                return out;
+            };
             const rememberOrReattachBinaryFacts = (
                 raw: Awaited<ReturnType<typeof collectBinaryFacts>>
             ) => {
@@ -1768,15 +1799,39 @@ test.describe('cloud collaboration fuzz', () => {
                         binaryFactsByHash.set(raw.cachedBinaryHash, hit);
                         raw.binary = hit;
                     }
-                } else if (raw.binary && typeof raw.binaryHash === 'string') {
-                    binaryFactsByHash.delete(raw.binaryHash);
-                    if (binaryFactsByHash.size >= BINARY_FACTS_LRU_MAX) {
-                        const oldest = binaryFactsByHash.keys().next().value;
-                        if (oldest !== undefined) {
-                            binaryFactsByHash.delete(oldest);
+                } else if (raw.binary) {
+                    if (raw.cachedSectionHashes) {
+                        const binRec = raw.binary as Record<string, unknown>;
+                        for (const key of BINARY_SECTION_KEYS) {
+                            const h = raw.cachedSectionHashes[key];
+                            const cached = lastBinarySectionByKey[key];
+                            if (h && cached && cached.hash === h) {
+                                binRec[key] = cached.value;
+                            }
                         }
                     }
-                    binaryFactsByHash.set(raw.binaryHash, raw.binary);
+                    if (raw.sectionHashes) {
+                        const binRec = raw.binary as Record<string, unknown>;
+                        for (const key of BINARY_SECTION_KEYS) {
+                            const h = raw.sectionHashes[key];
+                            if (h && binRec[key] !== undefined) {
+                                lastBinarySectionByKey[key] = {
+                                    hash: h,
+                                    value: binRec[key]
+                                };
+                            }
+                        }
+                    }
+                    if (typeof raw.binaryHash === 'string') {
+                        binaryFactsByHash.delete(raw.binaryHash);
+                        if (binaryFactsByHash.size >= BINARY_FACTS_LRU_MAX) {
+                            const oldest = binaryFactsByHash.keys().next().value;
+                            if (oldest !== undefined) {
+                                binaryFactsByHash.delete(oldest);
+                            }
+                        }
+                        binaryFactsByHash.set(raw.binaryHash, raw.binary);
+                    }
                 }
             };
             let lastCheckedMainEditingOutlines: Awaited<
@@ -1848,7 +1903,8 @@ test.describe('cloud collaboration fuzz', () => {
                                 reuseFreshCompile: true,
                                 knownBinaryHashes: Array.from(
                                     binaryFactsByHash.keys()
-                                )
+                                ),
+                                knownSectionHashes: getKnownSectionHashes()
                             }),
                             60000,
                             `${window.name}: reading its compiled font`
@@ -1993,7 +2049,9 @@ test.describe('cloud collaboration fuzz', () => {
                                         checkStateMachines: { expectLinked },
                                         knownBinaryHashes: Array.from(
                                             binaryFactsByHash.keys()
-                                        )
+                                        ),
+                                        knownSectionHashes:
+                                            getKnownSectionHashes()
                                     }),
                                     180000,
                                     `${window.name}: compiling its font fresh & collecting binary facts`
@@ -30470,6 +30528,357 @@ test.describe('cloud collaboration fuzz', () => {
                         summarizeNodes(adjustedEval.contours ?? []).area,
                         'FH-85: adjusted Pen path has non-zero area'
                     ).toBeGreaterThan(0);
+                    // FH-88 (CW-168 + CW-169): closed 4-segment Pen loop with
+                    // seam pen points at both (segmentIndex: 0, t: 0) and
+                    // (segmentIndex: 3, t: 1), plus self-intersecting crossed
+                    // Pen path expanded with remove_overlaps = false vs true.
+                    const closedSeamPayload = JSON.stringify([
+                        {
+                            closed: true,
+                            nodes: [
+                                { x: 100, y: 100, nodetype: 'Line' },
+                                { x: 400, y: 100, nodetype: 'Line' },
+                                { x: 400, y: 400, nodetype: 'Line' },
+                                { x: 100, y: 400, nodetype: 'Line' }
+                            ],
+                            format_specific: {
+                                'com.counterpunch.pen': {
+                                    version: 1,
+                                    defaultWidth: 36,
+                                    segmentCount: 4,
+                                    penPoints: [
+                                        {
+                                            id: 'fh88-seam-0',
+                                            segmentIndex: 0,
+                                            t: 0,
+                                            leftWidth: 24,
+                                            rightWidth: 24,
+                                            angleDeg: 10
+                                        },
+                                        {
+                                            id: 'fh88-seam-1',
+                                            segmentIndex: 3,
+                                            t: 1,
+                                            leftWidth: 24,
+                                            rightWidth: 24,
+                                            angleDeg: 10
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    ]);
+                    const closedSeamContours = JSON.parse(
+                        wasmNode.expand_stroked_paths_json(
+                            closedSeamPayload,
+                            false
+                        )
+                    ) as Array<{
+                        closed?: boolean;
+                        nodes?: Array<{ x: number; y: number }>;
+                    }>;
+                    const closedSeamSummary =
+                        summarizeNodes(closedSeamContours);
+                    expect(
+                        closedSeamContours.filter((c) => c.closed).length,
+                        'FH-88 (CW-168): closed 4-segment Pen loop with seam points produces >= 2 closed contours'
+                    ).toBeGreaterThanOrEqual(2);
+                    expect(
+                        closedSeamSummary.allFinite,
+                        'FH-88 (CW-168): closed seam Pen contours have finite coordinates'
+                    ).toBe(true);
+                    expect(
+                        closedSeamSummary.area,
+                        'FH-88 (CW-168): closed seam Pen contours have non-zero area'
+                    ).toBeGreaterThan(0);
+
+                    const crossedPenPayload = JSON.stringify([
+                        {
+                            closed: false,
+                            nodes: [
+                                { x: 100, y: 100, nodetype: 'Move' },
+                                { x: 420, y: 420, nodetype: 'Line' },
+                                { x: 420, y: 100, nodetype: 'Line' },
+                                { x: 100, y: 420, nodetype: 'Line' }
+                            ],
+                            format_specific: {
+                                'com.counterpunch.pen': {
+                                    version: 1,
+                                    defaultWidth: 44,
+                                    segmentCount: 3,
+                                    penPoints: [
+                                        {
+                                            id: 'fh88-cross-0',
+                                            segmentIndex: 0,
+                                            t: 0,
+                                            leftWidth: 22,
+                                            rightWidth: 22,
+                                            angleDeg: 0
+                                        },
+                                        {
+                                            id: 'fh88-cross-1',
+                                            segmentIndex: 2,
+                                            t: 1,
+                                            leftWidth: 22,
+                                            rightWidth: 22,
+                                            angleDeg: 0
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    ]);
+                    const crossedRaw = JSON.parse(
+                        wasmNode.expand_stroked_paths_json(
+                            crossedPenPayload,
+                            false
+                        )
+                    ) as Array<{
+                        closed?: boolean;
+                        nodes?: Array<{ x: number; y: number }>;
+                    }>;
+                    const crossedUnion = JSON.parse(
+                        wasmNode.expand_stroked_paths_json(
+                            crossedPenPayload,
+                            true
+                        )
+                    ) as Array<{
+                        closed?: boolean;
+                        nodes?: Array<{ x: number; y: number }>;
+                    }>;
+                    const crossedRawSummary = summarizeNodes(crossedRaw);
+                    const crossedUnionSummary = summarizeNodes(crossedUnion);
+                    expect(
+                        crossedUnion.filter((c) => c.closed).length,
+                        'FH-88 (CW-169): self-intersecting Pen path with remove_overlaps=true returns >= 1 closed contour'
+                    ).toBeGreaterThanOrEqual(1);
+                    expect(
+                        crossedUnionSummary.allFinite,
+                        'FH-88 (CW-169): remove_overlaps=true contours have finite coordinates'
+                    ).toBe(true);
+                    const rawNodeCount = crossedRaw.reduce(
+                        (sum, c) => sum + (c.nodes?.length ?? 0),
+                        0
+                    );
+                    const unionNodeCount = crossedUnion.reduce(
+                        (sum, c) => sum + (c.nodes?.length ?? 0),
+                        0
+                    );
+                    expect(
+                        crossedUnion.length !== crossedRaw.length ||
+                            unionNodeCount !== rawNodeCount ||
+                            Math.abs(
+                                crossedUnionSummary.area -
+                                    crossedRawSummary.area
+                            ) > 1,
+                        'FH-88 (CW-169): remove_overlaps=true produces a distinct contour/node summary from false on crossed Pen path'
+                    ).toBe(true);
+                }
+                // FH-87 (CT-85..CT-87 + PM-161): Pen thickness drag read-only
+                // guard, stale selection prune, cancelActivePointerDrag Y.Doc
+                // restore, and reconcile+finishPenEditDrag (0 cloud commits).
+                {
+                    const fh87 = await mainPage.evaluate(async () => {
+                        const w = window as any;
+                        const gc = w.glyphCanvas;
+                        const oe = gc?.outlineEditor;
+                        const bridge = w.patchSyncEngine;
+                        if (!gc || !oe || !bridge) {
+                            return { skipped: true as const };
+                        }
+                        const prevGlyph =
+                            gc.getCurrentGlyphName?.() ?? 'a';
+                        const prevDrawingId =
+                            oe.selectedDrawingId ?? 'M1';
+                        const prevActive = Boolean(oe.active);
+                        const restoreEditor = async () => {
+                            if (prevActive) {
+                                await gc.openGlyphForEditing?.(
+                                    prevGlyph,
+                                    prevDrawingId
+                                );
+                            } else {
+                                oe.exitEditMode?.();
+                            }
+                        };
+                        await gc.openGlyphForEditing?.('n', 'M1');
+                        const syntheticPenEvent = {
+                            clientX: 10,
+                            clientY: 10,
+                            altKey: false,
+                            shiftKey: true,
+                            metaKey: true,
+                            ctrlKey: true
+                        };
+                        const resetHoverMiss = () => {
+                            gc.mouseX = -9999;
+                            gc.mouseY = -9999;
+                        };
+                        try {
+                            // 1. Read-only + stale selection (CT-87 + PM-161)
+                            resetHoverMiss();
+                            oe.selectedPenPointIds = new Set(['0:stale-fh87']);
+                            let roHandled = true;
+                            let roSelectedSize = -1;
+                            let roDragActive = true;
+                            bridge.setReadOnly('FH-87 read-only');
+                            try {
+                                roHandled = Boolean(
+                                    oe.handlePenEditMouseDown(syntheticPenEvent)
+                                );
+                                roSelectedSize =
+                                    oe.selectedPenPointIds?.size ?? -1;
+                                roDragActive =
+                                    oe.activePenThicknessDrag !== null;
+                            } finally {
+                                bridge.setReadOnly(null);
+                            }
+
+                            // 2. Cancel + restoreGlyphsFromYDoc (CT-85)
+                            resetHoverMiss();
+                            const startedCancelDrag = Boolean(
+                                oe.handlePenEditMouseDown(syntheticPenEvent)
+                            );
+                            const nM1Model = w.currentFontModel
+                                ?.findGlyph?.('n')
+                                ?.findDrawingByStationId?.('M1');
+                            const readModelLeftWidth = (): number | null => {
+                                for (const p of nM1Model?.paths ?? []) {
+                                    const pen =
+                                        p?.format_specific?.[
+                                            'com.counterpunch.pen'
+                                        ];
+                                    if (pen?.penPoints?.[0]) {
+                                        return Number(
+                                            pen.penPoints[0].leftWidth
+                                        );
+                                    }
+                                }
+                                return null;
+                            };
+                            const origLeftWidth = readModelLeftWidth();
+                            const dd = oe.getCurrentDrawingDataFromStack?.();
+                            for (const sh of dd?.shapes ?? []) {
+                                const pen =
+                                    sh?.format_specific?.[
+                                        'com.counterpunch.pen'
+                                    ];
+                                if (pen?.penPoints?.[0]) {
+                                    pen.penPoints[0].leftWidth =
+                                        Number(pen.penPoints[0].leftWidth) + 17;
+                                    break;
+                                }
+                            }
+                            if (dd && nM1Model?.syncFromEditorDrawingData) {
+                                nM1Model.syncFromEditorDrawingData(dd);
+                            }
+                            if (oe.activePenThicknessDrag) {
+                                oe.activePenThicknessDrag.moved = true;
+                            }
+                            oe._penLiveCompileDidSave = true;
+                            oe.cancelActivePointerDrag();
+                            const cancelDragNull =
+                                oe.activePenThicknessDrag === null;
+                            const cancelBusy = Boolean(
+                                oe.isDragLifecycleBusy?.()
+                            );
+                            const restoredLeftWidth = readModelLeftWidth();
+
+                            // 3. Reconcile + finishPenEditDrag (CT-86)
+                            resetHoverMiss();
+                            const startedFinishDrag = Boolean(
+                                oe.handlePenEditMouseDown(syntheticPenEvent)
+                            );
+                            if (oe.activePenThicknessDrag) {
+                                oe.activePenThicknessDrag.moved = false;
+                            }
+                            oe.pendingRemoteRefreshAfterDrag = true;
+                            oe._reconcilePendingRemoteDrawingFieldsBeforeDragSave?.(
+                                oe.getCurrentDrawingDataFromStack?.(),
+                                nM1Model
+                            );
+                            await oe.finishPenEditDrag();
+                            const finishDragNull =
+                                oe.activePenThicknessDrag === null;
+                            const finishPendingRemote = Boolean(
+                                oe.pendingRemoteRefreshAfterDrag
+                            );
+
+                            await restoreEditor();
+                            const exitSelectedSize =
+                                oe.selectedPenPointIds?.size ?? -1;
+
+                            return {
+                                skipped: false as const,
+                                roHandled,
+                                roSelectedSize,
+                                roDragActive,
+                                startedCancelDrag,
+                                origLeftWidth,
+                                restoredLeftWidth,
+                                cancelDragNull,
+                                cancelBusy,
+                                startedFinishDrag,
+                                finishDragNull,
+                                finishPendingRemote,
+                                exitSelectedSize
+                            };
+                        } catch (err) {
+                            bridge.setReadOnly(null);
+                            await restoreEditor().catch(() => {});
+                            throw err;
+                        }
+                    });
+                    expect(
+                        fh87.skipped,
+                        'FH-87: OutlineEditor and bridge must be available on M'
+                    ).toBe(false);
+                    if (!fh87.skipped) {
+                        expect(
+                            {
+                                roHandled: fh87.roHandled,
+                                roSelectedSize: fh87.roSelectedSize,
+                                roDragActive: fh87.roDragActive
+                            },
+                            'FH-87 (CT-87 + PM-161): read-only Pen mousedown returns false, prunes stale selection, and leaves activePenThicknessDrag null'
+                        ).toEqual({
+                            roHandled: false,
+                            roSelectedSize: 0,
+                            roDragActive: false
+                        });
+                        expect(
+                            fh87.startedCancelDrag,
+                            'FH-87 (CT-85): writable Pen thickness drag starts'
+                        ).toBe(true);
+                        expect(
+                            {
+                                cancelDragNull: fh87.cancelDragNull,
+                                cancelBusy: fh87.cancelBusy,
+                                restoredLeftWidth: fh87.restoredLeftWidth
+                            },
+                            'FH-87 (CT-85): cancelActivePointerDrag clears activePenThicknessDrag, clears busy state, and restores live model leftWidth from Y.Doc'
+                        ).toEqual({
+                            cancelDragNull: true,
+                            cancelBusy: false,
+                            restoredLeftWidth: fh87.origLeftWidth
+                        });
+                        expect(
+                            fh87.startedFinishDrag,
+                            'FH-87 (CT-86): second writable Pen thickness drag starts'
+                        ).toBe(true);
+                        expect(
+                            {
+                                finishDragNull: fh87.finishDragNull,
+                                finishPendingRemote: fh87.finishPendingRemote,
+                                exitSelectedSize: fh87.exitSelectedSize
+                            },
+                            'FH-87 (CT-86): reconcile + finishPenEditDrag clears activePenThicknessDrag and pendingRemoteRefreshAfterDrag, and exiting clears selectedPenPointIds'
+                        ).toEqual({
+                            finishDragNull: true,
+                            finishPendingRemote: false,
+                            exitSelectedSize: 0
+                        });
+                    }
                 }
                 // O2 expands strokes on m/M1, waits for M to observe it, then undoes; M removes the temporary stroked paths.
                 const o2LivePage = windows[2].page;
@@ -31499,6 +31908,23 @@ test.describe('cloud collaboration fuzz', () => {
                                     pp.appendNode(120, 20, 'Line');
                                     pp.appendNode(120, 120, 'Line');
                                     pp.appendNode(20, 120, 'Line');
+                                    // FH-86 (CW-166): open 2-node Pen skeleton
+                                    // path on unexported component m.cw152_part.
+                                    const penSkel = pd.addPath(false);
+                                    penSkel.appendNode(40, 160, 'Move');
+                                    penSkel.appendNode(160, 160, 'Line');
+                                    const partPenData = {
+                                        version: 1,
+                                        defaultWidth: 24,
+                                        segmentCount: 1,
+                                        penPoints: []
+                                    };
+                                    penSkel.format_specific = {
+                                        'com.counterpunch.pen': partPenData,
+                                        'com.schriftgestalt.Glyphs.attr': {
+                                            'com.counterpunch.pen': partPenData
+                                        }
+                                    };
                                 }
                                 const d = g?.findDrawingByStationId?.(stId);
                                 if (d) {
@@ -31533,6 +31959,23 @@ test.describe('cloud collaboration fuzz', () => {
                                 const pd = part?.findDrawingByStationId?.(stId);
                                 const nd = pd?.paths?.[0]?.nodes?.[1];
                                 if (nd) nd.x = (nd.x ?? 120) + 60;
+                                // FH-86 (CW-166): bump Pen defaultWidth 24 -> 64
+                                // on unexported component m.cw152_part.
+                                const penPath = pd?.paths?.[1];
+                                if (penPath) {
+                                    const updatedPen = {
+                                        version: 1,
+                                        defaultWidth: 64,
+                                        segmentCount: 1,
+                                        penPoints: []
+                                    };
+                                    penPath.format_specific = {
+                                        'com.counterpunch.pen': updatedPen,
+                                        'com.schriftgestalt.Glyphs.attr': {
+                                            'com.counterpunch.pen': updatedPen
+                                        }
+                                    };
+                                }
                             }
                         } finally {
                             bridge.endTransaction();
@@ -31601,6 +32044,8 @@ test.describe('cloud collaboration fuzz', () => {
                         }
                         await recompileAndApply();
                         const afterDanglingComp = shapeM();
+                        const outlineAfterDanglingComp =
+                            readGlyphOutline('m.cw144');
                         const compileErrorAfterDanglingComp =
                             w.fontManager?.lastEditingCompileError ?? null;
                         const isLatchedAfterDanglingComp =
@@ -31632,6 +32077,7 @@ test.describe('cloud collaboration fuzz', () => {
                             compileErrorAfterUnexport,
                             afterReexport,
                             afterDanglingComp,
+                            outlineAfterDanglingComp,
                             compileErrorAfterDanglingComp,
                             isLatchedAfterDanglingComp
                         };
@@ -31645,8 +32091,16 @@ test.describe('cloud collaboration fuzz', () => {
                         'FH-72 (CW-144): adding `m.cw144` invalidates GSUB closure graph and shapes `m` with ss01=1 to `m.cw144`'
                     ).toBe('m.cw144');
                     expect(
+                        fh72Result.outlineBeforePartMutate.length,
+                        'FH-86 (CW-166): m.cw144 compiled outline before Pen part mutation is non-empty'
+                    ).toBeGreaterThan(0);
+                    expect(
+                        fh72Result.outlineAfterPartMutate.length,
+                        'FH-86 (CW-166): m.cw144 compiled outline after Pen part mutation is non-empty'
+                    ).toBeGreaterThan(0);
+                    expect(
                         fh72Result.outlineAfterPartMutate,
-                        'FH-78 (CW-152): mutating unexported m.cw152_part updates compiled outline of composite m.cw144 in unified mode'
+                        'FH-78 / FH-86 (CW-152 / CW-166): mutating unexported m.cw152_part (including Pen defaultWidth 24 -> 64) updates compiled outline of composite m.cw144 in unified mode'
                     ).not.toBe(fh72Result.outlineBeforePartMutate);
                     expect(
                         fh72Result.afterUnexport,
@@ -31672,6 +32126,10 @@ test.describe('cloud collaboration fuzz', () => {
                         fh72Result.afterDanglingComp,
                         'FH-83 (CW-165): dangling component on m.cw144 still shapes `m` with ss01=1 to `m.cw144`'
                     ).toBe('m.cw144');
+                    expect(
+                        fh72Result.outlineAfterDanglingComp,
+                        'FH-86 (CW-167): dangling component on m.cw144 preserves exact compiled outline from before dangling component'
+                    ).toBe(fh72Result.outlineAfterPartMutate);
                 }
 
                 // Author-only undo on feature:ss01:1: M edits ss01, O2 edits
