@@ -31541,7 +31541,7 @@ test.describe('cloud collaboration fuzz', () => {
                                     {
                                         id: 'fh85-adj',
                                         segmentIndex: 0,
-                                        t: 0.5,
+                                        t: 0,
                                         leftWidth: diagAdjusted.leftWidth,
                                         rightWidth: diagAdjusted.rightWidth,
                                         angleDeg: diagAdjusted.angleDeg
