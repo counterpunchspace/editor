@@ -1,3 +1,4 @@
+import { isRecord } from '../type-guards';
 /**
  * Loader and types for the pre-built language catalog (Hyperglot characters,
  * CLDR >=10% countries/regions, Google Fonts speaker counts) and OFL preview
@@ -35,10 +36,6 @@ export interface PreviewGlyph {
 export interface LanguagesPreviews {
     glyphs: Record<string, PreviewGlyph>;
     connSvg: Record<string, string>;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function parseCatalog(raw: unknown): LanguagesCatalog {

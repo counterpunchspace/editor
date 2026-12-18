@@ -1,3 +1,4 @@
+import { isRecord } from '../type-guards';
 /**
  * Counterpunch native JSON clipboard converter
  * (Glyphs "Copy to Counterpunch" script and Counterpunch copy).
@@ -556,10 +557,6 @@ function optionalFormatSpecific(
 ): { format_specific: ClipboardFormatSpecific } | Record<string, never> {
     const parsed = parseFormatSpecific(value);
     return parsed !== undefined ? { format_specific: parsed } : {};
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
 function parseFormatSpecific(

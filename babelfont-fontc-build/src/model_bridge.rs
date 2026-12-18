@@ -2241,6 +2241,22 @@ pub fn yrs_map_from_ydrawing(
     })
 }
 
+/// CW-214 / PM-199: Read a drawing `YrsMap` into flat Babelfont drawing JSON
+/// omitting `format_specific` (for lightweight fingerprint/geometry reads).
+#[wasm_bindgen]
+pub fn yrs_map_drawing_to_json_without_fs(
+    doc_handle: u32,
+    map_handle: u32,
+) -> Result<String, JsValue> {
+    with_yrs_map(doc_handle, map_handle, |txn, m| {
+        let mut traces = Vec::new();
+        let (val, _fs_ymap, _has_fs) =
+            counterpunch_core::ydoc_read::from_ydrawing_map_without_fs(txn, m, None, &mut traces)
+                .map_err(|e| JsValue::from_str(&e.prefixed()))?;
+        to_json_js(&val)
+    })
+}
+
 /// Read a `font` root `YrsMap` back into full Babelfont Font JSON (`yDocToJson`).
 #[wasm_bindgen]
 pub fn yrs_font_map_to_json(handle: u32, font_map_id: u32) -> Result<String, JsValue> {
@@ -2341,20 +2357,15 @@ struct YrsDocEntry {
     texts: YrsRefTable<yrs::TextRef>,
     next_ref_id: u32,
     txn_depth: u32,
-    /// CW-203: When a doc has no preexisting deletions at `begin_txn`, snapshot
-    /// `before_sv` and encode directly via `encode_state_as_update_v1_presized`
-    /// at `end_txn` (zero `observe_update_v1` / `Vec<Vec<u8>>` / `Update::merge`).
-    txn_before_sv: Option<yrs::StateVector>,
-    recorded_updates: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
-    update_sub: Option<yrs::Subscription>,
+    /// CW-211: Snapshot `(state_map, delete_set)` taken at `yrs_doc_begin_txn`
+    /// so `yrs_doc_end_txn` encodes the exact transaction delta directly via
+    /// `encode_txn_delta_v1_presized` (zero `observe_update_v1`, zero chunk buffering).
+    txn_before_snap: Option<yrs::Snapshot>,
     last_sync_revisions: Vec<String>,
 }
 
 impl YrsDocEntry {
     fn new(doc: yrs::Doc) -> Self {
-        // CW-43 / CW-203: Do NOT permanently register `doc.observe_update_v1` here;
-        // attach it lazily in `yrs_doc_begin_txn` only when preexisting deletions
-        // prevent the direct `before_sv` diff fast path.
         Self {
             doc,
             maps: YrsRefTable::new(),
@@ -2362,9 +2373,7 @@ impl YrsDocEntry {
             texts: YrsRefTable::new(),
             next_ref_id: 1,
             txn_depth: 0,
-            txn_before_sv: None,
-            recorded_updates: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-            update_sub: None,
+            txn_before_snap: None,
             last_sync_revisions: Vec::new(),
         }
     }
@@ -2702,6 +2711,37 @@ pub fn yrs_doc_has_deleted_map_key(handle: u32, root_name: &str, key: &str) -> b
     })
 }
 
+/// CW-216: Publish `DOC_STORE[doc_handle].glyphs[glyph_idx]` into `SHARED_ACTIVE_FONT`
+/// (releasing `DOC_STORE` borrow before `ArcSwapOption::rcu` to preserve non-nested lock scopes).
+fn publish_doc_glyph_to_shared_active_font(doc_handle: u32, glyph_idx: usize) -> bool {
+    let arc_rev = DOC_STORE.with(|cell| {
+        let borrow = cell.borrow();
+        let doc = borrow.get(doc_handle)?;
+        let g_arc = doc.glyphs.get(glyph_idx)?.to_babelfont_glyph_arc()?;
+        Some((g_arc, doc.revision))
+    });
+    if let Some((g_arc, rev)) = arc_rev {
+        merge_glyph_arcs_into_shared_active_font(&[g_arc], false, rev);
+        true
+    } else {
+        false
+    }
+}
+
+/// CW-216: String-error variant of `with_yrs_doc` for internal helpers.
+fn with_yrs_doc_str<R>(
+    yrs_handle: u32,
+    f: impl FnOnce(&yrs::Doc) -> Result<R, String>,
+) -> Result<R, String> {
+    YRS_DOC_ARENA.with(|arena| {
+        let borrow = arena.borrow();
+        let entry = borrow
+            .get(&yrs_handle)
+            .ok_or_else(|| format!("Invalid YrsDoc handle: {yrs_handle}"))?;
+        f(&entry.doc)
+    })
+}
+
 fn with_yrs_glyph_map<R>(
     yrs_handle: u32,
     f: impl FnOnce(&yrs::Transaction<'_>, &yrs::MapRef) -> Result<R, JsValue>,
@@ -2739,21 +2779,11 @@ pub fn yrs_glyph_doc_to_rust_doc(
     // double-clone!).
     let unified = SHARED_MEMORY_UNIFIED_MODE.load(Ordering::Relaxed);
     let published_pre_strip = if unified {
-        let stripped_arc_rev = DOC_STORE.with(|cell| {
-            let mut borrow = cell.borrow_mut();
-            let doc = borrow.get_mut(doc_handle)?;
-            if !doc.strip_glyph_non_compile_format_specific(glyph_idx) {
-                return None;
-            }
-            let g_arc = doc.glyphs.get(glyph_idx)?.to_babelfont_glyph_arc()?;
-            Some((g_arc, doc.revision))
-        });
-        if let Some((g_arc, rev)) = stripped_arc_rev {
-            merge_glyph_arcs_into_shared_active_font(&[g_arc], false, rev);
-            true
-        } else {
-            false
-        }
+        let stripped = with_doc_mut(doc_handle, |doc| {
+            doc.strip_glyph_non_compile_format_specific(glyph_idx)
+        })
+        .unwrap_or(false);
+        stripped && publish_doc_glyph_to_shared_active_font(doc_handle, glyph_idx)
     } else {
         false
     };
@@ -2819,15 +2849,7 @@ pub fn yrs_glyph_doc_to_rust_doc(
     // CW-158: Always publish the final complete `Arc<Glyph>` into `SHARED_ACTIVE_FONT`
     // whenever we pre-stripped (or when Phase 2 attached format_specific in unified mode).
     if unified && (published_pre_strip || needs_phase2) {
-        let final_arc_rev = DOC_STORE.with(|cell| {
-            let borrow = cell.borrow();
-            let doc = borrow.get(doc_handle)?;
-            let g_arc = doc.glyphs.get(glyph_idx)?.to_babelfont_glyph_arc()?;
-            Some((g_arc, doc.revision))
-        });
-        if let Some((g_arc, rev)) = final_arc_rev {
-            merge_glyph_arcs_into_shared_active_font(&[g_arc], false, rev);
-        }
+        publish_doc_glyph_to_shared_active_font(doc_handle, glyph_idx);
     }
     Ok(true)
 }
@@ -2845,13 +2867,9 @@ fn yrs_drawing_to_rust_doc_str(
 ) -> Result<bool, String> {
     // Step 1 (CW-97): Decode and validate the small non-`format_specific` drawing
     // fields + `stored_id == drawing_id` BEFORE touching DOC_STORE.
-    let decoded = YRS_DOC_ARENA.with(|arena| -> Result<_, String> {
-        let borrow = arena.borrow();
-        let entry = borrow
-            .get(&yrs_handle)
-            .ok_or_else(|| format!("Invalid YrsDoc handle: {yrs_handle}"))?;
-        let glyph_map = entry.doc.get_or_insert_map("glyph");
-        let txn = entry.doc.transact();
+    let decoded = with_yrs_doc_str(yrs_handle, |doc| {
+        let glyph_map = doc.get_or_insert_map("glyph");
+        let txn = doc.transact();
         let Some(yrs::types::Value::YMap(layers_map)) = glyph_map.get(&txn, "layers") else {
             return Ok(None);
         };
@@ -2891,34 +2909,20 @@ fn yrs_drawing_to_rust_doc_str(
     // old layer (NEVER install `Layer::default()` into `SHARED_ACTIVE_FONT`) so old multi-MB
     // non-compile `format_specific` drops before reading `fs_ymap` with zero torn reads.
     let unified = SHARED_MEMORY_UNIFIED_MODE.load(Ordering::Relaxed);
-    let Some((prev_rev, layer_idx, stripped_arc_rev)) = DOC_STORE.with(|cell| {
-        let mut borrow = cell.borrow_mut();
-        let doc = borrow.get_mut(doc_handle)?;
-        let (prev_rev, layer_idx, stripped_any) =
-            doc.prepare_glyph_layer_replace_preserving_compile_keys(glyph_idx, drawing_id)?;
-        let stripped = if unified && stripped_any && fs_ymap.is_some() {
-            doc.glyphs
-                .get(glyph_idx)
-                .and_then(|s| s.to_babelfont_glyph_arc())
-                .map(|a| (a, doc.revision))
-        } else {
-            None
-        };
-        Some((prev_rev, layer_idx, stripped))
-    }) else {
+    let Some((prev_rev, layer_idx, stripped_any)) = with_doc_mut(doc_handle, |doc| {
+        doc.prepare_glyph_layer_replace_preserving_compile_keys(glyph_idx, drawing_id)
+    })
+    .flatten() else {
         return Ok(false);
     };
-    let published_stripped = stripped_arc_rev.is_some();
-    if let Some((g_arc, rev)) = stripped_arc_rev {
-        merge_glyph_arcs_into_shared_active_font(&[g_arc], false, rev);
-    }
+    let published_stripped = if unified && stripped_any && fs_ymap.is_some() {
+        publish_doc_glyph_to_shared_active_font(doc_handle, glyph_idx)
+    } else {
+        false
+    };
     let layer_fs = if let Some(fs_map) = fs_ymap {
-        YRS_DOC_ARENA.with(|arena| -> Result<_, String> {
-            let borrow = arena.borrow();
-            let entry = borrow
-                .get(&yrs_handle)
-                .ok_or_else(|| format!("Invalid YrsDoc handle: {yrs_handle}"))?;
-            let txn = entry.doc.transact();
+        with_yrs_doc_str(yrs_handle, |doc| {
+            let txn = doc.transact();
             Ok(Some(
                 counterpunch_core::ydoc_read::from_ymap_to_format_specific(&txn, &fs_map),
             ))
@@ -2926,33 +2930,21 @@ fn yrs_drawing_to_rust_doc_str(
     } else {
         None
     };
-    let (ok, final_arc_rev) = DOC_STORE.with(|cell| {
-        let mut borrow = cell.borrow_mut();
-        let Some(doc) = borrow.get_mut(doc_handle) else {
-            return (false, None);
-        };
-        let ok = doc.finish_glyph_layer_replace(
+    let ok = with_doc_mut(doc_handle, |doc| {
+        doc.finish_glyph_layer_replace(
             glyph_idx,
             layer_idx,
             prev_rev,
             layer_val,
             layer_fs,
             has_layer_fs,
-        );
-        // CW-158: ALWAYS publish the final `Arc<Glyph>` whenever we published the stripped
-        // glyph (regardless of `has_layer_fs`) so `SHARED_ACTIVE_FONT` never stays stripped.
-        let final_arc = if ok && unified && published_stripped {
-            doc.glyphs
-                .get(glyph_idx)
-                .and_then(|s| s.to_babelfont_glyph_arc())
-                .map(|a| (a, doc.revision))
-        } else {
-            None
-        };
-        (ok, final_arc)
-    });
-    if let Some((g_arc, rev)) = final_arc_rev {
-        merge_glyph_arcs_into_shared_active_font(&[g_arc], false, rev);
+        )
+    })
+    .unwrap_or(false);
+    // CW-158: ALWAYS publish the final `Arc<Glyph>` whenever we published the stripped
+    // glyph (regardless of `has_layer_fs`) so `SHARED_ACTIVE_FONT` never stays stripped.
+    if ok && unified && published_stripped {
+        publish_doc_glyph_to_shared_active_font(doc_handle, glyph_idx);
     }
     Ok(ok)
 }
@@ -3026,35 +3018,11 @@ pub fn yrs_doc_begin_txn(handle: u32) -> Result<(), JsValue> {
     use yrs::{ReadTxn, Transact};
     with_yrs_entry_mut(handle, |entry| {
         if entry.txn_depth == 0 {
-            if let Ok(mut buf) = entry.recorded_updates.lock() {
-                buf.clear();
-            }
-            // CW-203: When the doc has no preexisting deletions, snapshotting
-            // `before_sv` lets `yrs_doc_end_txn` encode the exact delta directly
-            // with `encode_state_as_update_v1_presized` (0 observer allocations,
-            // 0 `Vec<Vec<u8>>` chunks, 0 `Update::merge_updates`).
-            let (before_sv, has_preexisting_deletions) = {
-                let txn = entry.doc.transact();
-                let snap = txn.snapshot();
-                (snap.state_map, !snap.delete_set.is_empty())
-            };
-            if !has_preexisting_deletions {
-                entry.txn_before_sv = Some(before_sv);
-                entry.update_sub = None;
-            } else {
-                entry.txn_before_sv = None;
-                let rec_buf = entry.recorded_updates.clone();
-                entry.update_sub = entry
-                    .doc
-                    .observe_update_v1(move |_txn, event| {
-                        if !event.update.is_empty() {
-                            if let Ok(mut buf) = rec_buf.lock() {
-                                buf.push(event.update.clone());
-                            }
-                        }
-                    })
-                    .ok();
-            }
+            // CW-211: Snapshot `(state_map, delete_set)` once on entry so
+            // `yrs_doc_end_txn` encodes the exact delta (including on docs with
+            // preexisting deletions) via `encode_txn_delta_v1_presized` with
+            // zero `observe_update_v1` registration and zero chunk buffering.
+            entry.txn_before_snap = Some(entry.doc.transact().snapshot());
         }
         entry.txn_depth = entry.txn_depth.saturating_add(1);
         Ok(())
@@ -3063,7 +3031,7 @@ pub fn yrs_doc_begin_txn(handle: u32) -> Result<(), JsValue> {
 
 #[wasm_bindgen]
 pub fn yrs_doc_end_txn(handle: u32) -> Result<Vec<u8>, JsValue> {
-    use yrs::{ReadTxn, Transact};
+    use yrs::Transact;
     with_yrs_entry_mut(handle, |entry| {
         if entry.txn_depth > 0 {
             entry.txn_depth -= 1;
@@ -3071,41 +3039,14 @@ pub fn yrs_doc_end_txn(handle: u32) -> Result<Vec<u8>, JsValue> {
         if entry.txn_depth > 0 {
             return Ok(Vec::new());
         }
-        entry.update_sub = None;
-        if let Some(before_sv) = entry.txn_before_sv.take() {
-            let txn = entry.doc.transact();
-            if txn.state_vector() == before_sv && txn.snapshot().delete_set.is_empty() {
-                return Ok(Vec::new());
-            }
-            return Ok(
-                counterpunch_core::yjs_utils::encode_state_as_update_v1_presized(&txn, &before_sv),
-            );
-        }
-        let chunks: Vec<Vec<u8>> = match entry.recorded_updates.lock() {
-            Ok(mut buf) => {
-                let taken = std::mem::take(&mut *buf);
-                buf.shrink_to_fit();
-                taken
-            }
-            Err(_) => Vec::new(),
-        };
-        if chunks.is_empty() {
+        let Some(before_snap) = entry.txn_before_snap.take() else {
             return Ok(Vec::new());
-        }
-        if chunks.len() == 1 {
-            return Ok(chunks.into_iter().next().unwrap());
-        }
-        // CW-181 / CW-193: Decode and drop each raw `Vec<u8>` chunk immediately before
-        // decoding the next one, then pre-size encode the merged update.
-        use yrs::updates::decoder::Decode;
-        let mut decoded = Vec::with_capacity(chunks.len());
-        for buf in chunks {
-            let u = yrs::Update::decode_v1(&buf).map_err(err_to_js)?;
-            drop(buf);
-            decoded.push(u);
-        }
-        let merged = yrs::Update::merge_updates(decoded);
-        Ok(counterpunch_core::yjs_utils::encode_update_v1_presized(&merged))
+        };
+        let txn = entry.doc.transact();
+        Ok(counterpunch_core::yjs_utils::encode_txn_delta_v1_presized(
+            &txn,
+            &before_snap,
+        ))
     })
 }
 
@@ -3972,39 +3913,51 @@ pub fn yrs_map_set_path(
 }
 
 #[wasm_bindgen]
-pub fn ydoc_drawing_to_prelim_json(drawing_json: &str) -> Result<String, JsValue> {
-    let val: serde_json::Value = serde_json::from_str(drawing_json).map_err(err_to_js)?;
+pub fn ydoc_drawing_to_prelim_json(drawing_json: String) -> Result<String, JsValue> {
+    let val: serde_json::Value = serde_json::from_str(&drawing_json).map_err(err_to_js)?;
+    drop(drawing_json);
     let out = counterpunch_core::ydoc_path::drawing_json_to_prelim_json(&val).map_err(err_to_js)?;
+    drop(val);
     serde_json::to_string(&out).map_err(err_to_js)
 }
 
 #[wasm_bindgen]
-pub fn ydoc_value_to_prelim_json(value_json: &str) -> Result<String, JsValue> {
-    let val: serde_json::Value = serde_json::from_str(value_json).map_err(err_to_js)?;
+pub fn ydoc_value_to_prelim_json(value_json: String) -> Result<String, JsValue> {
+    let val: serde_json::Value = serde_json::from_str(&value_json).map_err(err_to_js)?;
+    drop(value_json);
     let out = counterpunch_core::ydoc_path::value_to_prelim_json(&val).map_err(err_to_js)?;
+    drop(val);
     serde_json::to_string(&out).map_err(err_to_js)
 }
 
 #[wasm_bindgen]
 pub fn ydoc_build_drawing_diff_delta(
-    drawing_json: &str,
+    drawing_json: String,
     base_json: Option<String>,
     drawing_id: &str,
     preserve_omitted: bool,
     include_old: bool,
 ) -> Result<Option<String>, JsValue> {
-    let drawing: serde_json::Value = serde_json::from_str(drawing_json).map_err(err_to_js)?;
+    let drawing: serde_json::Value = serde_json::from_str(&drawing_json).map_err(err_to_js)?;
+    drop(drawing_json);
     let base: Option<serde_json::Value> = match base_json {
-        Some(s) if !s.is_empty() => Some(serde_json::from_str(&s).map_err(err_to_js)?),
+        Some(s) if !s.is_empty() => {
+            let v = serde_json::from_str(&s).map_err(err_to_js)?;
+            drop(s);
+            Some(v)
+        }
         _ => None,
     };
-    match counterpunch_core::ydoc_path::build_drawing_diff_delta(
+    let delta = counterpunch_core::ydoc_path::build_drawing_diff_delta(
         &drawing,
         base.as_ref(),
         drawing_id,
         preserve_omitted,
         include_old,
-    ) {
+    );
+    drop(drawing);
+    drop(base);
+    match delta {
         Some(out) => Ok(Some(serde_json::to_string(&out).map_err(err_to_js)?)),
         None => Ok(None),
     }
@@ -4202,24 +4155,19 @@ mod ct4_yrs_ref_tests {
         let handle = yrs_doc_create(Some(4300.0), false);
         let map_id = yrs_doc_get_map_ref(handle, "root").expect("root map");
 
-        // Outside begin_txn: no update_sub registered, edits record nothing.
+        // Outside begin_txn: no txn_before_snap captured.
         YRS_DOC_ARENA.with(|arena| {
             let borrow = arena.borrow();
             let entry = borrow.get(&handle).expect("doc exists");
-            assert!(entry.update_sub.is_none());
+            assert!(entry.txn_before_snap.is_none());
         });
         yrs_map_set_json(handle, map_id, "outside", "1".to_string()).expect("set outside");
-        YRS_DOC_ARENA.with(|arena| {
-            let borrow = arena.borrow();
-            let entry = borrow.get(&handle).expect("doc exists");
-            assert!(entry.recorded_updates.lock().unwrap().is_empty());
-        });
 
         // Capture pre-txn state (contains "outside" at clock 0) so replay has
         // the causal predecessor before replaying the nested-txn delta.
         let pre_txn_state = yrs_doc_encode_state_v1(handle).expect("pre_txn_state");
 
-        // Nested begin_txn / end_txn: inner end_txn returns empty, outer returns merged update and drops subscription.
+        // Nested begin_txn / end_txn: inner end_txn returns empty, outer returns merged update and drops snapshot.
         yrs_doc_begin_txn(handle).expect("outer begin");
         yrs_map_set_json(handle, map_id, "a", "10".to_string()).expect("set a");
         yrs_doc_begin_txn(handle).expect("inner begin");
@@ -4232,7 +4180,7 @@ mod ct4_yrs_ref_tests {
         YRS_DOC_ARENA.with(|arena| {
             let borrow = arena.borrow();
             let entry = borrow.get(&handle).expect("doc exists");
-            assert!(entry.update_sub.is_none(), "CW-43: update_sub must be dropped when txn_depth == 0");
+            assert!(entry.txn_before_snap.is_none(), "CW-211: txn_before_snap must be cleared when txn_depth == 0");
             assert_eq!(entry.txn_depth, 0);
         });
 
@@ -4409,45 +4357,45 @@ mod ct4_yrs_ref_tests {
     }
 
     #[test]
-    fn cw203_txn_diff_fast_path_and_preexisting_deletion_fallback_parity() {
+    fn cw203_and_cw211_txn_snapshot_delta_handles_inserts_deletes_and_preexisting_deletions() {
         use yrs::updates::decoder::Decode;
-        // 1. Fresh doc (no preexisting deletions) uses direct `before_sv` fast path (no update_sub).
+        // 1. Fresh doc uses direct snapshot delta encoding.
         let h = yrs_doc_create(Some(20301.0), false);
         let root = yrs_doc_get_map_ref(h, "root").unwrap();
         yrs_doc_begin_txn(h).unwrap();
         YRS_DOC_ARENA.with(|arena| {
             let b = arena.borrow();
             let e = b.get(&h).unwrap();
-            assert!(e.txn_before_sv.is_some(), "CW-203: fresh doc must take direct diff fast path");
-            assert!(e.update_sub.is_none(), "CW-203: fast path must not register observe_update_v1");
+            assert!(e.txn_before_snap.is_some(), "CW-211: txn_before_snap must be captured");
         });
         yrs_map_set_json(h, root, "x", "1".to_string()).unwrap();
         yrs_map_set_json(h, root, "y", "2".to_string()).unwrap();
         let u1 = yrs_doc_end_txn(h).unwrap();
         assert!(!u1.is_empty());
 
-        // No-op txn on fresh doc returns empty Vec.
+        // No-op txn returns empty Vec.
         yrs_doc_begin_txn(h).unwrap();
         let empty = yrs_doc_end_txn(h).unwrap();
-        assert!(empty.is_empty(), "CW-203: no-op txn must return empty update");
+        assert!(empty.is_empty(), "CW-211: no-op txn must return empty update");
 
-        // 2. Delete inside txn on fresh doc captures the deletion; subsequent txn sees
-        // preexisting deletions and falls back to `observe_update_v1` without re-emitting old deletes.
+        // 2. Delete inside txn captures ONLY the new deletion.
         yrs_doc_begin_txn(h).unwrap();
         yrs_map_delete(h, root, "x").unwrap();
         let u2 = yrs_doc_end_txn(h).unwrap();
         assert!(!u2.is_empty());
 
+        // 3. Subsequent insert-only txn on a doc with preexisting deletions must NOT
+        // re-emit the old deletion of "x" in its delete set!
         yrs_doc_begin_txn(h).unwrap();
-        YRS_DOC_ARENA.with(|arena| {
-            let b = arena.borrow();
-            let e = b.get(&h).unwrap();
-            assert!(e.txn_before_sv.is_none(), "CW-203: doc with preexisting deletions must use fallback");
-            assert!(e.update_sub.is_some(), "CW-203: fallback must attach observe_update_v1");
-        });
         yrs_map_set_json(h, root, "z", "3".to_string()).unwrap();
         let u3 = yrs_doc_end_txn(h).unwrap();
         assert!(!u3.is_empty());
+        let u3_info = counterpunch_core::yjs_utils::inspect_update_v1(&u3).unwrap();
+        assert!(
+            u3_info.delete_ranges.is_empty(),
+            "CW-211: insert-only txn on doc with preexisting deletions must have empty delete_ranges, got {:?}",
+            u3_info.delete_ranges
+        );
 
         // Replay u1 -> u2 -> u3 on a fresh receiver and verify exact final state!
         let receiver = yrs::Doc::new();

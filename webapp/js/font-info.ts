@@ -1481,9 +1481,31 @@ class FontInfoManager {
             )
                 this.forceRefreshVisibleStationsContent();
         });
-        window.addEventListener('fontModelSync', () =>
-            this.onFontModelSynced()
+        window.addEventListener('fontModelSync', (event) =>
+            this.onFontModelSynced(event)
         );
+        if (
+            typeof document !== 'undefined' &&
+            typeof MutationObserver !== 'undefined'
+        ) {
+            const fontInfoView = document.getElementById('view-fontinfo');
+            if (fontInfoView) {
+                this.fontInfoVisibilityObserver?.disconnect();
+                this.fontInfoVisibilityObserver = new MutationObserver(() => {
+                    if (
+                        this.pendingHiddenFontModelSync &&
+                        !this.isFontInfoHidden()
+                    ) {
+                        this.pendingHiddenFontModelSync = false;
+                        this.onFontModelSynced();
+                    }
+                });
+                this.fontInfoVisibilityObserver.observe(fontInfoView, {
+                    attributes: true,
+                    attributeFilter: ['class', 'style']
+                });
+            }
+        }
         window.addEventListener('generatedFeaturesChanged', () => {
             this.pendingGeneratedFeatureReveal = true;
             this.onFontModelSynced();
@@ -2057,108 +2079,75 @@ class FontInfoManager {
     }
     private applyFeaturesSearch() {
         if (!this.featuresTab) return;
-        // Get the three list containers
         const prefixesList = document.getElementById('prefixes-list');
         const classesList = document.getElementById('classes-list');
         const featuresList = document.getElementById('features-list');
-        // Track visibility of sections
-        let hasVisiblePrefixes = false;
-        let hasVisibleClasses = false;
-        let hasVisibleFeatures = false;
-        // Filter prefixes
-        if (prefixesList) {
-            this.prefixListItems.forEach((element, key) => {
-                let visible = true;
-                if (this.searchTerms.length > 0) {
-                    const codeData = this.prefixCodeData.get(key);
-                    const searchText = (
-                        key +
-                        ' ' +
-                        (codeData || '')
-                    ).toLowerCase();
-                    visible = this.searchTerms.every((term) =>
-                        searchText.includes(term)
-                    );
-                }
-                element.style.display = visible ? '' : 'none';
-                if (visible) hasVisiblePrefixes = true;
-            });
-        }
-        // Helper function to check if any search term matches a glyph name
-        const termMatchesGlyph = (glyphName: string): boolean => {
-            const glyphLower = glyphName.toLowerCase();
-            return this.searchTerms.every((term) => glyphLower.includes(term));
+        const hasSearch = this.searchTerms.length > 0;
+        const matchesAllTerms = (text: string): boolean => {
+            const lower = text.toLowerCase();
+            return this.searchTerms.every((term) => lower.includes(term));
         };
-        // Find all classes that contain matching glyphs (recursively)
+        const filterList = <K>(
+            container: HTMLElement | null,
+            items: Map<K, HTMLElement>,
+            predicate: (key: K) => boolean
+        ): boolean => {
+            if (!container) return false;
+            let hasVisible = false;
+            items.forEach((element, key) => {
+                const visible = !hasSearch || predicate(key);
+                element.style.display = visible ? '' : 'none';
+                if (visible) hasVisible = true;
+            });
+            return hasVisible;
+        };
         const matchingClasses = new Set<string>();
-        if (this.searchTerms.length > 0) {
+        if (hasSearch) {
             this.classGlyphMembers.forEach((_, className) => {
-                const allGlyphs = this.getAllGlyphsInClass(className);
-                for (const glyph of allGlyphs) {
-                    if (termMatchesGlyph(glyph)) {
+                for (const glyph of this.getAllGlyphsInClass(className)) {
+                    if (matchesAllTerms(glyph)) {
                         matchingClasses.add(className);
                         break;
                     }
                 }
             });
         }
-        // Filter classes
-        if (classesList) {
-            this.classListItems.forEach((element, key) => {
-                let visible = true;
-                if (this.searchTerms.length > 0) {
-                    const codeData = this.classCodeData.get(key);
-                    // Check: direct match in name/code OR class contains matching glyph
-                    const directMatch = (
-                        key +
-                        ' ' +
-                        (codeData || '')
-                    ).toLowerCase();
-                    const hasDirectMatch = this.searchTerms.every((term) =>
-                        directMatch.includes(term)
-                    );
-                    const hasMatchingGlyph = matchingClasses.has(key);
-                    visible = hasDirectMatch || hasMatchingGlyph;
+        const hasVisiblePrefixes = filterList(
+            prefixesList,
+            this.prefixListItems,
+            (key) => matchesAllTerms(`${key} ${this.prefixCodeData.get(key) || ''}`)
+        );
+        const hasVisibleClasses = filterList(
+            classesList,
+            this.classListItems,
+            (key) =>
+                matchesAllTerms(`${key} ${this.classCodeData.get(key) || ''}`) ||
+                matchingClasses.has(key)
+        );
+        const hasVisibleFeatures = filterList(
+            featuresList,
+            this.featureListItems,
+            (key) => {
+                const codeData = this.featureCodeData.get(key);
+                if (
+                    codeData &&
+                    matchesAllTerms(`${codeData.tag} ${codeData.code || ''}`)
+                ) {
+                    return true;
                 }
-                element.style.display = visible ? '' : 'none';
-                if (visible) hasVisibleClasses = true;
-            });
-        }
-        // Filter features
-        if (featuresList) {
-            this.featureListItems.forEach((element, key) => {
-                let visible = true;
-                if (this.searchTerms.length > 0) {
-                    const codeData = this.featureCodeData.get(key);
-                    const searchText = codeData
-                        ? (
-                              codeData.tag +
-                              ' ' +
-                              (codeData.code || '')
-                          ).toLowerCase()
-                        : '';
-                    // Check: direct match in tag/code OR feature references a matching class
-                    const hasDirectMatch = this.searchTerms.every((term) =>
-                        searchText.includes(term)
-                    );
-                    // Check if feature references any class that contains matching glyphs
-                    let referencesMatchingClass = false;
-                    if (codeData?.code) {
-                        for (const className of matchingClasses) {
-                            const classRef = '@' + className;
-                            if (codeData.code.includes(classRef)) {
-                                referencesMatchingClass = true;
-                                break;
-                            }
+                if (codeData?.code) {
+                    for (const className of matchingClasses) {
+                        if (codeData.code.includes('@' + className)) {
+                            return true;
                         }
                     }
-                    visible = hasDirectMatch || referencesMatchingClass;
                 }
-                element.style.display = visible ? '' : 'none';
-                if (visible) hasVisibleFeatures = true;
-            });
+                return false;
+            }
+        );
+        if (featuresList) {
             // Hide section separators that don't have any visible features
-            if (this.searchTerms.length > 0) {
+            if (hasSearch) {
                 const allChildren = Array.from(featuresList.children);
                 let currentSeparator: Element | null = null;
                 let hasVisibleFeatureInSection = false;
@@ -3454,8 +3443,35 @@ class FontInfoManager {
         this.preserveFontInfoScrollPosition(config.render);
         this.markTabFresh(config.tab);
     }
-    private onFontModelSynced() {
+    private pendingHiddenFontModelSync = false;
+    private fontInfoVisibilityObserver: MutationObserver | null = null;
+    private isFontInfoHidden(): boolean {
+        if (typeof document === 'undefined') return false;
+        const view = document.getElementById('view-fontinfo');
+        if (!view) return false;
+        return (
+            view.classList.contains('collapsed-width') ||
+            view.classList.contains('hidden') ||
+            view.style.display === 'none'
+        );
+    }
+    destroy(): void {
+        this.fontInfoVisibilityObserver?.disconnect();
+        this.fontInfoVisibilityObserver = null;
+    }
+    private onFontModelSynced(event?: Event) {
+        if (
+            (event as CustomEvent<{ kerningOnly?: boolean }> | undefined)
+                ?.detail?.kerningOnly === true
+        ) {
+            return;
+        }
         this.setAllTabsSyncState('pending-sync');
+        if (this.isFontInfoHidden()) {
+            this.pendingHiddenFontModelSync = true;
+            return;
+        }
+        this.pendingHiddenFontModelSync = false;
         const tab = this.currentTab;
         const config = this.getRefreshableTabConfig(tab);
         if (config) {
@@ -8532,7 +8548,7 @@ class FontInfoManager {
         }
         if (!movedFeature) return;
         // Mark font as dirty
-        if (window.fontManager?.currentFont)
+        if (!bridge && window.fontManager?.currentFont)
             window.fontManager.currentFont.markDirty();
         // Remember the dragged feature tag to re-select it
         const draggedFeatureTag = movedFeature[0];

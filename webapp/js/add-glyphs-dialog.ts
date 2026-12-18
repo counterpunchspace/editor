@@ -1,4 +1,5 @@
 import { Font } from './babelfont-model';
+import { createEl as el } from './ui/dom';
 import { fastGlyphTileRenderer } from './glyph-tile-renderer-fast';
 import {
     codepointQuery,
@@ -33,21 +34,6 @@ import { bindModalEscape, type ModalEscapeBinding } from './ui/modal-escape';
 import { createModalSearchControl } from './find-glyph-dialog';
 import type { FilesystemPlugin } from './filesystem-plugins/filesystem-plugin';
 import { loadSparseGlyphsAndDependents } from './sparse-rename';
-
-function el<K extends keyof HTMLElementTagNameMap>(
-    tag: K,
-    className?: string,
-    text?: string,
-    attrs?: Record<string, string>
-): HTMLElementTagNameMap[K] {
-    const node = document.createElement(tag);
-    if (className) node.className = className;
-    if (text !== undefined) node.textContent = text;
-    if (attrs) {
-        for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
-    }
-    return node;
-}
 
 function createCoverageChip(
     present: number,

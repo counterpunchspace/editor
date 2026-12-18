@@ -1,4 +1,5 @@
 import { isCollabTraceOn, recordCollabTrace } from './collab-trace';
+import { parseFeatureVariationGlyphName } from './babelfont-model';
 import { BrokenDocumentError, ClockGapError } from './yjs-update-integrity';
 import { assertEncodableDocumentState } from './cloud-document-encode-gate';
 import {
@@ -1168,13 +1169,23 @@ function editorGlyphNamesShowingCloudDocument(documentId: string): string[] {
     ].filter((name): name is string => Boolean(name));
     const bridge = window.changeBridge ?? window.patchSyncEngine;
     const matching: string[] = [];
-    for (const name of names) {
-        if (bridge?.glyphDocumentIdForName?.(name) === documentId) {
-            matching.push(name);
+    for (const rawName of names) {
+        const baseName =
+            parseFeatureVariationGlyphName(rawName)?.baseName ?? rawName;
+        if (bridge?.glyphDocumentIdForName?.(baseName) === documentId) {
+            matching.push(baseName);
             continue;
         }
-        const glyph = window.currentFontModel?.resolveGlyphView?.(name);
-        if (glyph && 'id' in glyph && glyph.id === glyphId) matching.push(name);
+        const glyph =
+            window.currentFontModel?.resolveGlyphView?.(rawName) ??
+            window.currentFontModel?.resolveGlyphView?.(baseName);
+        const resolvedId =
+            glyph && 'sourceGlyph' in glyph
+                ? (glyph.sourceGlyph as { id?: string } | undefined)?.id
+                : glyph && 'id' in glyph
+                  ? glyph.id
+                  : undefined;
+        if (resolvedId === glyphId) matching.push(baseName);
     }
     return matching;
 }

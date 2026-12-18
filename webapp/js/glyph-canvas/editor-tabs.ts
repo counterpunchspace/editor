@@ -1,3 +1,4 @@
+import { isRecord as isPlainRecord } from '../type-guards';
 /**
  * Versioned editor tabs storage and controller.
  *
@@ -140,10 +141,6 @@ export interface EditorTabsHost {
     exitGlyphEditMode?: () => void;
     applyInitialViewportFit?: () => Promise<void> | void;
     render: () => void;
-}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function finiteNumber(value: unknown): number | null {

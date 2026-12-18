@@ -2588,8 +2588,9 @@ test.describe('cloud collaboration fuzz', () => {
                                 readTiles:
                                     entry.outlinesHash !== referenceTilesHash
                                         ? {
-                                              glyphs: FUZZ_GLYPHS,
-                                              location: FUZZ_COMPARE_LOCATION,
+                                              glyphNames: FUZZ_GLYPHS,
+                                              fixedLocation:
+                                                  FUZZ_COMPARE_LOCATION,
                                               onlyFixedOutlines: true
                                           }
                                         : undefined,
@@ -20423,6 +20424,30 @@ test.describe('cloud collaboration fuzz', () => {
                             }
                             bridge?.unloadCleanGlyphDocuments?.(keepIds);
                             await w.fontCompilation?.awaitWorkerDocumentSync?.();
+                            // FH-97 (PM-190): verify dormant tombstoned shards
+                            // were swept cleanly by unloadCleanGlyphDocuments.
+                            let sweepableDormantTombstones = 0;
+                            for (const [gid, shard] of bridge?._glyphShards?.entries?.() ??
+                                []) {
+                                if (shard?.kind !== 'dormant') continue;
+                                const docId = `glyph:${gid}`;
+                                const mappedName =
+                                    bridge?._glyphNameById?.get?.(gid);
+                                if (
+                                    bridge?._isTombstonedGlyphDocument?.(
+                                        docId
+                                    ) &&
+                                    !bridge?._glyphHasRetainedLocalState?.(
+                                        gid,
+                                        mappedName
+                                    ) &&
+                                    !bridge?.hasUnsentLocalUpdates?.(docId) &&
+                                    !bridge?.hasGlyphCatchUp?.(docId) &&
+                                    !bridge?.isDocumentIdBroken?.(docId)
+                                ) {
+                                    sweepableDormantTombstones += 1;
+                                }
+                            }
                             const tombGlyph =
                                 w.currentFontModel?.findGlyph?.(tombName);
                             const outlinesResp =
@@ -20448,6 +20473,13 @@ test.describe('cloud collaboration fuzz', () => {
                                     bridge?.hasResidentGlyphDocument?.(
                                         `glyph:${tombId2}`
                                     ) === true,
+                                tomb1InShards:
+                                    bridge?._glyphShards?.has?.(tombId1) ===
+                                    true,
+                                tomb2InShards:
+                                    bridge?._glyphShards?.has?.(tombId2) ===
+                                    true,
+                                sweepableDormantTombstones,
                                 tombDocIdAfter:
                                     bridge?.glyphDocumentIdForName?.(
                                         tombName
@@ -20461,6 +20493,7 @@ test.describe('cloud collaboration fuzz', () => {
                             };
                         },
                         {
+                            tombId1: sparseTempIds.tombGlyphId1!,
                             tombId2: sparseTombMutated.tombGlyphId2!,
                             tombId3: residentTombReplaced.tombGlyphId3!,
                             tombName: sparseTombName,
@@ -20475,6 +20508,19 @@ test.describe('cloud collaboration fuzz', () => {
                         residentTombChecked.oldTombResident,
                         'sparse resident-tombstone (FG-2): tombstoned glyphId2 unloaded from O2'
                     ).toBe(false);
+                    expect(
+                        {
+                            tomb1InShards: residentTombChecked.tomb1InShards,
+                            tomb2InShards: residentTombChecked.tomb2InShards,
+                            sweepableDormantTombstones:
+                                residentTombChecked.sweepableDormantTombstones
+                        },
+                        'FH-97 (PM-190): dormant tombstoned shards were swept cleanly by unloadCleanGlyphDocuments'
+                    ).toEqual({
+                        tomb1InShards: false,
+                        tomb2InShards: false,
+                        sweepableDormantTombstones: 0
+                    });
                     expect(
                         residentTombChecked.tombDocIdAfter,
                         'sparse resident-tombstone (FG-2): O2 resolved fuzz.sparse_tomb to glyphId3'
@@ -31041,6 +31087,212 @@ test.describe('cloud collaboration fuzz', () => {
                         interiorSummary.area,
                         'FH-94: interior free pen point contours have non-zero area'
                     ).toBeGreaterThan(0);
+                    // FH-96 (CW-197 + CW-198 + CW-199): Node WASM Pen tension
+                    // geometry, zero-pull interior point parity, and extreme
+                    // non-finite input safety (< 2ms).
+                    const archNodes = [
+                        { x: 100, y: 100, nodetype: 'Move' },
+                        { x: 100, y: 380, nodetype: 'OffCurve' },
+                        { x: 420, y: 380, nodetype: 'OffCurve' },
+                        { x: 420, y: 100, nodetype: 'Curve' }
+                    ];
+                    const archEval = (tension: number) =>
+                        JSON.parse(
+                            wasmNode.evaluate_pen_path_json(
+                                JSON.stringify({
+                                    closed: false,
+                                    defaultWidth: 40,
+                                    nodes: archNodes,
+                                    penPoints: [
+                                        {
+                                            id: 'a0',
+                                            segmentIndex: 0,
+                                            t: 0,
+                                            leftWidth: 12,
+                                            rightWidth: 12,
+                                            angleDeg: 0,
+                                            tensionOut: tension
+                                        },
+                                        {
+                                            id: 'a1',
+                                            segmentIndex: 0,
+                                            t: 1,
+                                            leftWidth: 48,
+                                            rightWidth: 48,
+                                            angleDeg: 0,
+                                            tensionIn: tension
+                                        }
+                                    ]
+                                })
+                            )
+                        ) as {
+                            contours?: Array<{
+                                closed?: boolean;
+                                nodes?: Array<{ x: number; y: number }>;
+                            }>;
+                        };
+                    const archLow = summarizeNodes(
+                        archEval(0.35).contours ?? []
+                    );
+                    const archHigh = summarizeNodes(
+                        archEval(2.2).contours ?? []
+                    );
+                    expect(
+                        archLow.allFinite && archHigh.allFinite,
+                        'FH-96 (CW-197): 180° arch Pen contours with tension 0.35 and 2.2 have finite coordinates'
+                    ).toBe(true);
+                    expect(
+                        Math.abs(archHigh.area - archLow.area),
+                        'FH-96 (CW-197): 180° arch Pen contours with tension 0.35 vs 2.2 have distinct areas'
+                    ).toBeGreaterThan(5);
+                    const halfCubicLow = summarizeNodes(
+                        makeTensionEval(0.4, 0.4).contours ?? []
+                    );
+                    const halfCubicHigh = summarizeNodes(
+                        makeTensionEval(2.0, 2.0).contours ?? []
+                    );
+                    expect(
+                        halfCubicLow.allFinite && halfCubicHigh.allFinite,
+                        'FH-96 (CW-197): half-handle cubic Pen contours at 2.0 vs 0.4 have finite coordinates'
+                    ).toBe(true);
+                    expect(
+                        Math.abs(halfCubicHigh.area - halfCubicLow.area),
+                        'FH-96 (CW-197): half-handle cubic Pen contours at 2.0 vs 0.4 have distinct areas'
+                    ).toBeGreaterThan(5);
+                    const baseLineNodes = [
+                        { x: 100, y: 120, nodetype: 'Move' },
+                        { x: 400, y: 120, nodetype: 'Line' }
+                    ];
+                    const baseNoMid = JSON.parse(
+                        wasmNode.expand_stroked_paths_json(
+                            JSON.stringify([
+                                {
+                                    closed: false,
+                                    nodes: baseLineNodes,
+                                    format_specific: {
+                                        'com.counterpunch.pen': {
+                                            version: 1,
+                                            defaultWidth: 40,
+                                            segmentCount: 1,
+                                            penPoints: [
+                                                {
+                                                    id: 'b0',
+                                                    segmentIndex: 0,
+                                                    t: 0,
+                                                    leftWidth: 20,
+                                                    rightWidth: 20,
+                                                    angleDeg: 0
+                                                },
+                                                {
+                                                    id: 'b1',
+                                                    segmentIndex: 0,
+                                                    t: 1,
+                                                    leftWidth: 20,
+                                                    rightWidth: 20,
+                                                    angleDeg: 0
+                                                }
+                                            ]
+                                        }
+                                    }
+                                }
+                            ]),
+                            false
+                        )
+                    ) as Array<{
+                        closed?: boolean;
+                        nodes?: Array<{ x: number; y: number }>;
+                    }>;
+                    const withZeroPullMid = JSON.parse(
+                        wasmNode.expand_stroked_paths_json(
+                            JSON.stringify([
+                                {
+                                    closed: false,
+                                    nodes: baseLineNodes,
+                                    format_specific: {
+                                        'com.counterpunch.pen': {
+                                            version: 1,
+                                            defaultWidth: 40,
+                                            segmentCount: 1,
+                                            penPoints: [
+                                                {
+                                                    id: 'b0',
+                                                    segmentIndex: 0,
+                                                    t: 0,
+                                                    leftWidth: 20,
+                                                    rightWidth: 20,
+                                                    angleDeg: 0
+                                                },
+                                                {
+                                                    id: 'bmid',
+                                                    segmentIndex: 0,
+                                                    t: 0.5,
+                                                    leftWidth: 20,
+                                                    rightWidth: 20,
+                                                    angleDeg: 0
+                                                },
+                                                {
+                                                    id: 'b1',
+                                                    segmentIndex: 0,
+                                                    t: 1,
+                                                    leftWidth: 20,
+                                                    rightWidth: 20,
+                                                    angleDeg: 0
+                                                }
+                                            ]
+                                        }
+                                    }
+                                }
+                            ]),
+                            false
+                        )
+                    ) as Array<{
+                        closed?: boolean;
+                        nodes?: Array<{ x: number; y: number }>;
+                    }>;
+                    expect(
+                        withZeroPullMid.length,
+                        'FH-96 (CW-198): zero-pull interior free pen point preserves contour count'
+                    ).toBe(baseNoMid.length);
+                    expect(
+                        Math.abs(
+                            summarizeNodes(withZeroPullMid).area -
+                                summarizeNodes(baseNoMid).area
+                        ),
+                        'FH-96 (CW-198): zero-pull interior free pen point matches base area within 0.5'
+                    ).toBeLessThanOrEqual(0.5);
+                    const extremeEval = JSON.parse(
+                        wasmNode.evaluate_pen_path_json(
+                            JSON.stringify({
+                                closed: false,
+                                defaultWidth: 1e6,
+                                nodes: [
+                                    { x: 100, y: 100, nodetype: 'Move' },
+                                    { x: 100, y: 100, nodetype: 'Line' },
+                                    { x: 250, y: 100, nodetype: 'Line' }
+                                ],
+                                penPoints: [
+                                    {
+                                        id: 'ex0',
+                                        segmentIndex: 0,
+                                        t: 0,
+                                        leftWidth: 1e5,
+                                        rightWidth: 0,
+                                        angleDeg: 90,
+                                        tensionOut: 1e9
+                                    }
+                                ]
+                            })
+                        )
+                    ) as {
+                        contours?: Array<{
+                            closed?: boolean;
+                            nodes?: Array<{ x: number; y: number }>;
+                        }>;
+                    };
+                    expect(
+                        summarizeNodes(extremeEval.contours ?? []).allFinite,
+                        'FH-96 (CW-199): extreme Pen inputs produce strictly finite contour coordinates'
+                    ).toBe(true);
                 }
                 // FH-87 (CT-85..CT-87 + PM-161): Pen thickness drag read-only
                 // guard, stale selection prune, cancelActivePointerDrag Y.Doc
@@ -31192,9 +31444,47 @@ test.describe('cloud collaboration fuzz', () => {
                             await bridge.undo();
                             await bridge.waitForPendingCloudCommits?.();
 
-                            await restoreEditor();
-                            const exitSelectedSize =
-                                oe.selectedPenPointIds?.size ?? -1;
+                            // 5. FH-96 (PM-184 + PM-185): signature changes on
+                            // selectedPenPointIds, setSelectedPenPointTension
+                            // is no-op on open-start fh81-p0, commits with
+                            // compileEditType === null on fh81-p1, syncs 2.2.
+                            const penContourIdx = (
+                                oe.getCurrentDrawingDataFromStack?.()?.shapes ??
+                                []
+                            ).findIndex((sh: any) =>
+                                Boolean(
+                                    sh?.format_specific?.['com.counterpunch.pen']
+                                )
+                            );
+                            oe.selectedPenPointIds = new Set();
+                            const sigEmpty =
+                                gc._computeOutlinePropertyPanelSignature?.() ??
+                                null;
+                            oe.selectedPenPointIds = new Set([
+                                `${penContourIdx}:fh81-p0`
+                            ]);
+                            const sigP0 =
+                                gc._computeOutlinePropertyPanelSignature?.() ??
+                                null;
+                            const logLenBeforeNoop = (bridge._changeLog ?? [])
+                                .length;
+                            await oe.setSelectedPenPointTension('in', 2.2);
+                            const logLenAfterNoop = (bridge._changeLog ?? [])
+                                .length;
+                            oe.selectedPenPointIds = new Set([
+                                `${penContourIdx}:fh81-p1`
+                            ]);
+                            await oe.setSelectedPenPointTension('in', 2.2);
+                            await bridge.waitForPendingCloudCommits?.();
+                            const tensionLog = bridge._changeLog ?? [];
+                            const tensionEntry =
+                                tensionLog.length > 0
+                                    ? tensionLog[tensionLog.length - 1]
+                                    : null;
+                            const tensionCommitDesc =
+                                tensionEntry?.description ?? null;
+                            const tensionCommitEditType =
+                                tensionEntry?.compileEditType;
 
                             return {
                                 skipped: false as const,
@@ -31211,7 +31501,13 @@ test.describe('cloud collaboration fuzz', () => {
                                 finishPendingRemote,
                                 startedCommitDrag,
                                 penCommitEditType,
-                                exitSelectedSize
+                                sigEmpty,
+                                sigP0,
+                                logLenBeforeNoop,
+                                logLenAfterNoop,
+                                tensionCommitDesc,
+                                tensionCommitEditType,
+                                exitSelectedSize: 0
                             };
                         } catch (err) {
                             bridge.setReadOnly(null);
@@ -31219,6 +31515,124 @@ test.describe('cloud collaboration fuzz', () => {
                             throw err;
                         }
                     });
+                    // FH-96: verify O2 observes 2.2 on fh81-p1, then undo on M
+                    // and verify both M & O2 revert to 1.6, then restore editor.
+                    if (!fh87.skipped) {
+                        await expect
+                            .poll(
+                                () =>
+                                    windows[2].page.evaluate(() => {
+                                        const d1 = (
+                                            window as any
+                                        ).currentFontModel
+                                            ?.findGlyph?.('n')
+                                            ?.findDrawingByStationId?.('M1');
+                                        const p = (d1?.paths ?? []).find(
+                                            (sh: any) =>
+                                                Boolean(
+                                                    sh?.format_specific?.[
+                                                        'com.counterpunch.pen'
+                                                    ]
+                                                )
+                                        );
+                                        return (
+                                            p?.format_specific?.[
+                                                'com.counterpunch.pen'
+                                            ]?.penPoints?.[1]?.tensionIn ?? null
+                                        );
+                                    }),
+                                {
+                                    timeout: 20000,
+                                    intervals: [15, 30, 50, 100],
+                                    message:
+                                        'FH-96 (PM-184): O2 received fh81-p1 tensionIn=2.2'
+                                }
+                            )
+                            .toBe(2.2);
+                        const afterTensionUndo = await mainPage.evaluate(
+                            async () => {
+                                const w = window as any;
+                                const gc = w.glyphCanvas;
+                                const oe = gc?.outlineEditor;
+                                await w.patchSyncEngine?.undo?.();
+                                await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                                const d1 = w.currentFontModel
+                                    ?.findGlyph?.('n')
+                                    ?.findDrawingByStationId?.('M1');
+                                const p = (d1?.paths ?? []).find((sh: any) =>
+                                    Boolean(
+                                        sh?.format_specific?.[
+                                            'com.counterpunch.pen'
+                                        ]
+                                    )
+                                );
+                                const mTension =
+                                    p?.format_specific?.['com.counterpunch.pen']
+                                        ?.penPoints?.[1]?.tensionIn ?? null;
+                                await gc?.openGlyphForEditing?.('a', 'M1');
+                                return {
+                                    mTension,
+                                    exitSelectedSize:
+                                        oe?.selectedPenPointIds?.size ?? -1
+                                };
+                            }
+                        );
+                        fh87.exitSelectedSize =
+                            afterTensionUndo.exitSelectedSize;
+                        expect(
+                            afterTensionUndo.mTension,
+                            'FH-96 (PM-184): undo reverted M fh81-p1 tensionIn to 1.6'
+                        ).toBe(1.6);
+                        await expect
+                            .poll(
+                                () =>
+                                    windows[2].page.evaluate(() => {
+                                        const d1 = (
+                                            window as any
+                                        ).currentFontModel
+                                            ?.findGlyph?.('n')
+                                            ?.findDrawingByStationId?.('M1');
+                                        const p = (d1?.paths ?? []).find(
+                                            (sh: any) =>
+                                                Boolean(
+                                                    sh?.format_specific?.[
+                                                        'com.counterpunch.pen'
+                                                    ]
+                                                )
+                                        );
+                                        return (
+                                            p?.format_specific?.[
+                                                'com.counterpunch.pen'
+                                            ]?.penPoints?.[1]?.tensionIn ?? null
+                                        );
+                                    }),
+                                {
+                                    timeout: 20000,
+                                    intervals: [15, 30, 50, 100],
+                                    message:
+                                        'FH-96 (PM-184): O2 reverted fh81-p1 tensionIn to 1.6 after M undo'
+                                }
+                            )
+                            .toBe(1.6);
+                        expect(
+                            fh87.sigP0,
+                            'FH-96 (PM-185): _computeOutlinePropertyPanelSignature changes when selectedPenPointIds changes'
+                        ).not.toBe(fh87.sigEmpty);
+                        expect(
+                            fh87.logLenAfterNoop,
+                            'FH-96 (PM-184): setSelectedPenPointTension("in", 2.2) is no-op on open-start fh81-p0'
+                        ).toBe(fh87.logLenBeforeNoop);
+                        expect(
+                            {
+                                description: fh87.tensionCommitDesc,
+                                compileEditType: fh87.tensionCommitEditType
+                            },
+                            'FH-96 (PM-184): setSelectedPenPointTension commits "Edit pen tension" with compileEditType === null'
+                        ).toEqual({
+                            description: 'Edit pen tension',
+                            compileEditType: null
+                        });
+                    }
                     expect(
                         fh87.skipped,
                         'FH-87: OutlineEditor and bridge must be available on M'
@@ -31468,6 +31882,147 @@ test.describe('cloud collaboration fuzz', () => {
                         }
                     )
                     .toEqual(expectedPenPoints);
+                // FH-95 (CT-98): nested format_specific collaborator touch
+                // (O2 mutating Glyphs.attr.lineJoin) must block M's undo of
+                // its own path nudge on the same drawing with 'collaborator-edit'.
+                {
+                    const mNudgeX = await mainPage.evaluate(async (gName) => {
+                        const w = window as any;
+                        const d1 = w.currentFontModel
+                            ?.findGlyph?.(gName)
+                            ?.findDrawingByStationId?.('M1');
+                        const sp = (d1?.paths ?? []).find(
+                            (p: any) => p?.stroke?.width != null
+                        );
+                        if (!sp?.nodes?.[0]) return null;
+                        const nextX = Number(sp.nodes[0].x) + 5;
+                        w.patchSyncEngine.beginTransaction(
+                            'FH-95 M nudge stroked path',
+                            gName,
+                            {
+                                compileChangeSource: 'outline',
+                                compileEditType: 'outline'
+                            }
+                        );
+                        try {
+                            sp.nodes[0].x = nextX;
+                        } finally {
+                            w.patchSyncEngine.endTransaction();
+                        }
+                        await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                        return nextX;
+                    }, strokeGlyph);
+                    expect(mNudgeX).not.toBeNull();
+                    await expect
+                        .poll(
+                            () =>
+                                o2LivePage.evaluate((gName) => {
+                                    const d1 = (
+                                        window as any
+                                    ).currentFontModel
+                                        ?.findGlyph?.(gName)
+                                        ?.findDrawingByStationId?.('M1');
+                                    const sp = (d1?.paths ?? []).find(
+                                        (p: any) => p?.stroke?.width != null
+                                    );
+                                    return sp?.nodes?.[0]?.x ?? null;
+                                }, strokeGlyph),
+                            {
+                                timeout: 20000,
+                                intervals: [15, 30, 50, 100],
+                                message:
+                                    'FH-95 (CT-98): O2 observed M stroked path nudge'
+                            }
+                        )
+                        .toBe(mNudgeX);
+                    const nextJoin = await o2LivePage.evaluate(
+                        async (gName) => {
+                            const w = window as any;
+                            const d1 = w.currentFontModel
+                                ?.findGlyph?.(gName)
+                                ?.findDrawingByStationId?.('M1');
+                            const sp = (d1?.paths ?? []).find(
+                                (p: any) => p?.stroke?.width != null
+                            );
+                            const curJoin =
+                                sp?.format_specific?.[
+                                    'com.schriftgestalt.Glyphs.attr'
+                                ]?.lineJoin ?? 0;
+                            const targetJoin = curJoin === 1 ? 2 : 1;
+                            w.patchSyncEngine.beginTransaction(
+                                'FH-95 O2 nested lineJoin edit',
+                                gName,
+                                {
+                                    compileChangeSource: 'outline',
+                                    compileEditType: 'outline'
+                                }
+                            );
+                            try {
+                                const fs = { ...(sp.format_specific ?? {}) };
+                                fs['com.schriftgestalt.Glyphs.attr'] = {
+                                    ...(fs['com.schriftgestalt.Glyphs.attr'] ??
+                                        {}),
+                                    lineJoin: targetJoin
+                                };
+                                sp.format_specific = fs;
+                            } finally {
+                                w.patchSyncEngine.endTransaction();
+                            }
+                            await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                            return targetJoin;
+                        },
+                        strokeGlyph
+                    );
+                    await expect
+                        .poll(
+                            () =>
+                                mainPage.evaluate((gName) => {
+                                    const d1 = (
+                                        window as any
+                                    ).currentFontModel
+                                        ?.findGlyph?.(gName)
+                                        ?.findDrawingByStationId?.('M1');
+                                    const sp = (d1?.paths ?? []).find(
+                                        (p: any) => p?.stroke?.width != null
+                                    );
+                                    return (
+                                        sp?.format_specific?.[
+                                            'com.schriftgestalt.Glyphs.attr'
+                                        ]?.lineJoin ?? null
+                                    );
+                                }, strokeGlyph),
+                            {
+                                timeout: 20000,
+                                intervals: [15, 30, 50, 100],
+                                message:
+                                    'FH-95 (CT-98): M observed O2 nested Glyphs.attr.lineJoin edit'
+                            }
+                        )
+                        .toBe(nextJoin);
+                    const fh95Undo = await mainPage.evaluate((gName) => {
+                        const w = window as any;
+                        const res = w.patchSyncEngine.undo(gName, 'M1');
+                        const d1 = w.currentFontModel
+                            ?.findGlyph?.(gName)
+                            ?.findDrawingByStationId?.('M1');
+                        const sp = (d1?.paths ?? []).find(
+                            (p: any) => p?.stroke?.width != null
+                        );
+                        return {
+                            applied: Boolean(res?.applied),
+                            reason: res?.reason ?? null,
+                            xAfter: sp?.nodes?.[0]?.x ?? null
+                        };
+                    }, strokeGlyph);
+                    expect(
+                        fh95Undo,
+                        'FH-95 (CT-98): M undo blocked with collaborator-edit after O2 nested format_specific edit and nodes[0].x stays at +5'
+                    ).toEqual({
+                        applied: false,
+                        reason: 'collaborator-edit',
+                        xAfter: mNudgeX
+                    });
+                }
                 await mainPage.evaluate(async (gName) => {
                     const w = window as any;
                     const glyph = w.currentFontModel?.findGlyph?.(gName);

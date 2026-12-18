@@ -888,6 +888,50 @@ fn header_has_non_empty_features(header: &babelfont::Font) -> bool {
     !header.features.features.is_empty() || !header.features.prefixes.is_empty()
 }
 
+/// CW-215: Return the cached `SubsetHeaderCacheEntry` when both `features_epoch`
+/// and `header_revision` match.
+fn warm_subset_header_entry(
+    slot: &Option<SubsetHeaderCacheEntry>,
+    features_epoch: u64,
+    header_revision: u64,
+) -> Option<&SubsetHeaderCacheEntry> {
+    slot.as_ref()
+        .filter(|e| e.features_epoch == features_epoch && e.header_revision == header_revision)
+}
+
+/// CW-215: Shared subset glyph resolution on `SharedUnifiedFont` (used by both
+/// `subset_font_has_fip001_boolean` and `subset_font_has_unexported_component_dep`).
+fn walk_shared_component_closure<'a>(
+    shared: &'a counterpunch_core::doc_store::SharedUnifiedFont,
+    subset_key: &str,
+    header_retained: Option<&[SmolStr]>,
+    expand_retained_components: bool,
+) -> Vec<&'a babelfont::Glyph> {
+    if let Some(retained) = header_retained {
+        if expand_retained_components {
+            let roots: Vec<&str> = retained.iter().map(SmolStr::as_str).collect();
+            return shared
+                .collect_component_closure(&roots, false)
+                .into_iter()
+                .filter_map(|name| shared.get_glyph(name))
+                .collect();
+        }
+        return retained
+            .iter()
+            .filter_map(|name| shared.get_glyph(name.as_str()))
+            .collect();
+    }
+    if subset_key.is_empty() || header_has_non_empty_features(shared.header.as_ref()) {
+        return shared.glyphs.iter().map(Arc::as_ref).collect();
+    }
+    let roots: Vec<&str> = subset_key.split('\u{1F}').collect();
+    shared
+        .collect_component_closure(&roots, false)
+        .into_iter()
+        .filter_map(|name| shared.get_glyph(name))
+        .collect()
+}
+
 /// Subset-scoped FIP-001 boolean check for hot commit and preview paths.
 /// Checks `SUBSET_FONT_CACHE` (matching `subset_key` and epoch) first so large
 /// fonts never walk every node of the full `FONT_CACHE`.
@@ -901,28 +945,17 @@ fn subset_font_has_fip001_boolean(subset_key: &str) -> bool {
         return font_has_fip001_boolean(font);
     }
     drop(guard);
-    // CW-150 / CW-152: Inspect `SHARED_ACTIVE_FONT` directly. Use `SUBSET_HEADER_CACHE`
-    // retained names (which include GSUB-reachable glyphs) when warm; if cold and the font
-    // has features, scan `shared.glyphs` so GSUB-reachable glyphs are never missed.
+    // CW-150 / CW-152 / CW-215: Inspect `SHARED_ACTIVE_FONT` directly.
     let header_retained = header_cache_retained_names_for_subset(subset_key);
     if let Some(shared) = crate::model_bridge::SHARED_ACTIVE_FONT.load().as_deref() {
-        if let Some(retained) = header_retained {
-            return retained.iter().any(|name| {
-                shared
-                    .get_glyph(name.as_str())
-                    .is_some_and(glyph_has_fip001_boolean)
-            });
-        }
-        if subset_key.is_empty() || header_has_non_empty_features(shared.header.as_ref()) {
-            return shared.glyphs.iter().any(|g| glyph_has_fip001_boolean(g));
-        }
-        let roots: Vec<&str> = subset_key.split('\u{1F}').collect();
-        let closure = shared.collect_component_closure(&roots, false);
-        return closure.into_iter().any(|name| {
-            shared
-                .get_glyph(name)
-                .is_some_and(glyph_has_fip001_boolean)
-        });
+        return walk_shared_component_closure(
+            shared,
+            subset_key,
+            header_retained.as_deref(),
+            false,
+        )
+        .into_iter()
+        .any(glyph_has_fip001_boolean);
     }
     false
 }
@@ -1002,26 +1035,9 @@ fn subset_font_has_unexported_component_dep(subset_key: &str, dirty_names: &[&st
         if !shared.glyphs.iter().any(|g| !g.exported) {
             return false;
         }
-        if let Some(retained) = header_retained {
-            let roots: Vec<&str> = retained.iter().map(SmolStr::as_str).collect();
-            let closure = shared.collect_component_closure(&roots, false);
-            return glyphs_have_unexported_component_dep(
-                closure.into_iter().filter_map(|name| shared.get_glyph(name)),
-                dirty_names,
-            );
-        }
-        if subset_key.is_empty() || header_has_non_empty_features(shared.header.as_ref()) {
-            return glyphs_have_unexported_component_dep(
-                shared.glyphs.iter().map(Arc::as_ref),
-                dirty_names,
-            );
-        }
-        let roots: Vec<&str> = subset_key.split('\u{1F}').collect();
-        let closure = shared.collect_component_closure(&roots, false);
-        return glyphs_have_unexported_component_dep(
-            closure.into_iter().filter_map(|name| shared.get_glyph(name)),
-            dirty_names,
-        );
+        let glyphs =
+            walk_shared_component_closure(shared, subset_key, header_retained.as_deref(), true);
+        return glyphs_have_unexported_component_dep(glyphs, dirty_names);
     }
     false
 }
@@ -2997,9 +3013,9 @@ pub fn sync_shared_font_on_worker(
     let header_cache_was_warm = if !subset_cache_was_warm {
         let h_guard = lock_unpoisoned(&SUBSET_HEADER_CACHE);
         let current_feat_ep = SUBSET_FEATURES_EPOCH.load(Ordering::Relaxed);
-        if let Some(entry) = h_guard.as_ref().filter(|e| {
-            e.features_epoch == current_feat_ep && e.header_revision == shared.header_revision
-        }) {
+        if let Some(entry) =
+            warm_subset_header_entry(&h_guard, current_feat_ep, shared.header_revision)
+        {
             subset_seeds_for_closure = entry.retained_glyph_names.clone();
             true
         } else {
@@ -3093,9 +3109,9 @@ pub fn sync_shared_font_on_worker(
         if !subset_cache_was_warm && !deleted_glyph && !subset_cleared {
             let mut h_guard = lock_unpoisoned(&SUBSET_HEADER_CACHE);
             let current_feat_ep = SUBSET_FEATURES_EPOCH.load(Ordering::Relaxed);
-            if let Some(entry) = h_guard.as_ref().filter(|e| {
-                e.features_epoch == current_feat_ep && e.header_revision == shared.header_revision
-            }) {
+            if let Some(entry) =
+                warm_subset_header_entry(&h_guard, current_feat_ep, shared.header_revision)
+            {
                 let header_stations: HashSet<&str> = entry
                     .pruned_masters
                     .iter()
@@ -3320,13 +3336,8 @@ fn try_assemble_subset_from_header_cache(
         return None;
     }
     let h_guard = lock_unpoisoned(&SUBSET_HEADER_CACHE);
-    let entry = h_guard.as_ref()?;
-    if entry.subset_key != prepared_subset_key
-        || entry.features_epoch != features_epoch
-        || entry.header_revision != shared.header_revision
-    {
-        return None;
-    }
+    let entry = warm_subset_header_entry(&h_guard, features_epoch, shared.header_revision)
+        .filter(|e| e.subset_key == prepared_subset_key)?;
     let retained_set: HashSet<&str> = entry
         .retained_glyph_names
         .iter()
@@ -3409,6 +3420,7 @@ fn prepare_non_retained_components_before_retain(
     font: &mut babelfont::Font,
     closure_subset: &[String],
     strip_dangling_components: bool,
+    bake_auto_lsb: bool,
 ) -> Result<(), JsValue> {
     if strip_dangling_components {
         strip_dangling_component_refs(font);
@@ -3473,54 +3485,58 @@ fn prepare_non_retained_components_before_retain(
         }
     }
 
-    // CW-177 / CW-188: Bake automatic sidebearing offsets on BOTH non-retained
-    // glyphs (which `RetainGlyphs` decomposes into retained composites) AND
-    // retained layers whose components are about to be decomposed by
-    // `Fip001Boolean` or `RetainGlyphs`, neutralizing their layer metricLeft to
-    // `"=0"` so the later `bake_automatic_sidebearing_offsets_in_font` pass
-    // cannot double-bake.
-    for glyph in font.glyphs.iter_mut() {
-        let is_retained = retained.contains(glyph.name.as_str());
-        let glyph_left_key = glyph
-            .format_specific
-            .get(GLYPHS_GLYPH_METRIC_LEFT_KEY)
-            .and_then(|v| match v {
-                serde_json::Value::String(s) => Some(s.clone()),
-                serde_json::Value::Number(n) => Some(n.to_string()),
-                _ => None,
-            });
-        for layer in glyph.layers.iter_mut() {
-            if layer.is_background
-                || !counterpunch_core::compile::layer_is_automatic_aligned(layer)
-            {
-                continue;
-            }
-            let will_decompose_component = !is_retained
-                || (non_retained_has_bool && bool_glyphs.contains(&glyph.name))
-                || layer.shapes.iter().any(|shape| {
-                    matches!(
-                        shape,
-                        babelfont::Shape::Component(c)
-                            if !retained.contains(c.reference.as_str())
-                                || (non_retained_has_bool && bool_glyphs.contains(&c.reference))
-                    )
+    // CW-177 / CW-188 / CW-207: Bake automatic sidebearing offsets on BOTH
+    // non-retained glyphs (which `RetainGlyphs` decomposes into retained
+    // composites) AND retained layers whose components are about to be
+    // decomposed by `Fip001Boolean` or `RetainGlyphs`, neutralizing their layer
+    // metricLeft to `"=0"` so the later `bake_automatic_sidebearing_offsets_in_font`
+    // pass cannot double-bake. Skip when `bake_auto_lsb` is false (e.g.
+    // `compile_cached_font_inner` where `prepare_compile_facing_font` already
+    // baked non-overlay layers and overlay layers are already physical).
+    if bake_auto_lsb {
+        for glyph in font.glyphs.iter_mut() {
+            let is_retained = retained.contains(glyph.name.as_str());
+            let glyph_left_key = glyph
+                .format_specific
+                .get(GLYPHS_GLYPH_METRIC_LEFT_KEY)
+                .and_then(|v| match v {
+                    serde_json::Value::String(s) => Some(s.clone()),
+                    serde_json::Value::Number(n) => Some(n.to_string()),
+                    _ => None,
                 });
-            if will_decompose_component
-                && counterpunch_core::compile::automatic_left_sidebearing_delta(
-                    layer,
-                    &glyph_left_key,
-                )
-                .abs()
-                    > f64::EPSILON
-            {
-                counterpunch_core::compile::bake_automatic_sidebearing_offset_on_layer(
-                    layer,
-                    &glyph_left_key,
-                );
-                layer.format_specific.insert(
-                    GLYPHS_LAYER_METRIC_LEFT_KEY.to_string(),
-                    serde_json::json!("=0"),
-                );
+            for layer in glyph.layers.iter_mut() {
+                if layer.is_background
+                    || !counterpunch_core::compile::layer_is_automatic_aligned(layer)
+                {
+                    continue;
+                }
+                let will_decompose_component = !is_retained
+                    || (non_retained_has_bool && bool_glyphs.contains(&glyph.name))
+                    || layer.shapes.iter().any(|shape| {
+                        matches!(
+                            shape,
+                            babelfont::Shape::Component(c)
+                                if !retained.contains(c.reference.as_str())
+                                    || (non_retained_has_bool && bool_glyphs.contains(&c.reference))
+                        )
+                    });
+                if will_decompose_component
+                    && counterpunch_core::compile::automatic_left_sidebearing_delta(
+                        layer,
+                        &glyph_left_key,
+                    )
+                    .abs()
+                        > f64::EPSILON
+                {
+                    counterpunch_core::compile::bake_automatic_sidebearing_offset_on_layer(
+                        layer,
+                        &glyph_left_key,
+                    );
+                    layer.format_specific.insert(
+                        GLYPHS_LAYER_METRIC_LEFT_KEY.to_string(),
+                        serde_json::json!("=0"),
+                    );
+                }
             }
         }
     }
@@ -3591,6 +3607,7 @@ fn build_subset_font_from_closure_subset_with_key(
             &mut subset_font,
             closure_subset,
             strip_dangling_components,
+            true,
         )?;
         RetainGlyphs::new(closure_subset.to_vec())
             .apply(&mut subset_font)
@@ -3614,6 +3631,7 @@ fn build_subset_font_from_closure_subset_with_key(
             &source_header.features,
             closure_subset,
             strip_dangling_components,
+            true,
         )?;
         let decomposed: HashSet<SmolStr> = pre_retain_closure
             .into_iter()
@@ -4177,11 +4195,17 @@ fn subset_font_using_source_features(
     source_features: &babelfont::Features,
     closure_subset: &[String],
     strip_dangling_components: bool,
+    bake_auto_lsb: bool,
 ) -> Result<(), JsValue> {
     let universe_names = collect_fea_parse_universe_names_from_caches(font);
     inject_stub_glyphs_for_fea_parse(font, &universe_names);
     let pruned_features = subset_features_from_source(font, source_features, closure_subset)?;
-    prepare_non_retained_components_before_retain(font, closure_subset, strip_dangling_components)?;
+    prepare_non_retained_components_before_retain(
+        font,
+        closure_subset,
+        strip_dangling_components,
+        bake_auto_lsb,
+    )?;
     // `font.features` is empty here, so RetainGlyphs' internal SubsetLayout is a
     // fast no-op while component decomposition and glyph/kerning/master pruning
     // run identically.
@@ -10898,41 +10922,29 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                 return Err(JsValue::from_str(&format!("apply_yjs_update: {}", error)));
             }
 
-            let masters_json = if refresh_masters || refresh_master_kerning {
-                top_level_core_json_or_js("masters", &txn)?
-            } else {
-                None
+            let optional_top_level_core_json = |cond: bool, key: &str| {
+                if cond {
+                    top_level_core_json_or_js(key, &txn)
+                } else {
+                    Ok(None)
+                }
             };
-            let format_specific_json = if refresh_master_kerning {
-                top_level_core_json_or_js("format_specific", &txn)?
-            } else {
-                None
-            };
+            let masters_json =
+                optional_top_level_core_json(refresh_masters || refresh_master_kerning, "masters")?;
+            let format_specific_json =
+                optional_top_level_core_json(refresh_master_kerning, "format_specific")?;
             let cache_neutral_tabs_fs = if is_purely_cache_neutral {
                 read_editor_tabs_format_specific_from_core_txn(&txn)
             } else {
                 None
             };
-            let first_kern_groups_json = if refresh_kern_groups {
-                top_level_core_json_or_js("first_kern_groups", &txn)?
-            } else {
-                None
-            };
-            let second_kern_groups_json = if refresh_kern_groups {
-                top_level_core_json_or_js("second_kern_groups", &txn)?
-            } else {
-                None
-            };
-            let features_json = if refresh_feature_caches {
-                top_level_core_json_or_js("features", &txn)?
-            } else {
-                None
-            };
-            let axes_json = if refresh_axes {
-                top_level_core_json_or_js("axes", &txn)?
-            } else {
-                None
-            };
+            let first_kern_groups_json =
+                optional_top_level_core_json(refresh_kern_groups, "first_kern_groups")?;
+            let second_kern_groups_json =
+                optional_top_level_core_json(refresh_kern_groups, "second_kern_groups")?;
+            let features_json =
+                optional_top_level_core_json(refresh_feature_caches, "features")?;
+            let axes_json = optional_top_level_core_json(refresh_axes, "axes")?;
 
             let renamed_glyph_names: HashSet<&str> = glyph_renames
                 .iter()
@@ -14578,6 +14590,14 @@ pub fn compile_debug_cached_font_from_last_layout_closure(
         &compilation_options,
         &closure_subset,
     )?;
+    // CW-214: In unified mode, drop cached TTF, parsed FEA AST, and transient
+    // outline caches before debug `fontc::generate_font` so they never overlap
+    // in WASM linear memory (preserving `DEBUG_FONT_BYTES_CACHE`).
+    if crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.load(Ordering::Relaxed) {
+        *lock_unpoisoned(&LAST_COMPILED_TTF_CACHE) = None;
+        lock_unpoisoned(&RECENT_SUBSET_PARSED_FEA).clear();
+        glyph_outlines::clear_transient_outline_caches_for_compile();
+    }
     let compiled_font = compile_filtered_with_feature_debug_context(
         filtered_owned,
         &compilation_options,
@@ -14799,6 +14819,7 @@ fn compile_cached_font_inner(
                 &source_header.features,
                 &subset_glyphs,
                 compilation_options.drop_incompatible_paths,
+                false,
             )?;
         } else {
             subset_font_using_cached_fea(&mut font_clone, &subset_glyphs)?;
@@ -35806,7 +35827,7 @@ mod tests {
         g_a.layers.push(l_a);
         font.glyphs.push(g_a);
 
-        prepare_non_retained_components_before_retain(&mut font, &["A".to_string()], false)
+        prepare_non_retained_components_before_retain(&mut font, &["A".to_string()], false, true)
             .expect("CW-176/177 prepare must succeed");
         RetainGlyphs::new(vec!["A".to_string()])
             .apply(&mut font)
@@ -35976,7 +35997,7 @@ mod tests {
         g_a.layers.push(l_a);
         font.glyphs.push(g_a);
 
-        prepare_non_retained_components_before_retain(&mut font, &["A".to_string()], false)
+        prepare_non_retained_components_before_retain(&mut font, &["A".to_string()], false, true)
             .expect("CW-188 prepare must succeed");
         RetainGlyphs::new(vec!["A".to_string()])
             .apply(&mut font)
@@ -35995,6 +36016,80 @@ mod tests {
         assert!(
             (min_x - 30.0).abs() < 1e-3,
             "CW-188: non-retained auto-aligned `_mid` offset (+30) must bake before RetainGlyphs, got {min_x}"
+        );
+    }
+
+    #[test]
+    fn cw207_subset_compile_cached_font_inner_does_not_double_bake_auto_lsb() {
+        clear_font_cache();
+        reset_ydoc_set();
+        set_compile_feature_overlay("");
+
+        let mut font: babelfont::Font = serde_json::from_str(TEST_FONT_JSON).unwrap();
+        let master_id = font.masters[0].id.clone();
+        font.glyphs.retain(|g| g.name == ".notdef");
+
+        // Unexported base glyph `_part` with rectangle x=[0, 100], y=[0, 200].
+        let mut g_part = babelfont::Glyph::new("_part");
+        g_part.exported = false;
+        let mut l_part = babelfont::Layer::new(200.0);
+        l_part.id = Some(master_id.clone());
+        l_part.master = babelfont::LayerType::DefaultForMaster(master_id.clone());
+        l_part.shapes.push(babelfont::Shape::Path(babelfont::Path {
+            nodes: vec![
+                babelfont::Node { x: 0.0, y: 0.0, nodetype: babelfont::NodeType::Line, ..Default::default() },
+                babelfont::Node { x: 100.0, y: 0.0, nodetype: babelfont::NodeType::Line, ..Default::default() },
+                babelfont::Node { x: 100.0, y: 200.0, nodetype: babelfont::NodeType::Line, ..Default::default() },
+                babelfont::Node { x: 0.0, y: 200.0, nodetype: babelfont::NodeType::Line, ..Default::default() },
+            ],
+            closed: true,
+            ..Default::default()
+        }));
+        g_part.layers.push(l_part);
+        font.glyphs.push(g_part);
+
+        // Retained automatic composite `A` referencing unexported `_part` with `metric_left = "=+25"`.
+        let mut g_a = babelfont::Glyph::new("A");
+        g_a.exported = true;
+        g_a.codepoints = vec![65];
+        g_a.format_specific
+            .insert(GLYPHS_GLYPH_METRIC_LEFT_KEY.to_string(), serde_json::json!("=+25"));
+        let mut l_a = babelfont::Layer::new(225.0);
+        l_a.id = Some(master_id.clone());
+        l_a.master = babelfont::LayerType::DefaultForMaster(master_id);
+        let mut comp_fs = babelfont::FormatSpecific::default();
+        comp_fs.insert(GLYPHS_COMPONENT_ALIGNMENT_KEY.to_string(), serde_json::json!(1));
+        l_a.shapes.push(babelfont::Shape::Component(babelfont::Component {
+            reference: SmolStr::new("_part"),
+            format_specific: comp_fs,
+            ..Default::default()
+        }));
+        g_a.layers.push(l_a);
+        font.glyphs.push(g_a);
+
+        install_native_font_cache(font);
+
+        let ttf = compile_cached_font_inner(
+            CompilationOptions::default(),
+            false,
+            Some(vec!["A".to_string()]),
+        )
+        .expect("CW-207: subsetted compile_cached_font_inner must succeed");
+
+        use read_fonts::{FontRef, TableProvider};
+        let font_ref = FontRef::new(&ttf).expect("valid compiled TTF");
+        let cmap = font_ref.cmap().expect("cmap");
+        let gid = cmap.map_codepoint('A').expect("'A' mapped");
+        let glyf = font_ref.glyf().expect("glyf");
+        let loca = font_ref.loca(None).expect("loca");
+        let glyph = loca
+            .get_glyf(gid, &glyf)
+            .expect("loca lookup")
+            .expect("non-empty 'A' glyph");
+        let x_min = glyph.x_min();
+        assert_eq!(
+            x_min, 25,
+            "CW-207: subsetted compile_cached_font_inner must bake automatic metric_left (+25) once, not twice (got x_min={x_min})"
         );
     }
 }

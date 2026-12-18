@@ -3052,6 +3052,7 @@ impl RustDoc {
                     s,
                     end - s,
                     items,
+                    collect_removed,
                 ) else {
                     // CW-111: Restore `cached_shared`'s glyph entry on splice failure
                     // so it is never left holding the empty placeholder glyph.
@@ -3060,7 +3061,7 @@ impl RustDoc {
                 };
                 self.revision += 1;
                 self.update_cached_shared_glyph(prev_rev, g_idx);
-                return Some(if collect_removed { removed } else { Vec::new() });
+                return Some(removed);
             }
         }
         let arr = self.get_meta_array_mut(path)?;
@@ -5015,6 +5016,59 @@ fn delete_glyph_slot_path(slot: &mut GlyphSlot, sub: &[PathSeg]) -> bool {
     match slot {
         GlyphSlot::Raw(v) => delete_nested(Arc::make_mut(v), sub),
         GlyphSlot::Typed(t) => {
+            // CW-210: In-place typed fast paths for `format_specific` key deletion
+            // (avoids cloning the entire glyph via `t.to_value()` + `GlyphSlot::from_value`).
+            match sub {
+                [PathSeg::Key(fs), PathSeg::Key(k)] if fs == "format_specific" => {
+                    if !t.glyph.format_specific.contains_key(k.as_str()) {
+                        return false;
+                    }
+                    return Arc::make_mut(&mut t.glyph)
+                        .format_specific
+                        .remove(k.as_str())
+                        .is_some();
+                }
+                [PathSeg::Key(layers), PathSeg::Index(l), PathSeg::Key(fs), PathSeg::Key(k)]
+                    if layers == "layers" && fs == "format_specific" =>
+                {
+                    if *l >= t.glyph.layers.len()
+                        || !t.glyph.layers[*l].format_specific.contains_key(k.as_str())
+                    {
+                        return false;
+                    }
+                    return Arc::make_mut(&mut t.glyph).layers[*l]
+                        .format_specific
+                        .remove(k.as_str())
+                        .is_some();
+                }
+                [PathSeg::Key(layers), PathSeg::Index(l), PathSeg::Key(shapes), PathSeg::Index(s), PathSeg::Key(fs), PathSeg::Key(k)]
+                    if layers == "layers" && shapes == "shapes" && fs == "format_specific" =>
+                {
+                    let has_key = t
+                        .glyph
+                        .layers
+                        .get(*l)
+                        .and_then(|layer| layer.shapes.get(*s))
+                        .is_some_and(|shape| match shape {
+                            babelfont::Shape::Path(p) => p.format_specific.contains_key(k.as_str()),
+                            babelfont::Shape::Component(c) => {
+                                c.format_specific.contains_key(k.as_str())
+                            }
+                            babelfont::Shape::FormatSpecific(_) => false,
+                        });
+                    if !has_key {
+                        return false;
+                    }
+                    return match &mut Arc::make_mut(&mut t.glyph).layers[*l].shapes[*s] {
+                        babelfont::Shape::Path(p) => p.format_specific.remove(k.as_str()).is_some(),
+                        babelfont::Shape::Component(c) => {
+                            c.format_specific.remove(k.as_str()).is_some()
+                        }
+                        babelfont::Shape::FormatSpecific(_) => false,
+                    };
+                }
+                _ => {}
+            }
             let mut val = t.to_value();
             if delete_nested(&mut val, sub) {
                 *slot = GlyphSlot::from_value(val);
@@ -5086,6 +5140,7 @@ fn splice_glyph_slot_array(
     start: usize,
     delete_count: usize,
     items: Vec<Value>,
+    collect_removed: bool,
 ) -> Option<Vec<Value>> {
     match slot {
         GlyphSlot::Raw(v) => {
@@ -5096,9 +5151,52 @@ fn splice_glyph_slot_array(
             let arr = cur.as_array_mut()?;
             let s = start.min(arr.len());
             let end = s.saturating_add(delete_count).min(arr.len());
-            Some(arr.splice(s..end, items).collect())
+            if collect_removed {
+                Some(arr.splice(s..end, items).collect())
+            } else {
+                drop(arr.splice(s..end, items));
+                Some(Vec::new())
+            }
         }
         GlyphSlot::Typed(t) => {
+            // CW-210: Typed in-place splice fast paths avoiding full glyph JSON round-trip.
+            match sub {
+                [PathSeg::Key(k)] if k == "layers" && items.is_empty() && !collect_removed => {
+                    let g = Arc::make_mut(&mut t.glyph);
+                    let s = start.min(g.layers.len());
+                    let end = s.saturating_add(delete_count).min(g.layers.len());
+                    drop(g.layers.drain(s..end));
+                    return Some(Vec::new());
+                }
+                [PathSeg::Key(k)] if k == "codepoints" => {
+                    let mut parsed_cps = Vec::with_capacity(items.len());
+                    let mut all_valid = true;
+                    for item in &items {
+                        if let Some(cp) = item.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                            parsed_cps.push(cp);
+                        } else {
+                            all_valid = false;
+                            break;
+                        }
+                    }
+                    if all_valid {
+                        let g = Arc::make_mut(&mut t.glyph);
+                        let s = start.min(g.codepoints.len());
+                        let end = s.saturating_add(delete_count).min(g.codepoints.len());
+                        let removed = if collect_removed {
+                            g.codepoints
+                                .splice(s..end, parsed_cps)
+                                .map(Value::from)
+                                .collect()
+                        } else {
+                            drop(g.codepoints.splice(s..end, parsed_cps));
+                            Vec::new()
+                        };
+                        return Some(removed);
+                    }
+                }
+                _ => {}
+            }
             let mut val = t.to_value();
             let mut cur = &mut val;
             for seg in sub {
@@ -5107,7 +5205,12 @@ fn splice_glyph_slot_array(
             let arr = cur.as_array_mut()?;
             let s = start.min(arr.len());
             let end = s.saturating_add(delete_count).min(arr.len());
-            let removed: Vec<Value> = arr.splice(s..end, items).collect();
+            let removed: Vec<Value> = if collect_removed {
+                arr.splice(s..end, items).collect()
+            } else {
+                drop(arr.splice(s..end, items));
+                Vec::new()
+            };
             *slot = GlyphSlot::from_value(val);
             Some(removed)
         }

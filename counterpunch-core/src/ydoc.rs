@@ -966,7 +966,7 @@ pub fn hydrate_ydoc_from_updates(updates: &[&[u8]]) -> CoreResult<Doc> {
 /// Encode the full state of a `yrs::Doc` as a v1 binary update.
 pub fn encode_ydoc_state(doc: &Doc) -> Vec<u8> {
     let txn = doc.transact();
-    txn.encode_state_as_update_v1(&yrs::StateVector::default())
+    crate::yjs_utils::encode_state_as_update_v1_presized(&txn, &yrs::StateVector::default())
 }
 
 // ── Y.Doc → JSON Reconstruction ─────────────────────────────────────────────
@@ -2412,7 +2412,10 @@ pub fn encode_glyph_json_to_ydoc_v1(
     let mut txn = doc.transact_mut();
     ydoc_write::fill_glyph_ymap(&mut txn, &glyph_map, glyph_json)
         .map_err(CoreError::Hydration)?;
-    Ok(txn.encode_state_as_update_v1(&yrs::StateVector::default()))
+    Ok(crate::yjs_utils::encode_state_as_update_v1_presized(
+        &txn,
+        &yrs::StateVector::default(),
+    ))
 }
 
 #[cfg(test)]

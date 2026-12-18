@@ -784,7 +784,3 @@ export class FeaturesManager {
         return featureParts.length > 0 ? featureParts.join(',') : undefined;
     }
 }
-
-if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { FeaturesManager };
-}

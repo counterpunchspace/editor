@@ -1,4 +1,7 @@
 import { MAX_YJS_PACKET_BYTES } from './generated/collab-protocol-limits';
+import { isRecord as isPlainRecord } from './type-guards';
+import { fromYDrawingWithoutFormatSpecific } from './yjs-prelim';
+import { parseFeatureVariationGlyphName } from './babelfont-model';
 import * as Y from './rust-yrs';
 import { extractRootMapStringValuesV1, inspectYjsUpdateV1 } from './rust-yrs';
 import { assertCompileStamp } from './edit-intent';
@@ -1159,10 +1162,6 @@ function entryChangesDrawingSet(entry: {
             return segments[1];
     }
     return null;
-}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-    return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
 function asPlainRecord(value: unknown): Record<string, unknown> {
@@ -4571,16 +4570,20 @@ export class PatchSyncEngine {
             this.isDocumentIdBroken(documentId)
         )
             return false;
-        // CW-107: Tombstoned glyphs with no retained local state can be torn
-        // down directly instead of encoding into dormant bytes.
+        // CW-107 / CT-99: Tombstoned glyphs with no retained local state can be
+        // torn down directly instead of encoding into dormant bytes (skipped
+        // while linked peers are connected, matching CT-82).
+        const mappedName = this._glyphNameById.get(glyphId);
         if (
+            !this._hasConnectedLinkedPeers() &&
             this._isTombstonedGlyphDocument(documentId) &&
-            !this._glyphHasRetainedLocalState(
-                glyphId,
-                this._glyphNameById.get(glyphId)
-            )
+            !this._glyphHasRetainedLocalState(glyphId, mappedName)
         ) {
             this._teardownGlyphShard(glyphId);
+            this._forgetGlyphNameForId(glyphId);
+            this._deleteGlyphNameIfOwned(mappedName, glyphId);
+            this._sparseWorkingGlyphIds.delete(glyphId);
+            this._workerDocumentUnloadCallback?.([documentId]);
             return true;
         }
         const bytes =
@@ -4703,7 +4706,7 @@ export class PatchSyncEngine {
         protectGlyphId?: string
     ): number {
         if (this._liveGlyphLruOrder.size <= maxLive) return 0;
-        const activeGlyphName =
+        const rawActiveGlyphName =
             typeof window !== 'undefined'
                 ? (
                       window as Window & {
@@ -4713,6 +4716,10 @@ export class PatchSyncEngine {
                       }
                   ).glyphCanvas?.getCurrentGlyphName?.() || null
                 : null;
+        const activeGlyphName = rawActiveGlyphName
+            ? (parseFeatureVariationGlyphName(rawActiveGlyphName)?.baseName ??
+              rawActiveGlyphName)
+            : null;
         const activeGlyphId = activeGlyphName
             ? this._glyphIdByName.get(activeGlyphName)
             : undefined;
@@ -16432,7 +16439,12 @@ export class PatchSyncEngine {
                 if (
                     !knownDiffering &&
                     drawingFingerprint(record) ===
-                        drawingFingerprint(fromYDrawing(drawingMap))
+                        drawingFingerprint(
+                            fromYDrawingWithoutFormatSpecific(
+                                drawingMap,
+                                fromYDrawing
+                            )
+                        )
                 )
                     continue;
                 const writes = pendingWrites.get(glyphId) ?? [];
@@ -16461,10 +16473,7 @@ export class PatchSyncEngine {
                             for (const { drawingMap, record } of writes) {
                                 this._replaceDrawingMapContents(
                                     drawingMap,
-                                    cloneHistoryValue(record) as Record<
-                                        string,
-                                        unknown
-                                    >
+                                    record
                                 );
                             }
                         },
@@ -16539,7 +16548,12 @@ export class PatchSyncEngine {
             return (
                 drawingMap instanceof Y.Map &&
                 drawingFingerprint(record) !==
-                    drawingFingerprint(fromYDrawing(drawingMap))
+                    drawingFingerprint(
+                        fromYDrawingWithoutFormatSpecific(
+                            drawingMap,
+                            fromYDrawing
+                        )
+                    )
             );
         };
         if (shard.kind === 'live') return differsFromDoc(shard.doc);
@@ -20300,10 +20314,9 @@ export class PatchSyncEngine {
         drawingMap: Y.Map<unknown>,
         nextRecord: Record<string, unknown>
     ): void {
-        const existingRecord = fromYDrawing(drawingMap) as Record<
-            string,
-            unknown
-        > | null;
+        const existingRecord = {
+            is_background: drawingMap.get('is_background') === true
+        };
         const sanitizedRecord = toRestingDrawingJson(nextRecord, {
             existing: existingRecord,
             mode: 'replace',

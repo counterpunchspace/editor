@@ -2073,8 +2073,7 @@ function syncImmediateUndoOutlineDrawingFromModel(
         ?.findDrawingById(drawingId);
     if (
         drawing?.is_background === true ||
-        drawingId.startsWith('background-') ||
-        drawing?.isAutomaticAlignedDrawing?.() === true
+        drawingId.startsWith('background-')
     )
         return false;
     outlineEditor?.cancelPendingDrawingSwitchAnimation?.();
@@ -2400,7 +2399,7 @@ function applyLocalUndoRedoVisualSync(
         deferRenderForCompile;
     const refreshedExactDrawing =
         !committedEntriesTouchAxes(entries) &&
-        !entriesTouchMasters(entries) &&
+        !entriesTouchMasterLocationOrTopology(entries) &&
         syncImmediateUndoOutlineDrawingFromModel(
             editedGlyphName,
             drawingId,
@@ -3056,7 +3055,8 @@ export async function handleCommittedChangeRefresh(
             !requiresBackgroundDrawingRefresh &&
             !committedEntriesTouchAxes(entries) &&
             !entriesTouchMasterLocationOrTopology(entries) &&
-            selectedDrawing?.isAutomaticAlignedDrawing?.() !== true;
+            (!isRemote ||
+                selectedDrawing?.isAutomaticAlignedDrawing?.() !== true);
         let refreshOptions: Parameters<
             typeof refreshCanvasFromCommittedModelSync
         >[2];

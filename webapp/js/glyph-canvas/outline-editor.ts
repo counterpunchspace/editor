@@ -11768,46 +11768,28 @@ export class OutlineEditor {
             return;
         }
         // Check if clicking on an anchor (anchors take priority over points)
-        if (this.hoveredAnchorIndex !== null) {
-            this.selectedGuideHandle = null;
-            this.selectedSidebearingHandle = null;
-            this.selectedTransientAnchor = null;
-            if (e.shiftKey) {
-                // Shift-click: add to or remove from selection (keep points selected for mixed selection)
-                const existingIndex = this.selectedAnchors.indexOf(
-                    this.hoveredAnchorIndex
-                );
-                if (existingIndex >= 0) {
-                    // Remove from selection
-                    this.selectedAnchors.splice(existingIndex, 1);
-                } else {
-                    // Add to selection
-                    this.selectedAnchors.push(this.hoveredAnchorIndex);
-                }
-                this.glyphCanvas.updatePropertyPanel();
-                this.glyphCanvas.render();
-            } else {
-                // Check if clicked anchor is already in selection
-                const isInSelection = this.selectedAnchors.includes(
-                    this.hoveredAnchorIndex
-                );
-                if (!isInSelection) {
-                    // Regular click on unselected anchor: select only this anchor, clear points and components
-                    this.selectedAnchors = [this.hoveredAnchorIndex];
-                    this.selectedPoints = []; // Clear point selection
+        if (
+            this.handleIndexedSelectionPointerDown(
+                e,
+                this.hoveredAnchorIndex,
+                this.selectedAnchors,
+                () => {
+                    this.selectedAnchors = [this.hoveredAnchorIndex!];
+                    this.selectedPoints = [];
                     this.selectedComponents = [];
+                },
+                () => {
+                    this.isDraggingAnchor = true;
+                    this.resetLiveAnchorRefreshState();
+                    this.beginPointerDragTransaction(e, {
+                        dragType: 'anchor',
+                        label: 'Drag anchor',
+                        compileChangeSource: 'mouse-drag-anchor',
+                        preDragDesc: this._buildAnchorDesc()
+                    });
                 }
-                // If already in selection, keep all selected anchors and points
-                // Start dragging (all selected anchors and points)
-                this.isDraggingAnchor = true;
-                this.resetLiveAnchorRefreshState();
-                this.beginPointerDragTransaction(e, {
-                    dragType: 'anchor',
-                    label: 'Drag anchor',
-                    compileChangeSource: 'mouse-drag-anchor',
-                    preDragDesc: this._buildAnchorDesc()
-                });
-            }
+            )
+        ) {
             return; // Don't start canvas panning
         }
         // Check if clicking on a point
@@ -11925,45 +11907,34 @@ export class OutlineEditor {
         }
         if (this.handlePathSegmentSelectionClick(e)) return;
         // Components hit last: nodes, anchors, and segments sit on top of fills.
-        if (this.hoveredComponentIndex !== null) {
-            this.selectedGuideHandle = null;
-            this.selectedSidebearingHandle = null;
-            this.selectedTransientAnchor = null;
-            if (e.shiftKey) {
-                // Shift-click: add to or remove from selection (keep points and anchors for mixed selection)
-                const existingIndex = this.selectedComponents.indexOf(
-                    this.hoveredComponentIndex
-                );
-                if (existingIndex >= 0)
-                    this.selectedComponents.splice(existingIndex, 1);
-                else this.selectedComponents.push(this.hoveredComponentIndex);
-                this.glyphCanvas.updatePropertyPanel();
-                this.glyphCanvas.render();
-            } else {
-                const isInSelection = this.selectedComponents.includes(
-                    this.hoveredComponentIndex
-                );
-                if (!isInSelection) {
-                    this.selectedComponents = [this.hoveredComponentIndex];
+        if (
+            this.handleIndexedSelectionPointerDown(
+                e,
+                this.hoveredComponentIndex,
+                this.selectedComponents,
+                () => {
+                    this.selectedComponents = [this.hoveredComponentIndex!];
                     this.selectedPoints = [];
                     this.selectedAnchors = [];
+                },
+                () => {
+                    if (this.isAutomaticComposedDrawing()) {
+                        this.glyphCanvas.updatePropertyPanel();
+                        this.glyphCanvas.render();
+                        return;
+                    }
+                    this.isDraggingComponent = true;
+                    this._metricsKeyInteractionSide = null;
+                    this._componentDragDeltaX = 0;
+                    this.beginPointerDragTransaction(e, {
+                        dragType: 'component',
+                        label: 'Drag component',
+                        compileChangeSource: 'mouse-drag-outline',
+                        preDragDesc: this._buildComponentDesc()
+                    });
                 }
-                // If already in selection, keep all selected components, points, and anchors
-                if (this.isAutomaticComposedDrawing()) {
-                    this.glyphCanvas.updatePropertyPanel();
-                    this.glyphCanvas.render();
-                    return;
-                }
-                this.isDraggingComponent = true;
-                this._metricsKeyInteractionSide = null;
-                this._componentDragDeltaX = 0;
-                this.beginPointerDragTransaction(e, {
-                    dragType: 'component',
-                    label: 'Drag component',
-                    compileChangeSource: 'mouse-drag-outline',
-                    preDragDesc: this._buildComponentDesc()
-                });
-            }
+            )
+        ) {
             return;
         }
         // Do not start a marquee selection when clicking empty space over
@@ -11971,6 +11942,29 @@ export class OutlineEditor {
         // segments/components above still take priority when overlapping.
         if (isHoveringOtherGlyph) return;
         this.beginMarqueeSelection(e);
+    }
+    private handleIndexedSelectionPointerDown(
+        e: MouseEvent,
+        hoveredIndex: number | null,
+        selectedIndices: number[],
+        selectSole: () => void,
+        startDrag: () => void
+    ): boolean {
+        if (hoveredIndex === null) return false;
+        this.selectedGuideHandle = null;
+        this.selectedSidebearingHandle = null;
+        this.selectedTransientAnchor = null;
+        if (e.shiftKey) {
+            const existingIndex = selectedIndices.indexOf(hoveredIndex);
+            if (existingIndex >= 0) selectedIndices.splice(existingIndex, 1);
+            else selectedIndices.push(hoveredIndex);
+            this.glyphCanvas.updatePropertyPanel();
+            this.glyphCanvas.render();
+        } else {
+            if (!selectedIndices.includes(hoveredIndex)) selectSole();
+            startDrag();
+        }
+        return true;
     }
     private async settleExactDrawingAfterSliderRelease(): Promise<void> {
         if (!this.selectedDrawingId) return;

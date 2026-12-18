@@ -900,7 +900,9 @@ class GlyphOverview extends GlyphOverviewView {
         if (mode === 'text') {
             // Clear editing highlight when switching to text mode
             this.setEditingHighlight(null);
-            this.schedulePendingChangedGlyphRefresh(true);
+            if (!this.isOverviewHidden()) {
+                this.schedulePendingChangedGlyphRefresh(true);
+            }
         }
     }
 

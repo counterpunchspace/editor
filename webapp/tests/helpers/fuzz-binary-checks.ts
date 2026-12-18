@@ -4409,6 +4409,60 @@ export async function collectBinaryFacts(
                         : {})
                 };
             }
+            const awaitEditingOutlinesMatchFresh = async (
+                initialEditingBytes: Uint8Array,
+                initialEditingOutlines: Array<{
+                    path: string;
+                    advance: number;
+                }>,
+                freshOutlines: Array<{ path: string; advance: number }>,
+                outlineOpts: { text: string; location: Record<string, number> }
+            ): Promise<Array<{ path: string; advance: number }>> => {
+                let editingOutlines = initialEditingOutlines;
+                const freshOutlinesJson = JSON.stringify(freshOutlines);
+                if (JSON.stringify(editingOutlines) === freshOutlinesJson) {
+                    return editingOutlines;
+                }
+                let lastSeenBytes: Uint8Array | null = initialEditingBytes;
+                await new Promise<void>((resolve) => {
+                    let settled = false;
+                    const finish = () => {
+                        if (settled) return;
+                        settled = true;
+                        window.removeEventListener(
+                            'editingFontCompiled',
+                            onCompiled
+                        );
+                        clearInterval(pollTimer);
+                        clearTimeout(timeoutTimer);
+                        resolve();
+                    };
+                    const checkNow = () => {
+                        const nextBytes: Uint8Array | null =
+                            w.fontManager?.editingFont ?? null;
+                        if (!nextBytes || nextBytes === lastSeenBytes) {
+                            return;
+                        }
+                        lastSeenBytes = nextBytes;
+                        editingOutlines = shapeEditingBytesCached(
+                            nextBytes,
+                            outlineOpts
+                        );
+                        if (
+                            JSON.stringify(editingOutlines) ===
+                            freshOutlinesJson
+                        ) {
+                            finish();
+                        }
+                    };
+                    const onCompiled = () => checkNow();
+                    window.addEventListener('editingFontCompiled', onCompiled);
+                    const pollTimer = setInterval(checkNow, 25);
+                    const timeoutTimer = setTimeout(finish, 2000);
+                    checkNow();
+                });
+                return editingOutlines;
+            };
             if (reusedBinaryFromSeedCache) {
                 await compileReadyPromise;
                 const composites = checkCompositesNow();
@@ -4427,7 +4481,7 @@ export async function collectBinaryFacts(
                             error: 'not compiled'
                         };
                     } else {
-                        const editingOutlines = shapeEditingBytesCached(
+                        const initialEditingOutlines = shapeEditingBytesCached(
                             editingBytes,
                             readOutlines
                         );
@@ -4439,6 +4493,13 @@ export async function collectBinaryFacts(
                                 outlinesKey;
                             matchedSeedCacheEntry.freshOutlines = freshOutlines;
                         }
+                        const editingOutlines =
+                            await awaitEditingOutlinesMatchFresh(
+                                editingBytes,
+                                initialEditingOutlines,
+                                freshOutlines,
+                                readOutlines
+                            );
                         if (binaryHashPromise) {
                             await binaryHashPromise;
                         }
@@ -4578,7 +4639,10 @@ export async function collectBinaryFacts(
                         | Record<number, [string, number]>
                     >
                 >;
-                glyphOutlines: Map<string, [string, number]>;
+                glyphOutlines: Map<
+                    string,
+                    { path: string; hvarKey: string; advance: number }
+                >;
                 cmap: Map<string, Record<string, number>>;
                 substitutions: Map<string, Record<string, number>>;
                 variationSamples: Map<
@@ -4928,15 +4992,16 @@ export async function collectBinaryFacts(
                                 dataArrayOffset
                             };
                         }
-                        const baseKey = hashSfntInputs(
-                            ['fvar', 'avar', 'HVAR', 'hhea'],
+                        const pathBaseKey = hashSfntInputs(
+                            ['fvar', 'avar'],
                             JSON.stringify({
                                 headOutlineFields,
                                 numGlyphs,
                                 gvarSharedDigest
                             })
                         );
-                        if (!baseKey) {
+                        const hvarKey = hashSfntInputs(['HVAR', 'hhea'], '');
+                        if (!pathBaseKey || !hvarKey) {
                             return null;
                         }
                         const glyphInputDigest = new Map<
@@ -5112,7 +5177,7 @@ export async function collectBinaryFacts(
                             glyphInputDigest.set(gid, digest);
                             return digest;
                         };
-                        return { baseKey, digestForGid };
+                        return { pathBaseKey, hvarKey, digestForGid };
                     })();
                     const extractGlyphOutline = (
                         instance: any,
@@ -5124,21 +5189,31 @@ export async function collectBinaryFacts(
                             : null;
                         const cacheKey =
                             perGlyphCache && gidDigest
-                                ? `${perGlyphCache.baseKey}|${locationKey}|${gidDigest}`
+                                ? `${perGlyphCache.pathBaseKey}|${locationKey}|${gidDigest}`
                                 : null;
-                        if (cacheKey) {
+                        if (cacheKey && perGlyphCache) {
                             const hit = tableCache.glyphOutlines.get(cacheKey);
                             if (hit !== undefined) {
                                 tableCache.glyphOutlines.delete(cacheKey);
-                                tableCache.glyphOutlines.set(cacheKey, hit);
-                                return hit;
+                                if (hit.hvarKey === perGlyphCache.hvarKey) {
+                                    tableCache.glyphOutlines.set(cacheKey, hit);
+                                    return [hit.path, hit.advance];
+                                }
+                                const nextAdvance = Number(
+                                    instance.glyphHAdvance(gid)
+                                );
+                                const updated = {
+                                    path: hit.path,
+                                    hvarKey: perGlyphCache.hvarKey,
+                                    advance: nextAdvance
+                                };
+                                tableCache.glyphOutlines.set(cacheKey, updated);
+                                return [updated.path, updated.advance];
                             }
                         }
-                        const pair: [string, number] = [
-                            String(instance.glyphToPath(gid) ?? ''),
-                            Number(instance.glyphHAdvance(gid))
-                        ];
-                        if (cacheKey) {
+                        const path = String(instance.glyphToPath(gid) ?? '');
+                        const advance = Number(instance.glyphHAdvance(gid));
+                        if (cacheKey && perGlyphCache) {
                             if (
                                 tableCache.glyphOutlines.size >=
                                 GLYPH_OUTLINE_CACHE_MAX
@@ -5150,9 +5225,13 @@ export async function collectBinaryFacts(
                                     tableCache.glyphOutlines.delete(oldest);
                                 }
                             }
-                            tableCache.glyphOutlines.set(cacheKey, pair);
+                            tableCache.glyphOutlines.set(cacheKey, {
+                                path,
+                                hvarKey: perGlyphCache.hvarKey,
+                                advance
+                            });
                         }
-                        return pair;
+                        return [path, advance];
                     };
                     outlines = {};
                     for (const [locationKey, location] of stationLocations) {
@@ -5871,59 +5950,12 @@ export async function collectBinaryFacts(
                         const freshOutlines = shapeOutlinesWithFont(
                             fontAt(full(readOutlines.location))
                         );
-                        // FS-27: If M's editingFont lagged slightly behind the
-                        // fresh compile, wait up to 2000ms in-page on
-                        // `editingFontCompiled` so Node avoids an extra CDP poll.
-                        const freshOutlinesJson = JSON.stringify(freshOutlines);
-                        if (
-                            JSON.stringify(editingOutlines) !==
-                            freshOutlinesJson
-                        ) {
-                            let lastSeenBytes: Uint8Array | null = editingBytes;
-                            await new Promise<void>((resolve) => {
-                                let settled = false;
-                                const finish = () => {
-                                    if (settled) return;
-                                    settled = true;
-                                    window.removeEventListener(
-                                        'editingFontCompiled',
-                                        onCompiled
-                                    );
-                                    clearInterval(pollTimer);
-                                    clearTimeout(timeoutTimer);
-                                    resolve();
-                                };
-                                const checkNow = () => {
-                                    const nextBytes: Uint8Array | null =
-                                        w.fontManager?.editingFont ?? null;
-                                    if (
-                                        !nextBytes ||
-                                        nextBytes === lastSeenBytes
-                                    ) {
-                                        return;
-                                    }
-                                    lastSeenBytes = nextBytes;
-                                    editingOutlines = shapeEditingBytesCached(
-                                        nextBytes,
-                                        readOutlines
-                                    );
-                                    if (
-                                        JSON.stringify(editingOutlines) ===
-                                        freshOutlinesJson
-                                    ) {
-                                        finish();
-                                    }
-                                };
-                                const onCompiled = () => checkNow();
-                                window.addEventListener(
-                                    'editingFontCompiled',
-                                    onCompiled
-                                );
-                                const pollTimer = setInterval(checkNow, 25);
-                                const timeoutTimer = setTimeout(finish, 2000);
-                                checkNow();
-                            });
-                        }
+                        editingOutlines = await awaitEditingOutlinesMatchFresh(
+                            editingBytes,
+                            editingOutlines,
+                            freshOutlines,
+                            readOutlines
+                        );
                         if (binaryHashPromise) {
                             await binaryHashPromise;
                         }

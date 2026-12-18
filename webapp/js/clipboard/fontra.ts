@@ -1,3 +1,4 @@
+import { isRecord } from '../type-guards';
 /**
  * Fontra web clipboard interchange (`fontra/json-clipboard`).
  *
@@ -79,10 +80,6 @@ type FontraStaticGlyph = {
     anchors?: unknown[];
     guidelines?: unknown[];
 };
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return !!value && typeof value === 'object' && !Array.isArray(value);
-}
 
 function optionalNumber(value: unknown): number | null {
     return typeof value === 'number' && Number.isFinite(value) ? value : null;

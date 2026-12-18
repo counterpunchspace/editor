@@ -1,6 +1,7 @@
 /**
  * Run Python Script dialog — browse and run scripts from the Settings Folder.
  */
+import { createEl as el } from './ui/dom';
 
 import { createModalSearchControl } from './find-glyph-dialog';
 import { Logger } from './logger';
@@ -199,17 +200,6 @@ function collectFolderOptions(items: RunnableScript[]): string[] {
         if (b === ALL_SCRIPTS_FOLDER) return 1;
         return a.localeCompare(b);
     });
-}
-
-function el<K extends keyof HTMLElementTagNameMap>(
-    tag: K,
-    className?: string,
-    text?: string
-): HTMLElementTagNameMap[K] {
-    const node = document.createElement(tag);
-    if (className) node.className = className;
-    if (text !== undefined) node.textContent = text;
-    return node;
 }
 
 function getScopedScripts(options?: {

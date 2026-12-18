@@ -1,4 +1,5 @@
 import { isCollabTraceOn, recordCollabTrace } from './collab-trace';
+import { parseFeatureVariationGlyphName } from './babelfont-model';
 import { subscribeDocumentLoaded } from './cloud-adapter-held-deltas';
 import type { CloudOutboundUpdatePacket } from './cloud-adapter-outbox';
 import {
@@ -325,7 +326,8 @@ export function liveGlyphDocumentIdsFromSubset(
     glyphNames: string[]
 ): string[] {
     const fromNames = glyphNames.flatMap((name) => {
-        const documentId = bridge.glyphDocumentIdForName?.(name);
+        const baseName = parseFeatureVariationGlyphName(name)?.baseName ?? name;
+        const documentId = bridge.glyphDocumentIdForName?.(baseName);
         return documentId ? [documentId] : [];
     });
     if (fromNames.length) return [...new Set(fromNames)];
@@ -1331,7 +1333,9 @@ export class CloudLiveSession {
         const roleBeforeResume = this._currentTokenRole();
         const needsRefresh =
             Boolean(this._options.refreshCredentials) &&
-            (wasSignedOut || this._credentialRefreshState.fetchedAt === 0);
+            (wasSignedOut ||
+                this._credentialRefreshState.fetchedAt === 0 ||
+                this._isReadOnly());
         const staleToken = this._token;
         this._credentialRefreshState.fetchedAt = 0;
         this._resetHttpOutboxRetryPhases({});
@@ -2327,6 +2331,8 @@ export class CloudLiveSession {
                         this._sessionErrors.delete(documentId);
                         this._notifyAfterErrorCleared();
                     }
+                    if (documentId.startsWith('glyph:'))
+                        droppedGlyphIds.add(documentId);
                 }
             } else if (state.kind === 'errored' && !state.errorKey)
                 this._clearDocumentError(documentId);

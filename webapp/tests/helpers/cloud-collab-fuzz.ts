@@ -4158,6 +4158,7 @@ export async function readCompiledOutlines(
             glyphNames: string[];
             fixedLocation: Record<string, number>;
             deferFixedOutlinesUntilClean?: boolean;
+            onlyFixedOutlines?: boolean;
             awaitCleanMs?: number;
         };
         checkStateMachines?: { expectLinked: boolean };

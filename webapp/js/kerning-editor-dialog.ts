@@ -701,6 +701,47 @@ export class KerningEditorDialog {
         );
     }
 
+    private async ensureSparseKerningBlockersHydrated(
+        stations: Station[],
+        first: string,
+        second: string,
+        isRTL: boolean
+    ): Promise<Station[] | null> {
+        const expectedFont = window.fontManager?.currentFont;
+        const expectedBridge = window.patchSyncEngine;
+        if (!window.fontManager?.isLocalSparseFont?.()) return stations;
+        const blockerSet = new Set<string>();
+        for (const station of stations) {
+            const blockers =
+                expectedBridge?.listSparseKerningWriteBlockers?.(
+                    station.id || '',
+                    first,
+                    second,
+                    isRTL
+                ) ?? [];
+            for (const b of blockers) blockerSet.add(b);
+        }
+        if (blockerSet.size === 0) return stations;
+        const stationIds = stations.map((s) => s.id);
+        await window.fontManager.ensureLocalGlyphsHydrated(
+            Array.from(blockerSet)
+        );
+        if (
+            window.fontManager?.currentFont !== expectedFont ||
+            window.patchSyncEngine !== expectedBridge
+        ) {
+            return null;
+        }
+        const liveStations = this.getStations();
+        const reResolved: Station[] = [];
+        for (const id of stationIds) {
+            const match = liveStations.find((s) => s.id === id);
+            if (!match) return null;
+            reResolved.push(match);
+        }
+        return reResolved;
+    }
+
     private async commitCellValue(
         input: HTMLInputElement,
         forcedValue?: number | null
@@ -744,10 +785,22 @@ export class KerningEditorDialog {
             return;
         }
 
+        const hydrated = await this.ensureSparseKerningBlockersHydrated(
+            [station],
+            first,
+            second,
+            isRTL
+        );
+        if (!hydrated || hydrated.length === 0) {
+            delete input.dataset.skipNextCommit;
+            return;
+        }
+        const liveStation = hydrated[0];
+
         try {
             this.runKerningTransaction('Edit kerning pair', () =>
                 setKerningPairValueOnStation(
-                    station,
+                    liveStation,
                     first,
                     second,
                     nextValue,
@@ -764,7 +817,7 @@ export class KerningEditorDialog {
         this.renderTable({ preserveScroll: true });
     }
 
-    private deleteSelectedRow(): void {
+    private async deleteSelectedRow(): Promise<void> {
         if (
             this.selectedFirst === null ||
             this.selectedSecond === null ||
@@ -779,9 +832,17 @@ export class KerningEditorDialog {
         if (stations.length === 0) return;
 
         const isRTL = this.direction === 'rtl';
+        const liveStations = await this.ensureSparseKerningBlockersHydrated(
+            stations,
+            first,
+            second,
+            isRTL
+        );
+        if (!liveStations || liveStations.length === 0) return;
+
         try {
             this.runKerningTransaction('Delete kerning pair', () => {
-                for (const station of stations) {
+                for (const station of liveStations) {
                     setKerningPairValueOnStation(
                         station,
                         first,

@@ -1,3 +1,4 @@
+import { createEl as el } from './ui/dom';
 import {
     FontDestinationManifest,
     fontDestinationPluginManager
@@ -86,17 +87,6 @@ async function reloadPluginManager(content: HTMLElement): Promise<void> {
         input.dispatchEvent(new Event('input'));
     }
     scroller.scrollTop = scrollTop;
-}
-
-function el<K extends keyof HTMLElementTagNameMap>(
-    tagName: K,
-    className?: string,
-    ...children: (Node | string)[]
-): HTMLElementTagNameMap[K] {
-    const element = document.createElement(tagName);
-    if (className) element.className = className;
-    if (children.length) element.append(...children);
-    return element;
 }
 
 function createTextElement<K extends keyof HTMLElementTagNameMap>(

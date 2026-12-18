@@ -1,4 +1,5 @@
 import type { FileSystemAdapter, FileInfo } from './file-system-adapter';
+import { isRecord } from './type-guards';
 import { settingsFolder, SETTINGS_FOLDER_PATHS } from './settings-folder';
 import { postBinaryFontExportMessage } from './binary-font-export-message';
 import { Logger } from './logger';
@@ -83,10 +84,6 @@ type PyodideRuntime = {
     FS?: PyodideFileSystem;
     runPythonAsync: (code: string) => Promise<unknown>;
 };
-
-function isRecord(value: unknown): value is JsonRecord {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 function getRequiredString(record: JsonRecord, key: string): string {
     const value = record[key];

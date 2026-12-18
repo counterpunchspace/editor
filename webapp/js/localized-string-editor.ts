@@ -1,4 +1,5 @@
 import type { Babelfont } from './babelfont';
+import { createEl as el } from './ui/dom';
 import {
     DEFAULT_LANGUAGE_SYSTEM_TAG,
     formatLanguageSystemLabel,
@@ -101,19 +102,6 @@ export function getLocalizedStringPrimarySelection(
         isFallback: false,
         availableLocaleCount: 0
     };
-}
-
-function el<K extends keyof HTMLElementTagNameMap>(
-    tag: K,
-    className?: string,
-    text?: string,
-    ...children: Node[]
-): HTMLElementTagNameMap[K] {
-    const node = document.createElement(tag);
-    if (className) node.className = className;
-    if (text !== undefined) node.textContent = text;
-    if (children.length) node.append(...children);
-    return node;
 }
 
 function createTextField(

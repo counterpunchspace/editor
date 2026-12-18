@@ -1,3 +1,4 @@
+import { isRecord } from '../type-guards';
 // The GitHub login and the repositories the GitHub plugin works with.
 //
 // One token serves the whole editor, like `gh auth login`, and is only needed
@@ -82,10 +83,6 @@ export type ParsedGitHubTarget = {
      */
     ambiguousSegments?: string[];
 };
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 function readField(
     record: Record<string, unknown>,

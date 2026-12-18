@@ -1340,7 +1340,7 @@ fn stroke_with_pen_points(
         }
     }
     if stops.is_empty() {
-        return stroke_deterministic(skeleton, settings, path.closed);
+        return stroke_uniform(skeleton, settings, path.closed);
     }
     stops.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
     // On open paths, anchor endpoints without an explicit pen point to the path's
@@ -1588,46 +1588,13 @@ pub fn expand_stroked_path_with_options(
             return Ok(Some(out));
         }
 
-        let mut skeleton = path.to_kurbo()?;
+        let skeleton = path.to_kurbo()?;
 
         if has_pen_pts {
             // Variable-width / calligraphic Glyphs 4 penPoints path:
             stroke_with_pen_points(path, &skeleton, settings)
         } else {
-            // Apply anisotropic scaling if strokeHeight != strokeWidth.
-            let aniso = (settings.height - settings.width).abs() > 1e-4;
-            let y_scale = settings.width / settings.height;
-            if aniso {
-                skeleton.apply_affine(Affine::scale_non_uniform(1.0, y_scale));
-            }
-
-            // Handle Glyphs inscribed round cap (cap == 2): pulls endpoint back by r - 2.
-            if !path.closed {
-                let r = settings.width * 0.5;
-                let trim_s = if settings.cap_start == GlyphsCap::RoundInscribed {
-                    (r - 2.0).max(0.0)
-                } else {
-                    0.0
-                };
-                let trim_e = if settings.cap_end == GlyphsCap::RoundInscribed {
-                    (r - 2.0).max(0.0)
-                } else {
-                    0.0
-                };
-                if trim_s > 0.0 || trim_e > 0.0 {
-                    skeleton = trim_open_endpoints(&skeleton, trim_s, trim_e);
-                }
-            }
-
-            let mut contours = stroke_deterministic(&skeleton, settings, path.closed);
-
-            if aniso {
-                let inv = Affine::scale_non_uniform(1.0, 1.0 / y_scale);
-                for c in &mut contours {
-                    c.apply_affine(inv);
-                }
-            }
-            contours
+            stroke_uniform(&skeleton, settings, path.closed)
         }
     };
 
@@ -1666,6 +1633,81 @@ pub fn expand_stroked_path(path: &Path) -> Result<Option<Vec<Path>>, BabelfontEr
     expand_stroked_path_with_options(path, false)
 }
 
+/// CW-209: Shared uniform stroke expansion (anisotropic scaling + inscribed
+/// round-cap endpoint trim + `stroke_deterministic` + inverse scaling).
+fn stroke_uniform(skeleton: &BezPath, settings: StrokeSettings, closed: bool) -> Vec<BezPath> {
+    let aniso = (settings.height - settings.width).abs() > 1e-4;
+    let y_scale = settings.width / settings.height;
+    let mut work = skeleton.clone();
+    if aniso {
+        work.apply_affine(Affine::scale_non_uniform(1.0, y_scale));
+    }
+
+    // Handle Glyphs inscribed round cap (cap == 2): pulls endpoint back by r - 2.
+    if !closed {
+        let r = settings.width * 0.5;
+        let trim_s = if settings.cap_start == GlyphsCap::RoundInscribed {
+            (r - 2.0).max(0.0)
+        } else {
+            0.0
+        };
+        let trim_e = if settings.cap_end == GlyphsCap::RoundInscribed {
+            (r - 2.0).max(0.0)
+        } else {
+            0.0
+        };
+        if trim_s > 0.0 || trim_e > 0.0 {
+            work = trim_open_endpoints(&work, trim_s, trim_e);
+        }
+    }
+
+    let mut contours = stroke_deterministic(&work, settings, closed);
+
+    if aniso {
+        let inv = Affine::scale_non_uniform(1.0, 1.0 / y_scale);
+        for c in &mut contours {
+            c.apply_affine(inv);
+        }
+    }
+    contours
+}
+
+/// CW-208: Union and flush accumulated positive strokes into `new_shapes` in
+/// shape-list order (called before any subtraction cutter and once at loop end).
+fn flush_combined_strokes(
+    combined_strokes: &mut BezPath,
+    had_expanded: &mut bool,
+    new_shapes: &mut Vec<Shape>,
+) -> Result<(), BabelfontError> {
+    if !*had_expanded {
+        return Ok(());
+    }
+    let contours = binary_op(
+        combined_strokes,
+        &BezPath::new(),
+        FillRule::NonZero,
+        BinaryOp::Union,
+    )
+    .map_err(|e| {
+        BabelfontError::FilterError(format!("Failed to union expanded strokes: {e}"))
+    })?;
+    for contour in contours.contours() {
+        let mut p = Path::from(contour.path.clone());
+        let area = contour.path.area();
+        if contour.outer {
+            if area < 0.0 {
+                p.reverse();
+            }
+        } else if area > 0.0 {
+            p.reverse();
+        }
+        new_shapes.push(Shape::Path(p));
+    }
+    combined_strokes.truncate(0);
+    *had_expanded = false;
+    Ok(())
+}
+
 /// Expand all stroked paths in a single layer.
 ///
 /// When `remove_overlaps` is true, all expanded strokes in the layer are
@@ -1690,13 +1732,13 @@ pub fn expand_strokes_in_layer(
 
     for shape in shapes {
         match shape {
-            // CW-114 / CW-178: When `remove_overlaps == true`, positive strokes merge
-            // into `combined_strokes` for a single `linesweeper` union, while stroked
-            // FIP-001 subtraction cutters are unioned separately in place to preserve
-            // their `fip001-boolean` tag and shape order.
+            // CW-114 / CW-178 / CW-208: When `remove_overlaps == true`, flush any
+            // preceding positive strokes BEFORE emitting a subtraction cutter so
+            // shapes after the cutter stay after the cutter for `Fip001Boolean`.
             Shape::Path(path) => {
                 let is_sub = babelfont::filters::path_is_subtraction(&path);
                 if remove_overlaps && is_sub {
+                    flush_combined_strokes(&mut combined_strokes, &mut had_expanded, &mut new_shapes)?;
                     match expand_stroked_path_with_options(&path, true)? {
                         Some(expanded) => {
                             for p in expanded {
@@ -1727,31 +1769,8 @@ pub fn expand_strokes_in_layer(
         }
     }
 
-    if remove_overlaps && had_expanded {
-        let contours = binary_op(
-            &combined_strokes,
-            &BezPath::new(),
-            FillRule::NonZero,
-            BinaryOp::Union,
-        )
-        .map_err(|e| {
-            BabelfontError::FilterError(format!("Failed to union expanded strokes: {e}"))
-        })?;
-        let mut merged = Vec::new();
-        for contour in contours.contours() {
-            let mut p = Path::from(contour.path.clone());
-            let area = contour.path.area();
-            if contour.outer {
-                if area < 0.0 {
-                    p.reverse();
-                }
-            } else if area > 0.0 {
-                p.reverse();
-            }
-            merged.push(Shape::Path(p));
-        }
-        merged.extend(new_shapes);
-        new_shapes = merged;
+    if remove_overlaps {
+        flush_combined_strokes(&mut combined_strokes, &mut had_expanded, &mut new_shapes)?;
     }
 
     layer.shapes = new_shapes;
@@ -2492,5 +2511,115 @@ mod tests {
             .count();
         assert!(pos_count >= 1, "positive stroke must remain non-subtraction");
         assert!(sub_count >= 1, "CW-178: subtraction cutter must remain separate with fip001-boolean tag");
+    }
+
+    #[test]
+    fn cw208_stroked_path_after_cutter_stays_after_cutter_under_remove_overlaps() {
+        use babelfont::filters::{Fip001Boolean, FontFilter};
+        // [positive_rect (0..400 x 0..400), cutter (0..400 x 0..400), stroked_path_after_cutter]
+        let rect = Path {
+            nodes: vec![
+                Node { x: 0.0, y: 0.0, nodetype: NodeType::Line, smooth: false, id: None, format_specific: Default::default() },
+                Node { x: 400.0, y: 0.0, nodetype: NodeType::Line, smooth: false, id: None, format_specific: Default::default() },
+                Node { x: 400.0, y: 400.0, nodetype: NodeType::Line, smooth: false, id: None, format_specific: Default::default() },
+                Node { x: 0.0, y: 400.0, nodetype: NodeType::Line, smooth: false, id: None, format_specific: Default::default() },
+            ],
+            closed: true,
+            ..Default::default()
+        };
+        let mut cutter = rect.clone();
+        cutter
+            .format_specific
+            .insert("fip001-boolean".to_string(), json!("subtraction"));
+
+        let mut after_stroke = Path {
+            nodes: vec![
+                Node { x: 50.0, y: 200.0, nodetype: NodeType::Move, smooth: false, id: None, format_specific: Default::default() },
+                Node { x: 350.0, y: 200.0, nodetype: NodeType::Line, smooth: false, id: None, format_specific: Default::default() },
+            ],
+            closed: false,
+            ..Default::default()
+        };
+        after_stroke.format_specific.insert(
+            "com.schriftgestalt.Glyphs.attr".to_string(),
+            json!({ "strokeWidth": 40 }),
+        );
+
+        let mut font = babelfont::Font::new();
+        font.masters
+            .push(babelfont::Master::new("Regular", "M1", Default::default()));
+        let mut g = babelfont::Glyph::new("A");
+        let mut l = Layer::new(500.0);
+        l.id = Some("M1".to_string());
+        l.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        l.shapes.push(Shape::Path(rect));
+        l.shapes.push(Shape::Path(cutter));
+        l.shapes.push(Shape::Path(after_stroke));
+        g.layers.push(l);
+        font.glyphs.push(g);
+
+        expand_strokes_in_layer(&mut font.glyphs.get_mut("A").unwrap().layers[0], true).unwrap();
+        Fip001Boolean.apply(&mut font).unwrap();
+        // `cutter` completely erases `rect` (which precedes it), while `after_stroke`
+        // (which follows `cutter`) MUST survive!
+        let remaining = &font.glyphs.get("A").unwrap().layers[0].shapes;
+        assert!(
+            !remaining.is_empty(),
+            "CW-208: stroked path after subtraction cutter must survive Fip001Boolean"
+        );
+    }
+
+    #[test]
+    fn cw209_pen_point_on_open_nodes0_fallback_preserves_aniso_and_inscribed_cap() {
+        // Open path with penPoint only on nodes[0] (which has no segment_idx -> stops.is_empty()),
+        // anisotropic strokeHeight != strokeWidth, and RoundInscribed caps (2).
+        let mut n0 = Node {
+            x: 0.0,
+            y: 0.0,
+            nodetype: NodeType::Move,
+            smooth: false,
+            id: None,
+            format_specific: Default::default(),
+        };
+        n0.format_specific.insert(
+            "com.schriftgestalt.Glyphs.userData".to_string(),
+            json!({ "penPoints": [{ "t": 0.5, "width": 60.0 }] }),
+        );
+        let n1 = Node {
+            x: 200.0,
+            y: 0.0,
+            nodetype: NodeType::Line,
+            smooth: false,
+            id: None,
+            format_specific: Default::default(),
+        };
+        let mut with_n0_pp = Path {
+            nodes: vec![n0, n1.clone()],
+            closed: false,
+            ..Default::default()
+        };
+        with_n0_pp.format_specific.insert(
+            "com.schriftgestalt.Glyphs.attr".to_string(),
+            json!({ "strokeWidth": 40, "strokeHeight": 80, "lineCapStart": 2, "lineCapEnd": 2 }),
+        );
+
+        let mut plain = with_n0_pp.clone();
+        plain.nodes[0].format_specific = Default::default();
+
+        let out_pp = expand_stroked_path_with_options(&with_n0_pp, false)
+            .unwrap()
+            .unwrap();
+        let out_plain = expand_stroked_path_with_options(&plain, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(out_pp.len(), out_plain.len());
+        assert_eq!(
+            out_pp[0].nodes.len(),
+            out_plain[0].nodes.len(),
+            "CW-209: nodes[0] penPoint fallback must match uniform anisotropic/inscribed-cap stroke"
+        );
+        for (a, b) in out_pp[0].nodes.iter().zip(out_plain[0].nodes.iter()) {
+            assert!((a.x - b.x).abs() < 1e-4 && (a.y - b.y).abs() < 1e-4);
+        }
     }
 }

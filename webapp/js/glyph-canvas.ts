@@ -8097,19 +8097,21 @@ class GlyphCanvas {
         this.focusCanvasForTextModeKerning();
     }
     private scheduleTextModeKerningCompile(reason: string): void {
-        const isGroupEdit = reason === 'kerning-group-membership';
-        fontManager.setEditingCompileContext(
-            isGroupEdit ? 'keyboard-kerning-groups' : 'keyboard-kerning-value',
-            isGroupEdit ? 'kerning-groups' : 'kerning-value'
-        );
-        fontManager.currentFont?.markDirty(reason);
         // Kerning edits already flow through PatchSyncEngine and the shared
         // committed-change funnel, which requests the authoritative immediate
         // editing compile after the worker Yjs update settles. Waking the
-        // auto-compile loop here creates a second local compile race that can
-        // briefly apply an intermediate kerning result before the committed
-        // compile lands.
+        // auto-compile loop or marking dirty here creates a second local
+        // compile race that can briefly apply an intermediate kerning result
+        // before the committed compile lands.
         if (!window.patchSyncEngine) {
+            const isGroupEdit = reason === 'kerning-group-membership';
+            fontManager.setEditingCompileContext(
+                isGroupEdit
+                    ? 'keyboard-kerning-groups'
+                    : 'keyboard-kerning-value',
+                isGroupEdit ? 'kerning-groups' : 'kerning-value'
+            );
+            fontManager.currentFont?.markDirty(reason);
             fontManager.currentFont?.requestRecompileWithoutDataChange?.();
             window.autoCompileManager?.checkAndSchedule?.();
         }
@@ -8983,6 +8985,7 @@ class GlyphCanvas {
     private boundTextModeKerningHandleMouseUp = (e: MouseEvent): void => {
         this.kerningHandleMoves.flush();
         this.endTextModeKerningHandleDrag();
+        this.endParagraphWidthHandleDrag();
         this.updateTextModeKerningHandleHover();
         this.updateCursorStyle(e);
         this.render();
@@ -9284,6 +9287,32 @@ class GlyphCanvas {
             fieldsRow: createCanvasEl('div', 'glyph-component-property-grid')
         };
     }
+    private createPropertyControlShell<K extends 'div' | 'label'>(options: {
+        tag: K;
+        className?: string;
+        label?: string;
+        labelTitle?: string;
+    }): {
+        control: HTMLElementTagNameMap[K];
+        labelEl: HTMLSpanElement | null;
+    } {
+        const control = createCanvasEl(
+            options.tag,
+            options.className
+                ? `glyph-component-property-control ${options.className}`
+                : 'glyph-component-property-control'
+        );
+        let labelEl: HTMLSpanElement | null = null;
+        if (options.label) {
+            labelEl = createCanvasEl(
+                'span',
+                'glyph-property-control-label',
+                options.label
+            );
+            if (options.labelTitle) labelEl.title = options.labelTitle;
+        }
+        return { control, labelEl };
+    }
     private createPropertyTextControl(options: {
         field: string;
         label: string;
@@ -9292,24 +9321,18 @@ class GlyphCanvas {
         className?: string;
         onCommit: (value: string) => Promise<void> | void;
     }): HTMLDivElement {
-        const control = createCanvasEl(
-            'div',
-            options.className
-                ? `glyph-component-property-control ${options.className}`
-                : 'glyph-component-property-control'
-        );
-        const labelEl = createCanvasEl(
-            'span',
-            'glyph-property-control-label',
-            options.label
-        );
-        labelEl.title = options.labelTitle;
+        const { control, labelEl } = this.createPropertyControlShell({
+            tag: 'div',
+            className: options.className,
+            label: options.label,
+            labelTitle: options.labelTitle
+        });
         const input = createCanvasEl('input', 'glyph-property-input');
         input.type = 'text';
         input.dataset.propertyField = options.field;
         input.value = options.value;
         this.wirePropertyPanelInput(input, { onCommit: options.onCommit });
-        control.append(labelEl, input);
+        control.append(labelEl!, input);
         return control;
     }
     private createPropertyNumericControl(options: {
@@ -9323,19 +9346,12 @@ class GlyphCanvas {
         onCommit: (value: string) => Promise<void> | void;
         getFallbackValue: () => number;
     }): HTMLDivElement {
-        const wrapper = createCanvasEl(
-            'div',
-            'glyph-component-property-control'
-        );
-        if (options.label) {
-            const labelEl = createCanvasEl(
-                'span',
-                'glyph-property-control-label',
-                options.label
-            );
-            if (options.labelTitle) labelEl.title = options.labelTitle;
-            wrapper.appendChild(labelEl);
-        }
+        const { control: wrapper, labelEl } = this.createPropertyControlShell({
+            tag: 'div',
+            label: options.label,
+            labelTitle: options.labelTitle
+        });
+        if (labelEl) wrapper.appendChild(labelEl);
         const input = createCanvasEl('input', 'glyph-property-input');
         input.type = 'text';
         input.dataset.propertyField = options.field;
@@ -10276,12 +10292,14 @@ class GlyphCanvas {
         controlTitle?: string;
         onChange: (checked: boolean) => void;
     }): HTMLLabelElement {
-        const control = createCanvasEl(
-            'label',
-            options.className
-                ? `glyph-component-property-control glyph-component-property-checkbox ${options.className}`
-                : 'glyph-component-property-control glyph-component-property-checkbox'
-        );
+        const { control, labelEl } = this.createPropertyControlShell({
+            tag: 'label',
+            className: options.className
+                ? `glyph-component-property-checkbox ${options.className}`
+                : 'glyph-component-property-checkbox',
+            label: options.label,
+            labelTitle: options.labelTitle
+        });
         if (options.controlTitle) {
             control.dataset.propertyField = options.field;
             control.title = options.controlTitle;
@@ -10295,13 +10313,7 @@ class GlyphCanvas {
         input.checked = options.checked;
         if (options.indeterminate) input.indeterminate = true;
         input.addEventListener('change', () => options.onChange(input.checked));
-        const labelEl = createCanvasEl(
-            'span',
-            'glyph-property-control-label',
-            options.label
-        );
-        labelEl.title = options.labelTitle;
-        control.append(labelEl, input);
+        control.append(labelEl!, input);
         return control;
     }
     private _computeOutlinePropertyPanelSignature(): string | null {
@@ -11971,6 +11983,7 @@ class GlyphCanvas {
         this.editorTabs = null;
         (this.renderer as { destroy?: () => void } | null)?.destroy?.();
         this.endTextModeKerningHandleDrag();
+        this.endParagraphWidthHandleDrag();
         this.pointerMoves.cancel();
         this.textModeKerningWrites.cancel();
         this.cancelLiveKerningPreview();
@@ -12949,6 +12962,9 @@ function setupFontLoadingListener() {
                             const incSubsetUnchanged =
                                 incSubsetKey !== null &&
                                 gc._lastCompiledSubsetKey === incSubsetKey;
+                            if (incSubsetKey !== null) {
+                                gc._lastCompiledSubsetKey = incSubsetKey;
+                            }
                             if (
                                 detail?.editType === 'feature' ||
                                 detail?.changeSource === 'feature-code' ||

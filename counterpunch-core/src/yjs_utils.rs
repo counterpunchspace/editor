@@ -197,6 +197,72 @@ pub fn encode_state_as_update_v1_presized<T: ReadTxn>(txn: &T, sv: &StateVector)
     encoder.to_vec()
 }
 
+/// CW-211: Subtract `before` from `after`, returning only deletion ranges present
+/// in `after` that were NOT already present in `before`.
+fn subtract_delete_sets(after: &DeleteSet, before: &DeleteSet) -> DeleteSet {
+    use std::collections::HashMap;
+    use yrs::block::ID;
+    let mut delta = DeleteSet::new();
+    let before_map: HashMap<_, _> = before.iter().map(|(&c, r)| (c, r)).collect();
+    for (&client, after_ranges) in after.iter() {
+        match before_map.get(&client) {
+            None => {
+                for r in after_ranges.iter() {
+                    let len = r.end.saturating_sub(r.start);
+                    if len > 0 {
+                        delta.insert(ID::new(client, r.start), len);
+                    }
+                }
+            }
+            Some(before_ranges) => {
+                for r in after_ranges.iter() {
+                    let mut cur = r.start;
+                    for b in before_ranges.iter() {
+                        if b.end <= cur {
+                            continue;
+                        }
+                        if b.start >= r.end {
+                            break;
+                        }
+                        if b.start > cur {
+                            delta.insert(ID::new(client, cur), b.start - cur);
+                        }
+                        cur = cur.max(b.end);
+                    }
+                    if cur < r.end {
+                        delta.insert(ID::new(client, cur), r.end - cur);
+                    }
+                }
+            }
+        }
+    }
+    delta
+}
+
+/// CW-211: Encode the exact delta of a transaction relative to `before_snap`
+/// (structs created after `before_snap.state_map` + deletions added after
+/// `before_snap.delete_set`) in a single exact-capacity two-pass buffer.
+/// Returns an empty `Vec<u8>` if nothing changed.
+pub fn encode_txn_delta_v1_presized<T: ReadTxn>(
+    txn: &T,
+    before_snap: &yrs::Snapshot,
+) -> Vec<u8> {
+    use yrs::updates::encoder::{Encode, Encoder};
+    let after_snap = txn.snapshot();
+    let delta_ds = subtract_delete_sets(&after_snap.delete_set, &before_snap.delete_set);
+    if after_snap.state_map == before_snap.state_map && delta_ds.is_empty() {
+        return Vec::new();
+    }
+    let store = txn.store();
+    let mut counter = CountingEncoderV1(0);
+    store.write_blocks_from(&before_snap.state_map, &mut counter);
+    delta_ds.encode(&mut counter);
+    let mut encoder = PreSizedEncoderV1::with_capacity(counter.0);
+    store.write_blocks_from(&before_snap.state_map, &mut encoder);
+    delta_ds.encode(&mut encoder);
+    encoder.to_vec()
+}
+
 /// CW-193: Encode a decoded `yrs::Update` into an exact-capacity `Vec<u8>` using
 /// a zero-alloc counting pass followed by a single pre-sized encoding pass.
 pub fn encode_update_v1_presized(update: &yrs::Update) -> Vec<u8> {
@@ -1927,6 +1993,189 @@ pub fn assert_update_integrates_on_doc(
 /// string or a complete deleted glyph tombstone where `glyph` is empty and `name`
 /// was deleted), with no clock gaps. Mirrors `yjs-update-integrity.ts::assertCompleteGlyphState`.
 pub fn assert_complete_glyph_state_v1(update: &[u8], document_id: &str) -> Result<(), String> {
+    assert_document_not_broken(document_id)?;
+    // CW-212: Wire-streaming single pass avoiding `probe: yrs::Doc` and `Update::decode_v1`
+    // in the common non-conflicting case; falls back to `probe: yrs::Doc` only when
+    // origin-chained root `"glyph"` entries or conflicting live `"name"` items appear.
+    let mut decoder = DecoderV1::from(update);
+    let mut client_segments: Vec<(ClientID, u32, u32)> = Vec::new();
+    let mut references: Vec<ID> = Vec::new();
+    let mut glyph_item_ids: std::collections::HashSet<ID> = std::collections::HashSet::new();
+    // (item_id, is_name_key, is_nonempty_string)
+    let mut glyph_entries: Vec<(ID, bool, bool)> = Vec::new();
+    let mut needs_probe_fallback = false;
+
+    let clients_len: u32 = decoder
+        .read_var()
+        .map_err(|error| decode_error(document_id, error))?;
+    for _ in 0..clients_len {
+        let blocks_len: u32 = decoder
+            .read_var()
+            .map_err(|error| decode_error(document_id, error))?;
+        let client = decoder
+            .read_client()
+            .map_err(|error| decode_error(document_id, error))?;
+        let start: u32 = decoder
+            .read_var()
+            .map_err(|error| decode_error(document_id, error))?;
+        let mut clock = start;
+        for _ in 0..blocks_len {
+            let info = decoder
+                .read_info()
+                .map_err(|error| decode_error(document_id, error))?;
+            match info {
+                BLOCK_SKIP_REF_NUMBER => {
+                    return Err(clock_gap(
+                        document_id,
+                        format!("update skips clocks of client {client} at {clock}"),
+                    ));
+                }
+                BLOCK_GC_REF_NUMBER => {
+                    let len = decoder
+                        .read_len()
+                        .map_err(|error| decode_error(document_id, error))?;
+                    clock = clock
+                        .checked_add(len)
+                        .ok_or_else(|| decode_error(document_id, "clock overflow"))?;
+                }
+                info => {
+                    let cant_copy_parent_info = info & (HAS_ORIGIN | HAS_RIGHT_ORIGIN) == 0;
+                    let mut origin_id = None;
+                    let mut right_origin_id = None;
+                    if info & HAS_ORIGIN != 0 {
+                        let id = decoder
+                            .read_left_id()
+                            .map_err(|error| decode_error(document_id, error))?;
+                        references.push(id);
+                        origin_id = Some(id);
+                    }
+                    if info & HAS_RIGHT_ORIGIN != 0 {
+                        let id = decoder
+                            .read_right_id()
+                            .map_err(|error| decode_error(document_id, error))?;
+                        references.push(id);
+                        right_origin_id = Some(id);
+                    }
+                    let mut is_root_glyph_entry = false;
+                    let mut is_name_key = false;
+                    if cant_copy_parent_info {
+                        let named_parent = decoder
+                            .read_parent_info()
+                            .map_err(|error| decode_error(document_id, error))?;
+                        if named_parent {
+                            let pname = decoder
+                                .read_string()
+                                .map_err(|error| decode_error(document_id, error))?;
+                            if pname == "glyph" {
+                                is_root_glyph_entry = true;
+                            }
+                        } else {
+                            references.push(
+                                decoder
+                                    .read_left_id()
+                                    .map_err(|error| decode_error(document_id, error))?,
+                            );
+                        }
+                        if info & HAS_PARENT_SUB != 0 {
+                            let sub = decoder
+                                .read_string()
+                                .map_err(|error| decode_error(document_id, error))?;
+                            if is_root_glyph_entry && sub == "name" {
+                                is_name_key = true;
+                            }
+                        }
+                    } else if origin_id.is_some_and(|id| glyph_item_ids.contains(&id))
+                        || right_origin_id.is_some_and(|id| glyph_item_ids.contains(&id))
+                    {
+                        // Origin-chained entry on root `"glyph"` map (e.g. map overwrite / concurrent race).
+                        needs_probe_fallback = true;
+                    }
+
+                    let item_id = ID::new(client, clock);
+                    let content_len = if is_name_key
+                        && (info & 0b0001_1111) == BLOCK_ITEM_ANY_REF_NUMBER
+                    {
+                        let len = decoder
+                            .read_len()
+                            .map_err(|error| decode_error(document_id, error))?;
+                        let mut is_nonempty_str = false;
+                        for idx in 0..len {
+                            let val = decoder
+                                .read_any()
+                                .map_err(|error| decode_error(document_id, error))?;
+                            if idx == 0 {
+                                if let yrs::Any::String(s) = val {
+                                    is_nonempty_str = !s.is_empty();
+                                }
+                            }
+                        }
+                        glyph_item_ids.insert(item_id);
+                        glyph_entries.push((item_id, true, is_nonempty_str));
+                        len
+                    } else {
+                        if is_root_glyph_entry {
+                            glyph_item_ids.insert(item_id);
+                            glyph_entries.push((item_id, is_name_key, false));
+                        }
+                        skip_item_content_and_len(&mut decoder, info)
+                            .map_err(|error| decode_error(document_id, error))?
+                    };
+                    clock = clock
+                        .checked_add(content_len)
+                        .ok_or_else(|| decode_error(document_id, "clock overflow"))?;
+                }
+            }
+        }
+        if clock == start {
+            continue;
+        }
+        client_segments.push((client, start, clock));
+    }
+    let delete_set =
+        DeleteSet::decode(&mut decoder).map_err(|error| decode_error(document_id, error))?;
+    check_structure_against(
+        &client_segments,
+        &references,
+        &delete_set,
+        &StateVector::default(),
+        document_id,
+    )?;
+
+    if !needs_probe_fallback {
+        let mut live_glyph_count = 0usize;
+        let mut live_name_count = 0usize;
+        let mut live_nonempty_name_count = 0usize;
+        let mut deleted_name_count = 0usize;
+        for &(id, is_name, is_nonempty_str) in &glyph_entries {
+            if delete_set.is_deleted(&id) {
+                if is_name {
+                    deleted_name_count += 1;
+                }
+            } else {
+                live_glyph_count += 1;
+                if is_name {
+                    live_name_count += 1;
+                    if is_nonempty_str {
+                        live_nonempty_name_count += 1;
+                    }
+                }
+            }
+        }
+        if live_name_count <= 1 {
+            let has_name = live_nonempty_name_count > 0;
+            let is_complete_deleted_glyph = live_glyph_count == 0 && deleted_name_count > 0;
+            if !has_name && !is_complete_deleted_glyph {
+                return Err(clock_gap(
+                    document_id,
+                    "a delta for a glyph this window does not hold; only its complete state can make it"
+                        .to_string(),
+                ));
+            }
+            return Ok(());
+        }
+    }
+
+    // Rare fallback: conflicting/origin-chained root `"glyph"` entries resolved via probe Doc.
     use yrs::types::Value;
     use yrs::{Any, Map, Options};
     let mut opts = Options::default();
@@ -1968,10 +2217,7 @@ pub fn is_complete_document_state_v1(update: &[u8], document_id: &str) -> bool {
     if document_id.starts_with("glyph:") {
         assert_complete_glyph_state_v1(update, document_id).is_ok()
     } else {
-        let mut opts = yrs::Options::default();
-        opts.skip_gc = true;
-        let probe = yrs::Doc::with_options(opts);
-        assert_update_integrates_on_doc(&probe, update, document_id).is_ok()
+        assert_encodable_state_v1(update, document_id).is_ok()
     }
 }
 
@@ -2650,6 +2896,66 @@ mod tests {
             enc.write_u8(0x77);
             check_case("Any-all-tags", BLOCK_ITEM_ANY_REF_NUMBER, &enc.to_vec());
         }
+    }
+
+    #[test]
+    fn cw212_assert_complete_glyph_state_wire_streaming_cases() {
+        use yrs::{Map, WriteTxn};
+        let mut opts = yrs::Options::default();
+        opts.skip_gc = true;
+        opts.client_id = 21201;
+        let doc = yrs::Doc::with_options(opts);
+        {
+            let mut txn = doc.transact_mut();
+            let g = txn.get_or_insert_map("glyph");
+            g.insert(&mut txn, "name", "A");
+            g.insert(&mut txn, "category", "Base");
+        }
+        let valid_state = doc
+            .transact()
+            .encode_state_as_update_v1(&StateVector::default());
+        assert!(assert_complete_glyph_state_v1(&valid_state, "glyph:A").is_ok());
+        assert!(is_complete_document_state_v1(&valid_state, "glyph:A"));
+        assert!(is_complete_document_state_v1(&valid_state, "font-core"));
+
+        // Delta-only update (clock gap) must fail.
+        let sv_before = doc.transact().state_vector();
+        {
+            let mut txn = doc.transact_mut();
+            let g = txn.get_or_insert_map("glyph");
+            g.insert(&mut txn, "exported", true);
+        }
+        let delta_only = doc.transact().encode_state_as_update_v1(&sv_before);
+        assert!(assert_complete_glyph_state_v1(&delta_only, "glyph:A").is_err());
+        assert!(!is_complete_document_state_v1(&delta_only, "font-core"));
+
+        // Missing-name glyph doc must fail.
+        let doc_no_name = yrs::Doc::with_client_id(21202);
+        {
+            let mut txn = doc_no_name.transact_mut();
+            let g = txn.get_or_insert_map("glyph");
+            g.insert(&mut txn, "category", "Base");
+        }
+        let no_name_state = doc_no_name
+            .transact()
+            .encode_state_as_update_v1(&StateVector::default());
+        assert!(assert_complete_glyph_state_v1(&no_name_state, "glyph:B").is_err());
+
+        // Complete deleted tombstone (empty glyph map + deleted "name") must pass.
+        {
+            let mut txn = doc.transact_mut();
+            let g = txn.get_or_insert_map("glyph");
+            g.remove(&mut txn, "name");
+            g.remove(&mut txn, "category");
+            g.remove(&mut txn, "exported");
+        }
+        let tombstone_state = doc
+            .transact()
+            .encode_state_as_update_v1(&StateVector::default());
+        assert!(
+            assert_complete_glyph_state_v1(&tombstone_state, "glyph:A").is_ok(),
+            "CW-212: complete deleted glyph tombstone must pass"
+        );
     }
 }
 

@@ -1,3 +1,4 @@
+import { isRecord } from '../type-guards';
 // GitHub REST calls for the GitHub filesystem plugin.
 //
 // Reads work with or without a token: public repositories read file contents
@@ -177,10 +178,6 @@ function recordRateLimitHeaders(
         resetAt: Number.isFinite(resetAt) && resetAt > 0 ? resetAt : 0,
         authenticated
     };
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function requireString(

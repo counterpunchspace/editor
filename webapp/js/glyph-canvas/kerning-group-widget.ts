@@ -1,4 +1,5 @@
 import { collectKerningGroupMemberships } from '../kerning-utils';
+import { createEl as el } from '../ui/dom';
 import { runBridgeTransaction } from '../bridge-transaction';
 import { reportRefusedEdit } from './edit-refusal-notice';
 
@@ -229,19 +230,6 @@ export function applyKerningGroupMembership(
     }
 
     return changed;
-}
-
-function el<K extends keyof HTMLElementTagNameMap>(
-    tag: K,
-    className: string,
-    text?: string
-): HTMLElementTagNameMap[K] {
-    const node = document.createElement(tag);
-    node.className = className;
-    if (text !== undefined) {
-        node.textContent = text;
-    }
-    return node;
 }
 
 function formatAddChipTitle(side: KerningGroupWidgetSide): string {

@@ -1,3 +1,4 @@
+import { isRecord } from './type-guards';
 /**
  * Derive filter-facing semantic events from committed change-bridge entries.
  *
@@ -59,10 +60,6 @@ function firstCodepoint(value: unknown): number | null {
         return value[0];
     }
     return null;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
 /** True when a shape value looks like a component instance. */

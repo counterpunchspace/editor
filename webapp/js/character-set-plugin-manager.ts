@@ -1,4 +1,5 @@
 import { runHostPythonAsync, waitForPyodide } from './skills/host-python';
+import { isRecord } from './type-guards';
 
 export type CharacterSetCoverageLevel =
     'essential' | 'recommended' | 'optional';
@@ -78,10 +79,6 @@ function parseMembersBySet(
         };
     }
     return members;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null;
 }
 
 function parseNode(value: unknown): CharacterSetNode | null {

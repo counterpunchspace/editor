@@ -4,6 +4,7 @@
  */
 
 import * as Y from './rust-yrs';
+import { getRustDocBackend } from './rust-doc-store';
 
 export function yMapGet(map: Y.Map<unknown>, key: string): unknown {
     return map.get(key);
@@ -88,4 +89,28 @@ export function ensureShapeIds(shapes: unknown[]): void {
                 if (isPlainObject(n) && (typeof n.id !== 'string' || !n.id))
                     n.id = generateStableId();
     }
+}
+
+export function fromYDrawingWithoutFormatSpecific(
+    drawingMap: Y.Map<unknown>,
+    fallback: (v: unknown) => unknown
+): unknown {
+    const doc = drawingMap.doc;
+    const refId = drawingMap.rustRefId;
+    if (doc && !doc._isDestroyed && refId) {
+        const backend = getRustDocBackend() as unknown as {
+            yrs_map_drawing_to_json_without_fs?: (
+                docHandle: number,
+                mapRefId: number
+            ) => string;
+        };
+        if (typeof backend.yrs_map_drawing_to_json_without_fs === 'function') {
+            const raw = backend.yrs_map_drawing_to_json_without_fs(
+                doc.handle,
+                refId
+            );
+            return raw ? JSON.parse(raw) : null;
+        }
+    }
+    return fallback(drawingMap);
 }

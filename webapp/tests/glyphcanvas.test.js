@@ -4501,7 +4501,7 @@ describe('GlyphCanvas property panel metrics edits', () => {
                 { flushImmediately: true }
             );
 
-            expect(markDirty).toHaveBeenCalledWith('kerning-property-panel');
+            expect(markDirty).not.toHaveBeenCalled();
             expect(
                 fontManager.scheduleFullCompileDebounce
             ).not.toHaveBeenCalled();
