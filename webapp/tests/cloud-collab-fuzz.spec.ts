@@ -45959,7 +45959,10 @@ test.describe('cloud collaboration fuzz', () => {
                 // FH-106 (CW-229 / CW-233): verify all 36 >32-key format_specific
                 // entries on `a` and `a/M1` survived in BOTH freshBabelfont and
                 // workerExportJson.
-                const freshParsed = JSON.parse(freshBabelfont);
+                const freshParsed =
+                    typeof freshBabelfont === 'string'
+                        ? JSON.parse(freshBabelfont)
+                        : freshBabelfont;
                 const freshA = (freshParsed.glyphs ?? []).find(
                     (g: any) => g.name === 'a'
                 );
