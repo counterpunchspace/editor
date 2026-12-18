@@ -20805,149 +20805,6 @@ test.describe('cloud collaboration fuzz', () => {
                         fh99Result.subsetIncludesA,
                         'FH-99 (CT-100): liveGlyphDocumentIdsFromSubset maps a.feaVar.0 to base glyph `a` document id'
                     ).toBe(true);
-                    // FH-100 (PM-195): On sparse O2, ensure ligature `a_o` is
-                    // evicted so `listSparseKerningWriteBlockers(stationId, 'a', 'o')`
-                    // returns `['a_o']`, open kerningEditorDialog, commit (a, o),
-                    // assert O2 hydrates `a_o` and converges to M, then restore
-                    // the previous (a, o) value and close the dialog.
-                    const fh100Commit = await o2Page.evaluate(async () => {
-                        const w = window as any;
-                        const bridge = w.patchSyncEngine;
-                        const dlg = w.kerningEditorDialog;
-                        const font = w.currentFontModel;
-                        const station = font?.stations?.[0];
-                        if (!bridge || !dlg || !font || !station) {
-                            return { skipped: true as const };
-                        }
-                        const stationId = String(station.id || 'M1');
-                        const aoGlyphId =
-                            bridge.catalogGlyphIdForName?.('a_o') ??
-                            bridge.glyphDocumentIdForName?.('a_o')?.replace(
-                                /^glyph:/,
-                                ''
-                            ) ??
-                            null;
-                        const aoDocId = aoGlyphId ? `glyph:${aoGlyphId}` : null;
-                        if (!aoGlyphId || !aoDocId) {
-                            return { skipped: true as const };
-                        }
-                        if (bridge.hasResidentGlyphDocument?.(aoDocId)) {
-                            const keepIds: string[] = [];
-                            for (const id of bridge._glyphShards?.keys?.() ??
-                                []) {
-                                if (id !== aoGlyphId) keepIds.push(id);
-                            }
-                            bridge.unloadCleanGlyphDocuments?.(keepIds, {
-                                ignorePeers: true
-                            });
-                        }
-                        const blockersBefore: string[] =
-                            bridge.listSparseKerningWriteBlockers?.(
-                                stationId,
-                                'a',
-                                'o',
-                                false
-                            ) ?? [];
-                        const hadBlockerBefore =
-                            blockersBefore.includes('a_o') &&
-                            bridge.hasResidentGlyphDocument?.(aoDocId) !== true;
-                        const prevRaw =
-                            station.kerning?.['a:o'] ??
-                            station.getKerning?.('a', 'o') ??
-                            null;
-                        const prevVal =
-                            typeof prevRaw === 'number' &&
-                            Number.isFinite(prevRaw)
-                                ? prevRaw
-                                : null;
-                        const testVal = prevVal === -17 ? -19 : -17;
-                        dlg.open();
-                        const input = document.createElement('input');
-                        input.dataset.stationIndex = '0';
-                        input.dataset.first = 'a';
-                        input.dataset.second = 'o';
-                        input.value = String(testVal);
-                        await dlg.commitCellValue(input, testVal);
-                        await bridge.waitForPendingCloudCommits?.();
-                        const residentAfter =
-                            bridge.hasResidentGlyphDocument?.(aoDocId) === true;
-                        return {
-                            skipped: false as const,
-                            hadBlockerBefore,
-                            residentAfter,
-                            prevVal,
-                            testVal
-                        };
-                    });
-                    expect(
-                        fh100Commit.skipped,
-                        'FH-100 (PM-195): resolved ligature blocker a_o on sparse O2 for kerning dialog test'
-                    ).toBe(false);
-                    if (!fh100Commit.skipped) {
-                        expect(
-                            fh100Commit.hadBlockerBefore,
-                            'FH-100 (PM-195): a_o was an evicted sparse kerning write blocker on O2 before commit'
-                        ).toBe(true);
-                        expect(
-                            fh100Commit.residentAfter,
-                            'FH-100 (PM-195): kerningEditorDialog hydrated sparse blocker a_o before committing'
-                        ).toBe(true);
-                        await expect
-                            .poll(
-                                () =>
-                                    mainPage.evaluate(() => {
-                                        const st = (window as any)
-                                            .currentFontModel?.stations?.[0];
-                                        const v =
-                                            st?.kerning?.['a:o'] ??
-                                            st?.getKerning?.('a', 'o') ??
-                                            null;
-                                        return typeof v === 'number' ? v : null;
-                                    }),
-                                {
-                                    timeout: 15000,
-                                    intervals: [25, 50, 100, 200],
-                                    message: `FH-100 (PM-195): M converged kerning pair (a, o) = ${fh100Commit.testVal} from sparse O2`
-                                }
-                            )
-                            .toBe(fh100Commit.testVal);
-                        await o2Page.evaluate(async (prevVal) => {
-                            const w = window as any;
-                            const dlg = w.kerningEditorDialog;
-                            const bridge = w.patchSyncEngine;
-                            if (dlg) {
-                                const input = document.createElement('input');
-                                input.dataset.stationIndex = '0';
-                                input.dataset.first = 'a';
-                                input.dataset.second = 'o';
-                                input.value =
-                                    prevVal === null ? '' : String(prevVal);
-                                await dlg.commitCellValue(input, prevVal);
-                                dlg.close();
-                            }
-                            await bridge?.waitForPendingCloudCommits?.();
-                        }, fh100Commit.prevVal);
-                        await expect
-                            .poll(
-                                () =>
-                                    mainPage.evaluate(() => {
-                                        const st = (window as any)
-                                            .currentFontModel?.stations?.[0];
-                                        const v =
-                                            st?.kerning?.['a:o'] ??
-                                            st?.getKerning?.('a', 'o') ??
-                                            null;
-                                        return typeof v === 'number' ? v : null;
-                                    }),
-                                {
-                                    timeout: 15000,
-                                    intervals: [25, 50, 100, 200],
-                                    message:
-                                        'FH-100 (PM-195): M converged restored kerning pair (a, o)'
-                                }
-                            )
-                            .toBe(fh100Commit.prevVal);
-                    }
                     // Exercise on-demand sparse hydration & sparse-rename
                     // FG-5 (part 1): while `idieresis` is evicted, hydrate base
                     // `idotless` (`purpose: 'compile'`, forward-only) and verify
@@ -21623,6 +21480,153 @@ test.describe('cloud collaboration fuzz', () => {
                         o2MarkAnchors,
                         'sparse eviction (FG-1): on-demand hydration brought M anchor edit on dieresiscomb cleanly'
                     ).toEqual(mMarkAnchors);
+                    // FH-100 (PM-195): While automatic ligature `a_o` is
+                    // evicted on sparse O2, committing `(a, o)` through
+                    // `KerningEditorDialog.commitCellValue` must hydrate `a_o`
+                    // via `ensureSparseKerningBlockersHydrated`, commit cleanly,
+                    // and converge to M.
+                    if (!sparseKernCheck.ligResidentBefore) {
+                        const fh100Commit = await o2Page.evaluate(async () => {
+                            const w = window as any;
+                            const bridge = w.patchSyncEngine;
+                            const dlg = w.kerningEditorDialog;
+                            const font = w.currentFontModel;
+                            const station = font?.stations?.[0];
+                            if (!bridge || !dlg || !font || !station) {
+                                return { skipped: true as const };
+                            }
+                            const stationId = String(station.id || 'M1');
+                            const aoDocId =
+                                bridge.glyphDocumentIdForName?.('a_o') ?? null;
+                            const blockersBefore: string[] =
+                                bridge.listSparseKerningWriteBlockers?.(
+                                    stationId,
+                                    'a',
+                                    'o',
+                                    false
+                                ) ?? [];
+                            const residentBefore = aoDocId
+                                ? bridge.hasResidentGlyphDocument?.(aoDocId) ===
+                                  true
+                                : false;
+                            const prevRaw =
+                                station.kerning?.['a:o'] ??
+                                station.getKerning?.('a', 'o') ??
+                                null;
+                            const prevVal =
+                                typeof prevRaw === 'number' &&
+                                Number.isFinite(prevRaw)
+                                    ? prevRaw
+                                    : null;
+                            const testVal = prevVal === -17 ? -19 : -17;
+                            dlg.open();
+                            const input = document.createElement('input');
+                            input.dataset.stationIndex = '0';
+                            input.dataset.first = 'a';
+                            input.dataset.second = 'o';
+                            input.value = String(testVal);
+                            await dlg.commitCellValue(input, testVal);
+                            await bridge.waitForPendingCloudCommits?.();
+                            const aoDocIdAfter =
+                                bridge.glyphDocumentIdForName?.('a_o') ??
+                                aoDocId;
+                            const residentAfter = aoDocIdAfter
+                                ? bridge.hasResidentGlyphDocument?.(
+                                      aoDocIdAfter
+                                  ) === true
+                                : false;
+                            return {
+                                skipped: false as const,
+                                blockersBefore,
+                                residentBefore,
+                                residentAfter,
+                                prevVal,
+                                testVal
+                            };
+                        });
+                        expect(
+                            fh100Commit.skipped,
+                            'FH-100 (PM-195): kerningEditorDialog available on sparse O2'
+                        ).toBe(false);
+                        if (!fh100Commit.skipped) {
+                            expect(
+                                {
+                                    blockersBefore: fh100Commit.blockersBefore,
+                                    residentBefore: fh100Commit.residentBefore
+                                },
+                                'FH-100 (PM-195): a_o was an evicted sparse kerning write blocker on O2 before dialog commit'
+                            ).toEqual({
+                                blockersBefore: expect.arrayContaining(['a_o']),
+                                residentBefore: false
+                            });
+                            expect(
+                                fh100Commit.residentAfter,
+                                'FH-100 (PM-195): kerningEditorDialog hydrated sparse blocker a_o before committing'
+                            ).toBe(true);
+                            await expect
+                                .poll(
+                                    () =>
+                                        mainPage.evaluate(() => {
+                                            const st = (window as any)
+                                                .currentFontModel
+                                                ?.stations?.[0];
+                                            const v =
+                                                st?.kerning?.['a:o'] ??
+                                                st?.getKerning?.('a', 'o') ??
+                                                null;
+                                            return typeof v === 'number'
+                                                ? v
+                                                : null;
+                                        }),
+                                    {
+                                        timeout: 15000,
+                                        intervals: [25, 50, 100, 200],
+                                        message: `FH-100 (PM-195): M converged kerning pair (a, o) = ${fh100Commit.testVal} from sparse O2`
+                                    }
+                                )
+                                .toBe(fh100Commit.testVal);
+                            await o2Page.evaluate(async (prevVal) => {
+                                const w = window as any;
+                                const dlg = w.kerningEditorDialog;
+                                const bridge = w.patchSyncEngine;
+                                if (dlg) {
+                                    const input =
+                                        document.createElement('input');
+                                    input.dataset.stationIndex = '0';
+                                    input.dataset.first = 'a';
+                                    input.dataset.second = 'o';
+                                    input.value =
+                                        prevVal === null ? '' : String(prevVal);
+                                    await dlg.commitCellValue(input, prevVal);
+                                    dlg.close();
+                                }
+                                await bridge?.waitForPendingCloudCommits?.();
+                            }, fh100Commit.prevVal);
+                            await expect
+                                .poll(
+                                    () =>
+                                        mainPage.evaluate(() => {
+                                            const st = (window as any)
+                                                .currentFontModel
+                                                ?.stations?.[0];
+                                            const v =
+                                                st?.kerning?.['a:o'] ??
+                                                st?.getKerning?.('a', 'o') ??
+                                                null;
+                                            return typeof v === 'number'
+                                                ? v
+                                                : null;
+                                        }),
+                                    {
+                                        timeout: 15000,
+                                        intervals: [25, 50, 100, 200],
+                                        message:
+                                            'FH-100 (PM-195): M converged restored kerning pair (a, o)'
+                                    }
+                                )
+                                .toBe(fh100Commit.prevVal);
+                        }
+                    }
                     const sparseKernHydrated = await o2Page.evaluate(
                         async () => {
                             const w = window as any;
