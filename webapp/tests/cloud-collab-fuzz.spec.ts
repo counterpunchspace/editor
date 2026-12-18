@@ -7959,7 +7959,7 @@ test.describe('cloud collaboration fuzz', () => {
                         ]);
                     const l1UndoOk = await linkedPage.evaluate(async () => {
                         const w = window as any;
-                        return Boolean(await w.runBridgeUndoRedo?.('undo'));
+                        return Boolean(w.patchSyncEngine?.undo?.());
                     });
                     expect(
                         l1UndoOk,
