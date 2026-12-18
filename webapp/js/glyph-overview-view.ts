@@ -463,15 +463,12 @@ export class GlyphOverviewView {
     }
     protected unregisterTile(glyphId: string, tile: GlyphTile): void {
         this.tiles.delete(glyphId);
-        if (this.tilesByGlyphName.get(tile.glyphName) === tile) {
+        if (this.tilesByGlyphName.get(tile.glyphName) === tile)
             this.tilesByGlyphName.delete(tile.glyphName);
-            this.latestGlyphRefreshGeneration.delete(tile.glyphName);
-        }
     }
     protected clearTiles(): void {
         this.tiles.clear();
         this.tilesByGlyphName.clear();
-        this.latestGlyphRefreshGeneration.clear();
     }
     protected getTileByGlyphName(glyphName: string): GlyphTile | undefined {
         const indexed = this.tilesByGlyphName.get(glyphName);
