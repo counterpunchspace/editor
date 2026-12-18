@@ -13,23 +13,12 @@ export function createGlyphFilterTemplate(name: string = 'New Filter'): string {
 # Return False to not show a glyph at all.
 # Return True to show a glyph without a group.
 # Return a groups mapping to show and categorize a glyph.
-# 
-# is_candidate(glyph) is an optional method that can
-# be used to quickly filter out glyphs that cannot match.
-# It is called before classify_glyph(glyph)
-# and can be used to improve performance for large fonts
-# or when the main classify_glyph() method is expensive to compute.
 
 # Example:
 # Re-run this filter only when Unicode assignments change.
 # See the full list at
 # https://github.com/counterpunchspace/editor/blob/main/developer-docs/GLYPH_FILTER_EVENTS.md
 EVENT_TYPES = ["glyph.unicode.changed"]
-
-# def is_candidate(glyph):
-#     """Optional fast gate. Perform fast matching here,
-#     such as filtering for parts of a glyph name."""
-#     return True
 
 def classify_glyph(glyph):
     """Return False, True, or a mapping with complete group definitions."""

@@ -45,35 +45,7 @@ returns either:
 The host already knows the glyph name, so a classification never includes
 `glyph_name`.
 
-### Candidate Gate
-
-`is_candidate(glyph)` is optional; its default result is `True`.
-
-```python
-def is_candidate(glyph):
-    return glyph.name.endswith(".sc")
-
-def classify_glyph(glyph):
-    if glyph.anchors:
-        return False
-    return {
-        "groups": [
-            {"name": "Unanchored small caps", "color": "orange"}
-        ]
-    }
-```
-
-The host calls `is_candidate()` before `classify_glyph()`. When it returns
-`False`, `classify_glyph()` is not called and the host removes any existing
-cached classification for that glyph.
-
-`is_candidate()` is a cheap glyph-local domain gate, not a prediction of the
-final classification. `classify_glyph()` may still return `False` for a
-candidate glyph. For example, a filter for glyphs without anchors leaves the
-candidate gate at its default so that glyphs with and without anchors are
-both evaluated.
-
-Both functions must be deterministic, synchronous, read-only, and based only
+`classify_glyph()` must be deterministic, synchronous, read-only, and based only
 on the supplied glyph and its intrinsic layer data. Cross-glyph and font-wide
 analysis are intentionally out of scope for this filter type.
 
@@ -192,7 +164,6 @@ Source validation is structural and rejects:
 - Lifecycle events in `EVENT_TYPES`.
 - Font-wide events in `EVENT_TYPES`, including `font.stations.changed`.
 - Missing or incorrectly declared `classify_glyph(glyph)`.
-- Incorrectly declared optional `is_candidate(glyph)`.
 - Invalid classifications or group records without non-empty `name` and
   `color` strings.
 

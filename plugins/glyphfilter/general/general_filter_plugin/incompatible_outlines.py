@@ -35,9 +35,6 @@ class IncompatibleOutlinesFilter(BaseGlyphFilterPlugin):
     def visible(self):
         return True
 
-    def is_candidate(self, glyph):
-        return not glyph.isCompatible
-
     def classify_glyph(self, glyph):
         """Classify one glyph whose outline compatibility check fails."""
-        return True
+        return not glyph.isCompatible

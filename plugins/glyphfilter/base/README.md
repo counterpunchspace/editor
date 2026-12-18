@@ -37,9 +37,6 @@ alphabetically:
 group_order = ["Error", "Warning", "Note"]
 ```
 
-`is_candidate(glyph)` is optional. Add it only when a cheap check can avoid
-calling `classify_glyph()` for glyphs that cannot match.
-
 Do not implement `filter_glyphs`, `apply_changes`, `GROUPS`, or cache and
 lifecycle code. Do not subscribe to glyph creation, deletion, renaming, or
 font-wide events.

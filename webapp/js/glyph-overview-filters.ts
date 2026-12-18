@@ -142,7 +142,6 @@ interface GlyphFilterPlugin {
     classifications: Map<string, GlyphClassification>;
     sourceLoaded?: boolean;
     sourceNamespace?: string;
-    hasCandidateFunction?: boolean;
     cachedDataVersion?: number;
     cachedOpenGeneration?: number;
 }
@@ -161,33 +160,21 @@ const FILTER_SOURCE_LOAD_USER = [
     'globals()[__glyph_filter_namespace] = {}',
     'exec(__glyph_filter_source, globals()[__glyph_filter_namespace])',
     "if not callable(globals()[__glyph_filter_namespace].get('classify_glyph')):",
-    "    raise ValueError('Missing classify_glyph(glyph).')",
-    "callable(globals()[__glyph_filter_namespace].get('is_candidate'))"
+    "    raise ValueError('Missing classify_glyph(glyph).')"
 ].join('\n');
 
 const FILTER_SOURCE_LOAD_INSTANCE = [
     "if not callable(getattr(__glyph_filter_instance, 'classify_glyph', None)):",
-    "    raise ValueError('Missing classify_glyph(glyph).')",
-    "callable(getattr(__glyph_filter_instance, 'is_candidate', None))"
+    "    raise ValueError('Missing classify_glyph(glyph).')"
 ].join('\n');
 
 const FILTER_CLASSIFY_BATCH = [
     'if __glyph_filter_is_user:',
     '    _ns = globals()[__glyph_filter_namespace]',
     "    _classify = _ns.get('classify_glyph')",
-    "    _candidate = _ns.get('is_candidate') if __glyph_filter_use_candidate else None",
     'else:',
     "    _classify = getattr(__glyph_filter_instance, 'classify_glyph', None)",
-    '    _candidate = (',
-    "        getattr(__glyph_filter_instance, 'is_candidate', None)",
-    '        if __glyph_filter_use_candidate',
-    '        else None',
-    '    )',
-    '_cp_classify_filter_glyphs(',
-    '    __glyph_filter_glyphs,',
-    '    _classify,',
-    '    _candidate if callable(_candidate) else None,',
-    ')'
+    '_cp_classify_filter_glyphs(__glyph_filter_glyphs, _classify)'
 ].join('\n');
 
 interface GlyphClassification {
@@ -1487,7 +1474,6 @@ export class GlyphOverviewFilterManager {
             filter.groups = prior.groups;
             filter.sourceLoaded = prior.sourceLoaded;
             filter.sourceNamespace = prior.sourceNamespace;
-            filter.hasCandidateFunction = prior.hasCandidateFunction;
             filter.cachedDataVersion = prior.cachedDataVersion;
             filter.cachedOpenGeneration = prior.cachedOpenGeneration;
             filter.glyphCount = prior.glyphCount;
@@ -1553,14 +1539,6 @@ export class GlyphOverviewFilterManager {
             return {
                 eventTypes: [],
                 diagnostic: 'Missing classify_glyph(glyph).'
-            };
-        }
-        if (
-            /(^|\n)\s*def\s+is_candidate\s*\((?!\s*glyph\s*\)\s*:)/.test(code)
-        ) {
-            return {
-                eventTypes: [],
-                diagnostic: 'is_candidate(), when present, must accept glyph.'
             };
         }
         // Only quoted names, commas, whitespace and comments between the
@@ -3027,10 +3005,6 @@ export class GlyphOverviewFilterManager {
         const pyodide = this.getFilterPyodide();
         pyodide.globals.set('__glyph_filter_glyphs', namedGlyphs);
         pyodide.globals.set(
-            '__glyph_filter_use_candidate',
-            plugin.hasCandidateFunction === true
-        );
-        pyodide.globals.set(
             '__glyph_filter_is_user',
             plugin.isUserFilter === true
         );
@@ -3057,7 +3031,6 @@ export class GlyphOverviewFilterManager {
             this.deleteFilterGlobal(
                 pyodide,
                 '__glyph_filter_glyphs',
-                '__glyph_filter_use_candidate',
                 '__glyph_filter_is_user',
                 plugin.isUserFilter
                     ? '__glyph_filter_namespace'
@@ -3147,19 +3120,16 @@ export class GlyphOverviewFilterManager {
         const pyodide = this.getFilterPyodide();
         plugin.sourceNamespace = `__glyph_filter_${plugin.keyword.replace(/[^A-Za-z0-9_]/g, '_')}`;
         pyodide.globals.set('__glyph_filter_namespace', plugin.sourceNamespace);
-        let hasCandidate: unknown;
         try {
             if (plugin.isUserFilter) {
                 pyodide.globals.set(
                     '__glyph_filter_source',
                     plugin.pythonCode || ''
                 );
-                hasCandidate = this.runFilterPython(FILTER_SOURCE_LOAD_USER);
+                this.runFilterPython(FILTER_SOURCE_LOAD_USER);
             } else {
                 pyodide.globals.set('__glyph_filter_instance', plugin.instance);
-                hasCandidate = this.runFilterPython(
-                    FILTER_SOURCE_LOAD_INSTANCE
-                );
+                this.runFilterPython(FILTER_SOURCE_LOAD_INSTANCE);
             }
         } finally {
             this.deleteFilterGlobal(
@@ -3170,7 +3140,6 @@ export class GlyphOverviewFilterManager {
                     : '__glyph_filter_instance'
             );
         }
-        plugin.hasCandidateFunction = hasCandidate === true;
         plugin.sourceLoaded = true;
     }
     private materializePluginResults(plugin: GlyphFilterPlugin): void {

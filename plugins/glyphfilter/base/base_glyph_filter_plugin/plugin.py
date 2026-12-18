@@ -38,9 +38,6 @@ class BaseGlyphFilterPlugin:
     Required attributes:
     - event_types: Glyph-content events that can change a classification
 
-    Optional methods:
-    - is_candidate(glyph): Cheap early rejection predicate
-
     Optional attributes:
     - hide_when_empty: Leave the filter out of the sidebar while it
       matches no glyphs in the open font
