@@ -21585,23 +21585,17 @@ test.describe('cloud collaboration fuzz', () => {
                                     }
                                 )
                                 .toBe(fh100Commit.testVal);
-                            await o2Page.evaluate(async (prevVal) => {
+                            await o2Page.evaluate(async () => {
                                 const w = window as any;
                                 const dlg = w.kerningEditorDialog;
                                 const bridge = w.patchSyncEngine;
-                                if (dlg) {
-                                    const input =
-                                        document.createElement('input');
-                                    input.dataset.stationIndex = '0';
-                                    input.dataset.first = 'a';
-                                    input.dataset.second = 'o';
-                                    input.value =
-                                        prevVal === null ? '' : String(prevVal);
-                                    await dlg.commitCellValue(input, prevVal);
-                                    dlg.close();
-                                }
+                                dlg?.close?.();
+                                // Undo FH-100's kerning edit so (a, o) reverts
+                                // AND O2's undo stack stays on pre-eviction q/M1
+                                // for FH-207 immediately below.
+                                await bridge?.undo?.();
                                 await bridge?.waitForPendingCloudCommits?.();
-                            }, fh100Commit.prevVal);
+                            });
                             await expect
                                 .poll(
                                     () =>
