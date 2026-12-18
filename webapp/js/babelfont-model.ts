@@ -11699,6 +11699,16 @@ export class Font extends ModelBase {
         this._setDataProp('variation_sequences', value);
     }
     /**
+     * Cross-axis mappings (avar2) mapping input designspace coordinates to
+     * output coordinates.
+     */
+    get cross_axis_mappings(): Babelfont.CrossAxisMapping[] | undefined {
+        return this._getLiveProp('cross_axis_mappings');
+    }
+    set cross_axis_mappings(value: Babelfont.CrossAxisMapping[] | undefined) {
+        this._setDataProp('cross_axis_mappings', value);
+    }
+    /**
      * OpenType features as a live dict with `classes`, `prefixes`, `features`,
      * and optional `include_paths`. Class/prefix values are `{ code, automatic? }`.
      * `features` is a list of `[tag, code_dict]` pairs. Class names have no

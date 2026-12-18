@@ -33413,7 +33413,7 @@ test.describe('cloud collaboration fuzz', () => {
                     // FH-107 (CT-110): set variation_sequences &
                     // cross_axis_mappings on font-core and verify across all
                     // 5 windows + pyPeer.
-                    font.variation_sequences = { '65,65038': 'a' };
+                    font.variation_sequences = { '65038': { '65': 'a' } };
                     font.cross_axis_mappings = [
                         {
                             input: { wght: 400 },
@@ -33443,7 +33443,7 @@ test.describe('cloud collaboration fuzz', () => {
             expect(
                 (snapshot.font as any).info?.variation_sequences,
                 'FH-107 (CT-110): variation_sequences converged across all 5 windows'
-            ).toEqual({ '65,65038': 'a' });
+            ).toEqual({ '65038': { '65': 'a' } });
             expect(
                 (snapshot.font as any).info?.cross_axis_mappings,
                 'FH-107 (CT-110): cross_axis_mappings converged across all 5 windows'
@@ -33456,7 +33456,7 @@ test.describe('cloud collaboration fuzz', () => {
                 expect(
                     (pySnap4c as any)?.variationSequences,
                     'FH-107 (CT-110): pyPeer observes variation_sequences'
-                ).toEqual({ '65,65038': 'a' });
+                ).toEqual({ '65038': { '65': 'a' } });
                 expect(
                     (pySnap4c as any)?.crossAxisMappings,
                     'FH-107 (CT-110): pyPeer observes cross_axis_mappings'
