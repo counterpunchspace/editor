@@ -21462,7 +21462,7 @@ export class PatchSyncEngine {
             }> = [];
             for (const touch of this._collaboratorTouches) {
                 const nextSeq = touch.seq - cut;
-                if (nextSeq >= 0) {
+                if (nextSeq > 0) {
                     shifted.push({
                         seq: nextSeq,
                         path: touch.path,
@@ -21479,7 +21479,7 @@ export class PatchSyncEngine {
             const shifted: Array<{ seq: number; glyphName: string }> = [];
             for (const touch of this._collaboratorDrawingSetTouches) {
                 const nextSeq = touch.seq - cut;
-                if (nextSeq >= 0)
+                if (nextSeq > 0)
                     shifted.push({ seq: nextSeq, glyphName: touch.glyphName });
             }
             this._collaboratorDrawingSetTouches = shifted;
