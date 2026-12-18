@@ -7992,7 +7992,7 @@ test.describe('cloud collaboration fuzz', () => {
                                         windows[4].page
                                     ].map((page) =>
                                         page.evaluate(
-                                            ({ from, to }) => {
+                                            ({ from, to, comp }) => {
                                                 const w = window as any;
                                                 const font = w.currentFontModel;
                                                 const bridge =
@@ -8021,6 +8021,13 @@ test.describe('cloud collaboration fuzz', () => {
                                                         'com.counterpunch.cw229-k'
                                                     )
                                                 ).length;
+                                                const compRef =
+                                                    font
+                                                        ?.findGlyph?.(comp)
+                                                        ?.findDrawingById?.(
+                                                            'M1'
+                                                        )?.shapes?.[0]
+                                                        ?.reference === from;
                                                 return {
                                                     hasTo:
                                                         Boolean(
@@ -8034,11 +8041,16 @@ test.describe('cloud collaboration fuzz', () => {
                                                         catalog.includes(from),
                                                     hasFromOrder:
                                                         order.includes(from),
+                                                    compRef,
                                                     gKeys,
                                                     lKeys
                                                 };
                                             },
-                                            { from: renamed, to: l1Renamed }
+                                            {
+                                                from: renamed,
+                                                to: l1Renamed,
+                                                comp: referencing
+                                            }
                                         )
                                     )
                                 );
@@ -8047,7 +8059,7 @@ test.describe('cloud collaboration fuzz', () => {
                             {
                                 timeout: 20000,
                                 intervals: [25, 50, 100, 200],
-                                message: `FH-105 / FH-106: M & O2 reverted L1 rename undo back to ${renamed} with 36 CW-229 keys`
+                                message: `FH-105 / FH-106: M, O2 & L2 reverted L1 rename undo back to ${renamed} with 36 CW-229 keys`
                             }
                         )
                         .toEqual([
@@ -8056,6 +8068,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 hasFromModel: true,
                                 hasFromCatalog: true,
                                 hasFromOrder: true,
+                                compRef: true,
                                 gKeys: 36,
                                 lKeys: 36
                             },
@@ -8064,6 +8077,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 hasFromModel: true,
                                 hasFromCatalog: true,
                                 hasFromOrder: true,
+                                compRef: true,
                                 gKeys: 36,
                                 lKeys: 36
                             },
@@ -8072,6 +8086,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 hasFromModel: true,
                                 hasFromCatalog: true,
                                 hasFromOrder: true,
+                                compRef: true,
                                 gKeys: 36,
                                 lKeys: 36
                             }
