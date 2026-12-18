@@ -154,6 +154,8 @@ export function catalogGlyphNameFromCommittedEntry(
     entry: {
         path?: string | Array<string | number>;
         newValue?: unknown;
+        replayNewValue?: unknown;
+        glyphRenames?: ReadonlyArray<{ oldName: string; newName: string }>;
     },
     preParsedPath?: Array<string | number>
 ): string | null {
@@ -169,13 +171,22 @@ export function catalogGlyphNameFromCommittedEntry(
     }
     // A rename commits glyphs.<oldName>.name after the model already uses
     // the new name. The catalog patch has to look the glyph up by that name.
-    if (
-        path.length >= 3 &&
-        path[2] === 'name' &&
-        typeof entry.newValue === 'string' &&
-        entry.newValue
-    ) {
-        return entry.newValue;
+    // Relayed linked-window envelopes strip `newValue` and carry the target
+    // name in `replayNewValue` and/or `glyphRenames`.
+    if (path.length >= 3 && path[2] === 'name') {
+        if (typeof entry.newValue === 'string' && entry.newValue) {
+            return entry.newValue;
+        }
+        if (typeof entry.replayNewValue === 'string' && entry.replayNewValue) {
+            return entry.replayNewValue;
+        }
+        const oldName = String(path[1]);
+        const renamed = entry.glyphRenames?.find(
+            (pair) => pair.oldName === oldName && Boolean(pair.newName)
+        );
+        if (renamed) {
+            return renamed.newName;
+        }
     }
     return String(path[1]);
 }

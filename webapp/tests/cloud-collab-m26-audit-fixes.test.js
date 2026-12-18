@@ -491,4 +491,24 @@ describe('Mega-Round 26 cloud collab audit fixes', () => {
             ).toEqual(deletedGlyphIdsFromCommittedEntries(entries, fontJson));
         });
     });
+
+    describe('CT-111: linked-window glyph rename catalog projection', () => {
+        test('resolves new glyph name from replayNewValue or glyphRenames when newValue is stripped', () => {
+            expect(
+                catalogGlyphNameFromCommittedEntry({
+                    path: 'glyphs.fuzz.old:name',
+                    newValue: undefined,
+                    replayNewValue: 'fuzz.new'
+                })
+            ).toBe('fuzz.new');
+            expect(
+                catalogGlyphNameFromCommittedEntry({
+                    path: 'glyphs.fuzz.old:name',
+                    newValue: undefined,
+                    replayNewValue: undefined,
+                    glyphRenames: [{ oldName: 'fuzz.old', newName: 'fuzz.renamed' }]
+                })
+            ).toBe('fuzz.renamed');
+        });
+    });
 });
