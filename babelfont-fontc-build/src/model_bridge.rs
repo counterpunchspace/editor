@@ -543,20 +543,418 @@ pub fn doc_memory_diagnostics(handle: u32) -> Result<String, JsValue> {
     serde_json::to_string(&payload).map_err(err_to_js)
 }
 
+/// CW-229: Side-table mapping `(doc_handle, glyph_name)` to the live `YRS_DOC_ARENA`
+/// handle that holds non-compile glyph/layer `format_specific` keys so `DOC_STORE`
+/// and `SHARED_ACTIVE_FONT` never duplicate large editor-only metadata.
+#[derive(Clone)]
+struct YrsFsBackingEntry {
+    yrs_handle: u32,
+    glyph_backed: bool,
+    all_layers_backed: bool,
+    backed_layers: HashSet<String>,
+    detached_layers: HashSet<String>,
+}
+
+impl YrsFsBackingEntry {
+    fn is_layer_backed(&self, drawing_id: &str) -> bool {
+        (self.all_layers_backed && !self.detached_layers.contains(drawing_id))
+            || self.backed_layers.contains(drawing_id)
+    }
+
+    fn detach_layer(&mut self, drawing_id: &str) {
+        self.detached_layers.insert(drawing_id.to_string());
+        self.backed_layers.remove(drawing_id);
+    }
+
+    fn is_empty(&self) -> bool {
+        !self.glyph_backed && !self.all_layers_backed && self.backed_layers.is_empty()
+    }
+}
+
+thread_local! {
+    static YRS_FS_BACKING: RefCell<HashMap<(u32, String), YrsFsBackingEntry>> =
+        RefCell::new(HashMap::new());
+}
+
+fn doc_has_any_yrs_fs_backing(doc_handle: u32) -> bool {
+    YRS_FS_BACKING.with(|cell| cell.borrow().keys().any(|(dh, _)| *dh == doc_handle))
+}
+
+fn yrs_fs_backing_entry(doc_handle: u32, glyph_name: &str) -> Option<YrsFsBackingEntry> {
+    YRS_FS_BACKING.with(|cell| {
+        cell.borrow()
+            .get(&(doc_handle, glyph_name.to_string()))
+            .cloned()
+    })
+}
+
+fn doc_glyph_and_layer_identity(
+    doc_handle: u32,
+    glyph_idx: usize,
+    layer_idx: Option<usize>,
+) -> Option<(String, Option<String>)> {
+    with_doc(doc_handle, |doc| {
+        let slot = doc.glyphs.get(glyph_idx)?;
+        let gname = slot.name()?.to_string();
+        let did = match layer_idx {
+            None => None,
+            Some(li) => match slot {
+                counterpunch_core::doc_store::GlyphSlot::Typed(t) => {
+                    t.glyph.layers.get(li).and_then(|l| l.id.clone())
+                }
+                counterpunch_core::doc_store::GlyphSlot::Raw(v) => v
+                    .get("layers")
+                    .and_then(|ls| ls.get(li))
+                    .and_then(|l| l.get("id"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string),
+            },
+        };
+        Some((gname, did))
+    })
+    .flatten()
+}
+
+fn navigate_json_segs<'a>(
+    mut cur: &'a serde_json::Value,
+    segs: &[PathSeg],
+) -> Option<&'a serde_json::Value> {
+    for seg in segs {
+        cur = match seg {
+            PathSeg::Key(k) => cur.get(k.as_str())?,
+            PathSeg::Index(i) => cur.get(*i)?,
+        };
+    }
+    Some(cur)
+}
+
+/// CW-229: Resolve a path pointing to (or inside) a non-compile `format_specific`
+/// key backed by `YRS_DOC_ARENA`. Returns `None` when not backed or key absent.
+fn resolve_backed_fs_key_value(doc_handle: u32, segs: &[PathSeg]) -> Option<serde_json::Value> {
+    if !doc_has_any_yrs_fs_backing(doc_handle) {
+        return None;
+    }
+    let (glyph_idx, layer_idx, key, rest) = match segs {
+        [PathSeg::Key(g), PathSeg::Index(gi), PathSeg::Key(fs), PathSeg::Key(k), rest @ ..]
+            if g == "glyphs" && fs == "format_specific" =>
+        {
+            (*gi, None, k.as_str(), rest)
+        }
+        [PathSeg::Key(g), PathSeg::Index(gi), PathSeg::Key(ls), PathSeg::Index(li), PathSeg::Key(fs), PathSeg::Key(k), rest @ ..]
+            if g == "glyphs" && ls == "layers" && fs == "format_specific" =>
+        {
+            (*gi, Some(*li), k.as_str(), rest)
+        }
+        _ => return None,
+    };
+    if counterpunch_core::compile::is_compile_relevant_glyph_or_layer_fs_key(key) {
+        return None;
+    }
+    let (gname, did) = doc_glyph_and_layer_identity(doc_handle, glyph_idx, layer_idx)?;
+    let entry = yrs_fs_backing_entry(doc_handle, &gname)?;
+    let backed = match layer_idx {
+        None => entry.glyph_backed,
+        Some(_) => did.as_deref().is_some_and(|id| entry.is_layer_backed(id)),
+    };
+    if !backed {
+        return None;
+    }
+    let root_val = with_yrs_doc_str(entry.yrs_handle, |doc| {
+        let gmap = doc.get_or_insert_map("glyph");
+        let txn = doc.transact();
+        Ok(counterpunch_core::ydoc_read::read_yglyph_fs_key(
+            &txn,
+            &gmap,
+            did.as_deref(),
+            key,
+        ))
+    })
+    .ok()
+    .flatten()?;
+    if rest.is_empty() {
+        Some(root_val)
+    } else {
+        navigate_json_segs(&root_val, rest).cloned()
+    }
+}
+
+fn read_backed_non_compile_entries(
+    yrs_handle: u32,
+    drawing_id: Option<&str>,
+) -> serde_json::Map<String, serde_json::Value> {
+    with_yrs_doc_str(yrs_handle, |doc| {
+        let gmap = doc.get_or_insert_map("glyph");
+        let txn = doc.transact();
+        Ok(
+            counterpunch_core::ydoc_read::read_yglyph_non_compile_fs_entries(
+                &txn,
+                &gmap,
+                drawing_id,
+            ),
+        )
+    })
+    .unwrap_or_default()
+}
+
+fn merge_entries_into_fs_obj(
+    target: &mut serde_json::Map<String, serde_json::Value>,
+    entries: serde_json::Map<String, serde_json::Value>,
+) {
+    for (k, v) in entries {
+        target.entry(k).or_insert(v);
+    }
+}
+
+fn merge_backed_fs_into_layer_obj(
+    layer_obj: &mut serde_json::Map<String, serde_json::Value>,
+    entry: &YrsFsBackingEntry,
+) {
+    let Some(did) = layer_obj
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+    else {
+        return;
+    };
+    if !entry.is_layer_backed(&did) {
+        return;
+    }
+    let extra = read_backed_non_compile_entries(entry.yrs_handle, Some(&did));
+    if extra.is_empty() {
+        return;
+    }
+    let fs_val = layer_obj
+        .entry("format_specific".to_string())
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    if let Some(fs_obj) = fs_val.as_object_mut() {
+        merge_entries_into_fs_obj(fs_obj, extra);
+    }
+}
+
+fn merge_backed_fs_into_glyph_obj(
+    glyph_obj: &mut serde_json::Map<String, serde_json::Value>,
+    entry: &YrsFsBackingEntry,
+) {
+    if entry.glyph_backed {
+        let extra = read_backed_non_compile_entries(entry.yrs_handle, None);
+        if !extra.is_empty() {
+            let fs_val = glyph_obj
+                .entry("format_specific".to_string())
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+            if let Some(fs_obj) = fs_val.as_object_mut() {
+                merge_entries_into_fs_obj(fs_obj, extra);
+            }
+        }
+    }
+    if let Some(serde_json::Value::Array(layers)) = glyph_obj.get_mut("layers") {
+        for layer in layers.iter_mut() {
+            if let Some(lobj) = layer.as_object_mut() {
+                merge_backed_fs_into_layer_obj(lobj, entry);
+            }
+        }
+    }
+}
+
+/// CW-229: Materialize non-compile `format_specific` keys into `DOC_STORE` and detach
+/// the affected backing entry before a local mutation/delete so local edits never lose
+/// sibling keys and never get shadowed by stale `YRS_DOC_ARENA` data.
+fn prepare_yrs_fs_backing_for_mutation(
+    doc_handle: u32,
+    segs: &[PathSeg],
+    is_whole_replace_or_delete: bool,
+) {
+    if !doc_has_any_yrs_fs_backing(doc_handle) {
+        return;
+    }
+    match segs {
+        [PathSeg::Key(g)] if g == "glyphs" => {
+            YRS_FS_BACKING.with(|cell| cell.borrow_mut().retain(|(dh, _), _| *dh != doc_handle));
+        }
+        [PathSeg::Key(g), PathSeg::Index(gi), rest @ ..] if g == "glyphs" => {
+            let layer_idx = match rest {
+                [PathSeg::Key(ls), PathSeg::Index(li), ..] if ls == "layers" => Some(*li),
+                _ => None,
+            };
+            let Some((gname, did)) = doc_glyph_and_layer_identity(doc_handle, *gi, layer_idx)
+            else {
+                return;
+            };
+            let Some(entry) = yrs_fs_backing_entry(doc_handle, &gname) else {
+                return;
+            };
+            match rest {
+                [] => {
+                    YRS_FS_BACKING.with(|cell| {
+                        cell.borrow_mut().remove(&(doc_handle, gname));
+                    });
+                }
+                [PathSeg::Key(k)] if k == "name" => {
+                    // Materialize everything before a glyph rename so no keys are lost.
+                    if entry.glyph_backed {
+                        let extra = read_backed_non_compile_entries(entry.yrs_handle, None);
+                        let _ = with_doc_mut(doc_handle, |doc| {
+                            doc.merge_non_compile_format_specific(*gi, None, extra);
+                        });
+                    }
+                    let layer_ids: Vec<(usize, String)> = with_doc(doc_handle, |doc| {
+                        match doc.glyphs.get(*gi) {
+                            Some(counterpunch_core::doc_store::GlyphSlot::Typed(t)) => t
+                                .glyph
+                                .layers
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(i, l)| l.id.clone().map(|id| (i, id)))
+                                .collect(),
+                            _ => Vec::new(),
+                        }
+                    })
+                    .unwrap_or_default();
+                    for (li, lid) in layer_ids {
+                        if entry.is_layer_backed(&lid) {
+                            let extra =
+                                read_backed_non_compile_entries(entry.yrs_handle, Some(&lid));
+                            let _ = with_doc_mut(doc_handle, |doc| {
+                                doc.merge_non_compile_format_specific(*gi, Some(li), extra);
+                            });
+                        }
+                    }
+                    YRS_FS_BACKING.with(|cell| {
+                        cell.borrow_mut().remove(&(doc_handle, gname));
+                    });
+                }
+                [PathSeg::Key(fs), sub @ ..] if fs == "format_specific" => {
+                    if !entry.glyph_backed {
+                        return;
+                    }
+                    if !(sub.is_empty() && is_whole_replace_or_delete) {
+                        let extra = read_backed_non_compile_entries(entry.yrs_handle, None);
+                        let _ = with_doc_mut(doc_handle, |doc| {
+                            doc.merge_non_compile_format_specific(*gi, None, extra);
+                        });
+                    }
+                    YRS_FS_BACKING.with(|cell| {
+                        let mut map = cell.borrow_mut();
+                        if let Some(e) = map.get_mut(&(doc_handle, gname.clone())) {
+                            e.glyph_backed = false;
+                            if e.is_empty() {
+                                map.remove(&(doc_handle, gname));
+                            }
+                        }
+                    });
+                }
+                [PathSeg::Key(ls)] if ls == "layers" => {
+                    YRS_FS_BACKING.with(|cell| {
+                        let mut map = cell.borrow_mut();
+                        if let Some(e) = map.get_mut(&(doc_handle, gname.clone())) {
+                            e.all_layers_backed = false;
+                            e.backed_layers.clear();
+                            e.detached_layers.clear();
+                            if e.is_empty() {
+                                map.remove(&(doc_handle, gname));
+                            }
+                        }
+                    });
+                }
+                [PathSeg::Key(ls), PathSeg::Index(_)] if ls == "layers" => {
+                    if let Some(lid) = did {
+                        YRS_FS_BACKING.with(|cell| {
+                            let mut map = cell.borrow_mut();
+                            if let Some(e) = map.get_mut(&(doc_handle, gname.clone())) {
+                                e.detach_layer(&lid);
+                                if e.is_empty() {
+                                    map.remove(&(doc_handle, gname));
+                                }
+                            }
+                        });
+                    }
+                }
+                [PathSeg::Key(ls), PathSeg::Index(li), PathSeg::Key(fs), sub @ ..]
+                    if ls == "layers" && fs == "format_specific" =>
+                {
+                    let Some(lid) = did else {
+                        return;
+                    };
+                    if !entry.is_layer_backed(&lid) {
+                        return;
+                    }
+                    if !(sub.is_empty() && is_whole_replace_or_delete) {
+                        let extra = read_backed_non_compile_entries(entry.yrs_handle, Some(&lid));
+                        let _ = with_doc_mut(doc_handle, |doc| {
+                            doc.merge_non_compile_format_specific(*gi, Some(*li), extra);
+                        });
+                    }
+                    YRS_FS_BACKING.with(|cell| {
+                        let mut map = cell.borrow_mut();
+                        if let Some(e) = map.get_mut(&(doc_handle, gname.clone())) {
+                            e.detach_layer(&lid);
+                            if e.is_empty() {
+                                map.remove(&(doc_handle, gname));
+                            }
+                        }
+                    });
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
 #[wasm_bindgen]
 pub fn doc_copy(handle: u32) -> Result<u32, JsValue> {
-    DOC_STORE.with(|cell| cell.borrow_mut().copy_doc(handle).map_err(err_to_js))
+    let new_handle = DOC_STORE.with(|cell| cell.borrow_mut().copy_doc(handle).map_err(err_to_js))?;
+    if doc_has_any_yrs_fs_backing(handle) {
+        YRS_FS_BACKING.with(|cell| {
+            let mut map = cell.borrow_mut();
+            let cloned: Vec<(String, YrsFsBackingEntry)> = map
+                .iter()
+                .filter(|((dh, _), _)| *dh == handle)
+                .map(|((_, gname), entry)| (gname.clone(), entry.clone()))
+                .collect();
+            for (gname, entry) in cloned {
+                map.insert((new_handle, gname), entry);
+            }
+        });
+    }
+    Ok(new_handle)
 }
 
 #[wasm_bindgen]
 pub fn doc_close(handle: u32) -> bool {
+    YRS_FS_BACKING.with(|cell| cell.borrow_mut().retain(|(dh, _), _| *dh != handle));
     DOC_STORE.with(|cell| cell.borrow_mut().close_doc(handle))
+}
+
+fn doc_to_json_str(handle: u32) -> Result<String, String> {
+    let raw = with_doc(handle, |doc| doc.to_json_string())
+        .unwrap_or_else(|| Err(format!("DocHandle {handle} not found")))?;
+    if !doc_has_any_yrs_fs_backing(handle) {
+        return Ok(raw);
+    }
+    let mut root: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("doc_to_json parse: {e}"))?;
+    drop(raw);
+    if let Some(serde_json::Value::Array(glyphs)) = root.get_mut("glyphs") {
+        for g in glyphs.iter_mut() {
+            if let Some(gobj) = g.as_object_mut() {
+                if let Some(gname) = gobj
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+                {
+                    if let Some(entry) = yrs_fs_backing_entry(handle, &gname) {
+                        merge_backed_fs_into_glyph_obj(gobj, &entry);
+                    }
+                }
+            }
+        }
+    }
+    counterpunch_core::ydoc::to_json_string_presized(&root).map_err(|e| e.to_string())
 }
 
 #[wasm_bindgen]
 pub fn doc_to_json(handle: u32) -> Result<String, JsValue> {
-    with_doc(handle, |doc| doc.to_json_string().map_err(err_to_js))
-        .unwrap_or_else(|| Err(JsValue::from_str(&format!("DocHandle {handle} not found"))))
+    doc_to_json_str(handle).map_err(err_to_js)
 }
 
 #[wasm_bindgen]
@@ -574,18 +972,115 @@ pub fn doc_topology_revision(handle: u32) -> f64 {
     with_doc(handle, |d| d.topology_revision as f64).unwrap_or(0.0)
 }
 
+fn doc_get_path_json_str(handle: u32, segs: &[PathSeg]) -> Result<String, String> {
+    if segs.is_empty() {
+        return doc_to_json_str(handle);
+    }
+    if let Some(val) = resolve_backed_fs_key_value(handle, segs) {
+        return counterpunch_core::ydoc::to_json_string_presized(&val).map_err(|e| e.to_string());
+    }
+    let raw = with_doc(handle, |doc| doc.get_path_json_string(segs))
+        .transpose()
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .unwrap_or_default();
+    if !doc_has_any_yrs_fs_backing(handle) {
+        return Ok(raw);
+    }
+    match segs {
+        [PathSeg::Key(g), PathSeg::Index(gi)] if g == "glyphs" && !raw.is_empty() => {
+            if let Some((gname, _)) = doc_glyph_and_layer_identity(handle, *gi, None) {
+                if let Some(entry) = yrs_fs_backing_entry(handle, &gname) {
+                    let mut val: serde_json::Value =
+                        serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+                    if let Some(gobj) = val.as_object_mut() {
+                        merge_backed_fs_into_glyph_obj(gobj, &entry);
+                        return counterpunch_core::ydoc::to_json_string_presized(&val)
+                            .map_err(|e| e.to_string());
+                    }
+                }
+            }
+        }
+        [PathSeg::Key(g), PathSeg::Index(gi), PathSeg::Key(ls), PathSeg::Index(li)]
+            if g == "glyphs" && ls == "layers" && !raw.is_empty() =>
+        {
+            if let Some((gname, _)) = doc_glyph_and_layer_identity(handle, *gi, Some(*li)) {
+                if let Some(entry) = yrs_fs_backing_entry(handle, &gname) {
+                    let mut val: serde_json::Value =
+                        serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+                    if let Some(lobj) = val.as_object_mut() {
+                        merge_backed_fs_into_layer_obj(lobj, &entry);
+                        return counterpunch_core::ydoc::to_json_string_presized(&val)
+                            .map_err(|e| e.to_string());
+                    }
+                }
+            }
+        }
+        [PathSeg::Key(g), PathSeg::Index(gi), PathSeg::Key(fs)]
+            if g == "glyphs" && fs == "format_specific" =>
+        {
+            if let Some((gname, _)) = doc_glyph_and_layer_identity(handle, *gi, None) {
+                if let Some(entry) = yrs_fs_backing_entry(handle, &gname) {
+                    if entry.glyph_backed {
+                        let extra = read_backed_non_compile_entries(entry.yrs_handle, None);
+                        if !extra.is_empty() {
+                            let mut map = if raw.is_empty() {
+                                serde_json::Map::new()
+                            } else {
+                                match serde_json::from_str::<serde_json::Value>(&raw)
+                                    .map_err(|e| e.to_string())?
+                                {
+                                    serde_json::Value::Object(m) => m,
+                                    _ => return Ok(raw),
+                                }
+                            };
+                            merge_entries_into_fs_obj(&mut map, extra);
+                            return counterpunch_core::ydoc::to_json_string_presized(
+                                &serde_json::Value::Object(map),
+                            )
+                            .map_err(|e| e.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        [PathSeg::Key(g), PathSeg::Index(gi), PathSeg::Key(ls), PathSeg::Index(li), PathSeg::Key(fs)]
+            if g == "glyphs" && ls == "layers" && fs == "format_specific" =>
+        {
+            if let Some((gname, Some(did))) = doc_glyph_and_layer_identity(handle, *gi, Some(*li)) {
+                if let Some(entry) = yrs_fs_backing_entry(handle, &gname) {
+                    if entry.is_layer_backed(&did) {
+                        let extra = read_backed_non_compile_entries(entry.yrs_handle, Some(&did));
+                        if !extra.is_empty() {
+                            let mut map = if raw.is_empty() {
+                                serde_json::Map::new()
+                            } else {
+                                match serde_json::from_str::<serde_json::Value>(&raw)
+                                    .map_err(|e| e.to_string())?
+                                {
+                                    serde_json::Value::Object(m) => m,
+                                    _ => return Ok(raw),
+                                }
+                            };
+                            merge_entries_into_fs_obj(&mut map, extra);
+                            return counterpunch_core::ydoc::to_json_string_presized(
+                                &serde_json::Value::Object(map),
+                            )
+                            .map_err(|e| e.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(raw)
+}
+
 #[wasm_bindgen]
 pub fn doc_get_path_json(handle: u32, path_json: &str) -> Result<String, JsValue> {
     let segs = parse_path_segs(path_json)?;
-    with_doc_result(handle, String::new, |doc| {
-        if segs.is_empty() {
-            return doc.to_json_string().map_err(err_to_js);
-        }
-        Ok(doc
-            .get_path_json_string(&segs)
-            .map_err(err_to_js)?
-            .unwrap_or_default())
-    })
+    doc_get_path_json_str(handle, &segs).map_err(err_to_js)
 }
 
 /// CW-191: Return JSON for `glyphs[glyph_idx]` omitting both glyph-level and
@@ -605,12 +1100,14 @@ pub fn doc_set_path_json(handle: u32, path_json: &str, value_json: String) -> Re
     let val: serde_json::Value = serde_json::from_str(&value_json).map_err(err_to_js)?;
     // CW-100: Drop raw JSON string immediately before mutating DOC_STORE.
     drop(value_json);
+    prepare_yrs_fs_backing_for_mutation(handle, &segs, true);
     with_doc_mut_result(handle, || false, |doc| Ok(doc.set_path(&segs, val)))
 }
 
 #[wasm_bindgen]
 pub fn doc_delete_path(handle: u32, path_json: &str) -> Result<bool, JsValue> {
     let segs = parse_path_segs(path_json)?;
+    prepare_yrs_fs_backing_for_mutation(handle, &segs, true);
     with_doc_mut_result(handle, || false, |doc| Ok(doc.delete_path(&segs)))
 }
 
@@ -630,6 +1127,19 @@ pub fn doc_reorder_glyphs(handle: u32, keep_indices: &[u32]) -> u8 {
 #[wasm_bindgen]
 pub fn doc_clear_glyph_format_specific(handle: u32, glyph_idx: u32) -> bool {
     let idx = glyph_idx as usize;
+    if let Some((gname, _)) = doc_glyph_and_layer_identity(handle, idx, None) {
+        YRS_FS_BACKING.with(|cell| {
+            let mut map = cell.borrow_mut();
+            if let Some(e) = map.get_mut(&(handle, gname.clone())) {
+                e.all_layers_backed = false;
+                e.backed_layers.clear();
+                e.detached_layers.clear();
+                if e.is_empty() {
+                    map.remove(&(handle, gname));
+                }
+            }
+        });
+    }
     let cleared: Option<(Option<Arc<babelfont::Glyph>>, u64)> = with_doc_mut(handle, |d| {
         if !d.clear_glyph_format_specific(idx) {
             return None;
@@ -652,27 +1162,209 @@ pub fn doc_clear_glyph_format_specific(handle: u32, glyph_idx: u32) -> bool {
     true
 }
 
+fn doc_has_path_inner(handle: u32, segs: &[PathSeg]) -> bool {
+    if with_doc(handle, |doc| doc.has_path_fast(segs)).unwrap_or(false) {
+        return true;
+    }
+    if !doc_has_any_yrs_fs_backing(handle) {
+        return false;
+    }
+    match segs {
+        [PathSeg::Key(g), PathSeg::Index(gi), PathSeg::Key(fs), PathSeg::Key(k)]
+            if g == "glyphs" && fs == "format_specific" =>
+        {
+            if counterpunch_core::compile::is_compile_relevant_glyph_or_layer_fs_key(k) {
+                return false;
+            }
+            let Some((gname, _)) = doc_glyph_and_layer_identity(handle, *gi, None) else {
+                return false;
+            };
+            let Some(entry) = yrs_fs_backing_entry(handle, &gname) else {
+                return false;
+            };
+            if !entry.glyph_backed {
+                return false;
+            }
+            return with_yrs_doc_str(entry.yrs_handle, |doc| {
+                let gmap = doc.get_or_insert_map("glyph");
+                let txn = doc.transact();
+                Ok(counterpunch_core::ydoc_read::has_yglyph_fs_key(
+                    &txn, &gmap, None, k,
+                ))
+            })
+            .unwrap_or(false);
+        }
+        [PathSeg::Key(g), PathSeg::Index(gi), PathSeg::Key(ls), PathSeg::Index(li), PathSeg::Key(fs), PathSeg::Key(k)]
+            if g == "glyphs" && ls == "layers" && fs == "format_specific" =>
+        {
+            if counterpunch_core::compile::is_compile_relevant_glyph_or_layer_fs_key(k) {
+                return false;
+            }
+            let Some((gname, Some(did))) = doc_glyph_and_layer_identity(handle, *gi, Some(*li))
+            else {
+                return false;
+            };
+            let Some(entry) = yrs_fs_backing_entry(handle, &gname) else {
+                return false;
+            };
+            if !entry.is_layer_backed(&did) {
+                return false;
+            }
+            return with_yrs_doc_str(entry.yrs_handle, |doc| {
+                let gmap = doc.get_or_insert_map("glyph");
+                let txn = doc.transact();
+                Ok(counterpunch_core::ydoc_read::has_yglyph_fs_key(
+                    &txn,
+                    &gmap,
+                    Some(&did),
+                    k,
+                ))
+            })
+            .unwrap_or(false);
+        }
+        [PathSeg::Key(g), PathSeg::Index(gi), PathSeg::Key(fs)]
+            if g == "glyphs" && fs == "format_specific" =>
+        {
+            if let Some((gname, _)) = doc_glyph_and_layer_identity(handle, *gi, None) {
+                if let Some(entry) = yrs_fs_backing_entry(handle, &gname) {
+                    if entry.glyph_backed {
+                        return with_yrs_doc_str(entry.yrs_handle, |doc| {
+                            let gmap = doc.get_or_insert_map("glyph");
+                            let txn = doc.transact();
+                            Ok(!counterpunch_core::ydoc_read::list_yglyph_non_compile_fs_keys(
+                                &txn, &gmap, None,
+                            )
+                            .is_empty())
+                        })
+                        .unwrap_or(false);
+                    }
+                }
+            }
+            return false;
+        }
+        [PathSeg::Key(g), PathSeg::Index(gi), PathSeg::Key(ls), PathSeg::Index(li), PathSeg::Key(fs)]
+            if g == "glyphs" && ls == "layers" && fs == "format_specific" =>
+        {
+            if let Some((gname, Some(did))) = doc_glyph_and_layer_identity(handle, *gi, Some(*li)) {
+                if let Some(entry) = yrs_fs_backing_entry(handle, &gname) {
+                    if entry.is_layer_backed(&did) {
+                        return with_yrs_doc_str(entry.yrs_handle, |doc| {
+                            let gmap = doc.get_or_insert_map("glyph");
+                            let txn = doc.transact();
+                            Ok(!counterpunch_core::ydoc_read::list_yglyph_non_compile_fs_keys(
+                                &txn,
+                                &gmap,
+                                Some(&did),
+                            )
+                            .is_empty())
+                        })
+                        .unwrap_or(false);
+                    }
+                }
+            }
+            return false;
+        }
+        _ => {}
+    }
+    resolve_backed_fs_key_value(handle, segs).is_some()
+}
+
 #[wasm_bindgen]
 pub fn doc_has_path(handle: u32, path_json: &str) -> Result<bool, JsValue> {
     let segs = parse_path_segs(path_json)?;
-    with_doc_result(handle, || false, |doc| Ok(doc.has_path_fast(&segs)))
+    Ok(doc_has_path_inner(handle, &segs))
+}
+
+fn doc_object_keys_vec(handle: u32, segs: &[PathSeg]) -> Option<Vec<String>> {
+    let mut keys = with_doc(handle, |doc| doc.object_keys_fast(segs)).flatten();
+    if !doc_has_any_yrs_fs_backing(handle) {
+        return keys;
+    }
+    let extra_keys: Option<Vec<String>> = match segs {
+        [PathSeg::Key(g), PathSeg::Index(gi), PathSeg::Key(fs)]
+            if g == "glyphs" && fs == "format_specific" =>
+        {
+            doc_glyph_and_layer_identity(handle, *gi, None).and_then(|(gname, _)| {
+                let entry = yrs_fs_backing_entry(handle, &gname)?;
+                if !entry.glyph_backed {
+                    return None;
+                }
+                with_yrs_doc_str(entry.yrs_handle, |doc| {
+                    let gmap = doc.get_or_insert_map("glyph");
+                    let txn = doc.transact();
+                    Ok(counterpunch_core::ydoc_read::list_yglyph_non_compile_fs_keys(
+                        &txn, &gmap, None,
+                    ))
+                })
+                .ok()
+            })
+        }
+        [PathSeg::Key(g), PathSeg::Index(gi), PathSeg::Key(ls), PathSeg::Index(li), PathSeg::Key(fs)]
+            if g == "glyphs" && ls == "layers" && fs == "format_specific" =>
+        {
+            doc_glyph_and_layer_identity(handle, *gi, Some(*li)).and_then(|(gname, did)| {
+                let did = did?;
+                let entry = yrs_fs_backing_entry(handle, &gname)?;
+                if !entry.is_layer_backed(&did) {
+                    return None;
+                }
+                with_yrs_doc_str(entry.yrs_handle, |doc| {
+                    let gmap = doc.get_or_insert_map("glyph");
+                    let txn = doc.transact();
+                    Ok(counterpunch_core::ydoc_read::list_yglyph_non_compile_fs_keys(
+                        &txn,
+                        &gmap,
+                        Some(&did),
+                    ))
+                })
+                .ok()
+            })
+        }
+        _ => {
+            if keys.is_none() {
+                resolve_backed_fs_key_value(handle, segs).and_then(|v| {
+                    v.as_object()
+                        .map(|m| m.keys().cloned().collect::<Vec<String>>())
+                })
+            } else {
+                None
+            }
+        }
+    };
+    if let Some(extra) = extra_keys {
+        if !extra.is_empty() {
+            let list = keys.get_or_insert_with(Vec::new);
+            let mut seen: HashSet<String> = list.iter().cloned().collect();
+            for k in extra {
+                if seen.insert(k.clone()) {
+                    list.push(k);
+                }
+            }
+        }
+    }
+    keys
 }
 
 #[wasm_bindgen]
 pub fn doc_object_keys_json(handle: u32, path_json: &str) -> Result<String, JsValue> {
     let segs = parse_path_segs(path_json)?;
-    with_doc_result(handle, || "[]".to_string(), |doc| {
-        match doc.object_keys_fast(&segs) {
-            Some(keys) => to_json_js(&keys),
-            None => Ok("[]".to_string()),
-        }
-    })
+    match doc_object_keys_vec(handle, &segs) {
+        Some(keys) => to_json_js(&keys),
+        None => Ok("[]".to_string()),
+    }
 }
 
 #[wasm_bindgen]
 pub fn doc_array_len(handle: u32, path_json: &str) -> Result<i32, JsValue> {
     let segs = parse_path_segs(path_json)?;
-    with_doc_result(handle, || -1, |doc| Ok(doc.array_len(&segs)))
+    let n = with_doc(handle, |doc| doc.array_len(&segs)).unwrap_or(-1);
+    if n >= 0 {
+        return Ok(n);
+    }
+    if let Some(serde_json::Value::Array(arr)) = resolve_backed_fs_key_value(handle, &segs) {
+        return Ok(arr.len() as i32);
+    }
+    Ok(-1)
 }
 
 #[wasm_bindgen]
@@ -680,6 +1372,7 @@ pub fn doc_array_push_json(handle: u32, path_json: &str, value_json: String) -> 
     let segs = parse_path_segs(path_json)?;
     let val: serde_json::Value = serde_json::from_str(&value_json).map_err(err_to_js)?;
     drop(value_json);
+    prepare_yrs_fs_backing_for_mutation(handle, &segs, false);
     with_doc_mut_result(handle, || -1, |doc| Ok(doc.array_push(&segs, val)))
 }
 
@@ -702,6 +1395,7 @@ pub fn doc_array_splice_json(
     let segs = parse_path_segs(path_json)?;
     let items = parse_json_array_or_empty(&items_json)?;
     drop(items_json);
+    prepare_yrs_fs_backing_for_mutation(handle, &segs, false);
     with_doc_mut_result(handle, || "[]".to_string(), |doc| {
         match doc.array_splice(&segs, start, delete_count, items) {
             Some(removed) => {
@@ -725,6 +1419,7 @@ pub fn doc_array_splice_discard(
     let segs = parse_path_segs(path_json)?;
     let items = parse_json_array_or_empty(&items_json)?;
     drop(items_json);
+    prepare_yrs_fs_backing_for_mutation(handle, &segs, false);
     let dc = (delete_count >= 0).then_some(delete_count as usize);
     with_doc_mut_result(handle, || false, |doc| {
         doc.array_splice_discard(&segs, start as isize, dc, items)
@@ -735,24 +1430,52 @@ pub fn doc_array_splice_discard(
 #[wasm_bindgen]
 pub fn doc_value_kind(handle: u32, path_json: &str) -> Result<u8, JsValue> {
     let segs = parse_path_segs(path_json)?;
-    with_doc_result(handle, || 0, |doc| Ok(doc.get_path_kind(&segs)))
+    let kind = with_doc(handle, |doc| doc.get_path_kind(&segs)).unwrap_or(0);
+    if kind != 0 {
+        return Ok(kind);
+    }
+    if let Some(val) = resolve_backed_fs_key_value(handle, &segs) {
+        return Ok(match val {
+            serde_json::Value::Null => 1,
+            serde_json::Value::Bool(_) => 2,
+            serde_json::Value::Number(_) => 3,
+            serde_json::Value::String(_) => 4,
+            serde_json::Value::Array(_) => 5,
+            serde_json::Value::Object(_) => 6,
+        });
+    }
+    if doc_has_path_inner(handle, &segs) {
+        // Backed non-empty `format_specific` object whose DOC_STORE slot was omitted.
+        return Ok(6);
+    }
+    Ok(0)
 }
 
 #[wasm_bindgen]
 pub fn doc_get_str(handle: u32, path_json: &str) -> Result<JsValue, JsValue> {
     let segs = parse_path_segs(path_json)?;
-    with_doc_result(handle, || JsValue::UNDEFINED, |doc| {
-        Ok(doc
-            .get_path_str(&segs)
-            .map(|s| JsValue::from_str(&s))
-            .unwrap_or(JsValue::UNDEFINED))
-    })
+    if let Some(s) = with_doc(handle, |doc| doc.get_path_str(&segs)).flatten() {
+        return Ok(JsValue::from_str(&s));
+    }
+    if let Some(serde_json::Value::String(s)) = resolve_backed_fs_key_value(handle, &segs) {
+        return Ok(JsValue::from_str(&s));
+    }
+    Ok(JsValue::UNDEFINED)
 }
 
 #[wasm_bindgen]
 pub fn doc_get_f64(handle: u32, path_json: &str) -> Result<f64, JsValue> {
     let segs = parse_path_segs(path_json)?;
-    with_doc_result(handle, || f64::NAN, |doc| Ok(doc.get_path_f64(&segs)))
+    let v = with_doc(handle, |doc| doc.get_path_f64(&segs)).unwrap_or(f64::NAN);
+    if !v.is_nan() {
+        return Ok(v);
+    }
+    if let Some(serde_json::Value::Number(n)) = resolve_backed_fs_key_value(handle, &segs) {
+        if let Some(f) = n.as_f64() {
+            return Ok(f);
+        }
+    }
+    Ok(f64::NAN)
 }
 
 #[wasm_bindgen]
@@ -761,6 +1484,7 @@ pub fn doc_set_f64(handle: u32, path_json: &str, value: f64) -> Result<bool, JsV
     if !value.is_finite() {
         return Ok(false);
     }
+    prepare_yrs_fs_backing_for_mutation(handle, &segs, true);
     let num = if value.fract() == 0.0 && value >= (i64::MIN as f64) && value <= (i64::MAX as f64) {
         serde_json::Number::from(value as i64)
     } else {
@@ -2685,6 +3409,7 @@ pub fn yrs_doc_create(client_id: Option<f64>, skip_gc: bool) -> u32 {
 
 #[wasm_bindgen]
 pub fn yrs_doc_destroy(handle: u32) -> bool {
+    YRS_FS_BACKING.with(|cell| cell.borrow_mut().retain(|_, e| e.yrs_handle != handle));
     YRS_DOC_ARENA.with(|arena| {
         let mut map = arena.borrow_mut();
         let removed = map.remove(&handle).is_some();
@@ -2825,6 +3550,7 @@ pub fn yrs_glyph_doc_to_rust_doc(
             }
         };
     let needs_phase2 = has_glyph_fs || layer_has_fs.iter().any(|&b| b);
+    let old_name_for_backing = old_name.clone();
     let ok = with_doc_mut_result(
         doc_handle,
         || false,
@@ -2845,14 +3571,37 @@ pub fn yrs_glyph_doc_to_rust_doc(
         return Ok(false);
     }
     if needs_phase2 {
+        // CW-229: Retain ONLY compile-relevant `format_specific` keys in DOC_STORE
+        // and SHARED_ACTIVE_FONT; non-compile keys stay authoritative in YRS_DOC_ARENA
+        // and are served transparently through `YRS_FS_BACKING`.
         let (glyph_fs, layer_fs) = with_yrs_glyph_map(yrs_handle, |txn, glyph_map| {
-            Ok(counterpunch_core::ydoc_read::read_yglyph_format_specific(
+            Ok(counterpunch_core::ydoc_read::read_yglyph_compile_format_specific(
                 txn, glyph_map, &layer_ids,
             ))
         })?;
         let _ = with_doc_mut_result(doc_handle, || (), |doc| {
             doc.attach_glyph_format_specific(glyph_idx, glyph_fs, layer_fs);
             Ok(())
+        });
+    }
+    if let Some((new_name, _)) = doc_glyph_and_layer_identity(doc_handle, glyph_idx, None) {
+        YRS_FS_BACKING.with(|cell| {
+            let mut map = cell.borrow_mut();
+            if let Some(prev) = old_name_for_backing.as_ref() {
+                if prev.as_str() != new_name.as_str() {
+                    map.remove(&(doc_handle, prev.to_string()));
+                }
+            }
+            map.insert(
+                (doc_handle, new_name),
+                YrsFsBackingEntry {
+                    yrs_handle,
+                    glyph_backed: true,
+                    all_layers_backed: true,
+                    backed_layers: HashSet::new(),
+                    detached_layers: HashSet::new(),
+                },
+            );
         });
     }
     // CW-158: Always publish the final complete `Arc<Glyph>` into `SHARED_ACTIVE_FONT`
@@ -2930,10 +3679,12 @@ fn yrs_drawing_to_rust_doc_str(
         false
     };
     let layer_fs = if let Some(fs_map) = fs_ymap {
+        // CW-229: Retain ONLY compile-relevant keys in DOC_STORE; non-compile keys
+        // remain authoritative in YRS_DOC_ARENA via `YRS_FS_BACKING`.
         with_yrs_doc_str(yrs_handle, |doc| {
             let txn = doc.transact();
             Ok(Some(
-                counterpunch_core::ydoc_read::from_ymap_to_format_specific(&txn, &fs_map),
+                counterpunch_core::ydoc_read::from_ymap_to_compile_format_specific(&txn, &fs_map),
             ))
         })?
     } else {
@@ -2950,6 +3701,35 @@ fn yrs_drawing_to_rust_doc_str(
         )
     })
     .unwrap_or(false);
+    if ok {
+        if let Some((gname, _)) = doc_glyph_and_layer_identity(doc_handle, glyph_idx, None) {
+            YRS_FS_BACKING.with(|cell| {
+                let mut map = cell.borrow_mut();
+                match map.get_mut(&(doc_handle, gname.clone())) {
+                    Some(entry) if entry.yrs_handle == yrs_handle => {
+                        entry.detached_layers.remove(drawing_id);
+                        if !entry.all_layers_backed {
+                            entry.backed_layers.insert(drawing_id.to_string());
+                        }
+                    }
+                    _ => {
+                        let mut backed = HashSet::new();
+                        backed.insert(drawing_id.to_string());
+                        map.insert(
+                            (doc_handle, gname),
+                            YrsFsBackingEntry {
+                                yrs_handle,
+                                glyph_backed: false,
+                                all_layers_backed: false,
+                                backed_layers: backed,
+                                detached_layers: HashSet::new(),
+                            },
+                        );
+                    }
+                }
+            });
+        }
+    }
     // CW-158: ALWAYS publish the final `Arc<Glyph>` whenever we published the stripped
     // glyph (regardless of `has_layer_fs`) so `SHARED_ACTIVE_FONT` never stays stripped.
     if ok && unified && published_stripped {
@@ -4419,5 +5199,131 @@ mod ct4_yrs_ref_tests {
         assert!(rmap.get(&rtxn, "z").is_some());
 
         assert!(yrs_doc_destroy(h));
+    }
+
+    #[test]
+    fn cw229_yrs_fs_backing_dedups_non_compile_keys_and_serves_transparently() {
+        let initial_font = serde_json::json!({
+            "upm": 1000,
+            "masters": [{"id": "M1", "name": {"dflt": "Regular"}, "location": {}}],
+            "glyphs": [{
+                "name": "a",
+                "category": "Base",
+                "exported": true,
+                "layers": [{
+                    "id": "M1",
+                    "width": 500.0,
+                    "master": {"type": "DefaultForMaster", "master": "M1"},
+                    "shapes": []
+                }]
+            }]
+        });
+        let doc_handle = doc_open_json(initial_font.to_string()).unwrap();
+
+        let yrs_handle = yrs_doc_create(None, false);
+        with_yrs_doc_str(yrs_handle, |ydoc| {
+            let gmap = ydoc.get_or_insert_map("glyph");
+            let mut txn = ydoc.transact_mut();
+            gmap.insert(&mut txn, "name", "a");
+            gmap.insert(&mut txn, "category", "Base");
+            gmap.insert(&mut txn, "exported", true);
+            let gfs = gmap.insert(&mut txn, "format_specific", yrs::MapPrelim::<yrs::Any>::new());
+            gfs.insert(&mut txn, "metric_left", "=n");
+            gfs.insert(&mut txn, "fuzzParted.big", "huge-glyph-payload");
+            let layers = gmap.insert(&mut txn, "layers", yrs::MapPrelim::<yrs::Any>::new());
+            let _order = gmap.insert(
+                &mut txn,
+                "layerOrder",
+                yrs::ArrayPrelim::from(vec!["M1"]),
+            );
+            let lmap = layers.insert(&mut txn, "M1", yrs::MapPrelim::<yrs::Any>::new());
+            lmap.insert(&mut txn, "id", "M1");
+            lmap.insert(&mut txn, "width", 500.0);
+            let mref = lmap.insert(&mut txn, "master", yrs::MapPrelim::<yrs::Any>::new());
+            mref.insert(&mut txn, "type", "DefaultForMaster");
+            mref.insert(&mut txn, "master", "M1");
+            let lfs = lmap.insert(&mut txn, "format_specific", yrs::MapPrelim::<yrs::Any>::new());
+            lfs.insert(&mut txn, "com.schriftgestalt.Glyphs.metricLeft", "=+10");
+            lfs.insert(&mut txn, "fuzzParted.layerBlob", "huge-layer-payload");
+            lfs.insert(&mut txn, "fuzzParted.sibling", "keep-me");
+            Ok(())
+        })
+        .unwrap();
+
+        assert!(yrs_glyph_doc_to_rust_doc(yrs_handle, doc_handle, 0).unwrap());
+
+        // (a) DOC_STORE must NOT hold non-compile keys, only compile-relevant keys.
+        with_doc(doc_handle, |doc| {
+            let counterpunch_core::doc_store::GlyphSlot::Typed(t) = &doc.glyphs[0] else {
+                panic!("expected Typed glyph");
+            };
+            assert!(t.glyph.format_specific.contains_key("metric_left"));
+            assert!(!t.glyph.format_specific.contains_key("fuzzParted.big"));
+            assert!(t.glyph.layers[0]
+                .format_specific
+                .contains_key("com.schriftgestalt.Glyphs.metricLeft"));
+            assert!(!t.glyph.layers[0]
+                .format_specific
+                .contains_key("fuzzParted.layerBlob"));
+        })
+        .unwrap();
+
+        // (b) Transparent reads see both compile and non-compile keys.
+        let p_gkey = [
+            PathSeg::Key("glyphs".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("format_specific".into()),
+            PathSeg::Key("fuzzParted.big".into()),
+        ];
+        assert!(doc_has_path_inner(doc_handle, &p_gkey));
+        assert_eq!(
+            doc_get_path_json_str(doc_handle, &p_gkey).unwrap(),
+            "\"huge-glyph-payload\""
+        );
+        let p_lmap = [
+            PathSeg::Key("glyphs".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("layers".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("format_specific".into()),
+        ];
+        let lkeys = doc_object_keys_vec(doc_handle, &p_lmap).unwrap();
+        assert!(lkeys.contains(&"com.schriftgestalt.Glyphs.metricLeft".to_string()));
+        assert!(lkeys.contains(&"fuzzParted.layerBlob".to_string()));
+        assert!(lkeys.contains(&"fuzzParted.sibling".to_string()));
+        let lfs_json: serde_json::Value =
+            serde_json::from_str(&doc_get_path_json_str(doc_handle, &p_lmap).unwrap()).unwrap();
+        assert_eq!(lfs_json["fuzzParted.layerBlob"], "huge-layer-payload");
+        assert_eq!(lfs_json["com.schriftgestalt.Glyphs.metricLeft"], "=+10");
+
+        // (c) Local mutation/delete materializes sibling keys and reflects edits cleanly.
+        let p_lkey = [
+            PathSeg::Key("glyphs".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("layers".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("format_specific".into()),
+            PathSeg::Key("fuzzParted.layerBlob".into()),
+        ];
+        prepare_yrs_fs_backing_for_mutation(doc_handle, &p_lkey, true);
+        assert!(with_doc_mut(doc_handle, |doc| doc.delete_path(&p_lkey)).unwrap());
+        assert!(!doc_has_path_inner(doc_handle, &p_lkey));
+        let p_sibling = [
+            PathSeg::Key("glyphs".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("layers".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("format_specific".into()),
+            PathSeg::Key("fuzzParted.sibling".into()),
+        ];
+        assert_eq!(
+            doc_get_path_json_str(doc_handle, &p_sibling).unwrap(),
+            "\"keep-me\""
+        );
+
+        // Cleanup on destroy/close leaves no dangling entries.
+        assert!(yrs_doc_destroy(yrs_handle));
+        assert!(!doc_has_any_yrs_fs_backing(doc_handle));
+        assert!(doc_close(doc_handle));
     }
 }

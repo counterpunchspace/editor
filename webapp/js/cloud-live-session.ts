@@ -442,6 +442,7 @@ export class CloudLiveSession {
         writeAccess: 'writable'
     };
     private _httpPublishSeq = 0;
+    private _nextHttpWriterSeq = 0;
     readonly httpClientId: string;
     private readonly _httpWriterIds = new Map<string, string>();
     /** The kept-edits count reported last, so a reload reports it once. */
@@ -1892,6 +1893,7 @@ export class CloudLiveSession {
         this._httpPublishInFlight.clear();
         this._httpPublishedGlyphIdsNeedingCatchUp.clear();
         this._httpEnqueueInFlight.clear();
+        this._httpWriterIds.clear();
         this._notifyHttpFlushWaiters();
         this._notifyTransportSyncWaiters();
         this._lastEmittedTransferActivity = 'idle';
@@ -3440,10 +3442,17 @@ export class CloudLiveSession {
     httpWriterIdFor(documentId: string): string {
         let writerId = this._httpWriterIds.get(documentId);
         if (!writerId) {
-            writerId = `${this.httpClientId}:${String(this._httpWriterIds.size + 1)}`;
+            this._nextHttpWriterSeq += 1;
+            writerId = `${this.httpClientId}:${String(this._nextHttpWriterSeq)}`;
             this._httpWriterIds.set(documentId, writerId);
         }
         return writerId;
+    }
+    /** Drop cached HTTP writer IDs for unloaded or tombstoned documents (PM-226). */
+    forgetHttpWriterIds(documentIds: Iterable<string>): void {
+        for (const documentId of documentIds) {
+            this._httpWriterIds.delete(documentId);
+        }
     }
     /**
      * One increasing seq per part of a packet sent in parts: the first is

@@ -299,6 +299,8 @@ function readOtLayoutTagList(
     return tags;
 }
 
+const fnv1aHashByBytes = new WeakMap<Uint8Array, number>();
+
 function buildHarfrustHbCompat(): HarfrustHbCompatApi {
     return {
         createBlob(fontBytes: Uint8Array): HarfrustCompatBlob {
@@ -386,12 +388,17 @@ function buildHarfrustHbCompat(): HarfrustHbCompatApi {
             let fastId: number | null | undefined;
             if (typeof fromLastCompiled === 'function') {
                 const bytes = face.blob.bytes;
-                let h = 0x811c9dc5;
-                for (let i = 0; i < bytes.length; i += 1) {
-                    h ^= bytes[i];
-                    h = Math.imul(h, 0x01000193);
+                let cachedHash = fnv1aHashByBytes.get(bytes);
+                if (cachedHash === undefined) {
+                    let h = 0x811c9dc5;
+                    for (let i = 0; i < bytes.length; i += 1) {
+                        h ^= bytes[i];
+                        h = Math.imul(h, 0x01000193);
+                    }
+                    cachedHash = h >>> 0;
+                    fnv1aHashByBytes.set(bytes, cachedHash);
                 }
-                fastId = fromLastCompiled(bytes.length, h >>> 0);
+                fastId = fromLastCompiled(bytes.length, cachedHash);
             }
             const id =
                 typeof fastId === 'number'

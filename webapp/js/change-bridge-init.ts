@@ -3186,17 +3186,14 @@ export async function handleCommittedChangeRefresh(
                           beforeWorkerFetch: () => workerSettledPromise
                       })
                     : workerSettledPromise.then(() => runCanvasRefresh());
-                const parallelTasks: Promise<unknown>[] = [
+                // PM-222: Keep overview/filter work off the compile-to-paint
+                // critical path; `finally` runs `refreshPostCommitUi()` right
+                // after compile, canvas refresh, and worker settlement finish.
+                await Promise.all([
                     compilePromise,
                     canvasRefreshPromise,
                     workerSettledPromise
-                ];
-                if (!committedEntriesTouchAxes(entries)) {
-                    parallelTasks.push(
-                        workerSettledPromise.then(() => refreshPostCommitUi())
-                    );
-                }
-                await Promise.all(parallelTasks);
+                ]);
                 compileCompleted = true;
                 return;
             }

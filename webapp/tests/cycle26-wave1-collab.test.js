@@ -58,6 +58,7 @@ describe('Cycle 26 Wave 1 Collab & Memory fixes', () => {
         const engine = new PatchSyncEngine('win-ct99');
         engine.initFromJson(fontData);
         engine._docView().glyphCatalog = { 'g-a': { name: 'a', deleted: true } };
+        engine._docView().glyphs = [];
         const unloaded = [];
         engine._workerDocumentUnloadCallback = (ids) => unloaded.push(...ids);
 

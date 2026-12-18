@@ -943,7 +943,12 @@ export function computeOuterHandleDrag(
     side: 'left' | 'right',
     pointerX: number,
     pointerY: number,
-    options: { lockAngle: boolean; movesSkeletonCenter: boolean }
+    options: {
+        lockAngle: boolean;
+        movesSkeletonCenter: boolean;
+        maxLeftWidth?: number;
+        maxRightWidth?: number;
+    }
 ): OuterHandleDragResult {
     const pinnedX = side === 'left' ? startHandle.rx : startHandle.lx;
     const pinnedY = side === 'left' ? startHandle.ry : startHandle.ly;
@@ -956,6 +961,18 @@ export function computeOuterHandleDrag(
         side === 'left'
             ? startHandle.rightWidth / totalStart
             : startHandle.leftWidth / totalStart;
+    const leftFrac = side === 'left' ? 1 - centerFrac : centerFrac;
+    const rightFrac = side === 'left' ? centerFrac : 1 - centerFrac;
+    const clampSpanForLimits = (rawSpan: number): number => {
+        let clamped = rawSpan;
+        if (options.maxLeftWidth !== undefined && leftFrac > 1e-4) {
+            clamped = Math.min(clamped, options.maxLeftWidth / leftFrac);
+        }
+        if (options.maxRightWidth !== undefined && rightFrac > 1e-4) {
+            clamped = Math.min(clamped, options.maxRightWidth / rightFrac);
+        }
+        return Math.max(0, clamped);
+    };
 
     const [u0x, u0y] = rotateUnitNormal(
         startHandle.nx,
@@ -967,7 +984,7 @@ export function computeOuterHandleDrag(
     if (options.lockAngle) {
         const dirX = u0x * sign;
         const dirY = u0y * sign;
-        const span = Math.max(
+        const rawSpan = Math.max(
             0,
             (pointerX - pinnedX) * dirX + (pointerY - pinnedY) * dirY
         );
@@ -980,16 +997,21 @@ export function computeOuterHandleDrag(
                 pinnedY,
                 dirX,
                 dirY,
-                span,
+                clampSpanForLimits(rawSpan),
                 centerFrac,
                 startHandle.angleDeg
             );
         }
-        const draggedWidth = Math.max(
+        let draggedWidth = Math.max(
             0,
             (pointerX - startHandle.cx) * dirX +
                 (pointerY - startHandle.cy) * dirY
         );
+        if (side === 'left' && options.maxLeftWidth !== undefined) {
+            draggedWidth = Math.min(draggedWidth, options.maxLeftWidth);
+        } else if (side === 'right' && options.maxRightWidth !== undefined) {
+            draggedWidth = Math.min(draggedWidth, options.maxRightWidth);
+        }
         return {
             centerDeltaX: 0,
             centerDeltaY: 0,
@@ -1033,7 +1055,7 @@ export function computeOuterHandleDrag(
             pinnedY,
             clampedUx * sign,
             clampedUy * sign,
-            span,
+            clampSpanForLimits(span),
             centerFrac,
             angleDeg
         );
@@ -1041,7 +1063,7 @@ export function computeOuterHandleDrag(
 
     const cxVecX = pointerX - startHandle.cx;
     const cxVecY = pointerY - startHandle.cy;
-    const draggedDist = Math.max(0, Math.hypot(cxVecX, cxVecY));
+    let draggedDist = Math.max(0, Math.hypot(cxVecX, cxVecY));
     const uxFree = draggedDist > 1e-4 ? (cxVecX / draggedDist) * sign : u0x;
     const uyFree = draggedDist > 1e-4 ? (cxVecY / draggedDist) * sign : u0y;
     const angleFree = clampedPenAngleDeg(
@@ -1050,6 +1072,11 @@ export function computeOuterHandleDrag(
         uxFree,
         uyFree
     );
+    if (side === 'left' && options.maxLeftWidth !== undefined) {
+        draggedDist = Math.min(draggedDist, options.maxLeftWidth);
+    } else if (side === 'right' && options.maxRightWidth !== undefined) {
+        draggedDist = Math.min(draggedDist, options.maxRightWidth);
+    }
     return {
         centerDeltaX: 0,
         centerDeltaY: 0,

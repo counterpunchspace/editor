@@ -6316,6 +6316,12 @@ fn try_fast_patch_compiled_ttf_from_subset_cache_with_gid_map(
             Some(Some(pair)) => pair,
             Some(None) => return FastPatchFromSubsetCacheOutcome::Ineligible,
             None => {
+                // CW-227: When `!options.dont_use_production_names`, `base_glyph_order`
+                // holds production names, so `shared.get_glyph(name)` would miss composite
+                // dependents whose production name differs from their glyph name.
+                if !options.dont_use_production_names {
+                    return FastPatchFromSubsetCacheOutcome::SubsetCacheCold;
+                }
                 if crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.load(Ordering::Relaxed) {
                     if let Some(shared) = crate::model_bridge::SHARED_ACTIVE_FONT.load().as_deref()
                     {
@@ -14006,6 +14012,29 @@ fn strip_gsub_only_features_for_gpos(font: &mut babelfont::Font) {
         .retain(|(tag, code)| feature_may_affect_gpos(tag, &code.code));
 }
 
+/// CW-231: Shared tail for `prepare_gpos_font` and `prepare_gpos_font_owned`.
+fn finalize_gpos_font(
+    mut gpos_font: babelfont::Font,
+    keep_anchors: bool,
+    kerning_overlay_entries: &[PreviewKerningOverlayEntry],
+    compilation_options: &CompilationOptions,
+    mutate_font: impl FnOnce(&mut babelfont::Font) -> Option<()>,
+) -> Option<(babelfont::Font, CompilationOptions)> {
+    let mut gpos_opts = compilation_options.clone();
+    gpos_opts.skip_outlines = !keep_anchors;
+    gpos_opts.produce_varc_table = false;
+    strip_gsub_only_features_for_gpos(&mut gpos_font);
+    mutate_font(&mut gpos_font)?;
+    if !kerning_overlay_entries.is_empty() {
+        apply_kerning_overlay_entries_to_filtered_subset_font(
+            &mut gpos_font,
+            kerning_overlay_entries,
+        );
+    }
+    prepare_features_for_compile(&mut gpos_font, &gpos_opts);
+    Some((gpos_font, gpos_opts))
+}
+
 /// CW-171: Prepare a path-stripped `gpos_font` so callers can drop the full-outline
 /// `base_filtered` font BEFORE `run_gpos_fontc_and_splice` invokes `fontc::generate_font`.
 fn prepare_gpos_font(
@@ -14018,24 +14047,18 @@ fn prepare_gpos_font(
     if !can_compile_already_filtered(base_filtered, compilation_options) {
         return None;
     }
-    let mut gpos_opts = compilation_options.clone();
-    gpos_opts.skip_outlines = !keep_anchors;
-    gpos_opts.produce_varc_table = false;
-    let mut gpos_font = if keep_anchors {
+    let gpos_font = if keep_anchors {
         clone_font_without_paths(base_filtered)
     } else {
         clone_font_without_shapes(base_filtered)
     };
-    strip_gsub_only_features_for_gpos(&mut gpos_font);
-    mutate_font(&mut gpos_font)?;
-    if !kerning_overlay_entries.is_empty() {
-        apply_kerning_overlay_entries_to_filtered_subset_font(
-            &mut gpos_font,
-            kerning_overlay_entries,
-        );
-    }
-    prepare_features_for_compile(&mut gpos_font, &gpos_opts);
-    Some((gpos_font, gpos_opts))
+    finalize_gpos_font(
+        gpos_font,
+        keep_anchors,
+        kerning_overlay_entries,
+        compilation_options,
+        mutate_font,
+    )
 }
 
 /// CW-190: Owned variant of `prepare_gpos_font` that strips shapes/GSUB features
@@ -14049,9 +14072,6 @@ fn prepare_gpos_font_owned(
     if !can_compile_already_filtered(&gpos_font, compilation_options) {
         return None;
     }
-    let mut gpos_opts = compilation_options.clone();
-    gpos_opts.skip_outlines = !keep_anchors;
-    gpos_opts.produce_varc_table = false;
     for glyph in gpos_font.glyphs.iter_mut() {
         for layer in glyph.layers.iter_mut() {
             if keep_anchors {
@@ -14063,15 +14083,13 @@ fn prepare_gpos_font_owned(
             }
         }
     }
-    strip_gsub_only_features_for_gpos(&mut gpos_font);
-    if !kerning_overlay_entries.is_empty() {
-        apply_kerning_overlay_entries_to_filtered_subset_font(
-            &mut gpos_font,
-            kerning_overlay_entries,
-        );
-    }
-    prepare_features_for_compile(&mut gpos_font, &gpos_opts);
-    Some((gpos_font, gpos_opts))
+    finalize_gpos_font(
+        gpos_font,
+        keep_anchors,
+        kerning_overlay_entries,
+        compilation_options,
+        |_| Some(()),
+    )
 }
 
 fn run_gpos_fontc_and_splice(
@@ -36190,6 +36208,52 @@ mod tests {
         assert!(
             (min_x - 40.0).abs() < 1e-3,
             "CW-218: retained component dep `B` auto-LSB (+40) must bake before Fip001Boolean flattens `A`, got min_x={min_x}"
+        );
+    }
+
+    #[test]
+    fn cw227_cold_subset_cache_bails_when_production_names_enabled() {
+        clear_font_cache();
+        let prev_unified = crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE
+            .swap(true, Ordering::Relaxed);
+        let mut font = babelfont::Font::new();
+        font.upm = 1000;
+        let mut m = babelfont::Master::new("Regular", "M1", Default::default());
+        m.metrics.insert(babelfont::MetricType::Ascender, 800);
+        m.metrics.insert(babelfont::MetricType::Descender, -200);
+        font.masters.push(m);
+        let mut g = babelfont::Glyph::new("dollar");
+        g.exported = true;
+        g.production_name = Some("uni0024".into());
+        let mut l = babelfont::Layer::new(500.0);
+        l.id = Some("M1".to_string());
+        l.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        g.layers.push(l);
+        font.glyphs.push(g);
+        crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(
+            counterpunch_core::layer::SharedUnifiedFont::from_font(font),
+        )));
+        let opts = CompilationOptions {
+            dont_use_production_names: false,
+            ..Default::default()
+        };
+        let dirty = vec![SmolStr::new_static("dollar")];
+        let base_order = vec![SmolStr::new_static(".notdef"), SmolStr::new_static("uni0024")];
+        let outcome = try_fast_patch_compiled_ttf_from_subset_cache_with_gid_map(
+            "dollar",
+            &dirty,
+            &opts,
+            &[],
+            &base_order,
+            None,
+            &[],
+            &HashSet::new(),
+        );
+        crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.store(prev_unified, Ordering::Relaxed);
+        clear_font_cache();
+        assert!(
+            matches!(outcome, FastPatchFromSubsetCacheOutcome::SubsetCacheCold),
+            "CW-227: cold SUBSET_FONT_CACHE must return SubsetCacheCold when !dont_use_production_names"
         );
     }
 }

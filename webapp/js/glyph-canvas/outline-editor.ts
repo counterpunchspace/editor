@@ -1753,6 +1753,7 @@ export class OutlineEditor {
         startNodePos: { x: number; y: number; smooth?: boolean } | null;
         startPrevSeg: PenNudgeSegmentSnapshot | null;
         startNextSeg: PenNudgeSegmentSnapshot | null;
+        startInnerFoldLimit: { side: 'left' | 'right'; radius: number } | null;
         moved: boolean;
     } | null = null;
     activePenThicknessDrag: {
@@ -4890,8 +4891,12 @@ export class OutlineEditor {
         changeSource: string,
         forceMetricsRecompute: boolean = false,
         persistDrawingData: boolean = false,
-        fallbackDrawingId?: string | null
-    ): Promise<void> | void {
+        fallbackDrawingId?: string | null,
+        saveOptions?: {
+            suppressCompile?: boolean;
+            skipDirtyIndicator?: boolean;
+        }
+    ): Promise<Babelfont.Layer | null> | void {
         this._pendingDragMetricsUpdate = false;
         this._lastDragSaveTime = performance.now();
         let metricsUpdate: {
@@ -4929,9 +4934,13 @@ export class OutlineEditor {
             }
         }
         if (persistDrawingData)
-            return this.saveDrawingData(changeSource, fallbackDrawingId).then(
-                () => undefined
-            );
+            return saveOptions !== undefined
+                ? this.saveDrawingData(
+                      changeSource,
+                      fallbackDrawingId,
+                      saveOptions
+                  )
+                : this.saveDrawingData(changeSource, fallbackDrawingId);
         if (metricsUpdate) {
             this.queueLiveVisibleOutlineDependentRefresh(
                 changeSource,
@@ -14675,21 +14684,15 @@ export class OutlineEditor {
                     this.syncCurrentExactDrawingDataFromModel();
                 }
                 this.liveDragEditFunnel?.clearQueued?.();
-                fontManager.clearLiveDragPreview?.({ recompile: !completed });
+                fontManager.clearLiveDragPreview?.({
+                    recompile: !completed || dragTransactionReturnedNull
+                });
                 this._pointDragDeltaX = 0;
                 this._componentDragDeltaX = 0;
                 this._pendingSidebearingBackgroundDeltaX = 0;
                 this._sidebearingAffectedGlyphNames = new Set();
                 this._anchorAffectedGlyphNames = new Set();
-                this._hasMoved = false;
-                this._preDragDesc = null;
-                this._dragType = null;
-                this._metricsKeyInteractionSide = null;
-                this.hoveredResizeHandle = null;
-                if (this.pendingRemoteRefreshAfterDrag) {
-                    this.pendingRemoteRefreshAfterDrag = false;
-                    void queueCanvasRefreshFromCommittedModel();
-                }
+                this.resetDragInteractionTail();
             }
             return;
         }
@@ -14699,6 +14702,7 @@ export class OutlineEditor {
             commitPromise = (async () => {
                 let abortedInCatch = false;
                 let syncedToYDoc = false;
+                let preSerializedDirectDrawing: Babelfont.Layer | null = null;
                 const hadMovedAtMouseUp = this._hasMoved;
                 try {
                     await this.drainLiveDragRefreshBeforeCommit();
@@ -14722,6 +14726,10 @@ export class OutlineEditor {
                     }
                     // Flush the final saveDrawingData that throttling may have skipped
                     if (this._hasMoved && dragType !== 'guide') {
+                        const commitSaveOptions = {
+                            suppressCompile: true,
+                            skipDirtyIndicator: true
+                        };
                         if (
                             dragType === 'point' ||
                             dragType === 'component' ||
@@ -14729,18 +14737,40 @@ export class OutlineEditor {
                                 selectionResizeSnapshot?.includesGeometry)
                         ) {
                             this.cancelPendingDragMetricsUpdate();
-                            const flushResult =
-                                this.flushPendingDragMetricsUpdate(
-                                    dragChangeSource,
-                                    true,
-                                    true,
-                                    dragDrawingId
-                                );
-                            if (
-                                flushResult &&
-                                typeof flushResult.then === 'function'
-                            ) {
-                                await flushResult;
+                            const needsVisibleMetricsForReadout =
+                                this._metricsKeyEditedSide !== null ||
+                                this.hasActiveMetricsKey('left') ||
+                                this.hasActiveMetricsKey('right');
+                            if (needsVisibleMetricsForReadout) {
+                                const flushResult =
+                                    this.flushPendingDragMetricsUpdate(
+                                        dragChangeSource,
+                                        true,
+                                        true,
+                                        dragDrawingId,
+                                        commitSaveOptions
+                                    );
+                                if (
+                                    flushResult &&
+                                    typeof flushResult.then === 'function'
+                                ) {
+                                    preSerializedDirectDrawing =
+                                        await flushResult;
+                                    if (
+                                        (this._dragTransactionGeneration ??
+                                            0) !== dragGen
+                                    )
+                                        return;
+                                }
+                            } else {
+                                this._pendingDragMetricsUpdate = false;
+                                this._lastDragSaveTime = performance.now();
+                                preSerializedDirectDrawing =
+                                    await this.saveDrawingData(
+                                        dragChangeSource,
+                                        dragDrawingId,
+                                        commitSaveOptions
+                                    );
                                 if (
                                     (this._dragTransactionGeneration ?? 0) !==
                                     dragGen
@@ -14751,13 +14781,14 @@ export class OutlineEditor {
                             this._lastDragSaveTime = performance.now();
                             const saveResult = this.saveDrawingData(
                                 dragChangeSource,
-                                dragDrawingId
+                                dragDrawingId,
+                                commitSaveOptions
                             );
                             if (
                                 saveResult &&
                                 typeof saveResult.then === 'function'
                             ) {
-                                await saveResult;
+                                preSerializedDirectDrawing = await saveResult;
                                 if (
                                     (this._dragTransactionGeneration ?? 0) !==
                                     dragGen
@@ -14766,8 +14797,6 @@ export class OutlineEditor {
                             }
                         }
                     }
-                    // Final property panel update
-                    this.glyphCanvas.updatePropertyPanel();
                     // Only sync to Y.Doc if there was actual movement — avoids spurious undo entries
                     // from simple clicks on anchors/points/components that didn't move anything.
                     if (this._hasMoved) {
@@ -14964,6 +14993,8 @@ export class OutlineEditor {
                                 glyphName: string;
                                 layerId: string;
                             }>;
+                            let sourceDrawingWasRecomposed =
+                                !!pendingSidebearingSync;
                             if (pendingSidebearingSync) {
                                 // Reuse the single scope:'all' closure from
                                 // refreshFinal — do not recompute on mouseup.
@@ -14978,6 +15009,19 @@ export class OutlineEditor {
                                         editKinds: dragEditKinds,
                                         scope: 'all'
                                     });
+                                const sourceTargetKey = sourceTarget[0]
+                                    ? `${sourceTarget[0].glyphName}\0${sourceTarget[0].layerId}`
+                                    : null;
+                                if (
+                                    sourceTargetKey &&
+                                    closure.recomposeTargets.some(
+                                        (t) =>
+                                            `${t.glyphName}\0${t.layerId}` ===
+                                            sourceTargetKey
+                                    )
+                                ) {
+                                    sourceDrawingWasRecomposed = true;
+                                }
                                 ({
                                     changedDrawingTargets,
                                     workerReplayTargets
@@ -15000,7 +15044,11 @@ export class OutlineEditor {
                                     changedDrawingTargets,
                                     workerReplayTargets,
                                     sourceDrawingIsRecomposed:
-                                        !!pendingSidebearingSync,
+                                        sourceDrawingWasRecomposed,
+                                    preSerializedDirectDrawing:
+                                        sourceDrawingWasRecomposed
+                                            ? null
+                                            : preSerializedDirectDrawing,
                                     fallbackDrawingId: dragDrawingId
                                 },
                                 this.getCommittedCompileMetadata(
@@ -15011,6 +15059,9 @@ export class OutlineEditor {
                         }
                     }
                     endDragTransaction();
+                    // Final property panel update after endDragTransaction so
+                    // the worker compile starts immediately.
+                    this.glyphCanvas.updatePropertyPanel();
                     if (dragType === 'guide') {
                         const handle = this.selectedGuideHandle;
                         const station = this.getRootStationModel();
@@ -15077,17 +15128,7 @@ export class OutlineEditor {
                                 endingSidebearingDrag &&
                                 this._hasMoved
                         });
-                        this._hasMoved = false;
-                        this._preDragDesc = null;
-                        this._dragType = null;
-                        this._metricsKeyInteractionSide = null;
-                        this.hoveredResizeHandle = null;
-                        // A remote change was deferred during the drag to avoid resetting
-                        // drawingData mid-drag. Now that the drag is complete, run the refresh.
-                        if (this.pendingRemoteRefreshAfterDrag) {
-                            this.pendingRemoteRefreshAfterDrag = false;
-                            void queueCanvasRefreshFromCommittedModel();
-                        }
+                        this.resetDragInteractionTail();
                     }
                 }
             })();
@@ -16544,10 +16585,21 @@ export class OutlineEditor {
         if (!changed) return;
         await this.commitPenMutation(penActionLabel, 'pen-toggle');
     }
+    private resetDragInteractionTail(): void {
+        this._hasMoved = false;
+        this._preDragDesc = null;
+        this._dragType = null;
+        this._metricsKeyInteractionSide = null;
+        this.hoveredResizeHandle = null;
+        if (this.pendingRemoteRefreshAfterDrag) {
+            this.pendingRemoteRefreshAfterDrag = false;
+            void queueCanvasRefreshFromCommittedModel();
+        }
+    }
     private async commitPenMutation(
         label: string,
         changeSource: string
-    ): Promise<void> {
+    ): Promise<boolean> {
         const cancelGen = this._penDragCancelGeneration;
         const startedFont = fontManager.currentFont;
         const startedBridge = window.patchSyncEngine;
@@ -16563,14 +16615,14 @@ export class OutlineEditor {
             (this.getCurrentDrawingId() ?? this.selectedDrawingId) !==
                 startedDrawingId;
         const prev = this._activeDragCommitPromise;
-        const commitPromise = (async () => {
+        const commitPromise = (async (): Promise<boolean> => {
             if (prev) {
                 await prev.catch(() => undefined);
             }
             if (this._penLiveCompilePromise) {
                 await this._penLiveCompilePromise.catch(() => undefined);
             }
-            if (isCommitContextStale()) return;
+            if (isCommitContextStale()) return false;
             this._penCommitReconcileActive = true;
             let preSerializedDirectDrawing: Babelfont.Layer | null = null;
             try {
@@ -16595,7 +16647,7 @@ export class OutlineEditor {
                         startedAuthoringGlyph
                     ]);
                 }
-                return;
+                return false;
             }
             this._penLiveCompileDidSave = false;
             const parsed = this.parseGlyphStack();
@@ -16624,37 +16676,49 @@ export class OutlineEditor {
             });
             const { changedDrawingTargets, workerReplayTargets } =
                 resolveDrawingSyncTargetsFromClosure(closure, sourceTarget, []);
+            let committed = false;
+            const { bridge, shouldStart } =
+                this.beginSyncTransactionIfNeeded(label);
             try {
-                this.withSyncTransaction(label, () => {
-                    this._syncCurrentGlyphToYDoc(
-                        label,
-                        undefined,
-                        undefined,
-                        null,
-                        {
-                            changedDrawingTargets,
-                            workerReplayTargets,
-                            preSerializedDirectDrawing
-                        },
-                        this.getCommittedCompileMetadata(changeSource)
-                    );
-                });
+                this._syncCurrentGlyphToYDoc(
+                    label,
+                    undefined,
+                    undefined,
+                    null,
+                    {
+                        changedDrawingTargets,
+                        workerReplayTargets,
+                        preSerializedDirectDrawing
+                    },
+                    this.getCommittedCompileMetadata(changeSource)
+                );
+                if (shouldStart && bridge) {
+                    const txResult = bridge.endTransaction?.();
+                    committed = txResult !== null && txResult !== undefined;
+                } else {
+                    committed = true;
+                }
             } catch (error) {
+                if (shouldStart) {
+                    this.finishSyncTransactionIfNeeded(bridge, true, true);
+                }
                 fontManager.clearLiveDragPreview?.({ recompile: true });
                 recoverRefusedEdit(this, error, {
                     rethrowInTransaction: true,
                     hitDetect: true
                 });
-                return;
+                return false;
             }
             this.glyphCanvas.updatePropertyPanel();
             this.glyphCanvas.render();
+            return committed;
         })();
-        this._activeDragCommitPromise = commitPromise;
+        const trackedPromise = commitPromise.then(() => undefined);
+        this._activeDragCommitPromise = trackedPromise;
         try {
-            await commitPromise;
+            return await commitPromise;
         } finally {
-            if (this._activeDragCommitPromise === commitPromise) {
+            if (this._activeDragCommitPromise === trackedPromise) {
                 this._activeDragCommitPromise = null;
             }
         }
@@ -16931,6 +16995,14 @@ export class OutlineEditor {
                 startNextSeg = captureAdjSeg(1);
             }
 
+            const startInnerFoldLimit = pRec
+                ? estimateLocalInnerFoldLimit(
+                      pRec.nodes,
+                      Boolean(pRec.closed),
+                      t.handle.segmentIndex,
+                      t.handle.t
+                  )
+                : null;
             this.activePenDrag = {
                 contourIndex: t.contourIndex,
                 pointId: t.pointId,
@@ -16940,6 +17012,7 @@ export class OutlineEditor {
                 startNodePos,
                 startPrevSeg,
                 startNextSeg,
+                startInnerFoldLimit,
                 moved: false
             };
             this.glyphCanvas.updateCursorStyle();
@@ -17211,6 +17284,10 @@ export class OutlineEditor {
                 this.activePenFenceState = null;
                 this.glyphCanvas.updatePropertyPanel();
             } else if (drag.part === 'left' || drag.part === 'right') {
+                const fold = !e.altKey ? drag.startInnerFoldLimit : null;
+                const maxInner = fold
+                    ? Math.max(12, fold.radius * 0.96)
+                    : undefined;
                 const res = computeOuterHandleDrag(
                     drag.startHandle,
                     drag.part,
@@ -17218,30 +17295,21 @@ export class OutlineEditor {
                     glyphY,
                     {
                         lockAngle: e.altKey,
-                        movesSkeletonCenter: drag.skeletonNodeIndex !== null
+                        movesSkeletonCenter: drag.skeletonNodeIndex !== null,
+                        ...(fold && maxInner !== undefined
+                            ? fold.side === 'left'
+                                ? { maxLeftWidth: maxInner }
+                                : { maxRightWidth: maxInner }
+                            : undefined)
                     }
                 );
-                let leftW = res.leftWidth;
-                let rightW = res.rightWidth;
-                let hitInnerFoldFence = false;
-                if (!e.altKey) {
-                    const fold = estimateLocalInnerFoldLimit(
-                        pRec.nodes,
-                        closed,
-                        pp.segmentIndex,
-                        pp.t
-                    );
-                    if (fold) {
-                        const maxInner = Math.max(12, fold.radius * 0.96);
-                        if (fold.side === 'left' && leftW > maxInner) {
-                            leftW = maxInner;
-                            hitInnerFoldFence = true;
-                        } else if (fold.side === 'right' && rightW > maxInner) {
-                            rightW = maxInner;
-                            hitInnerFoldFence = true;
-                        }
-                    }
-                }
+                const leftW = res.leftWidth;
+                const rightW = res.rightWidth;
+                const hitInnerFoldFence =
+                    fold !== null &&
+                    maxInner !== undefined &&
+                    ((fold.side === 'left' && leftW >= maxInner - 0.25) ||
+                        (fold.side === 'right' && rightW >= maxInner - 0.25));
                 const hitAngleFence =
                     !e.altKey &&
                     Math.abs(res.angleDeg) >= MAX_PEN_ANGLE_DEG - 0.25;
@@ -17605,20 +17673,27 @@ export class OutlineEditor {
     private async finishPenEditDrag(): Promise<void> {
         const drag = this.activePenDrag;
         const tDrag = this.activePenThicknessDrag;
-        this.cancelPenEditDragState();
+        const cancelled = this.cancelPenEditDragState();
+        const hadLivePreview =
+            cancelled.didSave || this._penLiveCompilePromise !== null;
         this.glyphCanvas.updateCursorStyle();
         if (drag?.moved || tDrag?.moved) {
+            let committed = false;
             try {
-                await this.commitPenMutation(
+                committed = await this.commitPenMutation(
                     drag?.moved ? 'Edit pen handle' : 'Adjust pen thickness',
                     drag?.moved ? 'pen-drag' : 'pen-thickness-drag'
                 );
             } finally {
-                fontManager.clearLiveDragPreview?.();
+                fontManager.clearLiveDragPreview?.({
+                    recompile: !committed && hadLivePreview
+                });
                 this.flushPendingRemoteRefreshAfterDrag();
             }
         } else {
-            fontManager.clearLiveDragPreview?.();
+            fontManager.clearLiveDragPreview?.({
+                recompile: hadLivePreview
+            });
             this.flushPendingRemoteRefreshAfterDrag();
             this.glyphCanvas.updatePropertyPanel();
             this.glyphCanvas.render();

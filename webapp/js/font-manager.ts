@@ -5067,9 +5067,11 @@ class FontManager {
                     ?.lastTextChangeWasKeystroke === true;
             const isLiveDragPreviewRequest =
                 dataFreshnessModeAtRequest === 'live-drag-worker-preview';
-            const subsetKeyForSparseCheck = Array.isArray(subsetGlyphs)
-                ? [...subsetGlyphs].sort().join(',')
-                : '';
+            const subsetKeyForSparseCheck =
+                this._lastRecompileSparseHydration !== null &&
+                Array.isArray(subsetGlyphs)
+                    ? subsetGlyphs.join(',')
+                    : '';
             const alreadyCheckedSparseInRecompile =
                 this._lastRecompileSparseHydration !== null &&
                 this._lastRecompileSparseHydration.topologyVersion ===
@@ -5457,6 +5459,13 @@ class FontManager {
                             : undefined),
                         ...(compileFilterOverlay
                             ? { compileFilterOverlay }
+                            : undefined),
+                        subsetAlreadyNormalized: true,
+                        ...(subsetForCompile
+                            ? {
+                                  memoizedSubsetKey:
+                                      subsetForCompile.join('\u001f')
+                              }
                             : undefined)
                     }
                 );
@@ -5818,20 +5827,20 @@ class FontManager {
         if (sparseHydrationWork) await sparseHydrationWork;
         if (isSupersededSession())
             return Boolean(this.currentFont?.needsRecompile);
-        subsetGlyphs = this.normalizeSubsetGlyphs([
+        const rawSubsetCandidates: string[] = [
             ...subsetGlyphs,
             ...this.getLiveVisibleGlyphNames()
-        ]);
+        ];
         if (textBuffer.length > 0) {
-            subsetGlyphs = this.normalizeSubsetGlyphs([
-                ...subsetGlyphs,
+            rawSubsetCandidates.push(
                 ...this.deriveCachedSubsetGlyphsFromText(textBuffer)
-            ]);
-        } else if (subsetGlyphs.length === 0) {
-            subsetGlyphs = this.normalizeSubsetGlyphs(
-                this.deriveCachedSubsetGlyphsFromText('Hamburgevons')
+            );
+        } else if (rawSubsetCandidates.length === 0) {
+            rawSubsetCandidates.push(
+                ...this.deriveCachedSubsetGlyphsFromText('Hamburgevons')
             );
         }
+        subsetGlyphs = this.normalizeSubsetGlyphs(rawSubsetCandidates);
         if (subsetGlyphs.length > 0) {
             subsetGlyphs = this.constrainSubsetToHydratedGlyphs(subsetGlyphs);
         } else if (!isOutlineIncrementalChange) {
@@ -5846,7 +5855,7 @@ class FontManager {
             topologyVersion: this._sparseTopologyVersion,
             text: textBuffer,
             subsetKey: finalSubsetForCompile
-                ? [...finalSubsetForCompile].sort().join(',')
+                ? finalSubsetForCompile.join(',')
                 : ''
         };
         await this.compileEditingFont(
@@ -8095,7 +8104,9 @@ class FontManager {
         this._fusedPreviewOverlay = null;
         this.clearStagedNonFusedPreviewOverlay();
         if (options?.notifyPeers !== false)
-            window.windowSync?.endLivePreview?.();
+            window.windowSync?.endLivePreview?.(
+                options?.recompile ? { discardPending: true } : undefined
+            );
         void this.enqueueClearPreviewOverlay(
             '[FontManager] Failed to clear worker preview drawing overlay:'
         );

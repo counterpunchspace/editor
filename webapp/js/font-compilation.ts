@@ -3178,6 +3178,8 @@ export class FontCompilation {
                 }>;
             };
             compileFilterOverlay?: WorkerLayerOverlayBase;
+            subsetAlreadyNormalized?: boolean;
+            memoizedSubsetKey?: string;
         }
     ): Promise<{
         result: Uint8Array;
@@ -3212,8 +3214,14 @@ export class FontCompilation {
             // only the incremental sentinel below. Feature-code commits still
             // validate against the worker's cached full font, but the displayed
             // editing font remains the subsetted incremental compile.
-            const normalizedSubsetGlyphs = normalizeSubsetGlyphs(subsetGlyphs);
-            const subsetKey = normalizedSubsetGlyphs.join('\u001f');
+            const normalizedSubsetGlyphs =
+                requestMeta?.subsetAlreadyNormalized === true &&
+                Array.isArray(subsetGlyphs)
+                    ? subsetGlyphs
+                    : normalizeSubsetGlyphs(subsetGlyphs);
+            const subsetKey =
+                requestMeta?.memoizedSubsetKey ??
+                normalizedSubsetGlyphs.join('\u001f');
             // Rust GSUB layout closure closes over all GSUB rules independent of
             // UI-toggled `selectedFeatures`; keep the trailing separator format
             // without poisoning the closure key on feature toggles.

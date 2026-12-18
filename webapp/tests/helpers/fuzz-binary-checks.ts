@@ -1890,16 +1890,19 @@ export async function collectBinaryFacts(
                         const timeoutTimer = setTimeout(finish, 5000);
                     });
                 }
-                // FS-32: On peers whose `editingFont` still equals the previous
-                // check's buffer while `needsRecompile` is set, wait up to
-                // 500ms on `editingFontCompiled` concurrently with M's fresh
-                // compile so we catch the in-flight peer compile in one IPC.
+                // FS-32 / FS-35: When `editingFont` still equals the previous
+                // check's buffer while `needsRecompile` or worker doc sync is
+                // pending, wait up to 1500ms on `editingFontCompiled`
+                // concurrently with M's fresh compile so we catch the in-flight
+                // compile in one IPC.
                 if (
                     awaitEditingFontChangeFromPrev &&
                     w.__fuzzLastShapedEditingFont &&
                     w.fontManager?.editingFont ===
                         w.__fuzzLastShapedEditingFont &&
-                    w.fontManager?.currentFont?.needsRecompile
+                    (w.fontManager?.currentFont?.needsRecompile ||
+                        (w.fontCompilation?._docSyncPendingCount ?? 0) > 0 ||
+                        w.fontCompilation?._docSyncTail != null)
                 ) {
                     const prevBytes = w.__fuzzLastShapedEditingFont;
                     await new Promise<void>((resolve) => {
@@ -1928,7 +1931,7 @@ export async function collectBinaryFacts(
                         const pollTimer = setInterval(() => {
                             if (isChanged()) finish();
                         }, 25);
-                        const timeoutTimer = setTimeout(finish, 500);
+                        const timeoutTimer = setTimeout(finish, 1500);
                     });
                 }
             };

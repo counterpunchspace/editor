@@ -1599,63 +1599,51 @@ fn resolve_stored_pen_points(
         return (stored.default_width, stored.pen_points);
     }
 
-    let remapped = stored
-        .pen_points
-        .into_iter()
-        .map(|mut p| {
-            if let Some([lx, ly]) = p.last_pos {
-                let target = Point::new(lx, ly);
-                let mut best_seg = 0usize;
-                let mut best_t = 0.0f64;
-                let mut best_dist = f64::INFINITY;
-                for (si, seg) in segs.iter().enumerate() {
-                    const SAMPLES: usize = 24;
-                    let mut seg_best_t = 0.0;
-                    let mut seg_best_d = f64::INFINITY;
-                    for i in 0..=SAMPLES {
-                        let t = i as f64 / SAMPLES as f64;
-                        let d = seg.eval(t).distance(target);
-                        if d < seg_best_d {
-                            seg_best_d = d;
-                            seg_best_t = t;
-                        }
-                    }
-                    let mut lo = (seg_best_t - 1.0 / SAMPLES as f64).max(0.0);
-                    let mut hi = (seg_best_t + 1.0 / SAMPLES as f64).min(1.0);
-                    for _ in 0..10 {
-                        let t1 = lo + (hi - lo) / 3.0;
-                        let t2 = hi - (hi - lo) / 3.0;
-                        let d1 = seg.eval(t1).distance(target);
-                        let d2 = seg.eval(t2).distance(target);
-                        if d1 < d2 {
-                            hi = t2;
-                            if d1 < seg_best_d {
-                                seg_best_d = d1;
-                                seg_best_t = t1;
-                            }
-                        } else {
-                            lo = t1;
-                            if d2 < seg_best_d {
-                                seg_best_d = d2;
-                                seg_best_t = t2;
-                            }
-                        }
-                    }
-                    if seg_best_d < best_dist {
-                        best_dist = seg_best_d;
-                        best_seg = si;
-                        best_t = seg_best_t;
-                    }
+    // CW-226: Mirror `pen-engine.ts::remapPenPointsToSkeleton` — snap remapped
+    // pen points to skeleton nodes (`t == 0.0` for each segment, plus `(segs.len()-1, 1.0)`
+    // for open paths) and deduplicate by node index so `evaluate_pen_path` never drops them.
+    let mut node_candidates: Vec<(usize, f64, Point)> = Vec::with_capacity(segs.len() + 1);
+    for (si, seg) in segs.iter().enumerate() {
+        node_candidates.push((si, 0.0, seg.eval(0.0)));
+    }
+    if !closed {
+        let last_idx = segs.len() - 1;
+        node_candidates.push((last_idx, 1.0, segs[last_idx].eval(1.0)));
+    }
+
+    let mut used_nodes: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut remapped: Vec<PenPointInput> = Vec::with_capacity(stored.pen_points.len());
+    for mut p in stored.pen_points {
+        if let Some([lx, ly]) = p.last_pos {
+            let target = Point::new(lx, ly);
+            let mut best_node_idx = 0usize;
+            let mut best_dist = f64::INFINITY;
+            for (ni, &(_, _, pt)) in node_candidates.iter().enumerate() {
+                let d = pt.distance(target);
+                if d < best_dist {
+                    best_dist = d;
+                    best_node_idx = ni;
                 }
-                p.segment_index = best_seg;
-                p.t = best_t;
-            } else {
-                p.segment_index = p.segment_index.min(segs.len() - 1);
-                p.t = p.t.clamp(0.0, 1.0);
             }
-            p
-        })
-        .collect();
+            if !used_nodes.insert(best_node_idx) {
+                continue;
+            }
+            let (seg_idx, t, _) = node_candidates[best_node_idx];
+            p.segment_index = seg_idx;
+            p.t = t;
+            remapped.push(p);
+        } else {
+            let clamped_seg = p.segment_index.min(segs.len() - 1);
+            let snap_end = p.t >= 0.5 && !closed && clamped_seg == segs.len() - 1;
+            let node_idx = if snap_end { segs.len() } else { clamped_seg };
+            if !used_nodes.insert(node_idx) {
+                continue;
+            }
+            p.segment_index = clamped_seg;
+            p.t = if snap_end { 1.0 } else { 0.0 };
+            remapped.push(p);
+        }
+    }
 
     (stored.default_width, remapped)
 }
@@ -2615,5 +2603,75 @@ mod tests {
         }
         let prev = out.preview.expect("preview present");
         assert!(prev.cx.is_finite() && prev.lx.is_finite() && prev.rx.is_finite());
+    }
+
+    #[test]
+    fn cw226_resolve_stored_pen_points_snaps_to_nodes_and_survives_evaluate_pen_path() {
+        let nodes = vec![
+            PenSkeletonNode { x: 0.0, y: 0.0, nodetype: "Move".into(), smooth: false },
+            PenSkeletonNode { x: 100.0, y: 0.0, nodetype: "Line".into(), smooth: false },
+            PenSkeletonNode { x: 200.0, y: 0.0, nodetype: "Line".into(), smooth: false },
+        ];
+        // Stored with stale segment_count (1 vs 2) and last_pos slightly off node 1 (100, 0).
+        let stored = StoredPathPenData {
+            default_width: 40.0,
+            segment_count: Some(1),
+            pen_points: vec![
+                PenPointInput {
+                    id: "p1".into(),
+                    segment_index: 0,
+                    t: 0.5,
+                    left_width: 60.0,
+                    right_width: 60.0,
+                    angle_deg: 0.0,
+                    tension_in: 1.0,
+                    tension_out: 1.0,
+                    last_pos: Some([103.0, 2.0]),
+                },
+                // Duplicate snapping to the same node should be deduplicated.
+                PenPointInput {
+                    id: "p1_dup".into(),
+                    segment_index: 0,
+                    t: 0.5,
+                    left_width: 20.0,
+                    right_width: 20.0,
+                    angle_deg: 0.0,
+                    tension_in: 1.0,
+                    tension_out: 1.0,
+                    last_pos: Some([98.0, -1.0]),
+                },
+                // Open-path end node without last_pos should snap to (last_seg, 1.0).
+                PenPointInput {
+                    id: "p_end".into(),
+                    segment_index: 5,
+                    t: 0.8,
+                    left_width: 30.0,
+                    right_width: 30.0,
+                    angle_deg: 0.0,
+                    tension_in: 1.0,
+                    tension_out: 1.0,
+                    last_pos: None,
+                },
+            ],
+        };
+        let (default_width, remapped) = resolve_stored_pen_points(&nodes, false, stored);
+        assert_eq!(remapped.len(), 2, "duplicate node snap must be deduplicated");
+        assert_eq!(remapped[0].segment_index, 1);
+        assert_eq!(remapped[0].t, 0.0);
+        assert_eq!(remapped[1].segment_index, 1);
+        assert_eq!(remapped[1].t, 1.0);
+
+        let eval = evaluate_pen_path(&PenEvalInput {
+            nodes,
+            closed: false,
+            default_width,
+            pen_points: remapped,
+            preview_query: None,
+        });
+        assert_eq!(
+            eval.handles.len(),
+            2,
+            "CW-226: snapped remapped pen points must NOT be dropped by evaluate_pen_path"
+        );
     }
 }

@@ -1504,7 +1504,7 @@ fn serialize_font_header_fields(font: &Font) -> CoreResult<JsonMap<String, JsonV
         Ok(())
     }
 
-    let mut header = JsonMap::with_capacity(11);
+    let mut header = JsonMap::with_capacity(15);
     header.insert("upm".to_string(), JsonValue::from(font.upm));
     insert_header_field(&mut header, "version", &font.version)?;
     insert_header_field(&mut header, "date", &font.date)?;
@@ -1515,6 +1515,29 @@ fn serialize_font_header_fields(font: &Font) -> CoreResult<JsonMap<String, JsonV
     insert_header_field(&mut header, "first_kern_groups", &font.first_kern_groups)?;
     insert_header_field(&mut header, "second_kern_groups", &font.second_kern_groups)?;
     insert_header_field(&mut header, "features", &font.features)?;
+    // CT-110: Include optional font-level metadata fields so `stage_local_edits`
+    // persists edits to them instead of silently dropping them.
+    if let Some(note) = font.note.as_ref() {
+        header.insert("note".to_string(), JsonValue::from(note.as_str()));
+    }
+    if !font.custom_ot_values.is_empty() {
+        insert_header_field(&mut header, "custom_ot_values", &font.custom_ot_values)?;
+    }
+    if !font.cross_axis_mappings.is_empty() {
+        insert_header_field(&mut header, "cross_axis_mappings", &font.cross_axis_mappings)?;
+    }
+    if !font.variation_sequences.is_empty() {
+        let mut nested: JsonMap<String, JsonValue> = JsonMap::new();
+        for ((selector, codepoint), glyph) in &font.variation_sequences {
+            let entry = nested
+                .entry(selector.to_string())
+                .or_insert_with(|| JsonValue::Object(JsonMap::new()));
+            if let Some(inner) = entry.as_object_mut() {
+                inner.insert(codepoint.to_string(), JsonValue::from(glyph.as_str()));
+            }
+        }
+        header.insert("variation_sequences".to_string(), JsonValue::Object(nested));
+    }
     // CT-19: Serialize `font.format_specific`, excluding `"com.counterpunch.cloud"`
     // (matching `change-bridge-ydoc.ts`).
     let mut fs_val = serde_json::to_value(&font.format_specific).map_err(|e| {
@@ -1628,6 +1651,19 @@ fn sync_core_font_into_ymap(
     for key in ["upm", "version", "date", "names", "axes", "instances"] {
         if let Some(v) = font_obj.get(key) {
             set_if_changed_ytype(txn, font_map, key, v);
+        }
+    }
+    // CT-110: Sync or clear optional font-level metadata fields.
+    for key in [
+        "note",
+        "custom_ot_values",
+        "variation_sequences",
+        "cross_axis_mappings",
+    ] {
+        if let Some(v) = font_obj.get(key) {
+            set_if_changed_ytype(txn, font_map, key, v);
+        } else if font_map.get(txn, key).is_some() {
+            font_map.remove(txn, key);
         }
     }
 
@@ -4988,6 +5024,115 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn cw228_delete_ypath_by_id_numeric_id_deletes_matching_id_not_index() {
+        use yrs::{Array, Map, Transact};
+        let doc = yrs::Doc::new();
+        let root = doc.get_or_insert_map("glyph");
+        {
+            let mut txn = doc.transact_mut();
+            let layers = root.insert(&mut txn, "layers", yrs::MapPrelim::<yrs::Any>::new());
+            let drawing = layers.insert(&mut txn, "L1", yrs::MapPrelim::<yrs::Any>::new());
+            let by_id = drawing.insert(&mut txn, "anchorsById", yrs::MapPrelim::<yrs::Any>::new());
+            let a_top = by_id.insert(&mut txn, "top", yrs::MapPrelim::<yrs::Any>::new());
+            a_top.insert(&mut txn, "name", "top");
+            let a_zero = by_id.insert(&mut txn, "0", yrs::MapPrelim::<yrs::Any>::new());
+            a_zero.insert(&mut txn, "name", "zero");
+            let order = drawing.insert(
+                &mut txn,
+                "anchorOrder",
+                yrs::ArrayPrelim::from(vec!["top", "0"]),
+            );
+            let _ = order;
+
+            crate::ydoc_path::delete_ypath(
+                &mut txn,
+                &root,
+                &[json!("layers"), json!("L1"), json!("anchorsById"), json!("0")],
+            )
+            .expect("delete anchorsById/0 must succeed");
+        }
+        let txn = doc.transact();
+        let yrs::types::Value::YMap(layers) = root.get(&txn, "layers").unwrap() else {
+            panic!("layers missing");
+        };
+        let yrs::types::Value::YMap(drawing) = layers.get(&txn, "L1").unwrap() else {
+            panic!("L1 missing");
+        };
+        let yrs::types::Value::YMap(by_id) = drawing.get(&txn, "anchorsById").unwrap() else {
+            panic!("anchorsById missing");
+        };
+        let yrs::types::Value::YArray(order) = drawing.get(&txn, "anchorOrder").unwrap() else {
+            panic!("anchorOrder missing");
+        };
+        assert!(by_id.get(&txn, "top").is_some(), "CW-228: 'top' anchor must stay intact");
+        assert!(by_id.get(&txn, "0").is_none(), "CW-228: '0' anchor must be deleted");
+        assert_eq!(order.len(&txn), 1);
+        assert_eq!(order.get(&txn, 0), Some(yrs::types::Value::Any(yrs::Any::String("top".into()))));
+    }
+
+    #[test]
+    fn ct110_font_header_fields_roundtrip_note_custom_ot_var_seq_and_cross_axis() {
+        use yrs::{ReadTxn, Transact};
+        let seed_doc = yrs::Doc::new();
+        let font_map = seed_doc.get_or_insert_map("font");
+        {
+            let mut txn = seed_doc.transact_mut();
+            let init_val = serde_json::to_value(&babelfont::Font::new()).unwrap();
+            for (k, v) in init_val.as_object().unwrap() {
+                crate::ydoc::insert_json_as_ytype(&mut txn, &font_map, k, v);
+            }
+        }
+        let seed_bytes = seed_doc
+            .transact()
+            .encode_state_as_update_v1(&yrs::StateVector::default());
+        let (mut room, mut font) =
+            crate::ydoc::CloudRoomState::from_document_set(&[("font-core", &seed_bytes)])
+                .expect("init CloudRoomState");
+        font.upm = 1000;
+        font.masters
+            .push(babelfont::Master::new("Regular", "M1", Default::default()));
+        font.note = Some("Release notes".to_string());
+        font.custom_ot_values.head_flags = Some(3);
+        font.variation_sequences.insert((0xFE00, 0x0030), "zero.var".into());
+        font.cross_axis_mappings.push(
+            serde_json::from_value(json!({
+                "description": "test-map",
+                "input": {},
+                "output": {},
+                "active": true
+            }))
+            .unwrap(),
+        );
+
+        let _ = room
+            .stage_local_edits(&font, &[], &[], true)
+            .expect("stage_local_edits with optional header fields");
+        let hydrated = room.hydrate_font().expect("hydrate_font");
+        assert_eq!(hydrated.note.as_deref(), Some("Release notes"));
+        assert_eq!(hydrated.custom_ot_values.head_flags, Some(3));
+        assert_eq!(
+            hydrated.variation_sequences.get(&(0xFE00, 0x0030)).map(|s| s.as_str()),
+            Some("zero.var")
+        );
+        assert_eq!(hydrated.cross_axis_mappings.len(), 1);
+
+        // Clearing optional fields must also remove them from font-core.
+        let mut cleared = hydrated;
+        cleared.note = None;
+        cleared.custom_ot_values = Default::default();
+        cleared.variation_sequences.clear();
+        cleared.cross_axis_mappings.clear();
+        let _ = room
+            .stage_local_edits(&cleared, &[], &[], true)
+            .expect("stage_local_edits after clearing");
+        let hydrated2 = room.hydrate_font().expect("hydrate_font after clear");
+        assert_eq!(hydrated2.note, None);
+        assert!(hydrated2.custom_ot_values.is_empty());
+        assert!(hydrated2.variation_sequences.is_empty());
+        assert!(hydrated2.cross_axis_mappings.is_empty());
+    }
+
+    #[test]
     fn numbers_are_written_the_way_js_writes_them() {
         for (value, expected) in [
             (0.0, "0"),
@@ -5350,9 +5495,31 @@ pub fn from_ymap_to_format_specific<T: ReadTxn>(
     txn: &T,
     m: &yrs::MapRef,
 ) -> babelfont::FormatSpecific {
+    from_ymap_to_format_specific_filtered(txn, m, |_| true)
+}
+
+/// CW-229: Read only compile-relevant keys from a `format_specific` Y.Map so
+/// `DOC_STORE` and `SHARED_ACTIVE_FONT` never duplicate large editor-only keys
+/// that remain authoritative in `YRS_DOC_ARENA`.
+pub fn from_ymap_to_compile_format_specific<T: ReadTxn>(
+    txn: &T,
+    m: &yrs::MapRef,
+) -> babelfont::FormatSpecific {
+    from_ymap_to_format_specific_filtered(
+        txn,
+        m,
+        crate::compile::is_compile_relevant_glyph_or_layer_fs_key,
+    )
+}
+
+fn from_ymap_to_format_specific_filtered<T: ReadTxn>(
+    txn: &T,
+    m: &yrs::MapRef,
+    mut keep: impl FnMut(&str) -> bool,
+) -> babelfont::FormatSpecific {
     let mut fs = babelfont::FormatSpecific::default();
     for (k, v) in m.iter(txn) {
-        if matches!(v, Value::Any(Any::Undefined)) {
+        if matches!(v, Value::Any(Any::Undefined)) || !keep(k) {
             continue;
         }
         let val = crate::ydoc::yval_to_json(txn, v);
@@ -5361,12 +5528,13 @@ pub fn from_ymap_to_format_specific<T: ReadTxn>(
     fs
 }
 
-fn any_map_to_format_specific(
+fn any_map_to_format_specific_filtered(
     map: &std::collections::HashMap<String, Any>,
+    mut keep: impl FnMut(&str) -> bool,
 ) -> babelfont::FormatSpecific {
     let mut fs = babelfont::FormatSpecific::default();
     for (k, v) in map.iter() {
-        if matches!(v, Any::Undefined) {
+        if matches!(v, Any::Undefined) || !keep(k.as_str()) {
             continue;
         }
         fs.insert(k.clone(), any_to_json(v));
@@ -5828,9 +5996,43 @@ pub fn read_yglyph_format_specific<T: ReadTxn>(
     Option<babelfont::FormatSpecific>,
     Vec<Option<babelfont::FormatSpecific>>,
 ) {
+    read_yglyph_format_specific_filtered(txn, glyph_map, layer_ids, |_| true)
+}
+
+/// CW-229: Filtered variant of `read_yglyph_format_specific` retaining only
+/// compile-relevant keys in `DOC_STORE` / `SHARED_ACTIVE_FONT`.
+pub fn read_yglyph_compile_format_specific<T: ReadTxn>(
+    txn: &T,
+    glyph_map: &yrs::MapRef,
+    layer_ids: &[String],
+) -> (
+    Option<babelfont::FormatSpecific>,
+    Vec<Option<babelfont::FormatSpecific>>,
+) {
+    read_yglyph_format_specific_filtered(
+        txn,
+        glyph_map,
+        layer_ids,
+        crate::compile::is_compile_relevant_glyph_or_layer_fs_key,
+    )
+}
+
+fn read_yglyph_format_specific_filtered<T: ReadTxn>(
+    txn: &T,
+    glyph_map: &yrs::MapRef,
+    layer_ids: &[String],
+    mut keep: impl FnMut(&str) -> bool,
+) -> (
+    Option<babelfont::FormatSpecific>,
+    Vec<Option<babelfont::FormatSpecific>>,
+) {
     let glyph_fs = match glyph_map.get(txn, DRAWING_FORMAT_SPECIFIC_KEY) {
-        Some(Value::YMap(fs_map)) => Some(from_ymap_to_format_specific(txn, &fs_map)),
-        Some(Value::Any(Any::Map(any_map))) => Some(any_map_to_format_specific(&any_map)),
+        Some(Value::YMap(fs_map)) => {
+            Some(from_ymap_to_format_specific_filtered(txn, &fs_map, &mut keep))
+        }
+        Some(Value::Any(Any::Map(any_map))) => {
+            Some(any_map_to_format_specific_filtered(&any_map, &mut keep))
+        }
         _ => None,
     };
     let mut layer_fs = Vec::with_capacity(layer_ids.len());
@@ -5838,9 +6040,11 @@ pub fn read_yglyph_format_specific<T: ReadTxn>(
         for drawing_id in layer_ids {
             let l_fs = match drawings_map.get(txn, drawing_id.as_str()) {
                 Some(Value::YMap(dm)) => match dm.get(txn, DRAWING_FORMAT_SPECIFIC_KEY) {
-                    Some(Value::YMap(fs_map)) => Some(from_ymap_to_format_specific(txn, &fs_map)),
+                    Some(Value::YMap(fs_map)) => Some(from_ymap_to_format_specific_filtered(
+                        txn, &fs_map, &mut keep,
+                    )),
                     Some(Value::Any(Any::Map(any_map))) => {
-                        Some(any_map_to_format_specific(&any_map))
+                        Some(any_map_to_format_specific_filtered(&any_map, &mut keep))
                     }
                     _ => None,
                 },
@@ -5850,6 +6054,124 @@ pub fn read_yglyph_format_specific<T: ReadTxn>(
         }
     }
     (glyph_fs, layer_fs)
+}
+
+/// CW-229: Locate the `format_specific` value on a glyph or one of its drawings.
+fn locate_yglyph_fs_value<T: ReadTxn>(
+    txn: &T,
+    glyph_map: &yrs::MapRef,
+    drawing_id: Option<&str>,
+) -> Option<Value> {
+    match drawing_id {
+        None => glyph_map.get(txn, DRAWING_FORMAT_SPECIFIC_KEY),
+        Some(did) => match glyph_map.get(txn, "layers") {
+            Some(Value::YMap(drawings_map)) => match drawings_map.get(txn, did) {
+                Some(Value::YMap(dm)) => dm.get(txn, DRAWING_FORMAT_SPECIFIC_KEY),
+                _ => None,
+            },
+            _ => None,
+        },
+    }
+}
+
+/// CW-229: Read a single key from glyph or drawing `format_specific` in O(1).
+pub fn read_yglyph_fs_key<T: ReadTxn>(
+    txn: &T,
+    glyph_map: &yrs::MapRef,
+    drawing_id: Option<&str>,
+    key: &str,
+) -> Option<JsonValue> {
+    match locate_yglyph_fs_value(txn, glyph_map, drawing_id)? {
+        Value::YMap(fs_map) => match fs_map.get(txn, key)? {
+            Value::Any(Any::Undefined) => None,
+            v => Some(crate::ydoc::yval_to_json(txn, v)),
+        },
+        Value::Any(Any::Map(any_map)) => match any_map.get(key)? {
+            Any::Undefined => None,
+            v => Some(any_to_json(v)),
+        },
+        _ => None,
+    }
+}
+
+/// CW-229: Check whether a key exists in glyph or drawing `format_specific` without allocating JSON.
+pub fn has_yglyph_fs_key<T: ReadTxn>(
+    txn: &T,
+    glyph_map: &yrs::MapRef,
+    drawing_id: Option<&str>,
+    key: &str,
+) -> bool {
+    match locate_yglyph_fs_value(txn, glyph_map, drawing_id) {
+        Some(Value::YMap(fs_map)) => fs_map
+            .get(txn, key)
+            .is_some_and(|v| !matches!(v, Value::Any(Any::Undefined))),
+        Some(Value::Any(Any::Map(any_map))) => any_map
+            .get(key)
+            .is_some_and(|v| !matches!(v, Any::Undefined)),
+        _ => false,
+    }
+}
+
+/// CW-229: List non-compile `format_specific` keys on a glyph or drawing without allocating values.
+pub fn list_yglyph_non_compile_fs_keys<T: ReadTxn>(
+    txn: &T,
+    glyph_map: &yrs::MapRef,
+    drawing_id: Option<&str>,
+) -> Vec<String> {
+    let mut keys = Vec::new();
+    match locate_yglyph_fs_value(txn, glyph_map, drawing_id) {
+        Some(Value::YMap(fs_map)) => {
+            for (k, v) in fs_map.iter(txn) {
+                if !matches!(v, Value::Any(Any::Undefined))
+                    && !crate::compile::is_compile_relevant_glyph_or_layer_fs_key(k)
+                {
+                    keys.push(k.to_string());
+                }
+            }
+        }
+        Some(Value::Any(Any::Map(any_map))) => {
+            for (k, v) in any_map.iter() {
+                if !matches!(v, Any::Undefined)
+                    && !crate::compile::is_compile_relevant_glyph_or_layer_fs_key(k.as_str())
+                {
+                    keys.push(k.clone());
+                }
+            }
+        }
+        _ => {}
+    }
+    keys
+}
+
+/// CW-229: Read all non-compile `format_specific` entries on a glyph or drawing.
+pub fn read_yglyph_non_compile_fs_entries<T: ReadTxn>(
+    txn: &T,
+    glyph_map: &yrs::MapRef,
+    drawing_id: Option<&str>,
+) -> JsonMap<String, JsonValue> {
+    let mut out = JsonMap::new();
+    match locate_yglyph_fs_value(txn, glyph_map, drawing_id) {
+        Some(Value::YMap(fs_map)) => {
+            for (k, v) in fs_map.iter(txn) {
+                if !matches!(v, Value::Any(Any::Undefined))
+                    && !crate::compile::is_compile_relevant_glyph_or_layer_fs_key(k)
+                {
+                    out.insert(k.to_string(), crate::ydoc::yval_to_json(txn, v));
+                }
+            }
+        }
+        Some(Value::Any(Any::Map(any_map))) => {
+            for (k, v) in any_map.iter() {
+                if !matches!(v, Any::Undefined)
+                    && !crate::compile::is_compile_relevant_glyph_or_layer_fs_key(k.as_str())
+                {
+                    out.insert(k.clone(), any_to_json(v));
+                }
+            }
+        }
+        _ => {}
+    }
+    out
 }
 
 fn from_yglyph_map_inner<T: ReadTxn>(
@@ -9243,7 +9565,16 @@ pub fn delete_ypath(
                         "MISSING_DRAWING:The {array_key} are damaged in the document: {missing}."
                     ));
                 };
-                delete_keyed_pair_entry(txn, &by_id, &order, array_key, order_key, last_seg)?;
+                // CW-228: `by_id_key` paths always identify entries by string ID,
+                // never by positional index (even for all-digit IDs like `"0"`).
+                let key_seg;
+                let target_seg = if second_last == by_id_key {
+                    key_seg = PathSeg::Key(last_seg.as_str());
+                    &key_seg
+                } else {
+                    last_seg
+                };
+                delete_keyed_pair_entry(txn, &by_id, &order, array_key, order_key, target_seg)?;
                 return Ok(());
             }
         }

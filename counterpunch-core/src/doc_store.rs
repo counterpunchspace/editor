@@ -2405,6 +2405,44 @@ impl RustDoc {
     /// CW-106: Clear `layer.format_specific` on every layer of `glyph_idx` in place
     /// (detaching `cached_shared` if needed so `Arc::make_mut` mutates in place,
     /// without bumping `topology_revision`).
+    /// CW-229: Materialize non-compile `format_specific` keys from `YRS_DOC_ARENA`
+    /// into `self.glyphs[glyph_idx]` right before a local key-level mutation/delete,
+    /// without bumping `revision` or `topology_revision` (preserving existing keys in `DOC_STORE`).
+    pub fn merge_non_compile_format_specific(
+        &mut self,
+        glyph_idx: usize,
+        layer_idx: Option<usize>,
+        entries: serde_json::Map<String, Value>,
+    ) {
+        if entries.is_empty() || glyph_idx >= self.glyphs.len() {
+            return;
+        }
+        let prev_rev = self.revision;
+        self.detach_cached_shared_glyph(prev_rev, glyph_idx, false);
+        if let GlyphSlot::Typed(t) = &mut self.glyphs[glyph_idx] {
+            let g_mut = Arc::make_mut(&mut t.glyph);
+            match layer_idx {
+                None => {
+                    for (k, v) in entries {
+                        if !g_mut.format_specific.contains_key(k.as_str()) {
+                            g_mut.format_specific.insert(k, v);
+                        }
+                    }
+                }
+                Some(li) => {
+                    if let Some(layer) = g_mut.layers.get_mut(li) {
+                        for (k, v) in entries {
+                            if !layer.format_specific.contains_key(k.as_str()) {
+                                layer.format_specific.insert(k, v);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.update_cached_shared_glyph(prev_rev, glyph_idx);
+    }
+
     pub fn clear_glyph_format_specific(&mut self, glyph_idx: usize) -> bool {
         if glyph_idx >= self.glyphs.len() {
             return false;
