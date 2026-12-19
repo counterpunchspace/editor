@@ -1,5 +1,9 @@
 import * as Y from '../js/rust-yrs';
 import { PatchSyncEngine } from '../js/patch-sync-engine';
+import {
+    GlyphOverviewView,
+    clearSharedGlyphOutlines
+} from '../js/glyph-overview-view';
 import { CloudAdapter } from '../js/cloud-adapter';
 import { FontCompilation } from '../js/font-compilation';
 import { CloudPlugin } from '../js/filesystem-plugins/plugins/cloud-plugin';
@@ -382,5 +386,54 @@ describe('Cycle 34 Wave 1 — Collab, Perf & Mem TS fixes', () => {
         if (getRustDocHandle(rootView) !== null) {
             closeRustDoc(handle);
         }
+    });
+
+    test('FH-204 overview stale-tile fix: refreshChangedGlyphTiles re-queues stale tiles when superseded by invalidating render', async () => {
+        clearSharedGlyphOutlines();
+        const view = Object.create(GlyphOverviewView.prototype);
+        const tile = {
+            glyphId: 'idotless',
+            glyphName: 'idotless',
+            outlineGeneration: 102,
+            cachedData: { width: 295 }
+        };
+        view.tiles = new Map([['idotless', tile]]);
+        view.pendingGlyphIds = new Set();
+        view.latestGlyphRefreshGeneration = new Map();
+        view.tileRefreshGeneration = 838;
+        view.tileCacheReleaseGeneration = 1;
+        view.outlineRenderGeneration = 102;
+        view.sameLocationRepaintCount = 0;
+        view.currentLocation = {};
+        view.outlinePaintAllowed = true;
+        view.isOverviewHidden = () => false;
+        view.overviewFontIdentityKey = () => 'font-1';
+        view.getTileByGlyphName = (name) =>
+            name === 'idotless' ? tile : undefined;
+        view.isTileOutlineFresh = (t) =>
+            Boolean(t?.cachedData) &&
+            t.outlineGeneration === view.outlineRenderGeneration;
+        view.scheduleBatchRender = jest.fn();
+
+        let resolveWorker;
+        window.fontManager = {
+            awaitWorkerCacheUpdate: () => Promise.resolve()
+        };
+        window.fontCompilation = {
+            awaitWorkerDocumentReadyForCompile: () =>
+                new Promise((resolve) => {
+                    resolveWorker = resolve;
+                })
+        };
+
+        const refreshPromise = view.refreshChangedGlyphTiles(['idotless']);
+        await Promise.resolve();
+        // Simulate an invalidating render bumping outlineRenderGeneration while refresh is awaiting worker
+        view.outlineRenderGeneration = 108;
+        resolveWorker();
+        await refreshPromise;
+
+        expect(view.pendingGlyphIds.has('idotless')).toBe(true);
+        expect(view.scheduleBatchRender).toHaveBeenCalledTimes(1);
     });
 });

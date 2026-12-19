@@ -2251,6 +2251,12 @@ export class GlyphOverviewView {
             else this.applyUnhydratedTileAppearance(tile);
             addedIds.push(glyph.id);
         }
+        if (removedIds.length > 0 || addedIds.length > 0) {
+            // Invalidate shared outline cache entries for removed/re-added glyph
+            // names (e.g. cyclic rename swap `a -> tmp -> a`) so a newly created
+            // tile never restores a stale pre-rename outline from `sharedOutlines`.
+            invalidateSharedGlyphOutlines([...removedIds, ...addedIds]);
+        }
         // Reconcile visibility + DOM from font order (not Map insertion order).
         this.visibleGlyphIds =
             this.searchTerms.length === 0 && this.activeFilterResults === null
@@ -2679,6 +2685,20 @@ export class GlyphOverviewView {
         if (!refreshGlyphNames.length) return;
         for (const name of refreshGlyphNames)
             this.latestGlyphRefreshGeneration.set(name, refreshGeneration);
+        const requeueStaleTilesIfSuperseded = (): void => {
+            if (this.isOverviewHidden() || !this.outlinePaintAllowed) return;
+            let requeued = false;
+            for (const tile of glyphNameToTile.values()) {
+                if (
+                    this.tiles.get(tile.glyphId) === tile &&
+                    !this.isTileOutlineFresh(tile)
+                ) {
+                    this.pendingGlyphIds.add(tile.glyphId);
+                    requeued = true;
+                }
+            }
+            if (requeued) this.scheduleBatchRender();
+        };
         try {
             const fontComp = window.fontCompilation;
             if (!fontComp) return;
@@ -2689,10 +2709,13 @@ export class GlyphOverviewView {
             await fontComp.awaitWorkerDocumentReadyForCompile?.();
             if (
                 this.overviewFontIdentityKey() !== startFontKey ||
-                this.tileCacheReleaseGeneration !== startReleaseGeneration ||
-                hasInvalidatingRender()
+                this.tileCacheReleaseGeneration !== startReleaseGeneration
             )
                 return;
+            if (hasInvalidatingRender()) {
+                requeueStaleTilesIfSuperseded();
+                return;
+            }
             // The location can change while the worker answers (opening a
             // glyph at a station moves the sliders): outlines for the old
             // one must not land in the tiles or the shared cache.
@@ -2712,7 +2735,10 @@ export class GlyphOverviewView {
                 sharedOutlineLocationKey(this.currentLocation)
             )
                 return this.refreshChangedGlyphTiles(refreshGlyphNames);
-            if (hasInvalidatingRender()) return;
+            if (hasInvalidatingRender()) {
+                requeueStaleTilesIfSuperseded();
+                return;
+            }
             if (response.error) {
                 console.error(
                     '[GlyphOverview]',

@@ -1360,6 +1360,7 @@ export type KeyboardPreviewCommitState =
           sidebearingActive: boolean;
           refreshAfterCommit: boolean;
           inFlight: Promise<void>;
+          followUpCommit?: PendingKeyboardPreviewCommit | null;
       }
     | {
           kind: 'writing';
@@ -5750,7 +5751,7 @@ export class OutlineEditor {
         const existingInFlight = this._keyboardPreviewInFlightPromise();
         if (existingInFlight) {
             await existingInFlight;
-            return;
+            if (this._keyboardPreviewCommitState.kind !== 'pending') return;
         }
         const state = this._keyboardPreviewCommitState;
         if (state.kind !== 'pending') return;
@@ -5992,9 +5993,13 @@ export class OutlineEditor {
     private finishKeyboardPreviewCommit(options?: {
         discardPending?: boolean;
     }): void {
+        const prevState = this._keyboardPreviewCommitState;
         const shouldRefresh =
-            this._keyboardPreviewCommitState.kind !== 'idle' &&
-            this._keyboardPreviewCommitState.refreshAfterCommit;
+            prevState.kind !== 'idle' && prevState.refreshAfterCommit;
+        const followUpCommit =
+            !options?.discardPending && prevState.kind === 'committing'
+                ? (prevState.followUpCommit ?? null)
+                : null;
         this._keyboardPreviewCommitState = {
             kind: 'idle',
             guard: null,
@@ -6021,7 +6026,18 @@ export class OutlineEditor {
         this._pendingSidebearingBboxCenterAnchorScreen = null;
         this._pendingSidebearingBackgroundDeltaX = 0;
         this.activeSidebearingDragLayout = null;
-        if (shouldRefresh) {
+        if (followUpCommit) {
+            this._keyboardPreviewCommitState = {
+                kind: 'pending',
+                commit: followUpCommit,
+                guard: null,
+                sidebearingActive: false,
+                refreshAfterCommit: false
+            };
+            this.keyboardPreviewEditFunnel.scheduleCommit(async () => {
+                await this.commitPendingKeyboardPreviewCommit();
+            });
+        } else if (shouldRefresh) {
             // A reload of the edited drawing waited for this commit.
             this.requestEditedDrawingReload();
         }
@@ -6339,6 +6355,18 @@ export class OutlineEditor {
                 guard: state.guard,
                 sidebearingActive: state.sidebearingActive,
                 refreshAfterCommit: false
+            };
+        } else if (state.kind === 'committing') {
+            const mergedAffected =
+                state.followUpCommit?.affectedGlyphNames || affectedGlyphNames
+                    ? new Set<string>([
+                          ...(state.followUpCommit?.affectedGlyphNames ?? []),
+                          ...(affectedGlyphNames ?? [])
+                      ])
+                    : undefined;
+            state.followUpCommit = {
+                preMoveDesc: state.followUpCommit?.preMoveDesc ?? preMoveDesc,
+                affectedGlyphNames: mergedAffected
             };
         } else if (affectedGlyphNames)
             state.commit.affectedGlyphNames = new Set(affectedGlyphNames);

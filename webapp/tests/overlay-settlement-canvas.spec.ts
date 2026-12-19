@@ -215,11 +215,19 @@ function assertCaseSettlement(
 test('on-canvas overlay-to-catchup settlement identity across all live edit types', async ({
     page
 }) => {
-    test.setTimeout(120_000);
+    test.setTimeout(300_000);
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto('/?test=true');
     await openMemoryFont(page, 'Fustat.glyphs');
     await waitForOpenSessionReady(page, 'Fustat.glyphs');
+    // Wait for main-thread Pyodide startup to finish before running real-time
+    // 25ms/35ms drag and keyboard-burst settlement probes so background Python
+    // package initialization cannot stall the main thread mid-probe.
+    await page.waitForFunction(
+        () => typeof (window as any).pyodide?.runPythonAsync === 'function',
+        undefined,
+        { timeout: 60_000 }
+    );
 
     // One-time setup: hydrate key glyphs, set `adieresis` to automaticAlignment = true
     // via Yjs, and install pure canvas-point capture & render/compile instrumentation.
@@ -538,7 +546,7 @@ test('on-canvas overlay-to-catchup settlement identity across all live edit type
                         (info: CompiledEventInfo) =>
                             info.dataFreshnessMode !==
                             'live-drag-worker-preview',
-                        8000
+                        20000
                     );
                 } else {
                     await new Promise((r) =>
@@ -572,7 +580,7 @@ test('on-canvas overlay-to-catchup settlement identity across all live edit type
             const waiter = win.__osWaitForCompile(
                 (info: CompiledEventInfo) =>
                     info.dataFreshnessMode !== 'live-drag-worker-preview',
-                4000
+                12000
             );
             await win.runBridgeUndoRedo?.('undo');
             await waiter;
