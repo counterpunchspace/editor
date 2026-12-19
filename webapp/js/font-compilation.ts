@@ -1798,9 +1798,26 @@ export class FontCompilation {
         const handle = this.getActiveRustDocHandle();
         if (handle !== null && this.isSharedMemoryUnifiedMode()) {
             const preserveLocalFont = this.shouldPreserveLocalFont(options);
+            const allGlyphOnly = documents.every((doc) =>
+                doc.documentId.startsWith('glyph:')
+            );
+            const changedGlyphs = allGlyphOnly
+                ? documents
+                      .map((doc) =>
+                          window.patchSyncEngine?.glyphNameForId?.(
+                              doc.documentId.slice('glyph:'.length)
+                          )
+                      )
+                      .filter(
+                          (name): name is string =>
+                              typeof name === 'string' && name.length > 0
+                      )
+                : [];
+            const useDeltaSync =
+                allGlyphOnly && changedGlyphs.length === documents.length;
             await this.syncSharedFont({
-                changedGlyphs: [],
-                metaChanged: !preserveLocalFont,
+                changedGlyphs: useDeltaSync ? changedGlyphs : [],
+                metaChanged: useDeltaSync ? false : !preserveLocalFont,
                 mergeIntoExisting: preserveLocalFont,
                 skipSyncTracking: options?.skipSyncTracking
             });
@@ -1992,9 +2009,32 @@ export class FontCompilation {
                             return;
                         const preserveLocalFont =
                             this.shouldPreserveLocalFont(undefined);
+                        const allGlyphOnly = batch.every((entry) =>
+                            entry.documentId.startsWith('glyph:')
+                        );
+                        const changedGlyphs = allGlyphOnly
+                            ? batch
+                                  .map((entry) =>
+                                      window.patchSyncEngine?.glyphNameForId?.(
+                                          entry.documentId.slice(
+                                              'glyph:'.length
+                                          )
+                                      )
+                                  )
+                                  .filter(
+                                      (name): name is string =>
+                                          typeof name === 'string' &&
+                                          name.length > 0
+                                  )
+                            : [];
+                        const useDeltaSync =
+                            allGlyphOnly &&
+                            changedGlyphs.length === batch.length;
                         await this.syncSharedFont({
-                            changedGlyphs: [],
-                            metaChanged: !preserveLocalFont,
+                            changedGlyphs: useDeltaSync ? changedGlyphs : [],
+                            metaChanged: useDeltaSync
+                                ? false
+                                : !preserveLocalFont,
                             mergeIntoExisting: preserveLocalFont
                         });
                         continue;

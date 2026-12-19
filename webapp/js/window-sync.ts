@@ -2301,12 +2301,11 @@ export class WindowSync {
         const messages = this._inboundQueue;
         this._inboundQueue = [];
         this._inboundFlushScheduled = false;
-        if (this._pendingResidency) {
-            const residency = this._pendingResidency;
-            this._pendingResidency = null;
-            this._applySparseResidency(residency, { unload: true });
-        }
+        const pendingResidency = this._pendingResidency;
+        this._pendingResidency = null;
         if (!messages.length && !this._hasLoadedHeldDeltas()) {
+            if (pendingResidency)
+                this._applySparseResidency(pendingResidency, { unload: true });
             this._applyHistoryTakeBacks();
             return;
         }
@@ -2317,6 +2316,8 @@ export class WindowSync {
         if (typeof this._bridge.runWithBatchedRemoteAfterSync === 'function')
             this._bridge.runWithBatchedRemoteAfterSync(applyAll);
         else applyAll();
+        if (pendingResidency)
+            this._applySparseResidency(pendingResidency, { unload: true });
         this._logTiming('inbound-yjs-update', {
             messageCount: messages.length,
             collaborationMessageCount: stats.collaborationMessageCount,
@@ -2916,7 +2917,9 @@ export class WindowSync {
                 this._peers.add(msg.windowId);
                 if (
                     this._isAwaitingFullState() ||
-                    this._hasBootstrapPromise()
+                    this._hasBootstrapPromise() ||
+                    this._inboundQueue.length > 0 ||
+                    this._inboundFlushScheduled
                 ) {
                     this._pendingResidency = msg.residency;
                     break;

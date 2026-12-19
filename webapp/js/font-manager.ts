@@ -4269,6 +4269,12 @@ class FontManager {
         }
         return null;
     }
+    hydrateLocalGlyphsSyncForWrite(names: string[]): string[] {
+        if (!this.localSparseHydrator?.isActive() || !names.length) return [];
+        const hydrated = this.localSparseHydrator.ensureHydratedSync(names);
+        if (hydrated.length) this._sparseHydrationSetVersion += 1;
+        return hydrated;
+    }
     async ensureLocalGlyphsHydrated(names: string[]): Promise<void> {
         if (!names.length) return;
         if (this.localSparseHydrator?.isActive()) {
