@@ -22317,6 +22317,148 @@ test.describe('cloud collaboration fuzz', () => {
                                 .toBe(fh100Commit.prevVal);
                         }
                     }
+                    // FH-113 (PM-241): On sparse O2, re-evict `a_o`, push +
+                    // flush a live kerning preview via GlyphCanvas
+                    // (`pushLiveKerningPreview` + `flushLiveKerningPreview`),
+                    // assert sparse hydration of `a_o` and M parity, then undo
+                    // on O2 and verify M reverts.
+                    const fh113Result = await o2Page.evaluate(async () => {
+                        const w = window as any;
+                        const bridge = w.patchSyncEngine;
+                        const gc = w.glyphCanvas;
+                        const font = w.currentFontModel;
+                        const st = font?.stations?.[0];
+                        if (!bridge || !gc || !st) {
+                            return { skipped: true as const };
+                        }
+                        const ligDocId = bridge.glyphDocumentIdForName?.('a_o');
+                        if (!ligDocId) return { skipped: true as const };
+                        bridge.unloadCleanGlyphDocuments?.(
+                            [...(bridge._glyphShards?.keys?.() ?? [])]
+                                .map((id: string) => `glyph:${id}`)
+                                .filter((id: string) => id !== ligDocId)
+                        );
+                        const residentBefore =
+                            bridge.hasResidentGlyphDocument?.(ligDocId) ===
+                            true;
+                        const blockersBefore: string[] =
+                            bridge.listSparseKerningWriteBlockers?.(
+                                st.id || 'M1',
+                                'a',
+                                'o',
+                                false
+                            ) ?? [];
+                        const readVal = (s: any): number | null => {
+                            const k = s?.kerning;
+                            if (!k) return null;
+                            const v =
+                                k['a\0o'] ?? k['("a","o")'] ?? k.a?.o ?? null;
+                            return typeof v === 'number' ? v : null;
+                        };
+                        const prevVal = readVal(st);
+                        const nextVal = (prevVal ?? 0) - 23;
+                        const writeKey = `${st.id || 'M1'}:ltr:a\0o`;
+                        gc.pushLiveKerningPreview?.(
+                            writeKey,
+                            nextVal,
+                            {
+                                station: st,
+                                selectedFirstKey: 'a',
+                                selectedSecondKey: 'o',
+                                firstGlyphName: 'a',
+                                secondGlyphName: 'o',
+                                isRTL: false,
+                                selectedValue: prevVal
+                            },
+                            { isDrag: false, focusCanvas: false }
+                        );
+                        await gc.flushLiveKerningPreview?.();
+                        await bridge.waitForPendingCloudCommits?.();
+                        const residentAfter =
+                            bridge.hasResidentGlyphDocument?.(ligDocId) ===
+                            true;
+                        const previewKindAfter =
+                            gc._liveKerningPreview?.kind ?? null;
+                        return {
+                            skipped: false as const,
+                            prevVal,
+                            nextVal,
+                            residentBefore,
+                            blockersBefore,
+                            residentAfter,
+                            previewKindAfter
+                        };
+                    });
+                    if (!fh113Result.skipped) {
+                        expect(
+                            fh113Result.residentBefore,
+                            'FH-113 (PM-241): a_o was evicted before live kerning preview flush'
+                        ).toBe(false);
+                        expect(
+                            fh113Result.blockersBefore,
+                            'FH-113 (PM-241): listSparseKerningWriteBlockers reported a_o'
+                        ).toContain('a_o');
+                        expect(
+                            fh113Result.residentAfter,
+                            'FH-113 (PM-241): commitLiveKerningPreview hydrated a_o on sparse cloud O2'
+                        ).toBe(true);
+                        expect(
+                            fh113Result.previewKindAfter,
+                            'FH-113 (PM-241): liveKerningPreviewState returned to idle'
+                        ).toBe('idle');
+                        await expect
+                            .poll(
+                                () =>
+                                    mainPage.evaluate(() => {
+                                        const st = (
+                                            window as any
+                                        ).currentFontModel?.stations?.[0];
+                                        const k = st?.kerning;
+                                        if (!k) return null;
+                                        const v =
+                                            k['a\0o'] ??
+                                            k['("a","o")'] ??
+                                            k.a?.o ??
+                                            null;
+                                        return typeof v === 'number' ? v : null;
+                                    }),
+                                {
+                                    timeout: 15000,
+                                    intervals: [25, 50, 100, 200],
+                                    message: `FH-113 (PM-241): M converged live kerning preview (a, o) = ${fh113Result.nextVal}`
+                                }
+                            )
+                            .toBe(fh113Result.nextVal);
+                        await o2Page.evaluate(async () => {
+                            const w = window as any;
+                            await w.patchSyncEngine?.undo?.();
+                            await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                        });
+                        await expect
+                            .poll(
+                                () =>
+                                    mainPage.evaluate(() => {
+                                        const st = (
+                                            window as any
+                                        ).currentFontModel?.stations?.[0];
+                                        const k = st?.kerning;
+                                        if (!k) return null;
+                                        const v =
+                                            k['a\0o'] ??
+                                            k['("a","o")'] ??
+                                            k.a?.o ??
+                                            null;
+                                        return typeof v === 'number' ? v : null;
+                                    }),
+                                {
+                                    timeout: 15000,
+                                    intervals: [25, 50, 100, 200],
+                                    message:
+                                        'FH-113 (PM-241): M converged O2 undo of live kerning preview (a, o)'
+                                }
+                            )
+                            .toBe(fh113Result.prevVal);
+                    }
                     const sparseKernHydrated = await o2Page.evaluate(
                         async () => {
                             const w = window as any;
@@ -34061,6 +34203,258 @@ test.describe('cloud collaboration fuzz', () => {
                     )
                     .toEqual(windows.map(() => false));
             }
+            // FH-115: Add `fuzz.fh115_comp` on M with M1/M2 width 500,
+            // component 'a', and 2,500-char format_specific string; edit M1
+            // component 'a' -> 'o' & width = 640; verify compact changelog
+            // sentinel `{ __cpCompactJson }`, 5-window convergence, undo/redo
+            // + compiled outline change, then delete & verify 5-window absence.
+            {
+                const compGlyph = 'fuzz.fh115_comp';
+                const fh115Edit = await mainPage.evaluate(async (name) => {
+                    const w = window as any;
+                    const font = w.currentFontModel;
+                    const bridge = w.patchSyncEngine;
+                    const hb = w.glyphCanvas?.textRunEditor?.hb;
+                    const shapeComp = (): string => {
+                        const b: Uint8Array | null =
+                            w.fontManager?.editingFont ?? null;
+                        if (!hb || !b) return '';
+                        const blob = hb.createBlob(new Uint8Array(b));
+                        const face = hb.createFace(blob, 0);
+                        const hf = hb.createFont(face);
+                        hf.setVariations({ wght: 400 });
+                        const gid =
+                            w.glyphCanvas?.textRunEditor?.editingFontNameToGid?.get?.(
+                                name
+                            );
+                        const p =
+                            typeof gid === 'number' ? hf.glyphToPath(gid) : '';
+                        hf.destroy();
+                        face.destroy();
+                        blob.destroy();
+                        return p;
+                    };
+                    bridge.beginTransaction('FH-115 add comp glyph', null, {
+                        compileChangeSource: 'glyph-add',
+                        compileEditType: null
+                    });
+                    try {
+                        const g = font.addGlyph(name, 'Base');
+                        for (const stId of ['M1', 'M2']) {
+                            const d = g?.findDrawingByStationId?.(stId);
+                            if (d) {
+                                d.width = 500;
+                                d.addComponent('a', 0, 0);
+                                d.format_specific = {
+                                    ...(d.format_specific ?? {}),
+                                    'com.counterpunch.fh115_pad': 'x'.repeat(
+                                        2500
+                                    )
+                                };
+                            }
+                        }
+                    } finally {
+                        bridge.endTransaction();
+                    }
+                    await bridge.waitForPendingCloudCommits?.();
+                    const tre = w.glyphCanvas?.textRunEditor;
+                    const origText = tre?.textBuffer ?? '';
+                    tre?.setText?.(`${origText} /${name}`);
+                    await w.fontManager?.recompileEditingFont?.();
+                    const logLenBefore = bridge?._changeLog?.length ?? 0;
+                    bridge.beginTransaction(
+                        'FH-115 edit comp a->o & width 640',
+                        name,
+                        {
+                            compileChangeSource: 'outline',
+                            compileEditType: null
+                        }
+                    );
+                    try {
+                        const d = font
+                            .findGlyph(name)
+                            ?.findDrawingByStationId?.('M1');
+                        if (d) {
+                            const comp = d.shapes?.[0]?.asComponent?.();
+                            if (comp) comp.reference = 'o';
+                            d.width = 640;
+                        }
+                    } finally {
+                        bridge.endTransaction();
+                    }
+                    await bridge.waitForPendingCloudCommits?.();
+                    await w.fontManager?.recompileEditingFont?.();
+                    const recentLog = (bridge?._changeLog ?? []).slice(
+                        logLenBefore
+                    );
+                    const hasCompactJson = JSON.stringify(recentLog).includes(
+                        '__cpCompactJson'
+                    );
+                    const outlineAfterEdit = shapeComp();
+                    return { origText, hasCompactJson, outlineAfterEdit };
+                }, compGlyph);
+                expect(
+                    fh115Edit.hasCompactJson,
+                    'FH-115: >2KB changelog entry stored compact sentinel { __cpCompactJson }'
+                ).toBe(true);
+                await expect
+                    .poll(
+                        async () =>
+                            Promise.all(
+                                windows.map((win) =>
+                                    win.page.evaluate((name) => {
+                                        const d = (
+                                            window as any
+                                        ).currentFontModel
+                                            ?.findGlyph?.(name)
+                                            ?.findDrawingByStationId?.('M1');
+                                        return {
+                                            ref:
+                                                d?.shapes?.[0]?.asComponent?.()
+                                                    ?.reference ?? null,
+                                            width: d?.width ?? null
+                                        };
+                                    }, compGlyph)
+                                )
+                            ),
+                        {
+                            timeout: 25000,
+                            intervals: [25, 50, 100, 200],
+                            message:
+                                'FH-115: all 5 windows converged to { ref: o, width: 640 }'
+                        }
+                    )
+                    .toEqual(windows.map(() => ({ ref: 'o', width: 640 })));
+                const outlineAfterUndo = await mainPage.evaluate(
+                    async (name) => {
+                        const w = window as any;
+                        await w.patchSyncEngine?.undo?.();
+                        await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                        await w.fontManager?.recompileEditingFont?.();
+                        const hb = w.glyphCanvas?.textRunEditor?.hb;
+                        const b: Uint8Array | null =
+                            w.fontManager?.editingFont ?? null;
+                        if (!hb || !b) return '';
+                        const blob = hb.createBlob(new Uint8Array(b));
+                        const face = hb.createFace(blob, 0);
+                        const hf = hb.createFont(face);
+                        hf.setVariations({ wght: 400 });
+                        const gid =
+                            w.glyphCanvas?.textRunEditor?.editingFontNameToGid?.get?.(
+                                name
+                            );
+                        const p =
+                            typeof gid === 'number' ? hf.glyphToPath(gid) : '';
+                        hf.destroy();
+                        face.destroy();
+                        blob.destroy();
+                        return p;
+                    },
+                    compGlyph
+                );
+                await expect
+                    .poll(
+                        async () =>
+                            Promise.all(
+                                windows.map((win) =>
+                                    win.page.evaluate((name) => {
+                                        const d = (
+                                            window as any
+                                        ).currentFontModel
+                                            ?.findGlyph?.(name)
+                                            ?.findDrawingByStationId?.('M1');
+                                        return {
+                                            ref:
+                                                d?.shapes?.[0]?.asComponent?.()
+                                                    ?.reference ?? null,
+                                            width: d?.width ?? null
+                                        };
+                                    }, compGlyph)
+                                )
+                            ),
+                        {
+                            timeout: 25000,
+                            intervals: [25, 50, 100, 200],
+                            message:
+                                'FH-115: all 5 windows converged after M undo to { ref: a, width: 500 }'
+                        }
+                    )
+                    .toEqual(windows.map(() => ({ ref: 'a', width: 500 })));
+                if (fh115Edit.outlineAfterEdit && outlineAfterUndo) {
+                    expect(
+                        outlineAfterUndo,
+                        'FH-115: M compiled outline changed after undo of component a->o'
+                    ).not.toBe(fh115Edit.outlineAfterEdit);
+                }
+                await mainPage.evaluate(async () => {
+                    const w = window as any;
+                    await w.patchSyncEngine?.redo?.();
+                    await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                });
+                await expect
+                    .poll(
+                        async () =>
+                            Promise.all(
+                                windows.map((win) =>
+                                    win.page.evaluate((name) => {
+                                        const d = (
+                                            window as any
+                                        ).currentFontModel
+                                            ?.findGlyph?.(name)
+                                            ?.findDrawingByStationId?.('M1');
+                                        return {
+                                            ref:
+                                                d?.shapes?.[0]?.asComponent?.()
+                                                    ?.reference ?? null,
+                                            width: d?.width ?? null
+                                        };
+                                    }, compGlyph)
+                                )
+                            ),
+                        {
+                            timeout: 25000,
+                            intervals: [25, 50, 100, 200],
+                            message:
+                                'FH-115: all 5 windows converged after M redo to { ref: o, width: 640 }'
+                        }
+                    )
+                    .toEqual(windows.map(() => ({ ref: 'o', width: 640 })));
+                await mainPage.evaluate(
+                    async ({ name, origText }) => {
+                        const w = window as any;
+                        w.glyphCanvas?.textRunEditor?.setText?.(origText);
+                        w.currentFontModel.deleteGlyphs([name]);
+                        await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                        await w.fontManager?.recompileEditingFont?.();
+                    },
+                    { name: compGlyph, origText: fh115Edit.origText }
+                );
+                await expect
+                    .poll(
+                        async () =>
+                            Promise.all(
+                                windows.map((win) =>
+                                    win.page.evaluate(
+                                        (name) =>
+                                            Boolean(
+                                                (
+                                                    window as any
+                                                ).currentFontModel?.findGlyph?.(
+                                                    name
+                                                )
+                                            ),
+                                        compGlyph
+                                    )
+                                )
+                            ),
+                        {
+                            timeout: 20000,
+                            intervals: [25, 50, 100, 200],
+                            message: `FH-115 cleanup: ${compGlyph} deleted across all 5 windows`
+                        }
+                    )
+                    .toEqual(windows.map(() => false));
+            }
 
             // FG-1 (CC-1): concurrent os2_panose writes from M and offline O2
             // must resolve via atomic LWW to an exact 10-byte array matching
@@ -35191,6 +35585,233 @@ test.describe('cloud collaboration fuzz', () => {
                         ),
                         'FH-104 Part A (CW-218): exported m.cw152_part with metricLeft ==+40 shifts retained composite m.cw144 minX by +40'
                     ).toBe(40);
+                }
+
+                // FH-114: Warm I's SUBSET_PRUNED_FEATURES_CACHE on 'ä' with
+                // ss01=1 -> 'adieresis.ss01'; on M toggle adieresis.ss01.exported
+                // = false (without touching font.features); poll I until it
+                // shapes to 'adieresis' with 0 compile errors, then undo on M
+                // and verify I shapes back to 'adieresis.ss01'; restore I text.
+                {
+                    const iWarm = await inviteePage.evaluate(async () => {
+                        const w = window as any;
+                        const tre = w.glyphCanvas?.textRunEditor;
+                        if (!tre?.hb) return { skipped: true as const };
+                        const origText = tre.textBuffer ?? '';
+                        tre.setText('ä');
+                        await w.fontManager?.recompileEditingFont?.();
+                        const shapeÄ = (): string | null => {
+                            const b: Uint8Array | null =
+                                w.fontManager?.editingFont ?? null;
+                            if (!b) return null;
+                            const blob = tre.hb.createBlob(new Uint8Array(b));
+                            const face = tre.hb.createFace(blob, 0);
+                            const hf = tre.hb.createFont(face);
+                            const buf = tre.hb.createBuffer();
+                            buf.addText('ä');
+                            buf.guessSegmentProperties();
+                            tre.hb.shape(hf, buf, 'ss01=1');
+                            const gid = buf.json()[0]?.g;
+                            let name: string | null = null;
+                            if (typeof gid === 'number') {
+                                for (const [k, v] of tre.editingFontNameToGid ??
+                                    []) {
+                                    if (v === gid) {
+                                        name = k;
+                                        break;
+                                    }
+                                }
+                            }
+                            buf.destroy();
+                            hf.destroy();
+                            face.destroy();
+                            blob.destroy();
+                            return name;
+                        };
+                        return {
+                            skipped: false as const,
+                            origText,
+                            warmShaped: shapeÄ()
+                        };
+                    });
+                    if (!iWarm.skipped) {
+                        try {
+                            expect(
+                                iWarm.warmShaped,
+                                'FH-114: I warmed SUBSET_PRUNED_FEATURES_CACHE shaping ä (ss01=1) -> adieresis.ss01'
+                            ).toBe('adieresis.ss01');
+                            await mainPage.evaluate(async () => {
+                                const w = window as any;
+                                const bridge = w.patchSyncEngine;
+                                const g =
+                                    w.currentFontModel?.findGlyph?.(
+                                        'adieresis.ss01'
+                                    );
+                                bridge.beginTransaction(
+                                    'FH-114 unexport adieresis.ss01',
+                                    'adieresis.ss01',
+                                    {
+                                        compileChangeSource: 'font-info',
+                                        compileEditType: null
+                                    }
+                                );
+                                try {
+                                    if (g) g.exported = false;
+                                } finally {
+                                    bridge.endTransaction();
+                                }
+                                await bridge.waitForPendingCloudCommits?.();
+                            });
+                            await expect
+                                .poll(
+                                    () =>
+                                        inviteePage.evaluate(() => {
+                                            const w = window as any;
+                                            const tre =
+                                                w.glyphCanvas?.textRunEditor;
+                                            const g =
+                                                w.currentFontModel?.findGlyph?.(
+                                                    'adieresis.ss01'
+                                                );
+                                            const b: Uint8Array | null =
+                                                w.fontManager?.editingFont ??
+                                                null;
+                                            let shaped: string | null = null;
+                                            if (tre?.hb && b) {
+                                                const blob = tre.hb.createBlob(
+                                                    new Uint8Array(b)
+                                                );
+                                                const face = tre.hb.createFace(
+                                                    blob,
+                                                    0
+                                                );
+                                                const hf =
+                                                    tre.hb.createFont(face);
+                                                const buf =
+                                                    tre.hb.createBuffer();
+                                                buf.addText('ä');
+                                                buf.guessSegmentProperties();
+                                                tre.hb.shape(hf, buf, 'ss01=1');
+                                                const gid = buf.json()[0]?.g;
+                                                if (typeof gid === 'number') {
+                                                    for (const [
+                                                        k,
+                                                        v
+                                                    ] of tre.editingFontNameToGid ??
+                                                        []) {
+                                                        if (v === gid) {
+                                                            shaped = k;
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                                buf.destroy();
+                                                hf.destroy();
+                                                face.destroy();
+                                                blob.destroy();
+                                            }
+                                            return {
+                                                exported: g?.exported ?? null,
+                                                compileError:
+                                                    w.fontManager
+                                                        ?.lastEditingCompileError ??
+                                                    null,
+                                                isCompiling:
+                                                    w.autoCompileManager?.getStatus?.()
+                                                        ?.isCompiling === true,
+                                                shaped
+                                            };
+                                        }),
+                                    {
+                                        timeout: 25000,
+                                        intervals: [25, 50, 100, 200],
+                                        message:
+                                            'FH-114: I recompiled without errors and shaped ä (ss01=1) -> adieresis after M unexported adieresis.ss01'
+                                    }
+                                )
+                                .toEqual({
+                                    exported: false,
+                                    compileError: null,
+                                    isCompiling: false,
+                                    shaped: 'adieresis'
+                                });
+                            await mainPage.evaluate(async () => {
+                                const w = window as any;
+                                await w.patchSyncEngine?.undo?.();
+                                await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                            });
+                            await expect
+                                .poll(
+                                    () =>
+                                        inviteePage.evaluate(() => {
+                                            const w = window as any;
+                                            const tre =
+                                                w.glyphCanvas?.textRunEditor;
+                                            const g =
+                                                w.currentFontModel?.findGlyph?.(
+                                                    'adieresis.ss01'
+                                                );
+                                            const b: Uint8Array | null =
+                                                w.fontManager?.editingFont ??
+                                                null;
+                                            let shaped: string | null = null;
+                                            if (tre?.hb && b) {
+                                                const blob = tre.hb.createBlob(
+                                                    new Uint8Array(b)
+                                                );
+                                                const face = tre.hb.createFace(
+                                                    blob,
+                                                    0
+                                                );
+                                                const hf =
+                                                    tre.hb.createFont(face);
+                                                const buf =
+                                                    tre.hb.createBuffer();
+                                                buf.addText('ä');
+                                                buf.guessSegmentProperties();
+                                                tre.hb.shape(hf, buf, 'ss01=1');
+                                                const gid = buf.json()[0]?.g;
+                                                if (typeof gid === 'number') {
+                                                    for (const [
+                                                        k,
+                                                        v
+                                                    ] of tre.editingFontNameToGid ??
+                                                        []) {
+                                                        if (v === gid) {
+                                                            shaped = k;
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                                buf.destroy();
+                                                hf.destroy();
+                                                face.destroy();
+                                                blob.destroy();
+                                            }
+                                            return {
+                                                exported: g?.exported ?? null,
+                                                shaped
+                                            };
+                                        }),
+                                    {
+                                        timeout: 25000,
+                                        intervals: [25, 50, 100, 200],
+                                        message:
+                                            'FH-114: I restored ä (ss01=1) -> adieresis.ss01 after M undo'
+                                    }
+                                )
+                                .toEqual({
+                                    exported: true,
+                                    shaped: 'adieresis.ss01'
+                                });
+                        } finally {
+                            await inviteePage.evaluate(async (text) => {
+                                const w = window as any;
+                                w.glyphCanvas?.textRunEditor?.setText?.(text);
+                                await w.fontManager?.recompileEditingFont?.();
+                            }, iWarm.origText || FUZZ_TEXT);
+                        }
+                    }
                 }
 
                 // Author-only undo on feature:ss01:1: M edits ss01, O2 edits

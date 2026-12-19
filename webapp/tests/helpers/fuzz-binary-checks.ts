@@ -3074,6 +3074,38 @@ export async function collectBinaryFacts(
                     'Fresh compile could not keep fullFontCompilation seeded across concurrent resets'
                 );
             };
+            const wasCompileReadyInitially = isCompileReady();
+            let memoizedSeedDocuments: Array<{
+                documentId: string;
+                bytes: Uint8Array;
+            }> | null = null;
+            let memoizedSeedHash: string | null = null;
+            let hasMemoizedSeed = false;
+            const getOrComputeSeedDocsAndHash = (): {
+                documents: Array<{
+                    documentId: string;
+                    bytes: Uint8Array;
+                }> | null;
+                seedHash: string | null;
+            } => {
+                if (hasMemoizedSeed) {
+                    return {
+                        documents: memoizedSeedDocuments,
+                        seedHash: memoizedSeedHash
+                    };
+                }
+                const docs =
+                    w.fontManager?.buildWorkerSeedDocumentSet?.({
+                        copyBytes: false
+                    }) ?? null;
+                memoizedSeedDocuments = docs;
+                memoizedSeedHash = hashDocumentSet(docs);
+                hasMemoizedSeed = true;
+                return {
+                    documents: memoizedSeedDocuments,
+                    seedHash: memoizedSeedHash
+                };
+            };
             const seedHashForTilesPromise: Promise<string | null> | undefined =
                 readTiles && !onlyTiles
                     ? compileReadyPromise.then(() => {
@@ -3081,6 +3113,9 @@ export async function collectBinaryFacts(
                               return null;
                           }
                           try {
+                              if (wasCompileReadyInitially) {
+                                  return getOrComputeSeedDocsAndHash().seedHash;
+                              }
                               const docs =
                                   w.fontManager?.buildWorkerSeedDocumentSet?.({
                                       copyBytes: false
@@ -3308,11 +3343,7 @@ export async function collectBinaryFacts(
                             editingBytes,
                             readOutlines
                         );
-                        const documents =
-                            w.fontManager.buildWorkerSeedDocumentSet({
-                                copyBytes: false
-                            });
-                        const seedHash = hashDocumentSet(documents);
+                        const { seedHash } = getOrComputeSeedDocsAndHash();
                         const tiles = await (tilesPromise ??
                             startTilesPromise());
                         if (!editingOutlines) {
@@ -3386,10 +3417,8 @@ export async function collectBinaryFacts(
                                 : {})
                         };
                     }
-                    const documents = w.fontManager.buildWorkerSeedDocumentSet({
-                        copyBytes: false
-                    });
-                    const seedHash = hashDocumentSet(documents);
+                    const { documents, seedHash } =
+                        getOrComputeSeedDocsAndHash();
                     const freshOutlinesKey = JSON.stringify([
                         readOutlines.text,
                         readOutlines.location
@@ -3531,12 +3560,12 @@ export async function collectBinaryFacts(
             const compileBytesPromise = (async () => {
                 if (!matchedSeedCacheEntry) {
                     try {
-                        const documents =
-                            w.fontManager.buildWorkerSeedDocumentSet({
-                                copyBytes: false
-                            });
+                        const {
+                            documents,
+                            seedHash: computedSeedHash
+                        } = getOrComputeSeedDocsAndHash();
                         seedDocumentsRef = documents;
-                        seedHash = hashDocumentSet(documents);
+                        seedHash = computedSeedHash;
                         const seedHit = lookupFreshBySeedHash(seedHash);
                         if (seedHit?.bytes instanceof Uint8Array) {
                             bytes = seedHit.bytes;

@@ -861,6 +861,7 @@ export async function readFuzzConvergeState(
                 mut: number;
                 revisionStamp: string | null;
                 snapshotHash: string | null;
+                lastSnapshot: unknown;
                 waiters: Set<() => void>;
                 readHash?: () => Promise<string | null>;
             };
@@ -883,6 +884,7 @@ export async function readFuzzConvergeState(
                     mut: 0,
                     revisionStamp: null,
                     snapshotHash: null,
+                    lastSnapshot: null,
                     waiters: new Set()
                 };
                 w.__fuzzConvergeDigestCache = digestCache;
@@ -931,6 +933,7 @@ export async function readFuzzConvergeState(
                     digestCache.mut += 1;
                     digestCache.revisionStamp = null;
                     digestCache.snapshotHash = null;
+                    digestCache.lastSnapshot = null;
                 }
             }
             const readOnce = async (overrideDigestOnly?: boolean) => {
@@ -941,6 +944,7 @@ export async function readFuzzConvergeState(
                     digestCache!.mut += 1;
                     digestCache!.revisionStamp = null;
                     digestCache!.snapshotHash = null;
+                    digestCache!.lastSnapshot = null;
                 }
                 const broken: string[] = (
                     w.__collabBrokenDocuments?.() ?? []
@@ -1057,14 +1061,20 @@ export async function readFuzzConvergeState(
                     adapterLogIds
                 ].join('|');
                 if (
-                    (effectiveDigestOnly || skipSnapshotIfHash !== null) &&
                     digestCache.revisionStamp === revisionStamp &&
                     digestCache.snapshotHash !== null &&
                     (effectiveDigestOnly ||
-                        digestCache.snapshotHash === skipSnapshotIfHash)
+                        (skipSnapshotIfHash !== null &&
+                            digestCache.snapshotHash === skipSnapshotIfHash) ||
+                        digestCache.lastSnapshot !== null)
                 ) {
                     return {
-                        snapshot: null,
+                        snapshot:
+                            effectiveDigestOnly ||
+                            (skipSnapshotIfHash !== null &&
+                                digestCache.snapshotHash === skipSnapshotIfHash)
+                                ? null
+                                : (digestCache.lastSnapshot as FuzzSnapshot),
                         snapshotHash: digestCache.snapshotHash,
                         broken,
                         pendingTargets,
@@ -1601,6 +1611,7 @@ export async function readFuzzConvergeState(
                 if (digestCache.mut === mutBeforeHash) {
                     digestCache.revisionStamp = revisionStamp;
                     digestCache.snapshotHash = snapshotHash;
+                    digestCache.lastSnapshot = snapshot;
                 }
                 return {
                     snapshot:
