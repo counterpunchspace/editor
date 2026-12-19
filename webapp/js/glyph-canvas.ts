@@ -13183,6 +13183,7 @@ function setupFontLoadingListener() {
                         gc.textChangeLastSubsetKey = '';
                         swapCompiledFontBytes(fontBytesArray, {
                             skipRebuildNameToGid:
+                                glyphLocalCompile &&
                                 subsetKeyUnchanged &&
                                 gc.textRunEditor.editingFontNameToGid.size > 0
                         });
