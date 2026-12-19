@@ -16,6 +16,7 @@ import {
     closeRustDoc,
     getRustDocHandle
 } from '../js/rust-doc-store';
+import { createRemoteCascadePreviewHost } from '../js/change-bridge-init';
 
 function makeSimpleFontData() {
     return {
@@ -557,5 +558,33 @@ describe('Cycle 34 Wave 1 — Collab, Perf & Mem TS fixes', () => {
             location: { wght: 400 },
             invalidateSharedOutlines: true
         });
+    });
+
+    test('CT-139: linked windows never settle or repair collaborator cascades', () => {
+        window.windowRole = { isLinkedWindow: () => true };
+        window.cloudPlugin = { canMutateCurrentAsset: () => true };
+        const writeLivePreviewDrawings = jest.fn(() => [
+            { glyphName: 'aacute', layerId: 'M1' }
+        ]);
+        const revertLivePreviewDrawings = jest.fn();
+        const bridge = {
+            isReadOnly: () => false,
+            writeLivePreviewDrawings,
+            revertLivePreviewDrawings,
+            onGlyphModelRebuilt: () => () => {},
+            onCommittedChange: () => () => {}
+        };
+        const host = createRemoteCascadePreviewHost(bridge);
+        try {
+            const targets = [{ glyphName: 'aacute', layerId: 'M1' }];
+            expect(host.settle(targets, [], new Set())).toEqual([]);
+            expect(revertLivePreviewDrawings).toHaveBeenCalledWith(targets);
+            expect(writeLivePreviewDrawings).not.toHaveBeenCalled();
+
+            expect(host.repairComposites(['aacute'], new Set())).toEqual([]);
+            expect(writeLivePreviewDrawings).not.toHaveBeenCalled();
+        } finally {
+            host.dispose();
+        }
     });
 });

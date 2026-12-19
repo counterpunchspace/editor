@@ -1965,7 +1965,8 @@ export function createRemoteCascadePreviewHost(
         settle: (targets, sources, stillPending) => {
             if (
                 bridge.isReadOnly?.() === true ||
-                window.cloudPlugin?.canMutateCurrentAsset?.() === false
+                window.cloudPlugin?.canMutateCurrentAsset?.() === false ||
+                window.windowRole?.isLinkedWindow?.() === true
             ) {
                 revert(targets);
                 return [];
@@ -1991,7 +1992,8 @@ export function createRemoteCascadePreviewHost(
         repairComposites: (glyphNames, stillPending) => {
             if (
                 bridge.isReadOnly?.() === true ||
-                window.cloudPlugin?.canMutateCurrentAsset?.() === false
+                window.cloudPlugin?.canMutateCurrentAsset?.() === false ||
+                window.windowRole?.isLinkedWindow?.() === true
             )
                 return [];
             const stale = recomposeStaleComposites(
