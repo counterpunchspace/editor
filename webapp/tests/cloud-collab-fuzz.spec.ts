@@ -22330,12 +22330,15 @@ test.describe('cloud collaboration fuzz', () => {
                         const bridge = w.patchSyncEngine;
                         if (!font || !bridge) return;
                         if (!font.findGlyph?.('o_n')) {
-                            bridge.beginTransaction('FH-113 add o_n');
+                            bridge.beginTransaction('FH-113 add o_n', null, {
+                                compileChangeSource: 'glyph-add',
+                                compileEditType: null
+                            });
                             try {
-                                const g = font.addGlyph('o_n');
+                                const g = font.addGlyph('o_n', 'Ligature');
                                 for (const d of g?.drawings ?? []) {
-                                    d.addComponent('o', [1, 0, 0, 1, 0, 0]);
-                                    d.addComponent('n', [1, 0, 0, 1, 500, 0]);
+                                    d.addComponent('o', 0, 0);
+                                    d.addComponent('n', 500, 0);
                                 }
                                 bridge.endTransaction();
                             } catch (e) {
