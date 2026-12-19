@@ -22354,6 +22354,37 @@ test.describe('cloud collaboration fuzz', () => {
                                 o2Page.evaluate(() => {
                                     const w = window as any;
                                     const bridge = w.patchSyncEngine;
+                                    if (!bridge) return null;
+                                    return (
+                                        bridge.glyphDocumentIdForName?.(
+                                            'o_n'
+                                        ) ?? null
+                                    );
+                                }),
+                            {
+                                timeout: 15000,
+                                intervals: [25, 50, 100, 200],
+                                message:
+                                    'FH-113 (PM-241): sparse O2 received o_n in catalog'
+                            }
+                        )
+                        .not.toBeNull();
+                    await o2Page.evaluate(() => {
+                        const w = window as any;
+                        const bridge = w.patchSyncEngine;
+                        const rehId =
+                            bridge?.glyphDocumentIdForName?.('reh-ar') ?? null;
+                        bridge?.unloadCleanGlyphDocuments?.(
+                            rehId ? [rehId] : [],
+                            { ignorePeers: true }
+                        );
+                    });
+                    await expect
+                        .poll(
+                            () =>
+                                o2Page.evaluate(() => {
+                                    const w = window as any;
+                                    const bridge = w.patchSyncEngine;
                                     const st =
                                         w.currentFontModel?.stations?.[0];
                                     if (!bridge || !st) return null;
@@ -22381,7 +22412,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 timeout: 15000,
                                 intervals: [25, 50, 100, 200],
                                 message:
-                                    'FH-113 (PM-241): sparse O2 received o_n as non-resident kerning write blocker'
+                                    'FH-113 (PM-241): sparse O2 evicted o_n as non-resident kerning write blocker'
                             }
                         )
                         .toEqual({ hasBlocker: true, resident: false });
