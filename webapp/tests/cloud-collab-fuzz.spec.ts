@@ -38658,6 +38658,12 @@ test.describe('cloud collaboration fuzz', () => {
                 });
                 let fh127Steps = 0;
                 try {
+                    await focusView(
+                        mainPage,
+                        'ControlOrMeta+Shift+E',
+                        'view-editor'
+                    );
+                    await openFuzzGlyph(mainPage, 'l', 'M1');
                     const fh127Res = await mainPage.evaluate(async () => {
                         const w = window as any;
                         const bridge = w.patchSyncEngine;
@@ -38730,7 +38736,6 @@ test.describe('cloud collaboration fuzz', () => {
                         bridge?._cloudHold?.flushAll?.();
                         await bridge?.waitForPendingCloudCommits?.();
 
-                        await gc.openGlyphForEditing?.('l', 'M1');
                         await oe.fetchDrawingData?.();
                         oe.selectedPoints = [
                             { contourIndex: startIdx, nodeIndex: 0 }
