@@ -1600,6 +1600,25 @@ pub fn doc_array_splice_json(
     let items = parse_json_array_or_empty(&items_json)?;
     drop(items_json);
     if matches!(segs.as_slice(), [PathSeg::Key(g)] if g == "glyphs") {
+        if delete_count > 0 && doc_has_any_yrs_fs_backing(handle) {
+            // CW-255: Materialize backed entries for glyphs being spliced out so
+            // returned removed glyphs retain their offloaded `format_specific` keys.
+            let removed_names: Vec<String> = with_doc(handle, |doc| {
+                let len = doc.glyphs.len();
+                let s = start.min(len);
+                let end = s.saturating_add(delete_count).min(len);
+                doc.glyphs[s..end]
+                    .iter()
+                    .filter_map(|slot| slot.name().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+            for gname in removed_names {
+                if let Some(entry) = yrs_fs_backing_entry(handle, &gname) {
+                    materialize_backing_entry_into_doc(handle, &gname, &entry);
+                }
+            }
+        }
         detach_spliced_glyph_backing(handle, start as isize, Some(delete_count), &items);
     } else {
         prepare_yrs_fs_backing_for_mutation(handle, &segs, false);
@@ -2265,7 +2284,7 @@ fn edit_drawing_and_cascade(
             return Ok("[]".to_string());
         };
         let maps = doc.dependency_maps().map_err(err_to_js)?;
-        let (cascaded, modified) = doc
+        let ((changed, cascaded), modified) = doc
             .with_layer_mut(|layer| {
                 let read_snap = layer.clone();
                 let mut station_id = None;
@@ -2278,9 +2297,10 @@ fn edit_drawing_and_cascade(
                     }
                 }
                 if !changed {
-                    return std::collections::BTreeSet::new();
+                    layer.delta.glyphs.remove(&glyph_name);
+                    return (false, std::collections::BTreeSet::new());
                 }
-                if preserve_self {
+                let cascaded = if preserve_self {
                     let mut preserve = HashSet::with_capacity(1);
                     preserve.insert(glyph_name.clone());
                     let opts = counterpunch_core::recomposition::RecomposeOptions {
@@ -2301,9 +2321,13 @@ fn edit_drawing_and_cascade(
                         station_id.as_deref(),
                         &maps,
                     )
-                }
+                };
+                (true, cascaded)
             })
             .map_err(err_to_js)?;
+        if !changed {
+            return Ok("[]".to_string());
+        }
         publish_modified_glyphs_from_doc(doc, &modified, publish_mode);
         let mut out: Vec<&str> = Vec::with_capacity(cascaded.len() + 1);
         out.push(glyph_name.as_str());
@@ -2367,11 +2391,17 @@ pub fn doc_move_anchor_and_cascade(
     y: f64,
     publish_mode: u8,
 ) -> Result<String, JsValue> {
+    if !x.is_finite() || !y.is_finite() {
+        return Ok("[]".to_string());
+    }
+    let x = if x == 0.0 { 0.0 } else { x };
+    let y = if y == 0.0 { 0.0 } else { y };
     edit_drawing_and_cascade(handle, glyph_idx, layer_idx, false, publish_mode, |_, g, l_idx| {
-        if let Some(a) = g.layers[l_idx].anchors.get_mut(anchor_idx) {
-            a.x = x;
-            a.y = y;
-        }
+        let Some(a) = g.layers[l_idx].anchors.get_mut(anchor_idx) else {
+            return false;
+        };
+        a.x = x;
+        a.y = y;
         true
     })
 }
@@ -2385,6 +2415,10 @@ pub fn doc_set_lsb_and_cascade(
     target_lsb: f64,
     publish_mode: u8,
 ) -> Result<String, JsValue> {
+    if !target_lsb.is_finite() {
+        return Ok("[]".to_string());
+    }
+    let target_lsb = if target_lsb == 0.0 { 0.0 } else { target_lsb };
     edit_drawing_and_cascade(handle, glyph_idx, layer_idx, true, publish_mode, |read_snap, g, l_idx| {
         let mut bg_shift: Option<(String, f64)> = None;
         let changed = if let Some(dx) = counterpunch_core::metrics::apply_direct_lsb_at_y_delta(
@@ -2418,6 +2452,10 @@ pub fn doc_set_rsb_and_cascade(
     target_rsb: f64,
     publish_mode: u8,
 ) -> Result<String, JsValue> {
+    if !target_rsb.is_finite() {
+        return Ok("[]".to_string());
+    }
+    let target_rsb = if target_rsb == 0.0 { 0.0 } else { target_rsb };
     edit_drawing_and_cascade(handle, glyph_idx, layer_idx, true, publish_mode, |read_snap, g, l_idx| {
         counterpunch_core::metrics::apply_direct_rsb(read_snap, &mut g.layers[l_idx], target_rsb)
     })
@@ -2432,8 +2470,16 @@ pub fn doc_set_width_and_cascade(
     width: f64,
     publish_mode: u8,
 ) -> Result<String, JsValue> {
+    if !width.is_finite() {
+        return Ok("[]".to_string());
+    }
+    let width_f32 = width as f32;
+    if !width_f32.is_finite() {
+        return Ok("[]".to_string());
+    }
+    let width_f32 = if width_f32 == 0.0 { 0.0 } else { width_f32 };
     edit_drawing_and_cascade(handle, glyph_idx, layer_idx, true, publish_mode, |_, g, l_idx| {
-        g.layers[l_idx].width = width as f32;
+        g.layers[l_idx].width = width_f32;
         true
     })
 }
@@ -2450,13 +2496,20 @@ pub fn doc_move_node_and_cascade(
     y: f64,
     publish_mode: u8,
 ) -> Result<String, JsValue> {
+    if !x.is_finite() || !y.is_finite() {
+        return Ok("[]".to_string());
+    }
+    let x = if x == 0.0 { 0.0 } else { x };
+    let y = if y == 0.0 { 0.0 } else { y };
     edit_drawing_and_cascade(handle, glyph_idx, layer_idx, false, publish_mode, |_, g, l_idx| {
-        if let Some(babelfont::Shape::Path(p)) = g.layers[l_idx].shapes.get_mut(shape_idx) {
-            if let Some(n) = p.nodes.get_mut(node_idx) {
-                n.x = x;
-                n.y = y;
-            }
-        }
+        let Some(babelfont::Shape::Path(p)) = g.layers[l_idx].shapes.get_mut(shape_idx) else {
+            return false;
+        };
+        let Some(n) = p.nodes.get_mut(node_idx) else {
+            return false;
+        };
+        n.x = x;
+        n.y = y;
         true
     })
 }
@@ -4239,6 +4292,8 @@ pub fn yrs_doc_apply_update_v1(handle: u32, update: Vec<u8>) -> Result<bool, JsV
     Ok(did_change)
 }
 
+const YRS_SPLIT_TXN_THRESHOLD_BYTES: usize = 128 * 1024;
+
 #[wasm_bindgen]
 pub fn yrs_doc_apply_update_with_integrity(
     handle: u32,
@@ -4248,39 +4303,67 @@ pub fn yrs_doc_apply_update_with_integrity(
     if update.is_empty() {
         return Ok(false);
     }
-    let prepared =
-        counterpunch_core::update_integrity::prepare_update_for_apply(&update, document_id)
-            .map_err(err_to_js)?;
-    // CW-90: Drop raw encoded bytes immediately after preparing the update.
+    counterpunch_core::update_integrity::assert_document_not_broken(document_id)
+        .map_err(err_to_js)?;
+    // CW-256: Validate update structure first (dropping temporary validation tables before
+    // `Update::decode_v1`), bailing out before decoding on clock gap.
+    let validate_res = with_yrs_entry_mut(handle, |entry| {
+        use yrs::Transact;
+        let txn = entry.doc.transact_mut();
+        Ok(
+            counterpunch_core::update_integrity::validate_update_structure_against_txn(
+                &txn,
+                &update,
+                document_id,
+            ),
+        )
+    })?;
+    counterpunch_core::update_integrity::finish_prepared_apply(document_id, validate_res)
+        .map_err(err_to_js)?;
+    if update.len() > YRS_SPLIT_TXN_THRESHOLD_BYTES
+        && SHARED_MEMORY_UNIFIED_MODE.load(Ordering::Relaxed)
+    {
+        crate::clear_unified_pre_compile_caches(false);
+    }
+    let decoded = counterpunch_core::update_integrity::decode_update_v1_for_apply(
+        &update,
+        document_id,
+    )
+    .map_err(err_to_js)?;
+    // CW-90 / CW-256: Drop raw encoded bytes immediately after decoding.
     drop(update);
     let (res, did_change) = apply_yrs_update_in_entry(handle, |txn| {
-        counterpunch_core::update_integrity::apply_prepared_update_in_txn(
-            txn,
-            prepared,
-            document_id,
-        )
+        txn.apply_update(decoded);
+        if let Err(error) =
+            counterpunch_core::update_integrity::assert_no_pending_state(txn, document_id)
+        {
+            return Err(
+                counterpunch_core::update_integrity::PreparedApplyError::PostApplyBroken(error),
+            );
+        }
+        Ok(())
     })?;
     counterpunch_core::update_integrity::finish_prepared_apply(document_id, res)
         .map_err(err_to_js)?;
     Ok(did_change)
 }
 
-/// CW-58 / CW-161: Apply an array of JS `Uint8Array` Yjs updates sequentially,
-/// decoding and immediately dropping each raw `Vec<u8>` buffer before copying the next one,
-/// and committing + reopening the `yrs::TransactionMut` after any large (>128 KiB) update
-/// so `yrs` runs transaction GC between >1 MiB parts.
+/// CW-58 / CW-161 / CW-256: Apply an array of JS `Uint8Array` Yjs updates sequentially,
+/// validating structure before decoding, dropping each raw `Vec<u8>` buffer immediately
+/// after `Update::decode_v1`, and committing + reopening the `yrs::TransactionMut` after
+/// any large (>128 KiB) update so `yrs` runs transaction GC between >1 MiB parts.
 #[wasm_bindgen]
 pub fn yrs_doc_apply_updates_with_integrity(
     handle: u32,
     updates: &js_sys::Array,
     document_id: &str,
 ) -> Result<bool, JsValue> {
-    const SPLIT_TXN_THRESHOLD_BYTES: usize = 128 * 1024;
     if updates.length() == 0 {
         return Ok(false);
     }
     counterpunch_core::update_integrity::assert_document_not_broken(document_id)
         .map_err(err_to_js)?;
+    let mut cleared_pre_compile = false;
     let (outcome, did_change) = with_yrs_entry_mut(handle, |entry| {
         use yrs::{ReadTxn, Transact};
         let mut outcome: Result<
@@ -4300,25 +4383,49 @@ pub fn yrs_doc_apply_updates_with_integrity(
             if buf_len == 0 {
                 continue;
             }
-            let prepared = match counterpunch_core::update_integrity::decode_prepared_update(
+            let active_txn = txn.get_or_insert_with(|| entry.doc.transact_mut());
+            // CW-256: Validate structure before decoding so validation maps and `Update`
+            // never overlap in memory and clock gaps bail out without allocating `Update`.
+            if let Err(e) =
+                counterpunch_core::update_integrity::validate_update_structure_against_txn(
+                    active_txn,
+                    &buf,
+                    document_id,
+                )
+            {
+                outcome = Ok(Err(e));
+                break;
+            }
+            if buf_len > YRS_SPLIT_TXN_THRESHOLD_BYTES
+                && !cleared_pre_compile
+                && SHARED_MEMORY_UNIFIED_MODE.load(Ordering::Relaxed)
+            {
+                // Safe: `clear_unified_pre_compile_caches` only acquires compile-worker
+                // caches sequentially and never touches `YRS_DOC_ARENA`, `DOC_STORE`, or
+                // `BROKEN_DOCUMENTS`.
+                crate::clear_unified_pre_compile_caches(false);
+                cleared_pre_compile = true;
+            }
+            let decoded = match counterpunch_core::update_integrity::decode_update_v1_for_apply(
                 &buf,
                 document_id,
             ) {
-                Ok(p) => p,
+                Ok(u) => u,
                 Err(e) => {
                     outcome = Err(e);
                     break;
                 }
             };
             drop(buf);
-            let active_txn = txn.get_or_insert_with(|| entry.doc.transact_mut());
             let part_before_sv = active_txn.state_vector();
-            if let Err(e) = counterpunch_core::update_integrity::apply_prepared_update_in_txn(
+            active_txn.apply_update(decoded);
+            if let Err(error) = counterpunch_core::update_integrity::assert_no_pending_state(
                 active_txn,
-                prepared,
                 document_id,
             ) {
-                outcome = Ok(Err(e));
+                outcome = Ok(Err(
+                    counterpunch_core::update_integrity::PreparedApplyError::PostApplyBroken(error),
+                ));
                 break;
             }
             if active_txn.state_vector() != part_before_sv || !active_txn.delete_set().is_empty() {
@@ -4326,7 +4433,7 @@ pub fn yrs_doc_apply_updates_with_integrity(
             }
             // CW-161: Commit and reopen the yrs transaction after large (>128 KiB)
             // updates so yrs runs transaction GC between >1 MiB parts.
-            if buf_len > SPLIT_TXN_THRESHOLD_BYTES {
+            if buf_len > YRS_SPLIT_TXN_THRESHOLD_BYTES {
                 txn.take();
             }
         }
@@ -6112,5 +6219,115 @@ mod ct4_yrs_ref_tests {
 
         SHARED_ACTIVE_FONT.store(prev_shared);
         SHARED_MEMORY_UNIFIED_MODE.store(prev_unified, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn cw254_cascade_entry_points_guard_non_finite_neg_zero_and_oob() {
+        let font_json = serde_json::json!({
+            "upm": 1000,
+            "masters": [{"id": "M1", "name": {"dflt": "Regular"}, "location": {}}],
+            "glyphs": [{
+                "name": "a",
+                "category": "Base",
+                "exported": true,
+                "layers": [{
+                    "id": "M1",
+                    "width": 500.0,
+                    "master": {"type": "DefaultForMaster", "master": "M1"},
+                    "shapes": [{
+                        "nodes": [{"x": 10.0, "y": 20.0, "nodetype": "Line", "smooth": false}],
+                        "closed": true
+                    }],
+                    "anchors": [{"name": "top", "x": 30.0, "y": 40.0}]
+                }]
+            }]
+        });
+        let h = doc_open_json(font_json.to_string()).expect("open");
+        let rev0 = doc_revision(h);
+        // Non-finite and OOB must be no-ops (no revision bump).
+        assert_eq!(doc_set_width_and_cascade(h, 0, 0, f64::NAN, 0).unwrap(), "[]");
+        assert_eq!(doc_set_width_and_cascade(h, 0, 0, f64::MAX, 0).unwrap(), "[]");
+        assert_eq!(doc_set_lsb_and_cascade(h, 0, 0, f64::INFINITY, 0).unwrap(), "[]");
+        assert_eq!(doc_set_rsb_and_cascade(h, 0, 0, f64::NEG_INFINITY, 0).unwrap(), "[]");
+        assert_eq!(doc_move_anchor_and_cascade(h, 0, 0, 99, 10.0, 20.0, 0).unwrap(), "[]");
+        assert_eq!(doc_move_anchor_and_cascade(h, 0, 0, 0, f64::NAN, 20.0, 0).unwrap(), "[]");
+        assert_eq!(doc_move_node_and_cascade(h, 0, 0, 99, 0, 10.0, 20.0, 0).unwrap(), "[]");
+        assert_eq!(doc_move_node_and_cascade(h, 0, 0, 0, 99, 10.0, 20.0, 0).unwrap(), "[]");
+        assert_eq!(doc_move_node_and_cascade(h, 0, 0, 0, 0, 10.0, f64::NAN, 0).unwrap(), "[]");
+        assert_eq!(doc_revision(h), rev0);
+
+        // -0.0 must canonicalize to +0.0.
+        let _ = doc_set_width_and_cascade(h, 0, 0, -0.0, 0).unwrap();
+        let _ = doc_move_anchor_and_cascade(h, 0, 0, 0, -0.0, -0.0, 0).unwrap();
+        let _ = doc_move_node_and_cascade(h, 0, 0, 0, 0, -0.0, -0.0, 0).unwrap();
+        with_doc(h, |doc| {
+            let g = doc.glyphs[0].as_typed_arc().unwrap();
+            assert!(g.layers[0].width.is_sign_positive());
+            assert!(g.layers[0].anchors[0].x.is_sign_positive());
+            assert!(g.layers[0].anchors[0].y.is_sign_positive());
+            if let babelfont::Shape::Path(ref p) = g.layers[0].shapes[0] {
+                assert!(p.nodes[0].x.is_sign_positive());
+                assert!(p.nodes[0].y.is_sign_positive());
+            } else {
+                panic!("expected path");
+            }
+        })
+        .unwrap();
+        assert!(doc_close(h));
+    }
+
+    #[test]
+    fn cw255_doc_array_splice_json_materializes_removed_backed_glyphs() {
+        let font_json = serde_json::json!({
+            "upm": 1000,
+            "masters": [{"id": "M1", "name": {"dflt": "Regular"}, "location": {}}],
+            "glyphs": [{
+                "name": "a",
+                "category": "Base",
+                "exported": true,
+                "layers": [{
+                    "id": "M1",
+                    "width": 500.0,
+                    "master": {"type": "DefaultForMaster", "master": "M1"},
+                    "shapes": []
+                }]
+            }]
+        });
+        let doc_h = doc_open_json(font_json.to_string()).unwrap();
+        let yrs_h = yrs_doc_create(Some(255.0), false);
+        with_yrs_doc_str(yrs_h, |ydoc| {
+            let gmap = ydoc.get_or_insert_map("glyph");
+            let mut txn = ydoc.transact_mut();
+            gmap.insert(&mut txn, "name", "a");
+            gmap.insert(&mut txn, "category", "Base");
+            gmap.insert(&mut txn, "exported", true);
+            let layers = gmap.insert(&mut txn, "layers", yrs::MapPrelim::<yrs::Any>::new());
+            let _order = gmap.insert(&mut txn, "layerOrder", yrs::ArrayPrelim::from(vec!["M1"]));
+            let lmap = layers.insert(&mut txn, "M1", yrs::MapPrelim::<yrs::Any>::new());
+            lmap.insert(&mut txn, "id", "M1");
+            lmap.insert(&mut txn, "width", 500.0);
+            let mref = lmap.insert(&mut txn, "master", yrs::MapPrelim::<yrs::Any>::new());
+            mref.insert(&mut txn, "type", "DefaultForMaster");
+            mref.insert(&mut txn, "master", "M1");
+            let lfs = lmap.insert(&mut txn, "format_specific", yrs::MapPrelim::<yrs::Any>::new());
+            for i in 0..=counterpunch_core::ydoc_read::YRS_FS_BACKING_MIN_KEYS {
+                lfs.insert(&mut txn, format!("fuzz.{i}"), format!("v-{i}"));
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(yrs_glyph_doc_to_rust_doc(yrs_h, doc_h, 0).unwrap());
+        assert!(doc_has_yrs_fs_backing(doc_h));
+
+        let removed_json =
+            doc_array_splice_json(doc_h, r#"["glyphs"]"#, 0, 1, "[]".to_string()).unwrap();
+        let removed: serde_json::Value = serde_json::from_str(&removed_json).unwrap();
+        assert_eq!(
+            removed[0]["layers"][0]["format_specific"]["fuzz.0"], "v-0",
+            "CW-255: removed glyph returned by doc_array_splice_json must retain offloaded format_specific"
+        );
+        assert!(!doc_has_yrs_fs_backing(doc_h));
+        assert!(yrs_doc_destroy_without_materialize(yrs_h));
+        assert!(doc_close(doc_h));
     }
 }

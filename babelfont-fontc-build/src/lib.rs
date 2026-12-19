@@ -3263,6 +3263,42 @@ fn get_or_rebuild_font_cache_owned() -> Result<babelfont::Font, JsValue> {
     get_or_rebuild_font_cache().map(Arc::unwrap_or_clone)
 }
 
+/// CW-257: Materialize a compile-facing `babelfont::Font` directly from `SHARED_ACTIVE_FONT`
+/// (when `FONT_CACHE` is `None`), stripping background layers, guides, and non-compile
+/// `format_specific` keys without cloning editor-only metadata.
+fn materialize_for_compile_from_shared() -> Option<babelfont::Font> {
+    let shared_guard = crate::model_bridge::SHARED_ACTIVE_FONT.load();
+    let shared = shared_guard.as_deref()?;
+    if lock_unpoisoned(&FONT_CACHE).is_some() {
+        return None;
+    }
+    let header = shared.header.as_ref();
+    let glyphs_vec: Vec<babelfont::Glyph> = shared
+        .glyphs
+        .iter()
+        .map(|g| clone_glyph_for_compile(g.as_ref(), true))
+        .collect();
+    Some(babelfont::Font {
+        upm: header.upm,
+        version: header.version,
+        axes: header.axes.clone(),
+        cross_axis_mappings: header.cross_axis_mappings.clone(),
+        instances: header.instances.clone(),
+        masters: header.masters.clone(),
+        glyphs: babelfont::GlyphList(glyphs_vec),
+        note: header.note.clone(),
+        date: header.date,
+        names: header.names.clone(),
+        custom_ot_values: header.custom_ot_values.clone(),
+        variation_sequences: header.variation_sequences.clone(),
+        features: header.features.clone(),
+        first_kern_groups: header.first_kern_groups.clone(),
+        second_kern_groups: header.second_kern_groups.clone(),
+        format_specific: clone_font_format_specific_for_compile(&header.format_specific),
+        source: header.source.clone(),
+    })
+}
+
 /// Return the cached subset `Arc<babelfont::Font>` when matching `expected_subset_key`.
 fn get_or_rebuild_subset_font_cache_arc(
     expected_subset_key: &str,
@@ -5099,6 +5135,8 @@ fn validate_feature_source_uncached(options: &CompilationOptions) -> Result<(), 
     let mut validation_font = if uses_glyph_predicates {
         if let Some(arc) = legacy_arc {
             Arc::unwrap_or_clone(arc)
+        } else if let Some(compile_font) = materialize_for_compile_from_shared() {
+            compile_font
         } else {
             get_or_rebuild_font_cache_owned().map_err(as_text)?
         }
@@ -9417,11 +9455,15 @@ pub fn patch_seeded_glyph_shards_into_font_cache(glyph_ids_json: &str) -> Result
         if added_new_glyph || !names_to_remove.is_empty() {
             invalidate_feature_and_closure_caches();
         } else {
-            // Glyph name universe and features are unchanged: always drop the
-            // cached compiled TTF, retain GSUB_CLOSURE_GRAPH_CACHE, and only clear
-            // LAYOUT_CLOSURE_CACHE if a patched glyph's component references changed.
+            // CW-252: Always drop the cached compiled TTF; when `subset_cleared`
+            // (`exported_changed || components_changed || subset_lacks_patched_station`),
+            // also clear subset header + pruned FEA + layout closure caches so
+            // `exported` toggles and station additions never serve stale pruned FEA.
             invalidate_last_compiled_ttf();
-            if components_changed {
+            if subset_cleared {
+                *lock_unpoisoned(&SUBSET_HEADER_CACHE) = None;
+                *lock_unpoisoned(&SUBSET_PRUNED_FEATURES_CACHE) = None;
+                SUBSET_FEATURES_EPOCH.fetch_add(1, Ordering::Relaxed);
                 clear_layout_closure_caches();
             }
         }
@@ -14834,12 +14876,16 @@ fn compile_cached_font_inner(
             }
         }
         _ => {
-            // CW-44 / CW-121(c) / CW-204: Before full-font export, drop transient caches
-            // (preserving preview overlays) so they do not overlap with full-font
-            // `fontc::generate_font` in WASM memory.
+            // CW-44 / CW-121(c) / CW-204 / CW-257: Before full-font export, drop transient
+            // caches (preserving preview overlays) and materialize compile-only fields
+            // directly from `SHARED_ACTIVE_FONT` when available.
             clear_derived_font_caches(false);
             lock_unpoisoned(&DEBUG_FONT_BYTES_CACHE).clear();
-            (get_or_rebuild_font_cache_owned()?, None)
+            let full_font = match materialize_for_compile_from_shared() {
+                Some(f) => f,
+                None => get_or_rebuild_font_cache_owned()?,
+            };
+            (full_font, None)
         }
     };
     // Always bake logical automatic `=+/-=` sidebearing offsets into the
@@ -15090,6 +15136,22 @@ fn get_font_for_source_save() -> Result<Arc<babelfont::Font>, JsValue> {
     get_or_rebuild_font_cache()
 }
 
+/// CW-258: Obtain the source-save font as `Cow::Owned` when `strong_count == 1`
+/// (zero clone in unified mode) or `Cow::Borrowed` otherwise, and pass to `f`.
+fn with_font_for_source_save<R>(
+    f: impl FnOnce(std::borrow::Cow<'_, babelfont::Font>) -> Result<R, JsValue>,
+) -> Result<R, JsValue> {
+    let font_arc;
+    let font_cow = match Arc::try_unwrap(get_font_for_source_save()?) {
+        Ok(owned) => std::borrow::Cow::Owned(owned),
+        Err(arc) => {
+            font_arc = arc;
+            std::borrow::Cow::Borrowed(font_arc.as_ref())
+        }
+    };
+    f(font_cow)
+}
+
 /// Serialize a babelfont JSON string as a Glyphs 3 source file.
 ///
 /// Input: a babelfont JSON string (as produced by `open_font_file`).
@@ -15109,30 +15171,14 @@ const GLYPHS_SAVE_FORMAT_VERSION_KEY: &str = "com.schriftgestalt.Glyphs.saveForm
 /// source file (zero JS→Rust monolithic JSON round-trip).
 #[wasm_bindgen]
 pub fn save_cached_font_as_glyphs() -> Result<String, JsValue> {
-    let font_arc;
-    let font_cow = match Arc::try_unwrap(get_font_for_source_save()?) {
-        Ok(owned) => std::borrow::Cow::Owned(owned),
-        Err(arc) => {
-            font_arc = arc;
-            std::borrow::Cow::Borrowed(font_arc.as_ref())
-        }
-    };
-    font_to_glyphs_string(font_cow, None)
+    with_font_for_source_save(|font_cow| font_to_glyphs_string(font_cow, None))
 }
 
 /// Serialize the worker's complete cached `FONT_CACHE` as a Glyphs source file
 /// in the requested format version (`3` or `4`), without mutating `FONT_CACHE`.
 #[wasm_bindgen]
 pub fn save_cached_font_as_glyphs_with_version(version: u8) -> Result<String, JsValue> {
-    let font_arc;
-    let font_cow = match Arc::try_unwrap(get_font_for_source_save()?) {
-        Ok(owned) => std::borrow::Cow::Owned(owned),
-        Err(arc) => {
-            font_arc = arc;
-            std::borrow::Cow::Borrowed(font_arc.as_ref())
-        }
-    };
-    font_to_glyphs_string(font_cow, Some(version))
+    with_font_for_source_save(|font_cow| font_to_glyphs_string(font_cow, Some(version)))
 }
 
 /// CW-150: Zero-materialize serializer for `SharedUnifiedFont` matching `babelfont::Font`'s
@@ -15508,15 +15554,9 @@ pub fn save_cached_font_source_entries(
     format: &str,
     request_json: &str,
 ) -> Result<String, JsValue> {
-    let font_arc;
-    let font_cow = match Arc::try_unwrap(get_font_for_source_save()?) {
-        Ok(owned) => std::borrow::Cow::Owned(owned),
-        Err(arc) => {
-            font_arc = arc;
-            std::borrow::Cow::Borrowed(font_arc.as_ref())
-        }
-    };
-    save_font_source_entries_for_font(format, font_cow, request_json)
+    with_font_for_source_save(|font_cow| {
+        save_font_source_entries_for_font(format, font_cow, request_json)
+    })
 }
 
 /// The glyphs that changed `.glif` files of a UFO belong to, with every
@@ -36399,6 +36439,115 @@ mod tests {
         assert!(
             epoch_after > epoch_before,
             "CW-244: SUBSET_FEATURES_EPOCH must advance when exported toggles"
+        );
+    }
+
+    #[test]
+    fn cw257_materialize_for_compile_from_shared_strips_bg_guides_and_non_compile_fs() {
+        clear_font_cache();
+        let mut font = babelfont::Font::new();
+        font.upm = 1000;
+        font.format_specific
+            .insert("com.counterpunch.tabs".to_string(), serde_json::json!([]));
+        font.format_specific.insert(
+            "com.schriftgestalt.Glyphs.customParameters".to_string(),
+            serde_json::json!([]),
+        );
+        let mut g = babelfont::Glyph::new("a");
+        g.exported = true;
+        g.format_specific
+            .insert("fuzz.editor_only".to_string(), serde_json::json!("drop-me"));
+        let mut fg = babelfont::Layer::new(500.0);
+        fg.id = Some("M1".to_string());
+        fg.guides.push(babelfont::Guide::default());
+        fg.format_specific
+            .insert("fuzz.layer_only".to_string(), serde_json::json!("drop-me"));
+        fg.format_specific
+            .insert("fip001-boolean".to_string(), serde_json::json!("subtraction"));
+        let mut bg = babelfont::Layer::new(500.0);
+        bg.id = Some("M1-bg".to_string());
+        bg.is_background = true;
+        g.layers.push(fg);
+        g.layers.push(bg);
+        font.glyphs.push(g);
+
+        crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(
+            counterpunch_core::layer::SharedUnifiedFont::from_font(font),
+        )));
+        let materialized = materialize_for_compile_from_shared().expect("materialized");
+        clear_font_cache();
+
+        assert!(!materialized.format_specific.contains_key("com.counterpunch.tabs"));
+        assert!(materialized
+            .format_specific
+            .contains_key("com.schriftgestalt.Glyphs.customParameters"));
+        let mg = materialized.glyphs.get("a").expect("glyph a");
+        assert!(!mg.format_specific.contains_key("fuzz.editor_only"));
+        assert_eq!(mg.layers.len(), 1, "background layer must be stripped");
+        assert!(mg.layers[0].guides.is_empty(), "guides must be stripped");
+        assert!(!mg.layers[0].format_specific.contains_key("fuzz.layer_only"));
+        assert!(mg.layers[0].format_specific.contains_key("fip001-boolean"));
+    }
+
+    #[test]
+    fn cw252_patch_seeded_glyph_shards_exported_toggle_clears_subset_and_pruned_fea_caches() {
+        clear_font_cache();
+        let mut font = babelfont::Font::new();
+        font.upm = 1000;
+        let mut m = babelfont::Master::new("Regular", "M1", Default::default());
+        m.metrics.insert(babelfont::MetricType::Ascender, 800);
+        m.metrics.insert(babelfont::MetricType::Descender, -200);
+        font.masters.push(m);
+        let mut g = babelfont::Glyph::new("a");
+        g.exported = true;
+        let mut l = babelfont::Layer::new(500.0);
+        l.id = Some("M1".to_string());
+        l.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        g.layers.push(l);
+        font.glyphs.push(g);
+
+        let cur_epoch = FONT_CACHE_EPOCH.load(Ordering::Relaxed);
+        *lock_unpoisoned(&FONT_CACHE) = Some(Arc::new(font));
+        FONT_CACHE_BUILT_AT_EPOCH.store(cur_epoch, Ordering::Relaxed);
+
+        let feat_epoch_before = SUBSET_FEATURES_EPOCH.load(Ordering::Relaxed);
+        *lock_unpoisoned(&SUBSET_PRUNED_FEATURES_CACHE) = Some((
+            "a".to_string(),
+            feat_epoch_before,
+            vec!["a".to_string()],
+            Arc::new(babelfont::Features::default()),
+        ));
+
+        // Seed glyph shard "gid-a" with `exported = false` (toggled from `true`).
+        let ydoc = yrs::Doc::with_client_id(252);
+        {
+            let gmap = ydoc.get_or_insert_map("glyph");
+            let mut txn = ydoc.transact_mut();
+            gmap.insert(&mut txn, "name", "a");
+            gmap.insert(&mut txn, "category", "Base");
+            gmap.insert(&mut txn, "exported", false);
+            let layers = gmap.insert(&mut txn, "layers", yrs::MapPrelim::<yrs::Any>::new());
+            let _order = gmap.insert(&mut txn, "layerOrder", yrs::ArrayPrelim::from(vec!["M1"]));
+            let lmap = layers.insert(&mut txn, "M1", yrs::MapPrelim::<yrs::Any>::new());
+            lmap.insert(&mut txn, "id", "M1");
+            lmap.insert(&mut txn, "width", 500.0);
+            let mref = lmap.insert(&mut txn, "master", yrs::MapPrelim::<yrs::Any>::new());
+            mref.insert(&mut txn, "type", "DefaultForMaster");
+            mref.insert(&mut txn, "master", "M1");
+        }
+        lock_unpoisoned(&GLYPH_DOCS).insert("gid-a".to_string(), ydoc);
+
+        patch_seeded_glyph_shards_into_font_cache(r#"["gid-a"]"#).expect("patch ok");
+        let pruned_cleared = lock_unpoisoned(&SUBSET_PRUNED_FEATURES_CACHE).is_none();
+        let header_cleared = lock_unpoisoned(&SUBSET_HEADER_CACHE).is_none();
+        let feat_epoch_after = SUBSET_FEATURES_EPOCH.load(Ordering::Relaxed);
+        clear_font_cache();
+
+        assert!(pruned_cleared, "CW-252: SUBSET_PRUNED_FEATURES_CACHE must be cleared");
+        assert!(header_cleared, "CW-252: SUBSET_HEADER_CACHE must be cleared");
+        assert!(
+            feat_epoch_after > feat_epoch_before,
+            "CW-252: SUBSET_FEATURES_EPOCH must advance on exported toggle"
         );
     }
 }

@@ -485,8 +485,14 @@ impl BatchFontRef {
 }
 
 fn load_batch_font_ref() -> Result<BatchFontRef, JsValue> {
-    if let Some(cached) = crate::lock_unpoisoned(&crate::FONT_CACHE).clone() {
-        return Ok(BatchFontRef::Cached(cached));
+    // CW-253: Only reuse `FONT_CACHE` when its built epoch matches the current epoch;
+    // otherwise fall through to `SHARED_ACTIVE_FONT` (unified mode) or rebuild.
+    if crate::FONT_CACHE_EPOCH.load(std::sync::atomic::Ordering::Relaxed)
+        == crate::FONT_CACHE_BUILT_AT_EPOCH.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        if let Some(cached) = crate::lock_unpoisoned(&crate::FONT_CACHE).clone() {
+            return Ok(BatchFontRef::Cached(cached));
+        }
     }
     if crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE
         .load(std::sync::atomic::Ordering::Relaxed)
@@ -4239,5 +4245,30 @@ mod tests {
             assert_eq!(masters[0]["kerning"]["A:V"], json!(-50));
             assert_eq!(masters[0]["kerning_rtl"]["beh-ar:alef-ar"], json!(-20));
         }
+    }
+
+    #[test]
+    fn cw253_load_batch_font_ref_skips_stale_font_cache_when_epoch_mismatches() {
+        use std::sync::{atomic::Ordering, Arc};
+        crate::clear_font_cache();
+        let prev_unified =
+            crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.swap(true, Ordering::Relaxed);
+        let mut stale_font = babelfont::Font::new();
+        stale_font.upm = 500;
+        let mut fresh_font = babelfont::Font::new();
+        fresh_font.upm = 2048;
+
+        *crate::lock_unpoisoned(&crate::FONT_CACHE) = Some(Arc::new(stale_font));
+        crate::FONT_CACHE_BUILT_AT_EPOCH.store(1, Ordering::Relaxed);
+        crate::FONT_CACHE_EPOCH.store(2, Ordering::Relaxed);
+        crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(
+            counterpunch_core::layer::SharedUnifiedFont::from_font(fresh_font),
+        )));
+
+        let loaded = load_batch_font_ref().expect("should fall through to SHARED_ACTIVE_FONT");
+        let upm = loaded.header().upm;
+        crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.store(prev_unified, Ordering::Relaxed);
+        crate::clear_font_cache();
+        assert_eq!(upm, 2048, "CW-253: stale FONT_CACHE must not be returned when epoch mismatches");
     }
 }

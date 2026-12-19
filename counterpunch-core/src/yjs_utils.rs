@@ -2492,6 +2492,34 @@ impl PreparedUpdate {
     }
 }
 
+/// CW-256: Validate update structure (pending state, clock bounds, references, delete_set)
+/// against `txn` WITHOUT decoding `yrs::Update`, and drop all temporary validation tables
+/// before returning so `Update::decode_v1` never overlaps with validation structures in memory.
+pub fn validate_update_structure_against_txn(
+    txn: &TransactionMut,
+    update: &[u8],
+    document_id: &str,
+) -> Result<(), PreparedApplyError> {
+    assert_no_pending_state(txn, document_id).map_err(PreparedApplyError::PreApply)?;
+    let (client_segments, references, delete_set) =
+        parse_update_structure(update, document_id).map_err(PreparedApplyError::PreApply)?;
+    let local = txn.state_vector();
+    let check = check_structure_against(
+        &client_segments,
+        &references,
+        &delete_set,
+        &local,
+        document_id,
+    );
+    drop((client_segments, references, delete_set));
+    check.map_err(PreparedApplyError::PreApply)
+}
+
+/// CW-256: Decode a V1 Yjs update using the canonical `update_integrity` error formatter.
+pub fn decode_update_v1_for_apply(update: &[u8], document_id: &str) -> Result<Update, String> {
+    Update::decode_v1(update).map_err(|error| decode_error(document_id, error))
+}
+
 /// CW-64: Pure binary parse + decode into `PreparedUpdate` with zero mutex locks.
 pub fn decode_prepared_update(
     update: &[u8],
@@ -2965,6 +2993,36 @@ mod tests {
             assert_complete_glyph_state_v1(&tombstone_state, "glyph:A").is_ok(),
             "CW-212: complete deleted glyph tombstone must pass"
         );
+    }
+
+    #[test]
+    fn cw256_validate_update_structure_against_txn_rejects_clock_gap_before_decode() {
+        use yrs::WriteTxn;
+        let src = doc_with_client(7);
+        let u1 = {
+            let mut txn = src.transact_mut();
+            let m = txn.get_or_insert_map("glyph");
+            m.insert(&mut txn, "k1", "v1");
+            txn.encode_update_v1()
+        };
+        let u2 = {
+            let mut txn = src.transact_mut();
+            let m = txn.get_or_insert_map("glyph");
+            m.insert(&mut txn, "k2", "v2");
+            txn.encode_update_v1()
+        };
+        let dst = doc_with_client(8);
+        let mut txn = dst.transact_mut();
+        // Applying u2 before u1 must fail pre-apply with clock gap without decoding.
+        let err = validate_update_structure_against_txn(&txn, &u2, "glyph:cw256").unwrap_err();
+        assert!(matches!(err, PreparedApplyError::PreApply(ref s) if s.contains(CLOCK_GAP_ERROR)));
+        // Applying u1 first passes structure validation.
+        assert!(validate_update_structure_against_txn(&txn, &u1, "glyph:cw256").is_ok());
+        let decoded = decode_update_v1_for_apply(&u1, "glyph:cw256").unwrap();
+        txn.apply_update(decoded);
+        assert!(assert_no_pending_state(&txn, "glyph:cw256").is_ok());
+        // Now u2 passes structure validation too.
+        assert!(validate_update_structure_against_txn(&txn, &u2, "glyph:cw256").is_ok());
     }
 }
 

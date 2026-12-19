@@ -593,24 +593,25 @@ pub fn round_metric(value: f64) -> f32 {
 
 /// Translate all geometry (paths, components, anchors) horizontally by `dx` without changing `width`.
 pub fn translate_drawing_contents_x(drawing: &mut Layer, dx: f64) {
-    if dx.abs() <= 1e-6 {
+    if !dx.is_finite() || dx.abs() <= 1e-6 {
         return;
     }
+    let canon = |v: f64| if v == 0.0 { 0.0 } else { v };
     for shape in &mut drawing.shapes {
         match shape {
             Shape::Path(path) => {
                 for node in &mut path.nodes {
-                    node.x += dx;
+                    node.x = canon(node.x + dx);
                 }
             }
             Shape::Component(comp) => {
-                comp.transform.translation.0 += dx;
+                comp.transform.translation.0 = canon(comp.transform.translation.0 + dx);
             }
             Shape::FormatSpecific(_) => {}
         }
     }
     for anchor in &mut drawing.anchors {
-        anchor.x += dx;
+        anchor.x = canon(anchor.x + dx);
     }
 }
 
@@ -622,6 +623,9 @@ pub fn apply_direct_lsb_at_y_delta(
     target_lsb: f64,
     offset_y: Option<f64>,
 ) -> Option<f64> {
+    if !target_lsb.is_finite() || offset_y.is_some_and(|y| !y.is_finite()) {
+        return None;
+    }
     let current_lsb = match offset_y {
         Some(y) => match drawing_horizontal_slice_bounds(layer, drawing, y) {
             Some((min_x, _)) => round_metric(min_x) as f64,
@@ -630,11 +634,12 @@ pub fn apply_direct_lsb_at_y_delta(
         None => drawing_lsb(layer, drawing),
     };
     let dx = target_lsb - current_lsb;
-    if dx.abs() <= 1e-6 {
+    if !dx.is_finite() || dx.abs() <= 1e-6 {
         return None;
     }
     translate_drawing_contents_x(drawing, dx);
-    drawing.width = round_metric(drawing.width as f64 + dx);
+    let next_width = round_metric(drawing.width as f64 + dx);
+    drawing.width = if next_width == 0.0 { 0.0 } else { next_width };
     Some(dx)
 }
 
@@ -652,6 +657,9 @@ pub fn apply_direct_rsb_at_y(
     target_rsb: f64,
     offset_y: Option<f64>,
 ) -> bool {
+    if !target_rsb.is_finite() || offset_y.is_some_and(|y| !y.is_finite()) {
+        return false;
+    }
     let dw = match offset_y {
         Some(y) => match drawing_horizontal_slice_bounds(layer, drawing, y) {
             Some((_, max_x)) => {
@@ -668,10 +676,11 @@ pub fn apply_direct_rsb_at_y(
             None => target_rsb - round_metric(drawing.width as f64) as f64,
         },
     };
-    if dw.abs() <= 1e-6 {
+    if !dw.is_finite() || dw.abs() <= 1e-6 {
         return false;
     }
-    drawing.width = round_metric(drawing.width as f64 + dw);
+    let next_width = round_metric(drawing.width as f64 + dw);
+    drawing.width = if next_width == 0.0 { 0.0 } else { next_width };
     true
 }
 
@@ -1273,5 +1282,50 @@ mod cw1_tests {
         assert_eq!(res2["changed"], serde_json::json!(true));
         assert_eq!(res2["axes"][0]["min"], serde_json::json!(-18.0));
         assert_eq!(res2["axes"][0]["max"], serde_json::json!(0.0));
+    }
+
+    #[test]
+    fn cw254_non_finite_metrics_and_translate_are_noops() {
+        let mut font = babelfont::Font::new();
+        let mut g = babelfont::Glyph::new("a");
+        let mut l = babelfont::Layer::new(500.0);
+        l.id = Some("M1".to_string());
+        l.shapes.push(babelfont::Shape::Path(babelfont::Path {
+            nodes: vec![
+                babelfont::Node {
+                    x: 50.0,
+                    y: 0.0,
+                    nodetype: babelfont::NodeType::Line,
+                    smooth: false,
+                    format_specific: Default::default(),
+                    id: None,
+                },
+                babelfont::Node {
+                    x: 450.0,
+                    y: 500.0,
+                    nodetype: babelfont::NodeType::Line,
+                    smooth: false,
+                    format_specific: Default::default(),
+                    id: None,
+                },
+            ],
+            closed: true,
+            format_specific: Default::default(),
+            id: None,
+        }));
+        g.layers.push(l.clone());
+        font.glyphs.push(g);
+        let layer = FontLayer::from_base(std::sync::Arc::new(font));
+
+        translate_drawing_contents_x(&mut l, f64::NAN);
+        translate_drawing_contents_x(&mut l, f64::INFINITY);
+        assert_eq!(l.width, 500.0);
+        assert!(apply_direct_lsb_at_y_delta(&layer, &mut l, f64::NAN, None).is_none());
+        assert!(apply_direct_lsb_at_y_delta(&layer, &mut l, f64::INFINITY, None).is_none());
+        assert!(apply_direct_lsb_at_y_delta(&layer, &mut l, 100.0, Some(f64::NAN)).is_none());
+        assert!(!apply_direct_rsb_at_y(&layer, &mut l, f64::NAN, None));
+        assert!(!apply_direct_rsb_at_y(&layer, &mut l, f64::NEG_INFINITY, None));
+        assert!(!apply_direct_rsb_at_y(&layer, &mut l, 100.0, Some(f64::NAN)));
+        assert_eq!(l.width, 500.0);
     }
 }
