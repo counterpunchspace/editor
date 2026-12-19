@@ -6841,9 +6841,29 @@ export class PatchSyncEngine {
             this._recordAppliedGlyphRevision(glyphId, revision);
         // A catch-up to the room's tail (current feed head or full socket
         // sync) brings every row after the cursor, late older writes included.
-        if (!revision || this._glyphRevisionFeed.get(glyphId) === revision)
+        if (!revision || this._glyphRevisionFeed.get(glyphId) === revision) {
             this._glyphRevisionsAwaitingFetch.delete(glyphId);
-        else this._deleteAwaitingGlyphRevision(glyphId, revision);
+            // CT-127: When a live glyph socket finishes initial sync to the
+            // room tail (`!revision`), any revision for `glyphId` already held
+            // in `_heldGlyphRevisions` waiting on a superseded sibling was
+            // stamped in `font-core` before the socket synced. Record it as
+            // applied so its eventual hold-timeout release does not re-add it
+            // to `_glyphRevisionsAwaitingFetch` while catch-up skips the live
+            // socket.
+            if (!revision && options?.applied !== false) {
+                for (const held of this._heldGlyphRevisions.values()) {
+                    const entry = held.entries.get(glyphId);
+                    if (entry?.revision) {
+                        this._recordAppliedGlyphRevision(
+                            glyphId,
+                            entry.revision
+                        );
+                    }
+                }
+            }
+        } else {
+            this._deleteAwaitingGlyphRevision(glyphId, revision);
+        }
     }
     private _applyReadyGlyphRevisions(
         ready: HeldGlyphRevision[],
