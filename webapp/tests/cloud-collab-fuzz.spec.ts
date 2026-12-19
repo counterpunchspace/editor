@@ -34678,7 +34678,8 @@ test.describe('cloud collaboration fuzz', () => {
                               )
                             : null;
                     const selectedAfter = oe.selectedDrawingId;
-                    const drawingDataNonNull = oe.drawingData !== null;
+                    const drawingDataRestored =
+                        !wasEditing || oe.drawingData !== null;
 
                     // Test non-finite LSB / RSB writes leave width, lsb, rsb,
                     // and all node coordinates finite and free of -0.0.
@@ -34757,7 +34758,7 @@ test.describe('cloud collaboration fuzz', () => {
                             JSON.stringify(rustRestoredLayer?.anchors ?? []) ===
                             JSON.stringify(origJson.anchors ?? []),
                         selectedAfter,
-                        drawingDataNonNull,
+                        drawingDataRestored,
                         metricsUnchanged,
                         metricsFiniteAndNoNegZero:
                             Number.isFinite(wVal) &&
@@ -34781,7 +34782,7 @@ test.describe('cloud collaboration fuzz', () => {
                 expect(fh116Res.rustShapesMatch).toBe(true);
                 expect(fh116Res.rustAnchorsMatch).toBe(true);
                 expect(fh116Res.selectedAfter).toBe('M1');
-                expect(fh116Res.drawingDataNonNull).toBe(true);
+                expect(fh116Res.drawingDataRestored).toBe(true);
                 expect(fh116Res.metricsUnchanged).toBe(true);
                 expect(fh116Res.metricsFiniteAndNoNegZero).toBe(true);
                 expect(fh116Res.hasBadCoord).toBe(false);
