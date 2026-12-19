@@ -39482,10 +39482,17 @@ test.describe('cloud collaboration fuzz', () => {
                                         cancelable: true
                                     })
                                 );
+                                // FH-101b: Read commitKind immediately and pause
+                                // the 500ms debounce timer while awaiting the
+                                // preview compile so 2-wide CPU contention cannot
+                                // auto-commit before `oe.clearState()` discards it.
+                                const kps = oe?.keyboardPreviewCommitState;
+                                const commitKind = kps?.kind ?? null;
+                                if (kps?.kind === 'pending' && kps.timer != null) {
+                                    clearTimeout(kps.timer);
+                                    kps.timer = null;
+                                }
                                 await compiledPromise;
-                                const commitKind =
-                                    oe?.keyboardPreviewCommitState?.kind ??
-                                    null;
                                 const previewOutline = shapeA(
                                     w.fontManager?.editingFont ?? null
                                 );
