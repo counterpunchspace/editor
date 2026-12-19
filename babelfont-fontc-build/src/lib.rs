@@ -12603,7 +12603,7 @@ pub fn dump_layer_state_json(layer_targets_json: &str) -> Result<String, JsValue
 
     // CW-05: snapshot only the matching subset layers under SUBSET_FONT_CACHE
     // and drop the lock before running fallible `serde_json::to_value`.
-    let (has_subset_cache, subset_metadata, raw_subset_layers) = {
+    let (mut has_subset_cache, mut subset_metadata, mut raw_subset_layers) = {
         let subset_lock = lock_unpoisoned(&SUBSET_FONT_CACHE);
         let subset_metadata = subset_lock.as_ref().map(|(subset_key, subset_epoch, _)| {
             serde_json::json!({
@@ -12624,6 +12624,43 @@ pub fn dump_layer_state_json(layer_targets_json: &str) -> Result<String, JsValue
             .collect();
         (subset_lock.is_some(), subset_metadata, layers)
     };
+    // CW-130 / CW-135 unified-mode fallback: in unified mode `SUBSET_FONT_CACHE` is
+    // intentionally dropped after `.take()`, while `SUBSET_HEADER_CACHE` tracks the
+    // active retained subset glyphs backed by `SHARED_ACTIVE_FONT`.
+    if !has_subset_cache {
+        if let Some(shared) = shared_active_arc.as_deref() {
+            let header_info: Option<(String, Vec<SmolStr>)> = {
+                let header_lock = lock_unpoisoned(&SUBSET_HEADER_CACHE);
+                header_lock
+                    .as_ref()
+                    .map(|e| (e.subset_key.clone(), e.retained_glyph_names.clone()))
+            };
+            if let Some((subset_key, retained_names)) = header_info {
+                has_subset_cache = true;
+                subset_metadata = Some(serde_json::json!({
+                    "subsetKey": subset_key,
+                    "subsetEpoch": SUBSET_CACHE_EPOCH.load(Ordering::Relaxed),
+                }));
+                raw_subset_layers = targets
+                    .iter()
+                    .map(|target| {
+                        if !retained_names
+                            .iter()
+                            .any(|n| n.as_str() == target.glyph_name)
+                        {
+                            return None;
+                        }
+                        shared.get_glyph(&target.glyph_name).and_then(|g| {
+                            g.layers
+                                .iter()
+                                .find(|l| l.id.as_deref() == Some(target.layer_id.as_str()))
+                                .cloned()
+                        })
+                    })
+                    .collect();
+            }
+        }
+    }
     let subset_layers: Vec<Option<serde_json::Value>> = raw_subset_layers
         .into_iter()
         .map(|maybe_layer| maybe_layer.and_then(|layer| serde_json::to_value(&layer).ok()))
@@ -12762,12 +12799,12 @@ pub fn dump_worker_cache_state_json() -> Result<String, JsValue> {
         };
 
     let (
-        subset_present,
-        subset_key,
-        subset_epoch,
-        subset_glyph_names,
-        subset_features_raw,
-        subset_font_cache_summary,
+        mut subset_present,
+        mut subset_key,
+        mut subset_epoch,
+        mut subset_glyph_names,
+        mut subset_features_raw,
+        mut subset_font_cache_summary,
     ) = {
         let subset_lock = lock_unpoisoned(&SUBSET_FONT_CACHE);
         match subset_lock.as_ref() {
@@ -12790,6 +12827,37 @@ pub fn dump_worker_cache_state_json() -> Result<String, JsValue> {
             None => (false, None, None, Vec::new(), None, None),
         }
     };
+    // CW-130 / CW-135 unified-mode fallback: report active `SUBSET_HEADER_CACHE`
+    // when `SUBSET_FONT_CACHE` is cold in unified mode (sequential lock, CW-05).
+    if !subset_present {
+        let header_snap: Option<(String, Vec<String>, babelfont::Features)> = {
+            let header_lock = lock_unpoisoned(&SUBSET_HEADER_CACHE);
+            header_lock.as_ref().map(|entry| {
+                let mut names: Vec<String> = entry
+                    .retained_glyph_names
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect();
+                names.sort();
+                names.dedup();
+                (entry.subset_key.clone(), names, (*entry.features).clone())
+            })
+        };
+        if let Some((key, names, features)) = header_snap {
+            let epoch = SUBSET_CACHE_EPOCH.load(Ordering::Relaxed);
+            let summary = serde_json::json!({
+                "key": key,
+                "epoch": epoch,
+                "glyphNames": names,
+            });
+            subset_present = true;
+            subset_key = Some(key);
+            subset_epoch = Some(epoch);
+            subset_glyph_names = names;
+            subset_features_raw = Some(features);
+            subset_font_cache_summary = Some(summary);
+        }
+    }
     let subset_summary = serde_json::json!({
         "present": subset_present,
         "key": subset_key,
@@ -36758,5 +36826,69 @@ mod tests {
         let mg = built.glyphs.get("a").expect("glyph a");
         assert_eq!(mg.layers.len(), 1, "CW-263: background layer must be stripped");
         assert!(!mg.layers[0].format_specific.contains_key("fuzz.editor_only"));
+    }
+
+    #[test]
+    fn unified_mode_dump_state_falls_back_to_subset_header_cache() {
+        clear_font_cache();
+        let mut font = babelfont::Font::new();
+        font.upm = 1000;
+        let mut g = babelfont::Glyph::new("a");
+        g.exported = true;
+        let mut l = babelfont::Layer::new(500.0);
+        l.id = Some("L0".to_string());
+        l.shapes.push(babelfont::Shape::Path(babelfont::Path {
+            nodes: vec![babelfont::Node {
+                x: 10.0,
+                y: 20.0,
+                nodetype: babelfont::NodeType::Line,
+                smooth: false,
+                format_specific: Default::default(),
+                id: None,
+            }],
+            closed: true,
+            format_specific: Default::default(),
+            id: None,
+        }));
+        g.layers.push(l);
+        font.glyphs.push(g);
+
+        crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(
+            counterpunch_core::layer::SharedUnifiedFont::from_font(font),
+        )));
+        *lock_unpoisoned(&SUBSET_FONT_CACHE) = None;
+        *lock_unpoisoned(&SUBSET_HEADER_CACHE) = Some(SubsetHeaderCacheEntry {
+            subset_key: "a".to_string(),
+            features_epoch: SUBSET_FEATURES_EPOCH.load(Ordering::Relaxed),
+            header_revision: 0,
+            features: Arc::new(babelfont::Features::default()),
+            first_kern_groups: Vec::new(),
+            second_kern_groups: Vec::new(),
+            pruned_masters: Vec::new(),
+            retained_glyph_names: vec![SmolStr::new_static("a")],
+            glyph_topology: HashMap::new(),
+            decomposed_component_deps: HashSet::new(),
+        });
+
+        let cache_dump: serde_json::Value =
+            serde_json::from_str(&dump_worker_cache_state_json().unwrap()).unwrap();
+        let layer_dump: serde_json::Value = serde_json::from_str(
+            &dump_layer_state_json(r#"[{"glyphName":"a","layerId":"L0"}]"#).unwrap(),
+        )
+        .unwrap();
+        clear_font_cache();
+
+        assert_eq!(cache_dump["subset"]["present"], serde_json::json!(true));
+        assert_eq!(cache_dump["subset"]["key"], serde_json::json!("a"));
+        assert_eq!(
+            layer_dump["hasSubsetCache"],
+            serde_json::json!(true)
+        );
+        assert_eq!(
+            layer_dump["targets"][0]["subsetLayer"]["shapes"]
+                .as_array()
+                .map(|s| s.len()),
+            Some(1)
+        );
     }
 }

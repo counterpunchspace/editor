@@ -15097,7 +15097,12 @@ export class PatchSyncEngine {
         };
         for (const glyphName of orderedGlyphNames) {
             const glyphId = this._glyphIdByName.get(glyphName);
-            if (glyphId && isCatalogTombstone(liveCatalog, glyphId)) continue;
+            if (
+                this._isApplyingRemote &&
+                glyphId &&
+                isCatalogTombstone(liveCatalog, glyphId)
+            )
+                continue;
             const existingGlyph = needsExistingScan
                 ? findExistingGlyph(glyphName, glyphId)
                 : undefined;
@@ -15371,18 +15376,43 @@ export class PatchSyncEngine {
             this._dropTombstonedGlyphsMissingFromOrder();
             this._dropDeletedGlyphNamesFromIndex();
             const aliasedNames = this._aliasResidentGlyphNamesFromCatalog();
-            for (const aliasedName of aliasedNames) {
-                const aliasedId = this._glyphIdByName.get(aliasedName);
+            const namesToMaterialize = new Set<string>(aliasedNames);
+            const liveCatalog = catalogFromCoreJson(fontRecord)?.glyphCatalog;
+            if (liveCatalog && Array.isArray(fontRecord.glyphs)) {
+                const modeledIds = new Set<string>();
+                for (const g of fontRecord.glyphs as Array<
+                    Record<string, unknown>
+                >) {
+                    if (typeof g?.id === 'string' && g.id) modeledIds.add(g.id);
+                }
+                for (const [name, id] of this._glyphIdByName) {
+                    if (
+                        !modeledIds.has(id) &&
+                        !isCatalogTombstone(liveCatalog, id)
+                    ) {
+                        const shard = this._glyphShards.get(id);
+                        if (
+                            shard &&
+                            (shard.kind === 'dormant' ||
+                                shard.doc.getMap('glyph').size > 0)
+                        ) {
+                            namesToMaterialize.add(name);
+                        }
+                    }
+                }
+            }
+            for (const materializeName of namesToMaterialize) {
+                const materializeId = this._glyphIdByName.get(materializeName);
                 const existingGlyph = Array.isArray(fontRecord.glyphs)
                     ? (
                           fontRecord.glyphs as Array<Record<string, unknown>>
-                      ).find((g) => g?.name === aliasedName)
+                      ).find((g) => g?.name === materializeName)
                     : undefined;
                 if (
-                    aliasedId &&
-                    (!existingGlyph || existingGlyph.id !== aliasedId)
+                    materializeId &&
+                    (!existingGlyph || existingGlyph.id !== materializeId)
                 )
-                    this._patchGlyphFromYDoc(aliasedName);
+                    this._patchGlyphFromYDoc(materializeName);
             }
             // Checkpoint and live font-core applies both land here. The
             // committed-change listener misses a catalog that arrived as a

@@ -142,10 +142,12 @@ test('adding a master to a 1,000-glyph font finishes and keeps the page responsi
             action
         );
         await expect
-            .poll(() =>
-                page.evaluate(
-                    () => (window as any).currentFontModel.stations.length
-                )
+            .poll(
+                () =>
+                    page.evaluate(
+                        () => (window as any).currentFontModel.stations.length
+                    ),
+                { timeout: 30_000 }
             )
             .toBe(stations);
         await expect

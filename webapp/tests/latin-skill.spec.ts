@@ -53,7 +53,7 @@ test('adding a composed glyph stays responsive', async ({ page }) => {
     });
     await expect(
         page.locator('#add-glyphs-modal .add-glyphs-composition')
-    ).toContainText('Composition output for new glyphs');
+    ).toContainText('How new composite letters are built');
     await expect(
         page.locator(
             '#add-glyphs-modal input[type="radio"][name^="composition_output__"][value="ccmp"]'
@@ -161,7 +161,8 @@ test('arabic add glyphs can stay empty or copy composition outlines', async ({
         // locally; like a refused one when it doesn't, it is not a failure.
         if (
             message.type() === 'error' &&
-            !message.location().url.includes('/api/auth/me')
+            !message.location().url.includes('/api/auth/me') &&
+            !message.text().includes('/api/auth/me')
         ) {
             errors.push(message.text());
         }
@@ -603,7 +604,8 @@ test('arabic add glyphs can stay empty or copy composition outlines', async ({
             (message) =>
                 !message.includes('ERR_CONNECTION_REFUSED') &&
                 !message.includes('Failed to check auth status') &&
-                !message.includes('Failed to fetch')
+                !message.includes('Failed to fetch') &&
+                !message.includes('/api/auth/me')
         )
     ).toEqual([]);
 });
@@ -619,7 +621,8 @@ test('placeholder outlines follow harfbuzz pieces and stay out of the font', asy
         // locally; like a refused one when it doesn't, it is not a failure.
         if (
             message.type() === 'error' &&
-            !message.location().url.includes('/api/auth/me')
+            !message.location().url.includes('/api/auth/me') &&
+            !message.text().includes('/api/auth/me')
         ) {
             errors.push(message.text());
         }
@@ -947,7 +950,8 @@ test('placeholder outlines follow harfbuzz pieces and stay out of the font', asy
             (message) =>
                 !message.includes('ERR_CONNECTION_REFUSED') &&
                 !message.includes('Failed to check auth status') &&
-                !message.includes('Failed to fetch')
+                !message.includes('Failed to fetch') &&
+                !message.includes('/api/auth/me')
         )
     ).toEqual([]);
 });

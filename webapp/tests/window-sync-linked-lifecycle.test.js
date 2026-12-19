@@ -599,4 +599,164 @@ describe('linked-window packets for a document not loaded here', () => {
             linked.destroy();
         }
     });
+
+    it('CT-133b: linked window local undo -> catalog tombstone -> local redo resurrects duplicated glyphs cleanly', () => {
+        const { PatchSyncEngine } = require('../js/patch-sync-engine');
+        const fontData = {
+            upm: 1000,
+            axes: [],
+            masters: [
+                {
+                    id: 'M1',
+                    name: { dflt: 'Regular' },
+                    location: {},
+                    kerning: {}
+                }
+            ],
+            instances: [],
+            glyphs: [
+                {
+                    id: 'g-base',
+                    name: 'a',
+                    codepoints: [97],
+                    layers: [
+                        {
+                            id: 'M1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 500,
+                            shapes: []
+                        }
+                    ]
+                }
+            ],
+            glyphCatalog: {
+                'g-base': { glyphId: 'g-base', name: 'a', codepoints: [97] }
+            },
+            features: { features: [], prefixes: {}, classes: {} }
+        };
+
+        const main = new PatchSyncEngine('main-ct133b');
+        main.initFromJson(JSON.parse(JSON.stringify(fontData)));
+        const linked = new PatchSyncEngine('linked-ct133b');
+        linked.applyDocumentSetState(main.encodeDocumentSet());
+
+        const mainRelayed = [];
+        main.onLocalUpdate((update, message, _entries, docId) => {
+            mainRelayed.push({ update, message, docId });
+        });
+
+        try {
+            // 1. Linked window duplicates/adds a glyph in a local transaction.
+            const dupGlyph = {
+                id: 'g-dup',
+                name: 'fuzz.renamed.001',
+                category: 'Base',
+                exported: true,
+                codepoints: [],
+                layers: [
+                    {
+                        id: 'M1',
+                        master: { type: 'DefaultForMaster', master: 'M1' },
+                        width: 500,
+                        shapes: []
+                    }
+                ]
+            };
+            linked.beginTransaction('Duplicate glyphs', null, {
+                compileChangeSource: 'test',
+                compileEditType: null
+            });
+            linked.getDocView().glyphs.push(dupGlyph);
+            linked.recordAdd(['glyphs', 'fuzz.renamed.001'], dupGlyph);
+            linked.recordChange(
+                [],
+                'glyphOrder',
+                ['a'],
+                ['a', 'fuzz.renamed.001']
+            );
+            linked.endTransaction();
+            expect(linked.getDocView().glyphs.map((g) => g.name)).toEqual([
+                'a',
+                'fuzz.renamed.001'
+            ]);
+
+            // 2. Linked window undoes the duplicate locally.
+            expect(linked.undo()).not.toBeNull();
+            expect(linked.getDocView().glyphs.map((g) => g.name)).toEqual([
+                'a'
+            ]);
+
+            // 3. Main publishes catalog tombstone for g-dup -> relayed to linked.
+            mainRelayed.length = 0;
+            main.syncCloudOwnedProjection({
+                glyphCatalog: {
+                    'g-base': {
+                        glyphId: 'g-base',
+                        name: 'a',
+                        codepoints: [97]
+                    },
+                    'g-dup': {
+                        glyphId: 'g-dup',
+                        name: 'fuzz.renamed.001',
+                        codepoints: [],
+                        deleted: true
+                    }
+                },
+                codepointIndex: { 97: ['g-base'] }
+            });
+            for (const packet of mainRelayed) {
+                linked.applyRemoteUpdate(
+                    packet.update,
+                    undefined,
+                    packet.message ? [packet.message] : undefined,
+                    packet.docId
+                );
+            }
+            expect(linked.getDocView().glyphs.map((g) => g.name)).toEqual([
+                'a'
+            ]);
+
+            // 4. Linked window redoes the duplicate BEFORE main updates catalog
+            // back to deleted:false. Linked must immediately resurrect g-dup!
+            expect(linked.redo()).not.toBeNull();
+            expect(linked.getDocView().glyphs.map((g) => g.name)).toEqual([
+                'a',
+                'fuzz.renamed.001'
+            ]);
+
+            // 5. Main updates catalog to deleted:false -> linked stays intact.
+            mainRelayed.length = 0;
+            main.syncCloudOwnedProjection({
+                glyphCatalog: {
+                    'g-base': {
+                        glyphId: 'g-base',
+                        name: 'a',
+                        codepoints: [97]
+                    },
+                    'g-dup': {
+                        glyphId: 'g-dup',
+                        name: 'fuzz.renamed.001',
+                        codepoints: [],
+                        deleted: false
+                    }
+                },
+                codepointIndex: { 97: ['g-base'] }
+            });
+            for (const packet of mainRelayed) {
+                linked.applyRemoteUpdate(
+                    packet.update,
+                    undefined,
+                    packet.message ? [packet.message] : undefined,
+                    packet.docId
+                );
+            }
+            expect(linked.getDocView().glyphs.map((g) => g.name)).toEqual([
+                'a',
+                'fuzz.renamed.001'
+            ]);
+        } finally {
+            main.destroy();
+            linked.destroy();
+        }
+    });
 });
