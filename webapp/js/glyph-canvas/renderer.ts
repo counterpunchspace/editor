@@ -2864,16 +2864,42 @@ export class GlyphCanvasRenderer {
         this.ctx.save();
         if (isPreview) this.ctx.globalAlpha = 0.72;
 
-        // Triplet bar spanning left <-> right outer pen handles
+        // Triplet bar spanning left <-> right outer pen handles (V/L-bracket for corner miters)
         this.ctx.save();
         this.ctx.beginPath();
-        this.ctx.moveTo(h.lx, h.ly);
-        this.ctx.lineTo(h.rx, h.ry);
+        if (h.isCorner) {
+            this.ctx.moveTo(h.lx, h.ly);
+            this.ctx.lineTo(h.cx, h.cy);
+            this.ctx.lineTo(h.rx, h.ry);
+        } else {
+            this.ctx.moveTo(h.lx, h.ly);
+            this.ctx.lineTo(h.rx, h.ry);
+        }
         this.ctx.strokeStyle = isActive ? accent : mutedStroke;
         this.ctx.lineWidth = (isActive ? 1.35 : 1) * invScale;
         this.ctx.setLineDash([3 * invScale, 2 * invScale]);
         this.ctx.stroke();
         this.ctx.restore();
+
+        // Solid cut-edge bar across Q1..Q2 when a corner pen point has Cut enabled
+        if (
+            h.isCorner &&
+            h.cornerCut &&
+            typeof h.cutQ1x === 'number' &&
+            typeof h.cutQ1y === 'number' &&
+            typeof h.cutQ2x === 'number' &&
+            typeof h.cutQ2y === 'number'
+        ) {
+            this.ctx.save();
+            this.ctx.beginPath();
+            this.ctx.moveTo(h.cutQ1x, h.cutQ1y);
+            this.ctx.lineTo(h.cutQ2x, h.cutQ2y);
+            this.ctx.strokeStyle = isActive ? accent : mutedStroke;
+            this.ctx.lineWidth = (isActive ? 2.2 : 1.5) * invScale;
+            this.ctx.lineCap = 'round';
+            this.ctx.stroke();
+            this.ctx.restore();
+        }
 
         // Center point ring/dot on skeleton
         const centerHot = hotPart === 'center' || isSelected;

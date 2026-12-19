@@ -9526,6 +9526,35 @@ class GlyphCanvas {
                     'out'
                 )
             );
+            if (tensionState.hasCorner) {
+                const cutSep = createCanvasEl('span', 'glyph-path-stroke-sep');
+                row.appendChild(cutSep);
+                const cutWrap = createCanvasEl(
+                    'label',
+                    'glyph-path-stroke-num'
+                );
+                cutWrap.style.cursor = 'pointer';
+                cutWrap.title =
+                    'Slice off the sharp outer corner with a flat cut edge (or double-click the outer corner diamond)';
+                const cutCb = document.createElement('input');
+                cutCb.type = 'checkbox';
+                cutCb.checked = tensionState.cornerCut === true;
+                cutCb.indeterminate = tensionState.cornerCut === null;
+                cutCb.addEventListener('change', () => {
+                    void this.outlineEditor.setSelectedPenPointCornerCut(
+                        cutCb.checked
+                    );
+                    this.canvas?.focus();
+                });
+                const cutLbl = createCanvasEl(
+                    'span',
+                    'glyph-path-stroke-num-label',
+                    'Cut'
+                );
+                cutWrap.appendChild(cutCb);
+                cutWrap.appendChild(cutLbl);
+                row.appendChild(cutWrap);
+            }
         }
 
         cell.appendChild(row);

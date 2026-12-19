@@ -50,6 +50,16 @@ pub struct PenPointInput {
     pub left_width: f64,
     pub right_width: f64,
     #[serde(default)]
+    pub left_width_in: Option<f64>,
+    #[serde(default)]
+    pub right_width_in: Option<f64>,
+    #[serde(default)]
+    pub corner_cut: bool,
+    #[serde(default)]
+    pub cut_depth: Option<f64>,
+    #[serde(default)]
+    pub cut_angle_deg: Option<f64>,
+    #[serde(default)]
     pub angle_deg: f64,
     #[serde(default = "default_pen_tension")]
     pub tension_in: f64,
@@ -109,11 +119,26 @@ pub struct PenEvaluatedHandle {
     pub ry: f64,
     pub left_width: f64,
     pub right_width: f64,
+    pub left_width_in: f64,
+    pub right_width_in: f64,
+    pub is_corner: bool,
+    pub corner_cut: bool,
+    pub outer_is_left: bool,
+    pub cut_depth: f64,
+    pub cut_angle_deg: f64,
+    pub cut_q1x: f64,
+    pub cut_q1y: f64,
+    pub cut_q2x: f64,
+    pub cut_q2y: f64,
+    pub bis_x: f64,
+    pub bis_y: f64,
     pub angle_deg: f64,
     pub tension_in: f64,
     pub tension_out: f64,
     pub nx: f64,
     pub ny: f64,
+    pub n_in_x: f64,
+    pub n_in_y: f64,
     pub tx: f64,
     pub ty: f64,
 }
@@ -1105,14 +1130,96 @@ fn evaluate_handle_at(
         ry: r.y,
         left_width: left_width.max(0.0),
         right_width: right_width.max(0.0),
+        left_width_in: left_width.max(0.0),
+        right_width_in: right_width.max(0.0),
+        is_corner: false,
+        corner_cut: false,
+        outer_is_left: false,
+        cut_depth: 0.0,
+        cut_angle_deg: 0.0,
+        cut_q1x: c.x,
+        cut_q1y: c.y,
+        cut_q2x: c.x,
+        cut_q2y: c.y,
+        bis_x: normal.x,
+        bis_y: normal.y,
         angle_deg: clamped_deg,
         tension_in: tension_in.clamp(MIN_PEN_TENSION, MAX_PEN_TENSION),
         tension_out: tension_out.clamp(MIN_PEN_TENSION, MAX_PEN_TENSION),
         nx: normal.x,
         ny: normal.y,
+        n_in_x: normal.x,
+        n_in_y: normal.y,
         tx: tan.x,
         ty: tan.y,
     })
+}
+
+const CORNER_MITER_LIMIT: f64 = 2.2;
+
+#[derive(Debug, Clone, Copy)]
+struct CornerMiterInfo {
+    in_l: Point,
+    out_l: Point,
+    in_r: Point,
+    out_r: Point,
+    handle_l: Point,
+    handle_r: Point,
+    lw_in: f64,
+    rw_in: f64,
+    lw_out: f64,
+    rw_out: f64,
+    n_in: Vec2,
+    n_out: Vec2,
+    corner_cut: bool,
+    outer_is_left: bool,
+    cut_depth: f64,
+    cut_angle_deg: f64,
+    q1: Point,
+    q2: Point,
+    bis_out: Vec2,
+}
+
+fn line_intersect_pt(p1: Point, d1: Vec2, p2: Point, d2: Vec2) -> Point {
+    let det = d1.x * d2.y - d1.y * d2.x;
+    if det.abs() < 1e-6 {
+        return p1.lerp(p2, 0.5);
+    }
+    let rhs = p2 - p1;
+    let u = (rhs.x * d2.y - rhs.y * d2.x) / det;
+    p1 + d1 * u
+}
+
+/// Intersect incoming edge `(c + n_in*side*w_in) + u*t_in` with outgoing edge
+/// `(c + n_out*side*w_out) + v*t_out`, clamped smoothly along the miter ray at
+/// `CORNER_MITER_LIMIT * max(w_in, w_out)` so acute tips (`A`, `M`, `N`, `V`, `W`, `Z`)
+/// never shoot out or twist into bow-ties, with zero extra nodes (100% VF compatible).
+fn compute_corner_miter_point(
+    c: Point,
+    t_in: Vec2,
+    t_out: Vec2,
+    w_in: f64,
+    w_out: f64,
+    side_sign: f64,
+) -> Point {
+    let n_in = Vec2::new(-t_in.y, t_in.x) * side_sign;
+    let n_out = Vec2::new(-t_out.y, t_out.x) * side_sign;
+    let p_in = c + n_in * w_in.max(0.0);
+    let p_out = c + n_out * w_out.max(0.0);
+    let det = t_in.x * t_out.y - t_in.y * t_out.x;
+    if det.abs() < 1e-6 {
+        return p_in.lerp(p_out, 0.5);
+    }
+    let rhs = p_out - p_in;
+    let u = (rhs.x * t_out.y - rhs.y * t_out.x) / det;
+    let mut m = p_in + t_in * u;
+    let max_dist = CORNER_MITER_LIMIT * w_in.max(w_out).max(1.0);
+    let dv = m - c;
+    let dist = dv.hypot();
+    if dist > max_dist {
+        m = c + dv * (max_dist / dist);
+    }
+    m
 }
 
 /// Intersect ray `origin + d * dir` (`d >= 0`) with a single `CubicBez`,
@@ -1232,9 +1339,162 @@ pub fn evaluate_pen_path(input: &PenEvalInput) -> PenEvalOutput {
         input.default_width,
     );
 
+    // Precompute Corner Miter intersections for every non-smooth, non-collinear interior join.
+    // Join `j` connects `segs[j]` (end) -> `segs[(j + 1) % m]` (start).
+    let m_segs = segs.len();
+    let num_joins = if input.closed {
+        m_segs
+    } else {
+        m_segs.saturating_sub(1)
+    };
+    let mut corner_miters: Vec<Option<CornerMiterInfo>> = vec![None; num_joins];
+    for j in 0..num_joins {
+        if end_smooth[j] {
+            continue;
+        }
+        let next_idx = (j + 1) % m_segs;
+        let t_in = seg_unit_tangent(&segs[j], 1.0);
+        let t_out = seg_unit_tangent(&segs[next_idx], 0.0);
+        let cross = (t_in.x * t_out.y - t_in.y * t_out.x).abs();
+        if cross <= 0.14 {
+            continue;
+        }
+        let c = segs[next_idx].start();
+        let explicit = node_pen_points.iter().find(|p| {
+            let tc = p.t.clamp(0.0, 1.0);
+            (p.segment_index == next_idx && tc <= 1e-4)
+                || (p.segment_index == j && tc >= 1.0 - 1e-4)
+        });
+        let (lw_out, rw_out, lw_in, rw_in, corner_cut, cut_depth_raw, cut_angle_opt) =
+            if let Some(p) = explicit {
+                let lo = p.left_width.max(0.0);
+                let ro = p.right_width.max(0.0);
+                let li = p.left_width_in.unwrap_or(lo).max(0.0);
+                let ri = p.right_width_in.unwrap_or(ro).max(0.0);
+                (lo, ro, li, ri, p.corner_cut, p.cut_depth.unwrap_or(0.0), p.cut_angle_deg)
+            } else {
+                let st = profile.eval_sample(seg_starts[next_idx]);
+                (st.left_width, st.right_width, st.left_width, st.right_width, false, 0.0, None)
+            };
+        let n_in = Vec2::new(-t_in.y, t_in.x);
+        let n_out = Vec2::new(-t_out.y, t_out.x);
+        let m_l = compute_corner_miter_point(c, t_in, t_out, lw_in, lw_out, 1.0);
+        let m_r = compute_corner_miter_point(c, t_in, t_out, rw_in, rw_out, -1.0);
+
+        let det = t_in.x * t_out.y - t_in.y * t_out.x;
+        let outer_is_left = det < 0.0;
+        let outer_side = if outer_is_left { 1.0 } else { -1.0 };
+        let (w_in_o, w_out_o) = if outer_is_left {
+            (lw_in, lw_out)
+        } else {
+            (rw_in, rw_out)
+        };
+        // Unclamped miter point on the outer side for exact bisector direction & max cut depth
+        let p_in_o = c + n_in * (outer_side * w_in_o);
+        let p_out_o = c + n_out * (outer_side * w_out_o);
+        let m_outer_unclamped = line_intersect_pt(p_in_o, t_in, p_out_o, t_out);
+        let bis_raw = m_outer_unclamped - c;
+        let miter_dist = bis_raw.hypot();
+        let bis_out = if miter_dist > 1e-6 {
+            bis_raw / miter_dist
+        } else {
+            n_out * outer_side
+        };
+
+        // Default world-space cut angle: 0° (horizontal) for up/down corners (V/W/A/M/N),
+        // 90° (vertical) for left/right corners (Z).
+        let default_world_angle = if bis_out.y.abs() >= bis_out.x.abs() {
+            0.0
+        } else {
+            90.0
+        };
+
+        let (in_l, out_l, in_r, out_r, handle_l, handle_r, eff_depth, eff_angle, q1, q2, cut_axis_n) =
+            if corner_cut {
+                let w_max = w_in_o.max(w_out_o).max(1.0);
+                let mut ang = cut_angle_opt.unwrap_or(default_world_angle);
+                // Normalize absolute glyph-space angle into (-90, 90]
+                while ang > 90.0 {
+                    ang -= 180.0;
+                }
+                while ang <= -90.0 {
+                    ang += 180.0;
+                }
+                let rad = ang.to_radians();
+                let cut_dir = Vec2::new(rad.cos(), rad.sin());
+                let raw_n = Vec2::new(-cut_dir.y, cut_dir.x);
+                let cut_n = if raw_n.dot(bis_out) >= 0.0 {
+                    raw_n
+                } else {
+                    -raw_n
+                };
+                let max_depth = (m_outer_unclamped - c).dot(cut_n).max(0.0);
+                let depth = cut_depth_raw.clamp(-0.5 * w_max, max_depth);
+                let cut_center = c + cut_n * depth;
+                let mut q1 = line_intersect_pt(p_in_o, t_in, cut_center, cut_dir);
+                let mut q2 = line_intersect_pt(p_out_o, t_out, cut_center, cut_dir);
+                // Guard against pathological cut angles flipping Q1/Q2 past the miter spike
+                let max_span = 3.0 * w_max;
+                if (q1 - cut_center).hypot() > max_span || (q2 - cut_center).hypot() > max_span {
+                    q1 = m_outer_unclamped;
+                    q2 = m_outer_unclamped;
+                }
+                let mid = q1.midpoint(q2);
+                if outer_is_left {
+                    (q1, q2, m_r, m_r, mid, m_r, depth, ang, q1, q2, cut_n)
+                } else {
+                    (m_l, m_l, q1, q2, m_l, mid, depth, ang, q1, q2, cut_n)
+                }
+            } else {
+                (m_l, m_l, m_r, m_r, m_l, m_r, 0.0, default_world_angle, m_outer_unclamped, m_outer_unclamped, bis_out)
+            };
+
+        corner_miters[j] = Some(CornerMiterInfo {
+            in_l,
+            out_l,
+            in_r,
+            out_r,
+            handle_l,
+            handle_r,
+            lw_in,
+            rw_in,
+            lw_out,
+            rw_out,
+            n_in,
+            n_out,
+            corner_cut,
+            outer_is_left,
+            cut_depth: eff_depth,
+            cut_angle_deg: eff_angle,
+            q1,
+            q2,
+            bis_out: cut_axis_n,
+        });
+    }
+
+    let join_for_node = |seg_idx: usize, tc: f64| -> Option<usize> {
+        if tc <= 1e-4 {
+            if seg_idx > 0 {
+                Some(seg_idx - 1)
+            } else if input.closed && num_joins > 0 {
+                Some(num_joins - 1)
+            } else {
+                None
+            }
+        } else if tc >= 1.0 - 1e-4 {
+            if seg_idx < num_joins {
+                Some(seg_idx)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
     let mut handles = Vec::with_capacity(node_pen_points.len());
     for p in &node_pen_points {
-        if let Some(h) = evaluate_handle_at(
+        if let Some(mut h) = evaluate_handle_at(
             p.id.clone(),
             p.segment_index,
             p.t,
@@ -1245,6 +1505,33 @@ pub fn evaluate_pen_path(input: &PenEvalInput) -> PenEvalOutput {
             p.tension_out,
             &segs,
         ) {
+            if let Some(j) = join_for_node(p.segment_index, p.t.clamp(0.0, 1.0)) {
+                if let Some(cm) = corner_miters[j] {
+                    h.is_corner = true;
+                    h.corner_cut = cm.corner_cut;
+                    h.outer_is_left = cm.outer_is_left;
+                    h.cut_depth = cm.cut_depth;
+                    h.cut_angle_deg = cm.cut_angle_deg;
+                    h.cut_q1x = cm.q1.x;
+                    h.cut_q1y = cm.q1.y;
+                    h.cut_q2x = cm.q2.x;
+                    h.cut_q2y = cm.q2.y;
+                    h.bis_x = cm.bis_out.x;
+                    h.bis_y = cm.bis_out.y;
+                    h.lx = cm.handle_l.x;
+                    h.ly = cm.handle_l.y;
+                    h.rx = cm.handle_r.x;
+                    h.ry = cm.handle_r.y;
+                    h.left_width = cm.lw_out;
+                    h.right_width = cm.rw_out;
+                    h.left_width_in = cm.lw_in;
+                    h.right_width_in = cm.rw_in;
+                    h.nx = cm.n_out.x;
+                    h.ny = cm.n_out.y;
+                    h.n_in_x = cm.n_in.x;
+                    h.n_in_y = cm.n_in.y;
+                }
+            }
             handles.push(h);
         }
     }
@@ -1300,10 +1587,18 @@ pub fn evaluate_pen_path(input: &PenEvalInput) -> PenEvalOutput {
 
         let p0 = seg.start();
         let p3 = seg.end();
-        let l0 = p0 + d0 * st0.left_width;
-        let l3 = p3 + d1 * st1.left_width;
-        let r0 = p0 - d0 * st0.right_width;
-        let r3 = p3 - d1 * st1.right_width;
+        let start_miter = join_for_node(seg_idx, 0.0).and_then(|j| corner_miters[j]);
+        let end_miter = join_for_node(seg_idx, 1.0).and_then(|j| corner_miters[j]);
+        let (l0, r0) = if let Some(cm) = start_miter {
+            (cm.out_l, cm.out_r)
+        } else {
+            (p0 + d0 * st0.left_width, p0 - d0 * st0.right_width)
+        };
+        let (l3, r3) = if let Some(cm) = end_miter {
+            (cm.in_l, cm.in_r)
+        } else {
+            (p3 + d1 * st1.left_width, p3 - d1 * st1.right_width)
+        };
 
         // Pure rectangle copy/paste mapping: open terminal ends map freely into `(q0, q3)`
         // via `(hx*sx, hy*sy)`; interior nodes stay strictly locked to skeleton angles.
@@ -1822,7 +2117,7 @@ mod tests {
                     segment_index: 0,
                     t: 0.0,
                     left_width: 40.0,
-                    right_width: 40.0,
+                    right_width: 40.0, left_width_in: None, right_width_in: None, corner_cut: false, cut_depth: None, cut_angle_deg: None,
                     angle_deg: 0.0, tension_in: 1.0, tension_out: 1.0, last_pos: None,
                 },
                 PenPointInput {
@@ -1830,7 +2125,7 @@ mod tests {
                     segment_index: 0,
                     t: 1.0,
                     left_width: 40.0,
-                    right_width: 40.0,
+                    right_width: 40.0, left_width_in: None, right_width_in: None, corner_cut: false, cut_depth: None, cut_angle_deg: None,
                     angle_deg: 0.0, tension_in: 1.0, tension_out: 1.0, last_pos: None,
                 },
             ],
@@ -1894,9 +2189,9 @@ mod tests {
             closed: false,
             default_width: 80.0,
             pen_points: vec![
-                PenPointInput { id: "p0".into(), segment_index: 0, t: 0.0, left_width: 20.0, right_width: 20.0, angle_deg: 0.0 , tension_in: 1.0, tension_out: 1.0, last_pos: None},
-                PenPointInput { id: "p1".into(), segment_index: 1, t: 0.0, left_width: 50.0, right_width: 50.0, angle_deg: -35.0 , tension_in: 1.0, tension_out: 1.0, last_pos: None},
-                PenPointInput { id: "p2".into(), segment_index: 1, t: 1.0, left_width: 30.0, right_width: 30.0, angle_deg: 15.0 , tension_in: 1.0, tension_out: 1.0, last_pos: None},
+                PenPointInput { id: "p0".into(), segment_index: 0, t: 0.0, left_width: 20.0, right_width: 20.0, left_width_in: None, right_width_in: None, corner_cut: false, cut_depth: None, cut_angle_deg: None, angle_deg: 0.0 , tension_in: 1.0, tension_out: 1.0, last_pos: None},
+                PenPointInput { id: "p1".into(), segment_index: 1, t: 0.0, left_width: 50.0, right_width: 50.0, left_width_in: None, right_width_in: None, corner_cut: false, cut_depth: None, cut_angle_deg: None, angle_deg: -35.0 , tension_in: 1.0, tension_out: 1.0, last_pos: None},
+                PenPointInput { id: "p2".into(), segment_index: 1, t: 1.0, left_width: 30.0, right_width: 30.0, left_width_in: None, right_width_in: None, corner_cut: false, cut_depth: None, cut_angle_deg: None, angle_deg: 15.0 , tension_in: 1.0, tension_out: 1.0, last_pos: None},
             ],
             preview_query: None,
         });
@@ -1949,7 +2244,7 @@ mod tests {
                 segment_index: 0,
                 t: 0.0,
                 left_width: 40.0,
-                right_width: 40.0,
+                right_width: 40.0, left_width_in: None, right_width_in: None, corner_cut: false, cut_depth: None, cut_angle_deg: None,
                 angle_deg: 0.0, tension_in: 1.0, tension_out: 1.0, last_pos: None,
             },
             PenPointInput {
@@ -1958,6 +2253,11 @@ mod tests {
                 t: 1.0,
                 left_width: 40.0 / 30.0_f64.to_radians().cos(),
                 right_width: 40.0 / 30.0_f64.to_radians().cos(),
+                left_width_in: None,
+                right_width_in: None,
+                corner_cut: false,
+                cut_depth: None,
+                cut_angle_deg: None,
                 angle_deg: 30.0, tension_in: 1.0, tension_out: 1.0, last_pos: None,
             },
         ];
@@ -2003,10 +2303,10 @@ mod tests {
                 closed: false,
                 default_width: 85.0,
                 pen_points: vec![
-                    PenPointInput { id: "p6".into(), segment_index: 0, t: 0.0, left_width: 23.12, right_width: 23.12, angle_deg: -26.09 , tension_in: 1.0, tension_out: 1.0, last_pos: None},
-                    PenPointInput { id: "p7".into(), segment_index: 1, t: 0.1272, left_width: 45.31, right_width: 46.32, angle_deg: 9.01 , tension_in: 1.0, tension_out: 1.0, last_pos: None},
-                    PenPointInput { id: "p8".into(), segment_index: 1, t: 0.9335, left_width: 44.46, right_width: 44.46, angle_deg: -19.48 , tension_in: 1.0, tension_out: 1.0, last_pos: None},
-                    PenPointInput { id: "p9".into(), segment_index: 2, t: 1.0, left_width: 29.94, right_width: 29.94, angle_deg: -60.77 , tension_in: 1.0, tension_out: 1.0, last_pos: None},
+                    PenPointInput { id: "p6".into(), segment_index: 0, t: 0.0, left_width: 23.12, right_width: 23.12, left_width_in: None, right_width_in: None, corner_cut: false, cut_depth: None, cut_angle_deg: None, angle_deg: -26.09 , tension_in: 1.0, tension_out: 1.0, last_pos: None},
+                    PenPointInput { id: "p7".into(), segment_index: 1, t: 0.1272, left_width: 45.31, right_width: 46.32, left_width_in: None, right_width_in: None, corner_cut: false, cut_depth: None, cut_angle_deg: None, angle_deg: 9.01 , tension_in: 1.0, tension_out: 1.0, last_pos: None},
+                    PenPointInput { id: "p8".into(), segment_index: 1, t: 0.9335, left_width: 44.46, right_width: 44.46, left_width_in: None, right_width_in: None, corner_cut: false, cut_depth: None, cut_angle_deg: None, angle_deg: -19.48 , tension_in: 1.0, tension_out: 1.0, last_pos: None},
+                    PenPointInput { id: "p9".into(), segment_index: 2, t: 1.0, left_width: 29.94, right_width: 29.94, left_width_in: None, right_width_in: None, corner_cut: false, cut_depth: None, cut_angle_deg: None, angle_deg: -60.77 , tension_in: 1.0, tension_out: 1.0, last_pos: None},
                 ],
                 preview_query: None,
             });
@@ -2112,9 +2412,9 @@ mod tests {
             PenSkeletonNode { x: 252.55, y: 23.08, nodetype: "Curve".into(), smooth: true },
         ];
         let pen_pts = vec![
-            PenPointInput { id: "p0".into(), segment_index: 0, t: 0.0, left_width: 23.1, right_width: 23.1, angle_deg: -26.0 , tension_in: 1.0, tension_out: 1.0, last_pos: None},
-            PenPointInput { id: "p1".into(), segment_index: 1, t: 0.0, left_width: 50.0, right_width: 51.0, angle_deg: 23.4 , tension_in: 1.0, tension_out: 1.0, last_pos: None},
-            PenPointInput { id: "p2".into(), segment_index: 1, t: 1.0, left_width: 44.5, right_width: 44.5, angle_deg: -19.5 , tension_in: 1.0, tension_out: 1.0, last_pos: None},
+            PenPointInput { id: "p0".into(), segment_index: 0, t: 0.0, left_width: 23.1, right_width: 23.1, left_width_in: None, right_width_in: None, corner_cut: false, cut_depth: None, cut_angle_deg: None, angle_deg: -26.0 , tension_in: 1.0, tension_out: 1.0, last_pos: None},
+            PenPointInput { id: "p1".into(), segment_index: 1, t: 0.0, left_width: 50.0, right_width: 51.0, left_width_in: None, right_width_in: None, corner_cut: false, cut_depth: None, cut_angle_deg: None, angle_deg: 23.4 , tension_in: 1.0, tension_out: 1.0, last_pos: None},
+            PenPointInput { id: "p2".into(), segment_index: 1, t: 1.0, left_width: 44.5, right_width: 44.5, left_width_in: None, right_width_in: None, corner_cut: false, cut_depth: None, cut_angle_deg: None, angle_deg: -19.5 , tension_in: 1.0, tension_out: 1.0, last_pos: None},
         ];
 
         for &(seg_idx, t) in &[(0usize, 0.5), (1usize, 0.35), (1usize, 0.7)] {
@@ -2279,10 +2579,10 @@ mod tests {
             PenSkeletonNode { x: 413.31, y: 454.73, nodetype: "OffCurve".into(), smooth: false },
         ];
         let pen_points = vec![
-            PenPointInput { id: "p0".into(), segment_index: 0, t: 0.0, left_width: 76.93, right_width: 76.93, angle_deg: -41.61, tension_in: 1.0, tension_out: 1.0, last_pos: None },
-            PenPointInput { id: "p1".into(), segment_index: 1, t: 0.0, left_width: 83.91, right_width: 83.91, angle_deg: 30.55, tension_in: 1.0, tension_out: 1.0, last_pos: None },
-            PenPointInput { id: "p2".into(), segment_index: 2, t: 0.0, left_width: 74.12, right_width: 74.12, angle_deg: -37.28, tension_in: 1.0, tension_out: 1.0, last_pos: None },
-            PenPointInput { id: "p3".into(), segment_index: 3, t: 0.0, left_width: 85.05, right_width: 85.05, angle_deg: 30.71, tension_in: 1.0, tension_out: 1.0, last_pos: None },
+            PenPointInput { id: "p0".into(), segment_index: 0, t: 0.0, left_width: 76.93, right_width: 76.93, left_width_in: None, right_width_in: None, corner_cut: false, cut_depth: None, cut_angle_deg: None, angle_deg: -41.61, tension_in: 1.0, tension_out: 1.0, last_pos: None },
+            PenPointInput { id: "p1".into(), segment_index: 1, t: 0.0, left_width: 83.91, right_width: 83.91, left_width_in: None, right_width_in: None, corner_cut: false, cut_depth: None, cut_angle_deg: None, angle_deg: 30.55, tension_in: 1.0, tension_out: 1.0, last_pos: None },
+            PenPointInput { id: "p2".into(), segment_index: 2, t: 0.0, left_width: 74.12, right_width: 74.12, left_width_in: None, right_width_in: None, corner_cut: false, cut_depth: None, cut_angle_deg: None, angle_deg: -37.28, tension_in: 1.0, tension_out: 1.0, last_pos: None },
+            PenPointInput { id: "p3".into(), segment_index: 3, t: 0.0, left_width: 85.05, right_width: 85.05, left_width_in: None, right_width_in: None, corner_cut: false, cut_depth: None, cut_angle_deg: None, angle_deg: 30.71, tension_in: 1.0, tension_out: 1.0, last_pos: None },
         ];
         let skel_segs = parse_skeleton_segments(&nodes, true);
         let skel_ratios: Vec<f64> = (0..4)
@@ -2379,7 +2679,7 @@ mod tests {
                 segment_index: 0,
                 t: 0.0,
                 left_width: 20.0,
-                right_width: 20.0,
+                right_width: 20.0, left_width_in: None, right_width_in: None, corner_cut: false, cut_depth: None, cut_angle_deg: None,
                 angle_deg: 0.0,
                 tension_in: 1.0, tension_out: 1.0, last_pos: None,
             },
@@ -2388,7 +2688,7 @@ mod tests {
                 segment_index: 2,
                 t: 0.5,
                 left_width: 50.0,
-                right_width: 50.0,
+                right_width: 50.0, left_width_in: None, right_width_in: None, corner_cut: false, cut_depth: None, cut_angle_deg: None,
                 angle_deg: 0.0,
                 tension_in: 1.0, tension_out: 1.0, last_pos: None,
             },
@@ -2397,7 +2697,7 @@ mod tests {
                 segment_index: luts.len() - 1,
                 t: 1.0,
                 left_width: 40.0,
-                right_width: 40.0,
+                right_width: 40.0, left_width_in: None, right_width_in: None, corner_cut: false, cut_depth: None, cut_angle_deg: None,
                 angle_deg: 0.0,
                 tension_in: 1.0, tension_out: 1.0, last_pos: None,
             },
@@ -2433,9 +2733,9 @@ mod tests {
         // Omit the interior node's pen point (sparse) and include a stray mid-segment entry
         // that must be ignored.
         let pen_points = vec![
-            PenPointInput { id: "p0".into(), segment_index: 0, t: 0.0, left_width: 26.0, right_width: 26.0, angle_deg: 0.0, tension_in: 1.0, tension_out: 1.0, last_pos: None },
-            PenPointInput { id: "stray".into(), segment_index: 0, t: 0.35, left_width: 80.0, right_width: 80.0, angle_deg: 25.0, tension_in: 1.0, tension_out: 1.0, last_pos: None },
-            PenPointInput { id: "p2".into(), segment_index: 1, t: 1.0, left_width: 66.0, right_width: 66.0, angle_deg: 20.0, tension_in: 1.0, tension_out: 1.0, last_pos: None },
+            PenPointInput { id: "p0".into(), segment_index: 0, t: 0.0, left_width: 26.0, right_width: 26.0, left_width_in: None, right_width_in: None, corner_cut: false, cut_depth: None, cut_angle_deg: None, angle_deg: 0.0, tension_in: 1.0, tension_out: 1.0, last_pos: None },
+            PenPointInput { id: "stray".into(), segment_index: 0, t: 0.35, left_width: 80.0, right_width: 80.0, left_width_in: None, right_width_in: None, corner_cut: false, cut_depth: None, cut_angle_deg: None, angle_deg: 25.0, tension_in: 1.0, tension_out: 1.0, last_pos: None },
+            PenPointInput { id: "p2".into(), segment_index: 1, t: 1.0, left_width: 66.0, right_width: 66.0, left_width_in: None, right_width_in: None, corner_cut: false, cut_depth: None, cut_angle_deg: None, angle_deg: 20.0, tension_in: 1.0, tension_out: 1.0, last_pos: None },
         ];
         let out = evaluate_pen_path(&PenEvalInput {
             nodes,
@@ -2459,5 +2759,84 @@ mod tests {
         let k_out_r = seg_endpoint_curvature(&out_segs[0], 0.0);
         let err_r = ((k_out_r / k_in_r) - r_skel).abs() / r_skel;
         assert!(err_r < 0.05, "inner top-arch G2 ratio error too large: {}", err_r);
+    }
+
+    #[test]
+    fn corner_miter_e_crossbar_independent_of_stem() {
+        let nodes = vec![
+            PenSkeletonNode { x: 0.0, y: 250.0, nodetype: "Move".into(), smooth: false },
+            PenSkeletonNode { x: 400.0, y: 250.0, nodetype: "Line".into(), smooth: false },
+            PenSkeletonNode { x: 400.0, y: 500.0, nodetype: "Line".into(), smooth: false },
+        ];
+        let pen_points = vec![
+            PenPointInput { id: "p0".into(), segment_index: 0, t: 0.0, left_width: 25.0, right_width: 25.0, left_width_in: None, right_width_in: None, corner_cut: false, cut_depth: None, cut_angle_deg: None, angle_deg: 0.0, tension_in: 1.0, tension_out: 1.0, last_pos: None },
+            PenPointInput { id: "p1".into(), segment_index: 1, t: 0.0, left_width: 55.0, right_width: 55.0, left_width_in: Some(25.0), right_width_in: Some(25.0), corner_cut: false, cut_depth: None, cut_angle_deg: None, angle_deg: 0.0, tension_in: 1.0, tension_out: 1.0, last_pos: None },
+            PenPointInput { id: "p2".into(), segment_index: 1, t: 1.0, left_width: 55.0, right_width: 55.0, left_width_in: None, right_width_in: None, corner_cut: false, cut_depth: None, cut_angle_deg: None, angle_deg: 0.0, tension_in: 1.0, tension_out: 1.0, last_pos: None },
+        ];
+        let out = evaluate_pen_path(&PenEvalInput {
+            nodes,
+            closed: false,
+            default_width: 85.0,
+            pen_points,
+            preview_query: None,
+        });
+        assert_eq!(out.contours.len(), 1);
+        let h1 = &out.handles[1];
+        assert!(h1.is_corner, "90° non-smooth node must be flagged is_corner");
+        assert!((h1.lx - 345.0).abs() < 1e-3 && (h1.ly - 275.0).abs() < 1e-3, "inner miter wrong: ({}, {})", h1.lx, h1.ly);
+        assert!((h1.rx - 455.0).abs() < 1e-3 && (h1.ry - 225.0).abs() < 1e-3, "outer miter wrong: ({}, {})", h1.rx, h1.ry);
+    }
+
+    #[test]
+    fn corner_cut_v_bottom_slices_flat_and_preserves_vf_topology() {
+        let nodes = vec![
+            PenSkeletonNode { x: 80.0, y: 660.0, nodetype: "Move".into(), smooth: false },
+            PenSkeletonNode { x: 255.0, y: 0.0, nodetype: "Line".into(), smooth: false },
+            PenSkeletonNode { x: 430.0, y: 660.0, nodetype: "Line".into(), smooth: false },
+        ];
+        let mk = |corner_cut: bool| {
+            evaluate_pen_path(&PenEvalInput {
+                nodes: nodes.clone(),
+                closed: false,
+                default_width: 85.0,
+                pen_points: vec![
+                    PenPointInput { id: "p0".into(), segment_index: 0, t: 0.0, left_width: 45.0, right_width: 45.0, left_width_in: None, right_width_in: None, corner_cut: false, cut_depth: None, cut_angle_deg: None, angle_deg: 0.0, tension_in: 1.0, tension_out: 1.0, last_pos: None },
+                    PenPointInput { id: "p1".into(), segment_index: 1, t: 0.0, left_width: 45.0, right_width: 45.0, left_width_in: Some(45.0), right_width_in: Some(45.0), corner_cut, cut_depth: Some(0.0), cut_angle_deg: None, angle_deg: 0.0, tension_in: 1.0, tension_out: 1.0, last_pos: None },
+                    PenPointInput { id: "p2".into(), segment_index: 1, t: 1.0, left_width: 45.0, right_width: 45.0, left_width_in: None, right_width_in: None, corner_cut: false, cut_depth: None, cut_angle_deg: None, angle_deg: 0.0, tension_in: 1.0, tension_out: 1.0, last_pos: None },
+                ],
+                preview_query: None,
+            })
+        };
+        let out_miter = mk(false);
+        let out_cut = mk(true);
+        assert_eq!(
+            out_miter.contours[0].nodes.len(),
+            out_cut.contours[0].nodes.len(),
+            "Cut ON and Cut OFF must keep identical node count for VF compatibility"
+        );
+        let h1 = &out_cut.handles[1];
+        assert!(h1.is_corner && h1.corner_cut);
+        assert!(h1.cut_q1y.abs() < 1e-3 && h1.cut_q2y.abs() < 1e-3, "V cut must be flat on baseline y=0");
+        assert!((h1.cut_q2x - h1.cut_q1x).abs() > 60.0, "V flat bottom should have real width");
+
+        // Asymmetric V (skewed leg + unequal leg widths) must STILL stay dead-flat at y=0 (world-space 0°)
+        let asym_nodes = vec![
+            PenSkeletonNode { x: 80.0, y: 660.0, nodetype: "Move".into(), smooth: false },
+            PenSkeletonNode { x: 255.0, y: 0.0, nodetype: "Line".into(), smooth: false },
+            PenSkeletonNode { x: 520.0, y: 660.0, nodetype: "Line".into(), smooth: false },
+        ];
+        let out_asym = evaluate_pen_path(&PenEvalInput {
+            nodes: asym_nodes,
+            closed: false,
+            default_width: 85.0,
+            pen_points: vec![
+                PenPointInput { id: "p0".into(), segment_index: 0, t: 0.0, left_width: 60.0, right_width: 60.0, left_width_in: None, right_width_in: None, corner_cut: false, cut_depth: None, cut_angle_deg: None, angle_deg: 0.0, tension_in: 1.0, tension_out: 1.0, last_pos: None },
+                PenPointInput { id: "p1".into(), segment_index: 1, t: 0.0, left_width: 25.0, right_width: 25.0, left_width_in: Some(60.0), right_width_in: Some(60.0), corner_cut: true, cut_depth: Some(0.0), cut_angle_deg: Some(0.0), angle_deg: 0.0, tension_in: 1.0, tension_out: 1.0, last_pos: None },
+                PenPointInput { id: "p2".into(), segment_index: 1, t: 1.0, left_width: 25.0, right_width: 25.0, left_width_in: None, right_width_in: None, corner_cut: false, cut_depth: None, cut_angle_deg: None, angle_deg: 0.0, tension_in: 1.0, tension_out: 1.0, last_pos: None },
+            ],
+            preview_query: None,
+        });
+        let ah1 = &out_asym.handles[1];
+        assert!(ah1.cut_q1y.abs() < 1e-3 && ah1.cut_q2y.abs() < 1e-3, "asymmetric V cut must stay dead-flat on baseline y=0, got ({}, {})", ah1.cut_q1y, ah1.cut_q2y);
     }
 }

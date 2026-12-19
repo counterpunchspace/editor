@@ -70,6 +70,8 @@ import {
     PEN_TENSION_BASE_SCREEN_PX,
     clampPenTension,
     computeCenterTripletShift,
+    computeCornerCutDrag,
+    computeCornerHandleDrag,
     computeInterpolatedNudgeHandles,
     computeOuterHandleDrag,
     computePenThicknessAdjust,
@@ -16762,6 +16764,15 @@ export class OutlineEditor {
                 );
                 return true;
             }
+            // Double-clicking the outer corner diamond toggles flat Corner Cut ON/OFF
+            const isOuterCornerDiamond =
+                Boolean(t.handle.isCorner) &&
+                ((Boolean(t.handle.outerIsLeft) && t.part === 'left') ||
+                    (!t.handle.outerIsLeft && t.part === 'right'));
+            if (e.detail >= 2 && isOuterCornerDiamond) {
+                void this.setSelectedPenPointCornerCut(!t.handle.cornerCut);
+                return true;
+            }
 
             const pRec = this.getPenShapeRecord(
                 currentDrawingData.shapes?.[t.contourIndex]
@@ -17123,6 +17134,59 @@ export class OutlineEditor {
                 };
                 this.activePenFenceState = null;
                 this.glyphCanvas.updatePropertyPanel();
+            } else if (
+                (drag.part === 'left' || drag.part === 'right') &&
+                drag.startHandle.isCorner &&
+                drag.startHandle.cornerCut &&
+                ((Boolean(drag.startHandle.outerIsLeft) &&
+                    drag.part === 'left') ||
+                    (!drag.startHandle.outerIsLeft && drag.part === 'right'))
+            ) {
+                const res = computeCornerCutDrag(
+                    drag.startHandle,
+                    glyphX,
+                    glyphY,
+                    { allowTilt: e.altKey }
+                );
+                pp.cutDepth = res.cutDepth;
+                pp.cutAngleDeg = res.cutAngleDeg;
+                const angLabel =
+                    res.cutAngleDeg === 0
+                        ? '0° —'
+                        : res.cutAngleDeg === 90
+                          ? '90° |'
+                          : `${Math.round(res.cutAngleDeg)}°`;
+                this.activePenHud = {
+                    text: `Cut ${Math.round(res.cutDepth)}u · ${angLabel}`,
+                    accent: '#38bdf8',
+                    mouseX: this.glyphCanvas.mouseX,
+                    mouseY: this.glyphCanvas.mouseY
+                };
+                this.activePenFenceState = null;
+            } else if (
+                (drag.part === 'left' || drag.part === 'right') &&
+                drag.startHandle.isCorner
+            ) {
+                const res = computeCornerHandleDrag(
+                    drag.startHandle,
+                    drag.part,
+                    glyphX,
+                    glyphY,
+                    { lockRatio: e.altKey }
+                );
+                pp.leftWidth = res.leftWidth;
+                pp.rightWidth = res.rightWidth;
+                pp.leftWidthIn = res.leftWidthIn;
+                pp.rightWidthIn = res.rightWidthIn;
+                const wIn = Math.round(res.leftWidthIn + res.rightWidthIn);
+                const wOut = Math.round(res.leftWidth + res.rightWidth);
+                this.activePenHud = {
+                    text: `In ${wIn} · Out ${wOut}`,
+                    accent: '#38bdf8',
+                    mouseX: this.glyphCanvas.mouseX,
+                    mouseY: this.glyphCanvas.mouseY
+                };
+                this.activePenFenceState = null;
             } else if (drag.part === 'left' || drag.part === 'right') {
                 const res = computeOuterHandleDrag(
                     drag.startHandle,
@@ -17336,6 +17400,8 @@ export class OutlineEditor {
         tensionOut: number | null;
         hasIn: boolean;
         hasOut: boolean;
+        hasCorner: boolean;
+        cornerCut: boolean | null;
     } {
         const currentDrawingData = this.getCurrentDrawingDataFromStack();
         const targets = this.resolveSelectedPenPointTargets();
@@ -17345,11 +17411,14 @@ export class OutlineEditor {
                 tensionIn: null,
                 tensionOut: null,
                 hasIn: false,
-                hasOut: false
+                hasOut: false,
+                hasCorner: false,
+                cornerCut: null
             };
         }
         const inVals: number[] = [];
         const outVals: number[] = [];
+        const cornerCuts: boolean[] = [];
         for (const t of targets) {
             const contour = this.readResolvedPenContour(
                 currentDrawingData.shapes[t.contourIndex]
@@ -17357,6 +17426,16 @@ export class OutlineEditor {
             if (!contour) continue;
             const pp = contour.activePoints.find((p) => p.id === t.pointId);
             if (!pp) continue;
+            const evalRes = evaluatePenPath(
+                contour.pRec.nodes,
+                contour.closed,
+                contour.activePoints,
+                contour.penData.defaultWidth
+            );
+            const h = evalRes.handles.find((hd) => hd.id === pp.id);
+            if (h?.isCorner) {
+                cornerCuts.push(Boolean(pp.cornerCut));
+            }
             const isStart = pp.t <= 1e-4;
             const isEnd = pp.t >= 1.0 - 1e-4;
             if (!isStart && !isEnd) continue;
@@ -17375,13 +17454,63 @@ export class OutlineEditor {
             const first = vals[0];
             return vals.every((v) => Math.abs(v - first) < 1e-3) ? first : null;
         };
+        const cornerCut =
+            cornerCuts.length === 0
+                ? null
+                : cornerCuts.every((v) => v === cornerCuts[0])
+                  ? cornerCuts[0]
+                  : null;
         return {
             count: inVals.length + outVals.length > 0 ? targets.length : 0,
             tensionIn: shared(inVals),
             tensionOut: shared(outVals),
             hasIn: inVals.length > 0,
-            hasOut: outVals.length > 0
+            hasOut: outVals.length > 0,
+            hasCorner: cornerCuts.length > 0,
+            cornerCut
         };
+    }
+    async setSelectedPenPointCornerCut(enabled: boolean): Promise<void> {
+        if (!this.checkOutlineWriteAllowed('Toggle corner cut')) return;
+        const currentDrawingData = this.getCurrentDrawingDataFromStack();
+        const targets = this.resolveSelectedPenPointTargets();
+        if (!currentDrawingData?.shapes || targets.length === 0) return;
+
+        const byContour = new Map<number, Set<string>>();
+        for (const t of targets) {
+            let ids = byContour.get(t.contourIndex);
+            if (!ids) {
+                ids = new Set();
+                byContour.set(t.contourIndex, ids);
+            }
+            ids.add(t.pointId);
+        }
+
+        let changed = false;
+        for (const [ci, ids] of byContour.entries()) {
+            const contour = this.readResolvedPenContour(
+                currentDrawingData.shapes[ci]
+            );
+            if (!contour) continue;
+            const { pRec, penData, closed, activePoints } = contour;
+            for (const pp of activePoints) {
+                if (!ids.has(pp.id)) continue;
+                pp.cornerCut = enabled;
+                if (enabled && typeof pp.cutDepth !== 'number') {
+                    pp.cutDepth = 0;
+                }
+                if (!enabled) {
+                    delete pp.cutAngleDeg;
+                }
+                changed = true;
+            }
+            this.writePenContourPoints(pRec, penData, closed, activePoints);
+        }
+        if (!changed) return;
+
+        this.glyphCanvas.render();
+        await this.saveDrawingData('edit-pen-corner-cut');
+        this.glyphCanvas.updatePropertyPanel();
     }
     async setSelectedPenPointTension(
         side: 'in' | 'out',
@@ -22905,6 +23034,19 @@ export class OutlineEditor {
                 ? parsed[parsed.length - 1].glyphName
                 : this.glyphCanvas.getCurrentGlyphName();
         const editingGlyphName = componentShape.reference;
+        if (
+            editingGlyphName &&
+            (window.fontManager?.usesLocalSparseHydration?.() ??
+                window.fontManager?.isLocalSparseFont?.()) &&
+            (!window.currentFontModel?.findGlyph?.(editingGlyphName) ||
+                (window.patchSyncEngine?.listSparseWriteBlockers?.([
+                    editingGlyphName
+                ])?.length ?? 0) > 0)
+        ) {
+            await window.fontManager?.ensureLocalGlyphsHydrated?.([
+                editingGlyphName
+            ]);
+        }
         // Clear selections when entering component
         this.clearAllSelections();
         console.log(

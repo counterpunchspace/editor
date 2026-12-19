@@ -11,6 +11,8 @@ const {
     seedPenPointsForSkeleton,
     findNearestSkeletonNode,
     computeOuterHandleDrag,
+    computeCornerCutDrag,
+    computeCornerHandleDrag,
     computeCenterTripletShift,
     computePenThicknessAdjust,
     computeInterpolatedNudgeHandles,
@@ -416,5 +418,89 @@ describe('pen-engine (compile-filter architecture)', () => {
         const zero = computeInterpolatedNudgeHandles(seg, movingStart, 0, 0);
         expect(zero.near).toEqual({ x: 145, y: 100 });
         expect(zero.far).toEqual({ x: 100, y: 55 });
+    });
+
+    test('computeCornerHandleDrag adjusts incoming and outgoing widths independently at 90° corners', () => {
+        // 90° corner: incoming horizontal right (nIn = (0, 1)), outgoing vertical up (nOut = (-1, 0))
+        const corner = {
+            id: 'c1',
+            segmentIndex: 1,
+            t: 0,
+            cx: 400,
+            cy: 250,
+            lx: 345,
+            ly: 275,
+            rx: 455,
+            ry: 225,
+            leftWidth: 55,
+            rightWidth: 55,
+            leftWidthIn: 25,
+            rightWidthIn: 25,
+            isCorner: true,
+            angleDeg: 0,
+            tensionIn: 1,
+            tensionOut: 1,
+            nx: -1,
+            ny: 0,
+            nInX: 0,
+            nInY: 1,
+            tx: 0,
+            ty: 1
+        };
+        // Drag outer (right) diamond right to x=470 (stem right 70) and down to y=210 (bar bottom 40)
+        const dragR = computeCornerHandleDrag(corner, 'right', 470, 210);
+        expect(dragR.rightWidth).toBeCloseTo(70, 4);
+        expect(dragR.rightWidthIn).toBeCloseTo(40, 4);
+        // Inner (left) side stays completely pinned
+        expect(dragR.leftWidth).toBe(55);
+        expect(dragR.leftWidthIn).toBe(25);
+    });
+
+    test('computeCornerCutDrag adjusts cut depth along outer bisector and locks angle with Alt', () => {
+        // V bottom at (255, 0) with outer bisector pointing straight down (0, -1)
+        const vCorner = {
+            id: 'v1',
+            segmentIndex: 1,
+            t: 0,
+            cx: 255,
+            cy: 0,
+            lx: 255,
+            ly: 80,
+            rx: 255,
+            ry: 0,
+            leftWidth: 45,
+            rightWidth: 45,
+            leftWidthIn: 45,
+            rightWidthIn: 45,
+            isCorner: true,
+            cornerCut: true,
+            outerIsLeft: false,
+            cutDepth: 0,
+            cutAngleDeg: 0,
+            cutQ1x: 220,
+            cutQ1y: 0,
+            cutQ2x: 290,
+            cutQ2y: 0,
+            bisX: 0,
+            bisY: -1,
+            angleDeg: 0,
+            tensionIn: 1,
+            tensionOut: 1,
+            nx: -1,
+            ny: 0,
+            tx: 0,
+            ty: 1
+        };
+        // Default drag (no Alt) locks world-space angle at 0° while adjusting cutDepth = 20
+        const locked = computeCornerCutDrag(vCorner, 285, -20);
+        expect(locked.cutDepth).toBeCloseTo(20, 4);
+        expect(locked.cutAngleDeg).toBe(0);
+
+        // Holding Alt (allowTilt: true) tilts angle while dragging up 15u (cutDepth = -15)
+        const tilted = computeCornerCutDrag(vCorner, 285, 15, {
+            allowTilt: true
+        });
+        expect(tilted.cutDepth).toBeCloseTo(-15, 4);
+        expect(Math.abs(tilted.cutAngleDeg)).toBeGreaterThan(5);
     });
 });

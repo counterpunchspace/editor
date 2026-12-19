@@ -172,6 +172,13 @@ export interface PenPointData {
     t: number;
     leftWidth: number;
     rightWidth: number;
+    /** Optional independent incoming widths at sharp corner miter nodes. */
+    leftWidthIn?: number;
+    rightWidthIn?: number;
+    /** Optional flat cut across the outer miter spike on sharp corners (e.g. V, W, A, M, Z). */
+    cornerCut?: boolean;
+    cutDepth?: number;
+    cutAngleDeg?: number;
     angleDeg: number;
     /** Incoming curve tension at this pen point (default 1.0, range 0.2..2.5). */
     tensionIn?: number;
@@ -201,11 +208,26 @@ export interface PenEvaluatedHandle {
     ry: number;
     leftWidth: number;
     rightWidth: number;
+    leftWidthIn?: number;
+    rightWidthIn?: number;
+    isCorner?: boolean;
+    cornerCut?: boolean;
+    outerIsLeft?: boolean;
+    cutDepth?: number;
+    cutAngleDeg?: number;
+    cutQ1x?: number;
+    cutQ1y?: number;
+    cutQ2x?: number;
+    cutQ2y?: number;
+    bisX?: number;
+    bisY?: number;
     angleDeg: number;
     tensionIn: number;
     tensionOut: number;
     nx: number;
     ny: number;
+    nInX?: number;
+    nInY?: number;
     tx: number;
     ty: number;
 }
@@ -329,6 +351,27 @@ export function toPlistSafePathPenData(
             t: pp.t,
             leftWidth: pp.leftWidth,
             rightWidth: pp.rightWidth,
+            ...(typeof pp.leftWidthIn === 'number' &&
+            Number.isFinite(pp.leftWidthIn)
+                ? { leftWidthIn: Math.max(0, pp.leftWidthIn) }
+                : {}),
+            ...(typeof pp.rightWidthIn === 'number' &&
+            Number.isFinite(pp.rightWidthIn)
+                ? { rightWidthIn: Math.max(0, pp.rightWidthIn) }
+                : {}),
+            ...(pp.cornerCut
+                ? {
+                      cornerCut: true,
+                      ...(typeof pp.cutDepth === 'number' &&
+                      Number.isFinite(pp.cutDepth)
+                          ? { cutDepth: pp.cutDepth }
+                          : {}),
+                      ...(typeof pp.cutAngleDeg === 'number' &&
+                      Number.isFinite(pp.cutAngleDeg)
+                          ? { cutAngleDeg: pp.cutAngleDeg }
+                          : {})
+                  }
+                : {}),
             angleDeg: pp.angleDeg,
             ...(typeof pp.tensionIn === 'number' &&
             Math.abs(pp.tensionIn - 1.0) > 1e-4
@@ -378,6 +421,27 @@ export function readPathPenData(
                     t: tc <= 1e-4 ? 0 : 1,
                     leftWidth: Math.max(0, Number(pp.leftWidth) || 0),
                     rightWidth: Math.max(0, Number(pp.rightWidth) || 0),
+                    ...(typeof pp.leftWidthIn === 'number' &&
+                    Number.isFinite(pp.leftWidthIn)
+                        ? { leftWidthIn: Math.max(0, pp.leftWidthIn) }
+                        : {}),
+                    ...(typeof pp.rightWidthIn === 'number' &&
+                    Number.isFinite(pp.rightWidthIn)
+                        ? { rightWidthIn: Math.max(0, pp.rightWidthIn) }
+                        : {}),
+                    ...(pp.cornerCut
+                        ? {
+                              cornerCut: true,
+                              ...(typeof pp.cutDepth === 'number' &&
+                              Number.isFinite(pp.cutDepth)
+                                  ? { cutDepth: pp.cutDepth }
+                                  : {}),
+                              ...(typeof pp.cutAngleDeg === 'number' &&
+                              Number.isFinite(pp.cutAngleDeg)
+                                  ? { cutAngleDeg: pp.cutAngleDeg }
+                                  : {})
+                          }
+                        : {}),
                     angleDeg: Number(pp.angleDeg) || 0,
                     ...(typeof pp.tensionIn === 'number' &&
                     Number.isFinite(pp.tensionIn)
@@ -566,6 +630,27 @@ export function evaluatePenPath(
             t: p.t,
             leftWidth: p.leftWidth,
             rightWidth: p.rightWidth,
+            ...(typeof p.leftWidthIn === 'number' &&
+            Number.isFinite(p.leftWidthIn)
+                ? { leftWidthIn: Math.max(0, p.leftWidthIn) }
+                : {}),
+            ...(typeof p.rightWidthIn === 'number' &&
+            Number.isFinite(p.rightWidthIn)
+                ? { rightWidthIn: Math.max(0, p.rightWidthIn) }
+                : {}),
+            ...(p.cornerCut
+                ? {
+                      cornerCut: true,
+                      ...(typeof p.cutDepth === 'number' &&
+                      Number.isFinite(p.cutDepth)
+                          ? { cutDepth: p.cutDepth }
+                          : {}),
+                      ...(typeof p.cutAngleDeg === 'number' &&
+                      Number.isFinite(p.cutAngleDeg)
+                          ? { cutAngleDeg: p.cutAngleDeg }
+                          : {})
+                  }
+                : {}),
             angleDeg: p.angleDeg,
             tensionIn:
                 typeof p.tensionIn === 'number'
@@ -1256,4 +1341,142 @@ export function computeInterpolatedNudgeHandles(
     }
 
     return { near, far };
+}
+
+export interface CornerHandleDragResult {
+    leftWidth: number;
+    rightWidth: number;
+    leftWidthIn: number;
+    rightWidthIn: number;
+}
+
+/**
+ * Drag one diamond (`'left'` or `'right'`) on a Corner Miter pen point in 2D:
+ * projects `(glyphX - cx, glyphY - cy)` onto the incoming and outgoing stroke
+ * normals so both stroke widths adjust independently while the opposite diamond
+ * and the skeleton corner node stay completely pinned.
+ * Holding `Alt` (`lockRatio: true`) scales incoming and outgoing widths together.
+ */
+export function computeCornerHandleDrag(
+    startHandle: PenEvaluatedHandle,
+    part: 'left' | 'right',
+    glyphX: number,
+    glyphY: number,
+    options?: { lockRatio?: boolean }
+): CornerHandleDragResult {
+    const sign = part === 'left' ? 1 : -1;
+    const nInX = (startHandle.nInX ?? startHandle.nx) * sign;
+    const nInY = (startHandle.nInY ?? startHandle.ny) * sign;
+    const nOutX = startHandle.nx * sign;
+    const nOutY = startHandle.ny * sign;
+
+    const dx = glyphX - startHandle.cx;
+    const dy = glyphY - startHandle.cy;
+
+    let wIn = Math.max(0, dx * nInX + dy * nInY);
+    let wOut = Math.max(0, dx * nOutX + dy * nOutY);
+
+    if (options?.lockRatio) {
+        const sx =
+            (part === 'left' ? startHandle.lx : startHandle.rx) -
+            startHandle.cx;
+        const sy =
+            (part === 'left' ? startHandle.ly : startHandle.ry) -
+            startHandle.cy;
+        const sLen = Math.hypot(sx, sy);
+        if (sLen > 1e-4) {
+            const scale = Math.max(0, (dx * sx + dy * sy) / (sLen * sLen));
+            const baseIn =
+                part === 'left'
+                    ? (startHandle.leftWidthIn ?? startHandle.leftWidth)
+                    : (startHandle.rightWidthIn ?? startHandle.rightWidth);
+            const baseOut =
+                part === 'left'
+                    ? startHandle.leftWidth
+                    : startHandle.rightWidth;
+            wIn = baseIn * scale;
+            wOut = baseOut * scale;
+        }
+    }
+
+    const baseLIn = startHandle.leftWidthIn ?? startHandle.leftWidth;
+    const baseRIn = startHandle.rightWidthIn ?? startHandle.rightWidth;
+
+    if (part === 'left') {
+        return {
+            leftWidth: wOut,
+            rightWidth: startHandle.rightWidth,
+            leftWidthIn: wIn,
+            rightWidthIn: baseRIn
+        };
+    }
+    return {
+        leftWidth: startHandle.leftWidth,
+        rightWidth: wOut,
+        leftWidthIn: baseLIn,
+        rightWidthIn: wIn
+    };
+}
+
+export interface CornerCutDragResult {
+    cutDepth: number;
+    cutAngleDeg: number;
+}
+
+/**
+ * Drag the outer diamond on a Cut corner pen point:
+ * - Default (`allowTilt = false`): keeps the absolute glyph-space cut angle locked
+ *   and slides `cutDepth` cleanly along the cut line's normal (up/down for horizontal `0°`,
+ *   left/right for vertical `90°`).
+ * - With `Alt` (`allowTilt = true`): tilts the absolute glyph-space `cutAngleDeg` in `(-90°, 90°]`
+ *   with magnetic 3° snap at `0°` (horizontal) and `90°` (vertical).
+ */
+export function computeCornerCutDrag(
+    startHandle: PenEvaluatedHandle,
+    glyphX: number,
+    glyphY: number,
+    options?: { allowTilt?: boolean }
+): CornerCutDragResult {
+    const cutNX = startHandle.bisX ?? startHandle.nx;
+    const cutNY = startHandle.bisY ?? startHandle.ny;
+    const perpX = -cutNY;
+    const perpY = cutNX;
+
+    const dx = glyphX - startHandle.cx;
+    const dy = glyphY - startHandle.cy;
+    const cutDepth = dx * cutNX + dy * cutNY;
+
+    let cutAngleDeg = startHandle.cutAngleDeg ?? 0;
+    if (options?.allowTilt) {
+        const startOuterX = startHandle.outerIsLeft
+            ? startHandle.lx
+            : startHandle.rx;
+        const startOuterY = startHandle.outerIsLeft
+            ? startHandle.ly
+            : startHandle.ry;
+        const shiftPerp =
+            (glyphX - startOuterX) * perpX + (glyphY - startOuterY) * perpY;
+        const span = Math.max(
+            24,
+            Math.hypot(
+                (startHandle.cutQ2x ?? startOuterX) -
+                    (startHandle.cutQ1x ?? startOuterX),
+                (startHandle.cutQ2y ?? startOuterY) -
+                    (startHandle.cutQ1y ?? startOuterY)
+            )
+        );
+        const deltaDeg = (Math.atan2(shiftPerp, span) * 180) / Math.PI;
+        let raw = (startHandle.cutAngleDeg ?? 0) + deltaDeg;
+        while (raw > 90) raw -= 180;
+        while (raw <= -90) raw += 180;
+        // Magnetic 3° snap to horizontal (0°) and vertical (90°)
+        if (Math.abs(raw) < 3.0) {
+            raw = 0;
+        } else if (Math.abs(Math.abs(raw) - 90) < 3.0) {
+            raw = 90;
+        }
+        cutAngleDeg = raw;
+    }
+
+    return { cutDepth, cutAngleDeg };
 }
