@@ -145,7 +145,19 @@ fn apply_cloud_remote_updates(handle: u32, updates: Vec<(String, Vec<u8>)>) -> P
         .map_err(map_err)
 }
 
-arena_pyfn!(fn export_cloud_push_updates(handle: u32) -> Vec<(String, Vec<u8>)>);
+#[pyfunction]
+fn export_cloud_push_updates<'py>(
+    py: Python<'py>,
+    handle: u32,
+) -> PyResult<Vec<(String, Bound<'py, PyBytes>)>> {
+    let updates = lock_arena()
+        .export_cloud_push_updates(FontHandle(handle))
+        .map_err(map_err)?;
+    Ok(updates
+        .into_iter()
+        .map(|(id, buf)| (id, PyBytes::new(py, &buf)))
+        .collect())
+}
 arena_pyfn!(fn commit_cloud_push(handle: u32) -> ());
 
 #[pyfunction]
@@ -435,10 +447,25 @@ fn add_drawing(
     master_id: Option<String>,
     requested_id: Option<String>,
 ) -> PyResult<String> {
+    let require_master_id = |kind: &str| -> PyResult<String> {
+        match master_id {
+            Some(id) if !id.is_empty() => Ok(id),
+            _ => Err(PyValueError::new_err(format!(
+                "master_id must be a non-empty string for master_type={kind:?}"
+            ))),
+        }
+    };
     let layer_type = match master_type {
-        "DefaultForMaster" => LayerType::DefaultForMaster(master_id.unwrap_or_default()),
-        "AssociatedWithMaster" => LayerType::AssociatedWithMaster(master_id.unwrap_or_default()),
-        _ => LayerType::FreeFloating,
+        "DefaultForMaster" => LayerType::DefaultForMaster(require_master_id("DefaultForMaster")?),
+        "AssociatedWithMaster" => {
+            LayerType::AssociatedWithMaster(require_master_id("AssociatedWithMaster")?)
+        }
+        "FreeFloating" => LayerType::FreeFloating,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "unknown master_type: {other:?}"
+            )))
+        }
     };
     lock_arena()
         .add_drawing(
@@ -675,12 +702,14 @@ fn recompose_for_kerning_group_membership(
 }
 
 #[pyfunction]
-fn split_yjs_update(
+fn split_yjs_update<'py>(
+    py: Python<'py>,
     update: &[u8],
     target_bytes: usize,
     max_bytes: usize,
-) -> Option<Vec<Vec<u8>>> {
+) -> Option<Vec<Bound<'py, PyBytes>>> {
     counterpunch_core::update_split::split_yjs_update_v1(update, target_bytes, max_bytes)
+        .map(|parts| parts.into_iter().map(|buf| PyBytes::new(py, &buf)).collect())
 }
 
 #[pyfunction]

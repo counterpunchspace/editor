@@ -3870,6 +3870,7 @@ fn make_debug_compile_settings_key(
     )
 }
 
+#[cfg(test)]
 fn collect_fea_parse_universe_names_from_json(
     value: &serde_json::Value,
     names: &mut HashSet<String>,
@@ -4039,6 +4040,7 @@ fn finalize_fea_parse_universe_names(
     names
 }
 
+#[cfg(test)]
 fn collect_fea_parse_universe_names(
     font: &babelfont::Font,
     json: Option<&serde_json::Value>,
@@ -4103,6 +4105,7 @@ fn inject_stub_glyphs_for_fea_parse(font: &mut babelfont::Font, extra_names: &[S
 /// loads bodies for the working set, so Arabic classes still name the rest of
 /// the font and FeatureFile/fontc emit a huge "glyph not found" dump. Stub the
 /// catalog/glyphOrder universe first; RetainGlyphs drops stubs not in the subset.
+#[cfg(test)]
 fn prepare_font_for_layout_subset(font: &mut babelfont::Font, json: Option<&serde_json::Value>) {
     let names = collect_fea_parse_universe_names(font, json);
     inject_stub_glyphs_for_fea_parse(font, &names);
@@ -7359,19 +7362,46 @@ pub fn compile_babelfont(babelfont_json: &str, options: &JsValue) -> Result<Vec<
     let subset_glyphs = extract_subset_glyphs_option(options);
 
     let _parse_span = PerfSpan::start("compile_babelfont.parse_json");
-    let (mut font, subset_pre_filtered): (babelfont::Font, bool) = if let Some(subset_glyphs) = subset_glyphs {
-        let json_value: serde_json::Value = serde_json::from_str(babelfont_json)
-            .map_err(|e| JsValue::from_str(&format!("JSON parse error: {}", e)))?;
-        let mut font: babelfont::Font = deserialize_json(&json_value)
-            .map_err(|e| JsValue::from_str(&format!("JSON parse error: {}", e)))?;
-        remove_background_layers_for_generation(&mut font);
-        drop(_parse_span);
+    // CW-269: Direct streaming deserialization without building a full-font
+    // `serde_json::Value` DOM tree (cuts peak WASM heap ~50% on large fonts).
+    let mut font: babelfont::Font = serde_json::from_str(babelfont_json)
+        .map_err(|e| JsValue::from_str(&format!("JSON parse error: {}", e)))?;
+    remove_background_layers_for_generation(&mut font);
+    drop(_parse_span);
 
+    let subset_pre_filtered = if let Some(subset_glyphs) = subset_glyphs {
         let _subset_span = PerfSpan::start("compile_babelfont.extract_subset_options");
         let _retain_span = PerfSpan::start("compile_babelfont.retain_glyphs");
-        prepare_font_for_layout_subset(&mut font, Some(&json_value));
-        // Free the intermediate JSON DOM before ExpandStrokes, RetainGlyphs, and fontc run.
-        drop(json_value);
+        // Extract only optional `glyphOrder` / `glyphCatalog` without building a full DOM.
+        #[derive(serde::Deserialize, Default)]
+        struct SubsetCatalogHeader {
+            #[serde(rename = "glyphOrder", default)]
+            glyph_order: Option<Vec<String>>,
+            #[serde(rename = "glyphCatalog", default)]
+            glyph_catalog: Option<HashMap<String, serde_json::Value>>,
+        }
+        let mut names: HashSet<String> = font
+            .glyphs
+            .iter()
+            .map(|glyph| glyph.name.to_string())
+            .collect();
+        if let Ok(header) = serde_json::from_str::<SubsetCatalogHeader>(babelfont_json) {
+            if let Some(order) = header.glyph_order {
+                names.extend(order);
+            }
+            if let Some(catalog) = header.glyph_catalog {
+                for entry in catalog.values() {
+                    if entry.get("deleted").and_then(|v| v.as_bool()) == Some(true) {
+                        continue;
+                    }
+                    if let Some(name) = entry.get("name").and_then(|v| v.as_str()) {
+                        names.insert(name.to_string());
+                    }
+                }
+            }
+        }
+        let universe = finalize_fea_parse_universe_names(&font, names);
+        inject_stub_glyphs_for_fea_parse(&mut font, &universe);
         // CW-177 / CW-195: Sanitize dangling axis refs, bake automatic sidebearing
         // offsets, and expand strokes/booleans BEFORE RetainGlyphs so composites
         // whose components are decomposed keep their baked offset and local strokes.
@@ -7383,15 +7413,9 @@ pub fn compile_babelfont(babelfont_json: &str, options: &JsValue) -> Result<Vec<
         drop_fea_parse_stub_glyphs(&mut font);
         drop(_retain_span);
         drop(_subset_span);
-        (font, true)
+        true
     } else {
-        // Direct streaming deserialization without building an intermediate
-        // serde_json::Value DOM tree (cuts peak WASM heap ~50% on large fonts).
-        let mut font: babelfont::Font = serde_json::from_str(babelfont_json)
-            .map_err(|e| JsValue::from_str(&format!("JSON parse error: {}", e)))?;
-        remove_background_layers_for_generation(&mut font);
-        drop(_parse_span);
-        (font, false)
+        false
     };
 
     let options = parse_compilation_options(options);
@@ -8838,7 +8862,7 @@ fn stream_native_font_from_core_json(
 ) -> Result<babelfont::Font, JsValue> {
     if !has_any_glyph_shards() {
         prepare_core_json_for_font_deserialize(&mut core_json, false);
-        return deserialize_font_from_value(&core_json);
+        return deserialize_font_from_value(&mut core_json);
     }
 
     let order = extract_glyph_order_from_core_json(&core_json)
@@ -8847,7 +8871,7 @@ fn stream_native_font_from_core_json(
     let order = complete_glyph_order(order, &id_by_name);
 
     prepare_core_json_for_font_deserialize(&mut core_json, true);
-    let mut font = deserialize_font_from_value(&core_json)?;
+    let mut font = deserialize_font_from_value(&mut core_json)?;
     drop(core_json);
 
     for name in order {
@@ -10320,26 +10344,30 @@ fn native_features_from_json(features_json: &serde_json::Value) -> Option<babelf
 /// Deserialize a babelfont JSON value into `babelfont::Font`, reporting the
 /// failing path and glyph name as a `String` (callable on both wasm and native).
 fn deserialize_font_from_value_str(
-    json_value: &serde_json::Value,
+    json_value: &mut serde_json::Value,
 ) -> Result<babelfont::Font, String> {
     let has_non_empty_vs = json_value
         .get("variation_sequences")
         .and_then(|v| v.as_object())
         .is_some_and(|m| !m.is_empty());
     if has_non_empty_vs {
-        // CW-241: `serde_json::Value` map keys are strings and cannot
+        // CW-241 / CW-269: `serde_json::Value` map keys are strings and cannot
         // deserialize directly into `BTreeMap<u32, BTreeMap<u32, SmolStr>>`.
+        // Swap `"variation_sequences"` in-place (zero full-font `json_value.clone()`).
         let vs = counterpunch_core::doc_store::parse_variation_sequences_from_json_value(
             &json_value["variation_sequences"],
         )?;
-        let mut stripped = json_value.clone();
-        if let Some(obj) = stripped.as_object_mut() {
+        let saved_vs = json_value.as_object_mut().and_then(|obj| {
             obj.insert(
                 "variation_sequences".to_string(),
                 serde_json::Value::Object(serde_json::Map::new()),
-            );
+            )
+        });
+        let res: Result<babelfont::Font, _> = serde_path_to_error::deserialize(&*json_value);
+        if let (Some(obj), Some(orig_vs)) = (json_value.as_object_mut(), saved_vs) {
+            obj.insert("variation_sequences".to_string(), orig_vs);
         }
-        let mut font: babelfont::Font = serde_path_to_error::deserialize(&stripped).map_err(|e| {
+        let mut font = res.map_err(|e| {
             let path = e.path().to_string();
             format!(
                 "Font deserialization error: {} (path: {}{})",
@@ -10353,7 +10381,7 @@ fn deserialize_font_from_value_str(
         font.variation_sequences = vs;
         return Ok(font);
     }
-    serde_path_to_error::deserialize(json_value).map_err(|e| {
+    serde_path_to_error::deserialize(&*json_value).map_err(|e| {
         let path = e.path().to_string();
         format!(
             "Font deserialization error: {} (path: {}{})",
@@ -10368,7 +10396,9 @@ fn deserialize_font_from_value_str(
 
 /// Deserialize a babelfont JSON value into `babelfont::Font`, reporting the
 /// failing path.
-fn deserialize_font_from_value(json_value: &serde_json::Value) -> Result<babelfont::Font, JsValue> {
+fn deserialize_font_from_value(
+    json_value: &mut serde_json::Value,
+) -> Result<babelfont::Font, JsValue> {
     deserialize_font_from_value_str(json_value).map_err(|msg| JsValue::from_str(&msg))
 }
 
@@ -10388,26 +10418,14 @@ fn glyph_name_for_error_path(json_value: &serde_json::Value, path: &str) -> Opti
         .map(str::to_string)
 }
 
-/// Internal: store a babelfont `serde_json::Value` in all Rust caches.
-/// Equivalent to `store_font()` but accepts a pre-parsed JSON value.
-fn store_font_from_value(mut json_value: serde_json::Value) -> Result<(), JsValue> {
-    let _span = PerfSpan::start("store_font_from_value.total");
-    if json_value.get("glyphs").is_none() {
-        json_value["glyphs"] = serde_json::Value::Array(Vec::new());
-    }
-    // Release stale derived caches BEFORE allocating the new babelfont::Font
-    // and FeatureFile so WASM linear memory does not double at peak.
+fn clear_caches_before_store_font() {
     LOCAL_SPARSE_BACKED_FONT.store(false, Ordering::Relaxed);
     *lock_unpoisoned(&FONT_CACHE) = None;
     clear_layout_closure_caches();
     clear_derived_font_caches(true);
+}
 
-    // Deserialize into babelfont::Font straight from the value (no string
-    // round trip or retained serde_json::Value duplicate).
-    let font = {
-        let _deserialize_span = PerfSpan::start("store_font_from_value.deserialize_font");
-        deserialize_font_from_value(&json_value)?
-    };
+fn finish_store_font(font: babelfont::Font) {
     let glyph_index: HashMap<String, usize> = font
         .glyphs
         .iter()
@@ -10420,7 +10438,28 @@ fn store_font_from_value(mut json_value: serde_json::Value) -> Result<(), JsValu
     // Build FeatureFile before acquiring FONT_CACHE lock to avoid re-entrant lock
     let _feature_span = PerfSpan::start("store_font_from_value.feature_file");
     install_font_and_feature_caches(font);
+}
 
+/// Internal: store a babelfont `serde_json::Value` in all Rust caches.
+/// Equivalent to `store_font()` but accepts a pre-parsed JSON value.
+fn store_font_from_value(mut json_value: serde_json::Value) -> Result<(), JsValue> {
+    let _span = PerfSpan::start("store_font_from_value.total");
+    if json_value.get("glyphs").is_none() {
+        json_value["glyphs"] = serde_json::Value::Array(Vec::new());
+    }
+    // Release stale derived caches BEFORE allocating the new babelfont::Font
+    // and FeatureFile so WASM linear memory does not double at peak.
+    clear_caches_before_store_font();
+
+    // Deserialize into babelfont::Font straight from the value (no string
+    // round trip or retained serde_json::Value duplicate).
+    let font = {
+        let _deserialize_span = PerfSpan::start("store_font_from_value.deserialize_font");
+        deserialize_font_from_value(&mut json_value)?
+    };
+    // CW-269: Drop the JSON DOM immediately after deserialization.
+    drop(json_value);
+    finish_store_font(font);
     Ok(())
 }
 
@@ -10439,12 +10478,26 @@ pub fn store_font(babelfont_json: &str) -> Result<(), JsValue> {
     // Explicit bootstrap/rebaseline compatibility boundary. Interactive edits
     // update the cached document through apply_yjs_update instead.
     let _store_span = PerfSpan::start("store_font.total");
+    // CW-269: Release stale caches BEFORE deserializing, and stream directly from
+    // `&str` without building an intermediate full-font `serde_json::Value` DOM.
+    // Fall back to `serde_json::Value` ONLY on error (e.g. missing `"glyphs"` or
+    // error-path glyph name diagnostics).
+    clear_caches_before_store_font();
     let _parse_span = PerfSpan::start("store_font.parse_json");
-    let json_value: serde_json::Value = serde_json::from_str(babelfont_json)
-        .map_err(|e| JsValue::from_str(&format!("JSON parse error: {}", e)))?;
-    drop(_parse_span);
-
-    store_font_from_value(json_value)
+    let mut de = serde_json::Deserializer::from_str(babelfont_json);
+    match serde_path_to_error::deserialize::<_, babelfont::Font>(&mut de) {
+        Ok(font) => {
+            drop(_parse_span);
+            finish_store_font(font);
+            Ok(())
+        }
+        Err(_) => {
+            let json_value: serde_json::Value = serde_json::from_str(babelfont_json)
+                .map_err(|e| JsValue::from_str(&format!("JSON parse error: {}", e)))?;
+            drop(_parse_span);
+            store_font_from_value(json_value)
+        }
+    }
 }
 
 /// Seed the Rust Y.Doc from a full Yjs binary state (v1 encoding) without
@@ -11406,6 +11459,7 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                         let mut taken_native_glyph_index =
                             lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE).take();
                         let mut native_glyph_membership_changed = false;
+                        let mut native_glyph_added = false;
                         let mut exported_changed = false;
                         let mut components_changed = false;
                         {
@@ -11427,8 +11481,9 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                                     {
                                         continue;
                                     }
-                                    let removed_or_added = parsed_glyph.is_none()
-                                        || !known_glyph_names.contains(glyph_name);
+                                    let is_added = parsed_glyph.is_some()
+                                        && !known_glyph_names.contains(glyph_name);
+                                    let removed_or_added = parsed_glyph.is_none() || is_added;
                                     if let Some(ref incoming) = parsed_glyph {
                                         let existing_opt = taken_native_glyph_index
                                             .as_ref()
@@ -11461,6 +11516,9 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                                     ) && removed_or_added
                                     {
                                         native_glyph_membership_changed = true;
+                                        if is_added {
+                                            native_glyph_added = true;
+                                        }
                                     }
                                 }
                                 for (target, parsed_layer) in &mut validated_layer_snapshots {
@@ -11515,12 +11573,13 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                         }
                         *lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE) = taken_native_glyph_index;
 
-                        // CW-260: If any patched glyph toggled `exported`, changed component
-                        // references, or changed membership of a glyph in the active subset,
-                        // invalidate active subset/closure caches instead of patching
-                        // `SUBSET_FONT_CACHE` / `FILTERED_FONT_CACHE` in place.
+                        // CW-260 / CW-265: If any patched glyph toggled `exported`, changed
+                        // component references, added/hydrated a new glyph, or changed membership
+                        // of a glyph in the active subset, invalidate active subset/closure
+                        // caches instead of patching `SUBSET_FONT_CACHE` / `FILTERED_FONT_CACHE`.
                         if exported_changed
                             || components_changed
+                            || native_glyph_added
                             || (native_glyph_membership_changed && subset_cache_refresh.is_some())
                         {
                             subset_cache_refresh = None;
@@ -11560,10 +11619,9 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                             || invalidate_layout_closure;
 
                         if refresh_masters || refresh_axes {
-                            // Drop SUBSET_FONT_CACHE rather than injecting unpruned
-                            // full-font masters/kerning or stale axis definitions.
-                            *lock_unpoisoned(&SUBSET_FONT_CACHE) = None;
-                            SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
+                            // CW-265: Drop both `SUBSET_FONT_CACHE` and `SUBSET_HEADER_CACHE`
+                            // rather than injecting unpruned full-font masters/kerning or stale axes.
+                            clear_subset_and_header_caches();
                         } else if let Some((subset_key, subset_epoch, subset_glyphs)) =
                             subset_cache_refresh.as_ref()
                         {
@@ -20693,8 +20751,8 @@ mod tests {
             TEST_FONT_JSON,
             include_str!("../../webapp/examples/ManufacturedKink.babelfont"),
         ] {
-            let value: serde_json::Value = serde_json::from_str(source).unwrap();
-            let from_value = deserialize_font_from_value(&value).unwrap();
+            let mut value: serde_json::Value = serde_json::from_str(source).unwrap();
+            let from_value = deserialize_font_from_value(&mut value).unwrap();
             let text = serde_json::to_string(&value).unwrap();
             let from_text: babelfont::Font = serde_json::from_str(&text).unwrap();
             assert_eq!(
@@ -27335,7 +27393,7 @@ mod tests {
 
     #[test]
     fn m26_deserialize_font_from_value_reports_path_and_glyph_name() {
-        let malformed = serde_json::json!({
+        let mut malformed = serde_json::json!({
             "upm": 1000,
             "glyphs": [
                 {
@@ -27347,7 +27405,7 @@ mod tests {
             ]
         });
 
-        let msg = deserialize_font_from_value_str(&malformed)
+        let msg = deserialize_font_from_value_str(&mut malformed)
             .expect_err("malformed glyph must fail deserialization");
         assert!(
             msg.contains("glyph badglyph") && msg.contains("glyphs[0]"),

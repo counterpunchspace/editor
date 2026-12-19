@@ -212,10 +212,10 @@ fn merge_glyph_arcs_into_shared_active_font(
     final_rev
 }
 
-fn pack_hydrated_glyph_shards(encoded_glyphs: Vec<(String, serde_json::Value, Vec<u8>)>) -> Vec<u8> {
+fn pack_hydrated_glyph_shards(encoded_glyphs: Vec<(String, Vec<u8>)>) -> Vec<u8> {
     let mut out = Vec::with_capacity(encoded_glyphs.len() * 512 + 4);
     out.extend_from_slice(&(encoded_glyphs.len() as u32).to_le_bytes());
-    for (gid, _, bytes) in encoded_glyphs {
+    for (gid, bytes) in encoded_glyphs {
         let id_bytes = gid.as_bytes();
         out.extend_from_slice(&(id_bytes.len() as u32).to_le_bytes());
         out.extend_from_slice(id_bytes);
@@ -1342,16 +1342,37 @@ pub fn doc_set_path_json(handle: u32, path_json: &str, value_json: String) -> Re
     // CW-100: Drop raw JSON string immediately before mutating DOC_STORE.
     drop(value_json);
     prepare_yrs_fs_backing_for_mutation(handle, &segs, true);
-    // CW-245: On glyph rename, also evict any stale backing entry keyed under the new name.
-    if let [PathSeg::Key(g), PathSeg::Index(_), PathSeg::Key(k)] = segs.as_slice() {
-        if g == "glyphs" && k == "name" {
-            if let Some(new_name) = val.as_str() {
-                if doc_has_any_yrs_fs_backing(handle) {
+    // CW-245 / CW-266: Also evict/detach any stale backing keyed under the new name or layer id.
+    if doc_has_any_yrs_fs_backing(handle) {
+        match segs.as_slice() {
+            [PathSeg::Key(g), PathSeg::Index(_), PathSeg::Key(k)]
+                if g == "glyphs" && k == "name" =>
+            {
+                if let Some(new_name) = val.as_str() {
                     YRS_FS_BACKING.with(|cell| {
                         cell.borrow_mut().remove(&(handle, new_name.to_string()));
                     });
                 }
             }
+            [PathSeg::Key(g), PathSeg::Index(gi), PathSeg::Key(ls), PathSeg::Index(_)]
+                if g == "glyphs" && ls == "layers" =>
+            {
+                if let Some(new_id) = val.get("id").and_then(serde_json::Value::as_str) {
+                    if let Some((gname, _)) = doc_glyph_and_layer_identity(handle, *gi, None) {
+                        mutate_yrs_fs_backing_entry(handle, &gname, |e| e.detach_layer(new_id));
+                    }
+                }
+            }
+            [PathSeg::Key(g), PathSeg::Index(gi), PathSeg::Key(ls), PathSeg::Index(_), PathSeg::Key(id_k)]
+                if g == "glyphs" && ls == "layers" && id_k == "id" =>
+            {
+                if let Some(new_id) = val.as_str() {
+                    if let Some((gname, _)) = doc_glyph_and_layer_identity(handle, *gi, None) {
+                        mutate_yrs_fs_backing_entry(handle, &gname, |e| e.detach_layer(new_id));
+                    }
+                }
+            }
+            _ => {}
         }
     }
     with_doc_mut_result(handle, || false, |doc| Ok(doc.set_path(&segs, val)))
@@ -1717,7 +1738,8 @@ pub fn doc_set_f64(handle: u32, path_json: &str, value: f64) -> Result<bool, JsV
         return Ok(false);
     }
     prepare_yrs_fs_backing_for_mutation(handle, &segs, true);
-    let num = if value.fract() == 0.0 && value >= (i64::MIN as f64) && value <= (i64::MAX as f64) {
+    // CW-268: Strict `<` so `2^63` (`i64::MAX as f64`) does not saturate to `i64::MAX`.
+    let num = if value.fract() == 0.0 && value >= (i64::MIN as f64) && value < (i64::MAX as f64) {
         serde_json::Number::from(value as i64)
     } else {
         let Some(n) = serde_json::Number::from_f64(value) else {
@@ -1805,26 +1827,20 @@ pub fn ydoc_hydrate_local_glyphs_batch(
 ) -> Result<Vec<u8>, JsValue> {
     let items: Vec<HydrateGlyphItemJs> = serde_json::from_str(items_json).map_err(err_to_js)?;
     let base_cid = (client_id_base.max(1.0) as u64) & 0x7fff_ffff;
-    let mut encoded_glyphs: Vec<(String, serde_json::Value, Vec<u8>)> =
-        Vec::with_capacity(items.len());
+    let mut encoded_shards: Vec<(String, Vec<u8>)> = Vec::with_capacity(items.len());
     for (idx, item) in items.into_iter().enumerate() {
-        encoded_glyphs.push(encode_hydrated_glyph_entry(
-            item.glyph_id,
-            item.glyph_json,
-            base_cid,
-            idx,
-            false,
-        )?);
+        let (gid, glyph_val, bytes) =
+            encode_hydrated_glyph_entry(item.glyph_id, item.glyph_json, base_cid, idx, false)?;
+        with_doc_mut(handle, |doc| {
+            doc.upsert_glyph(glyph_val);
+        });
+        encoded_shards.push((gid, bytes));
     }
-
     with_doc_mut(handle, |doc| {
-        for (_, glyph_val, _) in &mut encoded_glyphs {
-            doc.upsert_glyph(std::mem::take(glyph_val));
-        }
         doc.align_glyphs_to_glyph_order();
     });
 
-    Ok(pack_hydrated_glyph_shards(encoded_glyphs))
+    Ok(pack_hydrated_glyph_shards(encoded_shards))
 }
 
 #[derive(Deserialize)]
@@ -1905,8 +1921,10 @@ pub fn ydoc_hydrate_local_glyphs_from_shared_worker(
         .map(|f| f.glyphs.iter().map(|g| (g.name.as_str(), g)).collect());
 
     let base_cid = (client_id_base.max(1.0) as u64) & 0x7fff_ffff;
-    let mut encoded_glyphs: Vec<(String, serde_json::Value, Vec<u8>)> =
-        Vec::with_capacity(pairs.len());
+    // CW-270: Upsert each hydrated glyph into DOC_STORE per-iteration and drop its
+    // `serde_json::Value` immediately instead of batch-buffering all DOM values.
+    let mut encoded_shards: Vec<(String, Vec<u8>)> = Vec::with_capacity(pairs.len());
+    let mut updated_arcs: Vec<Arc<babelfont::Glyph>> = Vec::new();
 
     for (idx, pair) in pairs.iter().enumerate() {
         let glyph_opt: Option<&babelfont::Glyph> = if let Some(u) = unified_guard.as_deref() {
@@ -1921,31 +1939,26 @@ pub fn ydoc_hydrate_local_glyphs_from_shared_worker(
         };
         let mut glyph_val = serde_json::to_value(glyph).map_err(err_to_js)?;
         sanitize_empty_ref_components(&mut glyph_val);
-        encoded_glyphs.push(encode_hydrated_glyph_entry(
-            pair.glyph_id.clone(),
-            glyph_val,
-            base_cid,
-            idx,
-            true,
-        )?);
-    }
-
-    let mut updated_arcs: Vec<Arc<babelfont::Glyph>> = Vec::new();
-    with_doc_mut(handle, |doc| {
-        for (_, glyph_val, _) in &mut encoded_glyphs {
-            let g_name = glyph_val
-                .get("name")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string);
-            doc.upsert_glyph(std::mem::take(glyph_val));
+        let (gid, stamped_val, bytes) =
+            encode_hydrated_glyph_entry(pair.glyph_id.clone(), glyph_val, base_cid, idx, true)?;
+        let g_name = stamped_val
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        with_doc_mut(handle, |doc| {
+            doc.upsert_glyph(stamped_val);
             if let Some(name) = g_name {
-                if let Some(&idx) = doc.glyph_index.get(name.as_str()) {
-                    if let Some(arc) = doc.glyphs[idx].as_typed_arc() {
+                if let Some(&gi) = doc.glyph_index.get(name.as_str()) {
+                    if let Some(arc) = doc.glyphs[gi].as_typed_arc() {
                         updated_arcs.push(Arc::clone(arc));
                     }
                 }
             }
-        }
+        });
+        encoded_shards.push((gid, bytes));
+    }
+
+    with_doc_mut(handle, |doc| {
         doc.align_glyphs_to_glyph_order();
     });
 
@@ -1956,7 +1969,7 @@ pub fn ydoc_hydrate_local_glyphs_from_shared_worker(
         merge_glyph_arcs_into_shared_active_font(&updated_arcs, false, 0);
     }
 
-    Ok(pack_hydrated_glyph_shards(encoded_glyphs))
+    Ok(pack_hydrated_glyph_shards(encoded_shards))
 }
 
 #[wasm_bindgen]
@@ -6294,6 +6307,82 @@ mod ct4_yrs_ref_tests {
             "CW-255: removed glyph returned by doc_array_splice_json must retain offloaded format_specific"
         );
         assert!(!doc_has_yrs_fs_backing(doc_h));
+        assert!(yrs_doc_destroy_without_materialize(yrs_h));
+        assert!(doc_close(doc_h));
+    }
+
+    #[test]
+    fn cw266_and_cw268_layer_id_detach_and_i64_max_boundary() {
+        let font_json = serde_json::json!({
+            "upm": 1000,
+            "masters": [{"id": "M1", "name": {"dflt": "Regular"}, "location": {}}],
+            "glyphs": [{
+                "name": "a",
+                "category": "Base",
+                "exported": true,
+                "layers": [
+                    {
+                        "id": "M1",
+                        "width": 500.0,
+                        "master": {"type": "DefaultForMaster", "master": "M1"},
+                        "shapes": []
+                    },
+                    {
+                        "id": "M2",
+                        "width": 600.0,
+                        "master": {"type": "DefaultForMaster", "master": "M1"},
+                        "shapes": []
+                    }
+                ]
+            }]
+        });
+        let doc_h = doc_open_json(font_json.to_string()).unwrap();
+        // CW-268: `2^63` (`i64::MAX as f64`) must NOT saturate to `i64::MAX` (9223372036854775807).
+        let two_pow_63 = i64::MAX as f64; // 9223372036854775808.0
+        assert!(doc_set_f64(doc_h, r#"["customNum"]"#, two_pow_63).unwrap());
+        let raw_num = doc_get_path_json(doc_h, r#"["customNum"]"#).unwrap();
+        assert_ne!(raw_num, "9223372036854775807", "CW-268: 2^63 must not saturate to i64::MAX");
+
+        // CW-266: Renaming layer[1].id to "M1" detaches any backing keyed under "M1".
+        let yrs_h = yrs_doc_create(Some(266.0), false);
+        with_yrs_doc_str(yrs_h, |ydoc| {
+            let gmap = ydoc.get_or_insert_map("glyph");
+            let mut txn = ydoc.transact_mut();
+            gmap.insert(&mut txn, "name", "a");
+            gmap.insert(&mut txn, "category", "Base");
+            gmap.insert(&mut txn, "exported", true);
+            let layers = gmap.insert(&mut txn, "layers", yrs::MapPrelim::<yrs::Any>::new());
+            let _order =
+                gmap.insert(&mut txn, "layerOrder", yrs::ArrayPrelim::from(vec!["M1", "M2"]));
+            let lmap = layers.insert(&mut txn, "M1", yrs::MapPrelim::<yrs::Any>::new());
+            lmap.insert(&mut txn, "id", "M1");
+            lmap.insert(&mut txn, "width", 500.0);
+            let mref = lmap.insert(&mut txn, "master", yrs::MapPrelim::<yrs::Any>::new());
+            mref.insert(&mut txn, "type", "DefaultForMaster");
+            mref.insert(&mut txn, "master", "M1");
+            let lfs = lmap.insert(&mut txn, "format_specific", yrs::MapPrelim::<yrs::Any>::new());
+            for i in 0..=counterpunch_core::ydoc_read::YRS_FS_BACKING_MIN_KEYS {
+                lfs.insert(&mut txn, format!("fuzz.{i}"), format!("v-{i}"));
+            }
+            let l2 = layers.insert(&mut txn, "M2", yrs::MapPrelim::<yrs::Any>::new());
+            l2.insert(&mut txn, "id", "M2");
+            l2.insert(&mut txn, "width", 600.0);
+            let mref2 = l2.insert(&mut txn, "master", yrs::MapPrelim::<yrs::Any>::new());
+            mref2.insert(&mut txn, "type", "DefaultForMaster");
+            mref2.insert(&mut txn, "master", "M1");
+            Ok(())
+        })
+        .unwrap();
+        assert!(yrs_glyph_doc_to_rust_doc(yrs_h, doc_h, 0).unwrap());
+        assert!(doc_has_yrs_fs_backing(doc_h));
+        assert!(
+            doc_set_path_json(doc_h, r#"["glyphs",0,"layers",1,"id"]"#, r#""M1""#.to_string())
+                .unwrap()
+        );
+        assert!(
+            !doc_has_yrs_fs_backing(doc_h),
+            "CW-266: renaming a layer id onto a backed id must detach that id's backing"
+        );
         assert!(yrs_doc_destroy_without_materialize(yrs_h));
         assert!(doc_close(doc_h));
     }
