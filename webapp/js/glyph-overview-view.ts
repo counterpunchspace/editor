@@ -1351,6 +1351,25 @@ export class GlyphOverviewView {
             children.length === ordered.length &&
             ordered.every((element, index) => children[index] === element);
         if (alreadyInPlace) return;
+        // PM-251: Append-at-end fast path (e.g. glyph-add) avoids clearing and
+        // re-inserting all existing overview tiles.
+        if (children.length > 0 && children.length < ordered.length) {
+            let isPrefix = true;
+            for (let i = 0; i < children.length; i += 1) {
+                if (children[i] !== ordered[i]) {
+                    isPrefix = false;
+                    break;
+                }
+            }
+            if (isPrefix) {
+                const trailing = document.createDocumentFragment();
+                for (let i = children.length; i < ordered.length; i += 1) {
+                    trailing.appendChild(ordered[i]);
+                }
+                this.container.appendChild(trailing);
+                return;
+            }
+        }
         const fragment = document.createDocumentFragment();
         for (const element of ordered) fragment.appendChild(element);
         this.container.innerHTML = '';

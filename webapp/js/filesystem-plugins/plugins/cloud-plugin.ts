@@ -4420,10 +4420,14 @@ export class CloudPlugin extends FilesystemPlugin {
             await session.waitForLayoutRoomsStored(60_000, newLayoutIds);
         } catch (error) {
             if (isStale()) return;
+            // CT-120: Never publish the adopted room layout switch until all
+            // new layout rooms are confirmed stored; keep `_layoutCoreOutbox`
+            // held rather than pointing peers at unseeded rooms.
             console.warn(
-                '[CloudPlugin] Waiting for adopted room layout failed; publishing pending core updates anyway:',
+                '[CloudPlugin] Waiting for adopted room layout failed; keeping core layout switch held until layout rooms are stored:',
                 error
             );
+            return;
         }
         if (isStale()) return;
         if (bridge.publishAdoptedRoomLayout() && bridge.roomLayout) {

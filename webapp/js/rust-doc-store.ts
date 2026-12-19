@@ -179,6 +179,8 @@ function getInternedProxy(
     return obj;
 }
 
+const MAX_DOC_PROXY_CACHE_ENTRIES = 512;
+
 function internProxy(
     handle: number,
     key: string,
@@ -192,6 +194,10 @@ function internProxy(
         docProxyCaches.set(handle, cache);
     }
     if (cache.has(key)) deleteProxyCacheEntry(cache, key);
+    else if (cache.size >= MAX_DOC_PROXY_CACHE_ENTRIES) {
+        const oldestKey = cache.keys().next().value;
+        if (oldestKey !== undefined) deleteProxyCacheEntry(cache, oldestKey);
+    }
     const token = {};
     cache.set(key, { ref: new WeakRef(proxy), isArray, token });
     proxyCleanupRegistry?.register(proxy, { handle, key }, token);
@@ -389,6 +395,25 @@ function syncReadWindowAfterRustMutation(
         }
     }
     win.rev = backend.doc_revision(handle);
+}
+
+/**
+ * Single-glyph read-window invalidation for drawing-only Rust-direct writes
+ * (PM-254): drops only `glyphIdx`'s cached glyph object and advances `win.rev`
+ * without discarding `glyphNames`, `glyphCodepoints`, or sibling glyphs.
+ */
+export function invalidateGlyphReadWindowEntry(
+    handle: number,
+    glyphIdx: number,
+    prevRev?: number
+): void {
+    invalidateProxySubtree(handle, ['glyphs', glyphIdx], false);
+    const win = glyphReadWindows.get(handle);
+    if (!win) return;
+    win.glyphs.delete(glyphIdx);
+    if (prevRev !== undefined && win.rev === prevRev) {
+        win.rev = getRustDocBackend().doc_revision(handle);
+    }
 }
 
 export function syncReadWindowAfterDirectGlyphWrite(
@@ -744,6 +769,7 @@ const glyphReadWindows = new Map<
     {
         rev: number;
         metaRev: number;
+        topoRev: number;
         glyphs: Map<number, Record<string, unknown>>;
         metaFields: Map<string, unknown>;
         glyphNames: string[] | null;
@@ -757,14 +783,25 @@ function getDocMetaRevision(backend: RustDocBackend, handle: number): number {
         : backend.doc_revision(handle);
 }
 
+function getDocTopologyRevision(
+    backend: RustDocBackend,
+    handle: number
+): number {
+    return typeof backend.doc_topology_revision === 'function'
+        ? backend.doc_topology_revision(handle)
+        : backend.doc_revision(handle);
+}
+
 function getDocReadWindow(backend: RustDocBackend, handle: number) {
     const rev = backend.doc_revision(handle);
     const metaRev = getDocMetaRevision(backend, handle);
+    const topoRev = getDocTopologyRevision(backend, handle);
     let win = glyphReadWindows.get(handle);
     if (!win) {
         win = {
             rev,
             metaRev,
+            topoRev,
             glyphs: new Map(),
             metaFields: new Map(),
             glyphNames: null,
@@ -776,6 +813,9 @@ function getDocReadWindow(backend: RustDocBackend, handle: number) {
     if (win.rev !== rev) {
         win.rev = rev;
         win.glyphs.clear();
+    }
+    if (win.topoRev !== topoRev || win.metaRev !== metaRev) {
+        win.topoRev = topoRev;
         win.glyphNames = null;
         win.glyphCodepoints.clear();
     }

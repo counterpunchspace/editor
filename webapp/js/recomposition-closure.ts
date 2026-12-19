@@ -5,7 +5,8 @@ import {
     getDrawingTouchKey,
     getPathSegments,
     isDerivedDrawingChangePath,
-    normalizeWorkerReplayTargets
+    normalizeWorkerReplayTargets,
+    unpackReplayValue
 } from './change-log';
 
 export type RecompositionEditKind =
@@ -142,16 +143,19 @@ export function deriveEditKindsFromChangeLogEntries(
     const k = deriveEditKindsFromOperations(
         entries.map((e) => {
             const path = getPathSegments(e.path);
+            const isDrawingSnapshot =
+                path.length === 4 &&
+                path[0] === 'glyphs' &&
+                path[2] === 'layers';
+            const rawOld = e.replayOldValue ?? e.oldValue;
+            const rawNew = e.replayNewValue ?? e.newValue;
             return {
                 path,
-                applyMode:
-                    path.length === 4 &&
-                    path[0] === 'glyphs' &&
-                    path[2] === 'layers'
-                        ? 'drawing-snapshot'
-                        : 'default',
-                oldValue: e.replayOldValue ?? e.oldValue,
-                newValue: e.replayNewValue ?? e.newValue
+                applyMode: isDrawingSnapshot ? 'drawing-snapshot' : 'default',
+                oldValue: isDrawingSnapshot
+                    ? unpackReplayValue(rawOld)
+                    : rawOld,
+                newValue: isDrawingSnapshot ? unpackReplayValue(rawNew) : rawNew
             };
         })
     );

@@ -52,6 +52,7 @@ import {
     withSuppressedModelRecording,
     withSuppressedMetricsKeyRecompute,
     workerBatchHasEdits,
+    runStationReinterpolateWorkerBatch,
     StationEditRefusedError,
     type ShapeZOrderCommand
 } from '../babelfont-model';
@@ -10048,10 +10049,44 @@ export class OutlineEditor {
             glyphName
         );
         const wasSelected = this.selectedDrawingId === drawingId;
+        const previousSelectedDrawingId = this.selectedDrawingId;
         if (!this.checkOutlineWriteAllowed('Delete drawing')) return false;
+        const drawingIndex = glyph.drawings.findIndex(
+            (d: any) => d?.id === drawingId
+        );
+        const removedDrawingSnapshot =
+            typeof drawing.toJSON === 'function'
+                ? JSON.parse(JSON.stringify(drawing.toJSON()))
+                : null;
         withSuppressedModelRecording(() => {
             glyph.removeDrawingById?.(drawingId);
         });
+        const restoreRemovedDrawing = (): void => {
+            if (removedDrawingSnapshot) {
+                withSuppressedModelRecording(() => {
+                    const layers = (glyph as any).data?.layers;
+                    if (Array.isArray(layers)) {
+                        const insertAt =
+                            drawingIndex >= 0 && drawingIndex <= layers.length
+                                ? drawingIndex
+                                : layers.length;
+                        layers.splice(insertAt, 0, removedDrawingSnapshot);
+                        (glyph as any)._invalidateDrawingCache?.();
+                    } else if (
+                        typeof (glyph as any).appendRawDrawing === 'function'
+                    ) {
+                        (glyph as any).appendRawDrawing(removedDrawingSnapshot);
+                    }
+                });
+            }
+            if (wasSelected) {
+                this.selectedDrawingId = previousSelectedDrawingId;
+                this.syncCurrentExactDrawingDataFromModel();
+                this.updateDrawingSelection();
+                this.glyphCanvas.updatePropertyPanel();
+                this.glyphCanvas.render();
+            }
+        };
         const currentFont = fontManager.currentFont;
         const canonicalDrawingWasRemoved = !currentFont?.babelfontData?.glyphs
             ?.find(
@@ -10070,6 +10105,7 @@ export class OutlineEditor {
             console.error(
                 `[OutlineEditor] Unable to remove ${sourceGlyphName}/${drawingId} from canonical storage.`
             );
+            restoreRemovedDrawing();
             return false;
         }
         if (wasSelected) {
@@ -10079,13 +10115,19 @@ export class OutlineEditor {
             this.clearAllSelections();
             this.updateDrawingSelection();
         }
-        await this.commitStructuralDrawingSyncAndRefresh(
-            sourceGlyphName,
-            drawingId,
-            'Delete drawing sync',
-            options?.changeSource || 'drawing-delete',
-            window.patchSyncEngine
-        );
+        try {
+            await this.commitStructuralDrawingSyncAndRefresh(
+                sourceGlyphName,
+                drawingId,
+                'Delete drawing sync',
+                options?.changeSource || 'drawing-delete',
+                window.patchSyncEngine
+            );
+        } catch (error) {
+            restoreRemovedDrawing();
+            reportRefusedEdit(error);
+            return false;
+        }
         if (wasSelected && userspaceLocation) {
             await this.selectInterpolatedUserspaceLocation(
                 userspaceLocation,
@@ -10363,54 +10405,22 @@ export class OutlineEditor {
             'edit “Reinterpolate station drawings”'
         );
         this.prepareStructuralOutlineCompile('keyboard-outline');
-        beginLoadingCursor();
-        beginStartupInteractionLock();
-        try {
-            let batchResult: Awaited<
-                ReturnType<
-                    typeof fontManager.buildWorkerReinterpolateStationDrawingsBatch
-                >
-            >;
-            try {
-                batchResult =
-                    await fontManager.buildWorkerReinterpolateStationDrawingsBatch(
-                        stationId
-                    );
-            } catch (error) {
-                throw new StationEditRefusedError(
-                    'reinterpolate the station’s drawings',
-                    error
-                );
-            }
-            if (
+        await runStationReinterpolateWorkerBatch(stationId, {
+            bridge,
+            isStaleContext: () =>
                 window.currentFontModel !== fontModelAtStart ||
                 fontManager.currentFont !== fontAtStart ||
-                window.patchSyncEngine !== bridge
-            )
-                return;
-            bridge.assertLocalWriteAllowed?.(
-                'edit “Reinterpolate station drawings”'
-            );
-            if (!workerBatchHasEdits(batchResult)) return;
-            applyWorkerGeneratedYjsUpdate(
-                bridge,
-                batchResult.update,
-                buildInterpolationRustBatchOperations(batchResult.metadata),
-                'Reinterpolate drawing batch sync',
-                batchResult.updates?.length ? batchResult.updates : undefined
-            );
-            await this.refreshAfterStructuralDrawingEdit(
-                'batch',
-                'station-reinterpolate-batch',
-                {
-                    scheduleCompile: false,
-                    dispatchGlyphChanged: false
-                }
-            );
-        } finally {
-            endStartupInteractionLock();
-            endLoadingCursor();
-        }
+                window.patchSyncEngine !== bridge,
+            afterApply: () =>
+                this.refreshAfterStructuralDrawingEdit(
+                    'batch',
+                    'station-reinterpolate-batch',
+                    {
+                        scheduleCompile: false,
+                        dispatchGlyphChanged: false
+                    }
+                )
+        });
     }
     /**
      * Look up the userspace location for a drawing by its ID.

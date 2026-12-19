@@ -24,6 +24,7 @@ import {
     type GlyphTile
 } from './glyph-overview-view';
 import { Logger } from './logger';
+import { listOverviewGlyphRecords } from './filesystem-plugins/cloud-glyph-catalog';
 import {
     createBackdropTippyMenu,
     keyboardShortcutHtml,
@@ -229,7 +230,27 @@ class GlyphOverview extends GlyphOverviewView {
 
     private pendingHiddenFontModelSync = false;
     private pendingHiddenPropertyPanelUpdate = false;
+    private pendingHiddenGlyphSync = false;
     private overviewVisibilityObserver: MutationObserver | null = null;
+
+    public markPendingHiddenGlyphSync(): void {
+        this.pendingHiddenGlyphSync = true;
+    }
+
+    public flushPendingHiddenGlyphSync(): void {
+        if (!this.pendingHiddenGlyphSync) return;
+        this.pendingHiddenGlyphSync = false;
+        const glyphs = listOverviewGlyphRecords({
+            fontJson: window.fontManager?.currentFont?.babelfontData as
+                Record<string, unknown> | null | undefined,
+            hydratedGlyphs: window.currentFontModel?.glyphs || []
+        }).map((glyph) => ({
+            id: glyph.id,
+            name: glyph.name,
+            codepoints: glyph.codepoints
+        }));
+        void this.syncGlyphs(glyphs);
+    }
 
     protected override isOverviewHidden(): boolean {
         if (typeof document === 'undefined') return false;
@@ -414,6 +435,7 @@ class GlyphOverview extends GlyphOverviewView {
             if (overviewView) {
                 this.overviewVisibilityObserver = new MutationObserver(() => {
                     if (this.isOverviewHidden()) return;
+                    this.flushPendingHiddenGlyphSync();
                     if (this.pendingHiddenFontModelSync) {
                         this.pendingHiddenFontModelSync = false;
                         this.onFontModelSyncBound();
@@ -3374,6 +3396,7 @@ class GlyphOverview extends GlyphOverviewView {
         this.overviewVisibilityObserver = null;
         this.pendingHiddenFontModelSync = false;
         this.pendingHiddenPropertyPanelUpdate = false;
+        this.pendingHiddenGlyphSync = false;
         if (this.propertyPanelUpdateRafId !== null) {
             cancelAnimationFrame(this.propertyPanelUpdateRafId);
             this.propertyPanelUpdateRafId = null;

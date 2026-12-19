@@ -1363,10 +1363,14 @@ export function materializeMixedFusedPreviewOverlay(
         layerId: string;
         layerData: Babelfont.Layer;
     }> | null,
-    normalizeDrawing: (layerData: Babelfont.Layer) => Babelfont.Layer
+    normalizeDrawing: (layerData: Babelfont.Layer) => Babelfont.Layer,
+    forceMaterialize: boolean = false
 ): FusedPreviewOverlay {
     const sharedTargets = overlay.sharedPreviewTargets ?? [];
-    if (sharedTargets.length === 0 || overlay.layerUpdates.length === 0) {
+    if (
+        sharedTargets.length === 0 ||
+        (!forceMaterialize && overlay.layerUpdates.length === 0)
+    ) {
         return overlay;
     }
     const existingKeys = new Set(
@@ -5324,37 +5328,15 @@ class FontManager {
                     // PREVIEW_OVERLAY slot holds both (live preview wins per
                     // glyphName/layerId) without compileFilterOverlay wiping
                     // the staged live preview (CW-263).
-                    const existingLiveKeys = new Set(
-                        livePreviewForFilterMerge.layerUpdates.map(
-                            (u) => `${u.glyphName}\0${u.layerId}`
-                        )
+                    const materializedLive = materializeMixedFusedPreviewOverlay(
+                        livePreviewForFilterMerge,
+                        (targets) =>
+                            this.collectChangedDrawingUpdatesFromTargets(
+                                targets
+                            ),
+                        (layerData) => this.normalizeDrawingForRust(layerData),
+                        true
                     );
-                    const nonOverlappingSharedTargets = (
-                        livePreviewForFilterMerge.sharedPreviewTargets ?? []
-                    ).filter(
-                        (t) =>
-                            !existingLiveKeys.has(
-                                `${t.glyphName}\0${t.layerId}`
-                            )
-                    );
-                    const materializedSharedUpdates: FusedPreviewLayerUpdate[] =
-                        nonOverlappingSharedTargets.length > 0
-                            ? (
-                                  this.collectChangedDrawingUpdatesFromTargets(
-                                      nonOverlappingSharedTargets
-                                  ) ?? []
-                              ).map((u) => ({
-                                  glyphName: u.glyphName,
-                                  layerId: u.layerId,
-                                  layerData: this.normalizeDrawingForRust(
-                                      u.layerData
-                                  )
-                              }))
-                            : [];
-                    const materializedLiveUpdates: FusedPreviewLayerUpdate[] = [
-                        ...livePreviewForFilterMerge.layerUpdates,
-                        ...materializedSharedUpdates
-                    ];
                     const filterBase = mergeFusedPreviewOverlay(null, {
                         layerUpdates: compileFilters.drawingUpdates.map(
                             (update) => ({
@@ -5365,11 +5347,10 @@ class FontManager {
                         ),
                         nonGlyphChangeHints: ['compile-filter']
                     });
-                    fusedPreviewOverlay = mergeFusedPreviewOverlay(filterBase, {
-                        ...livePreviewForFilterMerge,
-                        layerUpdates: materializedLiveUpdates,
-                        sharedPreviewTargets: []
-                    });
+                    fusedPreviewOverlay = mergeFusedPreviewOverlay(
+                        filterBase,
+                        materializedLive
+                    );
                 } else if (hasFilterDrawingUpdates) {
                     // Fuse compile-filter drawing updates directly into the
                     // single compileEditingCached worker turn so staging +

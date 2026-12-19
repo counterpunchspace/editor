@@ -103,6 +103,7 @@ import {
     getRustDocPath,
     hydrateLocalGlyphsBatchInRust,
     hydrateLocalGlyphsFromSharedWorkerInRust,
+    invalidateGlyphReadWindowEntry,
     openRustDoc,
     reorderRustGlyphs,
     spliceArrayDiscard,
@@ -1530,6 +1531,35 @@ type UndoTarget = {
 
 const changeLogEntryApproxBytesCache = new WeakMap<ChangeLogEntry, number>();
 
+const HEAVY_APPROX_BYTE_KEYS = [
+    'format_specific',
+    'layers',
+    'shapes',
+    'features',
+    'kerning',
+    'glyphs'
+] as const;
+
+function pickStridedIndices(len: number, maxSamples: number): number[] {
+    if (len <= maxSamples) {
+        const out: number[] = [];
+        for (let i = 0; i < len; i += 1) out.push(i);
+        return out;
+    }
+    const indices: number[] = [];
+    const last = len - 1;
+    const step = last / (maxSamples - 1);
+    let prev = -1;
+    for (let s = 0; s < maxSamples; s += 1) {
+        const idx = s === maxSamples - 1 ? last : Math.floor(s * step);
+        if (idx !== prev) {
+            indices.push(idx);
+            prev = idx;
+        }
+    }
+    return indices;
+}
+
 export function estimateValueApproxBytes(
     value: unknown,
     depth = 0,
@@ -1550,13 +1580,13 @@ export function estimateValueApproxBytes(
             return 64 + len * 64;
         }
         budget.nodes -= 1;
-        const maxSamples = Math.min(len, 16);
+        const sampleIndices = pickStridedIndices(len, 16);
         let sampledBytes = 0;
         let sampledCount = 0;
-        for (let i = 0; i < maxSamples; i += 1) {
+        for (const idx of sampleIndices) {
             if (sampledCount > 0 && budget.nodes <= 0) break;
             sampledBytes +=
-                16 + estimateValueApproxBytes(value[i], depth + 1, budget);
+                16 + estimateValueApproxBytes(value[idx], depth + 1, budget);
             sampledCount += 1;
         }
         return 64 + Math.round((sampledBytes / sampledCount) * len);
@@ -1566,10 +1596,10 @@ export function estimateValueApproxBytes(
     if (keyCount === 0) return 96;
     const record = value as Record<string, unknown>;
     if (depth >= 8 || budget.nodes <= 0) {
-        const cap = Math.min(keyCount, 32);
+        const sampleIndices = pickStridedIndices(keyCount, 32);
         let fallbackBytes = 0;
-        for (let i = 0; i < cap; i += 1) {
-            const k = keys[i];
+        for (const idx of sampleIndices) {
+            const k = keys[idx];
             const v = record[k];
             if (typeof v === 'string') {
                 fallbackBytes += k.length * 2 + 32 + v.length * 2 + 24;
@@ -1579,15 +1609,35 @@ export function estimateValueApproxBytes(
                 fallbackBytes += 96;
             }
         }
-        return 96 + Math.round((fallbackBytes / cap) * keyCount);
+        return (
+            96 +
+            Math.round((fallbackBytes / sampleIndices.length) * keyCount)
+        );
     }
     budget.nodes -= 1;
-    const maxSamples = Math.min(keyCount, 16);
+    const sampledKeySet = new Set<string>();
+    const sampleKeys: string[] = [];
+    for (const k of HEAVY_APPROX_BYTE_KEYS) {
+        if (Object.prototype.hasOwnProperty.call(record, k)) {
+            sampledKeySet.add(k);
+            sampleKeys.push(k);
+        }
+    }
+    const remainingSlots = Math.max(0, 16 - sampleKeys.length);
+    if (remainingSlots > 0) {
+        for (const idx of pickStridedIndices(keyCount, 16)) {
+            if (sampleKeys.length >= 16) break;
+            const k = keys[idx];
+            if (!sampledKeySet.has(k)) {
+                sampledKeySet.add(k);
+                sampleKeys.push(k);
+            }
+        }
+    }
     let sampledBytes = 0;
     let sampledCount = 0;
-    for (let i = 0; i < maxSamples; i += 1) {
+    for (const k of sampleKeys) {
         if (sampledCount > 0 && budget.nodes <= 0) break;
-        const k = keys[i];
         const childBudget =
             (k === 'format_specific' || k === 'features' || k === 'layers') &&
             budget.nodes <= 16
@@ -8096,19 +8146,19 @@ export class PatchSyncEngine {
                 typeof holderDocName === 'string' &&
                 holderDocName.length > 0 &&
                 holderDocName !== name;
+            const holderRetired =
+                isCatalogTombstone(catalog, holder) ||
+                this._pendingDestroyedGlyphIds.has(holder);
             const catalogPrefersIncoming =
                 catalog?.[glyphId]?.deleted !== true &&
                 catalog?.[glyphId]?.name === name &&
-                catalog?.[holder]?.name !== name;
-            if (!holderMovedAway && !catalogPrefersIncoming) blocked = true;
+                (holderRetired || catalog?.[holder]?.name !== name);
+            if (!holderMovedAway && !holderRetired && !catalogPrefersIncoming)
+                blocked = true;
             else {
                 this._deleteGlyphNameIfOwned(name, holder);
                 this._forgetGlyphNameForId(holder);
-                if (
-                    name !== holder &&
-                    !isCatalogTombstone(catalog, holder) &&
-                    !this._pendingDestroyedGlyphIds.has(holder)
-                )
+                if (name !== holder && !holderRetired)
                     this._blockedShardPreviousName.set(holder, name);
             }
         }
@@ -15058,10 +15108,18 @@ export class PatchSyncEngine {
         if (nextGlyphs.length > 0 || Array.isArray(fontRecord.glyphs)) {
             const glyphsDocHandle = getRustDocHandle(fontRecord.glyphs);
             let reorderedInRust = false;
-            if (glyphsDocHandle !== null) {
+            if (glyphsDocHandle !== null && Array.isArray(fontRecord.glyphs)) {
                 const keepIndices: number[] = [];
-                let allExistingRustSlots = true;
-                for (const g of nextGlyphs) {
+                const seenKeepIndices = new Set<number>();
+                const inserts: Array<{ targetIndex: number; glyph: Unsafe }> =
+                    [];
+                let canPatchInPlace = true;
+                for (
+                    let targetIndex = 0;
+                    targetIndex < nextGlyphs.length;
+                    targetIndex += 1
+                ) {
+                    const g = nextGlyphs[targetIndex];
                     const h = getRustDocHandle(g);
                     const p = getRustDocPath(g);
                     if (
@@ -15071,26 +15129,34 @@ export class PatchSyncEngine {
                         p[0] === 'glyphs' &&
                         typeof p[1] === 'number'
                     ) {
+                        if (seenKeepIndices.has(p[1])) {
+                            canPatchInPlace = false;
+                            break;
+                        }
+                        seenKeepIndices.add(p[1]);
                         keepIndices.push(p[1]);
                     } else {
-                        allExistingRustSlots = false;
-                        break;
+                        inserts.push({ targetIndex, glyph: g });
                     }
                 }
-                if (allExistingRustSlots) {
-                    const currentLen = Array.isArray(fontRecord.glyphs)
-                        ? fontRecord.glyphs.length
-                        : -1;
-                    if (
+                if (canPatchInPlace) {
+                    const currentLen = fontRecord.glyphs.length;
+                    const alreadyOrdered =
                         keepIndices.length === currentLen &&
-                        keepIndices.every((idx, i) => idx === i)
-                    ) {
+                        keepIndices.every((idx, i) => idx === i);
+                    const reorderedOk = alreadyOrdered
+                        ? true
+                        : reorderRustGlyphs(fontRecord.glyphs, keepIndices);
+                    if (reorderedOk) {
+                        for (const { targetIndex, glyph } of inserts) {
+                            spliceArrayDiscard(
+                                fontRecord.glyphs,
+                                targetIndex,
+                                0,
+                                glyph
+                            );
+                        }
                         reorderedInRust = true;
-                    } else {
-                        reorderedInRust = reorderRustGlyphs(
-                            fontRecord.glyphs,
-                            keepIndices
-                        );
                     }
                 }
             }
@@ -16462,7 +16528,7 @@ export class PatchSyncEngine {
                     scopeHint.layerId
                 );
                 if (applied === true) {
-                    syncReadWindowAfterDirectGlyphWrite(
+                    invalidateGlyphReadWindowEntry(
                         directDocHandle,
                         glyphIdx,
                         prevRev
@@ -20202,20 +20268,7 @@ export class PatchSyncEngine {
             );
             return true;
         }
-        const resettleDerivedDrawings =
-            shouldResettleDerivedDrawingsOnHistoryReplay(
-                item,
-                !!this._getResettleFontModel()
-            );
-        const eligibleEntries = resettleDerivedDrawings
-            ? item.entries.filter(
-                  (entry) =>
-                      !isDerivedDrawingChangePath(
-                          entry.path,
-                          item.originatingGlyphName
-                      )
-              )
-            : item.entries;
+        const eligibleEntries = this._eligibleHistoryEntriesForReplay(item);
         const matchesPath = this._createHistoryPathOverlapMatcher(
             eligibleEntries.flatMap(conflictTouchPathsForEntry)
         );
@@ -20286,25 +20339,29 @@ export class PatchSyncEngine {
      * sitting above a `'canvas'`-surface whole-`features` edit) or whose
      * interpolating drawing-set / structural edits conflict on the same glyph.
      */
-    private _historyItemOverlapsLaterActiveOwnItem(
-        item: HistoryStackItem,
-        direction: 'undo' | 'redo'
-    ): boolean {
+    /** Entries of `item` that participate in replay / overlap checks (PM-256). */
+    private _eligibleHistoryEntriesForReplay(
+        item: HistoryStackItem
+    ): ChangeLogEntry[] {
         const resettleDerivedDrawings =
             shouldResettleDerivedDrawingsOnHistoryReplay(
                 item,
                 !!this._getResettleFontModel()
             );
-        const eligibleEntries = item.entries.filter(
+        if (!resettleDerivedDrawings) return item.entries;
+        return item.entries.filter(
             (entry) =>
-                !(
-                    resettleDerivedDrawings &&
-                    isDerivedDrawingChangePath(
-                        entry.path,
-                        item.originatingGlyphName
-                    )
+                !isDerivedDrawingChangePath(
+                    entry.path,
+                    item.originatingGlyphName
                 )
         );
+    }
+    private _historyItemOverlapsLaterActiveOwnItem(
+        item: HistoryStackItem,
+        direction: 'undo' | 'redo'
+    ): boolean {
+        const eligibleEntries = this._eligibleHistoryEntriesForReplay(item);
         const paths = eligibleEntries.flatMap(conflictTouchPathsForEntry);
         if (!paths.length) return false;
         const { structurallyChangedGlyphs, drawingSetChangedGlyphs } =
@@ -20372,21 +20429,8 @@ export class PatchSyncEngine {
         item: HistoryStackItem,
         direction: 'undo' | 'redo'
     ): boolean {
-        const resettleDerivedDrawings =
-            shouldResettleDerivedDrawingsOnHistoryReplay(
-                item,
-                !!this._getResettleFontModel()
-            );
-        const entries = item.entries.filter(
-            (entry) =>
-                isReplayableHistoryEntry(entry) &&
-                !(
-                    resettleDerivedDrawings &&
-                    isDerivedDrawingChangePath(
-                        entry.path,
-                        item.originatingGlyphName
-                    )
-                )
+        const entries = this._eligibleHistoryEntriesForReplay(item).filter(
+            isReplayableHistoryEntry
         );
         if (!entries.length) return false;
         return entries.every((entry) => {

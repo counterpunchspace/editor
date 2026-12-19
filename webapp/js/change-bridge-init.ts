@@ -2649,29 +2649,39 @@ async function refreshGlyphOverviewFromCommittedEntries(
                         (entry.op === 'add' || entry.op === 'remove'))))
         );
     });
+    const overviewHidden =
+        window.glyphOverviewInstance?.isOverviewHidden?.() === true;
     if (hasGlyphIdentityChange && window.glyphOverviewInstance) {
-        const glyphs = listOverviewGlyphRecords({
-            fontJson: window.fontManager?.currentFont?.babelfontData as
-                Record<string, unknown> | null | undefined,
-            hydratedGlyphs: window.currentFontModel?.glyphs || []
-        }).map((glyph) => ({
-            id: glyph.id,
-            name: glyph.name,
-            codepoints: glyph.codepoints
-        }));
-        if (typeof window.glyphOverviewInstance.syncGlyphs === 'function')
-            await window.glyphOverviewInstance.syncGlyphs(glyphs);
-        else if (
-            typeof window.glyphOverviewInstance.updateGlyphs === 'function'
-        )
-            await window.glyphOverviewInstance.updateGlyphs(glyphs);
+        if (
+            overviewHidden &&
+            typeof window.glyphOverviewInstance.markPendingHiddenGlyphSync ===
+                'function'
+        ) {
+            // PM-251: Defer full overview glyph-list rebuild while Overview is
+            // hidden; `overviewVisibilityObserver` flushes it on show.
+            window.glyphOverviewInstance.markPendingHiddenGlyphSync();
+        } else {
+            const glyphs = listOverviewGlyphRecords({
+                fontJson: window.fontManager?.currentFont?.babelfontData as
+                    Record<string, unknown> | null | undefined,
+                hydratedGlyphs: window.currentFontModel?.glyphs || []
+            }).map((glyph) => ({
+                id: glyph.id,
+                name: glyph.name,
+                codepoints: glyph.codepoints
+            }));
+            if (typeof window.glyphOverviewInstance.syncGlyphs === 'function')
+                await window.glyphOverviewInstance.syncGlyphs(glyphs);
+            else if (
+                typeof window.glyphOverviewInstance.updateGlyphs === 'function'
+            )
+                await window.glyphOverviewInstance.updateGlyphs(glyphs);
+        }
     }
     const changedGlyphNames =
         preCollectedChangedGlyphNames ??
         collectChangedGlyphNamesFromEntries(entries);
     const touchesAxes = committedEntriesTouchAxes(entries);
-    const overviewHidden =
-        window.glyphOverviewInstance?.isOverviewHidden?.() === true;
     await refreshGlyphOverviewFromGlyphNames(changedGlyphNames, {
         // Kerning, kern groups, features, font info metadata, instances, and
         // station name/guides/format_specific change no glyph outline tile.
@@ -2680,12 +2690,11 @@ async function refreshGlyphOverviewFromCommittedEntries(
         // remaps) still require a full overview re-render with shared cache
         // invalidation.
         forceFullRender: touchesAxes,
-        // PM-209: When the overview is hidden and there is no glyph-identity
-        // or axis change, skip the component-dependent graph walk on the
-        // commit/undo/redo critical path; GlyphOverview expands dependents
-        // lazily when it becomes visible.
-        skipComponentDependentExpansion:
-            overviewHidden && !hasGlyphIdentityChange && !touchesAxes
+        // PM-209 / PM-251: When the overview is hidden and there is no axis
+        // change, skip the component-dependent graph walk on the commit/undo/
+        // redo critical path; GlyphOverview expands dependents lazily when it
+        // becomes visible.
+        skipComponentDependentExpansion: overviewHidden && !touchesAxes
     });
 }
 

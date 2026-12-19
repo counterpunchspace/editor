@@ -23,6 +23,7 @@ import {
     runRustPreflightManualComponentConversion,
     runRustRecomposeCascade,
     runRustRecomposeCascadeWithDiff,
+    spliceArrayDiscard,
     unregisterRustDocForGC,
     type RustCascadeLayerDiff
 } from './rust-doc-store';
@@ -367,12 +368,6 @@ const METRIC_UPDATE_EPSILON = 0.01;
 let suppressModelRecordingDepth = 0;
 let suppressMetricsKeyRecomputeDepth = 0;
 
-type AutomaticCompositionSourceAnchor = {
-    name: string;
-    x: number;
-    y: number;
-};
-
 type ComputedAnchorMap = Record<string, { x: number; y: number }>;
 
 export type StationMetrics = {
@@ -487,14 +482,6 @@ export function isFeatureVariationLayer(
 ): boolean {
     return featureVariationAxisRules(layer) !== null;
 }
-
-type AutomaticCompositionSourceData = {
-    shapes: Unsafe[] | undefined;
-    width: number;
-    incomingAnchors: AutomaticCompositionSourceAnchor[];
-    outgoingAnchors: AutomaticCompositionSourceAnchor[];
-    chainedBaseEntryAnchor: AutomaticCompositionSourceAnchor | null;
-};
 
 type AutomaticCompositionPlacement = {
     translationX: number;
@@ -1482,6 +1469,48 @@ async function awaitStationWorkerBatch(
     } catch (error) {
         if (error instanceof StationEditRefusedError) throw error;
         throw new StationEditRefusedError(edit, error);
+    }
+}
+
+export async function runStationReinterpolateWorkerBatch(
+    stationId: string,
+    options: {
+        bridge: PatchSyncEngine;
+        isStaleContext: () => boolean;
+        checkMutationAllowed?: () => void;
+        afterApply?: () => Promise<void>;
+    }
+): Promise<boolean> {
+    const { bridge, isStaleContext, checkMutationAllowed, afterApply } =
+        options;
+    bridge.assertLocalWriteAllowed?.('edit “Reinterpolate station drawings”');
+    beginLoadingCursor();
+    beginStartupInteractionLock();
+    try {
+        const batchResult = await awaitStationWorkerBatch(
+            'reinterpolate the station’s drawings',
+            window.fontManager.buildWorkerReinterpolateStationDrawingsBatch(
+                stationId
+            )
+        );
+        if (isStaleContext()) return false;
+        checkMutationAllowed?.();
+        bridge.assertLocalWriteAllowed?.(
+            'edit “Reinterpolate station drawings”'
+        );
+        if (!workerBatchHasEdits(batchResult)) return false;
+        applyWorkerGeneratedYjsUpdate(
+            bridge,
+            batchResult.update,
+            buildInterpolationRustBatchOperations(batchResult.metadata),
+            'Reinterpolate drawing batch sync',
+            batchResult.updates?.length ? batchResult.updates : undefined
+        );
+        if (afterApply) await afterApply();
+        return true;
+    } finally {
+        endStartupInteractionLock();
+        endLoadingCursor();
     }
 }
 
@@ -6244,14 +6273,11 @@ export class Drawing extends ArrayElementBase {
      * single component whose referenced glyph is not a mark (Unicode general
      * category does not start with M). Does not mutate the drawing.
      */
-    matchesAutomaticCompositionPreflight(
-        sourceDataCache?: WeakMap<object, AutomaticCompositionSourceData>
-    ): boolean {
+    matchesAutomaticCompositionPreflight(): boolean {
         if (this.isAutomaticAlignedDrawing()) return true;
-        const layout = this.getAutomaticCompositionEligibilityLayout(
-            sourceDataCache,
-            { allowUnattachedStandaloneComponents: true }
-        );
+        const layout = this.getAutomaticCompositionEligibilityLayout({
+            allowUnattachedStandaloneComponents: true
+        });
         if (!layout) return false;
         const components = this.components;
         for (let index = 0; index < components.length; index++) {
@@ -6280,7 +6306,6 @@ export class Drawing extends ArrayElementBase {
      * bases (ligatures). Later unattached bases must still be non-marks.
      */
     private getAutomaticCompositionEligibilityLayout(
-        sourceDataCache?: WeakMap<object, AutomaticCompositionSourceData>,
         options?: { allowUnattachedStandaloneComponents?: boolean }
     ): AutomaticCompositionLayout | null {
         if (this.is_background) return null;
@@ -6296,7 +6321,7 @@ export class Drawing extends ArrayElementBase {
         for (const component of components) {
             if (!this.getAutomaticComponentDrawing(component)) return null;
         }
-        const layout = this.getAutomaticCompositionLayout(sourceDataCache, {
+        const layout = this.getAutomaticCompositionLayout({
             allowManualComponents: true
         });
         if (!layout || layout.placements.length !== components.length)
@@ -6321,7 +6346,7 @@ export class Drawing extends ArrayElementBase {
     }
     private enableAutomaticCompositionIfEligible(): void {
         if (
-            !this.getAutomaticCompositionEligibilityLayout(undefined, {
+            !this.getAutomaticCompositionEligibilityLayout({
                 allowUnattachedStandaloneComponents: true
             })
         )
@@ -6500,7 +6525,6 @@ export class Drawing extends ArrayElementBase {
         return true;
     }
     private getAutomaticCompositionLayout(
-        _sourceDataCache?: WeakMap<object, AutomaticCompositionSourceData>,
         options?: { allowManualComponents?: boolean }
     ): AutomaticCompositionLayout | null {
         const allowManualComponents = options?.allowManualComponents === true;
@@ -6587,7 +6611,7 @@ export class Drawing extends ArrayElementBase {
         );
     }
     rebuildAutomaticComposition(
-        _sourceDataCache?: WeakMap<object, AutomaticCompositionSourceData>
+        _sourceDataCache?: WeakMap<object, unknown>
     ): boolean {
         const layout = this.getAutomaticCompositionLayout();
         if (!layout) return false;
@@ -6622,8 +6646,7 @@ export class Drawing extends ArrayElementBase {
         drawingData: {
             shapes?: Unsafe[];
             width?: number;
-        },
-        _sourceDataCache?: WeakMap<object, AutomaticCompositionSourceData>
+        }
     ): boolean {
         if (
             !this.isAutomaticAlignedDrawing() ||
@@ -10451,35 +10474,11 @@ export class Station extends ArrayElementBase {
         }
         const bridge = getWorkerUpdateBridge();
         if (!bridge?.applyLocalGeneratedYjsUpdate) return;
-        bridge.assertLocalWriteAllowed?.(
-            'edit “Reinterpolate station drawings”'
-        );
-        beginLoadingCursor();
-        beginStartupInteractionLock();
-        try {
-            const batchResult = await awaitStationWorkerBatch(
-                'reinterpolate the station’s drawings',
-                window.fontManager.buildWorkerReinterpolateStationDrawingsBatch(
-                    this.id
-                )
-            );
-            if (isStaleContext(bridge)) return;
-            assertModelMutationAllowed();
-            bridge.assertLocalWriteAllowed?.(
-                'edit “Reinterpolate station drawings”'
-            );
-            if (!workerBatchHasEdits(batchResult)) return;
-            applyWorkerGeneratedYjsUpdate(
-                bridge,
-                batchResult.update,
-                buildInterpolationRustBatchOperations(batchResult.metadata),
-                'Reinterpolate drawing batch sync',
-                batchResult.updates?.length ? batchResult.updates : undefined
-            );
-        } finally {
-            endStartupInteractionLock();
-            endLoadingCursor();
-        }
+        await runStationReinterpolateWorkerBatch(this.id, {
+            bridge,
+            isStaleContext: () => isStaleContext(bridge),
+            checkMutationAllowed: assertModelMutationAllowed
+        });
     }
     async delete(): Promise<boolean> {
         const font = this.parent();
@@ -11406,10 +11405,6 @@ export class Font extends ModelBase {
                 };
             }
         }
-        const sourceDataCache = new WeakMap<
-            object,
-            AutomaticCompositionSourceData
-        >();
         const convertibleGlyphNames: string[] = [];
         let compositeGlyphCount = 0;
         for (const glyph of this.glyphs) {
@@ -11428,9 +11423,7 @@ export class Font extends ModelBase {
                     drawing.isAutomaticAlignedDrawing()
                 ) ||
                 !drawings.every((drawing) =>
-                    drawing.matchesAutomaticCompositionPreflight(
-                        sourceDataCache
-                    )
+                    drawing.matchesAutomaticCompositionPreflight()
                 )
             )
                 continue;
@@ -13206,18 +13199,13 @@ export class Font extends ModelBase {
                     break;
                 }
             }
-            const sourceDataCache = new WeakMap<
-                object,
-                AutomaticCompositionSourceData
-            >();
             const overrides: Array<{
                 glyphName: string;
                 layerId: string;
                 layer: Babelfont.Layer;
             }> = [];
             for (const target of ordered) {
-                const changed =
-                    target.drawing.rebuildAutomaticComposition(sourceDataCache);
+                const changed = target.drawing.rebuildAutomaticComposition();
                 if (!changed) continue;
                 overrides.push({
                     glyphName: target.glyphName,
@@ -13770,7 +13758,19 @@ export class Font extends ModelBase {
         this._doc().glyphs.splice(insertIndex, 0, glyphData);
         this._glyphWrappers = null; // Invalidate cache
         this.invalidateGlyphNameIndex();
-        this.invalidateReverseComponentIndex();
+        // PM-252: A newly added glyph has 0 shapes/components, so keep any
+        // populated reverse/forward component index intact and advance its
+        // topology revision instead of forcing a full-font rebuild.
+        this._topologyVersion += 1;
+        this._glyphNamesByLengthDesc = null;
+        this._glyphNameSet = null;
+        this._metricsKeyDependencyEntries = null;
+        this._metricsKeyDependencyLookup = null;
+        if (this._reverseComponentIndex && this._docHandle > 0) {
+            this._componentIndexTopologyRev = getRustDocTopologyRevision(
+                this._docHandle
+            );
+        }
         const glyph = new Glyph(this._doc().glyphs, insertIndex, this);
         withSuppressedModelRecording(() => {
             for (const station of this._doc().masters) {
@@ -13989,34 +13989,45 @@ export class Font extends ModelBase {
                             deletedNames
                         )
                 );
-                const removedByName = new Map<string, Unsafe>();
-                const survivingGlyphs: Unsafe[] = [];
-                const previousGlyphs = snapshotIfRustProxy(this._doc().glyphs);
-                for (let i = 0; i < previousGlyphs.length; i += 1) {
-                    const glyph = previousGlyphs[i];
-                    const name = glyph?.name;
-                    if (
-                        typeof name === 'string' &&
-                        deletedNames.has(name) &&
-                        !removedByName.has(name)
-                    )
-                        removedByName.set(name, glyph);
-                    else survivingGlyphs.push(glyph);
+                // PM-250: Snapshot & splice only the deleted glyphs instead of
+                // cloning and rewriting the entire `glyphs` array.
+                const removedEntries: Array<{
+                    name: string;
+                    index: number;
+                    data: Unsafe;
+                }> = [];
+                const docGlyphs = this._doc().glyphs;
+                for (const name of deletedNames) {
+                    const idx = this.findGlyphIndex(name);
+                    if (idx >= 0) {
+                        removedEntries.push({
+                            name,
+                            index: idx,
+                            data: snapshotIfRustProxy(docGlyphs[idx])
+                        });
+                    }
                 }
-                this._doc().glyphs = survivingGlyphs;
+                const removedDesc = [...removedEntries].sort(
+                    (a, b) => b.index - a.index
+                );
+                for (const entry of removedDesc) {
+                    spliceArrayDiscard(docGlyphs, entry.index, 1);
+                }
                 try {
-                    for (const name of deletedNames) {
-                        const removedGlyph = removedByName.get(name);
-                        if (removedGlyph !== undefined) {
-                            recordRemoveAndMarkDirty(
-                                ['glyphs', name],
-                                removedGlyph,
-                                this
-                            );
-                        }
+                    for (const entry of removedEntries) {
+                        recordRemoveAndMarkDirty(
+                            ['glyphs', entry.name],
+                            entry.data,
+                            this
+                        );
                     }
                 } catch (error) {
-                    this._doc().glyphs = previousGlyphs;
+                    const removedAsc = [...removedEntries].sort(
+                        (a, b) => a.index - b.index
+                    );
+                    for (const entry of removedAsc) {
+                        docGlyphs.splice(entry.index, 0, entry.data);
+                    }
                     this._glyphWrappers = null;
                     this.invalidateGlyphNameIndex();
                     this.invalidateReverseComponentIndex();
@@ -14024,7 +14035,38 @@ export class Font extends ModelBase {
                 }
                 this._glyphWrappers = null;
                 this.invalidateGlyphNameIndex();
-                this.invalidateReverseComponentIndex();
+                // PM-252: Prune deleted glyphs from populated component indices
+                // in O(|deleted|) instead of discarding the entire index.
+                if (this._reverseComponentIndex) {
+                    this._topologyVersion += 1;
+                    this._glyphNamesByLengthDesc = null;
+                    this._glyphNameSet = null;
+                    this._metricsKeyDependencyEntries = null;
+                    this._metricsKeyDependencyLookup = null;
+                    for (const name of deletedNames) {
+                        this._reverseComponentIndex.delete(name);
+                        const fwd = this._forwardComponentIndex?.get(name);
+                        if (fwd) {
+                            for (const ref of fwd) {
+                                const revSet =
+                                    this._reverseComponentIndex.get(ref);
+                                if (revSet) {
+                                    revSet.delete(name);
+                                    if (revSet.size === 0) {
+                                        this._reverseComponentIndex.delete(ref);
+                                    }
+                                }
+                            }
+                            this._forwardComponentIndex?.delete(name);
+                        }
+                    }
+                    if (this._docHandle > 0) {
+                        this._componentIndexTopologyRev =
+                            getRustDocTopologyRevision(this._docHandle);
+                    }
+                } else {
+                    this.invalidateReverseComponentIndex();
+                }
             },
             this
         );
