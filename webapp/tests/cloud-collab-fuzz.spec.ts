@@ -22317,11 +22317,71 @@ test.describe('cloud collaboration fuzz', () => {
                                 .toBe(fh100Commit.prevVal);
                         }
                     }
-                    // FH-113 (PM-241): On sparse O2, re-evict `a_o`, push +
-                    // flush a live kerning preview via GlyphCanvas
-                    // (`pushLiveKerningPreview` + `flushLiveKerningPreview`),
-                    // assert sparse hydration of `a_o` and M parity, then undo
-                    // on O2 and verify M reverts.
+                    // FH-113 (PM-241): Create a fresh automatic ligature `o_n`
+                    // on M so it is genuinely non-resident (never in O2's undo
+                    // history) on sparse O2, push + flush a live kerning
+                    // preview via GlyphCanvas (`pushLiveKerningPreview` +
+                    // `flushLiveKerningPreview`), assert sparse hydration of
+                    // `o_n` and M parity, undo on O2, verify M reverts, then
+                    // delete `o_n` on M.
+                    await mainPage.evaluate(async () => {
+                        const w = window as any;
+                        const font = w.currentFontModel;
+                        const bridge = w.patchSyncEngine;
+                        if (!font || !bridge) return;
+                        if (!font.findGlyph?.('o_n')) {
+                            bridge.beginTransaction('FH-113 add o_n');
+                            try {
+                                const g = font.addGlyph('o_n');
+                                for (const d of g?.drawings ?? []) {
+                                    d.addComponent('o', [1, 0, 0, 1, 0, 0]);
+                                    d.addComponent('n', [1, 0, 0, 1, 500, 0]);
+                                }
+                                bridge.endTransaction();
+                            } catch (e) {
+                                bridge.cancelTransaction();
+                                throw e;
+                            }
+                            await bridge.waitForPendingCloudCommits?.();
+                        }
+                    });
+                    await expect
+                        .poll(
+                            () =>
+                                o2Page.evaluate(() => {
+                                    const w = window as any;
+                                    const bridge = w.patchSyncEngine;
+                                    const st =
+                                        w.currentFontModel?.stations?.[0];
+                                    if (!bridge || !st) return null;
+                                    const docId =
+                                        bridge.glyphDocumentIdForName?.(
+                                            'o_n'
+                                        ) ?? null;
+                                    if (!docId) return null;
+                                    const blockers: string[] =
+                                        bridge.listSparseKerningWriteBlockers?.(
+                                            String(st.id || 'M1'),
+                                            'o',
+                                            'n',
+                                            false
+                                        ) ?? [];
+                                    return {
+                                        hasBlocker: blockers.includes('o_n'),
+                                        resident:
+                                            bridge.hasResidentGlyphDocument?.(
+                                                docId
+                                            ) === true
+                                    };
+                                }),
+                            {
+                                timeout: 15000,
+                                intervals: [25, 50, 100, 200],
+                                message:
+                                    'FH-113 (PM-241): sparse O2 received o_n as non-resident kerning write blocker'
+                            }
+                        )
+                        .toEqual({ hasBlocker: true, resident: false });
                     const fh113Result = await o2Page.evaluate(async () => {
                         const w = window as any;
                         const bridge = w.patchSyncEngine;
@@ -22331,44 +22391,43 @@ test.describe('cloud collaboration fuzz', () => {
                         if (!bridge || !gc || !st) {
                             return { skipped: true as const };
                         }
-                        const ligDocId = bridge.glyphDocumentIdForName?.('a_o');
+                        const stationId = String(st.id || 'M1');
+                        const ligDocId = bridge.glyphDocumentIdForName?.('o_n');
                         if (!ligDocId) return { skipped: true as const };
-                        bridge.unloadCleanGlyphDocuments?.(
-                            [...(bridge._glyphShards?.keys?.() ?? [])]
-                                .map((id: string) => `glyph:${id}`)
-                                .filter((id: string) => id !== ligDocId)
-                        );
                         const residentBefore =
                             bridge.hasResidentGlyphDocument?.(ligDocId) ===
                             true;
                         const blockersBefore: string[] =
                             bridge.listSparseKerningWriteBlockers?.(
-                                st.id || 'M1',
-                                'a',
+                                stationId,
                                 'o',
+                                'n',
                                 false
                             ) ?? [];
                         const readVal = (s: any): number | null => {
-                            const k = s?.kerning;
-                            if (!k) return null;
-                            const v =
-                                k['a\0o'] ?? k['("a","o")'] ?? k.a?.o ?? null;
-                            return typeof v === 'number' ? v : null;
+                            const raw =
+                                s?.kerning?.['o:n'] ??
+                                s?.getKerning?.('o', 'n') ??
+                                null;
+                            return typeof raw === 'number' &&
+                                Number.isFinite(raw)
+                                ? raw
+                                : null;
                         };
                         const prevVal = readVal(st);
-                        const nextVal = (prevVal ?? 0) - 23;
-                        const writeKey = `${st.id || 'M1'}:ltr:a\0o`;
+                        const nextVal = prevVal === -23 ? -27 : -23;
+                        const writeKey = `${stationId}:ltr:o:n`;
                         gc.pushLiveKerningPreview?.(
                             writeKey,
                             nextVal,
                             {
                                 station: st,
-                                selectedFirstKey: 'a',
-                                selectedSecondKey: 'o',
-                                firstGlyphName: 'a',
-                                secondGlyphName: 'o',
+                                selectedFirstKey: 'o',
+                                selectedSecondKey: 'n',
+                                firstGlyphName: 'o',
+                                secondGlyphName: 'n',
                                 isRTL: false,
-                                selectedValue: prevVal
+                                selectedValue: prevVal ?? 0
                             },
                             { isDrag: false, focusCanvas: false }
                         );
@@ -22392,15 +22451,15 @@ test.describe('cloud collaboration fuzz', () => {
                     if (!fh113Result.skipped) {
                         expect(
                             fh113Result.residentBefore,
-                            'FH-113 (PM-241): a_o was evicted before live kerning preview flush'
+                            'FH-113 (PM-241): o_n was non-resident before live kerning preview flush'
                         ).toBe(false);
                         expect(
                             fh113Result.blockersBefore,
-                            'FH-113 (PM-241): listSparseKerningWriteBlockers reported a_o'
-                        ).toContain('a_o');
+                            'FH-113 (PM-241): listSparseKerningWriteBlockers reported o_n'
+                        ).toContain('o_n');
                         expect(
                             fh113Result.residentAfter,
-                            'FH-113 (PM-241): commitLiveKerningPreview hydrated a_o on sparse cloud O2'
+                            'FH-113 (PM-241): commitLiveKerningPreview hydrated o_n on sparse cloud O2'
                         ).toBe(true);
                         expect(
                             fh113Result.previewKindAfter,
@@ -22413,19 +22472,19 @@ test.describe('cloud collaboration fuzz', () => {
                                         const st = (
                                             window as any
                                         ).currentFontModel?.stations?.[0];
-                                        const k = st?.kerning;
-                                        if (!k) return null;
-                                        const v =
-                                            k['a\0o'] ??
-                                            k['("a","o")'] ??
-                                            k.a?.o ??
+                                        const raw =
+                                            st?.kerning?.['o:n'] ??
+                                            st?.getKerning?.('o', 'n') ??
                                             null;
-                                        return typeof v === 'number' ? v : null;
+                                        return typeof raw === 'number' &&
+                                            Number.isFinite(raw)
+                                            ? raw
+                                            : null;
                                     }),
                                 {
                                     timeout: 15000,
                                     intervals: [25, 50, 100, 200],
-                                    message: `FH-113 (PM-241): M converged live kerning preview (a, o) = ${fh113Result.nextVal}`
+                                    message: `FH-113 (PM-241): M converged live kerning preview (o, n) = ${fh113Result.nextVal}`
                                 }
                             )
                             .toBe(fh113Result.nextVal);
@@ -22441,24 +22500,52 @@ test.describe('cloud collaboration fuzz', () => {
                                         const st = (
                                             window as any
                                         ).currentFontModel?.stations?.[0];
-                                        const k = st?.kerning;
-                                        if (!k) return null;
-                                        const v =
-                                            k['a\0o'] ??
-                                            k['("a","o")'] ??
-                                            k.a?.o ??
+                                        const raw =
+                                            st?.kerning?.['o:n'] ??
+                                            st?.getKerning?.('o', 'n') ??
                                             null;
-                                        return typeof v === 'number' ? v : null;
+                                        return typeof raw === 'number' &&
+                                            Number.isFinite(raw)
+                                            ? raw
+                                            : null;
                                     }),
                                 {
                                     timeout: 15000,
                                     intervals: [25, 50, 100, 200],
                                     message:
-                                        'FH-113 (PM-241): M converged O2 undo of live kerning preview (a, o)'
+                                        'FH-113 (PM-241): M converged O2 undo of live kerning preview (o, n)'
                                 }
                             )
                             .toBe(fh113Result.prevVal);
                     }
+                    await mainPage.evaluate(async () => {
+                        const w = window as any;
+                        const font = w.currentFontModel;
+                        const bridge = w.patchSyncEngine;
+                        if (font?.findGlyph?.('o_n')) {
+                            font.deleteGlyphs(['o_n']);
+                            await bridge?.waitForPendingCloudCommits?.();
+                        }
+                    });
+                    await expect
+                        .poll(
+                            () =>
+                                o2Page.evaluate(
+                                    () =>
+                                        (
+                                            window as any
+                                        ).patchSyncEngine?.glyphDocumentIdForName?.(
+                                            'o_n'
+                                        ) ?? null
+                                ),
+                            {
+                                timeout: 15000,
+                                intervals: [25, 50, 100, 200],
+                                message:
+                                    'FH-113 (PM-241): O2 converged deletion of scratch o_n'
+                            }
+                        )
+                        .toBeNull();
                     const sparseKernHydrated = await o2Page.evaluate(
                         async () => {
                             const w = window as any;
