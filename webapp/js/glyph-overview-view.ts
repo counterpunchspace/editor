@@ -2491,18 +2491,29 @@ export class GlyphOverviewView {
             this.markViewportFullRepaint();
             return;
         }
-        this.pendingHiddenFullOutlineRender = null;
         if (!this.outlinePaintAllowed && !options?.force) {
             // Even while outline painting is deferred (e.g. Editor view after
             // reload), drop cached tile outlines populated by `glyphChanged` so
-            // font-wide updates (such as axis reorders) never leave stale data.
+            // font-wide updates (such as axis reorders) never leave stale data,
+            // and keep a pending full render so setOutlinePaintAllowed(true)
+            // repaints at the updated location instead of leaving stale tiles.
             this.tiles.forEach((tile) => {
                 tile.cachedData = undefined;
             });
             this.pendingGlyphIds.clear();
+            this.pendingHiddenFullOutlineRender = {
+                location: { ...location },
+                invalidateSharedOutlines:
+                    Boolean(options?.invalidateSharedOutlines) ||
+                    Boolean(
+                        this.pendingHiddenFullOutlineRender
+                            ?.invalidateSharedOutlines
+                    )
+            };
             this.markViewportFullRepaint();
             return;
         }
+        this.pendingHiddenFullOutlineRender = null;
         const isSameLocationRepaint =
             !options?.invalidateSharedOutlines &&
             sharedOutlineLocationKey(location) ===
@@ -2560,6 +2571,7 @@ export class GlyphOverviewView {
             if (this.isTileOutlineFresh(tile)) return;
             if (!this.isGlyphHydrated(tile.glyphName)) {
                 this.applyUnhydratedTileAppearance(tile);
+                this.enqueueLinkedOverviewHydration(tile.glyphName);
                 return;
             }
             this.pendingGlyphIds.add(glyphId);
@@ -2745,6 +2757,7 @@ export class GlyphOverviewView {
                     'Failed to refresh changed glyph tiles:',
                     response.error
                 );
+                requeueStaleTilesIfSuperseded();
                 return;
             }
             const outlines = decodeWorkerOutlines(
@@ -2752,7 +2765,10 @@ export class GlyphOverviewView {
                 refreshGlyphNames.length,
                 false
             );
-            if (!Array.isArray(outlines) || !outlines.length) return;
+            if (!Array.isArray(outlines) || !outlines.length) {
+                requeueStaleTilesIfSuperseded();
+                return;
+            }
             const freshOutlines = outlines.filter(
                 (outline) =>
                     outline?.name &&
@@ -2779,6 +2795,7 @@ export class GlyphOverviewView {
                 'Error refreshing changed glyph tiles:',
                 error
             );
+            requeueStaleTilesIfSuperseded();
         }
     }
     /**
@@ -2986,7 +3003,8 @@ export class GlyphOverviewView {
             this.isBatchRendering = false;
             if (
                 this.pendingGlyphIds.size > 0 &&
-                renderGeneration === this.outlineRenderGeneration
+                !this.isOverviewHidden() &&
+                this.outlinePaintAllowed
             )
                 this.scheduleBatchRender();
             timelineSpanEnd(batchSpanId);
@@ -3014,6 +3032,7 @@ export class GlyphOverviewView {
             (this.latestGlyphRefreshGeneration.get(name) ?? 0) ===
             (batchGlyphGenerations.get(name) ?? 0);
         const fontComp = window.fontCompilation;
+        let skipRescheduleInFinally = false;
         try {
             let fetched: unknown[] = [];
             if (fetchNames.length > 0) {
@@ -3050,6 +3069,7 @@ export class GlyphOverviewView {
                         error instanceof Error ? error.message : String(error);
                     if (message.includes('No font loaded')) {
                         glyphIds.forEach((id) => this.pendingGlyphIds.add(id));
+                        skipRescheduleInFinally = true;
                         timelineSpanEnd(batchSpanId);
                         return;
                     }
@@ -3177,7 +3197,7 @@ export class GlyphOverviewView {
         } catch (error) {
             const msg = error instanceof Error ? error.message : String(error);
             console.error('[GlyphOverview]', `Batch render failed: ${msg}`);
-            if (glyphNames.length > 1 && fontComp) {
+            if (glyphNames.length > 0 && fontComp) {
                 await this.renderFallbackSingleGlyphTiles(
                     fontComp,
                     glyphNames.filter(
@@ -3195,13 +3215,17 @@ export class GlyphOverviewView {
             }
         } finally {
             this.isBatchRendering = false;
+            // Process remaining pending glyphs even when this batch exited
+            // early due to a generation bump, so tiles queued concurrently
+            // while isBatchRendering was true are never stranded.
+            if (
+                !skipRescheduleInFinally &&
+                this.pendingGlyphIds.size > 0 &&
+                !this.isOverviewHidden() &&
+                this.outlinePaintAllowed
+            )
+                this.scheduleBatchRender();
         }
-        // Process remaining pending glyphs
-        if (
-            this.pendingGlyphIds.size > 0 &&
-            renderGeneration === this.outlineRenderGeneration
-        )
-            this.scheduleBatchRender();
         timelineSpanEnd(batchSpanId);
     }
     private async renderFallbackSingleGlyphTiles(
@@ -3553,18 +3577,31 @@ export class GlyphOverviewView {
     }
     protected reconcileTileHydration(): void {
         this.catalogCodepointsByName = null;
+        const canPaintVisible =
+            !this.isOverviewHidden() && this.outlinePaintAllowed;
         const newlyHydrated: string[] = [];
         for (const tile of this.tiles.values()) {
             const wasUnhydrated = tile.element.classList.contains(
                 'glyph-tile-unhydrated'
             );
             this.applyTileHydrationAppearance(tile);
+            const isHydrated = this.isGlyphHydrated(tile.glyphName);
             if (
                 wasUnhydrated &&
-                this.isGlyphHydrated(tile.glyphName) &&
+                isHydrated &&
                 !tile.element.classList.contains('glyph-tile-unhydrated')
-            )
+            ) {
                 newlyHydrated.push(tile.glyphId);
+            } else if (
+                canPaintVisible &&
+                isHydrated &&
+                tile.element.isConnected &&
+                !isCcmpShellGlyph(tile.glyphName) &&
+                !this.isTileOutlineFresh(tile) &&
+                !this.pendingGlyphIds.has(tile.glyphId)
+            ) {
+                newlyHydrated.push(tile.glyphId);
+            }
         }
         for (const glyphId of newlyHydrated) this.pendingGlyphIds.add(glyphId);
         if (newlyHydrated.length) this.scheduleBatchRender();

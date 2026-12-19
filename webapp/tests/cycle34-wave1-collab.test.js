@@ -436,4 +436,126 @@ describe('Cycle 34 Wave 1 — Collab, Perf & Mem TS fixes', () => {
         expect(view.pendingGlyphIds.has('idotless')).toBe(true);
         expect(view.scheduleBatchRender).toHaveBeenCalledTimes(1);
     });
+
+    test('PM-291b: processBatchRender reschedules remaining pendingGlyphIds even when exiting early on generation bump', async () => {
+        clearSharedGlyphOutlines();
+        const view = Object.create(GlyphOverviewView.prototype);
+        const tileA = {
+            glyphId: 'a',
+            glyphName: 'a',
+            outlineGeneration: 168,
+            cachedData: { width: 400 }
+        };
+        const tileIdotless = {
+            glyphId: 'idotless',
+            glyphName: 'idotless',
+            outlineGeneration: 168,
+            cachedData: { width: 298 }
+        };
+        view.tiles = new Map([
+            ['a', tileA],
+            ['idotless', tileIdotless]
+        ]);
+        view.pendingGlyphIds = new Set(['a']);
+        view.isBatchRendering = false;
+        view.lazyBatchSize = 240;
+        view.outlineRenderGeneration = 169;
+        view.tileCacheReleaseGeneration = 1;
+        view.currentLocation = { wght: 400 };
+        view.latestGlyphRefreshGeneration = new Map();
+        view.outlinePaintAllowed = true;
+        view.isOverviewHidden = () => false;
+        view.overviewFontIdentityKey = () => 'font-1';
+        view.isGlyphHydrated = () => true;
+        view.isTileOutlineFresh = (t) =>
+            Boolean(t?.cachedData) &&
+            t.outlineGeneration === view.outlineRenderGeneration;
+        view.scheduleBatchRender = jest.fn();
+
+        let resolveWorker;
+        window.fontManager = {
+            awaitWorkerCacheUpdate: () => Promise.resolve()
+        };
+        window.fontCompilation = {
+            awaitWorkerDocumentReadyForCompile: () =>
+                new Promise((resolve) => {
+                    resolveWorker = resolve;
+                })
+        };
+
+        const batchPromise = view.processBatchRender(169);
+        await Promise.resolve();
+        // While batch 169 is in flight, outlineRenderGeneration advances to 170
+        // and idotless is queued into pendingGlyphIds.
+        view.outlineRenderGeneration = 170;
+        view.pendingGlyphIds.add('idotless');
+        resolveWorker();
+        await batchPromise;
+
+        expect(view.isBatchRendering).toBe(false);
+        expect(view.pendingGlyphIds.has('idotless')).toBe(true);
+        expect(view.scheduleBatchRender).toHaveBeenCalledTimes(1);
+    });
+
+    test('PM-291b: reconcileTileHydration re-queues connected hydrated tiles stranded behind outlineRenderGeneration', () => {
+        const view = Object.create(GlyphOverviewView.prototype);
+        const el = document.createElement('div');
+        document.body.appendChild(el);
+        try {
+            const tile = {
+                glyphId: 'idotless',
+                glyphName: 'idotless',
+                element: el,
+                outlineGeneration: 168,
+                cachedData: { width: 298 }
+            };
+            view.tiles = new Map([['idotless', tile]]);
+            view.pendingGlyphIds = new Set();
+            view.outlineRenderGeneration = 170;
+            view.outlinePaintAllowed = true;
+            view.isOverviewHidden = () => false;
+            view.isGlyphHydrated = () => true;
+            view.applyTileHydrationAppearance = jest.fn();
+            view.isTileOutlineFresh = (t) =>
+                Boolean(t?.cachedData) &&
+                t.outlineGeneration === view.outlineRenderGeneration;
+            view.scheduleBatchRender = jest.fn();
+
+            view.reconcileTileHydration();
+
+            expect(view.pendingGlyphIds.has('idotless')).toBe(true);
+            expect(view.scheduleBatchRender).toHaveBeenCalledTimes(1);
+        } finally {
+            el.remove();
+        }
+    });
+
+    test('PM-291b: renderGlyphOutlines preserves pendingHiddenFullOutlineRender when outlinePaintAllowed is false', async () => {
+        clearSharedGlyphOutlines();
+        const view = Object.create(GlyphOverviewView.prototype);
+        const tile = {
+            glyphId: 'idotless',
+            glyphName: 'idotless',
+            outlineGeneration: 168,
+            cachedData: { width: 298 }
+        };
+        view.container = document.createElement('div');
+        view.tiles = new Map([['idotless', tile]]);
+        view.pendingGlyphIds = new Set();
+        view.outlineRenderGeneration = 168;
+        view.outlinePaintAllowed = false;
+        view.pendingHiddenFullOutlineRender = null;
+        view.isOverviewHidden = () => false;
+        view.markViewportFullRepaint = jest.fn();
+
+        await view.renderGlyphOutlines(
+            { wght: 400 },
+            { invalidateSharedOutlines: true }
+        );
+
+        expect(view.pendingHiddenFullOutlineRender).toEqual({
+            location: { wght: 400 },
+            invalidateSharedOutlines: true
+        });
+    });
 });

@@ -316,6 +316,7 @@ class GlyphOverview extends GlyphOverviewView {
                 return;
             }
             if (window.cloudPlugin?.isHydratingOverviewGlyphs?.()) {
+                this.fontModelSyncTimeoutId = setTimeout(runSync, 50);
                 return;
             }
             this.pendingHiddenFontModelSync = false;
@@ -862,19 +863,21 @@ class GlyphOverview extends GlyphOverviewView {
 
         // Every overview widget shares outline data; drop the stale copies
         // even for glyphs this overview has no tile for, and bump per-glyph
-        // refresh generation synchronously so any in-flight full-batch render
-        // started before this event cannot overwrite the tiles with stale data.
+        // refresh generation synchronously for tiles this overview holds so
+        // any in-flight full-batch render started before this event cannot
+        // overwrite them with stale data.
         invalidateSharedGlyphOutlines(glyphNames);
-        this.bumpGlyphRefreshGeneration(glyphNames);
 
         let queuedAnyGlyph = false;
         const immediateGlyphNames = new Set<string>();
+        const targetedGlyphNames: string[] = [];
 
         for (const glyphName of glyphNames) {
             const targetTile = this.getTileByGlyphName(glyphName);
             if (!targetTile) {
                 continue;
             }
+            targetedGlyphNames.push(glyphName);
 
             if (this.isGlyphHydrated(glyphName)) {
                 this.applyTileHydrationAppearance(targetTile);
@@ -906,6 +909,7 @@ class GlyphOverview extends GlyphOverviewView {
         if (!queuedAnyGlyph) {
             return;
         }
+        this.bumpGlyphRefreshGeneration(targetedGlyphNames);
 
         const selectedNames = new Set(this.getSelectedGlyphNames());
         if (glyphNames.some((name: string) => selectedNames.has(name))) {
