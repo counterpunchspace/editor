@@ -7312,6 +7312,35 @@ test.describe('cloud collaboration fuzz', () => {
                     [false, false, false],
                     [unexpHelper, cw54Manual, cw54Leaf]
                 );
+                // FH-124: With CT-133, catalog:* tombstones drop glyphs from the
+                // model before M's font-core glyphOrder packet lands; wait until
+                // O2's font-core glyphOrder also reflects the delete so M's
+                // font-core packet cannot arrive after O2's rename and block undo.
+                await expect
+                    .poll(
+                        () =>
+                            ownerSecondPage.evaluate(
+                                (names: string[]) => {
+                                    const raw = (
+                                        window as any
+                                    ).patchSyncEngine?.getYValue?.(
+                                        'glyphOrder'
+                                    );
+                                    const order: string[] = Array.isArray(raw)
+                                        ? raw
+                                        : typeof raw?.toArray === 'function'
+                                          ? raw.toArray()
+                                          : [];
+                                    return names.some((n) => order.includes(n));
+                                },
+                                [unexpHelper, cw54Manual, cw54Leaf]
+                            ),
+                        {
+                            timeout: 25000,
+                            intervals: [25, 50, 100, 200]
+                        }
+                    )
+                    .toBe(false);
                 // Another browser renames it while the adding window has it.
                 record(`glyph lifecycle: O2 renames ${added} to ${renamed}`);
                 await ownerSecondPage.evaluate(
