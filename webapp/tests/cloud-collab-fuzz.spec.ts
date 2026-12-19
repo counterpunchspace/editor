@@ -1244,13 +1244,25 @@ test.describe('cloud collaboration fuzz', () => {
                                             }
                                           : {}),
                                       ...(awaitChange
-                                          ? { awaitHashChange: awaitChange }
+                                          ? {
+                                                awaitHashChange: awaitChange,
+                                                flushPendingChecksWhenMatched:
+                                                    Boolean(
+                                                        awaitChange.expectedHash
+                                                    )
+                                            }
                                           : {})
                                   })
                                 : readFuzzConvergeState(window.page, {
                                       digestOnly: true,
                                       ...(awaitChange
-                                          ? { awaitHashChange: awaitChange }
+                                          ? {
+                                                awaitHashChange: awaitChange,
+                                                flushPendingChecksWhenMatched:
+                                                    Boolean(
+                                                        awaitChange.expectedHash
+                                                    )
+                                            }
                                           : {})
                                   }),
                             60000,
@@ -1782,8 +1794,8 @@ test.describe('cloud collaboration fuzz', () => {
             const lastBinarySectionByKey: Partial<
                 Record<BinarySectionKey, { hash: string; value: unknown }>
             > = {};
-            // FS-23: 64-entry Node LRU for non-component ModelGlyphFacts.
-            const MODEL_GLYPH_FACTS_LRU_MAX = 64;
+            // FS-23 / FS-44: 256-entry Node LRU for ModelGlyphFacts.
+            const MODEL_GLYPH_FACTS_LRU_MAX = 256;
             const modelGlyphFactsByKey = new Map<
                 string,
                 Awaited<
@@ -37846,6 +37858,185 @@ test.describe('cloud collaboration fuzz', () => {
                 }
             }
 
+            // FH-120: FeatureVariationGlyph.setAxisRules() on `p`
+            // ([600, 900] -> [400, 700] on wght) concurrently with M
+            // variation-drawing nudge & L1 base-drawing isolation; verify
+            // HarfBuzz shaping at wght:500 switches to variation, undo switches
+            // back, and clean up in finally.
+            {
+                record(
+                    'variation rules (FH-120): setAxisRules on p + variation nudge + L1 base isolation + HarfBuzz wght:500 switch'
+                );
+                const fh120State = await mainPage.evaluate(async () => {
+                    const w = window as any;
+                    const font = w.currentFontModel;
+                    const pGlyph = font?.findGlyph?.('p');
+                    if (!font || !pGlyph) return null;
+                    const axes = font.axes ?? [];
+                    const wghtIdx = axes.findIndex(
+                        (a: any) => a?.tag === 'wght'
+                    );
+                    if (wghtIdx < 0) return null;
+                    const hadExisting = (pGlyph.featureVariations ?? []).length;
+                    const rulesBefore = axes.map((_: any, i: number) =>
+                        i === wghtIdx ? { min: 600, max: 900 } : {}
+                    );
+                    const rulesAfter = axes.map((_: any, i: number) =>
+                        i === wghtIdx ? { min: 400, max: 700 } : {}
+                    );
+                    const baseM1 = pGlyph.findDrawingById?.('M1');
+                    const baseM1WidthBefore = baseM1?.width ?? 0;
+                    const fv = pGlyph.addFeatureVariation(rulesBefore);
+                    const varDrawing = fv?.drawings?.[0] ?? null;
+                    if (varDrawing) {
+                        varDrawing.width = baseM1WidthBefore + 90;
+                    }
+                    w.patchSyncEngine?._cloudHold?.flushAll?.();
+                    await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                    await w.fontManager?.recompileEditingFont?.();
+                    return {
+                        wghtIdx,
+                        hadExisting,
+                        rulesBefore,
+                        rulesAfter,
+                        baseM1WidthBefore,
+                        varDrawingId: varDrawing?.id ?? null
+                    };
+                });
+                if (fh120State && fh120State.varDrawingId) {
+                    try {
+                        const shapePAt500 = () =>
+                            mainPage.evaluate(() => {
+                                const w = window as any;
+                                const hb = w.glyphCanvas?.textRunEditor?.hb;
+                                const bytes: Uint8Array | null =
+                                    w.fontManager?.editingFont ?? null;
+                                if (!hb || !bytes) return null;
+                                const blob = hb.createBlob(
+                                    new Uint8Array(bytes)
+                                );
+                                const face = hb.createFace(blob, 0);
+                                const hf = hb.createFont(face);
+                                try {
+                                    hf.setVariations({ wght: 500 });
+                                    const buf = hb.createBuffer();
+                                    try {
+                                        buf.addText('p');
+                                        buf.guessSegmentProperties();
+                                        hb.shape(hf, buf);
+                                        const infos = buf.json();
+                                        const gid = infos?.[0]?.g ?? -1;
+                                        return {
+                                            gid,
+                                            glyphName:
+                                                gid >= 0
+                                                    ? hf.glyphName(gid)
+                                                    : '',
+                                            ax: infos?.[0]?.ax ?? 0
+                                        };
+                                    } finally {
+                                        buf.destroy();
+                                    }
+                                } finally {
+                                    hf.destroy();
+                                    face.destroy();
+                                    blob.destroy();
+                                }
+                            });
+
+                        const shapedBefore = await shapePAt500();
+                        expect(shapedBefore).not.toBeNull();
+
+                        const l1BaseWidthBefore = await linkedPage.evaluate(
+                            () =>
+                                (window as any).currentFontModel
+                                    ?.findGlyph?.('p')
+                                    ?.findDrawingById?.('M1')?.width ?? null
+                        );
+                        await mainPage.evaluate(
+                            async ({ rulesAfter, varDrawingId }) => {
+                                const w = window as any;
+                                const font = w.currentFontModel;
+                                const pGlyph = font.findGlyph('p');
+                                const fvs = pGlyph.featureVariations ?? [];
+                                const fv = fvs[fvs.length - 1];
+                                if (!fv) return;
+                                fv.setAxisRules(rulesAfter);
+                                const vd =
+                                    fv.drawings?.find(
+                                        (d: any) => d?.id === varDrawingId
+                                    ) ?? fv.drawings?.[0];
+                                const path = vd?.paths?.[0];
+                                if (path?.nodes?.[0]) {
+                                    path.nodes[0].x += 12;
+                                }
+                                w.patchSyncEngine?._cloudHold?.flushAll?.();
+                                await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                                await w.fontManager?.recompileEditingFont?.();
+                            },
+                            {
+                                rulesAfter: fh120State.rulesAfter,
+                                varDrawingId: fh120State.varDrawingId
+                            }
+                        );
+
+                        await expect
+                            .poll(async () => (await shapePAt500())?.ax ?? 0, {
+                                timeout: 15000,
+                                intervals: [25, 50, 100],
+                                message:
+                                    'FH-120: HarfBuzz shaping of p at wght:500 switches to variation advance after setAxisRules([400,700])'
+                            })
+                            .not.toBe(shapedBefore!.ax);
+
+                        const l1BaseWidthAfter = await linkedPage.evaluate(
+                            () =>
+                                (window as any).currentFontModel
+                                    ?.findGlyph?.('p')
+                                    ?.findDrawingById?.('M1')?.width ?? null
+                        );
+                        expect(l1BaseWidthAfter).toBe(l1BaseWidthBefore);
+
+                        await mainPage.evaluate(async () => {
+                            const w = window as any;
+                            await w.patchSyncEngine.undo();
+                            await w.patchSyncEngine.undo();
+                            w.patchSyncEngine?._cloudHold?.flushAll?.();
+                            await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                            await w.fontManager?.recompileEditingFont?.();
+                        });
+                        await expect
+                            .poll(async () => (await shapePAt500())?.ax ?? 0, {
+                                timeout: 15000,
+                                intervals: [25, 50, 100],
+                                message:
+                                    'FH-120: HarfBuzz shaping of p at wght:500 reverts to base advance after undo'
+                            })
+                            .toBe(shapedBefore!.ax);
+                    } finally {
+                        await mainPage
+                            .evaluate(async (hadExisting) => {
+                                const w = window as any;
+                                const pGlyph =
+                                    w.currentFontModel?.findGlyph?.('p');
+                                if (!pGlyph) return;
+                                const fvs = [
+                                    ...(pGlyph.featureVariations ?? [])
+                                ];
+                                while (fvs.length > hadExisting) {
+                                    const extra = fvs.pop();
+                                    if (extra)
+                                        pGlyph.removeFeatureVariation(extra);
+                                }
+                                w.patchSyncEngine?._cloudHold?.flushAll?.();
+                                await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                                await w.fontManager?.recompileEditingFont?.();
+                            }, fh120State.hadExisting)
+                            .catch(() => {});
+                    }
+                }
+            }
+
             // ── Phase 4d-close (FG-1): linked live outline preview (compile overlay) + abrupt window-closing revert ─
             {
                 const beforeY = await inviteePage.evaluate(() => {
@@ -38786,6 +38977,118 @@ test.describe('cloud collaboration fuzz', () => {
                     'after remote cascade preview delayed HTTP catch-up handoff',
                     { convergeTimeout: 90000, expectChange: true }
                 );
+                step++;
+            }
+
+            // FH-119: O2 opens l/M1 and goes offline; M commits 2-glyph edit
+            // (a/M1 + o/M1); I supersedes o/M1; O2 reconnects -> as soon as
+            // O2._heldGlyphRevisions.size > 0, O2 opens a/M1 (live WS initial
+            // sync) -> wait for hold timeout -> assert
+            // O2._glyphRevisionsAwaitingFetch.size === 0 + checkAll().
+            {
+                const o2Page = windows[2].page;
+                record(
+                    'remote cascade (FH-119): O2 offline -> M edits a+o -> I supersedes o -> O2 reconnects & opens a/M1 -> awaitingFetch drains to 0'
+                );
+                await openFuzzGlyph(o2Page, 'l', FUZZ_STATIONS[0].id);
+                await Promise.all([
+                    waitForCloudLiveIdle(mainPage),
+                    waitForCloudLiveIdle(inviteePage),
+                    waitForCloudLiveIdle(o2Page)
+                ]);
+                await ownerSecondContext.setOffline(true);
+                try {
+                    await mainPage.evaluate(async () => {
+                        const w = window as any;
+                        const font = w.currentFontModel;
+                        const bridge = w.patchSyncEngine;
+                        bridge.beginTransaction('FH-119 M edit a+o', {
+                            compileChangeSource: 'model-edit'
+                        });
+                        try {
+                            const da = font
+                                .findGlyph('a')
+                                ?.findDrawingById?.('M1');
+                            const do1 = font
+                                .findGlyph('o')
+                                ?.findDrawingById?.('M1');
+                            if (da) da.width = (Number(da.width) || 500) + 7;
+                            if (do1)
+                                do1.width = (Number(do1.width) || 500) + 9;
+                            bridge.endTransaction();
+                        } catch (err) {
+                            bridge.abortTransaction();
+                            throw err;
+                        }
+                        bridge._cloudHold?.flushAll?.();
+                        await bridge.waitForPendingCloudCommits?.();
+                    });
+                    await expect
+                        .poll(
+                            () =>
+                                inviteePage.evaluate(() => ({
+                                    aw:
+                                        (window as any).currentFontModel
+                                            ?.findGlyph?.('a')
+                                            ?.findDrawingById?.('M1')?.width ??
+                                        null
+                                })),
+                            { timeout: 15000, intervals: [25, 50, 100] }
+                        )
+                        .toEqual({
+                            aw: await mainPage.evaluate(
+                                () =>
+                                    (window as any).currentFontModel
+                                        ?.findGlyph?.('a')
+                                        ?.findDrawingById?.('M1')?.width ?? null
+                            )
+                        });
+                    await inviteePage.evaluate(async () => {
+                        const w = window as any;
+                        const do1 = w.currentFontModel
+                            ?.findGlyph?.('o')
+                            ?.findDrawingById?.('M1');
+                        if (do1) do1.width = (Number(do1.width) || 500) + 5;
+                        w.patchSyncEngine?._cloudHold?.flushAll?.();
+                        await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                    });
+                } finally {
+                    await ownerSecondContext.setOffline(false);
+                }
+                await o2Page
+                    .waitForFunction(
+                        () =>
+                            ((window as any).patchSyncEngine
+                                ?._heldGlyphRevisions?.size ?? 0) > 0,
+                        undefined,
+                        { timeout: 1500 }
+                    )
+                    .catch(() => {});
+                await openFuzzGlyph(o2Page, 'a', FUZZ_STATIONS[0].id);
+                await expect
+                    .poll(
+                        () =>
+                            o2Page.evaluate(() => {
+                                const b = (window as any).patchSyncEngine;
+                                return {
+                                    awaitingFetch:
+                                        b?._glyphRevisionsAwaitingFetch?.size ??
+                                        0,
+                                    held: b?._heldGlyphRevisions?.size ?? 0
+                                };
+                            }),
+                        {
+                            timeout: 25000,
+                            intervals: [25, 50, 100, 200],
+                            message:
+                                'FH-119: O2 _glyphRevisionsAwaitingFetch and _heldGlyphRevisions drain to 0'
+                        }
+                    )
+                    .toEqual({ awaitingFetch: 0, held: 0 });
+                snapshot = await checkAll('after FH-119 O2 reconnect + a/M1 open', {
+                    convergeTimeout: 90000,
+                    expectChange: true
+                });
                 step++;
             }
 
@@ -40704,6 +41007,186 @@ test.describe('cloud collaboration fuzz', () => {
                                 outlineMatches: true,
                                 storedLeftWidthMatches: true
                             });
+                    }
+                }
+            }
+
+            // FH-118 (PM-275 / PM-268): Direct model anchor (`top` shift) +
+            // guide (`pm268-guide`) edit on open `a/M1` -> immediate point-only
+            // `Shift+ArrowRight` keyboard nudge + metrics-key & automatic-
+            // composite cascade -> verify node moved, anchor+guide preserved in
+            // model & oe.drawingData, composites recomposed, single-step undo
+            // reverts only point nudge, clean up in finally.
+            {
+                record(
+                    'keyboard nudge (FH-118): direct model anchor+guide edit on open a/M1 preserved across point-only Shift+ArrowRight nudge + undo'
+                );
+                await openFuzzGlyph(mainPage, 'a', FUZZ_STATIONS[0].id);
+                const fh118Before = await mainPage.evaluate(async () => {
+                    const w = window as any;
+                    const gc = w.glyphCanvas;
+                    const oe = gc?.outlineEditor;
+                    const font = w.currentFontModel;
+                    const aDrawing = font
+                        ?.findGlyph?.('a')
+                        ?.findDrawingById?.('M1');
+                    if (!gc || !oe || !font || !aDrawing) return null;
+                    if (!oe.drawingData || oe.drawingData.isInterpolated) {
+                        await oe.fetchDrawingData?.(true);
+                    }
+                    const shapes = oe.drawingData?.shapes ?? [];
+                    const contourIndex = shapes.findIndex(
+                        (s: any) =>
+                            Array.isArray(s?.nodes ?? s?.Path?.nodes) &&
+                            (s?.nodes ?? s?.Path?.nodes).length > 0
+                    );
+                    if (contourIndex < 0) return null;
+                    const nodes =
+                        shapes[contourIndex].nodes ??
+                        shapes[contourIndex].Path.nodes;
+                    const origNodeX = Number(nodes[0].x);
+                    const topAnchor = (aDrawing.anchors ?? []).find(
+                        (anc: any) => anc?.name === 'top'
+                    );
+                    const origTopX = topAnchor ? Number(topAnchor.x) : null;
+                    w.patchSyncEngine.beginTransaction(
+                        'FH-118 direct model anchor+guide',
+                        { compileChangeSource: 'model-edit' }
+                    );
+                    try {
+                        if (topAnchor) {
+                            topAnchor.x = origTopX! + 17;
+                        } else {
+                            aDrawing.addAnchor('top', 267, 540);
+                        }
+                        aDrawing.addGuide({
+                            name: 'pm268-guide',
+                            pos: { x: 42, y: 0, angle: 90 }
+                        });
+                        w.patchSyncEngine.endTransaction();
+                    } catch (err) {
+                        w.patchSyncEngine.abortTransaction();
+                        throw err;
+                    }
+                    const expectedTopX = topAnchor ? origTopX! + 17 : 267;
+                    oe.selectedPoints = [{ contourIndex, nodeIndex: 0 }];
+                    oe.selectedAnchors = [];
+                    oe.selectedComponents = [];
+                    oe.selectedGuideHandle = null;
+                    return {
+                        contourIndex,
+                        origNodeX,
+                        expectedTopX
+                    };
+                });
+                if (fh118Before) {
+                    try {
+                        await mainPage.keyboard.press('Shift+ArrowRight');
+                        await mainPage.evaluate(async () => {
+                            const w = window as any;
+                            await w.glyphCanvas?.outlineEditor?.flushPendingKeyboardPreviewCommit?.();
+                            w.patchSyncEngine?._cloudHold?.flushAll?.();
+                            await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                        });
+                        const fh118AfterNudge = await mainPage.evaluate(
+                            ({ contourIndex }) => {
+                                const w = window as any;
+                                const oe = w.glyphCanvas?.outlineEditor;
+                                const raw = w.currentFontModel
+                                    ?.findGlyph?.('a')
+                                    ?.findDrawingById?.('M1')
+                                    ?.toJSON?.();
+                                const modelNodes =
+                                    raw?.shapes?.[contourIndex]?.nodes ??
+                                    raw?.shapes?.[contourIndex]?.Path?.nodes ??
+                                    [];
+                                const topModel = (raw?.anchors ?? []).find(
+                                    (anc: any) => anc?.name === 'top'
+                                );
+                                const guideModel = (raw?.guides ?? []).find(
+                                    (g: any) => g?.name === 'pm268-guide'
+                                );
+                                const topEditor = (
+                                    oe?.drawingData?.anchors ?? []
+                                ).find((anc: any) => anc?.name === 'top');
+                                const guideEditor = (
+                                    oe?.drawingData?.guides ?? []
+                                ).find((g: any) => g?.name === 'pm268-guide');
+                                return {
+                                    nodeX: Number(modelNodes[0]?.x),
+                                    topModelX: topModel
+                                        ? Number(topModel.x)
+                                        : null,
+                                    topEditorX: topEditor
+                                        ? Number(topEditor.x)
+                                        : null,
+                                    hasGuideModel: Boolean(guideModel),
+                                    hasGuideEditor: Boolean(guideEditor)
+                                };
+                            },
+                            { contourIndex: fh118Before.contourIndex }
+                        );
+                        expect(fh118AfterNudge.nodeX).toBe(
+                            fh118Before.origNodeX + 10
+                        );
+                        expect(fh118AfterNudge.topModelX).toBe(
+                            fh118Before.expectedTopX
+                        );
+                        expect(fh118AfterNudge.topEditorX).toBe(
+                            fh118Before.expectedTopX
+                        );
+                        expect(fh118AfterNudge.hasGuideModel).toBe(true);
+                        expect(fh118AfterNudge.hasGuideEditor).toBe(true);
+
+                        await mainPage.evaluate(async () => {
+                            const w = window as any;
+                            await w.patchSyncEngine.undo();
+                            w.patchSyncEngine?._cloudHold?.flushAll?.();
+                            await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                        });
+                        const fh118AfterUndo = await mainPage.evaluate(
+                            ({ contourIndex }) => {
+                                const w = window as any;
+                                const raw = w.currentFontModel
+                                    ?.findGlyph?.('a')
+                                    ?.findDrawingById?.('M1')
+                                    ?.toJSON?.();
+                                const modelNodes =
+                                    raw?.shapes?.[contourIndex]?.nodes ??
+                                    raw?.shapes?.[contourIndex]?.Path?.nodes ??
+                                    [];
+                                const topModel = (raw?.anchors ?? []).find(
+                                    (anc: any) => anc?.name === 'top'
+                                );
+                                const guideModel = (raw?.guides ?? []).find(
+                                    (g: any) => g?.name === 'pm268-guide'
+                                );
+                                return {
+                                    nodeX: Number(modelNodes[0]?.x),
+                                    topModelX: topModel
+                                        ? Number(topModel.x)
+                                        : null,
+                                    hasGuideModel: Boolean(guideModel)
+                                };
+                            },
+                            { contourIndex: fh118Before.contourIndex }
+                        );
+                        expect(fh118AfterUndo.nodeX).toBe(
+                            fh118Before.origNodeX
+                        );
+                        expect(fh118AfterUndo.topModelX).toBe(
+                            fh118Before.expectedTopX
+                        );
+                        expect(fh118AfterUndo.hasGuideModel).toBe(true);
+                    } finally {
+                        await mainPage
+                            .evaluate(async () => {
+                                const w = window as any;
+                                await w.patchSyncEngine.undo();
+                                w.patchSyncEngine?._cloudHold?.flushAll?.();
+                                await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                            })
+                            .catch(() => {});
                     }
                 }
             }

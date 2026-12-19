@@ -4099,7 +4099,7 @@ export async function collectBinaryFacts(
             // FS-21 / FS-26: Composite-aware ModelGlyphFacts cache (LRU 64)
             // + w.__fuzzCompositeDepsCache folding transitive component target
             // shard hashes into effectiveGlyphCacheKey.
-            const MODEL_GLYPH_CACHE_MAX = 64;
+            const MODEL_GLYPH_CACHE_MAX = 256;
             const modelGlyphCache: Map<string, any> =
                 w.__fuzzModelGlyphCache instanceof Map
                     ? w.__fuzzModelGlyphCache
@@ -4128,7 +4128,22 @@ export async function collectBinaryFacts(
                     shardHashByDocId.set(doc.documentId, digest);
                 }
             }
-            const fontCoreHash = shardHashByDocId.get('font-core') ?? '';
+            // FS-44: Key ModelGlyphFacts on axes+stations topology signature
+            // instead of fontCoreHash so font-core kerning/feature/info edits
+            // don't invalidate cached per-glyph model facts.
+            const axesStationsSig = JSON.stringify({
+                axes: (font.axes ?? []).map((a: any) => ({
+                    tag: a.tag,
+                    min: a.min,
+                    default: a.default,
+                    max: a.max,
+                    map: a.map ?? null
+                })),
+                stations: (font.stations ?? []).map((s: any) => ({
+                    id: s.id,
+                    location: s.location ?? null
+                }))
+            });
             const glyphModelByName = new Map<string, any>();
             for (const g of font.glyphs ?? []) {
                 glyphModelByName.set(String(g.name), g);
@@ -4236,15 +4251,15 @@ export async function collectBinaryFacts(
                         ? (shardHashByDocId.get(glyphDocId) ?? null)
                         : null;
                     const depsHash =
-                        fontCoreHash && glyphShardHash
+                        axesStationsSig && glyphShardHash
                             ? resolveTransitiveComponentDepsHash(
                                   glyph,
                                   glyphShardHash
                               )
                             : null;
                     const effectiveGlyphCacheKey =
-                        fontCoreHash && glyphShardHash && depsHash !== null
-                            ? `${fontCoreHash}\0${glyphShardHash}\0${glyph.exported !== false}\0${category}\0${glyph.production_name ?? ''}${depsHash ? `\0deps:${depsHash}` : ''}`
+                        axesStationsSig && glyphShardHash && depsHash !== null
+                            ? `${axesStationsSig}\0${glyphShardHash}\0${glyph.exported !== false}\0${category}\0${glyph.production_name ?? ''}\0${(glyph.codepoints ?? []).join(',')}${depsHash ? `\0deps:${depsHash}` : ''}`
                             : null;
                     if (
                         effectiveGlyphCacheKey &&

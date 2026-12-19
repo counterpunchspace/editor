@@ -803,6 +803,8 @@ export async function readFuzzConvergeState(
         skipSnapshotIfHash?: string;
         skipSnapshotWhenPending?: false;
         awaitHashChange?: FuzzConvergeAwaitHashChange;
+        flushPendingChecksWhenMatched?: boolean;
+        retainPostCommitSnapshot?: boolean;
     }
 ): Promise<FuzzConvergeState>;
 export async function readFuzzConvergeState(
@@ -813,6 +815,8 @@ export async function readFuzzConvergeState(
         skipSnapshotIfHash?: string;
         skipSnapshotWhenPending?: boolean;
         awaitHashChange?: FuzzConvergeAwaitHashChange;
+        flushPendingChecksWhenMatched?: boolean;
+        retainPostCommitSnapshot?: boolean;
     }
 ): Promise<FuzzConvergeDigestState>;
 export async function readFuzzConvergeState(
@@ -823,6 +827,8 @@ export async function readFuzzConvergeState(
         skipSnapshotIfHash?: string;
         skipSnapshotWhenPending: true;
         awaitHashChange?: FuzzConvergeAwaitHashChange;
+        flushPendingChecksWhenMatched?: boolean;
+        retainPostCommitSnapshot?: boolean;
     }
 ): Promise<FuzzConvergeDigestState>;
 export async function readFuzzConvergeState(
@@ -833,6 +839,8 @@ export async function readFuzzConvergeState(
         skipSnapshotIfHash?: string;
         skipSnapshotWhenPending?: boolean;
         awaitHashChange?: FuzzConvergeAwaitHashChange;
+        flushPendingChecksWhenMatched?: boolean;
+        retainPostCommitSnapshot?: boolean;
     }
 ): Promise<FuzzConvergeDigestState> {
     return page.evaluate(
@@ -844,7 +852,9 @@ export async function readFuzzConvergeState(
             digestOnly,
             skipSnapshotIfHash,
             skipSnapshotWhenPending,
-            awaitHashChange
+            awaitHashChange,
+            flushPendingChecksWhenMatched,
+            retainPostCommitSnapshot
         }) => {
             const w = window as any;
             const bridge = w.patchSyncEngine;
@@ -1687,6 +1697,32 @@ export async function readFuzzConvergeState(
                     result = readOnce(undefined, true);
                 }
             }
+            if (
+                flushPendingChecksWhenMatched &&
+                result.broken.length === 0 &&
+                result.pendingTargets.length === 0 &&
+                !result.hasCatchUpInFlight &&
+                result.pendingChecks.length > 0 &&
+                (!awaitHashChange?.expectedHash ||
+                    result.snapshotHash === awaitHashChange.expectedHash)
+            ) {
+                const preview = w.remoteCascadePreview;
+                const repaired = preview?.flushPendingChecks?.();
+                const remainingChecks = preview?.pendingChecks?.length ?? 0;
+                const remainingTargets = preview?.pendingTargets?.length ?? 0;
+                if (
+                    repaired === 0 &&
+                    remainingChecks === 0 &&
+                    remainingTargets === 0
+                ) {
+                    result.pendingChecks = [];
+                } else {
+                    result = readOnce(undefined, false);
+                }
+            }
+            if (result.snapshot !== null && !retainPostCommitSnapshot) {
+                digestCache.lastSnapshot = null;
+            }
             return result;
         },
         {
@@ -1697,7 +1733,11 @@ export async function readFuzzConvergeState(
             digestOnly: options?.digestOnly === true,
             skipSnapshotIfHash: options?.skipSnapshotIfHash ?? null,
             skipSnapshotWhenPending: options?.skipSnapshotWhenPending === true,
-            awaitHashChange: options?.awaitHashChange ?? null
+            awaitHashChange: options?.awaitHashChange ?? null,
+            flushPendingChecksWhenMatched:
+                options?.flushPendingChecksWhenMatched === true,
+            retainPostCommitSnapshot:
+                options?.retainPostCommitSnapshot === true
         }
     );
 }
