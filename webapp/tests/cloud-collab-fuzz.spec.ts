@@ -39684,7 +39684,7 @@ test.describe('cloud collaboration fuzz', () => {
                 const adieresisId = await o2Page.evaluate(() => {
                     const w = window as any;
                     return (
-                        w.patchSyncEngine?.getGlyphDocumentId?.('adieresis') ??
+                        w.patchSyncEngine?.glyphIdForName?.('adieresis') ??
                         w.currentFontModel?.findGlyph?.('adieresis')?.id ??
                         null
                     );
@@ -39713,21 +39713,21 @@ test.describe('cloud collaboration fuzz', () => {
                                 }
                                 return w.__fh121OrigBeginTx(label, ...rest);
                             };
-                            if (
-                                b._glyphRevisionsAwaitingFetch instanceof Map ||
-                                b._glyphRevisionsAwaitingFetch instanceof Set
-                            ) {
-                                if (
-                                    b._glyphRevisionsAwaitingFetch instanceof
-                                    Map
-                                ) {
+                            if (b._glyphRevisionsAwaitingFetch instanceof Map) {
+                                let set =
+                                    b._glyphRevisionsAwaitingFetch.get(docId);
+                                if (!(set instanceof Set)) {
+                                    set = new Set();
                                     b._glyphRevisionsAwaitingFetch.set(
                                         docId,
-                                        Number.MAX_SAFE_INTEGER
+                                        set
                                     );
-                                } else {
-                                    b._glyphRevisionsAwaitingFetch.add(docId);
                                 }
+                                set.add('fh121-sentinel');
+                            } else if (
+                                b._glyphRevisionsAwaitingFetch instanceof Set
+                            ) {
+                                b._glyphRevisionsAwaitingFetch.add(docId);
                             }
                         }, adieresisId);
 
@@ -39815,9 +39815,27 @@ test.describe('cloud collaboration fuzz', () => {
                                             w.__fh121OrigBeginTx;
                                         delete w.__fh121OrigBeginTx;
                                     }
-                                    b?._glyphRevisionsAwaitingFetch?.delete?.(
-                                        docId
-                                    );
+                                    if (
+                                        b?._glyphRevisionsAwaitingFetch instanceof
+                                        Map
+                                    ) {
+                                        const set =
+                                            b._glyphRevisionsAwaitingFetch.get(
+                                                docId
+                                            );
+                                        if (set instanceof Set) {
+                                            set.delete('fh121-sentinel');
+                                            if (set.size === 0) {
+                                                b._glyphRevisionsAwaitingFetch.delete(
+                                                    docId
+                                                );
+                                            }
+                                        }
+                                    } else {
+                                        b?._glyphRevisionsAwaitingFetch?.delete?.(
+                                            docId
+                                        );
+                                    }
                                     await w.changeBridgeCascadeSettler?.flushPendingChecks?.();
                                     b?._cloudHold?.flushAll?.();
                                     await b?.waitForPendingCloudCommits?.();
