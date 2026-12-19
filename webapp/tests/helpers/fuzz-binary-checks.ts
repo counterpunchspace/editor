@@ -2304,6 +2304,18 @@ export async function collectBinaryFacts(
                             )
                         )}`
                     );
+                    lines.push(
+                        `overview state: hidden=${String(overview?.isOverviewHidden?.())} paintAllowed=${String(overview?.outlinePaintAllowed)} drag=${String(w.glyphCanvas?.outlineEditor?.draggingSomething)} compiling=${String(w.autoCompileManager?.getStatus?.()?.isCompiling)} pendingChanged=${JSON.stringify([...(overview?.pendingChangedGlyphs ?? [])])} pendingTimer=${String(overview?.changedGlyphRefreshTimer ?? null)} outGen=${String(overview?.outlineRenderGeneration)} tileRefGen=${String(overview?.tileRefreshGeneration)} tileGens=${JSON.stringify(
+                            names.map((name) => [
+                                name,
+                                tilesList.find((e) => e.glyphName === name)
+                                    ?.outlineGeneration ?? null,
+                                overview?.latestGlyphRefreshGeneration?.get?.(
+                                    name
+                                ) ?? null
+                            ])
+                        )}`
+                    );
                     return {
                         staleNames: [],
                         outlinesHash: null,

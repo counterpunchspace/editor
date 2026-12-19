@@ -3336,7 +3336,14 @@ impl RustDoc {
         }
     }
 
+    #[inline]
+    fn canonical_coord(v: f64) -> f64 {
+        if v == 0.0 { 0.0 } else { v }
+    }
+
     fn finite_json_pair(x: f64, y: f64) -> Option<(serde_json::Number, serde_json::Number)> {
+        let x = Self::canonical_coord(x);
+        let y = Self::canonical_coord(y);
         Some((
             serde_json::Number::from_f64(x)?,
             serde_json::Number::from_f64(y)?,
@@ -3512,6 +3519,8 @@ impl RustDoc {
         x: f64,
         y: f64,
     ) -> bool {
+        let x = Self::canonical_coord(x);
+        let y = Self::canonical_coord(y);
         self.mutate_glyph_xy_pair(
             glyph_idx,
             x,
@@ -3581,6 +3590,8 @@ impl RustDoc {
         x: f64,
         y: f64,
     ) -> bool {
+        let x = Self::canonical_coord(x);
+        let y = Self::canonical_coord(y);
         self.mutate_glyph_xy_pair(
             glyph_idx,
             x,
@@ -3614,6 +3625,8 @@ impl RustDoc {
         tx: f64,
         ty: f64,
     ) -> bool {
+        let tx = Self::canonical_coord(tx);
+        let ty = Self::canonical_coord(ty);
         self.mutate_glyph_xy_pair(
             glyph_idx,
             tx,

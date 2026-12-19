@@ -1273,34 +1273,40 @@ impl OverviewGlyphBuilder {
         };
         let cmds = &mut run.cmds;
 
+        #[inline]
+        fn canonical_f32_le_bytes(v: f64) -> [u8; 4] {
+            let f = v as f32;
+            (if f == 0.0 { 0.0_f32 } else { f }).to_le_bytes()
+        }
+
         let mut emitted_close = false;
         for el in bez.elements() {
             match *el {
                 PathEl::MoveTo(p) => {
                     cmds.push(OVERVIEW_CMD_MOVE_TO);
-                    cmds.extend_from_slice(&(p.x as f32).to_le_bytes());
-                    cmds.extend_from_slice(&(p.y as f32).to_le_bytes());
+                    cmds.extend_from_slice(&canonical_f32_le_bytes(p.x));
+                    cmds.extend_from_slice(&canonical_f32_le_bytes(p.y));
                 }
                 PathEl::LineTo(p) => {
                     cmds.push(OVERVIEW_CMD_LINE_TO);
-                    cmds.extend_from_slice(&(p.x as f32).to_le_bytes());
-                    cmds.extend_from_slice(&(p.y as f32).to_le_bytes());
+                    cmds.extend_from_slice(&canonical_f32_le_bytes(p.x));
+                    cmds.extend_from_slice(&canonical_f32_le_bytes(p.y));
                 }
                 PathEl::QuadTo(c, p) => {
                     cmds.push(OVERVIEW_CMD_QUAD_TO);
-                    cmds.extend_from_slice(&(c.x as f32).to_le_bytes());
-                    cmds.extend_from_slice(&(c.y as f32).to_le_bytes());
-                    cmds.extend_from_slice(&(p.x as f32).to_le_bytes());
-                    cmds.extend_from_slice(&(p.y as f32).to_le_bytes());
+                    cmds.extend_from_slice(&canonical_f32_le_bytes(c.x));
+                    cmds.extend_from_slice(&canonical_f32_le_bytes(c.y));
+                    cmds.extend_from_slice(&canonical_f32_le_bytes(p.x));
+                    cmds.extend_from_slice(&canonical_f32_le_bytes(p.y));
                 }
                 PathEl::CurveTo(c1, c2, p) => {
                     cmds.push(OVERVIEW_CMD_CURVE_TO);
-                    cmds.extend_from_slice(&(c1.x as f32).to_le_bytes());
-                    cmds.extend_from_slice(&(c1.y as f32).to_le_bytes());
-                    cmds.extend_from_slice(&(c2.x as f32).to_le_bytes());
-                    cmds.extend_from_slice(&(c2.y as f32).to_le_bytes());
-                    cmds.extend_from_slice(&(p.x as f32).to_le_bytes());
-                    cmds.extend_from_slice(&(p.y as f32).to_le_bytes());
+                    cmds.extend_from_slice(&canonical_f32_le_bytes(c1.x));
+                    cmds.extend_from_slice(&canonical_f32_le_bytes(c1.y));
+                    cmds.extend_from_slice(&canonical_f32_le_bytes(c2.x));
+                    cmds.extend_from_slice(&canonical_f32_le_bytes(c2.y));
+                    cmds.extend_from_slice(&canonical_f32_le_bytes(p.x));
+                    cmds.extend_from_slice(&canonical_f32_le_bytes(p.y));
                 }
                 PathEl::ClosePath => {
                     cmds.push(OVERVIEW_CMD_CLOSE_PATH);
@@ -1314,12 +1320,16 @@ impl OverviewGlyphBuilder {
     }
 
     fn encode_record(&self, glyph_name: &str, width: f32) -> Vec<u8> {
+        #[inline]
+        fn canonical_f32_bytes(v: f32) -> [u8; 4] {
+            (if v == 0.0 { 0.0_f32 } else { v }).to_le_bytes()
+        }
         let name_bytes = glyph_name.as_bytes();
         let total_cmd_bytes: usize = self.runs.iter().map(|r| 5 + r.cmds.len()).sum();
         let mut out = Vec::with_capacity(2 + name_bytes.len() + 20 + 1 + 2 + total_cmd_bytes);
         out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
         out.extend_from_slice(name_bytes);
-        out.extend_from_slice(&width.to_le_bytes());
+        out.extend_from_slice(&canonical_f32_bytes(width));
         let (x_min, y_min, x_max, y_max) = if self.x_min.is_finite() {
             (
                 self.x_min as f32,
@@ -1330,10 +1340,10 @@ impl OverviewGlyphBuilder {
         } else {
             (0.0f32, 0.0f32, 0.0f32, 0.0f32)
         };
-        out.extend_from_slice(&x_min.to_le_bytes());
-        out.extend_from_slice(&y_min.to_le_bytes());
-        out.extend_from_slice(&x_max.to_le_bytes());
-        out.extend_from_slice(&y_max.to_le_bytes());
+        out.extend_from_slice(&canonical_f32_bytes(x_min));
+        out.extend_from_slice(&canonical_f32_bytes(y_min));
+        out.extend_from_slice(&canonical_f32_bytes(x_max));
+        out.extend_from_slice(&canonical_f32_bytes(y_max));
 
         let mut flags = 0u8;
         if self.has_components {
@@ -2680,6 +2690,34 @@ mod tests {
         assert!(
             crate::lock_unpoisoned(&COMPONENT_DEPENDENTS).is_none(),
             "CW-189: cap overflow after pruning must reset COMPONENT_DEPENDENTS"
+        );
+    }
+
+    #[test]
+    fn cw242_overview_binary_canonicalizes_negative_zero() {
+        let mut neg_path = kurbo::BezPath::new();
+        neg_path.move_to((-0.0, -0.0));
+        neg_path.line_to((419.0, -14.0));
+        neg_path.line_to((-0.0, 525.0));
+        neg_path.close_path();
+
+        let mut pos_path = kurbo::BezPath::new();
+        pos_path.move_to((0.0, 0.0));
+        pos_path.line_to((419.0, -14.0));
+        pos_path.line_to((0.0, 525.0));
+        pos_path.close_path();
+
+        let mut b_neg = OverviewGlyphBuilder::new();
+        b_neg.push_bez_path(&neg_path, OVERVIEW_FILL_PATH, false);
+        let bytes_neg = b_neg.encode_record("a", -0.0_f32);
+
+        let mut b_pos = OverviewGlyphBuilder::new();
+        b_pos.push_bez_path(&pos_path, OVERVIEW_FILL_PATH, false);
+        let bytes_pos = b_pos.encode_record("a", 0.0_f32);
+
+        assert_eq!(
+            bytes_neg, bytes_pos,
+            "CW-242: negative zero (-0.0) must encode identically to +0.0 in overview binary packets"
         );
     }
 }
