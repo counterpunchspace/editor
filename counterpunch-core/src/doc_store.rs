@@ -2324,6 +2324,38 @@ impl RustDoc {
         self.to_json_string_with_glyph_overrides(&HashMap::new())
     }
 
+    /// CW-262: Stream `self.glyphs` directly via `to_json_string_presized`, substituting
+    /// pre-merged JSON values only for glyph indices present in `glyph_overrides`
+    /// (zero full-array DOM parse/re-serialize).
+    pub fn glyphs_to_json_string_with_overrides(
+        &self,
+        glyph_overrides: &HashMap<usize, Value>,
+    ) -> Result<String, String> {
+        struct GlyphSlotSlice<'a> {
+            glyphs: &'a [GlyphSlot],
+            overrides: &'a HashMap<usize, Value>,
+        }
+        impl<'a> Serialize for GlyphSlotSlice<'a> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                use serde::ser::SerializeSeq;
+                let mut seq = serializer.serialize_seq(Some(self.glyphs.len()))?;
+                for (i, g) in self.glyphs.iter().enumerate() {
+                    if let Some(ov) = self.overrides.get(&i) {
+                        seq.serialize_element(ov)?;
+                    } else {
+                        seq.serialize_element(g)?;
+                    }
+                }
+                seq.end()
+            }
+        }
+        crate::ydoc::to_json_string_presized(&GlyphSlotSlice {
+            glyphs: &self.glyphs,
+            overrides: glyph_overrides,
+        })
+        .map_err(|e| e.to_string())
+    }
+
     /// CW-248: Stream `RustDoc` directly via `to_json_string_presized`, substituting
     /// pre-merged JSON values only for glyph indices present in `glyph_overrides`
     /// (zero full-font DOM parse/re-serialize).
@@ -3379,6 +3411,11 @@ impl RustDoc {
 
     pub fn drawing_set_width(&mut self, glyph_idx: usize, layer_idx: usize, width: f64) -> bool {
         let width = Self::canonical_coord(width);
+        let width_f32 = width as f32;
+        if !width_f32.is_finite() {
+            return false;
+        }
+        let width_f32 = if width_f32 == 0.0 { 0.0 } else { width_f32 };
         let Some(num) = serde_json::Number::from_f64(width) else {
             return false;
         };
@@ -3391,7 +3428,7 @@ impl RustDoc {
                 if layer_idx >= t.glyph.layers.len() {
                     return false;
                 }
-                Arc::make_mut(&mut t.glyph).layers[layer_idx].width = width as f32;
+                Arc::make_mut(&mut t.glyph).layers[layer_idx].width = width_f32;
                 self.revision += 1;
                 true
             }
@@ -4941,9 +4978,12 @@ fn set_glyph_slot_path(slot: &mut GlyphSlot, sub: &[PathSeg], mut value: Value) 
                     match f.as_str() {
                         "width" => {
                             if let Some(w) = value.as_f64() {
-                                Arc::make_mut(&mut t.glyph).layers[*l].width =
-                                    RustDoc::canonical_coord(w) as f32;
-                                return true;
+                                let w_f32 = RustDoc::canonical_coord(w) as f32;
+                                if w_f32.is_finite() {
+                                    Arc::make_mut(&mut t.glyph).layers[*l].width =
+                                        if w_f32 == 0.0 { 0.0 } else { w_f32 };
+                                    return true;
+                                }
                             }
                         }
                         "shapes" => {

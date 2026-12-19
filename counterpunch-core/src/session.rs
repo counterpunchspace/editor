@@ -844,6 +844,14 @@ impl SessionArena {
         }
     }
 
+    #[inline]
+    fn validate_finite_coord(v: f64, label: &str) -> CoreResult<f64> {
+        if !v.is_finite() {
+            return Err(CoreError::InvalidArgument(format!("{label} must be finite")));
+        }
+        Ok(if v == 0.0 { 0.0 } else { v })
+    }
+
     /// 1a. Move a node `(x, y)` on a path -> eager cascade when `automatics=True`.
     pub fn set_node_position(
         &mut self,
@@ -855,6 +863,8 @@ impl SessionArena {
         x: f64,
         y: f64,
     ) -> CoreResult<()> {
+        let x = Self::validate_finite_coord(x, "node x")?;
+        let y = Self::validate_finite_coord(y, "node y")?;
         self.mutate_drawing(
             handle,
             "set_node_position",
@@ -888,6 +898,8 @@ impl SessionArena {
         nodetype: NodeType,
         smooth: bool,
     ) -> CoreResult<String> {
+        let x = Self::validate_finite_coord(x, "node x")?;
+        let y = Self::validate_finite_coord(y, "node y")?;
         self.mutate_drawing(
             handle,
             "insert_node",
@@ -953,6 +965,11 @@ impl SessionArena {
         if !width.is_finite() {
             return Err(CoreError::InvalidArgument("width must be finite".into()));
         }
+        let next_width = round_metric(width);
+        if !next_width.is_finite() {
+            return Err(CoreError::InvalidArgument("width overflows f32".into()));
+        }
+        let next_width = if next_width == 0.0 { 0.0 } else { next_width };
         self.mutate_drawing_inner(
             handle,
             "set_drawing_width",
@@ -961,7 +978,7 @@ impl SessionArena {
             true,
             true,
             |drawing| {
-                drawing.width = round_metric(width);
+                drawing.width = next_width;
                 Ok(())
             },
         )
@@ -1054,6 +1071,12 @@ impl SessionArena {
         y: Option<f64>,
         name: Option<String>,
     ) -> CoreResult<()> {
+        let x = x
+            .map(|v| Self::validate_finite_coord(v, "anchor x"))
+            .transpose()?;
+        let y = y
+            .map(|v| Self::validate_finite_coord(v, "anchor y"))
+            .transpose()?;
         self.mutate_drawing(
             handle,
             "update_anchor",
@@ -1089,6 +1112,8 @@ impl SessionArena {
         y: f64,
         name: String,
     ) -> CoreResult<String> {
+        let x = Self::validate_finite_coord(x, "anchor x")?;
+        let y = Self::validate_finite_coord(y, "anchor y")?;
         self.mutate_drawing(
             handle,
             "add_anchor",
@@ -1432,6 +1457,33 @@ impl SessionArena {
         rotation: Option<f64>,
         skew: Option<(f64, f64)>,
     ) -> CoreResult<()> {
+        let translation = translation
+            .map(|(tx, ty)| {
+                Ok::<_, CoreError>((
+                    Self::validate_finite_coord(tx, "translation x")?,
+                    Self::validate_finite_coord(ty, "translation y")?,
+                ))
+            })
+            .transpose()?;
+        let scale = scale
+            .map(|(sx, sy)| {
+                Ok::<_, CoreError>((
+                    Self::validate_finite_coord(sx, "scale x")?,
+                    Self::validate_finite_coord(sy, "scale y")?,
+                ))
+            })
+            .transpose()?;
+        let rotation = rotation
+            .map(|r| Self::validate_finite_coord(r, "rotation"))
+            .transpose()?;
+        let skew = skew
+            .map(|(kx, ky)| {
+                Ok::<_, CoreError>((
+                    Self::validate_finite_coord(kx, "skew x")?,
+                    Self::validate_finite_coord(ky, "skew y")?,
+                ))
+            })
+            .transpose()?;
         self.mutate_drawing(
             handle,
             "set_component_transform",
@@ -3083,6 +3135,89 @@ mod tests {
             expanded_closed_path,
             "CW-159: Pen-only path without com.schriftgestalt.Glyphs.attr must be expanded"
         );
+    }
+
+    #[test]
+    fn cw261_session_validates_finite_and_canonicalizes_neg_zero() {
+        let mut font = babelfont::Font::new();
+        let mut g = babelfont::Glyph::new("A");
+        let mut l = babelfont::Layer::new(500.0);
+        l.id = Some("M1".to_string());
+        l.shapes.push(babelfont::Shape::Path(babelfont::Path {
+            nodes: vec![babelfont::Node {
+                x: 10.0,
+                y: 20.0,
+                nodetype: babelfont::NodeType::Line,
+                smooth: false,
+                format_specific: Default::default(),
+                id: None,
+            }],
+            closed: true,
+            format_specific: Default::default(),
+            id: None,
+        }));
+        l.shapes.push(babelfont::Shape::Component(babelfont::Component {
+            reference: "B".into(),
+            ..Default::default()
+        }));
+        l.anchors.push(babelfont::Anchor {
+            x: 1.0,
+            y: 2.0,
+            name: "top".to_string(),
+            format_specific: Default::default(),
+            id: None,
+        });
+        g.layers.push(l);
+        font.glyphs.push(g);
+
+        let mut arena = crate::SessionArena::new();
+        let h = arena.open_font(font, crate::FontOpenOptions::speculative_clone(false));
+
+        assert!(arena.set_drawing_width(h, "A", "M1", 1e39).is_err());
+        assert!(arena.set_node_position(h, "A", "M1", 0, 0, f64::NAN, 0.0).is_err());
+        assert!(arena
+            .insert_node(h, "A", "M1", 0, 0, f64::INFINITY, 0.0, babelfont::NodeType::Line, false)
+            .is_err());
+        assert!(arena
+            .update_anchor(h, "A", "M1", 0, Some(f64::NAN), None, None)
+            .is_err());
+        assert!(arena
+            .add_anchor(h, "A", "M1", 0.0, f64::NEG_INFINITY, "bot".to_string())
+            .is_err());
+        assert!(arena
+            .set_component_transform(h, "A", "M1", 1, Some((f64::NAN, 0.0)), None, None, None)
+            .is_err());
+
+        // -0.0 must canonicalize to +0.0.
+        arena.set_drawing_width(h, "A", "M1", -0.0).unwrap();
+        arena.set_node_position(h, "A", "M1", 0, 0, -0.0, -0.0).unwrap();
+        arena
+            .update_anchor(h, "A", "M1", 0, Some(-0.0), Some(-0.0), None)
+            .unwrap();
+        arena
+            .set_component_transform(
+                h,
+                "A",
+                "M1",
+                1,
+                Some((-0.0, -0.0)),
+                Some((1.0, 1.0)),
+                Some(-0.0),
+                Some((-0.0, -0.0)),
+            )
+            .unwrap();
+        let out = arena.materialize_font(h, None).unwrap();
+        let out_l = &out.glyphs.get("A").unwrap().layers[0];
+        assert!(out_l.width.is_sign_positive());
+        if let babelfont::Shape::Path(ref p) = out_l.shapes[0] {
+            assert!(p.nodes[0].x.is_sign_positive());
+            assert!(p.nodes[0].y.is_sign_positive());
+        }
+        if let babelfont::Shape::Component(ref c) = out_l.shapes[1] {
+            assert!(c.transform.translation.0.is_sign_positive());
+            assert!(c.transform.rotation.is_sign_positive());
+        }
+        assert!(out_l.anchors[0].x.is_sign_positive());
     }
 }
 

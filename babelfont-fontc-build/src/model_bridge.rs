@@ -1165,13 +1165,9 @@ pub fn doc_close(handle: u32) -> bool {
     DOC_STORE.with(|cell| cell.borrow_mut().close_doc(handle))
 }
 
-fn doc_to_json_str(handle: u32) -> Result<String, String> {
-    if !doc_has_any_yrs_fs_backing(handle) {
-        return with_doc(handle, |doc| doc.to_json_string())
-            .unwrap_or_else(|| Err(format!("DocHandle {handle} not found")));
-    }
-    // CW-248: Stream `RustDoc` directly with per-glyph overrides ONLY for backed glyphs
-    // (preserving non-nested borrow discipline: YRS_FS_BACKING -> DOC_STORE -> YRS_DOC_ARENA -> DOC_STORE).
+/// CW-248 / CW-262: Collect per-glyph JSON overrides ONLY for backed glyphs of `handle`,
+/// preserving non-nested borrow discipline (`YRS_FS_BACKING -> DOC_STORE -> YRS_DOC_ARENA`).
+fn collect_backed_glyph_overrides(handle: u32) -> Result<HashMap<usize, serde_json::Value>, String> {
     let backed_entries: Vec<(String, YrsFsBackingEntry)> = YRS_FS_BACKING.with(|cell| {
         cell.borrow()
             .iter()
@@ -1198,6 +1194,15 @@ fn doc_to_json_str(handle: u32) -> Result<String, String> {
         }
         overrides.insert(gi, gval);
     }
+    Ok(overrides)
+}
+
+fn doc_to_json_str(handle: u32) -> Result<String, String> {
+    if !doc_has_any_yrs_fs_backing(handle) {
+        return with_doc(handle, |doc| doc.to_json_string())
+            .unwrap_or_else(|| Err(format!("DocHandle {handle} not found")));
+    }
+    let overrides = collect_backed_glyph_overrides(handle)?;
     with_doc(handle, |doc| doc.to_json_string_with_glyph_overrides(&overrides))
         .unwrap_or_else(|| Err(format!("DocHandle {handle} not found")))
 }
@@ -1229,6 +1234,15 @@ fn doc_get_path_json_str(handle: u32, segs: &[PathSeg]) -> Result<String, String
     if let Some(val) = resolve_backed_fs_key_value(handle, segs) {
         return counterpunch_core::ydoc::to_json_string_presized(&val).map_err(|e| e.to_string());
     }
+    // CW-262: Stream `["glyphs"]` directly with per-glyph overrides for backed glyphs,
+    // avoiding the 3x peak (`raw` String + `serde_json::Value` DOM + re-serialized String).
+    if matches!(segs, [PathSeg::Key(g)] if g == "glyphs") && doc_has_any_yrs_fs_backing(handle) {
+        let overrides = collect_backed_glyph_overrides(handle)?;
+        return with_doc(handle, |doc| {
+            doc.glyphs_to_json_string_with_overrides(&overrides)
+        })
+        .unwrap_or_else(|| Ok(String::new()));
+    }
     let raw = with_doc(handle, |doc| doc.get_path_json_string(segs))
         .transpose()
         .map_err(|e| e.to_string())?
@@ -1238,30 +1252,6 @@ fn doc_get_path_json_str(handle: u32, segs: &[PathSeg]) -> Result<String, String
         return Ok(raw);
     }
     match segs {
-        [PathSeg::Key(g)] if g == "glyphs" && !raw.is_empty() => {
-            // CW-234 / CW-250: Merge backed `format_specific` keys into each glyph in `["glyphs"]`.
-            if let Some(out) = rewrite_json_value(&raw, |val| {
-                let Some(glyphs) = val.as_array_mut() else {
-                    return false;
-                };
-                for g_val in glyphs.iter_mut() {
-                    if let Some(gobj) = g_val.as_object_mut() {
-                        if let Some(gname) = gobj
-                            .get("name")
-                            .and_then(serde_json::Value::as_str)
-                            .map(str::to_string)
-                        {
-                            if let Some(entry) = yrs_fs_backing_entry(handle, &gname) {
-                                merge_backed_fs_into_glyph_obj(gobj, &entry);
-                            }
-                        }
-                    }
-                }
-                true
-            })? {
-                return Ok(out);
-            }
-        }
         [PathSeg::Key(g), PathSeg::Index(gi)] if g == "glyphs" && !raw.is_empty() => {
             if let Some((gname, _)) = doc_glyph_and_layer_identity(handle, *gi, None) {
                 if let Some(entry) = yrs_fs_backing_entry(handle, &gname) {
@@ -4294,71 +4284,18 @@ pub fn yrs_doc_apply_update_v1(handle: u32, update: Vec<u8>) -> Result<bool, JsV
 
 const YRS_SPLIT_TXN_THRESHOLD_BYTES: usize = 128 * 1024;
 
-#[wasm_bindgen]
-pub fn yrs_doc_apply_update_with_integrity(
+/// CW-58 / CW-90 / CW-161 / CW-256 / CW-264: Shared single-pass integrity apply helper
+/// for both single-update and multi-update entry points. Validates structure before
+/// `Update::decode_v1`, clears unified pre-compile caches before large (>128 KiB) decodes,
+/// drops each raw `Vec<u8>` immediately after decoding, and commits+reopens `TransactionMut`
+/// after large updates so `yrs` runs transaction GC between >1 MiB parts.
+fn apply_yrs_updates_with_integrity_inner(
     handle: u32,
-    update: Vec<u8>,
     document_id: &str,
+    updates: impl IntoIterator<Item = Vec<u8>>,
 ) -> Result<bool, JsValue> {
-    if update.is_empty() {
-        return Ok(false);
-    }
-    counterpunch_core::update_integrity::assert_document_not_broken(document_id)
-        .map_err(err_to_js)?;
-    // CW-256: Validate update structure first (dropping temporary validation tables before
-    // `Update::decode_v1`), bailing out before decoding on clock gap.
-    let validate_res = with_yrs_entry_mut(handle, |entry| {
-        use yrs::Transact;
-        let txn = entry.doc.transact_mut();
-        Ok(
-            counterpunch_core::update_integrity::validate_update_structure_against_txn(
-                &txn,
-                &update,
-                document_id,
-            ),
-        )
-    })?;
-    counterpunch_core::update_integrity::finish_prepared_apply(document_id, validate_res)
-        .map_err(err_to_js)?;
-    if update.len() > YRS_SPLIT_TXN_THRESHOLD_BYTES
-        && SHARED_MEMORY_UNIFIED_MODE.load(Ordering::Relaxed)
-    {
-        crate::clear_unified_pre_compile_caches(false);
-    }
-    let decoded = counterpunch_core::update_integrity::decode_update_v1_for_apply(
-        &update,
-        document_id,
-    )
-    .map_err(err_to_js)?;
-    // CW-90 / CW-256: Drop raw encoded bytes immediately after decoding.
-    drop(update);
-    let (res, did_change) = apply_yrs_update_in_entry(handle, |txn| {
-        txn.apply_update(decoded);
-        if let Err(error) =
-            counterpunch_core::update_integrity::assert_no_pending_state(txn, document_id)
-        {
-            return Err(
-                counterpunch_core::update_integrity::PreparedApplyError::PostApplyBroken(error),
-            );
-        }
-        Ok(())
-    })?;
-    counterpunch_core::update_integrity::finish_prepared_apply(document_id, res)
-        .map_err(err_to_js)?;
-    Ok(did_change)
-}
-
-/// CW-58 / CW-161 / CW-256: Apply an array of JS `Uint8Array` Yjs updates sequentially,
-/// validating structure before decoding, dropping each raw `Vec<u8>` buffer immediately
-/// after `Update::decode_v1`, and committing + reopening the `yrs::TransactionMut` after
-/// any large (>128 KiB) update so `yrs` runs transaction GC between >1 MiB parts.
-#[wasm_bindgen]
-pub fn yrs_doc_apply_updates_with_integrity(
-    handle: u32,
-    updates: &js_sys::Array,
-    document_id: &str,
-) -> Result<bool, JsValue> {
-    if updates.length() == 0 {
+    let mut iter = updates.into_iter().peekable();
+    if iter.peek().is_none() {
         return Ok(false);
     }
     counterpunch_core::update_integrity::assert_document_not_broken(document_id)
@@ -4373,12 +4310,7 @@ pub fn yrs_doc_apply_updates_with_integrity(
         let mut any_changed = false;
         let initial_sv = entry.doc.transact().state_vector();
         let mut txn = Some(entry.doc.transact_mut());
-        for i in 0..updates.length() {
-            let val = updates.get(i);
-            let buf = val
-                .dyn_into::<js_sys::Uint8Array>()
-                .unwrap_or_else(|v| js_sys::Uint8Array::new(&v))
-                .to_vec();
+        for buf in iter {
             let buf_len = buf.len();
             if buf_len == 0 {
                 continue;
@@ -4448,6 +4380,41 @@ pub fn yrs_doc_apply_updates_with_integrity(
     counterpunch_core::update_integrity::finish_prepared_apply(document_id, inner_res)
         .map_err(err_to_js)?;
     Ok(did_change)
+}
+
+#[wasm_bindgen]
+pub fn yrs_doc_apply_update_with_integrity(
+    handle: u32,
+    update: Vec<u8>,
+    document_id: &str,
+) -> Result<bool, JsValue> {
+    if update.is_empty() {
+        return Ok(false);
+    }
+    apply_yrs_updates_with_integrity_inner(handle, document_id, std::iter::once(update))
+}
+
+/// CW-58 / CW-161 / CW-256 / CW-264: Apply an array of JS `Uint8Array` Yjs updates sequentially.
+#[wasm_bindgen]
+pub fn yrs_doc_apply_updates_with_integrity(
+    handle: u32,
+    updates: &js_sys::Array,
+    document_id: &str,
+) -> Result<bool, JsValue> {
+    let len = updates.length();
+    if len == 0 {
+        return Ok(false);
+    }
+    apply_yrs_updates_with_integrity_inner(
+        handle,
+        document_id,
+        (0..len).map(|i| {
+            let val = updates.get(i);
+            val.dyn_into::<js_sys::Uint8Array>()
+                .unwrap_or_else(|v| js_sys::Uint8Array::new(&v))
+                .to_vec()
+        }),
+    )
 }
 
 #[wasm_bindgen]

@@ -637,8 +637,12 @@ pub fn apply_direct_lsb_at_y_delta(
     if !dx.is_finite() || dx.abs() <= 1e-6 {
         return None;
     }
-    translate_drawing_contents_x(drawing, dx);
+    // CW-261: Verify the resulting `f32` width is finite BEFORE translating geometry.
     let next_width = round_metric(drawing.width as f64 + dx);
+    if !next_width.is_finite() {
+        return None;
+    }
+    translate_drawing_contents_x(drawing, dx);
     drawing.width = if next_width == 0.0 { 0.0 } else { next_width };
     Some(dx)
 }
@@ -680,6 +684,9 @@ pub fn apply_direct_rsb_at_y(
         return false;
     }
     let next_width = round_metric(drawing.width as f64 + dw);
+    if !next_width.is_finite() {
+        return false;
+    }
     drawing.width = if next_width == 0.0 { 0.0 } else { next_width };
     true
 }
@@ -1326,6 +1333,12 @@ mod cw1_tests {
         assert!(!apply_direct_rsb_at_y(&layer, &mut l, f64::NAN, None));
         assert!(!apply_direct_rsb_at_y(&layer, &mut l, f64::NEG_INFINITY, None));
         assert!(!apply_direct_rsb_at_y(&layer, &mut l, 100.0, Some(f64::NAN)));
+        // CW-261: Overflowing f32 width must bail out before translating geometry.
+        assert!(apply_direct_lsb_at_y_delta(&layer, &mut l, 1e39, None).is_none());
+        assert!(!apply_direct_rsb_at_y(&layer, &mut l, 1e39, None));
         assert_eq!(l.width, 500.0);
+        if let Shape::Path(ref p) = l.shapes[0] {
+            assert_eq!(p.nodes[0].x, 50.0, "CW-261: geometry must not translate on width overflow");
+        }
     }
 }

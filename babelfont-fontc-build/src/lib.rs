@@ -3591,7 +3591,12 @@ fn build_subset_font_from_closure_subset_with_key(
     strip_dangling_components: bool,
 ) -> Result<babelfont::Font, JsValue> {
     if closure_subset.is_empty() {
-        return get_or_rebuild_font_cache_owned();
+        // CW-263: Prefer compile-only materialization from `SHARED_ACTIVE_FONT`
+        // (skipping background layers, guides, and non-compile `format_specific`).
+        return match materialize_for_compile_from_shared() {
+            Some(f) => Ok(f),
+            None => get_or_rebuild_font_cache_owned(),
+        };
     }
     let features_epoch = SUBSET_FEATURES_EPOCH.load(Ordering::Relaxed);
     if let Some(key) = prepared_subset_key {
@@ -9373,7 +9378,9 @@ pub fn patch_seeded_glyph_shards_into_font_cache(glyph_ids_json: &str) -> Result
                 }
             }
         }
-        crate::model_bridge::SHARED_WORKER_FONT.store(Some(Arc::clone(font_arc)));
+        // CW-259: Do not store `Arc::clone(font_arc)` into `SHARED_WORKER_FONT` (which
+        // would raise `FONT_CACHE`'s strong_count to 2 and force full-font clones on every
+        // subsequent `Arc::make_mut` across other `FONT_CACHE` mutators).
         (added_new_glyph, components_changed, exported_changed)
     };
     *lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE) = taken_index;
@@ -11398,6 +11405,9 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                         let move_into_font_cache = subset_cache_refresh.is_none();
                         let mut taken_native_glyph_index =
                             lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE).take();
+                        let mut native_glyph_membership_changed = false;
+                        let mut exported_changed = false;
+                        let mut components_changed = false;
                         {
                             let mut font_cache_guard = lock_unpoisoned(&FONT_CACHE);
                             if let Some(ref mut font_cache_arc) = *font_cache_guard {
@@ -11408,7 +11418,6 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                                 if let Some(axes) = parsed_axes {
                                     font_cache.axes = axes;
                                 }
-                                let mut native_glyph_membership_changed = false;
                                 for (glyph_name, parsed_glyph) in &mut validated_glyph_snapshots {
                                     // Existing glyphs keep the sparse layer patch below.
                                     // Glyphs absent from the cache must be inserted whole,
@@ -11420,6 +11429,25 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                                     }
                                     let removed_or_added = parsed_glyph.is_none()
                                         || !known_glyph_names.contains(glyph_name);
+                                    if let Some(ref incoming) = parsed_glyph {
+                                        let existing_opt = taken_native_glyph_index
+                                            .as_ref()
+                                            .and_then(|idx| idx.get(glyph_name.as_str()).copied())
+                                            .and_then(|i| font_cache.glyphs.0.get(i))
+                                            .filter(|g| g.name.as_str() == glyph_name.as_str())
+                                            .or_else(|| font_cache.glyphs.get(glyph_name.as_str()));
+                                        if let Some(existing) = existing_opt {
+                                            if existing.exported != incoming.exported {
+                                                exported_changed = true;
+                                            }
+                                            if !components_changed
+                                                && collect_component_refs(existing)
+                                                    != collect_component_refs(incoming)
+                                            {
+                                                components_changed = true;
+                                            }
+                                        }
+                                    }
                                     let next_glyph = if move_into_font_cache {
                                         parsed_glyph.take()
                                     } else {
@@ -11436,6 +11464,36 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                                     }
                                 }
                                 for (target, parsed_layer) in &mut validated_layer_snapshots {
+                                    if !components_changed {
+                                        let existing_glyph = taken_native_glyph_index
+                                            .as_ref()
+                                            .and_then(|idx| {
+                                                idx.get(target.glyph_name.as_str()).copied()
+                                            })
+                                            .and_then(|i| font_cache.glyphs.0.get(i))
+                                            .filter(|g| {
+                                                g.name.as_str() == target.glyph_name.as_str()
+                                            })
+                                            .or_else(|| {
+                                                font_cache.glyphs.get(target.glyph_name.as_str())
+                                            });
+                                        let old_refs: Vec<&str> = existing_glyph
+                                            .and_then(|g| {
+                                                g.layers.iter().find(|l| {
+                                                    l.id.as_deref()
+                                                        == Some(target.layer_id.as_str())
+                                                })
+                                            })
+                                            .map(|l| layer_component_refs(l).collect())
+                                            .unwrap_or_default();
+                                        let new_refs: Vec<&str> = parsed_layer
+                                            .as_ref()
+                                            .map(|l| layer_component_refs(l).collect())
+                                            .unwrap_or_default();
+                                        if old_refs != new_refs {
+                                            components_changed = true;
+                                        }
+                                    }
                                     let next_layer = if move_into_font_cache {
                                         parsed_layer.take()
                                     } else {
@@ -11456,6 +11514,19 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                             }
                         }
                         *lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE) = taken_native_glyph_index;
+
+                        // CW-260: If any patched glyph toggled `exported`, changed component
+                        // references, or changed membership of a glyph in the active subset,
+                        // invalidate active subset/closure caches instead of patching
+                        // `SUBSET_FONT_CACHE` / `FILTERED_FONT_CACHE` in place.
+                        if exported_changed
+                            || components_changed
+                            || (native_glyph_membership_changed && subset_cache_refresh.is_some())
+                        {
+                            subset_cache_refresh = None;
+                            clear_active_subset_caches_for_closure_invalidation();
+                            subset_cache_absent = true;
+                        }
 
                         // Feature parsing resolves glyph names through the native font
                         // cache. Apply and validate rename records before rebuilding it.
@@ -36549,5 +36620,85 @@ mod tests {
             feat_epoch_after > feat_epoch_before,
             "CW-252: SUBSET_FEATURES_EPOCH must advance on exported toggle"
         );
+    }
+
+    #[test]
+    fn cw259_patch_seeded_glyph_shards_keeps_font_cache_arc_unique() {
+        clear_font_cache();
+        let mut font = babelfont::Font::new();
+        font.upm = 1000;
+        let mut m = babelfont::Master::new("Regular", "M1", Default::default());
+        m.metrics.insert(babelfont::MetricType::Ascender, 800);
+        m.metrics.insert(babelfont::MetricType::Descender, -200);
+        font.masters.push(m);
+        let mut g = babelfont::Glyph::new("a");
+        g.exported = true;
+        let mut l = babelfont::Layer::new(500.0);
+        l.id = Some("M1".to_string());
+        l.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        g.layers.push(l);
+        font.glyphs.push(g);
+
+        let cur_epoch = FONT_CACHE_EPOCH.load(Ordering::Relaxed);
+        *lock_unpoisoned(&FONT_CACHE) = Some(Arc::new(font));
+        FONT_CACHE_BUILT_AT_EPOCH.store(cur_epoch, Ordering::Relaxed);
+
+        let ydoc = yrs::Doc::with_client_id(259);
+        {
+            let gmap = ydoc.get_or_insert_map("glyph");
+            let mut txn = ydoc.transact_mut();
+            gmap.insert(&mut txn, "name", "a");
+            gmap.insert(&mut txn, "category", "Base");
+            gmap.insert(&mut txn, "exported", true);
+            let layers = gmap.insert(&mut txn, "layers", yrs::MapPrelim::<yrs::Any>::new());
+            let _order = gmap.insert(&mut txn, "layerOrder", yrs::ArrayPrelim::from(vec!["M1"]));
+            let lmap = layers.insert(&mut txn, "M1", yrs::MapPrelim::<yrs::Any>::new());
+            lmap.insert(&mut txn, "id", "M1");
+            lmap.insert(&mut txn, "width", 520.0);
+            let mref = lmap.insert(&mut txn, "master", yrs::MapPrelim::<yrs::Any>::new());
+            mref.insert(&mut txn, "type", "DefaultForMaster");
+            mref.insert(&mut txn, "master", "M1");
+        }
+        lock_unpoisoned(&GLYPH_DOCS).insert("gid-a".to_string(), ydoc);
+
+        patch_seeded_glyph_shards_into_font_cache(r#"["gid-a"]"#).expect("patch ok");
+        let strong_count = lock_unpoisoned(&FONT_CACHE)
+            .as_ref()
+            .map(Arc::strong_count)
+            .unwrap_or(0);
+        let shared_worker_is_none = crate::model_bridge::SHARED_WORKER_FONT.load().is_none();
+        clear_font_cache();
+
+        assert_eq!(strong_count, 1, "CW-259: FONT_CACHE Arc must remain strong_count == 1");
+        assert!(shared_worker_is_none, "CW-259: SHARED_WORKER_FONT must remain None");
+    }
+
+    #[test]
+    fn cw263_build_subset_empty_closure_uses_compile_only_materialization() {
+        clear_font_cache();
+        let mut font = babelfont::Font::new();
+        font.upm = 1000;
+        let mut g = babelfont::Glyph::new("a");
+        g.exported = true;
+        let mut fg = babelfont::Layer::new(500.0);
+        fg.id = Some("M1".to_string());
+        fg.format_specific
+            .insert("fuzz.editor_only".to_string(), serde_json::json!("drop"));
+        let mut bg = babelfont::Layer::new(500.0);
+        bg.id = Some("M1-bg".to_string());
+        bg.is_background = true;
+        g.layers.push(fg);
+        g.layers.push(bg);
+        font.glyphs.push(g);
+
+        crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(
+            counterpunch_core::layer::SharedUnifiedFont::from_font(font),
+        )));
+        let built = build_subset_font_from_closure_subset_with_key(None, &[], false).unwrap();
+        clear_font_cache();
+
+        let mg = built.glyphs.get("a").expect("glyph a");
+        assert_eq!(mg.layers.len(), 1, "CW-263: background layer must be stripped");
+        assert!(!mg.layers[0].format_specific.contains_key("fuzz.editor_only"));
     }
 }
