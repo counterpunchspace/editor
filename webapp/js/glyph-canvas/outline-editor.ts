@@ -6416,7 +6416,21 @@ export class OutlineEditor {
                     : null;
         const authoritativeOptionalFields =
             options?.authoritativeOptionalDrawingFields;
+        const isNonAnchorKeyboardNudge =
+            this._dragType === null &&
+            this.keyboardPreviewCommitState?.kind === 'pending' &&
+            (this.selectedAnchors?.length ?? 0) === 0 &&
+            !(
+                Array.isArray(authoritativeOptionalFields) &&
+                authoritativeOptionalFields.includes('anchors')
+            );
+        if (isNonAnchorKeyboardNudge && storedJson) {
+            currentDrawingData.anchors = Array.isArray(storedJson.anchors)
+                ? cloneJsonValue(storedJson.anchors)
+                : [];
+        }
         const shouldSyncAnchors =
+            !isNonAnchorKeyboardNudge &&
             Array.isArray(currentDrawingData.anchors) &&
             (currentDrawingData.anchors.length > 0 ||
                 Array.isArray(storedJson?.anchors));
