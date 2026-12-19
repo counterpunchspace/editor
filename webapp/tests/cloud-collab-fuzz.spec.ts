@@ -38692,7 +38692,7 @@ test.describe('cloud collaboration fuzz', () => {
                             const penPayload = {
                                 version: 1,
                                 defaultWidth: 60,
-                                points: [
+                                penPoints: [
                                     {
                                         id: 'fh127-p0',
                                         segmentIndex: 0,
@@ -38727,8 +38727,8 @@ test.describe('cloud collaboration fuzz', () => {
                                 penPath.format_specific?.[
                                     'com.counterpunch.pen'
                                 ];
-                            penPointsCount = Array.isArray(syncedPen?.points)
-                                ? syncedPen.points.length
+                            penPointsCount = Array.isArray(syncedPen?.penPoints)
+                                ? syncedPen.penPoints.length
                                 : 0;
                         } finally {
                             bridge.endTransaction();
