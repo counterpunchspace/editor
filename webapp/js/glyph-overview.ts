@@ -228,6 +228,7 @@ class GlyphOverview extends GlyphOverviewView {
     }
 
     private pendingHiddenFontModelSync = false;
+    private pendingHiddenPropertyPanelUpdate = false;
     private overviewVisibilityObserver: MutationObserver | null = null;
 
     protected override isOverviewHidden(): boolean {
@@ -416,6 +417,10 @@ class GlyphOverview extends GlyphOverviewView {
                     if (this.pendingHiddenFontModelSync) {
                         this.pendingHiddenFontModelSync = false;
                         this.onFontModelSyncBound();
+                    }
+                    if (this.pendingHiddenPropertyPanelUpdate) {
+                        this.pendingHiddenPropertyPanelUpdate = false;
+                        this.updatePropertyPanel();
                     }
                     this.flushPendingHiddenFullOutlineRender();
                     if (
@@ -874,7 +879,11 @@ class GlyphOverview extends GlyphOverviewView {
 
         const selectedNames = new Set(this.getSelectedGlyphNames());
         if (glyphNames.some((name: string) => selectedNames.has(name))) {
-            this.updatePropertyPanel();
+            if (this.isOverviewHidden()) {
+                this.pendingHiddenPropertyPanelUpdate = true;
+            } else {
+                this.updatePropertyPanel();
+            }
         }
 
         if (forceImmediateRefresh) {
@@ -3364,6 +3373,7 @@ class GlyphOverview extends GlyphOverviewView {
         this.overviewVisibilityObserver?.disconnect();
         this.overviewVisibilityObserver = null;
         this.pendingHiddenFontModelSync = false;
+        this.pendingHiddenPropertyPanelUpdate = false;
         if (this.propertyPanelUpdateRafId !== null) {
             cancelAnimationFrame(this.propertyPanelUpdateRafId);
             this.propertyPanelUpdateRafId = null;

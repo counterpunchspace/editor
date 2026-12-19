@@ -7188,52 +7188,72 @@ export class OutlineEditor {
     hasPendingSidebearingBboxCenterAnchor(): boolean {
         return this._pendingSidebearingBboxCenterAnchorScreen !== null;
     }
-    reapplyLastLiveSidebearingAdvances(): boolean {
-        const currentWidths = this._lastLiveSidebearingAdvances;
+    private _applyLiveSidebearingShapedAdvances(
+        computeTargetAx: (
+            glyph: NonNullable<
+                NonNullable<
+                    NonNullable<typeof this.glyphCanvas>['textRunEditor']
+                >['shapedGlyphs']
+            >[number],
+            glyphIndex: number,
+            startAxValue: number,
+            textRunEditor: NonNullable<
+                NonNullable<typeof this.glyphCanvas>['textRunEditor']
+            >
+        ) => number | null
+    ): boolean {
         const startAx = this._liveSidebearingSessionStartShapedAx;
-        const startWidths = this._liveSidebearingSessionStartWidths;
-        if (
-            !currentWidths ||
-            !startAx ||
-            Object.keys(currentWidths).length === 0
-        )
-            return false;
-        const textRunEditor = this.glyphCanvas.textRunEditor;
+        if (!startAx) return false;
+        const textRunEditor = this.glyphCanvas?.textRunEditor;
         const shapedGlyphs = textRunEditor?.shapedGlyphs;
         if (!textRunEditor || !shapedGlyphs?.length) return false;
-        // Outline-only preview swaps must not reshape. Drag ticks already
-        // applied width→width deltas onto the kerned run; restore from the
-        // session shaped snapshot plus cumulative model-width deltas so we
-        // never retarget ax toward absolute drawing.width via kern-contaminated
-        // intrinsicGlyphAdvances (that was the mid-drag kerning flash).
         let metricsChanged = false;
         const limit = Math.min(shapedGlyphs.length, startAx.length);
         for (let glyphIndex = 0; glyphIndex < limit; glyphIndex++) {
             const glyph = shapedGlyphs[glyphIndex];
-            const glyphName =
-                glyph.explicitGlyphName ||
-                textRunEditor.glyphNameBuffer?.[glyphIndex];
-            if (!glyphName) continue;
-            const startWidth = startWidths[glyphName];
-            const currentWidth = currentWidths[glyphName];
-            if (
-                typeof startWidth !== 'number' ||
-                !Number.isFinite(startWidth) ||
-                typeof currentWidth !== 'number' ||
-                !Number.isFinite(currentWidth)
-            )
-                continue;
-            const nextAx = startAx[glyphIndex] + (currentWidth - startWidth);
-            if (!Number.isFinite(nextAx)) continue;
+            const nextAx = computeTargetAx(
+                glyph,
+                glyphIndex,
+                startAx[glyphIndex],
+                textRunEditor
+            );
+            if (nextAx === null || !Number.isFinite(nextAx)) continue;
             if (Math.abs((glyph.ax || 0) - nextAx) <= 0.01) continue;
             glyph.ax = nextAx;
             metricsChanged = true;
         }
         if (!metricsChanged) return false;
-        // Keep the delta baseline aligned with the restored shaped ax so the
-        // next width→width tick continues to preserve kerning.
         this._syncIntrinsicGlyphAdvancesFromShaped(textRunEditor, shapedGlyphs);
         return true;
+    }
+    reapplyLastLiveSidebearingAdvances(): boolean {
+        const currentWidths = this._lastLiveSidebearingAdvances;
+        const startWidths = this._liveSidebearingSessionStartWidths;
+        if (!currentWidths || Object.keys(currentWidths).length === 0)
+            return false;
+        // Outline-only preview swaps must not reshape. Drag ticks already
+        // applied width→width deltas onto the kerned run; restore from the
+        // session shaped snapshot plus cumulative model-width deltas so we
+        // never retarget ax toward absolute drawing.width via kern-contaminated
+        // intrinsicGlyphAdvances (that was the mid-drag kerning flash).
+        return this._applyLiveSidebearingShapedAdvances(
+            (glyph, glyphIndex, startAxValue, textRunEditor) => {
+                const glyphName =
+                    glyph.explicitGlyphName ||
+                    textRunEditor.glyphNameBuffer?.[glyphIndex];
+                if (!glyphName) return null;
+                const startWidth = startWidths[glyphName];
+                const currentWidth = currentWidths[glyphName];
+                if (
+                    typeof startWidth !== 'number' ||
+                    !Number.isFinite(startWidth) ||
+                    typeof currentWidth !== 'number' ||
+                    !Number.isFinite(currentWidth)
+                )
+                    return null;
+                return startAxValue + (currentWidth - startWidth);
+            }
+        );
     }
     private _syncIntrinsicGlyphAdvancesFromShaped(
         textRunEditor: NonNullable<
@@ -7273,24 +7293,9 @@ export class OutlineEditor {
         textRunEditor.updateCursorVisualPosition?.();
     }
     private revertLiveSidebearingSessionAdvances(): boolean {
-        const startAx = this._liveSidebearingSessionStartShapedAx;
-        if (!startAx) return false;
-        const textRunEditor = this.glyphCanvas?.textRunEditor;
-        const shapedGlyphs = textRunEditor?.shapedGlyphs;
-        if (!textRunEditor || !shapedGlyphs?.length) return false;
-        let metricsChanged = false;
-        const limit = Math.min(shapedGlyphs.length, startAx.length);
-        for (let glyphIndex = 0; glyphIndex < limit; glyphIndex++) {
-            const glyph = shapedGlyphs[glyphIndex];
-            const baselineAx = startAx[glyphIndex];
-            if (!Number.isFinite(baselineAx)) continue;
-            if (Math.abs((glyph.ax || 0) - baselineAx) <= 0.01) continue;
-            glyph.ax = baselineAx;
-            metricsChanged = true;
-        }
-        if (!metricsChanged) return false;
-        this._syncIntrinsicGlyphAdvancesFromShaped(textRunEditor, shapedGlyphs);
-        return true;
+        return this._applyLiveSidebearingShapedAdvances(
+            (_glyph, _glyphIndex, startAxValue) => startAxValue
+        );
     }
     private clearLiveSidebearingSessionBaselines(): void {
         this._lastLiveSidebearingAdvances = {};
@@ -11093,14 +11098,7 @@ export class OutlineEditor {
         const cancelledPen = this.cancelPenEditDragState();
         if (cancelledPen.wasActive)
             fontManager.clearLiveDragPreview?.({ recompile: true });
-        if (cancelledPen.didSave && !hadOpenTx) {
-            const glyphNames = this.getActiveTransactionAbortGlyphNames([
-                ...(this._liveOutlineRefreshGlyphNames ?? [])
-            ]);
-            if (glyphNames.size > 0) {
-                window.patchSyncEngine?.restoreGlyphsFromYDoc?.(glyphNames);
-            }
-        }
+        this._restorePenDragGlyphsIfNeeded(cancelledPen, hadOpenTx);
         this.resetInteractionState();
         this.isSlidingSmoothPointAlongCurve = false;
         this.isSnappedToCloseOpenPath = false;
@@ -14187,6 +14185,18 @@ export class OutlineEditor {
         if (revertSidebearings) this.revertLiveSidebearingSessionAdvances();
         this.resetLiveSidebearingRefreshState();
     }
+    private _restorePenDragGlyphsIfNeeded(
+        cancelledPen: { wasActive: boolean; didSave: boolean },
+        hadOpenTx: boolean
+    ): void {
+        if (!cancelledPen.didSave || hadOpenTx) return;
+        const glyphNames = this.getActiveTransactionAbortGlyphNames([
+            ...(this._liveOutlineRefreshGlyphNames ?? [])
+        ]);
+        if (glyphNames.size > 0) {
+            window.patchSyncEngine?.restoreGlyphsFromYDoc?.(glyphNames);
+        }
+    }
     private cancelActivePointerDrag(): void {
         this._pointerReleaseGeneration =
             (this._pointerReleaseGeneration ?? 0) + 1;
@@ -14196,14 +14206,7 @@ export class OutlineEditor {
         const cancelledPen = this.cancelPenEditDragState();
         const hadOpenTx = this._hasOpenDragTransaction;
         this.abortActiveDragTransaction();
-        if (cancelledPen.didSave && !hadOpenTx) {
-            const glyphNames = this.getActiveTransactionAbortGlyphNames([
-                ...(this._liveOutlineRefreshGlyphNames ?? [])
-            ]);
-            if (glyphNames.size > 0) {
-                window.patchSyncEngine?.restoreGlyphsFromYDoc?.(glyphNames);
-            }
-        }
+        this._restorePenDragGlyphsIfNeeded(cancelledPen, hadOpenTx);
         const hadCompilingLivePreview =
             (this._hasMoved && this._dragType !== 'guide') ||
             cancelledPen.wasActive;
@@ -20399,6 +20402,8 @@ export class OutlineEditor {
             this.isAutomaticComposedDrawing()
         )
             return false;
+        const currentDrawingData = this.getCurrentDrawingDataFromStack();
+        if (currentDrawingData?.isInterpolated) return false;
         const currentSidebearing = this.getCurrentDirectSidebearing(side);
         if (currentSidebearing === null) return false;
         // Plain numeric set means the user wants this exact value as a direct
@@ -20422,18 +20427,18 @@ export class OutlineEditor {
             const drawing = this.getSelectionScopeDrawingModel(
                 this.getCurrentDrawingId()
             );
-            if (
+            const clearedKey = Boolean(
                 drawing &&
-                typeof drawing.clearEffectiveSidebearingKey === 'function'
-            )
-                drawing.clearEffectiveSidebearingKey(side);
-            if (
-                !this.applySidebearingDelta(
-                    side,
-                    targetValue - currentSidebearing
-                )
-            )
+                    typeof drawing.clearEffectiveSidebearingKey ===
+                        'function' &&
+                    drawing.clearEffectiveSidebearingKey(side)
+            );
+            const delta = targetValue - currentSidebearing;
+            const appliedDelta = this.applySidebearingDelta(side, delta);
+            if (!appliedDelta && !(clearedKey && delta === 0)) {
+                failed = true;
                 return false;
+            }
             this.saveDrawingData('keyboard-sidebearing');
             // Use unified recomposition closure.
             const { sourceTargets } = this.getActiveDrawingSourceTargets();

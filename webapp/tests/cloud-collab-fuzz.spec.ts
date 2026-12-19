@@ -4513,6 +4513,7 @@ test.describe('cloud collaboration fuzz', () => {
                     }
                     return {
                         name: fuzzWindow.name,
+                        glyphRoomChanged: prep.glyphRoomChanged === true,
                         liveGlyphs,
                         unsettledWork,
                         glyphNameEntries,
@@ -4568,7 +4569,10 @@ test.describe('cloud collaboration fuzz', () => {
                         preppedIndices.add(targetIndex);
                         if (
                             deferredIndex >= 0 &&
-                            deferredIndex !== targetIndex
+                            deferredIndex !== targetIndex &&
+                            (results[targetIndex].glyphRoomChanged ||
+                                roomTrafficQuietSignature(roomTraffic) !==
+                                    beforePrepSig)
                         ) {
                             results[deferredIndex] = await prepOneWindow(
                                 windows[deferredIndex]
@@ -4596,6 +4600,7 @@ test.describe('cloud collaboration fuzz', () => {
                             const isMain = w.page === mainPage;
                             results[idx] = {
                                 name: w.name,
+                                glyphRoomChanged: false,
                                 liveGlyphs:
                                     baseline.liveByWindow![w.name] ?? [],
                                 unsettledWork: [],
@@ -5016,9 +5021,18 @@ test.describe('cloud collaboration fuzz', () => {
                     }
                 };
                 let overlappedPending: number | null = null;
+                let overlappedMeta: Awaited<
+                    ReturnType<typeof readMainRoomMeta>
+                > | null = null;
+                const needMetaBeforeSleep =
+                    !lastConvergedMainRoomMeta ||
+                    preSleepTrafficSig !== lastConvergedTrafficSig;
                 if (remainingWaitMs > 0) {
-                    const [pendingResult] = await Promise.all([
+                    const [pendingResult, metaResult] = await Promise.all([
                         readSenderPending(),
+                        needMetaBeforeSleep
+                            ? readMainRoomMeta()
+                            : Promise.resolve(null),
                         new Promise<void>((resolve) =>
                             setTimeout(resolve, remainingWaitMs)
                         ),
@@ -5029,6 +5043,7 @@ test.describe('cloud collaboration fuzz', () => {
                         preSleepTrafficSig
                     ) {
                         overlappedPending = pendingResult;
+                        overlappedMeta = metaResult;
                     } else if (useShortQuietWindow) {
                         // Traffic arrived during the shortened quiet floor:
                         // finish the full 1000ms quiet window.
@@ -5097,7 +5112,9 @@ test.describe('cloud collaboration fuzz', () => {
                     senderPending = overlappedPending ?? 0;
                 } else {
                     const [metaAfter, pendingCount] = await Promise.all([
-                        readMainRoomMeta(),
+                        overlappedMeta !== null
+                            ? Promise.resolve(overlappedMeta)
+                            : readMainRoomMeta(),
                         overlappedPending !== null
                             ? Promise.resolve(overlappedPending)
                             : readSenderPending(),
@@ -8092,6 +8109,208 @@ test.describe('cloud collaboration fuzz', () => {
                             }
                         ]);
                 }
+                // FH-109 (CT-113 / CT-116): Linked-window L1 addGlyph
+                // ('fuzz.l1add', width 540) converges across all 5 windows;
+                // then concurrent O2 deleteGlyphs + M metadata edit followed
+                // by O2 undo resurrects 'fuzz.l1add' with valid layers Y.Map &
+                // M1 width 540 across all 5 windows, then M deletes it cleanly.
+                {
+                    const l1Added = 'fuzz.l1add';
+                    const o2Page = windows[2].page;
+                    record(`FH-109 (CT-113): L1 adds ${l1Added} (width 540)`);
+                    await linkedPage.evaluate((name) => {
+                        const w = window as any;
+                        const font = w.currentFontModel;
+                        const bridge = w.patchSyncEngine;
+                        bridge.beginTransaction(
+                            'FH-109 L1 addGlyph',
+                            null,
+                            {
+                                compileChangeSource: 'glyph-add',
+                                compileEditType: null
+                            }
+                        );
+                        try {
+                            const g = font.addGlyph(name, 'Base');
+                            const m1 = g?.findDrawingByStationId?.('M1');
+                            if (m1) m1.width = 540;
+                        } finally {
+                            bridge.endTransaction();
+                        }
+                    }, l1Added);
+                    await mainPage.evaluate(async () => {
+                        await (
+                            window as any
+                        ).patchSyncEngine?.waitForPendingCloudCommits?.();
+                    });
+                    await expect
+                        .poll(
+                            async () =>
+                                Promise.all(
+                                    windows.map((win) =>
+                                        win.page.evaluate((name) => {
+                                            const w = window as any;
+                                            const font = w.currentFontModel;
+                                            const bridge = w.patchSyncEngine;
+                                            const g = font?.findGlyph?.(name);
+                                            const catalog: string[] =
+                                                bridge?.listLiveCatalogGlyphNames?.() ??
+                                                [];
+                                            const order: string[] =
+                                                font?.glyphOrder ?? [];
+                                            return {
+                                                inModel: Boolean(g),
+                                                inCatalog:
+                                                    catalog.includes(name),
+                                                inOrder: order.includes(name),
+                                                width:
+                                                    g?.findDrawingByStationId?.(
+                                                        'M1'
+                                                    )?.width ?? null
+                                            };
+                                        }, l1Added)
+                                    )
+                                ),
+                            {
+                                timeout: 25000,
+                                intervals: [25, 50, 100, 200],
+                                message: `FH-109 (CT-113): ${l1Added} (width 540) converged across all 5 windows`
+                            }
+                        )
+                        .toEqual(
+                            windows.map(() => ({
+                                inModel: true,
+                                inCatalog: true,
+                                inOrder: true,
+                                width: 540
+                            }))
+                        );
+                    // Concurrent O2 delete + M production_name edit, then O2 undo
+                    await Promise.all([
+                        waitForCloudLiveIdle(mainPage),
+                        waitForCloudLiveIdle(o2Page)
+                    ]);
+                    await ownerSecondContext.setOffline(true);
+                    try {
+                        await o2Page.evaluate((name) => {
+                            const w = window as any;
+                            w.currentFontModel.deleteGlyphs([name]);
+                            w.patchSyncEngine?._cloudHold?.flushAll?.();
+                        }, l1Added);
+                        await mainPage.evaluate((name) => {
+                            const w = window as any;
+                            const bridge = w.patchSyncEngine;
+                            bridge.beginTransaction(
+                                'FH-109 M edit production_name',
+                                name,
+                                {
+                                    compileChangeSource: 'font-info',
+                                    compileEditType: null
+                                }
+                            );
+                            try {
+                                const g = w.currentFontModel?.findGlyph?.(name);
+                                if (g) g.production_name = 'uniF116';
+                            } finally {
+                                bridge.endTransaction();
+                            }
+                        }, l1Added);
+                        await waitForCloudLiveIdle(mainPage);
+                    } finally {
+                        await ownerSecondContext.setOffline(false);
+                    }
+                    await Promise.all([
+                        waitForCloudLiveIdle(mainPage),
+                        waitForCloudLiveIdle(o2Page)
+                    ]);
+                    await expect
+                        .poll(
+                            () =>
+                                mainPage.evaluate(
+                                    (name) =>
+                                        Boolean(
+                                            (
+                                                window as any
+                                            ).currentFontModel?.findGlyph?.(
+                                                name
+                                            )
+                                        ),
+                                    l1Added
+                                ),
+                            {
+                                timeout: 20000,
+                                intervals: [25, 50, 100, 200],
+                                message: `FH-109 (CT-116): M converged O2 delete of ${l1Added}`
+                            }
+                        )
+                        .toBe(false);
+                    const o2UndoRes = await o2Page.evaluate(async () => {
+                        const w = window as any;
+                        return Boolean(await w.patchSyncEngine?.undo?.());
+                    });
+                    expect(
+                        o2UndoRes,
+                        `FH-109 (CT-116): O2 undo resurrected ${l1Added}`
+                    ).toBe(true);
+                    await waitForCloudLiveIdle(o2Page);
+                    await expect
+                        .poll(
+                            async () =>
+                                Promise.all(
+                                    windows.map((win) =>
+                                        win.page.evaluate((name) => {
+                                            const w = window as any;
+                                            const font = w.currentFontModel;
+                                            const bridge = w.patchSyncEngine;
+                                            const g = font?.findGlyph?.(name);
+                                            const docId =
+                                                bridge?.glyphDocumentIdForName?.(
+                                                    name
+                                                );
+                                            const doc = docId
+                                                ? bridge?.getGlyphDocument?.(
+                                                      docId
+                                                  )
+                                                : null;
+                                            const layersMap = doc
+                                                ?.getMap?.('glyph')
+                                                ?.get?.('layers');
+                                            return {
+                                                inModel: Boolean(g),
+                                                width:
+                                                    g?.findDrawingByStationId?.(
+                                                        'M1'
+                                                    )?.width ?? null,
+                                                hasLayersMap:
+                                                    !doc ||
+                                                    (layersMap != null &&
+                                                        typeof layersMap.get ===
+                                                            'function')
+                                            };
+                                        }, l1Added)
+                                    )
+                                ),
+                            {
+                                timeout: 25000,
+                                intervals: [25, 50, 100, 200],
+                                message: `FH-109 (CT-116): O2 undo resurrected ${l1Added} with valid layers Y.Map & width 540 across all 5 windows`
+                            }
+                        )
+                        .toEqual(
+                            windows.map(() => ({
+                                inModel: true,
+                                width: 540,
+                                hasLayersMap: true
+                            }))
+                        );
+                    // Clean up fuzz.l1add on M
+                    await mainPage.evaluate(async (name) => {
+                        const w = window as any;
+                        w.currentFontModel.deleteGlyphs([name]);
+                        await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                    }, l1Added);
+                    await expectPresence('FH-109 cleanup', [false], [l1Added]);
+                }
                 record(
                     `glyph lifecycle: L2 deletes ${referencing} and ${renamed}`
                 );
@@ -9598,6 +9817,18 @@ test.describe('cloud collaboration fuzz', () => {
                     );
                     if (idx > 0) {
                         w.fontInfoManager.reorderStationsList(idx, 0);
+                        if (
+                            ![
+                                ...(w.fontInfoManager.selectedStationIndices ??
+                                    [])
+                            ].every((v, i) => i === 0 && v === 0) ||
+                            (w.fontInfoManager.selectedStationIndices?.size ??
+                                0) !== 1
+                        ) {
+                            throw new Error(
+                                'PM-231: reorderStationsList did not sync selectedStationIndices to Set([0])'
+                            );
+                        }
                     }
                     await w.patchSyncEngine.waitForPendingCloudCommits?.();
                 }, stationId);
@@ -29506,6 +29737,14 @@ test.describe('cloud collaboration fuzz', () => {
             await reopenedSecond.evaluate(async () => {
                 const w = window as any;
                 await w.fontInfoManager.reorderAxesList(1, 0);
+                if (
+                    (w.fontInfoManager.selectedAxisIndices?.size ?? 0) !== 1 ||
+                    !w.fontInfoManager.selectedAxisIndices?.has?.(0)
+                ) {
+                    throw new Error(
+                        'PM-231: reorderAxesList did not sync selectedAxisIndices to Set([0])'
+                    );
+                }
                 await w.patchSyncEngine.waitForPendingCloudCommits?.();
             });
             snapshot = await checkAll('axes reordered', { expectChange: true });
@@ -33351,6 +33590,14 @@ test.describe('cloud collaboration fuzz', () => {
                 }
                 if ((font?.instances ?? []).length >= 2) {
                     mgr.reorderInstancesList(1, 0);
+                    if (
+                        (mgr.selectedInstanceIndices?.size ?? 0) !== 1 ||
+                        !mgr.selectedInstanceIndices?.has?.(0)
+                    ) {
+                        throw new Error(
+                            'PM-231: reorderInstancesList did not sync selectedInstanceIndices to Set([0])'
+                        );
+                    }
                     mgr.commitInstanceNameFieldValue(0, {
                         dflt: 'Fuzz Reordered'
                     });
@@ -33482,6 +33729,298 @@ test.describe('cloud collaboration fuzz', () => {
                         output: { wght: 400 }
                     }
                 ]);
+            }
+            // FH-112: On M, read a & a/M1 cw229-k03 via live Proxy, mutate
+            // in-place, delete cw229-k31..k35 (36 -> 31 crossing YRS_FS_BACKING
+            // threshold), converge & verify across all 5 windows, then undo on
+            // M and verify all 36 original keys are restored across all 5
+            // windows (preserving Phase 5 FH-106).
+            {
+                const fh112Mutated = await mainPage.evaluate(async () => {
+                    const w = window as any;
+                    const font = w.currentFontModel;
+                    const bridge = w.patchSyncEngine;
+                    const gA = font?.findGlyph?.('a');
+                    const dA = gA?.findDrawingByStationId?.('M1');
+                    if (!gA || !dA) return { skipped: true as const };
+                    const origGK03 = JSON.parse(
+                        JSON.stringify(
+                            gA.format_specific?.['com.counterpunch.cw229-k03'] ??
+                                null
+                        )
+                    );
+                    const origDK03 = JSON.parse(
+                        JSON.stringify(
+                            dA.format_specific?.['com.counterpunch.cw229-k03'] ??
+                                null
+                        )
+                    );
+                    bridge.beginTransaction(
+                        'FH-112 mutate cw229-k03 & trim 36->31 keys',
+                        'a',
+                        {
+                            compileChangeSource: 'model-edit',
+                            compileEditType: null
+                        }
+                    );
+                    try {
+                        const gFs = { ...(gA.format_specific ?? {}) };
+                        gFs['com.counterpunch.cw229-k03'] = {
+                            aidx: 3,
+                            ok: false,
+                            fh112: true
+                        };
+                        for (let k = 31; k < 36; k++) {
+                            delete gFs[
+                                `com.counterpunch.cw229-k${String(k).padStart(2, '0')}`
+                            ];
+                        }
+                        gA.format_specific = gFs;
+                        const dFs = { ...(dA.format_specific ?? {}) };
+                        dFs['com.counterpunch.cw229-k03'] = {
+                            didx: 3,
+                            ok: false,
+                            fh112: true
+                        };
+                        for (let k = 31; k < 36; k++) {
+                            delete dFs[
+                                `com.counterpunch.cw229-k${String(k).padStart(2, '0')}`
+                            ];
+                        }
+                        dA.format_specific = dFs;
+                    } finally {
+                        bridge.endTransaction();
+                    }
+                    await bridge.waitForPendingCloudCommits?.();
+                    return { skipped: false as const, origGK03, origDK03 };
+                });
+                if (!fh112Mutated.skipped) {
+                    await expect
+                        .poll(
+                            async () =>
+                                Promise.all(
+                                    windows.map((win) =>
+                                        win.page.evaluate(() => {
+                                            const gA = (
+                                                window as any
+                                            ).currentFontModel?.findGlyph?.(
+                                                'a'
+                                            );
+                                            const dA =
+                                                gA?.findDrawingByStationId?.(
+                                                    'M1'
+                                                );
+                                            const gKeys = Object.keys(
+                                                gA?.format_specific ?? {}
+                                            ).filter((k) =>
+                                                k.startsWith(
+                                                    'com.counterpunch.cw229-k'
+                                                )
+                                            ).length;
+                                            const dKeys = Object.keys(
+                                                dA?.format_specific ?? {}
+                                            ).filter((k) =>
+                                                k.startsWith(
+                                                    'com.counterpunch.cw229-k'
+                                                )
+                                            ).length;
+                                            return {
+                                                gKeys,
+                                                dKeys,
+                                                gK03: gA?.format_specific?.[
+                                                    'com.counterpunch.cw229-k03'
+                                                ],
+                                                dK03: dA?.format_specific?.[
+                                                    'com.counterpunch.cw229-k03'
+                                                ]
+                                            };
+                                        })
+                                    )
+                                ),
+                            {
+                                timeout: 25000,
+                                intervals: [25, 50, 100, 200],
+                                message:
+                                    'FH-112: 36 -> 31 key threshold crossing & cw229-k03 mutation converged across all 5 windows'
+                            }
+                        )
+                        .toEqual(
+                            windows.map(() => ({
+                                gKeys: 31,
+                                dKeys: 31,
+                                gK03: { aidx: 3, ok: false, fh112: true },
+                                dK03: { didx: 3, ok: false, fh112: true }
+                            }))
+                        );
+                    const fh112UndoOk = await mainPage.evaluate(async () => {
+                        const w = window as any;
+                        const ok = Boolean(await w.patchSyncEngine?.undo?.());
+                        await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                        return ok;
+                    });
+                    expect(
+                        fh112UndoOk,
+                        'FH-112: M undo of 36 -> 31 format_specific edit succeeded'
+                    ).toBe(true);
+                    await expect
+                        .poll(
+                            async () =>
+                                Promise.all(
+                                    windows.map((win) =>
+                                        win.page.evaluate(() => {
+                                            const gA = (
+                                                window as any
+                                            ).currentFontModel?.findGlyph?.(
+                                                'a'
+                                            );
+                                            const dA =
+                                                gA?.findDrawingByStationId?.(
+                                                    'M1'
+                                                );
+                                            const gKeys = Object.keys(
+                                                gA?.format_specific ?? {}
+                                            ).filter((k) =>
+                                                k.startsWith(
+                                                    'com.counterpunch.cw229-k'
+                                                )
+                                            ).length;
+                                            const dKeys = Object.keys(
+                                                dA?.format_specific ?? {}
+                                            ).filter((k) =>
+                                                k.startsWith(
+                                                    'com.counterpunch.cw229-k'
+                                                )
+                                            ).length;
+                                            return {
+                                                gKeys,
+                                                dKeys,
+                                                gK03: gA?.format_specific?.[
+                                                    'com.counterpunch.cw229-k03'
+                                                ],
+                                                dK03: dA?.format_specific?.[
+                                                    'com.counterpunch.cw229-k03'
+                                                ]
+                                            };
+                                        })
+                                    )
+                                ),
+                            {
+                                timeout: 25000,
+                                intervals: [25, 50, 100, 200],
+                                message:
+                                    'FH-112: M undo restored all 36 cw229 keys & original cw229-k03 across all 5 windows'
+                            }
+                        )
+                        .toEqual(
+                            windows.map(() => ({
+                                gKeys: 36,
+                                dKeys: 36,
+                                gK03: fh112Mutated.origGK03,
+                                dK03: fh112Mutated.origDK03
+                            }))
+                        );
+                }
+            }
+            // FH-111 (CW-242 / CW-246): Write a scratch glyph with a contour
+            // node at (0, 0), apply horizontal reflection scale: [-1, 1] +
+            // explicit -0.0 coords on node and anchor in a committed
+            // transaction, verify Object.is(x, 0) && Object.is(y, 0) across
+            // all 5 windows, then clean up.
+            {
+                const negZeroGlyph = 'fuzz.negzero';
+                await mainPage.evaluate(async (name) => {
+                    const w = window as any;
+                    const font = w.currentFontModel;
+                    const bridge = w.patchSyncEngine;
+                    bridge.beginTransaction(
+                        'FH-111 CW-242/CW-246 negative zero canonicalization',
+                        null,
+                        {
+                            compileChangeSource: 'glyph-add',
+                            compileEditType: null
+                        }
+                    );
+                    try {
+                        const g = font.addGlyph(name, 'Base');
+                        const m1 = g?.findDrawingByStationId?.('M1');
+                        if (m1) {
+                            m1.width = 500;
+                            m1.addPath({
+                                closed: true,
+                                nodes: [
+                                    { x: -0.0, y: -0.0, nodetype: 'Line' },
+                                    { x: 200, y: -0.0, nodetype: 'Line' },
+                                    { x: 200, y: 400, nodetype: 'Line' },
+                                    { x: -0.0, y: 400, nodetype: 'Line' }
+                                ]
+                            });
+                            m1.addAnchor({ name: 'top', x: -0.0, y: -0.0 });
+                            const p0 = m1.shapes?.[0]?.asPath?.();
+                            if (p0?.nodes?.[0]) {
+                                p0.nodes[0].x = p0.nodes[0].x * -1;
+                                p0.nodes[0].y = -0.0;
+                            }
+                        }
+                    } finally {
+                        bridge.endTransaction();
+                    }
+                    await bridge.waitForPendingCloudCommits?.();
+                }, negZeroGlyph);
+                await expect
+                    .poll(
+                        async () =>
+                            Promise.all(
+                                windows.map((win) =>
+                                    win.page.evaluate((name) => {
+                                        const d = (
+                                            window as any
+                                        ).currentFontModel
+                                            ?.findGlyph?.(name)
+                                            ?.findDrawingByStationId?.('M1');
+                                        const n0 =
+                                            d?.shapes?.[0]?.asPath?.()
+                                                ?.nodes?.[0];
+                                        const a0 = d?.anchors?.[0];
+                                        return {
+                                            present: Boolean(n0 && a0),
+                                            nodeXPosZero:
+                                                n0 != null &&
+                                                Object.is(Number(n0.x), 0),
+                                            nodeYPosZero:
+                                                n0 != null &&
+                                                Object.is(Number(n0.y), 0),
+                                            anchorXPosZero:
+                                                a0 != null &&
+                                                Object.is(Number(a0.x), 0),
+                                            anchorYPosZero:
+                                                a0 != null &&
+                                                Object.is(Number(a0.y), 0)
+                                        };
+                                    }, negZeroGlyph)
+                                )
+                            ),
+                        {
+                            timeout: 25000,
+                            intervals: [25, 50, 100, 200],
+                            message:
+                                'FH-111 (CW-242/CW-246): -0.0 node & anchor coordinates canonicalized to +0 across all 5 windows'
+                        }
+                    )
+                    .toEqual(
+                        windows.map(() => ({
+                            present: true,
+                            nodeXPosZero: true,
+                            nodeYPosZero: true,
+                            anchorXPosZero: true,
+                            anchorYPosZero: true
+                        }))
+                    );
+                await mainPage.evaluate(async (name) => {
+                    const w = window as any;
+                    w.currentFontModel.deleteGlyphs([name]);
+                    await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                }, negZeroGlyph);
+                await expectPresence('FH-111 cleanup', [false], [negZeroGlyph]);
             }
 
             // FG-1 (CC-1): concurrent os2_panose writes from M and offline O2
@@ -38587,12 +39126,19 @@ test.describe('cloud collaboration fuzz', () => {
                             }
                         }
                         if (penIdx < 0) return { started: false };
+                        const penAttr =
+                            shapes[penIdx].format_specific?.[
+                                'com.counterpunch.pen'
+                            ];
+                        const origLeftWidth = Number(
+                            penAttr?.points?.[0]?.leftWidth ?? 20
+                        );
+                        if (penAttr?.points?.[0]) {
+                            penAttr.points[0].leftWidth = origLeftWidth + 30;
+                        }
                         oe.activePenDrag = {
                             contourIndex: penIdx,
-                            pointId:
-                                shapes[penIdx].format_specific[
-                                    'com.counterpunch.pen'
-                                ]?.points?.[0]?.id ?? 'pp0',
+                            pointId: penAttr?.points?.[0]?.id ?? 'pp0',
                             part: 'left',
                             startHandle: {
                                 id: 'pp0',
@@ -38606,7 +39152,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 ly: 200,
                                 rx: 80,
                                 ry: 200,
-                                leftWidth: 20,
+                                leftWidth: origLeftWidth,
                                 rightWidth: 20,
                                 angleDeg: 0
                             },
@@ -38622,6 +39168,8 @@ test.describe('cloud collaboration fuzz', () => {
                         oe.schedulePenDragLiveCompile?.();
                         return {
                             started: true,
+                            penIdx,
+                            origLeftWidth,
                             hasFoldLimit:
                                 oe.activePenDrag.startInnerFoldLimit?.radius ===
                                 40
@@ -38632,6 +39180,49 @@ test.describe('cloud collaboration fuzz', () => {
                             fh108DragStart.hasFoldLimit,
                             'FH-108 (PM-219): activePenDrag captures pre-drag startInnerFoldLimit'
                         ).toBe(true);
+                        // FH-110: wait until live preview compile updates editingFont outline
+                        await expect
+                            .poll(
+                                () =>
+                                    mainPage.evaluate((baseline) => {
+                                        const w = window as any;
+                                        const hb =
+                                            w.glyphCanvas?.textRunEditor?.hb;
+                                        const b: Uint8Array | null =
+                                            w.fontManager?.editingFont ?? null;
+                                        if (!hb || !b) return false;
+                                        const blob = hb.createBlob(
+                                            new Uint8Array(b)
+                                        );
+                                        const face = hb.createFace(blob, 0);
+                                        const hf = hb.createFont(face);
+                                        hf.setVariations({ wght: 400 });
+                                        const buf = hb.createBuffer();
+                                        buf.addText('n');
+                                        buf.guessSegmentProperties();
+                                        hb.shape(hf, buf);
+                                        const gid = buf.json()[0]?.g;
+                                        const outline =
+                                            typeof gid === 'number'
+                                                ? hf.glyphToPath(gid)
+                                                : '';
+                                        buf.destroy();
+                                        hf.destroy();
+                                        face.destroy();
+                                        blob.destroy();
+                                        return (
+                                            outline.length > 0 &&
+                                            outline !== baseline
+                                        );
+                                    }, fh108Setup.baselineOutline),
+                                {
+                                    timeout: 10000,
+                                    intervals: [25, 50, 100],
+                                    message:
+                                        'FH-110: pen drag live preview mutated M editingFont outline before Escape'
+                                }
+                            )
+                            .toBe(true);
                         await mainPage.keyboard.press('Escape');
                         await expect
                             .poll(
@@ -38686,6 +39277,147 @@ test.describe('cloud collaboration fuzz', () => {
                                 activePenDrag: null,
                                 pendingRemote: false,
                                 outlineMatches: true
+                            });
+                        // FH-110 (PM-230): repeat with activePenDrag +
+                        // pendingRemoteRefreshAfterDrag and call oe.onBlur().
+                        await mainPage.evaluate(
+                            ({ penIdx, origLeftWidth }) => {
+                                const w = window as any;
+                                const oe = w.glyphCanvas?.outlineEditor;
+                                const penAttr =
+                                    oe?.drawingData?.shapes?.[penIdx]
+                                        ?.format_specific?.[
+                                        'com.counterpunch.pen'
+                                    ];
+                                if (penAttr?.points?.[0]) {
+                                    penAttr.points[0].leftWidth =
+                                        origLeftWidth + 30;
+                                }
+                                oe.activePenDrag = {
+                                    contourIndex: penIdx,
+                                    pointId: penAttr?.points?.[0]?.id ?? 'pp0',
+                                    part: 'left',
+                                    startHandle: {
+                                        id: 'pp0',
+                                        segmentIndex: 0,
+                                        t: 0,
+                                        cx: 100,
+                                        cy: 200,
+                                        nx: 1,
+                                        ny: 0,
+                                        lx: 120,
+                                        ly: 200,
+                                        rx: 80,
+                                        ry: 200,
+                                        leftWidth: origLeftWidth,
+                                        rightWidth: 20,
+                                        angleDeg: 0
+                                    },
+                                    skeletonNodeIndex: 0,
+                                    startNodePos: { x: 100, y: 200 },
+                                    startPrevSeg: null,
+                                    startNextSeg: null,
+                                    startInnerFoldLimit: {
+                                        side: 'left',
+                                        radius: 40
+                                    },
+                                    moved: true
+                                };
+                                oe._penLiveCompileDidSave = true;
+                                oe.pendingRemoteRefreshAfterDrag = true;
+                                oe.schedulePenDragLiveCompile?.();
+                                oe.onBlur();
+                            },
+                            {
+                                penIdx: fh108DragStart.penIdx!,
+                                origLeftWidth: fh108DragStart.origLeftWidth!
+                            }
+                        );
+                        await expect
+                            .poll(
+                                () =>
+                                    mainPage.evaluate(
+                                        ({
+                                            baseline,
+                                            penIdx,
+                                            origLeftWidth
+                                        }) => {
+                                            const w = window as any;
+                                            const oe =
+                                                w.glyphCanvas?.outlineEditor;
+                                            const hb =
+                                                w.glyphCanvas?.textRunEditor
+                                                    ?.hb;
+                                            const b: Uint8Array | null =
+                                                w.fontManager?.editingFont ??
+                                                null;
+                                            let outline = '';
+                                            if (hb && b) {
+                                                const blob = hb.createBlob(
+                                                    new Uint8Array(b)
+                                                );
+                                                const face = hb.createFace(
+                                                    blob,
+                                                    0
+                                                );
+                                                const hf = hb.createFont(face);
+                                                hf.setVariations({ wght: 400 });
+                                                const buf = hb.createBuffer();
+                                                buf.addText('n');
+                                                buf.guessSegmentProperties();
+                                                hb.shape(hf, buf);
+                                                const gid = buf.json()[0]?.g;
+                                                outline =
+                                                    typeof gid === 'number'
+                                                        ? hf.glyphToPath(gid)
+                                                        : '';
+                                                buf.destroy();
+                                                hf.destroy();
+                                                face.destroy();
+                                                blob.destroy();
+                                            }
+                                            const storedLeftWidth = Number(
+                                                w.currentFontModel
+                                                    ?.findGlyph?.('n')
+                                                    ?.findDrawingById?.('M1')
+                                                    ?.shapes?.[penIdx]
+                                                    ?.format_specific?.[
+                                                    'com.counterpunch.pen'
+                                                ]?.points?.[0]?.leftWidth ?? NaN
+                                            );
+                                            return {
+                                                activePenDrag:
+                                                    oe?.activePenDrag ?? null,
+                                                pendingRemote: Boolean(
+                                                    oe?.pendingRemoteRefreshAfterDrag
+                                                ),
+                                                outlineMatches:
+                                                    outline === baseline,
+                                                storedLeftWidthMatches:
+                                                    storedLeftWidth ===
+                                                    origLeftWidth
+                                            };
+                                        },
+                                        {
+                                            baseline:
+                                                fh108Setup.baselineOutline,
+                                            penIdx: fh108DragStart.penIdx!,
+                                            origLeftWidth:
+                                                fh108DragStart.origLeftWidth!
+                                        }
+                                    ),
+                                {
+                                    timeout: 15000,
+                                    intervals: [25, 50, 100],
+                                    message:
+                                        'FH-110 (PM-230): oe.onBlur() cancelled activePenDrag, flushed pendingRemoteRefreshAfterDrag, reverted editingFont outline & stored leftWidth'
+                                }
+                            )
+                            .toEqual({
+                                activePenDrag: null,
+                                pendingRemote: false,
+                                outlineMatches: true,
+                                storedLeftWidthMatches: true
                             });
                     }
                 }

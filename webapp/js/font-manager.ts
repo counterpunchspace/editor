@@ -6632,7 +6632,13 @@ class FontManager {
                 const isOutlinePreservingHint = (h: string): boolean =>
                     isKerningHint(h) ||
                     h === 'feature-code' ||
-                    h === 'cache-neutral';
+                    h === 'cache-neutral' ||
+                    h === 'top-level:names' ||
+                    h === 'top-level:instances' ||
+                    h === 'top-level:version' ||
+                    h === 'top-level:date' ||
+                    h === 'top-level:note' ||
+                    h === 'top-level:custom_ot_values';
                 const allHintsOutlinePreserving =
                     metaChanged &&
                     glyphRenames.length === 0 &&

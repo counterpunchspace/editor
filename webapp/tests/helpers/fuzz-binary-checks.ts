@@ -2024,7 +2024,9 @@ export async function collectBinaryFacts(
                 }
                 return `fnv64:${fnvString(combined)}`;
             };
-            const readOverviewTiles = async (): Promise<
+            const readOverviewTiles = async (
+                seedHashPromise?: Promise<string | null>
+            ): Promise<
                 | {
                       staleNames: string[];
                       outlinesHash: string | null;
@@ -2069,7 +2071,32 @@ export async function collectBinaryFacts(
                         width: unknown;
                     }>;
                 };
+                const digestNamesKey = names.join('\u001f');
                 const binaryDigestsAt = async (at: Record<string, number>) => {
+                    const seedHash = seedHashPromise
+                        ? await seedHashPromise
+                        : null;
+                    const locKey = Object.keys(at)
+                        .sort()
+                        .map((k) => `${k}=${at[k]}`)
+                        .join(',');
+                    const cacheKey =
+                        seedHash !== null
+                            ? `${seedHash}\0${locKey}\0${digestNamesKey}`
+                            : null;
+                    const digestLru: Map<string, Map<string, string>> =
+                        (w.__fuzzBinaryDigestsCache ??= new Map<
+                            string,
+                            Map<string, string>
+                        >());
+                    if (cacheKey !== null) {
+                        const hit = digestLru.get(cacheKey);
+                        if (hit) {
+                            digestLru.delete(cacheKey);
+                            digestLru.set(cacheKey, hit);
+                            return hit;
+                        }
+                    }
                     const digests = new Map<string, string>();
                     const response = await w.fontCompilation.sendMessage({
                         type: 'getGlyphOutlinesBinary',
@@ -2123,6 +2150,16 @@ export async function collectBinaryFacts(
                                 .toString(16)
                                 .padStart(8, '0')}`
                         );
+                    }
+                    if (cacheKey !== null && digests.size > 0) {
+                        digestLru.delete(cacheKey);
+                        if (digestLru.size >= 8) {
+                            const oldest = digestLru.keys().next().value;
+                            if (oldest !== undefined) {
+                                digestLru.delete(oldest);
+                            }
+                        }
+                        digestLru.set(cacheKey, digests);
                     }
                     return digests;
                 };
@@ -3037,11 +3074,28 @@ export async function collectBinaryFacts(
                     'Fresh compile could not keep fullFontCompilation seeded across concurrent resets'
                 );
             };
+            const seedHashForTilesPromise: Promise<string | null> | undefined =
+                readTiles && !onlyTiles
+                    ? compileReadyPromise.then(() => {
+                          if (awaitCompileReady && !isCompileReady()) {
+                              return null;
+                          }
+                          try {
+                              const docs =
+                                  w.fontManager?.buildWorkerSeedDocumentSet?.({
+                                      copyBytes: false
+                                  }) ?? null;
+                              return hashDocumentSet(docs);
+                          } catch {
+                              return null;
+                          }
+                      })
+                    : undefined;
             const startTilesPromise = () =>
                 compileReadyPromise.then(() =>
                     awaitCompileReady && !isCompileReady()
                         ? undefined
-                        : readOverviewTiles()
+                        : readOverviewTiles(seedHashForTilesPromise)
                 );
             const tilesPromise = awaitEditingOutlinesMatch
                 ? null

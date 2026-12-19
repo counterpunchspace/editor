@@ -749,6 +749,49 @@ impl GlyphSlot {
         Self::Raw(Arc::new(Value::Object(obj)))
     }
 
+    /// CW-251: Attach pre-extracted glyph-level and per-layer `FormatSpecific` maps
+    /// onto this slot (shared by `from_value_with_fs` and `attach_glyph_format_specific`).
+    pub fn apply_format_specific(
+        &mut self,
+        glyph_fs: Option<babelfont::FormatSpecific>,
+        layer_fs: Vec<Option<babelfont::FormatSpecific>>,
+    ) {
+        if glyph_fs.is_none() && !layer_fs.iter().any(Option::is_some) {
+            return;
+        }
+        match self {
+            Self::Typed(t) => {
+                let g_mut = Arc::make_mut(&mut t.glyph);
+                if let Some(fs) = glyph_fs {
+                    g_mut.format_specific = fs;
+                }
+                for (layer, fs_opt) in g_mut.layers.iter_mut().zip(layer_fs.into_iter()) {
+                    if let Some(fs) = fs_opt {
+                        layer.format_specific = fs;
+                    }
+                }
+            }
+            Self::Raw(arc_v) => {
+                if let Some(obj) = Arc::make_mut(arc_v).as_object_mut() {
+                    if let Some(fs) = glyph_fs {
+                        if let Ok(fv) = serde_json::to_value(fs) {
+                            obj.insert("format_specific".to_string(), fv);
+                        }
+                    }
+                    if let Some(layers) = obj.get_mut("layers").and_then(Value::as_array_mut) {
+                        for (layer, fs_opt) in layers.iter_mut().zip(layer_fs.into_iter()) {
+                            if let (Some(lo), Some(fs)) = (layer.as_object_mut(), fs_opt) {
+                                if let Ok(fv) = serde_json::to_value(fs) {
+                                    lo.insert("format_specific".to_string(), fv);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// CW-87: Construct a `GlyphSlot` from a glyph JSON value whose glyph-level and
     /// per-layer `format_specific` maps were already extracted directly into
     /// `babelfont::FormatSpecific` (avoiding intermediate `serde_json::Map` copies).
@@ -760,48 +803,15 @@ impl GlyphSlot {
         layer_has_fs: Vec<bool>,
     ) -> Self {
         let mut slot = Self::from_value(value);
-        match &mut slot {
-            Self::Typed(t) => {
-                if has_glyph_fs {
-                    t.json_flags |= FLAG_EMIT_EMPTY_GLYPH_FORMAT_SPECIFIC;
-                }
-                if layer_has_fs.iter().any(|&b| b) {
-                    t.json_flags |= FLAG_EMIT_EMPTY_LAYER_FORMAT_SPECIFIC;
-                }
-                if glyph_fs.is_some() || layer_fs.iter().any(Option::is_some) {
-                    let g_mut = Arc::make_mut(&mut t.glyph);
-                    if let Some(fs) = glyph_fs {
-                        g_mut.format_specific = fs;
-                    }
-                    for (layer, fs_opt) in g_mut.layers.iter_mut().zip(layer_fs.into_iter()) {
-                        if let Some(fs) = fs_opt {
-                            layer.format_specific = fs;
-                        }
-                    }
-                }
+        if let Self::Typed(t) = &mut slot {
+            if has_glyph_fs {
+                t.json_flags |= FLAG_EMIT_EMPTY_GLYPH_FORMAT_SPECIFIC;
             }
-            Self::Raw(arc_v) => {
-                if glyph_fs.is_some() || layer_fs.iter().any(Option::is_some) {
-                    let v_mut = Arc::make_mut(arc_v);
-                    if let Some(obj) = v_mut.as_object_mut() {
-                        if let Some(fs) = glyph_fs {
-                            if let Ok(fv) = serde_json::to_value(fs) {
-                                obj.insert("format_specific".to_string(), fv);
-                            }
-                        }
-                        if let Some(layers) = obj.get_mut("layers").and_then(Value::as_array_mut) {
-                            for (layer, fs_opt) in layers.iter_mut().zip(layer_fs.into_iter()) {
-                                if let (Some(lo), Some(fs)) = (layer.as_object_mut(), fs_opt) {
-                                    if let Ok(fv) = serde_json::to_value(fs) {
-                                        lo.insert("format_specific".to_string(), fv);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+            if layer_has_fs.iter().any(|&b| b) {
+                t.json_flags |= FLAG_EMIT_EMPTY_LAYER_FORMAT_SPECIFIC;
             }
         }
+        slot.apply_format_specific(glyph_fs, layer_fs);
         slot
     }
 
@@ -1340,38 +1350,7 @@ impl RustDoc {
         }
         let rev = self.revision;
         self.detach_cached_shared_glyph(rev, glyph_idx, true);
-        let slot = &mut self.glyphs[glyph_idx];
-        match slot {
-            GlyphSlot::Typed(t) => {
-                let g_mut = Arc::make_mut(&mut t.glyph);
-                if let Some(fs) = glyph_fs {
-                    g_mut.format_specific = fs;
-                }
-                for (layer, l_fs) in g_mut.layers.iter_mut().zip(layer_fs.into_iter()) {
-                    if let Some(fs) = l_fs {
-                        layer.format_specific = fs;
-                    }
-                }
-            }
-            GlyphSlot::Raw(arc_v) => {
-                if let Some(obj) = Arc::make_mut(arc_v).as_object_mut() {
-                    if let Some(fs) = glyph_fs {
-                        if let Ok(v) = serde_json::to_value(fs) {
-                            obj.insert("format_specific".to_string(), v);
-                        }
-                    }
-                    if let Some(layers) = obj.get_mut("layers").and_then(Value::as_array_mut) {
-                        for (lv, l_fs) in layers.iter_mut().zip(layer_fs.into_iter()) {
-                            if let (Some(lo), Some(fs)) = (lv.as_object_mut(), l_fs) {
-                                if let Ok(v) = serde_json::to_value(fs) {
-                                    lo.insert("format_specific".to_string(), v);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        self.glyphs[glyph_idx].apply_format_specific(glyph_fs, layer_fs);
         self.update_cached_shared_glyph(rev, glyph_idx);
     }
 
@@ -2342,30 +2321,60 @@ impl RustDoc {
     }
 
     pub fn to_json_string(&self) -> Result<String, String> {
-        struct GlyphSlotSlice<'a>(&'a [GlyphSlot]);
+        self.to_json_string_with_glyph_overrides(&HashMap::new())
+    }
+
+    /// CW-248: Stream `RustDoc` directly via `to_json_string_presized`, substituting
+    /// pre-merged JSON values only for glyph indices present in `glyph_overrides`
+    /// (zero full-font DOM parse/re-serialize).
+    pub fn to_json_string_with_glyph_overrides(
+        &self,
+        glyph_overrides: &HashMap<usize, Value>,
+    ) -> Result<String, String> {
+        struct GlyphSlotSlice<'a> {
+            glyphs: &'a [GlyphSlot],
+            overrides: &'a HashMap<usize, Value>,
+        }
         impl<'a> Serialize for GlyphSlotSlice<'a> {
             fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
                 use serde::ser::SerializeSeq;
-                let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
-                for g in self.0 {
-                    seq.serialize_element(g)?;
+                let mut seq = serializer.serialize_seq(Some(self.glyphs.len()))?;
+                for (i, g) in self.glyphs.iter().enumerate() {
+                    if let Some(ov) = self.overrides.get(&i) {
+                        seq.serialize_element(ov)?;
+                    } else {
+                        seq.serialize_element(g)?;
+                    }
                 }
                 seq.end()
             }
         }
-        struct RustDocRef<'a>(&'a RustDoc);
+        struct RustDocRef<'a> {
+            doc: &'a RustDoc,
+            overrides: &'a HashMap<usize, Value>,
+        }
         impl<'a> Serialize for RustDocRef<'a> {
             fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
                 use serde::ser::SerializeMap;
-                let mut map = serializer.serialize_map(Some(self.0.meta.len() + 1))?;
-                for (k, v) in self.0.meta.iter() {
+                let mut map = serializer.serialize_map(Some(self.doc.meta.len() + 1))?;
+                for (k, v) in self.doc.meta.iter() {
                     map.serialize_entry(k, v)?;
                 }
-                map.serialize_entry("glyphs", &GlyphSlotSlice(&self.0.glyphs))?;
+                map.serialize_entry(
+                    "glyphs",
+                    &GlyphSlotSlice {
+                        glyphs: &self.doc.glyphs,
+                        overrides: self.overrides,
+                    },
+                )?;
                 map.end()
             }
         }
-        serde_json::to_string(&RustDocRef(self)).map_err(|e| e.to_string())
+        crate::ydoc::to_json_string_presized(&RustDocRef {
+            doc: self,
+            overrides: glyph_overrides,
+        })
+        .map_err(|e| e.to_string())
     }
 
     pub fn materialize_babelfont(&self) -> Result<babelfont::Font, String> {
@@ -3369,6 +3378,7 @@ impl RustDoc {
     }
 
     pub fn drawing_set_width(&mut self, glyph_idx: usize, layer_idx: usize, width: f64) -> bool {
+        let width = Self::canonical_coord(width);
         let Some(num) = serde_json::Number::from_f64(width) else {
             return false;
         };
@@ -4594,51 +4604,10 @@ fn typed_glyph_path_f64(t: &TypedGlyph, sub: &[PathSeg]) -> Option<f64> {
     }
 }
 
-/// CW-18: Return `true` if a replaced glyph changed its component reference set
-/// or glyph/layer metrics keys (which invalidates `cached_dep_maps`).
-/// CW-149: Clone a `babelfont::Glyph` with every layer's `format_specific` empty,
-/// avoiding a deep clone of large `format_specific` blobs when `Arc::strong_count > 1`.
-fn clone_glyph_without_layer_format_specific(g: &babelfont::Glyph) -> babelfont::Glyph {
-    babelfont::Glyph {
-        name: g.name.clone(),
-        production_name: g.production_name.clone(),
-        category: g.category.clone(),
-        codepoints: g.codepoints.clone(),
-        layers: g
-            .layers
-            .iter()
-            .map(|l| babelfont::Layer {
-                active: l.active,
-                width: l.width,
-                vertical_advance: l.vertical_advance,
-                vertical_origin: l.vertical_origin,
-                name: l.name.clone(),
-                id: l.id.clone(),
-                master: l.master.clone(),
-                guides: l.guides.clone(),
-                shapes: l.shapes.clone(),
-                anchors: l.anchors.clone(),
-                color: l.color,
-                layer_index: l.layer_index,
-                is_background: l.is_background,
-                background_layer_id: l.background_layer_id.clone(),
-                location: l.location.clone(),
-                smart_component_location: l.smart_component_location.clone(),
-                format_specific: babelfont::FormatSpecific::default(),
-            })
-            .collect(),
-        exported: g.exported,
-        direction: g.direction,
-        component_axes: g.component_axes.clone(),
-        format_specific: g.format_specific.clone(),
-    }
-}
-
-/// CW-149: Clone a `babelfont::Glyph` replacing `layers[layer_idx]` with `Layer::default()`,
-/// avoiding deep-cloning the displaced layer's geometry and `format_specific` when shared.
-fn clone_glyph_replacing_layer_with_default(
+/// CW-251: Shared helper cloning a `babelfont::Glyph` while mapping each layer.
+fn clone_glyph_with_mapped_layers(
     g: &babelfont::Glyph,
-    layer_idx: usize,
+    mut map_layer: impl FnMut(usize, &babelfont::Layer) -> babelfont::Layer,
 ) -> babelfont::Glyph {
     babelfont::Glyph {
         name: g.name.clone(),
@@ -4649,19 +4618,52 @@ fn clone_glyph_replacing_layer_with_default(
             .layers
             .iter()
             .enumerate()
-            .map(|(i, l)| {
-                if i == layer_idx {
-                    babelfont::Layer::default()
-                } else {
-                    l.clone()
-                }
-            })
+            .map(|(i, l)| map_layer(i, l))
             .collect(),
         exported: g.exported,
         direction: g.direction,
         component_axes: g.component_axes.clone(),
         format_specific: g.format_specific.clone(),
     }
+}
+
+/// CW-149 / CW-251: Clone a `babelfont::Glyph` with every layer's `format_specific` empty,
+/// avoiding a deep clone of large `format_specific` blobs when `Arc::strong_count > 1`.
+fn clone_glyph_without_layer_format_specific(g: &babelfont::Glyph) -> babelfont::Glyph {
+    clone_glyph_with_mapped_layers(g, |_, l| babelfont::Layer {
+        active: l.active,
+        width: l.width,
+        vertical_advance: l.vertical_advance,
+        vertical_origin: l.vertical_origin,
+        name: l.name.clone(),
+        id: l.id.clone(),
+        master: l.master.clone(),
+        guides: l.guides.clone(),
+        shapes: l.shapes.clone(),
+        anchors: l.anchors.clone(),
+        color: l.color,
+        layer_index: l.layer_index,
+        is_background: l.is_background,
+        background_layer_id: l.background_layer_id.clone(),
+        location: l.location.clone(),
+        smart_component_location: l.smart_component_location.clone(),
+        format_specific: babelfont::FormatSpecific::default(),
+    })
+}
+
+/// CW-149 / CW-251: Clone a `babelfont::Glyph` replacing `layers[layer_idx]` with `Layer::default()`,
+/// avoiding deep-cloning the displaced layer's geometry and `format_specific` when shared.
+fn clone_glyph_replacing_layer_with_default(
+    g: &babelfont::Glyph,
+    layer_idx: usize,
+) -> babelfont::Glyph {
+    clone_glyph_with_mapped_layers(g, |i, l| {
+        if i == layer_idx {
+            babelfont::Layer::default()
+        } else {
+            l.clone()
+        }
+    })
 }
 
 pub fn hash_json_value<H: std::hash::Hasher>(val: &Value, h: &mut H) {
@@ -4939,7 +4941,8 @@ fn set_glyph_slot_path(slot: &mut GlyphSlot, sub: &[PathSeg], mut value: Value) 
                     match f.as_str() {
                         "width" => {
                             if let Some(w) = value.as_f64() {
-                                Arc::make_mut(&mut t.glyph).layers[*l].width = w as f32;
+                                Arc::make_mut(&mut t.glyph).layers[*l].width =
+                                    RustDoc::canonical_coord(w) as f32;
                                 return true;
                             }
                         }
@@ -5071,13 +5074,13 @@ fn set_glyph_slot_path(slot: &mut GlyphSlot, sub: &[PathSeg], mut value: Value) 
                             match nf.as_str() {
                                 "x" => {
                                     if let Some(v) = value.as_f64() {
-                                        node.x = v;
+                                        node.x = RustDoc::canonical_coord(v);
                                         return true;
                                     }
                                 }
                                 "y" => {
                                     if let Some(v) = value.as_f64() {
-                                        node.y = v;
+                                        node.y = RustDoc::canonical_coord(v);
                                         return true;
                                     }
                                 }
@@ -5112,13 +5115,13 @@ fn set_glyph_slot_path(slot: &mut GlyphSlot, sub: &[PathSeg], mut value: Value) 
                         match af.as_str() {
                             "x" => {
                                 if let Some(v) = value.as_f64() {
-                                    anchor.x = v;
+                                    anchor.x = RustDoc::canonical_coord(v);
                                     return true;
                                 }
                             }
                             "y" => {
                                 if let Some(v) = value.as_f64() {
-                                    anchor.y = v;
+                                    anchor.y = RustDoc::canonical_coord(v);
                                     return true;
                                 }
                             }
@@ -7637,5 +7640,96 @@ mod tests {
         assert!(!header.format_specific.contains_key("norad.lib"));
         assert!(header.format_specific.contains_key("com.schriftgestalt.Glyphs.numberNames"));
         assert!(header.format_specific.contains_key("com.schriftgestalt.Glyphs.customParameters"));
+    }
+
+    #[test]
+    fn cw246_canonical_neg_zero_in_drawing_set_width_and_typed_set_path() {
+        let font_json = serde_json::json!({
+            "upm": 1000,
+            "masters": [{"id": "M1", "name": {"dflt": "Regular"}, "location": {}}],
+            "glyphs": [{
+                "name": "a",
+                "category": "Base",
+                "exported": true,
+                "layers": [{
+                    "id": "L1",
+                    "width": 500.0,
+                    "master": {"type": "DefaultForMaster", "master": "M1"},
+                    "shapes": [{
+                        "nodes": [{"x": 10.0, "y": 20.0, "nodetype": "Line", "smooth": false}],
+                        "closed": true
+                    }],
+                    "anchors": [{"name": "top", "x": 30.0, "y": 40.0}]
+                }]
+            }]
+        });
+        let mut doc = RustDoc::from_value(font_json).expect("open doc");
+        assert!(doc.drawing_set_width(0, 0, -0.0));
+        assert!(doc.drawing_get_width(0, 0).is_sign_positive());
+
+        let p_w = [
+            PathSeg::Key("glyphs".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("layers".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("width".into()),
+        ];
+        assert!(doc.set_path(&p_w, serde_json::json!(-0.0)));
+        assert!(doc.drawing_get_width(0, 0).is_sign_positive());
+
+        let p_nx = [
+            PathSeg::Key("glyphs".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("layers".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("shapes".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("nodes".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("x".into()),
+        ];
+        let p_ny = [
+            PathSeg::Key("glyphs".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("layers".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("shapes".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("nodes".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("y".into()),
+        ];
+        assert!(doc.set_path(&p_nx, serde_json::json!(-0.0)));
+        assert!(doc.set_path(&p_ny, serde_json::json!(-0.0)));
+        let p_ax = [
+            PathSeg::Key("glyphs".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("layers".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("anchors".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("x".into()),
+        ];
+        let p_ay = [
+            PathSeg::Key("glyphs".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("layers".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("anchors".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("y".into()),
+        ];
+        assert!(doc.set_path(&p_ax, serde_json::json!(-0.0)));
+        assert!(doc.set_path(&p_ay, serde_json::json!(-0.0)));
+
+        let g = doc.glyphs[0].as_typed_arc().expect("typed glyph");
+        if let babelfont::Shape::Path(ref p) = g.layers[0].shapes[0] {
+            assert!(p.nodes[0].x.is_sign_positive());
+            assert!(p.nodes[0].y.is_sign_positive());
+        } else {
+            panic!("expected path");
+        }
+        assert!(g.layers[0].anchors[0].x.is_sign_positive());
+        assert!(g.layers[0].anchors[0].y.is_sign_positive());
     }
 }

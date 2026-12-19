@@ -8,7 +8,7 @@ use crate::ydoc_write::{
     drawing_station_link, set_json_map_entry, validate_drawing_identity,
 };
 use babelfont::{Layer, LayerType, Master};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::collections::{HashMap, HashSet};
 use yrs::Map;
@@ -925,13 +925,15 @@ pub fn layer_copy_edits(
     Ok(edits)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BatchLayerTarget {
     pub glyph_name: String,
     pub layer_id: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BatchLayerOperation {
     pub glyph_name: String,
     pub layer_id: String,
@@ -939,7 +941,8 @@ pub struct BatchLayerOperation {
     pub new_value: Option<JsonValue>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BatchValueOperation {
     pub old_value: Option<JsonValue>,
     pub new_value: JsonValue,
@@ -954,7 +957,8 @@ impl BatchValueOperation {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BatchMetadata {
     pub changed_glyphs: Vec<String>,
     pub layer_targets: Vec<BatchLayerTarget>,
@@ -1498,5 +1502,34 @@ mod tests {
         assert_eq!(merged["anchors"], serde_json::json!([]));
         assert!(merged.get("vertical_advance").is_none());
         assert!(merged.get("vertical_origin").is_none());
+    }
+
+    #[test]
+    fn cw247_batch_metadata_serialize_matches_to_json() {
+        let meta = BatchMetadata {
+            changed_glyphs: vec!["A".to_string(), "B".to_string()],
+            layer_targets: vec![BatchLayerTarget {
+                glyph_name: "A".to_string(),
+                layer_id: "M1".to_string(),
+            }],
+            layer_operations: vec![BatchLayerOperation {
+                glyph_name: "A".to_string(),
+                layer_id: "M1".to_string(),
+                old_value: Some(serde_json::json!({"width": 500})),
+                new_value: None,
+            }],
+            masters_operation: Some(BatchValueOperation {
+                old_value: None,
+                new_value: serde_json::json!([{"id": "M1"}]),
+            }),
+            axes_operation: None,
+            instances_operation: Some(BatchValueOperation {
+                old_value: Some(serde_json::json!([])),
+                new_value: serde_json::json!([{"name": "Reg"}]),
+            }),
+        };
+        let serialized_val: JsonValue =
+            serde_json::from_str(&crate::ydoc::to_json_string_presized(&meta).unwrap()).unwrap();
+        assert_eq!(serialized_val, meta.to_json());
     }
 }

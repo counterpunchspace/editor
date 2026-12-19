@@ -8663,20 +8663,33 @@ class GlyphCanvas {
             return;
         }
         const blockers =
-            (window.fontManager?.usesLocalSparseHydration?.() ??
-            window.fontManager?.isLocalSparseFont?.())
-                ? (window.patchSyncEngine?.listSparseKerningWriteBlockers?.(
-                      session.station.id || '',
-                      session.firstKey,
-                      session.secondKey,
-                      session.isRTL
-                  ) ?? [])
-                : [];
-        if (
-            blockers.length > 0 &&
-            window.fontManager?.ensureLocalGlyphsHydrated
-        ) {
-            return window.fontManager.ensureLocalGlyphsHydrated(blockers).then(
+            window.patchSyncEngine?.listSparseKerningWriteBlockers?.(
+                session.station.id || '',
+                session.firstKey,
+                session.secondKey,
+                session.isRTL
+            ) ?? [];
+        const usesLocalSparse =
+            window.fontManager?.usesLocalSparseHydration?.() ??
+            window.fontManager?.isLocalSparseFont?.() ??
+            false;
+        const hydratePromise =
+            blockers.length > 0
+                ? !usesLocalSparse &&
+                  typeof window.fontManager?.ensureSparseHydration ===
+                      'function'
+                    ? window.fontManager.ensureSparseHydration({
+                          glyphNames: blockers,
+                          purpose: 'ui'
+                      })
+                    : usesLocalSparse &&
+                        typeof window.fontManager?.ensureLocalGlyphsHydrated ===
+                            'function'
+                      ? window.fontManager.ensureLocalGlyphsHydrated(blockers)
+                      : null
+                : null;
+        if (hydratePromise) {
+            return hydratePromise.then(
                 () => {
                     const activeFont = window.fontManager?.currentFont ?? null;
                     const activeFontModel =
@@ -9438,38 +9451,72 @@ class GlyphCanvas {
     private strokeLockWH: boolean | null = null;
     private strokeLockCaps: boolean | null = null;
 
-    private createPathPenPropertyCell(
-        selectedPathIndexes: number[]
-    ): HTMLDivElement {
+    private getSharedValue<TItem, TVal>(
+        items: readonly TItem[],
+        getter: (item: TItem) => TVal
+    ): TVal | null {
+        const first = getter(items[0]);
+        return items.every((item) => getter(item) === first) ? first : null;
+    }
+
+    private createStrokeStyleToggleCellShell(options: {
+        cellClassName: string;
+        labelText: string;
+        propertyField: string;
+        checked: boolean;
+        indeterminate: boolean;
+        title: string;
+        onChange: (checkbox: HTMLInputElement) => void;
+    }): {
+        cell: HTMLDivElement;
+        row: HTMLDivElement;
+        checkbox: HTMLInputElement;
+    } {
         const cell = createCanvasEl(
             'div',
-            'glyph-property-control glyph-path-pen-cell'
+            `glyph-property-control ${options.cellClassName}`
         );
-        const label = createCanvasEl(
-            'span',
-            'glyph-property-control-label',
-            'Pen'
+        cell.appendChild(
+            createCanvasEl(
+                'span',
+                'glyph-property-control-label',
+                options.labelText
+            )
         );
-        cell.appendChild(label);
-
-        const status =
-            this.outlineEditor.getSelectedPenPathStatus(selectedPathIndexes);
-
         const row = createCanvasEl('div', 'glyph-path-stroke-row');
         const checkbox = document.createElement('input');
         checkbox.type = 'checkbox';
         checkbox.className = 'glyph-property-checkbox';
-        checkbox.dataset.propertyField = 'path-pen-enabled';
-        checkbox.checked = status.allPen;
-        checkbox.indeterminate = status.anyPen && !status.allPen;
-        checkbox.title = status.anyPen
-            ? 'Revert selected pen paths to plain skeleton paths'
-            : 'Convert selected paths to pen paths';
+        checkbox.dataset.propertyField = options.propertyField;
+        checkbox.checked = options.checked;
+        checkbox.indeterminate = options.indeterminate;
+        checkbox.title = options.title;
         checkbox.addEventListener('change', () => {
-            void this.outlineEditor.setSelectedPathsPen(checkbox.checked);
+            options.onChange(checkbox);
             this.canvas?.focus();
         });
         row.appendChild(checkbox);
+        return { cell, row, checkbox };
+    }
+
+    private createPathPenPropertyCell(
+        selectedPathIndexes: number[]
+    ): HTMLDivElement {
+        const status =
+            this.outlineEditor.getSelectedPenPathStatus(selectedPathIndexes);
+        const { cell, row } = this.createStrokeStyleToggleCellShell({
+            cellClassName: 'glyph-path-pen-cell',
+            labelText: 'Pen',
+            propertyField: 'path-pen-enabled',
+            checked: status.allPen,
+            indeterminate: status.anyPen && !status.allPen,
+            title: status.anyPen
+                ? 'Revert selected pen paths to plain skeleton paths'
+                : 'Convert selected paths to pen paths',
+            onChange: (checkbox) => {
+                void this.outlineEditor.setSelectedPathsPen(checkbox.checked);
+            }
+        });
 
         const tensionState =
             this.outlineEditor.getSelectedPenPointTensionState();
@@ -9542,15 +9589,7 @@ class GlyphCanvas {
                                 (base + (e.key === 'ArrowUp' ? step : -step)) *
                                     100
                             ) / 100;
-                        const clamped = Math.max(0.2, Math.min(2.5, next));
-                        const formatted = clamped.toFixed(2);
-                        input.value = formatted;
-                        if (formatted === lastCommitted) return;
-                        lastCommitted = formatted;
-                        void this.outlineEditor.setSelectedPenPointTension(
-                            side,
-                            clamped
-                        );
+                        commitValue(String(next));
                     }
                 });
                 input.addEventListener('change', () => {
@@ -9605,84 +9644,68 @@ class GlyphCanvas {
         }>,
         allClosed: boolean
     ): HTMLDivElement {
-        const cell = createCanvasEl(
-            'div',
-            'glyph-property-control glyph-path-stroke-cell'
-        );
-        const label = createCanvasEl(
-            'span',
-            'glyph-property-control-label',
-            'Stroke'
-        );
-        cell.appendChild(label);
-
         const strokedPaths = paths.filter((p) => p.stroke.enabled);
         const anyStroked = strokedPaths.length > 0;
         const allStroked =
             paths.length > 0 && strokedPaths.length === paths.length;
 
-        const row = createCanvasEl('div', 'glyph-path-stroke-row');
-        const checkbox = document.createElement('input');
-        checkbox.type = 'checkbox';
-        checkbox.className = 'glyph-property-checkbox';
-        checkbox.dataset.propertyField = 'path-stroke-enabled';
-        checkbox.checked = allStroked;
-        checkbox.indeterminate = anyStroked && !allStroked;
-        checkbox.title = anyStroked
-            ? 'Clear stroke on selected paths'
-            : 'Apply stroke to selected paths';
-        checkbox.addEventListener('change', () => {
-            if (checkbox.checked) {
-                if (this.outlineEditor.hasAnySelectedPenPath()) {
-                    void this.outlineEditor
-                        .setSelectedPathsPen(false)
-                        .then(() => {
-                            this.outlineEditor.setSelectedPathsStroke({
-                                strokeWidth: this.lastUsedStrokeWidth
+        const { cell, row } = this.createStrokeStyleToggleCellShell({
+            cellClassName: 'glyph-path-stroke-cell',
+            labelText: 'Stroke',
+            propertyField: 'path-stroke-enabled',
+            checked: allStroked,
+            indeterminate: anyStroked && !allStroked,
+            title: anyStroked
+                ? 'Clear stroke on selected paths'
+                : 'Apply stroke to selected paths',
+            onChange: (checkbox) => {
+                if (checkbox.checked) {
+                    if (this.outlineEditor.hasAnySelectedPenPath()) {
+                        void this.outlineEditor
+                            .setSelectedPathsPen(false)
+                            .then(() => {
+                                this.outlineEditor.setSelectedPathsStroke({
+                                    strokeWidth: this.lastUsedStrokeWidth
+                                });
                             });
+                    } else {
+                        this.outlineEditor.setSelectedPathsStroke({
+                            strokeWidth: this.lastUsedStrokeWidth
                         });
+                    }
                 } else {
-                    this.outlineEditor.setSelectedPathsStroke({
-                        strokeWidth: this.lastUsedStrokeWidth
-                    });
+                    this.outlineEditor.setSelectedPathsStroke(null);
                 }
-            } else {
-                this.outlineEditor.setSelectedPathsStroke(null);
             }
-            this.canvas?.focus();
         });
-        row.appendChild(checkbox);
 
         if (!anyStroked) {
             cell.appendChild(row);
             return cell;
         }
 
-        const sharedVal = <T>(
-            getter: (p: (typeof strokedPaths)[0]) => T
-        ): T | null => {
-            const first = getter(strokedPaths[0]);
-            return strokedPaths.every((p) => getter(p) === first)
-                ? first
-                : null;
-        };
-
-        const curW = sharedVal(
+        const curW = this.getSharedValue(
+            strokedPaths,
             (p) => p._readStrokeSettings()?.strokeWidth ?? null
         );
-        const curH = sharedVal(
+        const curH = this.getSharedValue(
+            strokedPaths,
             (p) => p._readStrokeSettings()?.strokeHeight ?? null
         );
-        const curPos = sharedVal(
+        const curPos = this.getSharedValue(
+            strokedPaths,
             (p) => p._readStrokeSettings()?.strokePos ?? 0.5
         );
-        const curCS = sharedVal(
+        const curCS = this.getSharedValue(
+            strokedPaths,
             (p) => p._readStrokeSettings()?.lineCapStart ?? 0
         );
-        const curCE = sharedVal(
+        const curCE = this.getSharedValue(
+            strokedPaths,
             (p) => p._readStrokeSettings()?.lineCapEnd ?? 0
         );
-        const curJoin = sharedVal(
+        const curJoin = this.getSharedValue(
+            strokedPaths,
             (p) => p._readStrokeSettings()?.lineJoin ?? 0
         );
 
@@ -10076,13 +10099,6 @@ class GlyphCanvas {
         } | null>,
         fallbackWidth: number
     ): HTMLDivElement {
-        const cell = createCanvasEl(
-            'div',
-            'glyph-property-control glyph-path-stroke-cell'
-        );
-        cell.appendChild(
-            createCanvasEl('span', 'glyph-property-control-label', 'Pen Point')
-        );
         const withPp = penPoints.filter(
             (pp): pp is NonNullable<typeof pp> => pp !== null
         );
@@ -10090,45 +10106,37 @@ class GlyphCanvas {
         const allPp =
             penPoints.length > 0 && withPp.length === penPoints.length;
 
-        const row = createCanvasEl('div', 'glyph-path-stroke-row');
-        const checkbox = document.createElement('input');
-        checkbox.type = 'checkbox';
-        checkbox.className = 'glyph-property-checkbox';
-        checkbox.dataset.propertyField = 'node-pen-point-enabled';
-        checkbox.checked = allPp;
-        checkbox.indeterminate = anyPp && !allPp;
-        checkbox.title = anyPp
-            ? 'Clear pen point (Option+click any stroked segment to add anywhere)'
-            : 'Add pen point at selected node (or Option+click any stroked segment)';
-        checkbox.addEventListener('change', () => {
-            if (checkbox.checked) {
-                this.outlineEditor.setSelectedNodesPenPoint({
-                    width: fallbackWidth
-                });
-            } else {
-                this.outlineEditor.setSelectedNodesPenPoint(null);
+        const { cell, row } = this.createStrokeStyleToggleCellShell({
+            cellClassName: 'glyph-path-stroke-cell',
+            labelText: 'Pen Point',
+            propertyField: 'node-pen-point-enabled',
+            checked: allPp,
+            indeterminate: anyPp && !allPp,
+            title: anyPp
+                ? 'Clear pen point (Option+click any stroked segment to add anywhere)'
+                : 'Add pen point at selected node (or Option+click any stroked segment)',
+            onChange: (checkbox) => {
+                if (checkbox.checked) {
+                    this.outlineEditor.setSelectedNodesPenPoint({
+                        width: fallbackWidth
+                    });
+                } else {
+                    this.outlineEditor.setSelectedNodesPenPoint(null);
+                }
             }
-            this.canvas?.focus();
         });
-        row.appendChild(checkbox);
 
         if (!anyPp) {
             cell.appendChild(row);
             return cell;
         }
 
-        const sharedVal = <T>(
-            getter: (pp: (typeof withPp)[0]) => T
-        ): T | null => {
-            const first = getter(withPp[0]);
-            return withPp.every((pp) => getter(pp) === first) ? first : null;
-        };
-        const curW = sharedVal((pp) => pp.width ?? null);
-        const curH = sharedVal((pp) => pp.height ?? null);
-        const curA = sharedVal((pp) => pp.angle ?? 0);
-        const curPos = sharedVal((pp) => pp.position ?? 0.5);
-        const curProgIn = sharedVal((pp) => pp.progIn ?? 1);
-        const curProgOut = sharedVal((pp) => pp.progOut ?? 1);
+        const curW = this.getSharedValue(withPp, (pp) => pp.width ?? null);
+        const curH = this.getSharedValue(withPp, (pp) => pp.height ?? null);
+        const curA = this.getSharedValue(withPp, (pp) => pp.angle ?? 0);
+        const curPos = this.getSharedValue(withPp, (pp) => pp.position ?? 0.5);
+        const curProgIn = this.getSharedValue(withPp, (pp) => pp.progIn ?? 1);
+        const curProgOut = this.getSharedValue(withPp, (pp) => pp.progOut ?? 1);
 
         const details = createCanvasEl('div', 'glyph-path-stroke-details');
         const makeNumInput = (

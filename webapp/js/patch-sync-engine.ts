@@ -65,11 +65,13 @@ import {
     deriveDrawingIdFromPath,
     deriveDrawingIdsFromPaths,
     deriveObjectInfoFromPath,
+    COMPACT_REPLAY_JSON_THRESHOLD_BYTES,
     compactReplayValueIfLarge,
     getDrawingTouchKey,
     historyReplayValue,
     isCompactReplayJsonValue,
     isSnapshotRootPath,
+    unpackReplayValue,
     getPathSegments,
     invalidateHistoryStateCache,
     isReplayableHistoryEntry,
@@ -1647,40 +1649,89 @@ function compactChangeLogEntryForStorage(
 ): ChangeLogEntry {
     const origReplayOld = entry.replayOldValue;
     const origReplayNew = entry.replayNewValue;
-    const compactOld =
-        origReplayOld !== undefined
-            ? compactReplayValueIfLarge(
-                  origReplayOld,
-                  estimateValueApproxBytes(origReplayOld)
-              )
-            : origReplayOld;
-    const compactNew =
-        origReplayNew !== undefined
-            ? compactReplayValueIfLarge(
-                  origReplayNew,
-                  estimateValueApproxBytes(origReplayNew)
-              )
-            : origReplayNew;
-    if (compactOld === origReplayOld && compactNew === origReplayNew) {
+    const origOld = entry.oldValue;
+    const origNew = entry.newValue;
+
+    let nextReplayOld = origReplayOld;
+    let nextOld = origOld;
+    if (origReplayOld !== undefined) {
+        nextReplayOld = compactReplayValueIfLarge(
+            origReplayOld,
+            estimateValueApproxBytes(origReplayOld)
+        );
+        if (origOld === origReplayOld) {
+            nextOld = nextReplayOld;
+        } else if (
+            origOld !== undefined &&
+            origOld !== null &&
+            typeof origOld === 'object' &&
+            !isCompactReplayJsonValue(origOld) &&
+            estimateValueApproxBytes(origOld) >
+                COMPACT_REPLAY_JSON_THRESHOLD_BYTES
+        ) {
+            nextOld = summarizeCollaborationLogValue(origOld);
+        }
+    } else if (origOld !== undefined) {
+        nextOld = compactReplayValueIfLarge(
+            origOld,
+            estimateValueApproxBytes(origOld)
+        );
+    }
+
+    let nextReplayNew = origReplayNew;
+    let nextNew = origNew;
+    if (origReplayNew !== undefined) {
+        nextReplayNew = compactReplayValueIfLarge(
+            origReplayNew,
+            estimateValueApproxBytes(origReplayNew)
+        );
+        if (origNew === origReplayNew) {
+            nextNew = nextReplayNew;
+        } else if (
+            origNew !== undefined &&
+            origNew !== null &&
+            typeof origNew === 'object' &&
+            !isCompactReplayJsonValue(origNew) &&
+            estimateValueApproxBytes(origNew) >
+                COMPACT_REPLAY_JSON_THRESHOLD_BYTES
+        ) {
+            nextNew = summarizeCollaborationLogValue(origNew);
+        }
+    } else if (origNew !== undefined) {
+        nextNew = compactReplayValueIfLarge(
+            origNew,
+            estimateValueApproxBytes(origNew)
+        );
+    }
+
+    let nextSemantic = entry.semanticChangeLogEntries;
+    if (entry.semanticChangeLogEntries?.length) {
+        let semanticChanged = false;
+        const compacted = entry.semanticChangeLogEntries.map((sub) => {
+            const nextSub = compactChangeLogEntryForStorage(sub);
+            if (nextSub !== sub) semanticChanged = true;
+            return nextSub;
+        });
+        if (semanticChanged) nextSemantic = compacted;
+    }
+
+    if (
+        nextReplayOld === origReplayOld &&
+        nextReplayNew === origReplayNew &&
+        nextOld === origOld &&
+        nextNew === origNew &&
+        nextSemantic === entry.semanticChangeLogEntries
+    ) {
         return entry;
     }
     return {
         ...entry,
-        ...(compactOld !== origReplayOld
-            ? {
-                  replayOldValue: compactOld,
-                  ...(entry.oldValue === origReplayOld
-                      ? { oldValue: compactOld }
-                      : {})
-              }
-            : {}),
-        ...(compactNew !== origReplayNew
-            ? {
-                  replayNewValue: compactNew,
-                  ...(entry.newValue === origReplayNew
-                      ? { newValue: compactNew }
-                      : {})
-              }
+        oldValue: nextOld,
+        newValue: nextNew,
+        replayOldValue: nextReplayOld,
+        replayNewValue: nextReplayNew,
+        ...(nextSemantic !== entry.semanticChangeLogEntries
+            ? { semanticChangeLogEntries: nextSemantic }
             : {})
     };
 }
@@ -14191,17 +14242,21 @@ export class PatchSyncEngine {
     ): void {
         for (const entry of remoteEntries) {
             const segments = getPathSegments(String(entry.path || ''));
-            const previousNames = Array.isArray(entry.oldValue)
-                ? entry.oldValue
-                : Array.isArray(entry.replayOldValue)
-                  ? entry.replayOldValue
+            const rawOld = unpackReplayValue(entry.oldValue);
+            const rawReplayOld = unpackReplayValue(entry.replayOldValue);
+            const previousNames = Array.isArray(rawOld)
+                ? rawOld
+                : Array.isArray(rawReplayOld)
+                  ? rawReplayOld
                   : null;
             if (segments[0] !== 'glyphOrder' || !previousNames) continue;
             const oldNames = previousNames.map((name) => String(name));
-            const nextNames = Array.isArray(entry.newValue)
-                ? entry.newValue
-                : Array.isArray(entry.replayNewValue)
-                  ? entry.replayNewValue
+            const rawNew = unpackReplayValue(entry.newValue);
+            const rawReplayNew = unpackReplayValue(entry.replayNewValue);
+            const nextNames = Array.isArray(rawNew)
+                ? rawNew
+                : Array.isArray(rawReplayNew)
+                  ? rawReplayNew
                   : null;
             const newNames = nextNames
                 ? nextNames.map((name) => String(name))
@@ -19847,7 +19902,7 @@ export class PatchSyncEngine {
                 ? semanticChangeLogEntries
                 : [normalizeChangeLogEntry(fields)]),
             ...dependentEntries
-        ];
+        ].map((sub) => compactChangeLogEntryForStorage(sub));
         logged.workerReplayTargets = normalizeWorkerReplayTargets([
             ...(logged.workerReplayTargets ?? []),
             ...dependentTargets
@@ -19858,6 +19913,7 @@ export class PatchSyncEngine {
             0,
             this._changeLogApproxBytes - prevLoggedBytes + nextLoggedBytes
         );
+        this._trimChangeLogIfNeeded();
     }
     private _getHistoryReplayValue(
         entry: ChangeLogEntry,

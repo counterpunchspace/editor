@@ -1695,6 +1695,7 @@ export type FuzzWindowPrepOpenRequest = {
 
 export type FuzzWindowPrepResult = {
     openedSelected: string | null;
+    glyphRoomChanged: boolean;
     isIdle: boolean;
     unsettledLive: string[] | null;
     liveGlyphs: string[];
@@ -1728,6 +1729,7 @@ export async function runFuzzWindowPrep(
         }) => {
             const w = window as any;
             let openedSelected: string | null = null;
+            let glyphRoomChanged = false;
             if (openRequest) {
                 const canvas = w.glyphCanvas;
                 const editor = canvas.textRunEditor;
@@ -1753,6 +1755,7 @@ export async function runFuzzWindowPrep(
                         canvas.outlineEditor?.currentGlyphName !==
                             openRequest.name;
                     if (glyphChanged) {
+                        glyphRoomChanged = true;
                         const index = (editor.glyphNameBuffer ?? []).indexOf(
                             openRequest.name
                         );
@@ -1948,6 +1951,7 @@ export async function runFuzzWindowPrep(
             ];
             return {
                 openedSelected,
+                glyphRoomChanged,
                 isIdle,
                 unsettledLive,
                 liveGlyphs,

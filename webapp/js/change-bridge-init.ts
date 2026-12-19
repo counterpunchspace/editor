@@ -81,6 +81,7 @@ import {
     isStationKerningPath,
     joinPathWithGlyphSeparator,
     normalizeWorkerReplayTargets,
+    unpackReplayValue,
     type ChangeLogEntry,
     type HistoryStackItem,
     type HistoryUndoSurface,
@@ -956,7 +957,7 @@ function getEntryWidth(
     return null;
 }
 
-function collectLiveAdvanceDeltas(
+export function collectLiveAdvanceDeltas(
     entries: ChangeLogEntry[],
     visibleDrawingId?: string | null,
     visibleGlyphName?: string | null
@@ -991,8 +992,12 @@ function collectLiveAdvanceDeltas(
                 deriveDrawingId(pathSegments) !== targetDrawingId
             )
                 continue;
-            const oldValue = entry.replayOldValue ?? entry.oldValue;
-            const newValue = entry.replayNewValue ?? entry.newValue;
+            const oldValue = unpackReplayValue(
+                entry.replayOldValue ?? entry.oldValue
+            );
+            const newValue = unpackReplayValue(
+                entry.replayNewValue ?? entry.newValue
+            );
             const isUndo =
                 (entry.historyAction ?? outerEntry.historyAction) === 'undo';
             const allowScalarWidth = isWidthPath(pathSegments);
@@ -2770,13 +2775,65 @@ export function syncedEntriesTouchGlyphTopology(
 }
 
 /** Detect whether a committed entry changed the component graph of its glyph. */
-function changesComponentReferences(entry: ChangeLogEntry): boolean {
+export function changesComponentReferences(entry: ChangeLogEntry): boolean {
     const segments = getPathSegments(entry.path);
+    const getComponentRef = (value: unknown): string | null => {
+        if (!value || typeof value !== 'object' || Array.isArray(value))
+            return null;
+        const record = value as Record<string, unknown>;
+        if (typeof record.reference === 'string') return record.reference;
+        const nested = record.Component as Record<string, unknown> | undefined;
+        return typeof nested?.reference === 'string' ? nested.reference : null;
+    };
+    const collectComponentRefSet = (shapes: unknown): Set<string> => {
+        const refs = new Set<string>();
+        if (!Array.isArray(shapes)) return refs;
+        for (const shape of shapes) {
+            const ref = getComponentRef(shape);
+            if (ref !== null) refs.add(ref);
+        }
+        return refs;
+    };
+    const refSetsDiffer = (a: Set<string>, b: Set<string>): boolean => {
+        if (a.size !== b.size) return true;
+        for (const ref of a) {
+            if (!b.has(ref)) return true;
+        }
+        return false;
+    };
+    const oldVal = unpackReplayValue(entry.replayOldValue ?? entry.oldValue);
+    const newVal = unpackReplayValue(entry.replayNewValue ?? entry.newValue);
+    // 4-segment drawing snapshot: glyphs.<name>.layers.<id>
+    if (
+        segments.length === 4 &&
+        segments[0] === 'glyphs' &&
+        segments[2] === 'layers'
+    ) {
+        const oldShapes =
+            oldVal && typeof oldVal === 'object' && !Array.isArray(oldVal)
+                ? (oldVal as Record<string, unknown>).shapes
+                : undefined;
+        const newShapes =
+            newVal && typeof newVal === 'object' && !Array.isArray(newVal)
+                ? (newVal as Record<string, unknown>).shapes
+                : undefined;
+        return refSetsDiffer(
+            collectComponentRefSet(oldShapes),
+            collectComponentRefSet(newShapes)
+        );
+    }
     const shapeContainerIndex = segments.findIndex(
         (segment) => segment === 'shapes' || segment === DRAWING_SHAPE_DATA_KEY
     );
     if (shapeContainerIndex < 0) return false;
     const tail = segments.slice(shapeContainerIndex + 1);
+    // 5-segment shapes array replacement: glyphs.<name>.layers.<id>.shapes
+    if (tail.length === 0) {
+        return refSetsDiffer(
+            collectComponentRefSet(oldVal),
+            collectComponentRefSet(newVal)
+        );
+    }
     // e.g. shapes.<idx>.reference, shapes.<idx>.Component.reference,
     // or shapeDataById.<id>.reference
     if (
@@ -2789,20 +2846,7 @@ function changesComponentReferences(entry: ChangeLogEntry): boolean {
     )
         return true;
     if (tail.length !== 1) return false;
-    const hasDirectComponentReference = (value: unknown): boolean => {
-        if (!value || typeof value !== 'object' || Array.isArray(value))
-            return false;
-        const record = value as Record<string, unknown>;
-        return (
-            typeof record.reference === 'string' ||
-            typeof (record.Component as Record<string, unknown> | undefined)
-                ?.reference === 'string'
-        );
-    };
-    return (
-        hasDirectComponentReference(entry.replayOldValue ?? entry.oldValue) ||
-        hasDirectComponentReference(entry.replayNewValue ?? entry.newValue)
-    );
+    return getComponentRef(oldVal) !== null || getComponentRef(newVal) !== null;
 }
 
 /** Detect Font Info / model axis topology edits that require slider rebuild. */
@@ -3595,6 +3639,73 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                             outlineUnaffected: true,
                             ...(kerningOnly ? { kerningOnly: true } : undefined)
                         }
+                    })
+                );
+                return;
+            }
+        }
+        // PM-243: Drawing-content-only syncs on a live RustDoc-backed Font
+        // already patched babelfontData in place; invalidate layout caches on
+        // touched glyphs + component dependents without rebuilding
+        // Font.fromData (preserving wrapper identity & caches on undo/redo).
+        const liveDocHandle = getRustDocHandle(fm.currentFont.babelfontData);
+        if (
+            prevModel &&
+            liveDocHandle !== null &&
+            prevModel.docHandle === liveDocHandle &&
+            options?.syncedEntries?.length &&
+            !committedEntriesTouchAxes(options.syncedEntries) &&
+            !entriesTouchMasters(options.syncedEntries)
+        ) {
+            const flatEntries = flattenCommittedSemanticEntries(
+                options.syncedEntries
+            );
+            const isDrawingContentOnly =
+                flatEntries.length > 0 &&
+                flatEntries.every((entry) => {
+                    if (entry.glyphRenames?.length) return false;
+                    const p = entry.path ?? '';
+                    if (!p || isSidebearingKeyMetadataPath(p)) return false;
+                    const segs = getPathSegments(p);
+                    if (
+                        segs[0] !== 'glyphs' ||
+                        segs.length < 4 ||
+                        segs[2] !== 'layers' ||
+                        !segs[1]
+                    )
+                        return false;
+                    if (
+                        segs.length === 4 &&
+                        (entry.op === 'add' || entry.op === 'remove')
+                    )
+                        return false;
+                    return !changesComponentReferences(entry);
+                });
+            if (isDrawingContentOnly) {
+                const changedGlyphNames = collectChangedGlyphNamesFromEntries(
+                    options.syncedEntries
+                );
+                const dependentGlyphNames =
+                    typeof prevModel.collectComponentDependentGlyphs ===
+                    'function'
+                        ? prevModel.collectComponentDependentGlyphs(
+                              changedGlyphNames
+                          )
+                        : [];
+                const invalidateNames = new Set<string>([
+                    ...changedGlyphNames,
+                    ...dependentGlyphNames
+                ]);
+                for (const name of invalidateNames) {
+                    const glyph = prevModel.findGlyph(name);
+                    if (!glyph) continue;
+                    for (const d of glyph.drawings || []) {
+                        d.invalidateLayoutCache();
+                    }
+                }
+                window.dispatchEvent(
+                    new CustomEvent('fontModelSync', {
+                        detail: { drawingContentOnly: true }
                     })
                 );
                 return;

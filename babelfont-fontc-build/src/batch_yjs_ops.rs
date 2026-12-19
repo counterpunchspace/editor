@@ -172,7 +172,7 @@ fn base_glyph_packets(value: &JsValue) -> Result<Vec<(String, Vec<u8>)>, JsValue
         .collect()
 }
 
-fn encode_result(update: Vec<u8>, metadata: &BatchMetadata) -> Result<JsValue, JsValue> {
+fn encode_result(update: Vec<u8>, metadata: BatchMetadata) -> Result<JsValue, JsValue> {
     encode_result_packets(vec![(FONT_CORE_DOCUMENT_ID.to_string(), update)], metadata)
 }
 
@@ -182,31 +182,39 @@ fn set_js_prop(target: &Object, key: &str, value: &JsValue) -> Result<(), JsValu
 
 fn encode_result_packets(
     packets: Vec<(String, Vec<u8>)>,
-    metadata: &BatchMetadata,
+    metadata: BatchMetadata,
 ) -> Result<JsValue, JsValue> {
-    let metadata_json = metadata.to_json();
-    let first_update = packets
-        .first()
-        .map(|(_, bytes)| bytes.clone())
-        .unwrap_or_default();
+    // CW-247: Consume `packets` first, dropping each Rust `Vec<u8>` immediately after
+    // copying into JS and reusing the first JS `Uint8Array` for `result.update`; then
+    // stream `metadata` directly via `to_json_string_presized` (no intermediate `Value` DOM).
     let result = Object::new();
-    set_js_prop(&result, "update", &Uint8Array::from(first_update.as_slice()))?;
     let updates = JsArray::new();
-    for (document_id, bytes) in &packets {
+    let mut first_js_update: Option<Uint8Array> = None;
+    for (document_id, bytes) in packets {
+        let js_bytes = Uint8Array::from(bytes.as_slice());
+        drop(bytes);
+        if first_js_update.is_none() {
+            first_js_update = Some(js_bytes.clone());
+        }
         let packet = Object::new();
-        set_js_prop(&packet, "documentId", &JsValue::from_str(document_id))?;
-        set_js_prop(&packet, "update", &Uint8Array::from(bytes.as_slice()))?;
+        set_js_prop(&packet, "documentId", &JsValue::from_str(&document_id))?;
+        set_js_prop(&packet, "update", &js_bytes)?;
         updates.push(&packet);
     }
+    let first_update = first_js_update.unwrap_or_else(|| Uint8Array::new_with_length(0));
+    set_js_prop(&result, "update", &first_update)?;
     set_js_prop(&result, "updates", &updates)?;
-    set_js_prop(&result, "metadataJson", &JsValue::from_str(&metadata_json.to_string()))?;
+    let metadata_json_str = counterpunch_core::ydoc::to_json_string_presized(&metadata)
+        .map_err(|e| to_js_err(e.to_string()))?;
+    drop(metadata);
+    set_js_prop(&result, "metadataJson", &JsValue::from_str(&metadata_json_str))?;
     Ok(result.into())
 }
 
 fn encode_empty_batch(update: Vec<u8>) -> Result<JsValue, JsValue> {
     encode_result(
         update,
-        &BatchChangeRecorder::default().into_metadata(None, None, None),
+        BatchChangeRecorder::default().into_metadata(None, None, None),
     )
 }
 
@@ -248,7 +256,7 @@ fn edit_core_font_map(
 fn encode_batch_outcome(
     core_edits: &EditRecorder,
     glyph_packets: Option<Vec<(String, Vec<u8>)>>,
-    metadata: &BatchMetadata,
+    metadata: BatchMetadata,
 ) -> Result<JsValue, JsValue> {
     let core_update = core_edits.packet().map_err(to_js_err)?;
     match glyph_packets {
@@ -557,8 +565,8 @@ pub fn reinterpolate_master_layers_yjs(master_id: &str) -> Result<JsValue, JsVal
     let (core_clone, shard_packets, metadata) =
         reinterpolate_targets_yjs(&font, targets, "reinterpolate_master_layers_yjs")?;
     match (core_clone, shard_packets) {
-        (None, Some(packets)) => encode_result_packets(packets, &metadata),
-        (Some((_, edits)), None) => encode_batch_outcome(&edits, None, &metadata),
+        (None, Some(packets)) => encode_result_packets(packets, metadata),
+        (Some((_, edits)), None) => encode_batch_outcome(&edits, None, metadata),
         _ => unreachable!(),
     }
 }
@@ -590,7 +598,7 @@ fn build_reinterpolate_layer_batch(
 #[wasm_bindgen]
 pub fn reinterpolate_layer_yjs(glyph_name: &str, layer_id: &str) -> Result<JsValue, JsValue> {
     let (document_id, update, metadata) = build_reinterpolate_layer_batch(glyph_name, layer_id)?;
-    encode_result_packets(vec![(document_id, update)], &metadata)
+    encode_result_packets(vec![(document_id, update)], metadata)
 }
 
 fn stored_stations<T: ReadTxn>(txn: &T) -> Result<Vec<JsonValue>, JsValue> {
@@ -755,7 +763,7 @@ pub fn add_master_with_interpolated_layers_yjs(master_json: &str) -> Result<JsVa
     };
 
     let metadata = recorder.into_metadata(masters_op, axes_operation, None);
-    encode_batch_outcome(&edits, glyph_packets, &metadata)
+    encode_batch_outcome(&edits, glyph_packets, metadata)
 }
 
 #[wasm_bindgen]
@@ -843,7 +851,7 @@ pub fn refine_layer_snapshots_yjs(
     };
 
     let metadata = recorder.into_metadata(None, None, None);
-    encode_batch_outcome(&edits, encoded_glyph_updates, &metadata)
+    encode_batch_outcome(&edits, encoded_glyph_updates, metadata)
 }
 
 #[wasm_bindgen]
@@ -951,7 +959,7 @@ pub fn remove_masters_yjs(master_ids_json: &str) -> Result<JsValue, JsValue> {
         None,
         None,
     );
-    encode_batch_outcome(&edits, glyph_packets, &metadata)
+    encode_batch_outcome(&edits, glyph_packets, metadata)
 }
 
 /// Adds an axis and copies existing masters along it in one batch: one core
@@ -1058,7 +1066,7 @@ pub fn add_axis_with_master_copies_yjs(plan_json: &str) -> Result<JsValue, JsVal
             new_value: instances,
         }),
     );
-    encode_batch_outcome(&edits, glyph_packets, &metadata)
+    encode_batch_outcome(&edits, glyph_packets, metadata)
 }
 
 #[cfg(test)]

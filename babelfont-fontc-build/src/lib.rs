@@ -3188,6 +3188,9 @@ pub fn sync_shared_font_on_worker(
             invalidate_feature_and_closure_caches();
             layout_closure_cleared = true;
         } else if subset_cleared || (!subset_cache_was_warm && !header_topology_unchanged) {
+            // CW-244: Invalidate cached pruned FEA whenever subset topology or `exported` flags change.
+            *lock_unpoisoned(&SUBSET_PRUNED_FEATURES_CACHE) = None;
+            SUBSET_FEATURES_EPOCH.fetch_add(1, Ordering::Relaxed);
             clear_layout_closure_caches();
             layout_closure_cleared = true;
         } else {
@@ -15076,14 +15079,27 @@ fn font_to_glyphs_string(
         .map_err(|e| JsValue::from_str(&format!("Failed to serialize Glyphs file: {}", e)))
 }
 
+/// CW-249: In unified mode, clear derived/debug caches before rebuilding the full
+/// `babelfont::Font` for source export so peak WASM memory doesn't stack compile caches
+/// with the materialized export font.
+fn get_font_for_source_save() -> Result<Arc<babelfont::Font>, JsValue> {
+    if crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.load(Ordering::Relaxed) {
+        clear_derived_font_caches(false);
+        lock_unpoisoned(&DEBUG_FONT_BYTES_CACHE).clear();
+    }
+    get_or_rebuild_font_cache()
+}
+
 /// Serialize a babelfont JSON string as a Glyphs 3 source file.
 ///
 /// Input: a babelfont JSON string (as produced by `open_font_file`).
 /// Output: the textual contents of a `.glyphs` file.
 #[wasm_bindgen]
-pub fn save_font_as_glyphs(babelfont_json: &str) -> Result<String, JsValue> {
-    let font: babelfont::Font = serde_json::from_str(babelfont_json)
+pub fn save_font_as_glyphs(babelfont_json: String) -> Result<String, JsValue> {
+    let font: babelfont::Font = serde_json::from_str(&babelfont_json)
         .map_err(|e| JsValue::from_str(&format!("Failed to parse babelfont JSON: {}", e)))?;
+    // CW-249: Free raw JSON string immediately after parsing.
+    drop(babelfont_json);
     font_to_glyphs_string(std::borrow::Cow::Owned(font), None)
 }
 
@@ -15093,16 +15109,30 @@ const GLYPHS_SAVE_FORMAT_VERSION_KEY: &str = "com.schriftgestalt.Glyphs.saveForm
 /// source file (zero JS→Rust monolithic JSON round-trip).
 #[wasm_bindgen]
 pub fn save_cached_font_as_glyphs() -> Result<String, JsValue> {
-    let font = get_or_rebuild_font_cache()?;
-    font_to_glyphs_string(std::borrow::Cow::Borrowed(&*font), None)
+    let font_arc;
+    let font_cow = match Arc::try_unwrap(get_font_for_source_save()?) {
+        Ok(owned) => std::borrow::Cow::Owned(owned),
+        Err(arc) => {
+            font_arc = arc;
+            std::borrow::Cow::Borrowed(font_arc.as_ref())
+        }
+    };
+    font_to_glyphs_string(font_cow, None)
 }
 
 /// Serialize the worker's complete cached `FONT_CACHE` as a Glyphs source file
 /// in the requested format version (`3` or `4`), without mutating `FONT_CACHE`.
 #[wasm_bindgen]
 pub fn save_cached_font_as_glyphs_with_version(version: u8) -> Result<String, JsValue> {
-    let font = get_or_rebuild_font_cache()?;
-    font_to_glyphs_string(std::borrow::Cow::Borrowed(&*font), Some(version))
+    let font_arc;
+    let font_cow = match Arc::try_unwrap(get_font_for_source_save()?) {
+        Ok(owned) => std::borrow::Cow::Owned(owned),
+        Err(arc) => {
+            font_arc = arc;
+            std::borrow::Cow::Borrowed(font_arc.as_ref())
+        }
+    };
+    font_to_glyphs_string(font_cow, Some(version))
 }
 
 /// CW-150: Zero-materialize serializer for `SharedUnifiedFont` matching `babelfont::Font`'s
@@ -15461,11 +15491,13 @@ fn save_font_source_entries_for_font(
 #[wasm_bindgen]
 pub fn save_font_source_entries(
     format: &str,
-    babelfont_json: &str,
+    babelfont_json: String,
     request_json: &str,
 ) -> Result<String, JsValue> {
-    let font: babelfont::Font = serde_json::from_str(babelfont_json)
+    let font: babelfont::Font = serde_json::from_str(&babelfont_json)
         .map_err(|e| JsValue::from_str(&format!("Failed to parse babelfont JSON: {}", e)))?;
+    // CW-249: Free raw JSON string immediately after parsing.
+    drop(babelfont_json);
     save_font_source_entries_for_font(format, std::borrow::Cow::Owned(font), request_json)
 }
 
@@ -15476,8 +15508,15 @@ pub fn save_cached_font_source_entries(
     format: &str,
     request_json: &str,
 ) -> Result<String, JsValue> {
-    let font = get_or_rebuild_font_cache()?;
-    save_font_source_entries_for_font(format, std::borrow::Cow::Borrowed(&*font), request_json)
+    let font_arc;
+    let font_cow = match Arc::try_unwrap(get_font_for_source_save()?) {
+        Ok(owned) => std::borrow::Cow::Owned(owned),
+        Err(arc) => {
+            font_arc = arc;
+            std::borrow::Cow::Borrowed(font_arc.as_ref())
+        }
+    };
+    save_font_source_entries_for_font(format, font_cow, request_json)
 }
 
 /// The glyphs that changed `.glif` files of a UFO belong to, with every
@@ -36309,6 +36348,57 @@ mod tests {
         assert!(
             matches!(outcome, FastPatchFromSubsetCacheOutcome::SubsetCacheCold),
             "CW-227: cold SUBSET_FONT_CACHE must return SubsetCacheCold when !dont_use_production_names"
+        );
+    }
+
+    #[test]
+    fn cw244_exported_toggle_in_sync_shared_font_clears_pruned_features_cache() {
+        clear_font_cache();
+        let prev_unified = crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE
+            .swap(true, Ordering::Relaxed);
+        let mut font = babelfont::Font::new();
+        font.upm = 1000;
+        let mut m = babelfont::Master::new("Regular", "M1", Default::default());
+        m.metrics.insert(babelfont::MetricType::Ascender, 800);
+        m.metrics.insert(babelfont::MetricType::Descender, -200);
+        font.masters.push(m);
+        let mut g = babelfont::Glyph::new("a");
+        g.exported = true;
+        let mut l = babelfont::Layer::new(500.0);
+        l.id = Some("M1".to_string());
+        l.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        g.layers.push(l);
+        font.glyphs.push(g);
+        let shared = Arc::new(counterpunch_core::layer::SharedUnifiedFont::from_font(font));
+        crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::clone(&shared)));
+        let epoch_before = SUBSET_FEATURES_EPOCH.load(Ordering::Relaxed);
+        *lock_unpoisoned(&SUBSET_PRUNED_FEATURES_CACHE) = Some((
+            "a".to_string(),
+            epoch_before,
+            vec!["a".to_string()],
+            Arc::new(babelfont::Features::default()),
+        ));
+        // Toggle `exported` on `a` while SUBSET_FONT_CACHE is cold.
+        let mut updated = (*shared.glyphs[0]).clone();
+        updated.exported = false;
+        let mut next_shared = (*shared).clone();
+        next_shared.glyphs[0] = Arc::new(updated);
+        crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(next_shared)));
+
+        let res = sync_shared_font_on_worker(r#"["a"]"#, false, None, None, None).expect("sync ok");
+        let pruned_after_is_none = lock_unpoisoned(&SUBSET_PRUNED_FEATURES_CACHE).is_none();
+        let epoch_after = SUBSET_FEATURES_EPOCH.load(Ordering::Relaxed);
+        crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.store(prev_unified, Ordering::Relaxed);
+        clear_font_cache();
+
+        assert!(res.contains(r#""layoutClosureCleared":true"#), "res={res}");
+        assert!(
+            pruned_after_is_none,
+            "CW-244: SUBSET_PRUNED_FEATURES_CACHE must be cleared when exported toggles"
+        );
+        assert!(
+            epoch_after > epoch_before,
+            "CW-244: SUBSET_FEATURES_EPOCH must advance when exported toggles"
         );
     }
 }

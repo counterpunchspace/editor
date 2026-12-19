@@ -756,6 +756,23 @@ fn merge_entries_into_fs_obj(
     }
 }
 
+fn merge_backed_fs_into_target_obj(
+    target: &mut serde_json::Map<String, serde_json::Value>,
+    yrs_handle: u32,
+    drawing_id: Option<&str>,
+) {
+    let extra = read_backed_non_compile_entries(yrs_handle, drawing_id);
+    if extra.is_empty() {
+        return;
+    }
+    let fs_val = target
+        .entry("format_specific".to_string())
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    if let Some(fs_obj) = fs_val.as_object_mut() {
+        merge_entries_into_fs_obj(fs_obj, extra);
+    }
+}
+
 fn merge_backed_fs_into_layer_obj(
     layer_obj: &mut serde_json::Map<String, serde_json::Value>,
     entry: &YrsFsBackingEntry,
@@ -770,16 +787,7 @@ fn merge_backed_fs_into_layer_obj(
     if !entry.is_layer_backed(&did) {
         return;
     }
-    let extra = read_backed_non_compile_entries(entry.yrs_handle, Some(&did));
-    if extra.is_empty() {
-        return;
-    }
-    let fs_val = layer_obj
-        .entry("format_specific".to_string())
-        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-    if let Some(fs_obj) = fs_val.as_object_mut() {
-        merge_entries_into_fs_obj(fs_obj, extra);
-    }
+    merge_backed_fs_into_target_obj(layer_obj, entry.yrs_handle, Some(&did));
 }
 
 fn merge_backed_fs_into_glyph_obj(
@@ -787,15 +795,7 @@ fn merge_backed_fs_into_glyph_obj(
     entry: &YrsFsBackingEntry,
 ) {
     if entry.glyph_backed {
-        let extra = read_backed_non_compile_entries(entry.yrs_handle, None);
-        if !extra.is_empty() {
-            let fs_val = glyph_obj
-                .entry("format_specific".to_string())
-                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-            if let Some(fs_obj) = fs_val.as_object_mut() {
-                merge_entries_into_fs_obj(fs_obj, extra);
-            }
-        }
+        merge_backed_fs_into_target_obj(glyph_obj, entry.yrs_handle, None);
     }
     if let Some(serde_json::Value::Array(layers)) = glyph_obj.get_mut("layers") {
         for layer in layers.iter_mut() {
@@ -804,6 +804,40 @@ fn merge_backed_fs_into_glyph_obj(
             }
         }
     }
+}
+
+/// CW-250: Parse `raw`, apply `f`, and re-serialize via `to_json_string_presized`
+/// only when `f` returns `true`.
+fn rewrite_json_value(
+    raw: &str,
+    f: impl FnOnce(&mut serde_json::Value) -> bool,
+) -> Result<Option<String>, String> {
+    let mut val: serde_json::Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+    if !f(&mut val) {
+        return Ok(None);
+    }
+    counterpunch_core::ydoc::to_json_string_presized(&val)
+        .map(Some)
+        .map_err(|e| e.to_string())
+}
+
+/// CW-250: Read backed non-compile `format_specific` keys for a single glyph or layer
+/// and merge them into `DOC_STORE[doc_handle]`. Returns `true` if anything was merged.
+fn materialize_single_backed_fs(
+    doc_handle: u32,
+    gi: usize,
+    layer_idx: Option<usize>,
+    yrs_handle: u32,
+    drawing_id: Option<&str>,
+) -> bool {
+    let extra = read_backed_non_compile_entries(yrs_handle, drawing_id);
+    if extra.is_empty() {
+        return false;
+    }
+    let _ = with_doc_mut(doc_handle, |doc| {
+        doc.merge_non_compile_format_specific(gi, layer_idx, extra);
+    });
+    true
 }
 
 /// CW-229 / CW-235: Extract `(layer_idx, drawing_id)` pairs from a `GlyphSlot`
@@ -834,8 +868,8 @@ fn slot_layer_ids(slot: &counterpunch_core::doc_store::GlyphSlot) -> Vec<(usize,
     }
 }
 
-/// CW-229 / CW-235: Materialize all backed non-compile glyph & layer `format_specific` keys
-/// for `(doc_handle, gname)` from `YRS_DOC_ARENA[entry.yrs_handle]` into `DOC_STORE`
+/// CW-229 / CW-235 / CW-250: Materialize all backed non-compile glyph & layer `format_specific`
+/// keys for `(doc_handle, gname)` from `YRS_DOC_ARENA[entry.yrs_handle]` into `DOC_STORE`
 /// if `gname` still exists in `DOC_STORE[doc_handle]`. Returns `Some(glyph_idx)` when
 /// anything was materialized.
 fn materialize_backing_entry_into_doc(
@@ -843,51 +877,60 @@ fn materialize_backing_entry_into_doc(
     gname: &str,
     entry: &YrsFsBackingEntry,
 ) -> Option<usize> {
-    let target: Option<(usize, Vec<(usize, String)>)> = with_doc(doc_handle, |doc| {
-        let gi = *doc.glyph_index.get(gname)?;
-        let layer_ids = doc.glyphs.get(gi).map(slot_layer_ids).unwrap_or_default();
-        Some((gi, layer_ids))
-    })
-    .flatten();
-    let (gi, layer_ids) = target?;
+    let gi = with_doc(doc_handle, |doc| doc.glyph_index.get(gname).copied()).flatten()?;
     let mut materialized = false;
     if entry.glyph_backed {
-        let extra = read_backed_non_compile_entries(entry.yrs_handle, None);
-        if !extra.is_empty() {
-            let _ = with_doc_mut(doc_handle, |doc| {
-                doc.merge_non_compile_format_specific(gi, None, extra);
-            });
-            materialized = true;
-        }
+        materialized |=
+            materialize_single_backed_fs(doc_handle, gi, None, entry.yrs_handle, None);
     }
-    for (li, lid) in layer_ids {
-        if entry.is_layer_backed(&lid) {
-            let extra = read_backed_non_compile_entries(entry.yrs_handle, Some(&lid));
-            if !extra.is_empty() {
-                let _ = with_doc_mut(doc_handle, |doc| {
-                    doc.merge_non_compile_format_specific(gi, Some(li), extra);
-                });
-                materialized = true;
-            }
-        }
-    }
+    materialized |= materialize_backed_layers_into_doc(doc_handle, gi, entry);
     materialized.then_some(gi)
 }
 
-/// CW-232: Materialize only backed layer `format_specific` keys for `(doc_handle, gi)`.
-fn materialize_backed_layers_into_doc(doc_handle: u32, gi: usize, entry: &YrsFsBackingEntry) {
+/// CW-232 / CW-250: Materialize only backed layer `format_specific` keys for `(doc_handle, gi)`.
+fn materialize_backed_layers_into_doc(
+    doc_handle: u32,
+    gi: usize,
+    entry: &YrsFsBackingEntry,
+) -> bool {
     let layer_ids: Vec<(usize, String)> = with_doc(doc_handle, |doc| {
         doc.glyphs.get(gi).map(slot_layer_ids).unwrap_or_default()
     })
     .unwrap_or_default();
+    let mut materialized = false;
     for (li, lid) in layer_ids {
         if entry.is_layer_backed(&lid) {
-            let extra = read_backed_non_compile_entries(entry.yrs_handle, Some(&lid));
-            if !extra.is_empty() {
-                let _ = with_doc_mut(doc_handle, |doc| {
-                    doc.merge_non_compile_format_specific(gi, Some(li), extra);
-                });
-            }
+            materialized |= materialize_single_backed_fs(
+                doc_handle,
+                gi,
+                Some(li),
+                entry.yrs_handle,
+                Some(&lid),
+            );
+        }
+    }
+    materialized
+}
+
+/// CW-243: Republish updated `Arc<babelfont::Glyph>`s from `DOC_STORE[doc_handle]` into
+/// `SHARED_ACTIVE_FONT` in unified mode (non-nested borrow discipline).
+fn republish_doc_glyphs_to_shared_active_font(doc_handle: u32, glyph_indices: &[usize]) {
+    if glyph_indices.is_empty()
+        || !SHARED_MEMORY_UNIFIED_MODE.load(Ordering::Relaxed)
+        || SHARED_ACTIVE_FONT.load().is_none()
+    {
+        return;
+    }
+    let arcs_and_rev: Option<(Vec<Arc<babelfont::Glyph>>, u64)> = with_doc(doc_handle, |doc| {
+        let arcs = glyph_indices
+            .iter()
+            .filter_map(|&gi| doc.glyphs.get(gi)?.to_babelfont_glyph_arc())
+            .collect();
+        (arcs, doc.revision)
+    });
+    if let Some((arcs, rev)) = arcs_and_rev {
+        if !arcs.is_empty() {
+            merge_glyph_arcs_into_shared_active_font(&arcs, false, rev);
         }
     }
 }
@@ -926,20 +969,7 @@ pub fn doc_materialize_yrs_fs_backing(doc_handle: u32) -> bool {
     if updated_indices.is_empty() {
         return false;
     }
-    if SHARED_MEMORY_UNIFIED_MODE.load(Ordering::Relaxed) && SHARED_ACTIVE_FONT.load().is_some() {
-        let arcs_and_rev: Option<(Vec<Arc<babelfont::Glyph>>, u64)> = with_doc(doc_handle, |doc| {
-            let arcs = updated_indices
-                .iter()
-                .filter_map(|&gi| doc.glyphs.get(gi)?.to_babelfont_glyph_arc())
-                .collect();
-            (arcs, doc.revision)
-        });
-        if let Some((arcs, rev)) = arcs_and_rev {
-            if !arcs.is_empty() {
-                merge_glyph_arcs_into_shared_active_font(&arcs, false, rev);
-            }
-        }
-    }
+    republish_doc_glyphs_to_shared_active_font(doc_handle, &updated_indices);
     true
 }
 
@@ -1035,10 +1065,7 @@ fn prepare_yrs_fs_backing_for_mutation(
                         return;
                     }
                     if !(sub.is_empty() && is_whole_replace_or_delete) {
-                        let extra = read_backed_non_compile_entries(entry.yrs_handle, None);
-                        let _ = with_doc_mut(doc_handle, |doc| {
-                            doc.merge_non_compile_format_specific(*gi, None, extra);
-                        });
+                        materialize_single_backed_fs(doc_handle, *gi, None, entry.yrs_handle, None);
                     }
                     mutate_yrs_fs_backing_entry(doc_handle, &gname, |e| {
                         e.glyph_backed = false;
@@ -1071,11 +1098,13 @@ fn prepare_yrs_fs_backing_for_mutation(
                     // the old id; materialize and detach it first.
                     if let Some(lid) = did {
                         if entry.is_layer_backed(&lid) {
-                            let extra =
-                                read_backed_non_compile_entries(entry.yrs_handle, Some(&lid));
-                            let _ = with_doc_mut(doc_handle, |doc| {
-                                doc.merge_non_compile_format_specific(*gi, Some(*li), extra);
-                            });
+                            materialize_single_backed_fs(
+                                doc_handle,
+                                *gi,
+                                Some(*li),
+                                entry.yrs_handle,
+                                Some(&lid),
+                            );
                             mutate_yrs_fs_backing_entry(doc_handle, &gname, |e| {
                                 e.detach_layer(&lid);
                             });
@@ -1092,10 +1121,13 @@ fn prepare_yrs_fs_backing_for_mutation(
                         return;
                     }
                     if !(sub.is_empty() && is_whole_replace_or_delete) {
-                        let extra = read_backed_non_compile_entries(entry.yrs_handle, Some(&lid));
-                        let _ = with_doc_mut(doc_handle, |doc| {
-                            doc.merge_non_compile_format_specific(*gi, Some(*li), extra);
-                        });
+                        materialize_single_backed_fs(
+                            doc_handle,
+                            *gi,
+                            Some(*li),
+                            entry.yrs_handle,
+                            Some(&lid),
+                        );
                     }
                     mutate_yrs_fs_backing_entry(doc_handle, &gname, |e| {
                         e.detach_layer(&lid);
@@ -1134,30 +1166,40 @@ pub fn doc_close(handle: u32) -> bool {
 }
 
 fn doc_to_json_str(handle: u32) -> Result<String, String> {
-    let raw = with_doc(handle, |doc| doc.to_json_string())
-        .unwrap_or_else(|| Err(format!("DocHandle {handle} not found")))?;
     if !doc_has_any_yrs_fs_backing(handle) {
-        return Ok(raw);
+        return with_doc(handle, |doc| doc.to_json_string())
+            .unwrap_or_else(|| Err(format!("DocHandle {handle} not found")));
     }
-    let mut root: serde_json::Value =
-        serde_json::from_str(&raw).map_err(|e| format!("doc_to_json parse: {e}"))?;
-    drop(raw);
-    if let Some(serde_json::Value::Array(glyphs)) = root.get_mut("glyphs") {
-        for g in glyphs.iter_mut() {
-            if let Some(gobj) = g.as_object_mut() {
-                if let Some(gname) = gobj
-                    .get("name")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_string)
-                {
-                    if let Some(entry) = yrs_fs_backing_entry(handle, &gname) {
-                        merge_backed_fs_into_glyph_obj(gobj, &entry);
-                    }
-                }
-            }
+    // CW-248: Stream `RustDoc` directly with per-glyph overrides ONLY for backed glyphs
+    // (preserving non-nested borrow discipline: YRS_FS_BACKING -> DOC_STORE -> YRS_DOC_ARENA -> DOC_STORE).
+    let backed_entries: Vec<(String, YrsFsBackingEntry)> = YRS_FS_BACKING.with(|cell| {
+        cell.borrow()
+            .iter()
+            .filter(|((dh, _), _)| *dh == handle)
+            .map(|((_, gname), entry)| (gname.clone(), entry.clone()))
+            .collect()
+    });
+    let backed_glyphs: Vec<(usize, serde_json::Value, YrsFsBackingEntry)> = with_doc(handle, |doc| {
+        backed_entries
+            .into_iter()
+            .filter_map(|(gname, entry)| {
+                let &gi = doc.glyph_index.get(gname.as_str())?;
+                let slot = doc.glyphs.get(gi)?;
+                Some((gi, slot.to_value(), entry))
+            })
+            .collect()
+    })
+    .ok_or_else(|| format!("DocHandle {handle} not found"))?;
+    let mut overrides: HashMap<usize, serde_json::Value> =
+        HashMap::with_capacity(backed_glyphs.len());
+    for (gi, mut gval, entry) in backed_glyphs {
+        if let Some(gobj) = gval.as_object_mut() {
+            merge_backed_fs_into_glyph_obj(gobj, &entry);
         }
+        overrides.insert(gi, gval);
     }
-    counterpunch_core::ydoc::to_json_string_presized(&root).map_err(|e| e.to_string())
+    with_doc(handle, |doc| doc.to_json_string_with_glyph_overrides(&overrides))
+        .unwrap_or_else(|| Err(format!("DocHandle {handle} not found")))
 }
 
 #[wasm_bindgen]
@@ -1197,10 +1239,11 @@ fn doc_get_path_json_str(handle: u32, segs: &[PathSeg]) -> Result<String, String
     }
     match segs {
         [PathSeg::Key(g)] if g == "glyphs" && !raw.is_empty() => {
-            // CW-234: Merge backed `format_specific` keys into each glyph in `["glyphs"]`.
-            let mut val: serde_json::Value =
-                serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-            if let Some(glyphs) = val.as_array_mut() {
+            // CW-234 / CW-250: Merge backed `format_specific` keys into each glyph in `["glyphs"]`.
+            if let Some(out) = rewrite_json_value(&raw, |val| {
+                let Some(glyphs) = val.as_array_mut() else {
+                    return false;
+                };
                 for g_val in glyphs.iter_mut() {
                     if let Some(gobj) = g_val.as_object_mut() {
                         if let Some(gname) = gobj
@@ -1214,19 +1257,22 @@ fn doc_get_path_json_str(handle: u32, segs: &[PathSeg]) -> Result<String, String
                         }
                     }
                 }
-                return counterpunch_core::ydoc::to_json_string_presized(&val)
-                    .map_err(|e| e.to_string());
+                true
+            })? {
+                return Ok(out);
             }
         }
         [PathSeg::Key(g), PathSeg::Index(gi)] if g == "glyphs" && !raw.is_empty() => {
             if let Some((gname, _)) = doc_glyph_and_layer_identity(handle, *gi, None) {
                 if let Some(entry) = yrs_fs_backing_entry(handle, &gname) {
-                    let mut val: serde_json::Value =
-                        serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-                    if let Some(gobj) = val.as_object_mut() {
+                    if let Some(out) = rewrite_json_value(&raw, |val| {
+                        let Some(gobj) = val.as_object_mut() else {
+                            return false;
+                        };
                         merge_backed_fs_into_glyph_obj(gobj, &entry);
-                        return counterpunch_core::ydoc::to_json_string_presized(&val)
-                            .map_err(|e| e.to_string());
+                        true
+                    })? {
+                        return Ok(out);
                     }
                 }
             }
@@ -1234,19 +1280,21 @@ fn doc_get_path_json_str(handle: u32, segs: &[PathSeg]) -> Result<String, String
         [PathSeg::Key(g), PathSeg::Index(gi), PathSeg::Key(ls)]
             if g == "glyphs" && ls == "layers" && !raw.is_empty() =>
         {
-            // CW-234: Merge backed `format_specific` keys into each layer in `["glyphs", gi, "layers"]`.
+            // CW-234 / CW-250: Merge backed `format_specific` keys into each layer in `["glyphs", gi, "layers"]`.
             if let Some((gname, _)) = doc_glyph_and_layer_identity(handle, *gi, None) {
                 if let Some(entry) = yrs_fs_backing_entry(handle, &gname) {
-                    let mut val: serde_json::Value =
-                        serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-                    if let Some(layers) = val.as_array_mut() {
+                    if let Some(out) = rewrite_json_value(&raw, |val| {
+                        let Some(layers) = val.as_array_mut() else {
+                            return false;
+                        };
                         for layer in layers.iter_mut() {
                             if let Some(lobj) = layer.as_object_mut() {
                                 merge_backed_fs_into_layer_obj(lobj, &entry);
                             }
                         }
-                        return counterpunch_core::ydoc::to_json_string_presized(&val)
-                            .map_err(|e| e.to_string());
+                        true
+                    })? {
+                        return Ok(out);
                     }
                 }
             }
@@ -1256,12 +1304,14 @@ fn doc_get_path_json_str(handle: u32, segs: &[PathSeg]) -> Result<String, String
         {
             if let Some((gname, _)) = doc_glyph_and_layer_identity(handle, *gi, Some(*li)) {
                 if let Some(entry) = yrs_fs_backing_entry(handle, &gname) {
-                    let mut val: serde_json::Value =
-                        serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-                    if let Some(lobj) = val.as_object_mut() {
+                    if let Some(out) = rewrite_json_value(&raw, |val| {
+                        let Some(lobj) = val.as_object_mut() else {
+                            return false;
+                        };
                         merge_backed_fs_into_layer_obj(lobj, &entry);
-                        return counterpunch_core::ydoc::to_json_string_presized(&val)
-                            .map_err(|e| e.to_string());
+                        true
+                    })? {
+                        return Ok(out);
                     }
                 }
             }
@@ -1302,6 +1352,18 @@ pub fn doc_set_path_json(handle: u32, path_json: &str, value_json: String) -> Re
     // CW-100: Drop raw JSON string immediately before mutating DOC_STORE.
     drop(value_json);
     prepare_yrs_fs_backing_for_mutation(handle, &segs, true);
+    // CW-245: On glyph rename, also evict any stale backing entry keyed under the new name.
+    if let [PathSeg::Key(g), PathSeg::Index(_), PathSeg::Key(k)] = segs.as_slice() {
+        if g == "glyphs" && k == "name" {
+            if let Some(new_name) = val.as_str() {
+                if doc_has_any_yrs_fs_backing(handle) {
+                    YRS_FS_BACKING.with(|cell| {
+                        cell.borrow_mut().remove(&(handle, new_name.to_string()));
+                    });
+                }
+            }
+        }
+    }
     with_doc_mut_result(handle, || false, |doc| Ok(doc.set_path(&segs, val)))
 }
 
@@ -1312,13 +1374,47 @@ pub fn doc_delete_path(handle: u32, path_json: &str) -> Result<bool, JsValue> {
     with_doc_mut_result(handle, || false, |doc| Ok(doc.delete_path(&segs)))
 }
 
-/// CW-100 / CW-104: Reorder/filter `doc.glyphs` in place by moving kept slots by value
+/// CW-100 / CW-104 / CW-245: Reorder/filter `doc.glyphs` in place by moving kept slots by value
 /// and dropping removed slots without JSON serialization.
 /// Returns `0` (invalid), `1` (unchanged / identity), or `2` (mutated).
 #[wasm_bindgen]
 pub fn doc_reorder_glyphs(handle: u32, keep_indices: &[u32]) -> u8 {
     let indices: Vec<usize> = keep_indices.iter().map(|&i| i as usize).collect();
-    with_doc_mut_result(handle, || 0u8, |doc| Ok(doc.reorder_glyphs(&indices))).unwrap_or(0)
+    let has_backing = doc_has_any_yrs_fs_backing(handle);
+    let (status, dropped_names) = with_doc_mut_result(
+        handle,
+        || (0u8, Vec::new()),
+        |doc| {
+            let prev_names: Vec<String> = if has_backing {
+                doc.glyphs
+                    .iter()
+                    .filter_map(|slot| slot.name().map(str::to_string))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let status = doc.reorder_glyphs(&indices);
+            let dropped = if has_backing && status == 2 {
+                prev_names
+                    .into_iter()
+                    .filter(|name| !doc.glyph_index.contains_key(name.as_str()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            Ok((status, dropped))
+        },
+    )
+    .unwrap_or((0, Vec::new()));
+    if !dropped_names.is_empty() {
+        YRS_FS_BACKING.with(|cell| {
+            let mut map = cell.borrow_mut();
+            for name in dropped_names {
+                map.remove(&(handle, name));
+            }
+        });
+    }
+    status
 }
 
 /// CW-106 / CW-149: Clear `layer.format_specific` on every layer of `glyph_idx`
@@ -3602,10 +3698,19 @@ pub fn yrs_doc_destroy(handle: u32) -> bool {
         }
         // CW-237: Free the `yrs::Doc` BEFORE merging into `DOC_STORE`.
         drop(yrs_entry);
+        let mut updated_by_doc: HashMap<u32, Vec<usize>> = HashMap::new();
         for (doc_handle, gi, li, extra) in pending_merges {
             let _ = with_doc_mut(doc_handle, |doc| {
                 doc.merge_non_compile_format_specific(gi, li, extra);
             });
+            let indices = updated_by_doc.entry(doc_handle).or_default();
+            if !indices.contains(&gi) {
+                indices.push(gi);
+            }
+        }
+        // CW-243: Republish materialized `Arc<Glyph>`s into `SHARED_ACTIVE_FONT` in unified mode.
+        for (doc_handle, indices) in updated_by_doc {
+            republish_doc_glyphs_to_shared_active_font(doc_handle, &indices);
         }
     } else {
         drop(yrs_entry);
@@ -5891,5 +5996,121 @@ mod ct4_yrs_ref_tests {
         assert!(!doc_has_yrs_fs_backing(doc_h3));
         assert!(doc_get_str_inner(doc_h3, &p_k0).is_none());
         assert!(doc_close(doc_h3));
+    }
+
+    #[test]
+    fn cw243_245_248_destroy_republishes_shared_reorder_and_rename_evict_and_stream_to_json() {
+        let prev_unified = SHARED_MEMORY_UNIFIED_MODE.swap(true, Ordering::Relaxed);
+        let prev_shared = SHARED_ACTIVE_FONT.swap(None);
+
+        let make_two_glyph_doc = || {
+            let font_json = serde_json::json!({
+                "upm": 1000,
+                "masters": [{"id": "M1", "name": {"dflt": "Regular"}, "location": {}}],
+                "glyphs": [
+                    {
+                        "name": "a",
+                        "category": "Base",
+                        "exported": true,
+                        "layers": [{
+                            "id": "M1",
+                            "width": 500.0,
+                            "master": {"type": "DefaultForMaster", "master": "M1"},
+                            "shapes": []
+                        }]
+                    },
+                    {
+                        "name": "b",
+                        "category": "Base",
+                        "exported": true,
+                        "layers": [{
+                            "id": "M1",
+                            "width": 600.0,
+                            "master": {"type": "DefaultForMaster", "master": "M1"},
+                            "shapes": []
+                        }]
+                    }
+                ]
+            });
+            let doc_handle = doc_open_json(font_json.to_string()).expect("open doc");
+            let yrs_handle = yrs_doc_create(Some(999.0), false);
+            with_yrs_doc_str(yrs_handle, |ydoc| {
+                let gmap = ydoc.get_or_insert_map("glyph");
+                let mut txn = ydoc.transact_mut();
+                gmap.insert(&mut txn, "name", "a");
+                gmap.insert(&mut txn, "category", "Base");
+                gmap.insert(&mut txn, "exported", true);
+                let layers_map = gmap.insert(&mut txn, "layers", yrs::MapPrelim::<yrs::Any>::new());
+                let _order = gmap.insert(&mut txn, "layerOrder", yrs::ArrayPrelim::from(vec!["M1"]));
+                let m1_map = layers_map.insert(&mut txn, "M1", yrs::MapPrelim::<yrs::Any>::new());
+                m1_map.insert(&mut txn, "id", "M1");
+                m1_map.insert(&mut txn, "width", 500.0);
+                let mref = m1_map.insert(&mut txn, "master", yrs::MapPrelim::<yrs::Any>::new());
+                mref.insert(&mut txn, "type", "DefaultForMaster");
+                mref.insert(&mut txn, "master", "M1");
+                let fs_map = m1_map.insert(
+                    &mut txn,
+                    "format_specific",
+                    yrs::MapPrelim::<yrs::Any>::new(),
+                );
+                for i in 0..=counterpunch_core::ydoc_read::YRS_FS_BACKING_MIN_KEYS {
+                    fs_map.insert(&mut txn, format!("fuzz.{i}"), format!("v-{i}"));
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert!(yrs_glyph_doc_to_rust_doc(yrs_handle, doc_handle, 0).unwrap());
+            (doc_handle, yrs_handle)
+        };
+
+        // CW-248 + CW-243: Streaming `doc_to_json_str` merges backed glyph without full DOM parse,
+        // and `yrs_doc_destroy` republishes the materialized glyph into `SHARED_ACTIVE_FONT`.
+        let (doc_h, yrs_h) = make_two_glyph_doc();
+        let streamed: serde_json::Value =
+            serde_json::from_str(&doc_to_json_str(doc_h).unwrap()).unwrap();
+        assert_eq!(streamed["glyphs"][0]["layers"][0]["format_specific"]["fuzz.0"], "v-0");
+        assert_eq!(streamed["glyphs"][1]["name"], "b");
+
+        let shared_arc = with_doc_mut(doc_h, |doc| doc.to_shared_active_font_arc().unwrap())
+            .expect("shared arc");
+        SHARED_ACTIVE_FONT.store(Some(shared_arc));
+        assert!(yrs_doc_destroy(yrs_h));
+        let updated_shared = SHARED_ACTIVE_FONT.load_full().expect("shared present");
+        assert_eq!(
+            updated_shared.glyphs[0].layers[0]
+                .format_specific
+                .get("fuzz.0")
+                .and_then(|v| v.as_str()),
+            Some("v-0"),
+            "CW-243: yrs_doc_destroy must republish materialized Arc<Glyph> into SHARED_ACTIVE_FONT"
+        );
+        assert!(doc_close(doc_h));
+
+        // CW-245(a): `doc_reorder_glyphs` dropping glyph `a` removes its `YRS_FS_BACKING` entry.
+        let (doc_h2, yrs_h2) = make_two_glyph_doc();
+        assert!(doc_has_yrs_fs_backing(doc_h2));
+        assert_eq!(doc_reorder_glyphs(doc_h2, &[1]), 2);
+        assert!(
+            !doc_has_yrs_fs_backing(doc_h2),
+            "CW-245(a): dropping a backed glyph in doc_reorder_glyphs must clear its backing"
+        );
+        assert!(yrs_doc_destroy_without_materialize(yrs_h2));
+        assert!(doc_close(doc_h2));
+
+        // CW-245(b): Renaming glyph `b` -> `a` evicts any stale backing entry under `"a"`.
+        let (doc_h3, yrs_h3) = make_two_glyph_doc();
+        assert!(doc_has_yrs_fs_backing(doc_h3));
+        assert!(
+            doc_set_path_json(doc_h3, r#"["glyphs",1,"name"]"#, r#""a""#.to_string()).unwrap()
+        );
+        assert!(
+            !doc_has_yrs_fs_backing(doc_h3),
+            "CW-245(b): renaming a glyph onto a backed name must evict stale backing"
+        );
+        assert!(yrs_doc_destroy_without_materialize(yrs_h3));
+        assert!(doc_close(doc_h3));
+
+        SHARED_ACTIVE_FONT.store(prev_shared);
+        SHARED_MEMORY_UNIFIED_MODE.store(prev_unified, Ordering::Relaxed);
     }
 }

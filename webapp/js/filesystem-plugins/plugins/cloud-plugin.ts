@@ -70,6 +70,7 @@ import {
     type CommittedChangeListener
 } from '../../patch-sync-engine';
 import { fromYType } from '../../change-bridge-ydoc';
+import { unpackReplayValue } from '../../change-log';
 import { setCollabIntegritySnapshotProvider } from '../../cloud-collab-integrity-debug';
 import { Logger } from '../../logger';
 import { recordCollabTrace } from '../../collab-trace';
@@ -3407,7 +3408,9 @@ export class CloudPlugin extends FilesystemPlugin {
                 path[0] === 'glyphs' &&
                 path.length === 2
             ) {
-                const rawValue = entry.newValue ?? entry.replayNewValue;
+                const rawValue = unpackReplayValue(
+                    entry.newValue ?? entry.replayNewValue
+                );
                 const record =
                     rawValue !== null &&
                     typeof rawValue === 'object' &&

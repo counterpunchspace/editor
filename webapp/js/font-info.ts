@@ -3509,9 +3509,17 @@ class FontInfoManager {
         this.fontInfoVisibilityObserver = null;
     }
     private onFontModelSynced(event?: Event) {
+        const detail = (
+            event as
+                | CustomEvent<{
+                      kerningOnly?: boolean;
+                      drawingContentOnly?: boolean;
+                  }>
+                | undefined
+        )?.detail;
         if (
-            (event as CustomEvent<{ kerningOnly?: boolean }> | undefined)
-                ?.detail?.kerningOnly === true
+            detail?.kerningOnly === true ||
+            detail?.drawingContentOnly === true
         ) {
             return;
         }
