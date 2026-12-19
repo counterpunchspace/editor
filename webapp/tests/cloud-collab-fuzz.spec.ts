@@ -970,18 +970,23 @@ test.describe('cloud collaboration fuzz', () => {
                 );
             };
             const appTimings = {
-                commit: { sum: 0, count: 0 },
-                commitSync: { sum: 0, count: 0 },
-                undo: { sum: 0, count: 0 },
-                undoSync: { sum: 0, count: 0 },
-                redo: { sum: 0, count: 0 },
-                redoSync: { sum: 0, count: 0 }
+                commit: { sum: 0, count: 0, peak: 0, peakLabel: '' },
+                commitSync: { sum: 0, count: 0, peak: 0, peakLabel: '' },
+                undo: { sum: 0, count: 0, peak: 0, peakLabel: '' },
+                undoSync: { sum: 0, count: 0, peak: 0, peakLabel: '' },
+                redo: { sum: 0, count: 0, peak: 0, peakLabel: '' },
+                redoSync: { sum: 0, count: 0, peak: 0, peakLabel: '' }
             };
             const logAppTimings = () => {
-                const fmt = (bucket: { sum: number; count: number }) =>
+                const fmt = (bucket: {
+                    sum: number;
+                    count: number;
+                    peak: number;
+                    peakLabel: string;
+                }) =>
                     bucket.count > 0
-                        ? `${(bucket.sum / bucket.count).toFixed(1)}ms (${bucket.count})`
-                        : `0.0ms (0)`;
+                        ? `${(bucket.sum / bucket.count).toFixed(1)}ms (${bucket.count}, peak=${bucket.peak.toFixed(1)}ms${bucket.peakLabel ? ` [${bucket.peakLabel}]` : ''})`
+                        : `0.0ms (0, peak=0.0ms)`;
                 console.log(
                     `[fuzz-app-timings] commit=${fmt(appTimings.commit)} commitSync=${fmt(appTimings.commitSync)} undo=${fmt(appTimings.undo)} undoSync=${fmt(appTimings.undoSync)} redo=${fmt(appTimings.redo)} redoSync=${fmt(appTimings.redoSync)}`
                 );
@@ -5746,6 +5751,10 @@ test.describe('cloud collaboration fuzz', () => {
                               : appTimings.commit;
                     bucket.sum += appliedHistoryMeta.appDurationMs;
                     bucket.count += 1;
+                    if (appliedHistoryMeta.appDurationMs > bucket.peak) {
+                        bucket.peak = appliedHistoryMeta.appDurationMs;
+                        bucket.peakLabel = label;
+                    }
                 }
                 if (
                     !crossUser &&
@@ -5759,6 +5768,10 @@ test.describe('cloud collaboration fuzz', () => {
                               : appTimings.commitSync;
                     syncBucket.sum += appliedHistoryMeta.syncDurationMs;
                     syncBucket.count += 1;
+                    if (appliedHistoryMeta.syncDurationMs > syncBucket.peak) {
+                        syncBucket.peak = appliedHistoryMeta.syncDurationMs;
+                        syncBucket.peakLabel = label;
+                    }
                 }
                 if (prof) prof.applyMs = Math.round(performance.now() - tApply);
                 const tCheck = performance.now();
