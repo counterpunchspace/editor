@@ -388,6 +388,90 @@ enum DrawingGeomItem {
     Seg(PathSeg),
 }
 
+fn emit_path_geom_items(
+    path: &babelfont::Path,
+    transform: Affine,
+    on_item: &mut impl FnMut(DrawingGeomItem),
+) {
+    let nodes = &path.nodes;
+    if nodes.is_empty() {
+        return;
+    }
+    let n = nodes.len();
+    let Some(first_on) = nodes
+        .iter()
+        .position(|nd| !matches!(nd.nodetype, NodeType::OffCurve))
+    else {
+        for node in nodes {
+            on_item(DrawingGeomItem::Point(
+                transform * Point::new(node.x, node.y),
+            ));
+        }
+        return;
+    };
+    let mut idx = first_on;
+    let mut cur_pt = transform * Point::new(nodes[idx].x, nodes[idx].y);
+    on_item(DrawingGeomItem::Point(cur_pt));
+    if n < 2 {
+        return;
+    }
+    let mut steps = 0usize;
+    let is_closed = path.closed;
+    let max_steps = if is_closed { n } else { n - 1 - first_on };
+    while steps < max_steps {
+        let next_idx = (idx + 1) % n;
+        if !is_closed && next_idx <= idx {
+            break;
+        }
+        let next_node = &nodes[next_idx];
+        if !matches!(next_node.nodetype, NodeType::OffCurve) {
+            let p1 = transform * Point::new(next_node.x, next_node.y);
+            on_item(DrawingGeomItem::Seg(PathSeg::Line(Line::new(cur_pt, p1))));
+            cur_pt = p1;
+            idx = next_idx;
+            steps += 1;
+        } else {
+            let mut offs = Vec::with_capacity(2);
+            let mut k = next_idx;
+            let mut k_steps = 1usize;
+            while matches!(nodes[k].nodetype, NodeType::OffCurve) && steps + k_steps <= max_steps {
+                offs.push(transform * Point::new(nodes[k].x, nodes[k].y));
+                k = (k + 1) % n;
+                k_steps += 1;
+            }
+            if matches!(nodes[k].nodetype, NodeType::OffCurve) {
+                break;
+            }
+            let end_pt = transform * Point::new(nodes[k].x, nodes[k].y);
+            match offs.len() {
+                1 => on_item(DrawingGeomItem::Seg(PathSeg::Quad(QuadBez::new(
+                    cur_pt, offs[0], end_pt,
+                )))),
+                2 => on_item(DrawingGeomItem::Seg(PathSeg::Cubic(CubicBez::new(
+                    cur_pt, offs[0], offs[1], end_pt,
+                )))),
+                _ => {
+                    let mut prev = cur_pt;
+                    for w in 0..offs.len() {
+                        let p_end = if w + 1 < offs.len() {
+                            offs[w].midpoint(offs[w + 1])
+                        } else {
+                            end_pt
+                        };
+                        on_item(DrawingGeomItem::Seg(PathSeg::Quad(QuadBez::new(
+                            prev, offs[w], p_end,
+                        ))));
+                        prev = p_end;
+                    }
+                }
+            }
+            cur_pt = end_pt;
+            idx = k;
+            steps += k_steps;
+        }
+    }
+}
+
 fn for_each_drawing_path_segment(
     layer: &FontLayer,
     drawing: &Layer,
@@ -396,94 +480,28 @@ fn for_each_drawing_path_segment(
     visited: &mut HashSet<String>,
     on_item: &mut impl FnMut(DrawingGeomItem),
 ) {
+    let inktrap_cfg = crate::inktrap::inktrap_config_from_format_specific(layer.format_specific());
+    let inktrapped_paths: Option<Vec<babelfont::Path>> = inktrap_cfg
+        .as_ref()
+        .map(|cfg| crate::inktrap::effective_drawing_paths(drawing, Some(cfg)));
+    if let Some(paths) = &inktrapped_paths {
+        for path in paths {
+            emit_path_geom_items(path, transform, on_item);
+        }
+    }
     for shape in &drawing.shapes {
         match shape {
             Shape::Path(path) => {
+                if inktrapped_paths.is_some() {
+                    continue;
+                }
                 let expanded_pen = crate::pen::expand_pen_path(path);
                 let paths_slice: &[babelfont::Path] = match &expanded_pen {
                     Some(v) => v.as_slice(),
                     None => std::slice::from_ref(path),
                 };
                 for path in paths_slice {
-                let nodes = &path.nodes;
-                if nodes.is_empty() {
-                    continue;
-                }
-                let n = nodes.len();
-                let Some(first_on) = nodes
-                    .iter()
-                    .position(|nd| !matches!(nd.nodetype, NodeType::OffCurve))
-                else {
-                    for node in nodes {
-                        on_item(DrawingGeomItem::Point(
-                            transform * Point::new(node.x, node.y),
-                        ));
-                    }
-                    continue;
-                };
-                let mut idx = first_on;
-                let mut cur_pt = transform * Point::new(nodes[idx].x, nodes[idx].y);
-                on_item(DrawingGeomItem::Point(cur_pt));
-                if n < 2 {
-                    continue;
-                }
-                let mut steps = 0usize;
-                let is_closed = path.closed;
-                let max_steps = if is_closed { n } else { n - 1 - first_on };
-                while steps < max_steps {
-                    let next_idx = (idx + 1) % n;
-                    if !is_closed && next_idx <= idx {
-                        break;
-                    }
-                    let next_node = &nodes[next_idx];
-                    if !matches!(next_node.nodetype, NodeType::OffCurve) {
-                        let p1 = transform * Point::new(next_node.x, next_node.y);
-                        on_item(DrawingGeomItem::Seg(PathSeg::Line(Line::new(cur_pt, p1))));
-                        cur_pt = p1;
-                        idx = next_idx;
-                        steps += 1;
-                    } else {
-                        let mut offs = Vec::with_capacity(2);
-                        let mut k = next_idx;
-                        let mut k_steps = 1usize;
-                        while matches!(nodes[k].nodetype, NodeType::OffCurve)
-                            && steps + k_steps <= max_steps
-                        {
-                            offs.push(transform * Point::new(nodes[k].x, nodes[k].y));
-                            k = (k + 1) % n;
-                            k_steps += 1;
-                        }
-                        if matches!(nodes[k].nodetype, NodeType::OffCurve) {
-                            break;
-                        }
-                        let end_pt = transform * Point::new(nodes[k].x, nodes[k].y);
-                        match offs.len() {
-                            1 => on_item(DrawingGeomItem::Seg(PathSeg::Quad(QuadBez::new(
-                                cur_pt, offs[0], end_pt,
-                            )))),
-                            2 => on_item(DrawingGeomItem::Seg(PathSeg::Cubic(CubicBez::new(
-                                cur_pt, offs[0], offs[1], end_pt,
-                            )))),
-                            _ => {
-                                let mut prev = cur_pt;
-                                for w in 0..offs.len() {
-                                    let p_end = if w + 1 < offs.len() {
-                                        offs[w].midpoint(offs[w + 1])
-                                    } else {
-                                        end_pt
-                                    };
-                                    on_item(DrawingGeomItem::Seg(PathSeg::Quad(QuadBez::new(
-                                        prev, offs[w], p_end,
-                                    ))));
-                                    prev = p_end;
-                                }
-                            }
-                        }
-                        cur_pt = end_pt;
-                        idx = k;
-                        steps += k_steps;
-                    }
-                }
+                    emit_path_geom_items(path, transform, on_item);
                 }
             }
             Shape::Component(comp) => {

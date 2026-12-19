@@ -18,10 +18,69 @@ pub struct OutlineCompatibility {
 
 /// Check whether all foreground drawings of `glyph` have compatible shape/path/node topology.
 pub fn calculate_outline_compatibility(glyph: &Glyph) -> OutlineCompatibility {
+    calculate_outline_compatibility_with_inktraps(glyph, None)
+}
+
+/// Check outline interpolation compatibility against the final compiled outline
+/// (expanding any Pen paths and applying font-wide Automatic Inktraps when enabled).
+pub fn calculate_outline_compatibility_for_layer(
+    layer: &FontLayer,
+    glyph: &Glyph,
+) -> OutlineCompatibility {
+    let inktrap_cfg = crate::inktrap::inktrap_config_from_format_specific(layer.format_specific());
+    calculate_outline_compatibility_with_inktraps(glyph, inktrap_cfg.as_ref())
+}
+
+fn glyph_has_pen_paths(glyph: &Glyph) -> bool {
+    glyph.layers.iter().any(|l| {
+        !l.is_background
+            && l.shapes.iter().any(|s| match s {
+                Shape::Path(p) => crate::pen::path_has_pen(p),
+                _ => false,
+            })
+    })
+}
+
+fn calculate_outline_compatibility_with_inktraps(
+    glyph: &Glyph,
+    inktrap_cfg: Option<&crate::inktrap::InktrapConfig>,
+) -> OutlineCompatibility {
+    let needs_effective_eval =
+        inktrap_cfg.is_some_and(|c| c.enabled) || glyph_has_pen_paths(glyph);
+    let owned_effective: Option<Glyph> = if needs_effective_eval {
+        let mut eff = glyph.clone();
+        for l in &mut eff.layers {
+            if l.is_background {
+                continue;
+            }
+            let mut next_shapes = Vec::with_capacity(l.shapes.len());
+            for shape in l.shapes.drain(..) {
+                match shape {
+                    Shape::Path(p) => {
+                        if let Some(pen_paths) = crate::pen::expand_pen_path(&p) {
+                            next_shapes.extend(pen_paths.into_iter().map(Shape::Path));
+                        } else {
+                            next_shapes.push(Shape::Path(p));
+                        }
+                    }
+                    other => next_shapes.push(other),
+                }
+            }
+            l.shapes = next_shapes;
+        }
+        if let Some(cfg) = inktrap_cfg.filter(|c| c.enabled) {
+            crate::inktrap::apply_inktraps_to_glyph(&mut eff, cfg);
+        }
+        Some(eff)
+    } else {
+        None
+    };
+    let target_glyph = owned_effective.as_ref().unwrap_or(glyph);
+
     // Only compare main interpolating drawings (default station drawings and
     // brace/intermediate drawings with an explicit designspace location),
     // skipping background and non-interpolating free-floating/bracket layers.
-    let fg: Vec<_> = glyph
+    let fg: Vec<_> = target_glyph
         .layers
         .iter()
         .filter(|d| {

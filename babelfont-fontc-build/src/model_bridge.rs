@@ -1505,9 +1505,11 @@ pub fn doc_calculate_outline_compatibility(
     with_doc_mut_result(handle, || "null".to_string(), |doc| {
         let res = doc
             .with_layer(|layer| {
-                layer
-                    .get_glyph(glyph_name)
-                    .map(counterpunch_core::preflight::calculate_outline_compatibility)
+                layer.get_glyph(glyph_name).map(|glyph| {
+                    counterpunch_core::preflight::calculate_outline_compatibility_for_layer(
+                        layer, glyph,
+                    )
+                })
             })
             .map_err(err_to_js)?;
         serde_json::to_string(&res).map_err(err_to_js)

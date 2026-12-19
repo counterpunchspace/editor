@@ -24,6 +24,7 @@ import {
 } from './glyph-path-geometry';
 import { expandStrokedPathContours } from './path-stroke';
 import { expandPenPathContours } from './pen-engine';
+import { applyInktrapsToContours, getInktrapConfig } from './inktrap-engine';
 import { placeholderContoursForReference } from './skills/placeholder-outlines';
 
 export type PunchFillContour = {
@@ -164,6 +165,47 @@ export function collectPunchFillContours(
             subtract,
             fillStyle
         });
+    }
+    if (contours.length > 0 && getInktrapConfig().enabled) {
+        const activeStationId =
+            typeof window !== 'undefined'
+                ? ((
+                      window as {
+                          glyphCanvas?: {
+                              outlineEditor?: {
+                                  activeDrawing?: { master?: string | null };
+                              };
+                          };
+                      }
+                  ).glyphCanvas?.outlineEditor?.activeDrawing?.master ?? null)
+                : null;
+        const trapped = applyInktrapsToContours(
+            contours.map((c) => ({
+                nodes: c.nodes.map((n) => {
+                    const nd = n as {
+                        x: number;
+                        y: number;
+                        nodetype?: string;
+                        smooth?: boolean;
+                    };
+                    return {
+                        x: nd.x,
+                        y: nd.y,
+                        nodetype: nd.nodetype ?? 'Line',
+                        smooth: Boolean(nd.smooth)
+                    };
+                }),
+                closed: true
+            })),
+            undefined,
+            activeStationId
+        );
+        if (trapped.length === contours.length) {
+            for (let i = 0; i < contours.length; i++) {
+                contours[i].nodes = trapped[i]
+                    .nodes as PunchFillContour['nodes'];
+            }
+        }
     }
     return contours;
 }
