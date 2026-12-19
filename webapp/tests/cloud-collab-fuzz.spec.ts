@@ -22348,10 +22348,11 @@ test.describe('cloud collaboration fuzz', () => {
                             await bridge.waitForPendingCloudCommits?.();
                         }
                     });
+                    let fh113LigDocId: string | null = null;
                     await expect
                         .poll(
-                            () =>
-                                o2Page.evaluate(() => {
+                            async () => {
+                                fh113LigDocId = await o2Page.evaluate(() => {
                                     const w = window as any;
                                     const bridge = w.patchSyncEngine;
                                     if (!bridge) return null;
@@ -22360,7 +22361,9 @@ test.describe('cloud collaboration fuzz', () => {
                                             'o_n'
                                         ) ?? null
                                     );
-                                }),
+                                });
+                                return fh113LigDocId;
+                            },
                             {
                                 timeout: 15000,
                                 intervals: [25, 50, 100, 200],
@@ -22380,17 +22383,12 @@ test.describe('cloud collaboration fuzz', () => {
                     await expect
                         .poll(
                             () =>
-                                o2Page.evaluate(() => {
+                                o2Page.evaluate((docId) => {
                                     const w = window as any;
                                     const bridge = w.patchSyncEngine;
                                     const st =
                                         w.currentFontModel?.stations?.[0];
-                                    if (!bridge || !st) return null;
-                                    const docId =
-                                        bridge.glyphDocumentIdForName?.(
-                                            'o_n'
-                                        ) ?? null;
-                                    if (!docId) return null;
+                                    if (!bridge || !st || !docId) return null;
                                     const blockers: string[] =
                                         bridge.listSparseKerningWriteBlockers?.(
                                             String(st.id || 'M1'),
@@ -22405,7 +22403,7 @@ test.describe('cloud collaboration fuzz', () => {
                                                 docId
                                             ) === true
                                     };
-                                }),
+                                }, fh113LigDocId),
                             {
                                 timeout: 15000,
                                 intervals: [25, 50, 100, 200],
@@ -22414,18 +22412,16 @@ test.describe('cloud collaboration fuzz', () => {
                             }
                         )
                         .toEqual({ hasBlocker: true, resident: false });
-                    const fh113Result = await o2Page.evaluate(async () => {
+                    const fh113Result = await o2Page.evaluate(async (ligDocId) => {
                         const w = window as any;
                         const bridge = w.patchSyncEngine;
                         const gc = w.glyphCanvas;
                         const font = w.currentFontModel;
                         const st = font?.stations?.[0];
-                        if (!bridge || !gc || !st) {
+                        if (!bridge || !gc || !st || !ligDocId) {
                             return { skipped: true as const };
                         }
                         const stationId = String(st.id || 'M1');
-                        const ligDocId = bridge.glyphDocumentIdForName?.('o_n');
-                        if (!ligDocId) return { skipped: true as const };
                         const residentBefore =
                             bridge.hasResidentGlyphDocument?.(ligDocId) ===
                             true;
@@ -22479,7 +22475,7 @@ test.describe('cloud collaboration fuzz', () => {
                             residentAfter,
                             previewKindAfter
                         };
-                    });
+                    }, fh113LigDocId);
                     if (!fh113Result.skipped) {
                         expect(
                             fh113Result.residentBefore,
